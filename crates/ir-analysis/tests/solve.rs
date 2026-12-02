@@ -441,6 +441,30 @@ fn exact_affine_closure_keeps_first_loop_displacements_only() -> Result<(), Stri
 }
 
 #[test]
+fn shared_induction_step_keeps_both_first_pass_offsets() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [h, a, b, field] = std::array::from_fn(|_| g.fresh());
+    shift(&mut g, h, a, 4);
+    shift(&mut g, a, b, 8);
+    g.flow(a, h);
+    g.flow(b, h);
+    g.field(h, load(0, Width::B8), field);
+    let types = solve(&g)?;
+    let fields = &types[h.0].fields;
+    for off in [0, 4, 12] {
+        assert!(
+            fields.contains_key(&load(off, Width::B8)),
+            "missing first-pass offset {off}: {fields:?}"
+        );
+    }
+    assert!(
+        !fields.contains_key(&load(24, Width::B8)),
+        "must not unroll an induction cycle twice"
+    );
+    Ok(())
+}
+
+#[test]
 fn affine_offsets_are_modular_and_zero_is_value_flow() -> Result<(), String> {
     let mut g = Graph::default();
     let [base, copy, shifted, restored, payload] = std::array::from_fn(|_| g.fresh());

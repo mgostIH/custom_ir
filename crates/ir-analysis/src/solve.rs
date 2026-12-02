@@ -1,7 +1,7 @@
 //! Finite Retypd-style closure over the observed nodes and field labels.
 use egglog::{Core, EGraph, Error, FullState, Read, Value, Write};
 use ir_core::ast::Width;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag};
 
@@ -372,8 +372,6 @@ struct Demand {
     at: Node,
     offset: i64,
     kind: ProjectionKind,
-    // Both reset on entering another SCC. In acyclic components there is no rank.
-    entry: Option<Node>,
     widened: bool,
 }
 
@@ -446,70 +444,38 @@ impl<'a> AddressGraph<'a> {
         }
     }
 
-    // Shortest internal rank is the minimum number of nonzero displacements from
-    // one incoming witness. A first pass may move on a shortest path, and the first
-    // non-shortest hop is retained as a boundary observation. After that, let it
-    // exit the SCC (including through copies), but do not shift it internally again.
-    // Thus a backedge can contribute its first offset, not its arbitrary repetitions.
-    fn ranks(&self, seed: Node) -> BTreeMap<Node, usize> {
-        let here = self.component[seed.0];
-        let mut pending = VecDeque::from([(seed, 0)]);
-        let mut distance = BTreeMap::from([(seed, 0)]);
-        while let Some((at, rank)) = pending.pop_front() {
-            if distance[&at] != rank {
-                continue;
-            }
-            for step in &self.backward[at.0] {
-                if self.component[step.to.0] != here {
-                    continue;
-                }
-                let shifted = step.shifts();
-                let next = rank + usize::from(shifted);
-                let prev = distance.entry(step.to).or_insert(usize::MAX);
-                if next < *prev {
-                    *prev = next;
-                    if shifted {
-                        pending.push_back((step.to, next));
-                    } else {
-                        pending.push_front((step.to, next));
-                    }
-                }
-            }
-        }
-        distance
-    }
-
-    fn entry(&self, n: Node) -> Option<Node> {
-        self.cyclic[self.component[n.0]].then_some(n)
-    }
-
     fn project(&self, observations: &BTreeSet<Observation>) -> Result<Projected, String> {
         // Acyclic joins can also have exponentially many candidate offsets. Fail
         // explicitly on such inputs rather than conflating independent paths.
         const MAX_DEMANDS: usize = 1_000_000;
+        let mut remaining = MAX_DEMANDS;
         let mut out = Projected::default();
         let mut pending = Vec::new();
+        // Memoize paths in the condensation DAG, and zero-step propagation after widening.
+        // Inside a displacing SCC, a longer path can still be a first visit (two backedges
+        // can share their induction step). Only revisiting an ancestor closes a cycle.
         let mut seen = BTreeSet::new();
-        let mut ranks = BTreeMap::new();
-        let mut remaining = MAX_DEMANDS;
+        let mut on_path = vec![false; self.component.len()];
         for &(at, field, target) in observations {
             if self.component[at.0] == usize::MAX {
                 continue;
             }
             seen.clear();
-            ranks.clear();
+            debug_assert!(pending.is_empty());
             let seed = Demand {
                 at,
                 offset: field.offset,
                 kind: ProjectionKind::Direct,
-                entry: self.entry(at),
                 widened: false,
             };
             seen.insert(seed);
-            pending.push(seed);
-            while let Some(d) = pending.pop() {
+            pending.push((seed, 0usize));
+            on_path[at.0] = self.cyclic[self.component[at.0]];
+            while let Some((d, cursor)) = pending.last_mut() {
+                let d = *d;
                 let here = self.component[d.at.0];
-                for &step in &self.backward[d.at.0] {
+                if let Some(&step) = self.backward[d.at.0].get(*cursor) {
+                    *cursor += 1;
                     let there = self.component[step.to.0];
                     let same = here == there;
                     if same && d.widened && step.shifts() {
@@ -529,29 +495,30 @@ impl<'a> AddressGraph<'a> {
                     if there == usize::MAX {
                         continue;
                     }
-                    let (entry, widened) = if same {
-                        let recur = !d.widened
-                            && d.entry.is_some_and(|seed| {
-                                let ranks = ranks.entry(seed).or_insert_with(|| self.ranks(seed));
-                                ranks[&d.at] + usize::from(step.shifts()) > ranks[&step.to]
-                            });
-                        (d.entry, d.widened || recur)
-                    } else {
-                        (self.entry(step.to), false)
-                    };
+                    let in_cycle = self.cyclic[there];
+                    let closed = same && (d.widened || (in_cycle && on_path[step.to.0]));
                     let next = Demand {
                         at: step.to,
                         offset,
                         kind,
-                        entry,
-                        widened,
+                        widened: closed,
                     };
-                    if seen.insert(next) {
+                    // Inside a fresh cyclic traversal, the active ancestors affect which
+                    // transitions close a cycle: globally caching this state would lose arms.
+                    if (same && in_cycle && !closed) || seen.insert(next) {
                         remaining = remaining
                             .checked_sub(1)
                             .ok_or("affine field projection exceeds analysis state budget")?;
-                        pending.push(next);
+                        if in_cycle && !closed {
+                            on_path[step.to.0] = true;
+                        }
+                        pending.push((next, 0));
                     }
+                } else {
+                    if !d.widened && self.cyclic[here] {
+                        on_path[d.at.0] = false;
+                    }
+                    pending.pop();
                 }
             }
         }

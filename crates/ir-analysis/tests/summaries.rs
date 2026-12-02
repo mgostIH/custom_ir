@@ -235,3 +235,38 @@ fn mutual_recursion_shares_its_region_but_not_its_external_instantiations() -> R
     }
     Ok(())
 }
+
+#[test]
+fn unchanged_register_argument_keeps_field_variance_across_call() -> Result<(), String> {
+    let caller = parse(
+        "fn @caller() -> bv8 {
+        entry:
+            %0: bv32 = read_reg[0, bv32]
+            %1: bv32 = add %0, 4:bv32
+            %2: bv8 = read_mem[bv8, le, align=1] %1
+            call 0:bv32, 8192:bv32, done
+        done:
+            ret %2
+    }",
+    )?;
+    let callee = parse(
+        "fn @callee() -> bv32 {
+        entry:
+            %0: bv32 = read_reg[0, bv32]
+            %1: bv32 = add %0, 4:bv32
+            %2: bv8 = read_mem[bv8, le, align=1] %1
+            %3: bv32 = sext[bv32] %2
+            ret %3
+    }",
+    )?;
+    let a = analyze(
+        &BTreeMap::from([(at(4096), caller), (at(8192), callee)]),
+        &AAPCS,
+    )?;
+    let byte = a.values[&(at(4096), ir_core::ast::ValueId(2))];
+    assert!(
+        a.types[byte.0].tags.contains(&Tag::Signed),
+        "caller lost the callee's signed field evidence"
+    );
+    Ok(())
+}

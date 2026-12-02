@@ -26,6 +26,8 @@ Later fixes address post-commit review findings; the hashes above identify the f
 
 The handoff integration passed 201 Rust tests with the two optional Z3 CLI tests also run separately, and Clippy with warnings denied. The 15 translation cases include a deliberate missing precise-fault snapshot and a stale post-call register; Z3 found both counterexamples. A fresh differential smoke run matched 64 randomized GBA sequences plus all 29 real fixture executions, and 132 x86 sequences. On the checkout's `GetBackgroundEventAtPosition` (`0x0809d11c`) the analysis reported a word pointer load at `r0+4` and five word stack slots from `SP−20` through `SP−4`, with no byte-sized shadow slots.
 
+Post-review regressions cover a caller and callee reading the same field through an unchanged register, and two loop backedges that share their first induction step. Exact register versions preserve the former; the latter widens on actual path recurrence rather than shortest-path rank. The follow-up passed all 51 analysis tests. Field enumeration is bounded: an acyclic graph can itself have exponentially many displacements, so exceeding the projection budget returns an error rather than publishing a partial sketch.
+
 ## Reproduction
 
 ```sh

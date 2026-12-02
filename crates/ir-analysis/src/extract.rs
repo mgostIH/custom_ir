@@ -524,7 +524,11 @@ pub(crate) fn extract(
         for (index, i) in bb.insts.iter().enumerate() {
             if let Op::ReadReg(r, _) = i.op {
                 let val = *regs.entry(r).or_insert_with(|| x.g.fresh());
-                x.g.flow(val, x.ids[&i.results[0].id]);
+                // This SSA read and the current register version are the *same* value, not
+                // independent subtype witnesses. A later write creates a different version.
+                let result = x.ids[&i.results[0].id];
+                x.g.flow(val, result);
+                x.g.flow(result, val);
             } else if let Op::WriteReg(r, _) = i.op {
                 let val = x.arg(&i.args[0]);
                 regs.insert(r, val);
