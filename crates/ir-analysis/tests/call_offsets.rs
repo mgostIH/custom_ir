@@ -211,3 +211,33 @@ fn wide_identity_rotations_preserve_type_evidence() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn observes_loop_header_before_projecting_earlier_listed_latch() -> Result<(), String> {
+    let f = parse(
+        "fn @walk(%0: bv32, %1: bv1) -> () {
+        entry:
+            jump header(%0)
+        latch:
+            %2: bv32 = add %3, 4:bv32
+            write_reg[0, bv32] %2
+            call 0:bv32, 8192:bv32, header(%2)
+        header(%3: bv32):
+            %4: bv8 = read_mem[bv8, le, align=1] %3
+            br_if %1, latch, done
+        done:
+            ret
+    }",
+    )?;
+    let a = analyze(
+        &BTreeMap::from([(at(4096), f), (at(8192), load()?)]),
+        &AAPCS,
+    )?;
+    let header = a.values[&(at(4096), ir_core::ast::ValueId(3))];
+    assert!(a.types[header.0].fields.contains_key(&Field {
+        offset: 12,
+        width: Width::B16,
+        access: AccessKind::Load
+    }));
+    Ok(())
+}

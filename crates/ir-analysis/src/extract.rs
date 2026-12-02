@@ -661,24 +661,11 @@ pub(crate) fn extract(
             slots.insert(site, offset);
         }
     }
-    for (site, addr, mut field, val) in x.mem {
-        if let Some(&off) = slots.get(&site) {
-            field.offset = off;
-            x.g.field(stack, field, val);
-        } else {
-            let base = match x.origins.shape(addr, true) {
-                Shape::Base(n, off, _) => {
-                    field.offset = off;
-                    n
-                }
-                Shape::Constant(_) => addr,
-            };
-            x.g.field(base, field, val);
-        }
+    // Choose observed address roots first, not whichever SSA temporary happens to have the
+    // lowest ID. In particular, keep a loop-header pointer as the base of its latch increment.
+    for &(_, addr, _, _) in &x.mem {
+        x.origins.shape(addr, false);
     }
-    // The local bus-access heuristic may look through alignment masks. Interprocedural
-    // projection must use exact arithmetic only; an aligned pointer is a distinct base.
-    x.origins.cache.clear();
     let mut origins = BTreeMap::new();
     for raw in 0..x.g.count {
         let id = Node(raw);
@@ -697,6 +684,23 @@ pub(crate) fn extract(
             } else if let Some(width) = width {
                 origins.insert(id, (base, delta, width));
             }
+        }
+    }
+    // Only the local bus-access heuristic may look through alignment masks.
+    x.origins.cache.clear();
+    for (site, addr, mut field, val) in x.mem {
+        if let Some(&off) = slots.get(&site) {
+            field.offset = off;
+            x.g.field(stack, field, val);
+        } else {
+            let base = match x.origins.shape(addr, true) {
+                Shape::Base(n, off, _) => {
+                    field.offset = off;
+                    n
+                }
+                Shape::Constant(_) => addr,
+            };
+            x.g.field(base, field, val);
         }
     }
     Local {
