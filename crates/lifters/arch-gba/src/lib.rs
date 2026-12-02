@@ -1,7 +1,7 @@
 //! ARM7TDMI L0 lifter. GPRs are bv32; NZCV and T are separate bv1 registers.
 //! Context and R15 identify the current instruction. Architectural PC reads include the pipeline bias.
 //! Privileged state transitions and unmapped devices are never approximated.
-use arch_common::{Lifted, Lifter, RegDesc, Window};
+use arch_common::{DirectCall, Lifted, Lifter, RegDesc, Window};
 use build::{Builder, Val, word};
 use ir_core::{ast::*, provenance::*};
 use unarm::{Cond, Ins, Options, Reg, Version};
@@ -23,54 +23,7 @@ pub const Z: RegId = RegId(17);
 pub const C: RegId = RegId(18);
 pub const V: RegId = RegId(19);
 pub const T: RegId = RegId(20);
-pub const UNIMPLEMENTED: u32 = 1;
 pub struct Gba;
-
-impl Gba {
-    /// Decode optional call metadata from the original bytes, including fused Thumb BL.
-    /// A lone suffix depends on runtime LR and therefore has no statically known target.
-    pub fn direct_call(unit: &Lifted) -> Option<arch_common::DirectCall> {
-        let bundle = unit.provenance.get(&Site::Term(BlockId(0)))?;
-        let first = bundle.first()?;
-        let here = first.address;
-        let pc = u32::try_from(here.pc).ok()?;
-        let options = Options {
-            version: Version::V4T,
-            ..Options::default()
-        };
-        let ins = match (here.context, bundle.as_ref()) {
-            (ARM, [inst]) => unarm::parse_arm(
-                u32::from_le_bytes(inst.bytes.as_ref().try_into().ok()?),
-                pc,
-                &options,
-            ),
-            (THUMB, [lo, hi]) => {
-                let lo = u16::from_le_bytes(lo.bytes.as_ref().try_into().ok()?);
-                let hi = u16::from_le_bytes(hi.bytes.as_ref().try_into().ok()?);
-                unarm::parse_thumb(u32::from(lo) | (u32::from(hi) << 16), pc, &options).0
-            }
-            _ => return None,
-        };
-        let Ins::Bl { target, .. } = ins else {
-            return None;
-        };
-        let block = unit.function.blocks.iter().position(|b| {
-            matches!(b.term, Term::IndirectJump { .. })
-                && b.insts.iter().any(|i| matches!(i.op, Op::WriteReg(LR, _)))
-        })?;
-        Some(arch_common::DirectCall {
-            block: BlockId(block as u32),
-            target: Address {
-                pc: target.addr.into(),
-                ..here
-            },
-            resume: Address {
-                pc: pc.wrapping_add(unit.len as u32).into(),
-                ..here
-            },
-        })
-    }
-}
 
 pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: SP,
@@ -263,6 +216,25 @@ impl Lifter for Gba {
         {
             b.unimplemented();
         }
+        // A Thumb halfword on its own is not a direct call: the suffix uses incoming LR.
+        let direct_call = if let Ins::Bl { target, .. } = ins
+            && cond.is_some()
+            && (!thumb || len == 4)
+        {
+            Some(DirectCall {
+                block: b.current_block(),
+                target: Address {
+                    pc: target.addr.into(),
+                    ..w.address
+                },
+                resume: Address {
+                    pc: next.into(),
+                    ..w.address
+                },
+            })
+        } else {
+            None
+        };
         let blocks = b.finish(next);
         let function = Function {
             name: format!("{}_{pc:08x}", if thumb { "thumb" } else { "arm" }),
@@ -292,6 +264,7 @@ impl Lifter for Gba {
         Ok(Lifted {
             function,
             provenance,
+            direct_call,
             len: len as usize,
         })
     }

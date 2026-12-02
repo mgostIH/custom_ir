@@ -1,18 +1,23 @@
 //! Promote an architectural register only when every incoming path supplies its value.
-//! A non-register event is a state observation and invalidation point, not just a memory fence.
+//! Ordinary memory is never a register clobber. Commit dirty values only at observation points.
 use ir_core::ast::*;
+use ir_core::memory::{MemoryContract, RegisterEffect};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 // Only available cells are present. A true bit means at least one path has an uncommitted write.
 type Facts = BTreeMap<RegId, bool>;
-fn transfer(b: &Block, known: &mut Facts) {
+fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
     for i in &b.insts {
         if let Op::ReadReg(r, _) = i.op {
             known.entry(r).or_insert(false);
         } else if let Op::WriteReg(r, _) = i.op {
             known.insert(r, true);
-        } else if !i.op.is_total_pure() {
-            known.clear();
+        } else {
+            match contract.register_effect(&i.op) {
+                RegisterEffect::Preserve => (),
+                RegisterEffect::Observe => known.values_mut().for_each(|dirty| *dirty = false),
+                RegisterEffect::Clobber => known.clear(),
+            }
         }
     }
     if matches!(b.term, Term::Call { .. }) {
@@ -21,7 +26,7 @@ fn transfer(b: &Block, known: &mut Facts) {
 }
 /// A missing predecessor has not been visited yet (not bottom). Meet known cells by intersection,
 /// dirty bits by union. Entry always has an additional incoming edge from the external caller.
-fn incoming(f: &Function) -> Vec<Facts> {
+fn incoming(f: &Function, contract: MemoryContract) -> Vec<Facts> {
     let mut ins = vec![None; f.blocks.len()];
     ins[0] = Some(Facts::new());
     let mut work = VecDeque::from([0]);
@@ -29,7 +34,7 @@ fn incoming(f: &Function) -> Vec<Facts> {
     while let Some(i) = work.pop_front() {
         queued[i] = false;
         let mut out = ins[i].as_ref().expect("reachable block").clone();
-        transfer(&f.blocks[i], &mut out);
+        transfer(&f.blocks[i], &mut out, contract);
         for edge in f.blocks[i].term.edges() {
             let dest = edge.block.0 as usize;
             if dest == 0 {
@@ -85,7 +90,7 @@ fn flush(cache: &Cache, out: &mut Vec<Inst>, need: impl Fn(RegId) -> bool) {
 
 /// The caller has verified the SSA namespace. Allocate in the gaps rather than trusting a
 /// possibly huge `max_id+1`; `%4294967295` is legal text.
-pub(crate) fn registers(f: &mut Function) -> Result<(), String> {
+pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<(), String> {
     let mut widths = BTreeMap::new();
     for b in &f.blocks {
         for i in &b.insts {
@@ -97,7 +102,7 @@ pub(crate) fn registers(f: &mut Function) -> Result<(), String> {
     if widths.is_empty() {
         return Ok(());
     }
-    let incoming = incoming(f);
+    let incoming = incoming(f, contract);
     let used: HashSet<_> = f
         .params
         .iter()
@@ -160,9 +165,18 @@ pub(crate) fn registers(f: &mut Function) -> Result<(), String> {
                     },
                 );
             } else {
-                if !i.op.is_total_pure() {
-                    flush(&cache, &mut insts, |_| true);
-                    cache.clear();
+                match contract.register_effect(&i.op) {
+                    RegisterEffect::Preserve => (),
+                    RegisterEffect::Observe => {
+                        flush(&cache, &mut insts, |_| true);
+                        for cell in cache.values_mut() {
+                            cell.dirty = false;
+                        }
+                    }
+                    RegisterEffect::Clobber => {
+                        flush(&cache, &mut insts, |_| true);
+                        cache.clear();
+                    }
                 }
                 insts.push(i);
             }

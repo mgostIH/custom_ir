@@ -1,0 +1,105 @@
+use arch_gba::{AAPCS, ARM};
+use arch_x86::{LONG, SYSV};
+use ir_analysis::{AccessKind, Field, Tag, analyze};
+use ir_core::{
+    ast::{ValueId, Width},
+    provenance::Address,
+    text::parse,
+};
+use std::collections::BTreeMap;
+
+#[test]
+fn gba_word_rotate_reuses_only_the_matching_unextended_bus_load() -> Result<(), String> {
+    let address = Address {
+        context: ARM,
+        pc: 0x1000,
+    };
+    for (width, extend, base, mask, shift, rotate, expect) in [
+        (32, "", "%0", 3, 3, "ror", true),
+        (32, "", "%1", 3, 3, "ror", false),
+        (32, "", "%0", 7, 3, "ror", false),
+        (32, "", "%0", 3, 2, "ror", false),
+        (32, "", "%0", 3, 3, "rol", false),
+        (16, "%5: bv32 = zext[bv32] %2", "%0", 3, 3, "ror", false),
+    ] {
+        let source = if extend.is_empty() { "%2" } else { "%5" };
+        let f = parse(&format!(
+            "fn @rotate(%0: bv32, %1: bv32) -> bv8 {{
+                entry:
+                    %2: bv{width} = read_mem[bv{width}, le, align=1] %0
+                    {extend}
+                    %3: bv32 = and {mask}:bv32, {base}
+                    %4: bv32 = shl %3, {shift}:bv32
+                    %6: bv32 = {rotate} {source}, %4
+                    %7: bv8 = read_mem[bv8, le, align=1] %6
+                    ret %7
+            }}"
+        ))?;
+        let a = analyze(&BTreeMap::from([(address, f)]), &AAPCS)?;
+        let raw = &a.types[a.values[&(address, ValueId(2))].0];
+        let byte = Field {
+            access: AccessKind::Load,
+            offset: 0,
+            width: Width::B8,
+        };
+        assert_eq!(raw.tags.contains(&Tag::Pointer), expect, "{raw:?}");
+        assert_eq!(raw.fields.contains_key(&byte), expect, "{raw:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dynamic_data_rotations_do_not_carry_pointer_evidence() -> Result<(), String> {
+    let address = Address {
+        context: LONG,
+        pc: 0x1000,
+    };
+    for rotate in ["rol", "ror"] {
+        let f = parse(&format!(
+            "fn @hash(%data: bv64, %amount: bv64) -> bv8 {{
+                entry:
+                    %mixed: bv64 = {rotate} %data, %amount
+                    %result: bv8 = read_mem[bv8, le, align=1] %mixed
+                    ret %result
+            }}"
+        ))?;
+        let a = analyze(&BTreeMap::from([(address, f)]), &SYSV)?;
+        let [data, amount] = a.signatures[&address].params.as_slice() else {
+            panic!("expected data and amount parameters");
+        };
+        assert!(a.types[data.0].fields.is_empty());
+        assert!(!a.types[data.0].tags.contains(&Tag::Pointer));
+        assert!(a.types[amount.0].tags.contains(&Tag::Integer));
+    }
+    Ok(())
+}
+
+#[test]
+fn alignment_is_a_local_shape_candidate_without_alias_variance() -> Result<(), String> {
+    let address = Address {
+        context: ARM,
+        pc: 0x1000,
+    };
+    let f = parse(
+        "fn @align(%base: bv32, %value: bv8) -> bv8 {
+            entry:
+                %offset: bv32 = add %base, 4:bv32
+                write_mem[bv8, le, align=1] %offset, %value
+                %aligned: bv32 = and %offset, 4294967292:bv32
+                %loaded: bv8 = read_mem[bv8, le, align=1] %aligned
+                %wide: bv32 = sext[bv32] %loaded
+                ret %loaded
+        }",
+    )?;
+    let a = analyze(&BTreeMap::from([(address, f)]), &AAPCS)?;
+    let [base, value] = a.signatures[&address].params.as_slice() else {
+        panic!("expected base and value parameters");
+    };
+    assert!(a.types[base.0].fields.contains_key(&Field {
+        access: AccessKind::Load,
+        offset: 4,
+        width: Width::B8,
+    }));
+    assert!(!a.types[value.0].tags.contains(&Tag::Signed));
+    Ok(())
+}

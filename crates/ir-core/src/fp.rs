@@ -44,7 +44,11 @@ impl FpFormat {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum NanPolicy {
     #[default]
+    /// Propagate the first NaN, or use a positive canonical NaN if none is present.
     First,
+    /// Propagate the first NaN, or use a negative canonical NaN if none is present.
+    FirstNegative,
+    /// Always return the positive canonical NaN.
     Canonical,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]

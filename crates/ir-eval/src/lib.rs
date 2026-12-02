@@ -18,11 +18,15 @@ pub enum Event<'a> {
     WriteReg(RegId, &'a Bits),
     ReadMem(u64, Access),
     WriteMem(u64, Access, &'a Bits),
-    Trap(u32),
-    Barrier(u32),
+    Trap(TrapReason),
+    Barrier(BarrierReason),
     DeviceRead(u32, Width),
     DeviceWrite(u32, &'a Bits),
 }
+/// An L1 host must respect the memory contract used to transform its function. Ordinary
+/// memory never mutates architectural registers; a host that inspects them on a memory
+/// fault requires `PreciseFaults`. Asynchronous/device state changes need an explicit
+/// observation point, not a hidden side effect of a normal RAM access.
 pub trait MachineEnv {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String>;
 }
@@ -33,7 +37,7 @@ pub enum Exit {
     IndirectJump(Address),
     /// A suspension: dispatch to the callee, then resume this machine at the continuation.
     Call(Address),
-    Trap(u32),
+    Trap(TrapReason),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -140,7 +144,18 @@ impl Machine<'_> {
                     _ => return Err("host supplied wrong result for architectural event".into()),
                 }
             } else {
-                pure::eval_pure(&inst.op, args, &mut self.scratch)?;
+                match pure::eval_pure(&inst.op, args, &mut self.scratch) {
+                    Ok(()) => (),
+                    Err(pure::PureError::Invalid(message)) => return Err(message),
+                    Err(pure::PureError::Trap(reason)) => {
+                        // Synchronous fault: no SSA result exists and no subsequent instruction
+                        // executes. A host may accept and dispatch this exit, or reject it.
+                        if env.event(Event::Trap(reason))?.is_some() {
+                            return Err("trap handler returned an unexpected value".into());
+                        }
+                        return Ok(Step::Exit(Exit::Trap(reason)));
+                    }
+                }
                 debug_assert_eq!(inst.results.len(), self.scratch.len());
                 for (p, v) in inst.results.iter().zip(self.scratch.drain(..)) {
                     debug_assert_eq!(p.width, v.width());

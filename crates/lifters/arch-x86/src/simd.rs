@@ -1,5 +1,5 @@
 use crate::{
-    MXCSR, UNIMPLEMENTED,
+    MXCSR,
     build::{Builder, Val, lit},
 };
 use iced_x86::{Instruction, Mnemonic, OpKind};
@@ -70,14 +70,12 @@ fn packed(lane: Width, op: Binary) -> Op {
     Op::LaneMap { lane, op }
 }
 
-fn normal_or_zero(b: &mut Builder, value: Val, format: FpFormat) -> Val {
+fn not_subnormal(b: &mut Builder, value: Val, format: FpFormat) -> Val {
     let width = value.width();
     let magnitude = b.bin(Binary::And, value, lit(width, !format.sign_mask()));
-    let finite = b.bin(Binary::ULt, magnitude, lit(width, format.exp_mask()));
     let normal = b.bin(Binary::ULe, lit(width, 1 << format.frac()), magnitude);
     let zero = b.bin(Binary::Eq, magnitude, lit(width, 0));
-    let normal_or_zero = b.bin(Binary::Or, normal, zero);
-    b.bin(Binary::And, finite, normal_or_zero)
+    b.bin(Binary::Or, normal, zero)
 }
 
 fn rounding(b: &mut Builder, mxcsr: Val) -> Val {
@@ -89,7 +87,7 @@ fn rounding(b: &mut Builder, mxcsr: Val) -> Val {
     b.concat(lit(Width::B1, 0), mode)
 }
 
-fn mxcsr_status(b: &mut Builder, flags: Val, invalid: Val) -> Val {
+fn mxcsr_status(b: &mut Builder, flags: Val) -> Val {
     // IR flags (high to low): IV DZ OF UF NX. MXCSR: PE UE OE ZE DE IE.
     // A denormal source cannot reach the operation, so there is no new DE flag.
     let mut status = b.extract(flags, 0, Width::B1);
@@ -98,6 +96,7 @@ fn mxcsr_status(b: &mut Builder, flags: Val, invalid: Val) -> Val {
         status = b.concat(status, flag);
     }
     let status = b.concat(status, lit(Width::B1, 0));
+    let invalid = b.extract(flags, 4, Width::B1);
     let status = b.concat(status, invalid);
     b.emit(Op::ZExt(Width::B32), Width::B32, &[status])
 }
@@ -137,17 +136,16 @@ fn scalar(
         Some(b.extract(dst, 0, width))
     };
 
-    // Require masked exceptions, DAZ/FTZ off, reserved bits clear, and finite normal or
-    // signed-zero inputs. In particular, do not reach the FP op for input NaN selection.
-    let mut supported_inputs = normal_or_zero(b, rhs, format);
+    // Require masked exceptions, DAZ/FTZ off, reserved bits clear, and no subnormal inputs.
+    let mut supported_inputs = not_subnormal(b, rhs, format);
     if let Some(lhs) = lhs
         && !same_reg
     {
-        let supported_lhs = normal_or_zero(b, lhs, format);
+        let supported_lhs = not_subnormal(b, lhs, format);
         supported_inputs = b.bin(Binary::And, supported_inputs, supported_lhs);
     }
     let supported = b.bin(Binary::And, supported_controls, supported_inputs);
-    b.require(supported, UNIMPLEMENTED);
+    b.require(supported, TrapReason::Unimplemented);
 
     let rm = rounding(b, mxcsr);
     let inst = FpInst {
@@ -156,7 +154,7 @@ fn scalar(
         policy: FpPolicy {
             daz: false,
             ftz: false,
-            nan: NanPolicy::Canonical,
+            nan: NanPolicy::FirstNegative,
             tininess: Tininess::After,
             trap_subnormal: false,
         },
@@ -166,20 +164,11 @@ fn scalar(
     } else {
         b.fp(inst, &[rhs, rm])
     };
-    let invalid = b.extract(flags, 4, Width::B1);
-    let value = if matches!(kind, FpKind::Div | FpKind::Sqrt) {
-        // 0/0 and sqrt of a negative nonzero value return the x86 indefinite, not
-        // the positive default NaN returned by the IR's arithmetic policy.
-        let indefinite = format.sign_mask() | format.exp_mask() | format.quiet_mask();
-        b.emit(Op::Select, width, &[invalid, lit(width, indefinite), value])
-    } else {
-        value
-    };
     let upper_width =
         Width::new(XMM_WIDTH.bits() - width.bits()).expect("scalar leaves upper bits");
     let upper = b.extract(dst, width.bits(), upper_width);
     let dst = b.concat(upper, value);
-    let flags = mxcsr_status(b, flags, invalid);
+    let flags = mxcsr_status(b, flags);
     let mxcsr = b.bin(Binary::Or, mxcsr, flags);
     b.store(i, 0, dst)?;
     b.write(MXCSR, mxcsr);

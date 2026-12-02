@@ -21,6 +21,13 @@ fn unaligned_save_word_and_halfword_access_the_original_byte_lane() -> Result<()
             common::run(&opcode.to_le_bytes(), ARM, 0x0800_0000, &mut ram)?;
             assert_eq!(ram.regs[&RegId(0)].low_u64(), expected);
         }
+        ram.bytes[..2].copy_from_slice(&[0x80, 0x81]);
+        for (lane, expected) in [(0, 0xffff_8080), (1, 0xffff_ff81)] {
+            ram.regs
+                .insert(RegId(1), Bits::from_u64(Width::B32, base + lane));
+            common::run(&0xe1d1_00f0u32.to_le_bytes(), ARM, 0x0800_0000, &mut ram)?;
+            assert_eq!(ram.regs[&RegId(0)].low_u64(), expected);
+        }
         for (opcode, lane, byte) in [
             (0xe5810000u32, 1, 0x22),
             (0xe5810000, 3, 0x44),

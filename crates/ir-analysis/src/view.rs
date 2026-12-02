@@ -1,13 +1,12 @@
 //! Construct a call-aware analysis view from machine windows. The executable L0/L1 artifacts
 //! are unchanged. Only direct calls explicitly classified by an architecture become `Call`.
-use arch_common::{Abi, DirectCall, Lifted};
+use arch_common::{Abi, Lifted};
 use ir_core::{ast::*, provenance::Address};
 use std::collections::BTreeMap;
 
 pub fn link_calls(
     entry: Address,
     mut units: BTreeMap<Address, Lifted>,
-    calls: &BTreeMap<Address, DirectCall>,
     abi: &Abi<'_>,
 ) -> Result<Function, String> {
     let operand = |width, value| Operand::Imm(Bits::from_u64(width, value));
@@ -21,10 +20,10 @@ pub fn link_calls(
             operand(w, addr.pc),
         ))
     };
-    for (from, call) in calls {
-        let unit = units
-            .get_mut(from)
-            .ok_or("call boundary outside window map")?;
+    for unit in units.values_mut() {
+        let Some(call) = unit.direct_call.take() else {
+            continue;
+        };
         let (context, target) = args(call.target)?;
         let (resume_ctx, resume_pc) = args(call.resume)?;
         let blocks = &mut unit.function.blocks;

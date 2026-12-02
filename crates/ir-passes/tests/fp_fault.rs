@@ -1,9 +1,25 @@
 use ir_core::ast::*;
-use ir_eval::{Executable, Exit, memory::Ram};
+use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 use ir_passes::canonicalize;
 
 fn imm(w: Width, v: u64) -> Operand {
     Operand::Imm(Bits::from_u64(w, v))
+}
+#[derive(Default)]
+struct Catch {
+    ram: Ram,
+    faults: Vec<(TrapReason, u64)>,
+}
+impl MachineEnv for Catch {
+    fn event(&mut self, e: Event<'_>) -> Result<Option<Bits>, String> {
+        if let Event::Trap(reason) = e {
+            self.faults
+                .push((reason, self.ram.regs[&RegId(3)].low_u64()));
+            Ok(None)
+        } else {
+            self.ram.event(e)
+        }
+    }
 }
 #[test]
 fn dead_fp_results_do_not_remove_or_reorder_a_fault() -> Result<(), String> {
@@ -54,16 +70,18 @@ fn dead_fp_results_do_not_remove_or_reorder_a_fault() -> Result<(), String> {
     for code in [&f, &canonicalize(&f)?] {
         let exe = Executable::new(code)?;
         for (m, expected) in [(0, 9), (7, 7)] {
-            let mut ram = Ram::default();
+            let mut env = Catch::default();
             let exit = exe
                 .start(&[Bits::from_u64(Width::B3, m)])?
-                .run(&mut ram, 10);
+                .run(&mut env, 10)?;
             if m == 0 {
-                assert_eq!(exit?, Exit::Return(vec![]));
+                assert_eq!(exit, Exit::Return(vec![]));
+                assert!(env.faults.is_empty());
             } else {
-                assert!(exit.is_err());
+                assert_eq!(exit, Exit::Trap(TrapReason::FpRoundingMode));
+                assert_eq!(env.faults, [(TrapReason::FpRoundingMode, 7)]);
             }
-            assert_eq!(ram.regs[&RegId(3)].low_u64(), expected);
+            assert_eq!(env.ram.regs[&RegId(3)].low_u64(), expected);
         }
     }
     Ok(())

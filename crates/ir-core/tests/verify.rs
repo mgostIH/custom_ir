@@ -1,6 +1,6 @@
 use ir_core::ast::{
-    Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand,
-    RegId, Term, Unary, ValueId, Width,
+    Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op,
+    Operand, RegId, Term, TrapReason, Unary, ValueId, Width,
 };
 use ir_core::verify::{result_widths, verify};
 
@@ -118,8 +118,8 @@ fn infer_every_operation_signature_without_declared_results() {
         (Op::WriteReg(reg, B32), &[B32], &[]),
         (Op::ReadMem(access), &[B1], &[b128]),
         (Op::WriteMem(access), &[B64, b128], &[]),
-        (Op::Trap(0), &[], &[]),
-        (Op::Barrier(0), &[], &[]),
+        (Op::Trap(TrapReason::Arch(0)), &[], &[]),
+        (Op::Barrier(BarrierReason::Arch(0)), &[], &[]),
         (Op::DeviceRead(3, B8), &[], &[B8]),
         (Op::DeviceWrite(3, B8), &[B8], &[]),
     ];
@@ -366,7 +366,10 @@ fn irreducible_cycles_and_backedges_to_entry_do_not_add_dominators() {
 #[test]
 fn reject_missing_or_unreachable_blocks_and_entry_parameters() {
     rejected(&function(vec![]), "missing entry block");
-    let mut f = function(vec![block(Term::TrapExit(7)), block(Term::TrapExit(8))]);
+    let mut f = function(vec![
+        block(Term::TrapExit(TrapReason::Arch(7))),
+        block(Term::TrapExit(TrapReason::Arch(8))),
+    ]);
     rejected(&f, "unreachable block bb1");
     f.blocks[0].term = Term::Jump(edge(2, vec![]));
     rejected(&f, "nonexistent block bb2");

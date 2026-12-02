@@ -1,10 +1,13 @@
 #![allow(clippy::unwrap_used)]
 
 use ir_core::{
-    ast::{Bits, FpFormat, FpInst, FpKind, FpPolicy, NanPolicy, Op, Tininess, Width},
+    ast::{Bits, FpFormat, FpInst, FpKind, FpPolicy, NanPolicy, Op, Tininess, TrapReason, Width},
     text::parse,
 };
-use ir_eval::{Event, Executable, Exit, MachineEnv, pure::eval_pure};
+use ir_eval::{
+    Event, Executable, Exit, MachineEnv,
+    pure::{PureError, eval_pure},
+};
 
 use FpKind::{Add, Div, Fma, Mul, Sqrt, Sub};
 
@@ -86,7 +89,7 @@ impl Harness {
         kind: FpKind,
         inputs: [u64; N],
         mode: u64,
-    ) -> Result<&[Bits], String> {
+    ) -> Result<&[Bits], PureError> {
         let inst = FpInst {
             kind,
             format: self.layout.format,
@@ -134,9 +137,14 @@ impl Harness {
         assert_eq!(flags.width(), BV5);
     }
 
-    fn fault<const N: usize>(&mut self, kind: FpKind, inputs: [u64; N], mode: u64, message: &str) {
-        let err = self.run(kind, inputs, mode).unwrap_err();
-        assert!(err.contains(message), "expected {message:?}, got {err:?}");
+    fn fault<const N: usize>(
+        &mut self,
+        kind: FpKind,
+        inputs: [u64; N],
+        mode: u64,
+        reason: TrapReason,
+    ) {
+        assert_eq!(self.run(kind, inputs, mode), Err(PureError::Trap(reason)));
         assert!(
             self.out.is_empty(),
             "a fault must not publish either result"
@@ -376,6 +384,14 @@ fn infinities_and_nan_payload_policies() {
         h.check(Add, [signaling, quiet], NEAREST, (quieted, INVALID));
         h.check(Sub, [one, quiet], NEAREST, (quiet, 0));
         h.check(Fma, [one, quiet, quieted], NEAREST, (quiet, 0));
+        h.policy.nan = NanPolicy::FirstNegative;
+        h.check(Add, [inf, sign | inf], NEAREST, (sign | canonical, INVALID));
+        h.check(Sqrt, [sign | one], NEAREST, (sign | canonical, INVALID));
+        h.check(Fma, [0, inf, one], NEAREST, (sign | canonical, INVALID));
+        h.check(Fma, [0, inf, quieted], NEAREST, (quieted, INVALID));
+        h.check(Add, [quiet, signaling], NEAREST, (quiet, INVALID));
+        h.check(Add, [signaling, quiet], NEAREST, (quieted, INVALID));
+        h.check(Sqrt, [quieted], NEAREST, (quieted, 0));
         h.policy.nan = NanPolicy::Canonical;
         h.check(Add, [quiet, signaling], NEAREST, (canonical, INVALID));
         h.check(Sqrt, [quiet], NEAREST, (canonical, 0));
@@ -406,8 +422,8 @@ fn daz_ftz_and_subnormal_trap_precedence() {
         h.check(Mul, [1, f.power_of_two(f.fraction)], NEAREST, (min, 0));
         h.policy.daz = true;
         h.policy.trap_subnormal = true;
-        h.fault(Mul, inputs, NEAREST, "subnormal input");
-        h.fault(Mul, subnormal_output, NEAREST, "subnormal output");
+        h.fault(Mul, inputs, NEAREST, TrapReason::FpSubnormal);
+        h.fault(Mul, subnormal_output, NEAREST, TrapReason::FpSubnormal);
         // Traps apply to nonzero subnormals, not to an inexact zero.
         h.check(
             Mul,
@@ -416,17 +432,22 @@ fn daz_ftz_and_subnormal_trap_precedence() {
             (sign, UNDERFLOW | INEXACT),
         );
         for mode in 4..=7 {
-            h.fault(Add, [one, one], mode, "rounding mode");
+            h.fault(Add, [one, one], mode, TrapReason::FpRoundingMode);
         }
     }
 }
 
 #[test]
 fn text_roundtrip_executes_both_results_and_fp_faults_are_terminal() -> Result<(), String> {
-    struct NoHost;
-    impl MachineEnv for NoHost {
+    #[derive(Default)]
+    struct Host(Vec<TrapReason>);
+    impl MachineEnv for Host {
         fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
-            panic!("unexpected host event during FP execution: {event:?}");
+            let Event::Trap(reason) = event else {
+                panic!("unexpected FP host event: {event:?}")
+            };
+            self.0.push(reason);
+            Ok(None)
         }
     }
 
@@ -454,7 +475,7 @@ fn text_roundtrip_executes_both_results_and_fp_faults_are_terminal() -> Result<(
     for (mode, expected) in [(NEAREST, one), (UP, one + 1)] {
         assert_eq!(
             exe.start(&args(one, one, half_ulp, mode))?
-                .run(&mut NoHost, 2)?,
+                .run(&mut Host::default(), 2)?,
             Exit::Return(vec![
                 Bits::from_u64(Width::B32, expected),
                 Bits::from_u64(BV5, INEXACT),
@@ -462,16 +483,18 @@ fn text_roundtrip_executes_both_results_and_fp_faults_are_terminal() -> Result<(
         );
     }
     for (inputs, fault) in [
-        (args(one, one, half_ulp, 4), "rounding mode"),
-        (args(1, one, 0, NEAREST), "subnormal input"),
+        (args(one, one, half_ulp, 4), TrapReason::FpRoundingMode),
+        (args(1, one, 0, NEAREST), TrapReason::FpSubnormal),
         (
             args(f.min_normal(), f.power_of_two(-1), 0, NEAREST),
-            "subnormal output",
+            TrapReason::FpSubnormal,
         ),
     ] {
         let mut machine = exe.start(&inputs)?;
-        let error = machine.run(&mut NoHost, 2).unwrap_err();
-        assert!(error.contains(fault), "expected {fault:?}, got {error:?}");
+        let mut host = Host::default();
+        assert_eq!(machine.run(&mut host, 2)?, Exit::Trap(fault));
+        assert!(machine.step(&mut host).is_err());
+        assert_eq!(host.0, [fault], "fault handler must run exactly once");
         assert!(machine.site().is_none(), "FP fault must stop execution");
     }
     Ok(())

@@ -5,8 +5,9 @@ use std::fmt::{self, Display, Formatter, Write};
 use std::str::FromStr;
 
 use crate::ast::{
-    Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst, FpKind,
-    FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, Unary, ValueId, Width,
+    Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst,
+    FpKind, FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, TrapReason,
+    Unary, ValueId, Width,
 };
 use crate::span::Span;
 
@@ -20,9 +21,13 @@ use crate::span::Span;
 /// Operation attributes are positional, for example `extract[8, bv16]`, `lane_map[bv8, add]`,
 /// `read_reg[4, bv32]`, and `read_mem[bv32, le, align=4]`.
 ///
+/// `trap` and `trap_exit` accept `unimplemented`, `fp_subnormal`, or `fp_rounding_mode`;
+/// `barrier` accepts `fence`. A decimal reason always denotes an architecture-specific code.
+///
 /// FP instructions end their attribute list with `ieee` or an explicit policy such as
-/// `daz=on, ftz=off, nan=canonical, tininess=before, trap_subnormal=on`. Conversion
-/// attributes are source first: `ftoi[f32, signed, bv16, ieee]`,
+/// `daz=on, ftz=off, nan=canonical, tininess=before, trap_subnormal=on`.
+/// `nan=first_negative` propagates the first NaN but defaults to a negative canonical NaN.
+/// Conversion attributes are source first: `ftoi[f32, signed, bv16, ieee]`,
 /// `itof[unsigned, bv64, f64, ieee]`, and `fconvert[f32, f64, ieee]`.
 /// The final operand is a `bv3` rounding mode, and the final result is `bv5` flags.
 pub fn parse(source: &str) -> Result<Function, String> {
@@ -307,6 +312,10 @@ impl<'a> Parser<'a> {
     }
 
     fn number<T: FromStr>(&mut self) -> Result<T, String> {
+        self.number_expected("an unsigned decimal integer")
+    }
+
+    fn number_expected<T: FromStr>(&mut self, expected: &str) -> Result<T, String> {
         let token = self.next();
         if decimal(token.text) {
             token
@@ -314,7 +323,31 @@ impl<'a> Parser<'a> {
                 .parse()
                 .map_err(|_| self.error(token, "integer is out of range"))
         } else {
-            Err(self.expected(token, "an unsigned decimal integer"))
+            Err(self.expected(token, expected))
+        }
+    }
+
+    fn trap_reason(&mut self) -> Result<TrapReason, String> {
+        let reason = match self.head.text {
+            "unimplemented" => TrapReason::Unimplemented,
+            "fp_subnormal" => TrapReason::FpSubnormal,
+            "fp_rounding_mode" => TrapReason::FpRoundingMode,
+            _ => {
+                return self
+                    .number_expected("a trap reason or architecture code")
+                    .map(TrapReason::Arch);
+            }
+        };
+        self.next();
+        Ok(reason)
+    }
+
+    fn barrier_reason(&mut self) -> Result<BarrierReason, String> {
+        if self.take("fence") {
+            Ok(BarrierReason::Fence)
+        } else {
+            self.number_expected("`fence` or an architecture code")
+                .map(BarrierReason::Arch)
         }
     }
 
@@ -466,8 +499,9 @@ impl<'a> Parser<'a> {
         let token = self.next();
         let nan = match token.text {
             "first" => NanPolicy::First,
+            "first_negative" => NanPolicy::FirstNegative,
             "canonical" => NanPolicy::Canonical,
-            _ => return Err(self.expected(token, "`first` or `canonical`")),
+            _ => return Err(self.expected(token, "`first`, `first_negative`, or `canonical`")),
         };
         self.expect(",")?;
         self.expect("tininess")?;
@@ -565,8 +599,8 @@ impl<'a> Parser<'a> {
             }
             "read_mem" => Op::ReadMem(self.brackets(Self::access)?),
             "write_mem" => Op::WriteMem(self.brackets(Self::access)?),
-            "trap" => Op::Trap(self.brackets(Self::number)?),
-            "barrier" => Op::Barrier(self.brackets(Self::number)?),
+            "trap" => Op::Trap(self.brackets(Self::trap_reason)?),
+            "barrier" => Op::Barrier(self.brackets(Self::barrier_reason)?),
             "device_read" | "device_write" => {
                 let (device, width) = self.brackets(Self::number_width)?;
                 if mnemonic.text == "device_read" {
@@ -674,7 +708,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "ret" => Term::Return(self.operands()?),
-            "trap_exit" => Term::TrapExit(self.brackets(Self::number)?),
+            "trap_exit" => Term::TrapExit(self.brackets(Self::trap_reason)?),
             _ => return Err(self.expected(mnemonic, "a terminator")),
         };
         self.statement_end()?;
@@ -827,10 +861,28 @@ fn binding(f: &mut Formatter<'_>, binding: &Binding) -> fmt::Result {
     write!(f, "%{}: {}", binding.id.0, binding.width)
 }
 
+// Keep Display for Bits decimal: the SMT exporter uses it inside `(_ bvN W)`.
+// This policy belongs to mnemonic IR, not to the underlying number.
+fn literal(f: &mut Formatter<'_>, bits: &Bits) -> fmt::Result {
+    let digits = usize::from(bits.width().bits().div_ceil(4));
+    if let Some(wide) = bits.as_biguint()
+        && wide.bits() > 8
+    {
+        write!(f, "0x{wide:0digits$x}")
+    } else if bits.low_u64() >= 256 {
+        write!(f, "0x{:0digits$x}", bits.low_u64())
+    } else {
+        write!(f, "{}", bits.low_u64())
+    }
+}
+
 fn operand(f: &mut Formatter<'_>, operand: &Operand) -> fmt::Result {
     match operand {
         Operand::Value(id) => write!(f, "%{}", id.0),
-        Operand::Imm(bits) => write!(f, "{bits}:{}", bits.width()),
+        Operand::Imm(bits) => {
+            literal(f, bits)?;
+            write!(f, ":{}", bits.width())
+        }
     }
 }
 
@@ -881,6 +933,7 @@ fn fp_policy(f: &mut Formatter<'_>, policy: FpPolicy) -> fmt::Result {
     let toggle = |enabled| if enabled { "on" } else { "off" };
     let nan = match policy.nan {
         NanPolicy::First => "first",
+        NanPolicy::FirstNegative => "first_negative",
         NanPolicy::Canonical => "canonical",
     };
     let tininess = match policy.tininess {
@@ -930,7 +983,8 @@ fn instruction(f: &mut Formatter<'_>, inst: &Inst) -> fmt::Result {
     }
     match &inst.op {
         Op::Const(bits) => {
-            write!(f, "const {bits}")?;
+            f.write_str("const ")?;
+            literal(f, bits)?;
             if !inst
                 .results
                 .first()
@@ -966,8 +1020,8 @@ fn instruction(f: &mut Formatter<'_>, inst: &Inst) -> fmt::Result {
             f.write_str("write_mem")?;
             access(f, attrs)?;
         }
-        Op::Trap(code) => write!(f, "trap[{code}]")?,
-        Op::Barrier(kind) => write!(f, "barrier[{kind}]")?,
+        Op::Trap(reason) => write!(f, "trap[{reason}]")?,
+        Op::Barrier(reason) => write!(f, "barrier[{reason}]")?,
         Op::DeviceRead(device, width) => write!(f, "device_read[{device}, {width}]")?,
         Op::DeviceWrite(device, width) => write!(f, "device_write[{device}, {width}]")?,
     }
@@ -1024,6 +1078,6 @@ fn term(f: &mut Formatter<'_>, term: &Term) -> fmt::Result {
             }
             list(f, values, operand)
         }
-        Term::TrapExit(code) => write!(f, "trap_exit[{code}]"),
+        Term::TrapExit(reason) => write!(f, "trap_exit[{reason}]"),
     }
 }

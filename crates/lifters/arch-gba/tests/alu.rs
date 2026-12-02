@@ -1,9 +1,9 @@
 mod common;
 
-use arch_gba::{ARM, C, N, T, THUMB, UNIMPLEMENTED, V, Z};
+use arch_gba::{ARM, C, N, T, THUMB, V, Z};
 use common::{run, state};
 use ir_core::{
-    ast::{Bits, ContextId, RegId, Width},
+    ast::{Bits, ContextId, RegId, TrapReason, Width},
     provenance::Address,
 };
 use ir_eval::{Exit, memory::Ram};
@@ -319,7 +319,7 @@ fn unmodeled_alu_forms_trap_without_changes() {
     for code in [arm_dp(13, true, 0, 15, 0), arm_dp(4, true, 0, 0, 0xf10)] {
         assert_eq!(
             run(&code, ARM, PC, &mut ram).expect("execute ARM trap"),
-            Exit::Trap(UNIMPLEMENTED)
+            Exit::Trap(TrapReason::Unimplemented)
         ); // MOVS PC,R0 or ADDS with Rs=PC
         assert_eq!(ram.regs[&RegId(15)].low_u64(), u64::from(PC));
         assert_eq!(ram.regs[&RegId(0)].low_u64(), 9);
@@ -329,7 +329,7 @@ fn unmodeled_alu_forms_trap_without_changes() {
         let pc = PC + 2;
         assert_eq!(
             run(&opcode.to_le_bytes(), THUMB, pc, &mut ram).expect("execute Thumb trap"),
-            Exit::Trap(UNIMPLEMENTED)
+            Exit::Trap(TrapReason::Unimplemented)
         );
         assert_eq!(ram.regs[&RegId(15)].low_u64(), u64::from(pc));
         assert_eq!(ram.regs[&RegId(0)].low_u64(), 9);

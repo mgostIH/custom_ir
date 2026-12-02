@@ -35,18 +35,19 @@ fn single_inst(op: Op, args: &[Width], results: &[Width]) -> Function {
 
 #[test]
 fn all_fp_signatures_roundtrip_for_both_formats_and_all_policies() {
+    let nan_policies = [
+        NanPolicy::First,
+        NanPolicy::FirstNegative,
+        NanPolicy::Canonical,
+    ];
     for (format, float) in [(FpFormat::F32, Width::B32), (FpFormat::F64, Width::B64)] {
-        for bits in 0..32 {
+        for (bits, nan) in (0..16).flat_map(|bits| nan_policies.map(|nan| (bits, nan))) {
             let policy = FpPolicy {
                 daz: bits & 1 != 0,
                 ftz: bits & 2 != 0,
                 trap_subnormal: bits & 4 != 0,
-                nan: if bits & 8 == 0 {
-                    NanPolicy::First
-                } else {
-                    NanPolicy::Canonical
-                },
-                tininess: if bits & 16 == 0 {
+                nan,
+                tininess: if bits & 8 == 0 {
                     Tininess::After
                 } else {
                     Tininess::Before
@@ -124,7 +125,7 @@ fn rejects_malformed_fp_attributes() {
         ("fadd[f32, daz=maybe]", "`on` or `off`"),
         (
             "fadd[f32, daz=on, ftz=off, nan=last]",
-            "`first` or `canonical`",
+            "`first`, `first_negative`, or `canonical`",
         ),
         (
             "fadd[f32, daz=on, ftz=off, nan=first, tininess=always]",

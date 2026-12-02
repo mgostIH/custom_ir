@@ -1,13 +1,47 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use ir_core::ast::{Binary, Bits, Op, Unary, Width};
+use ir_core::ast::{Binary, Bits, Op, TrapReason, Unary, Width};
 use num_bigint::BigUint;
 use num_traits::Zero;
 
+/// An architectural fault is distinct from a malformed request to the pure evaluator.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PureError {
+    Trap(TrapReason),
+    Invalid(String),
+}
+impl std::fmt::Display for PureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Trap(reason) => write!(f, "architectural trap: {reason}"),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+impl std::error::Error for PureError {}
+impl From<String> for PureError {
+    fn from(s: String) -> Self {
+        Self::Invalid(s)
+    }
+}
+impl From<&str> for PureError {
+    fn from(s: &str) -> Self {
+        Self::Invalid(s.into())
+    }
+}
+impl From<PureError> for String {
+    fn from(error: PureError) -> Self {
+        match error {
+            PureError::Invalid(s) => s,
+            e @ PureError::Trap(_) => e.to_string(),
+        }
+    }
+}
+
 /// Evaluates a verified pure instruction and appends its results in binding order.
 /// Operand widths must satisfy the verifier's rules. Architectural operations return an error.
-pub fn eval_pure(op: &Op, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), String> {
+pub fn eval_pure(op: &Op, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), PureError> {
     let result = match op {
         Op::Fp(i) => return crate::softfloat::evaluate(*i, args, out),
         Op::Const(value) => {

@@ -24,6 +24,11 @@ EXPECTED = {
     "host-state": unsat,
     "host-delayed-write": sat,
     "host-stale-read": sat,
+    "mem-normal": unsat,
+    "mem-precise": unsat,
+    "mem-missing-fault-snapshot": sat,
+    "call-suspension": unsat,
+    "call-clobber": sat,
 }
 
 

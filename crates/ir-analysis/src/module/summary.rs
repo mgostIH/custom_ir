@@ -1,0 +1,459 @@
+use super::components;
+use crate::{
+    Signature,
+    model::{AffineKind, Field, Graph, Node, Tag},
+    solve::Saturation,
+};
+use ir_core::ast::Width;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct Summary {
+    pub graph: Graph,
+    pub signature: Signature,
+}
+
+/// Eliminate body-local transit nodes. Field witnesses and affine edges are kept as
+/// constraints, not inferred sketches: replaying a sketch as an observation would
+/// conflate opposing variance, and replaying widened fields could unwind a cycle again.
+pub(super) fn project(
+    g: &Graph,
+    solved: &Saturation,
+    interface: &Signature,
+    limit: usize,
+) -> Result<Summary, String> {
+    // Machine call sites can only bind ABI registers. Explicit SSA parameters and
+    // returns are still exposed on Analysis::signatures for the original function.
+    let roots: BTreeSet<_> = interface
+        .inputs
+        .values()
+        .chain(interface.outputs.values())
+        .copied()
+        .collect();
+    let mut out = Graph::default();
+    if roots.is_empty() {
+        return Ok(Summary {
+            graph: out,
+            signature: Signature::default(),
+        });
+    }
+
+    let mut connected = vec![Vec::new(); g.count];
+    let mut reverse = vec![Vec::new(); g.count];
+    for (a, b) in solved
+        .subtypes
+        .iter()
+        .copied()
+        .chain(g.affines.iter().map(|a| (a.base, a.result)))
+    {
+        connected[a.0].push(b.0);
+        connected[b.0].push(a.0);
+        reverse[b.0].push(a.0);
+    }
+    for &(base, _, target) in &g.fields {
+        connected[base.0].push(target.0);
+        connected[target.0].push(base.0);
+    }
+    let reachable = reachable(&connected, roots.iter().map(|n| n.0));
+    let mut live = vec![false; g.count];
+    for &root in &roots {
+        live[root.0] = true;
+    }
+    for &(base, _, target) in &g.fields {
+        if reachable[base.0] {
+            live[base.0] = true;
+            live[target.0] = true;
+        }
+    }
+    let returns_to_interface = self::reachable(
+        &reverse,
+        live.iter()
+            .enumerate()
+            .filter_map(|(n, &yes)| yes.then_some(n)),
+    );
+    let affines: Vec<_> = g
+        .affines
+        .iter()
+        .copied()
+        .filter(|a| reachable[a.base.0] && returns_to_interface[a.result.0])
+        .collect();
+    for a in &affines {
+        live[a.base.0] = true;
+        live[a.result.0] = true;
+    }
+    let mut ports = vec![None; g.count];
+    for (n, &keep) in live.iter().enumerate() {
+        if keep {
+            ports[n] = Some(out.fresh());
+        }
+    }
+    for &(base, field, target) in &g.fields {
+        if let (Some(base), Some(target)) = (ports[base.0], ports[target.0]) {
+            out.fields.insert((base, field, target));
+        }
+    }
+    for (before, after) in [
+        (&solved.requires, &mut out.requires),
+        (&solved.produces, &mut out.produces),
+    ] {
+        for &(node, tag) in before {
+            if let Some(node) = ports[node.0] {
+                after.insert((node, tag));
+            }
+        }
+    }
+    for a in affines {
+        if let (Some(base), Some(result)) = (ports[a.base.0], ports[a.result.0]) {
+            out.affines
+                .insert(crate::model::Affine { base, result, ..a });
+        }
+    }
+    project_subtypes(g, &ports, &mut out, limit)?;
+    let pinned: Vec<_> = roots.iter().filter_map(|n| ports[n.0]).collect();
+    let colors = share_witnesses(&out, &pinned);
+    let map = |n: Node| {
+        ports[n.0]
+            .map(|p| colors[p.0])
+            .ok_or("missing interface port")
+    };
+    let signature = Signature {
+        inputs: interface
+            .inputs
+            .iter()
+            .map(|(&r, &n)| Ok((r, map(n)?)))
+            .collect::<Result<_, String>>()?,
+        outputs: interface
+            .outputs
+            .iter()
+            .map(|(&r, &n)| Ok((r, map(n)?)))
+            .collect::<Result<_, String>>()?,
+        ..Signature::default()
+    };
+    let graph = remap(out, &colors);
+    Ok(Summary { graph, signature })
+}
+
+fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Vec<bool> {
+    let mut seen = vec![false; edges.len()];
+    let mut pending = Vec::new();
+    for seed in seeds {
+        if !std::mem::replace(&mut seen[seed], true) {
+            pending.push(seed);
+        }
+    }
+    while let Some(node) = pending.pop() {
+        for &next in &edges[node] {
+            if !std::mem::replace(&mut seen[next], true) {
+                pending.push(next);
+            }
+        }
+    }
+    seen
+}
+
+/// Preserve directed transit, common subtypes for store/load interaction, and
+/// weak connectivity for shape inheritance, without keeping the original SSA graph.
+fn project_subtypes(
+    g: &Graph,
+    ports: &[Option<Node>],
+    out: &mut Graph,
+    limit: usize,
+) -> Result<(), String> {
+    let mut forward = vec![Vec::new(); g.count];
+    let mut weak = Disjoint::new(g.count);
+    for (a, b) in g.subtypes.iter().copied().chain(
+        g.affines
+            .iter()
+            .filter(|a| a.identity())
+            .map(|a| (a.base, a.result)),
+    ) {
+        forward[a.0].push(b.0);
+        weak.join(a.0, b.0);
+    }
+    let from_port = reachable(
+        &forward,
+        ports.iter().enumerate().filter_map(|(n, p)| p.map(|_| n)),
+    );
+    let mut walk = Walk {
+        graph: &forward,
+        ports,
+        seen: vec![usize::MAX; g.count],
+        stack: Vec::new(),
+    };
+    let mut lower_bounds = BTreeSet::new();
+    for (root, port) in ports.iter().copied().enumerate() {
+        if let Some(port) = port {
+            walk.next_ports(root, |next| out.flow(port, next));
+        } else if !from_port[root] && forward[root].len() > 1 {
+            let mut successors = BTreeSet::new();
+            walk.next_ports(root, |next| {
+                successors.insert(next);
+            });
+            if successors.len() > 1 && lower_bounds.insert(successors.clone()) {
+                let hub = fresh(out, limit)?;
+                for next in successors {
+                    out.flow(hub, next);
+                }
+            }
+        }
+    }
+
+    // A common supertype without observations has no variance of its own. Use
+    // one only when an original weak component would otherwise be disconnected.
+    let mut projected = Disjoint::new(out.count);
+    for &(a, b) in &out.subtypes {
+        projected.join(a.0, b.0);
+    }
+    let mut weak_ports: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+    for (old, port) in ports.iter().copied().enumerate() {
+        if let Some(port) = port {
+            weak_ports
+                .entry(weak.find(old))
+                .or_default()
+                .insert(projected.find(port.0), port);
+        }
+    }
+    for parts in weak_ports.into_values().filter(|parts| parts.len() > 1) {
+        let hub = fresh(out, limit)?;
+        for p in parts.into_values() {
+            out.flow(p, hub);
+        }
+    }
+    Ok(())
+}
+
+fn fresh(g: &mut Graph, limit: usize) -> Result<Node, String> {
+    if g.count >= limit {
+        return Err("type summary exceeds analysis node budget".into());
+    }
+    Ok(g.fresh())
+}
+
+struct Walk<'a> {
+    graph: &'a [Vec<usize>],
+    ports: &'a [Option<Node>],
+    seen: Vec<usize>,
+    stack: Vec<usize>,
+}
+
+impl Walk<'_> {
+    fn next_ports(&mut self, root: usize, mut visit: impl FnMut(Node)) {
+        self.stack.extend(&self.graph[root]);
+        self.seen[root] = root;
+        while let Some(n) = self.stack.pop() {
+            if std::mem::replace(&mut self.seen[n], root) != root {
+                if let Some(port) = self.ports[n] {
+                    visit(port);
+                } else {
+                    self.stack.extend(&self.graph[n]);
+                }
+            }
+        }
+    }
+}
+
+struct Disjoint {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl Disjoint {
+    fn new(count: usize) -> Self {
+        Self {
+            parent: (0..count).collect(),
+            size: vec![1; count],
+        }
+    }
+
+    fn find(&mut self, mut n: usize) -> usize {
+        while self.parent[n] != n {
+            self.parent[n] = self.parent[self.parent[n]];
+            n = self.parent[n];
+        }
+        n
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (mut a, mut b) = (self.find(a), self.find(b));
+        if a != b {
+            if self.size[a] < self.size[b] {
+                std::mem::swap(&mut a, &mut b);
+            }
+            self.parent[b] = a;
+            self.size[a] += self.size[b];
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Link {
+    Sub(bool),
+    Field(bool, Field),
+    Affine(bool, i64, Width, AffineKind),
+}
+
+/// Equivalent anonymous witnesses may be shared inside a scheme. Both directions of
+/// every relation and distinct interface colors matter: e.g. equally typed fields of
+/// disconnected arguments are not equivalent. Each separate instantiation is fresh.
+fn share_witnesses(g: &Graph, roots: &[Node]) -> Vec<Node> {
+    let mut relations = vec![Vec::new(); g.count];
+    let mut values = vec![Vec::new(); g.count];
+    let mut add_edge = |a: Node, b: Node, forward, backward| {
+        relations[a.0].push((forward, b));
+        relations[b.0].push((backward, a));
+    };
+    for &(a, b) in &g.subtypes {
+        add_edge(a, b, Link::Sub(true), Link::Sub(false));
+        values[a.0].push(b.0);
+    }
+    for &(base, field, target) in &g.fields {
+        add_edge(
+            base,
+            target,
+            Link::Field(true, field),
+            Link::Field(false, field),
+        );
+    }
+    for a in &g.affines {
+        add_edge(
+            a.base,
+            a.result,
+            Link::Affine(true, a.delta, a.width, a.kind),
+            Link::Affine(false, a.delta, a.width, a.kind),
+        );
+        values[a.base.0].push(a.result.0);
+    }
+    let mut pins = vec![None; g.count];
+    for &n in roots {
+        pins[n.0] = Some(n);
+    }
+    // Widening distinguishes entries and ranks in a cycle. Do not quotient its
+    // value states: keep the original affine cycle even when its labels coincide.
+    if !g.affines.is_empty() {
+        for cycle in components::callee_first(&values) {
+            if cycle.len() > 1 || values[cycle[0]].contains(&cycle[0]) {
+                for n in cycle {
+                    pins[n] = Some(Node(n));
+                }
+            }
+        }
+    }
+    let mut evidence = vec![Vec::<(bool, Tag)>::new(); g.count];
+    for (direction, facts) in [(true, &g.requires), (false, &g.produces)] {
+        for &(node, tag) in facts {
+            evidence[node.0].push((direction, tag));
+        }
+    }
+    let mut initial = BTreeMap::new();
+    let mut colors: Vec<_> = pins
+        .into_iter()
+        .zip(evidence)
+        .map(|key| {
+            let next = Node(initial.len());
+            *initial.entry(key).or_insert(next)
+        })
+        .collect();
+    let mut count = initial.len();
+    while count < g.count {
+        let mut refined = BTreeMap::new();
+        let next_colors: Vec<_> = relations
+            .iter()
+            .enumerate()
+            .map(|(node, links)| {
+                let links: BTreeSet<_> = links
+                    .iter()
+                    .map(|&(edge, to)| (edge, colors[to.0]))
+                    .collect();
+                let next = Node(refined.len());
+                *refined.entry((colors[node], links)).or_insert(next)
+            })
+            .collect();
+        colors = next_colors;
+        if count == refined.len() {
+            break;
+        }
+        count = refined.len();
+    }
+    colors
+}
+
+fn remap(g: Graph, v: &[Node]) -> Graph {
+    let mut out = Graph {
+        count: v.iter().map(|n| n.0 + 1).max().unwrap_or(0),
+        ..Graph::default()
+    };
+    for (a, b) in g.subtypes {
+        out.flow(v[a.0], v[b.0]);
+    }
+    out.fields
+        .extend(g.fields.into_iter().map(|(a, f, b)| (v[a.0], f, v[b.0])));
+    out.requires
+        .extend(g.requires.into_iter().map(|(a, t)| (v[a.0], t)));
+    out.produces
+        .extend(g.produces.into_iter().map(|(a, t)| (v[a.0], t)));
+    out.affines
+        .extend(g.affines.into_iter().map(|a| crate::model::Affine {
+            base: v[a.base.0],
+            result: v[a.result.0],
+            ..a
+        }));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::AccessKind, solve};
+    use ir_core::ast::RegId;
+
+    #[test]
+    fn projected_bounds_preserve_variance_without_using_shape_as_a_flow() -> Result<(), String> {
+        for common_subtype in [false, true] {
+            let mut raw = Graph::default();
+            let a = raw.fresh();
+            let b = raw.fresh();
+            let local = raw.fresh();
+            let transit = raw.fresh();
+            if common_subtype {
+                raw.flow(local, transit);
+                raw.flow(transit, a);
+                raw.flow(transit, b);
+            } else {
+                raw.flow(a, transit);
+                raw.flow(b, transit);
+                raw.flow(transit, local);
+            }
+            let interface = Signature {
+                outputs: BTreeMap::from([(RegId(0), a), (RegId(1), b)]),
+                ..Signature::default()
+            };
+            let Summary {
+                mut graph,
+                signature,
+            } = project(&raw, &solve::saturate(&raw)?, &interface, 20)?;
+            assert_eq!(graph.count, 3);
+            let a = signature.outputs[&RegId(0)];
+            let b = signature.outputs[&RegId(1)];
+            let stored = graph.fresh();
+            let loaded = graph.fresh();
+            let store = Field {
+                access: AccessKind::Store,
+                offset: 4,
+                width: Width::B32,
+            };
+            let load = Field {
+                access: AccessKind::Load,
+                ..store
+            };
+            graph.field(a, store, stored);
+            graph.field(b, load, loaded);
+            graph.produce(stored, Tag::Signed);
+            graph.require(loaded, Tag::Pointer);
+            let types = solve::solve(&graph)?;
+            assert!(types[a.0].fields.contains_key(&load));
+            assert!(types[b.0].fields.contains_key(&store));
+            assert_eq!(types[loaded.0].tags.contains(&Tag::Signed), common_subtype);
+            assert_eq!(types[stored.0].tags.contains(&Tag::Pointer), common_subtype);
+        }
+        Ok(())
+    }
+}

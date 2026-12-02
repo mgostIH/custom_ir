@@ -91,8 +91,48 @@ fn recovered_list_and_spill(context: ContextId, hex: &str) -> Result<(), String>
         }),
         "p->next is a pointer at offset 0 with its own signed byte at offset 4: {p:?}"
     );
+    assert!(
+        p.fields
+            .keys()
+            .filter(|f| f.width == Width::B8)
+            .all(|f| matches!(
+                f,
+                Field {
+                    offset: 4 | 5,
+                    access: AccessKind::Load,
+                    ..
+                }
+            )),
+        "p->next is only loaded as a word; no phantom byte field: {p:?}"
+    );
+    assert!(
+        loaded_field_types(types, p, 0, Width::B32).all(|next| {
+            next.fields
+                .keys()
+                .filter(|f| f.width == Width::B8)
+                .all(|f| {
+                    matches!(
+                        f,
+                        Field {
+                            offset: 4,
+                            access: AccessKind::Load,
+                            ..
+                        }
+                    )
+                })
+        }),
+        "p->next has only its real byte load"
+    );
 
     // GCC subtracts 8 from SP and uses [SP,#4] for the volatile local.
+    assert!(
+        analysis.frames[&entry]
+            .slots
+            .keys()
+            .all(|(_, width)| *width != Width::B8),
+        "word stack accesses must not infer byte slots: {:?}",
+        analysis.frames[&entry].slots
+    );
     let slot = &analysis.frames[&entry].slots[&(-4, Width::B32)];
     assert_eq!(slot.kind, SlotKind::Local);
     let [Site::Inst(load_block, load_index)] = slot.reads.as_slice() else {

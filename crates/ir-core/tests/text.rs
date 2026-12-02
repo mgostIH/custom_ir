@@ -1,12 +1,39 @@
 #![allow(clippy::unwrap_used)]
 
 use ir_core::ast::{
-    Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand,
-    RegId, Term, Unary, ValueId, Width,
+    Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op,
+    Operand, RegId, Term, TrapReason, Unary, ValueId, Width,
 };
 use ir_core::span::Span;
 use ir_core::text::parse;
 use proptest::prelude::*;
+
+#[test]
+fn named_reasons_do_not_claim_architecture_codes() {
+    use BarrierReason::{Arch as BarrierArch, Fence};
+    use TrapReason::{Arch, FpRoundingMode, FpSubnormal, Unimplemented};
+    for (trap, reason, barrier, barrier_reason) in [
+        ("unimplemented", Unimplemented, "fence", Fence),
+        ("fp_subnormal", FpSubnormal, "0", BarrierArch(0)),
+        ("fp_rounding_mode", FpRoundingMode, "1", BarrierArch(1)),
+        ("1", Arch(1), "fence", Fence),
+        ("2", Arch(2), "0", BarrierArch(0)),
+        ("3", Arch(3), "1", BarrierArch(1)),
+    ] {
+        let source = format!(
+            "fn @reasons() -> () {{\n  bb0:\n    trap[{trap}]\n    barrier[{barrier}]\n    trap_exit[{trap}]\n}}\n"
+        );
+        let function = parse(&source).unwrap();
+        assert_eq!(function.blocks[0].insts[0].op, Op::Trap(reason));
+        assert_eq!(function.blocks[0].insts[1].op, Op::Barrier(barrier_reason));
+        assert_eq!(function.blocks[0].term, Term::TrapExit(reason));
+        let printed = function.to_string();
+        assert!(printed.contains(&format!("trap[{trap}]")));
+        assert!(printed.contains(&format!("barrier[{barrier}]")));
+        assert!(printed.contains(&format!("trap_exit[{trap}]")));
+        assert_eq!(parse(&printed).unwrap(), function);
+    }
+}
 
 #[test]
 fn parses_named_loop_with_forward_targets_and_typed_immediates() {
@@ -39,6 +66,22 @@ fn @sum_loop(%n: bv32) -> bv32 {
     assert_eq!(no.block, BlockId(3));
     assert_eq!(function.blocks[2].insts[1].results[0].id, ValueId(0));
     assert_eq!(parse(&function.to_string()).unwrap(), function);
+}
+
+#[test]
+fn formats_addresses_and_wide_masks_without_truncating() {
+    let f = parse(
+        "fn @hex() -> (bv32, bv17, bv129, bv8) {
+       entry:
+           %0: bv32 = const 134217734
+           ret %0, 256:bv17, 0x100000000000000000000000000000001:bv129, 255:bv8
+    }",
+    )
+    .expect("parse literals");
+    let s = f.to_string();
+    assert!(s.contains("const 0x08000006"));
+    assert!(s.contains("0x00100:bv17, 0x100000000000000000000000000000001:bv129, 255:bv8"));
+    assert_eq!(parse(&s).expect("round-trip hexadecimal literals"), f);
 }
 
 #[test]
@@ -245,8 +288,8 @@ fn every_operation(name: String, width: Width, high: u64, low: u64, initial_id: 
     let reg = RegId(initial_id as u16);
     emit(Op::ReadReg(reg, width), &[width], vec![]);
     emit(Op::WriteReg(reg, width), &[], vec![lhs]);
-    emit(Op::Trap(initial_id), &[], vec![]);
-    emit(Op::Barrier(!initial_id), &[], vec![]);
+    emit(Op::Trap(TrapReason::Arch(initial_id)), &[], vec![]);
+    emit(Op::Barrier(BarrierReason::Arch(!initial_id)), &[], vec![]);
     emit(Op::DeviceRead(initial_id, width), &[width], vec![]);
     emit(Op::DeviceWrite(!initial_id, width), &[], vec![rhs]);
 
@@ -323,7 +366,7 @@ fn every_terminator(
                 ..block(Term::Return(vec![Operand::Value(result.id); result_count]))
             },
             block(Term::IndirectJump { context, target }),
-            block(Term::TrapExit(address as u32)),
+            block(Term::TrapExit(TrapReason::Arch(address as u32))),
         ],
     }
 }

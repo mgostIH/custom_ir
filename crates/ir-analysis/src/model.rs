@@ -25,11 +25,50 @@ pub struct Field {
     pub width: Width,
     pub access: AccessKind,
 }
+
+/// A directional address preimage, from a derived address back to its base.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct Affine {
+    pub base: Node,
+    pub result: Node,
+    pub delta: i64,
+    pub width: Width,
+    pub kind: AffineKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub enum AffineKind {
+    /// `result = base + delta` modulo the arithmetic width.
+    Exact,
+    /// A local aligned access may describe the unmasked logical address.
+    /// This is not an alias or a relation transferable through calls.
+    Alignment,
+}
+
+impl Affine {
+    /// Sign-extend a displacement from the address arithmetic width.
+    pub(crate) fn shift(self, offset: i64) -> i64 {
+        let bits = u32::from(self.width.bits());
+        let sum = offset.wrapping_add(self.delta);
+        if bits < 64 {
+            let extension = 64 - bits;
+            (sum << extension) >> extension
+        } else {
+            sum
+        }
+    }
+
+    pub(crate) fn identity(self) -> bool {
+        self.kind == AffineKind::Exact && self.shift(0) == 0
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub count: usize,
     pub subtypes: BTreeSet<(Node, Node)>,
     pub fields: BTreeSet<(Node, Field, Node)>,
+    pub affines: BTreeSet<Affine>,
     pub requires: BTreeSet<(Node, Tag)>,
     pub produces: BTreeSet<(Node, Tag)>,
 }
@@ -43,6 +82,9 @@ impl Graph {
         if sub != sup {
             self.subtypes.insert((sub, sup));
         }
+    }
+    pub fn affine(&mut self, affine: Affine) {
+        self.affines.insert(affine);
     }
     pub fn require(&mut self, node: Node, tag: Tag) {
         self.requires.insert((node, tag));

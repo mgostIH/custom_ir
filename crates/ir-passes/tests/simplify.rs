@@ -329,7 +329,7 @@ impl MachineEnv for Host {
         self.trace
             .push((format!("{e:?}"), self.ram.regs.get(&reg).cloned()));
         match e {
-            Event::Barrier(3) => {
+            Event::Barrier(BarrierReason::Arch(3)) => {
                 self.ram.regs.insert(reg, bits(Width::B8, 42));
                 Ok(None)
             }

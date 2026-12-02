@@ -2,6 +2,8 @@
 use crate::ast::{BlockId, ContextId, Pc};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// An address in one architecture's address space. Context IDs distinguish modes within it;
+/// they are not globally unique architecture IDs. Keep different address spaces in separate maps.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Address {
     pub context: ContextId,

@@ -4,7 +4,11 @@ use std::{
 };
 
 use arch_common::Lifted;
-use ir_core::{ast::*, provenance::Address, verify::verify};
+use ir_core::{
+    ast::*,
+    provenance::{Address, Provenance, Site},
+    verify::verify,
+};
 use ir_eval::pure::eval_pure;
 
 /// Link the windows reachable from `entry` by static control transfers.
@@ -23,16 +27,42 @@ pub fn link_with_origins(
     units: &BTreeMap<Address, Lifted>,
 ) -> Result<(Function, Vec<Address>), String> {
     let mut origins = Vec::new();
-    let function = link_impl(entry, units, |address, count| {
-        origins.extend(std::iter::repeat_n(address, count));
+    let function = link_impl(entry, units, |window, _| {
+        origins.extend(std::iter::repeat_n(window.address, window.blocks.len()));
     })?;
     Ok((function, origins))
+}
+
+/// Like [`link`], preserving the source bundle of each surviving instruction and terminator.
+/// A rewritten terminator retains its original bundle; unmapped sites remain unmapped.
+pub fn link_with_provenance(
+    entry: Address,
+    units: &BTreeMap<Address, Lifted>,
+) -> Result<(Function, Provenance), String> {
+    let mut provenance = Provenance::new();
+    let function = link_impl(entry, units, |window, start| {
+        let source = &window.unit.provenance;
+        for (index, &(local, _)) in window.blocks.iter().enumerate() {
+            let old = BlockId(local as u32);
+            let new = BlockId((start + index) as u32);
+            let len = window.unit.function.blocks[local].insts.len();
+            for (&site, bundle) in source.range(Site::Inst(old, 0)..Site::Inst(old, len)) {
+                if let Site::Inst(_, j) = site {
+                    provenance.insert(Site::Inst(new, j), bundle.clone());
+                }
+            }
+            if let Some(bundle) = source.get(&Site::Term(old)) {
+                provenance.insert(Site::Term(new), bundle.clone());
+            }
+        }
+    })?;
+    Ok((function, provenance))
 }
 
 fn link_impl(
     entry: Address,
     units: &BTreeMap<Address, Lifted>,
-    mut origin: impl FnMut(Address, usize),
+    mut record: impl FnMut(&PlannedWindow<'_>, usize),
 ) -> Result<Function, String> {
     let root = units
         .get(&entry)
@@ -52,7 +82,7 @@ fn link_impl(
     let mut return_types = None;
     let mut next_value = 0usize;
     while let Some(window) = linker.pending.pop_front() {
-        let source = &window.function;
+        let source = &window.unit.function;
         let start = function.blocks.len();
         let mut blocks = vec![BlockId(0); source.blocks.len()];
         let mut values = HashMap::new();
@@ -87,7 +117,7 @@ fn link_impl(
             function.params.clone_from(&source.params);
             function.params.iter_mut().for_each(relocate);
         }
-        origin(window.address, window.blocks.len());
+        record(&window, start);
         for (local, action) in window.blocks {
             let block = &source.blocks[local];
             let target = if let Action::Indirect(address) = action
@@ -156,7 +186,7 @@ impl<'a> Linker<'a> {
         if let Some(&block) = self.entries.get(&address) {
             return Ok(block);
         }
-        let window = PlannedWindow::new(address, &unit.function)
+        let window = PlannedWindow::new(address, unit)
             .map_err(|error| format!("window {address:?}: {error}"))?;
         let start = BlockId(u32::try_from(self.block_count).map_err(|_| "too many linked blocks")?);
         self.block_count = self
@@ -172,7 +202,7 @@ impl<'a> Linker<'a> {
 
 struct PlannedWindow<'a> {
     address: Address,
-    function: Cow<'a, Function>,
+    unit: &'a Lifted,
     blocks: Vec<(usize, Action)>,
 }
 
@@ -184,15 +214,24 @@ enum Action {
 }
 
 impl<'a> PlannedWindow<'a> {
-    fn new(address: Address, function: &'a Function) -> Result<Self, String> {
-        let (mut order, cyclic) = local_order(function)?;
-        let function = project_window(function, &mut order);
+    fn new(address: Address, unit: &'a Lifted) -> Result<Self, String> {
+        let (order, cyclic) = local_order(&unit.function)?;
+        let function = project_window(&unit.function, &order);
+        // The verifier's projection is numbered densely in RPO. Emission must still
+        // use original block IDs for both edge relocation and source sites.
+        let projected = matches!(function, Cow::Owned(_));
+        let ids = || {
+            order
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, local)| (local, if projected { index } else { local }))
+        };
         verify(&function)?;
-        let (executable, facts) = analyze(&function, &order, cyclic)?;
-        let blocks = order
-            .into_iter()
-            .filter(|&id| executable[id])
-            .map(|id| {
+        let (executable, facts) = analyze(&function, ids().map(|(_, id)| id), cyclic)?;
+        let blocks = ids()
+            .filter(|&(_, id)| executable[id])
+            .map(|(local, id)| {
                 let action = if let Term::BranchIf { cond, .. } = &function.blocks[id].term {
                     match read(&facts, cond) {
                         Fact::Constant(bits) => Action::Branch(bits.low_u64() != 0),
@@ -209,12 +248,12 @@ impl<'a> PlannedWindow<'a> {
                 } else {
                     Action::Keep
                 };
-                (id, action)
+                (local, action)
             })
             .collect();
         Ok(Self {
             address,
-            function,
+            unit,
             blocks,
         })
     }
@@ -252,7 +291,7 @@ fn local_order(function: &Function) -> Result<(Vec<usize>, bool), String> {
 
 // The verifier requires every block to be reachable. Discard structurally detached
 // fragments before verifying, without cloning a window that already meets that rule.
-fn project_window<'a>(function: &'a Function, order: &mut [usize]) -> Cow<'a, Function> {
+fn project_window<'a>(function: &'a Function, order: &[usize]) -> Cow<'a, Function> {
     if function.blocks.len() == order.len() {
         return Cow::Borrowed(function);
     }
@@ -261,14 +300,12 @@ fn project_window<'a>(function: &'a Function, order: &mut [usize]) -> Cow<'a, Fu
         ids[old] = BlockId(new as u32);
     }
     let blocks = order
-        .iter_mut()
-        .enumerate()
-        .map(|(new, old)| {
-            let mut block = function.blocks[*old].clone();
+        .iter()
+        .map(|&old| {
+            let mut block = function.blocks[old].clone();
             for edge in block.term.edges_mut() {
                 edge.block = ids[edge.block.0 as usize];
             }
-            *old = new;
             block
         })
         .collect();
@@ -315,7 +352,7 @@ fn merge_operand(facts: &mut Facts, id: ValueId, arg: &Operand) -> bool {
 
 fn analyze(
     function: &Function,
-    order: &[usize],
+    order: impl Iterator<Item = usize> + Clone,
     cyclic: bool,
 ) -> Result<(Vec<bool>, Facts), String> {
     let mut facts = Facts::new();
@@ -327,7 +364,7 @@ fn analyze(
     let mut scratch = Vec::new();
     loop {
         let mut changed = false;
-        for &id in order {
+        for id in order.clone() {
             if !executable[id] {
                 continue;
             }

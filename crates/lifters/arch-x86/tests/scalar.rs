@@ -113,8 +113,14 @@ fn invalid_faulting_and_unsupported_instructions_are_distinct() -> Result<(), St
     }
     set(&mut b, RegId(0), 0x7fff_ffff_fffe);
     assert_eq!(run(&[0x8b, 0x00], &mut b)?, Exit::Trap(GP));
-    assert_eq!(run(&[0x0f, 0x05], &mut b)?, Exit::Trap(UNIMPLEMENTED)); // SYSCALL
-    assert_eq!(run(&[0x64, 0x8b, 0x00], &mut b)?, Exit::Trap(UNIMPLEMENTED)); // FS-based load
+    assert_eq!(
+        run(&[0x0f, 0x05], &mut b)?,
+        Exit::Trap(TrapReason::Unimplemented)
+    ); // SYSCALL
+    assert_eq!(
+        run(&[0x64, 0x8b, 0x00], &mut b)?,
+        Exit::Trap(TrapReason::Unimplemented)
+    ); // FS-based load
     let unit = code(&[0x48, 0x01, 0xc8, 0xff])?;
     assert_eq!(unit.len, 3);
     for bundle in unit.provenance.values() {

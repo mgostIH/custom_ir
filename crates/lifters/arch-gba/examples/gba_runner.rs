@@ -3,12 +3,13 @@
 //! Request: stop budget NZCV/T R0..R15 code-base code RAM-base RAM (hex).
 //! Reply: OK/ERR NZCV/T R0..R15 RAM accesses [error]; one line in either direction.
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB, cpu::RegisterFile};
+use arch_gba::{ARM, Gba, THUMB, bus::GbaBus, cpu::RegisterFile};
 use ir_core::{
     ast::{Bits, RegId, Width},
     provenance::Address,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
+use ir_passes::{MemoryContract, canonicalize_with_contract, optimize_with_contract};
 use std::io::{self, BufRead, Write};
 
 const T_BIT: u32 = 1 << 5;
@@ -29,7 +30,7 @@ struct Env {
     accesses: Vec<(char, u64, u16, u64)>,
 }
 
-impl MachineEnv for Env {
+impl MachineEnv for &mut Env {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         let in_code = |address: u64| {
             address
@@ -84,6 +85,8 @@ impl Env {
     }
 
     fn replay(&mut self, stop: u64, budget: u32, pipeline: Pipeline) -> Result<(), String> {
+        // Error replies include the architectural state at the faulting memory access.
+        let contract = MemoryContract::PreciseFaults;
         let mut functions = std::collections::BTreeMap::new();
         for step in 0..=budget {
             let address = self.address();
@@ -117,13 +120,18 @@ impl Env {
                         .function;
                     e.insert(match pipeline {
                         Pipeline::L0 => f,
-                        Pipeline::L1 => ir_passes::canonicalize(&f).map_err(failed_at)?,
-                        Pipeline::Egglog => ir_passes::optimize(&f).map_err(failed_at)?,
+                        Pipeline::L1 => {
+                            canonicalize_with_contract(&f, contract).map_err(failed_at)?
+                        }
+                        Pipeline::Egglog => {
+                            optimize_with_contract(&f, contract).map_err(failed_at)?
+                        }
                     })
                 }
             };
             let machine = Executable::new(function).and_then(|code| code.start(&[]));
-            let exit = machine.and_then(|mut machine| machine.run(self, 1024));
+            let mut bus = GbaBus { inner: &mut *self };
+            let exit = machine.and_then(|mut machine| machine.run(&mut bus, 1024));
             match exit.map_err(failed_at)? {
                 Exit::IndirectJump(next) if next == self.address() => {}
                 exit

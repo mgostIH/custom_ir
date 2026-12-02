@@ -1,117 +1,68 @@
 use crate::{
     Analysis, CallInfo, Signature,
-    extract::{Local, extract, interfaces},
+    extract::{destination, extract, interfaces},
     frame,
-    model::{Graph, Node},
+    model::{Affine, Graph, Node},
     solve,
 };
 use arch_common::Abi;
-use ir_core::{
-    ast::{BlockId, Function, Width},
-    provenance::Address,
-    verify::verify,
-};
-use std::collections::{BTreeMap, btree_map::Iter};
+use ir_core::{ast::Function, provenance::Address, verify::verify};
+use std::collections::BTreeMap;
 
-mod projections;
-
-type AddressStep = (Node, (Node, i64, Width));
+mod components;
+mod summary;
 
 fn rebase(n: Node, offset: usize) -> Node {
     Node(n.0 + offset)
 }
-fn signature(s: &Signature, o: usize) -> Signature {
+
+fn remap_signature(s: &Signature, map: impl Fn(Node) -> Node) -> Signature {
     Signature {
-        inputs: s.inputs.iter().map(|(&r, &v)| (r, rebase(v, o))).collect(),
-        outputs: s.outputs.iter().map(|(&r, &v)| (r, rebase(v, o))).collect(),
-        params: s.params.iter().map(|&v| rebase(v, o)).collect(),
-        returns: s.returns.iter().map(|&v| rebase(v, o)).collect(),
+        inputs: s.inputs.iter().map(|(&r, &v)| (r, map(v))).collect(),
+        outputs: s.outputs.iter().map(|(&r, &v)| (r, map(v))).collect(),
+        params: s.params.iter().copied().map(&map).collect(),
+        returns: s.returns.iter().copied().map(&map).collect(),
     }
 }
-fn instantiate(
-    g: &mut Graph,
-    origins: &mut Vec<AddressStep>,
-    scheme: &Local,
-    limit: usize,
-) -> Result<usize, String> {
-    let local = &scheme.graph;
+
+fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> {
     let offset = g.count;
     g.count = offset
-        .checked_add(local.count)
-        .filter(|n| *n <= limit)
-        .ok_or("type scheme instantiation exceeds analysis node budget")?;
+        .checked_add(source.count)
+        .filter(|&n| n <= limit)
+        .ok_or("type constraints exceed analysis node budget")?;
     let v = |n| rebase(n, offset);
     g.subtypes
-        .extend(local.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
+        .extend(source.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
     g.fields
-        .extend(local.fields.iter().map(|&(a, e, b)| (v(a), e, v(b))));
+        .extend(source.fields.iter().map(|&(a, f, b)| (v(a), f, v(b))));
     g.requires
-        .extend(local.requires.iter().map(|&(a, t)| (v(a), t)));
+        .extend(source.requires.iter().map(|&(a, t)| (v(a), t)));
     g.produces
-        .extend(local.produces.iter().map(|&(a, t)| (v(a), t)));
-    origins.extend(
-        scheme
-            .origins
-            .iter()
-            .map(|(&n, &(base, delta, width))| (v(n), (v(base), delta, width))),
-    );
+        .extend(source.produces.iter().map(|&(a, t)| (v(a), t)));
+    g.affines.extend(source.affines.iter().map(|a| Affine {
+        base: v(a.base),
+        result: v(a.result),
+        ..*a
+    }));
     Ok(offset)
 }
-struct Instance<'a> {
-    addr: Address,
-    base: usize,
-    calls: Iter<'a, BlockId, CallInfo>,
-}
-/// Expand generics independently between call sites, keeping recursive calls within an active
-/// instance monomorphic. The explicit work stack admits deep call graphs without Rust recursion.
-fn expand(
-    root: Address,
-    base: usize,
-    schemes: &BTreeMap<Address, Local>,
-    g: &mut Graph,
-    origins: &mut Vec<AddressStep>,
-    limit: usize,
-) -> Result<(), String> {
-    let new = |addr, base| Instance {
-        addr,
-        base,
-        calls: schemes[&addr].calls.iter(),
-    };
-    let mut stack = vec![new(root, base)];
-    let mut active = BTreeMap::from([(root, base)]);
-    while let Some(frame) = stack.last_mut() {
-        let Some((_, site)) = frame.calls.next() else {
-            active.remove(&frame.addr);
-            stack.pop();
-            continue;
-        };
-        let Some(target) = site.target else { continue };
-        let Some(callee) = schemes.get(&target) else {
-            continue;
-        };
-        let fresh = !active.contains_key(&target);
-        let location = if fresh {
-            instantiate(g, origins, callee, limit)?
-        } else {
-            active[&target]
-        };
-        for (&r, &actual) in &site.signature.inputs {
-            if let Some(&formal) = callee.signature.inputs.get(&r) {
-                g.flow(rebase(actual, frame.base), rebase(formal, location));
-            }
-        }
-        for (&r, &ret) in &callee.signature.outputs {
-            if let Some(&receiver) = site.signature.outputs.get(&r) {
-                g.flow(rebase(ret, location), rebase(receiver, frame.base));
-            }
-        }
-        if fresh {
-            active.insert(target, location);
-            stack.push(new(target, location));
+
+fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
+    // Machine calls pass registers. IR parameters/results remain separate: a Call has
+    // neither explicit argument operands nor SSA result bindings.
+    for (&r, &actual) in &site.inputs {
+        if let Some(&formal) = callee.inputs.get(&r) {
+            g.flow(actual, rebase(formal, offset));
         }
     }
-    Ok(())
+    for (&r, &formal) in &callee.outputs {
+        if let Some(&receiver) = site.outputs.get(&r) {
+            g.flow(rebase(formal, offset), receiver);
+        }
+    }
 }
+
 pub(super) fn analyze(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
@@ -120,44 +71,142 @@ pub(super) fn analyze(
     for (a, f) in fs {
         verify(f).map_err(|e| format!("{a:?}: {e}"))?;
     }
-    let known = interfaces(fs, abi);
-    let mut frames = BTreeMap::new();
-    let mut schemes = BTreeMap::new();
-    for (&a, f) in fs {
-        let frame = frame::recover(f, abi)?;
-        schemes.insert(a, extract(a, f, abi, &known, &frame));
-        frames.insert(a, frame);
-    }
-    let mut constraints = Graph::default();
-    let mut origins = Vec::new();
-    let mut values = BTreeMap::new();
-    let mut signatures = BTreeMap::new();
-    let mut calls = BTreeMap::new();
-    for (&addr, s) in &schemes {
-        let o = instantiate(&mut constraints, &mut origins, s, limit)?;
-        signatures.insert(addr, signature(&s.signature, o));
-        for (&id, &n) in &s.values {
-            values.insert((addr, id), rebase(n, o));
+    let addresses: Vec<_> = fs.keys().copied().collect();
+    let index: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
+    let edges: Vec<Vec<_>> = fs
+        .values()
+        .map(|f| {
+            f.blocks
+                .iter()
+                .filter_map(|b| index.get(&destination(&b.term)?).copied())
+                .collect()
+        })
+        .collect();
+    let components = components::callee_first(&edges);
+    let known = interfaces(
+        fs,
+        abi,
+        components
+            .iter()
+            .map(|members| members.iter().map(|&i| addresses[i])),
+    );
+    let mut component = vec![0; addresses.len()];
+    for (id, members) in components.iter().enumerate() {
+        for &i in members {
+            component[i] = id;
         }
-        for (&id, site) in &s.calls {
-            calls.insert(
-                (addr, id),
-                CallInfo {
-                    target: site.target,
-                    signature: signature(&site.signature, o),
-                },
+    }
+    let mut uses = vec![0; addresses.len()];
+    for (i, callees) in edges.iter().enumerate() {
+        for &j in callees {
+            if component[i] != component[j] {
+                uses[j] += 1;
+            }
+        }
+    }
+    let mut summaries: Vec<Option<summary::Summary>> = (0..addresses.len()).map(|_| None).collect();
+    let mut result = Analysis {
+        types: Vec::new(),
+        values: BTreeMap::new(),
+        signatures: BTreeMap::new(),
+        frames: BTreeMap::new(),
+        calls: BTreeMap::new(),
+        constraints: Graph::default(),
+    };
+    let mut local_offsets = vec![0; addresses.len()];
+    let mut local_positions = vec![0; addresses.len()];
+    for (id, members) in components.into_iter().enumerate() {
+        let mut region = Graph::default();
+        let mut locals = Vec::with_capacity(members.len());
+        let base = result.constraints.count;
+        let remaining = limit - base;
+        for &i in &members {
+            let addr = addresses[i];
+            let frame = frame::recover(&fs[&addr], abi)?;
+            let local = extract(addr, &fs[&addr], abi, &known, &frame);
+            let offset = if region.count == 0 {
+                if local.graph.count > remaining {
+                    return Err("type constraints exceed analysis node budget".into());
+                }
+                region = local.graph;
+                0
+            } else {
+                append(&mut region, &local.graph, remaining)?
+            };
+            local_offsets[i] = offset;
+            local_positions[i] = locals.len();
+            result.frames.insert(addr, frame);
+            result.signatures.insert(
+                addr,
+                remap_signature(&local.signature, |n| rebase(n, base + offset)),
             );
+            for (value, node) in local.values {
+                result
+                    .values
+                    .insert((addr, value), rebase(node, base + offset));
+            }
+            locals.push((local.signature, local.calls));
         }
-        expand(addr, o, &schemes, &mut constraints, &mut origins, limit)?;
+        for (&i, (_, calls)) in members.iter().zip(&locals) {
+            let addr = addresses[i];
+            let offset = local_offsets[i];
+            for (&block, call) in calls {
+                let site = remap_signature(&call.signature, |n| rebase(n, offset));
+                if let Some(&j) = call.target.as_ref().and_then(|a| index.get(a)) {
+                    if component[j] == id {
+                        connect(
+                            &mut region,
+                            &site,
+                            &locals[local_positions[j]].0,
+                            local_offsets[j],
+                        );
+                    } else {
+                        let scheme = summaries[j].as_ref().ok_or("missing callee summary")?;
+                        let fresh = append(&mut region, &scheme.graph, remaining)?;
+                        connect(&mut region, &site, &scheme.signature, fresh);
+                        uses[j] -= 1;
+                        if uses[j] == 0 {
+                            summaries[j] = None;
+                        }
+                    }
+                }
+                result.calls.insert(
+                    (addr, block),
+                    CallInfo {
+                        target: call.target,
+                        signature: remap_signature(&site, |n| rebase(n, base)),
+                    },
+                );
+            }
+        }
+        let mut types = if members.iter().any(|&i| uses[i] != 0) {
+            let solved = solve::saturate(&region)?;
+            for (&i, (signature, _)) in members.iter().zip(&locals) {
+                if uses[i] != 0 {
+                    let interface = remap_signature(signature, |n| rebase(n, local_offsets[i]));
+                    summaries[i] = Some(summary::project(&region, &solved, &interface, limit)?);
+                }
+            }
+            solved.types
+        } else {
+            solve::solve(&region)?
+        };
+        if base != 0 {
+            for ty in &mut types {
+                for witnesses in ty.fields.values_mut() {
+                    *witnesses = std::mem::take(witnesses)
+                        .into_iter()
+                        .map(|n| rebase(n, base))
+                        .collect();
+                }
+            }
+        }
+        if base == 0 {
+            result.constraints = region;
+        } else {
+            append(&mut result.constraints, &region, limit)?;
+        }
+        result.types.append(&mut types);
     }
-    projections::project(&mut constraints, origins)?;
-    let types = solve::solve(&constraints)?;
-    Ok(Analysis {
-        types,
-        values,
-        signatures,
-        frames,
-        calls,
-        constraints,
-    })
+    Ok(result)
 }

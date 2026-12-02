@@ -1,5 +1,5 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{C, Gba, N, T, THUMB, V, Z};
+use arch_gba::{C, Gba, N, T, THUMB, V, Z, bus::GbaBus};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 
@@ -41,5 +41,5 @@ pub fn run(code: &[u8], ctx: ContextId, pc: u32, ram: &mut Ram) -> Result<Exit, 
     })?;
     Executable::new(&lifted.function)?
         .start(&[])?
-        .run(&mut Bus(ram), 4096)
+        .run(&mut GbaBus { inner: Bus(ram) }, 4096)
 }

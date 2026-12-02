@@ -55,7 +55,6 @@ fn main() -> Result<(), String> {
         pc: pc.into(),
     };
     let mut units = BTreeMap::new();
-    let mut calls = BTreeMap::new();
     for i in (0..bytes.len()).step_by(if ctx == ARM { 4 } else { 2 }) {
         let address = Address {
             pc: entry.pc + i as u64,
@@ -65,12 +64,9 @@ fn main() -> Result<(), String> {
             address,
             bytes: &bytes[i..],
         })?;
-        if let Some(call) = Gba::direct_call(&unit) {
-            calls.insert(address, call);
-        }
         units.insert(address, unit);
     }
-    let f = link_calls(entry, units, &calls, &AAPCS)?;
+    let f = link_calls(entry, units, &AAPCS)?;
     let result = analyze(&BTreeMap::from([(entry, f)]), &AAPCS)?;
     let sig = &result.signatures[&entry];
     println!(

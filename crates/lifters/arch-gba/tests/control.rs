@@ -110,6 +110,10 @@ fn branch_link_replays_bundled_or_separate_halves() -> Result<(), String> {
             bytes: &bytes,
         })?;
         assert_eq!(lifted.len, 4);
+        let call = lifted.direct_call.ok_or("missing fused Thumb BL")?;
+        assert_eq!(call.block, BlockId(0));
+        assert_eq!(call.target, at(THUMB, (pc + 4).wrapping_add_signed(delta)));
+        assert_eq!(call.resume, at(THUMB, pc + 4));
         let bundle = &lifted.provenance[&Site::Term(BlockId(0))];
         assert_eq!(bundle.len(), 2);
         for (i, src) in bundle.iter().enumerate() {
@@ -142,6 +146,10 @@ fn branch_link_replays_bundled_or_separate_halves() -> Result<(), String> {
         address: at(ARM, pc),
         bytes: &bl,
     })?;
+    let call = lifted.direct_call.ok_or("missing ARM BL")?;
+    assert_eq!(call.block, BlockId(0));
+    assert_eq!(call.target, at(ARM, pc));
+    assert_eq!(call.resume, at(ARM, pc + 4));
     for src in lifted.provenance.values() {
         assert_eq!(src.len(), 1);
         assert_eq!(src[0].address, at(ARM, pc));
@@ -149,6 +157,30 @@ fn branch_link_replays_bundled_or_separate_halves() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn conditional_arm_bl_leaves_lr_untouched_when_skipped() -> Result<(), String> {
+    let pc = 0x0800_0100;
+    let bytes = 0x0b00_0002u32.to_le_bytes(); // bleq pc + 16
+    let saved_lr = 0x1234;
+    for z in [false, true] {
+        let mut ram = state();
+        ram.regs.insert(Z, Bits::from_u64(Width::B1, z.into()));
+        ram.regs.insert(LR, Bits::from_u64(Width::B32, saved_lr));
+        let (target, link) = if z {
+            (pc + 16, u64::from(pc + 4))
+        } else {
+            (pc + 4, saved_lr)
+        };
+        assert_eq!(
+            run(&bytes, ARM, pc, &mut ram)?,
+            Exit::IndirectJump(at(ARM, target))
+        );
+        assert_eq!(ram.regs[&LR].low_u64(), link);
+    }
+    Ok(())
+}
+
 #[test]
 fn privileged_and_coprocessor_traps_are_predicated() -> Result<(), String> {
     for code in [
@@ -161,7 +193,7 @@ fn privileged_and_coprocessor_traps_are_predicated() -> Result<(), String> {
         let mut ram = state();
         assert_eq!(
             run(&code.to_le_bytes(), ARM, 0x4000, &mut ram)?,
-            Exit::Trap(UNIMPLEMENTED)
+            Exit::Trap(TrapReason::Unimplemented)
         );
         let eq = code & 0x0fff_ffff;
         assert_eq!(
@@ -173,7 +205,7 @@ fn privileged_and_coprocessor_traps_are_predicated() -> Result<(), String> {
     for code in [0xdf42u16, 0xde00] {
         assert_eq!(
             run(&code.to_le_bytes(), THUMB, 0x4000, &mut ram)?,
-            Exit::Trap(UNIMPLEMENTED)
+            Exit::Trap(TrapReason::Unimplemented)
         );
     }
     Ok(())

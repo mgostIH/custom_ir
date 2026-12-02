@@ -1,4 +1,4 @@
-use crate::{ARM, N, THUMB, UNIMPLEMENTED, Z};
+use crate::{ARM, N, THUMB, Z};
 use ir_core::ast::*;
 use unarm::Reg;
 
@@ -63,6 +63,9 @@ impl Builder {
             body: BlockId(0),
             params: vec![],
         }
+    }
+    pub(crate) fn current_block(&self) -> BlockId {
+        self.here
     }
     fn binding(&mut self, width: Width) -> Binding {
         let id = ValueId(self.next_id);
@@ -251,8 +254,8 @@ impl Builder {
                 self.blocks.truncate(self.body.0 as usize + 1);
                 self.params.clear();
                 self.insts.clear();
-                self.effect(Op::Trap(UNIMPLEMENTED), &[]);
-                self.end(Term::TrapExit(UNIMPLEMENTED));
+                self.effect(Op::Trap(TrapReason::Unimplemented), &[]);
+                self.end(Term::TrapExit(TrapReason::Unimplemented));
                 return;
             }
         };

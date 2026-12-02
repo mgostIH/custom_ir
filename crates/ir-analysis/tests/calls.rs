@@ -8,19 +8,15 @@ fn at(pc: u64) -> Address {
 }
 fn linked(pc: u64, words: &[u32]) -> Result<Function, String> {
     let mut units = BTreeMap::new();
-    let mut calls = BTreeMap::new();
     for (n, &word) in words.iter().enumerate() {
         let address = at(pc + n as u64 * 4);
         let unit = Gba.lift(Window {
             address,
             bytes: &word.to_le_bytes(),
         })?;
-        if let Some(call) = Gba::direct_call(&unit) {
-            calls.insert(address, call);
-        }
         units.insert(address, unit);
     }
-    link_calls(at(pc), units, &calls, &AAPCS)
+    link_calls(at(pc), units, &AAPCS)
 }
 #[test]
 fn different_callers_can_instantiate_one_register_identity_differently() -> Result<(), String> {
@@ -78,13 +74,61 @@ fn thumb_bundle_reports_call_but_standalone_suffix_does_not() -> Result<(), Stri
         address,
         bytes: &bytes,
     })?;
-    let call = Gba::direct_call(&pair).ok_or("missing Thumb BL")?;
+    let call = pair.direct_call.ok_or("missing Thumb BL")?;
+    assert_eq!(call.block, BlockId(0));
     assert_eq!(call.target, Address { pc: 2, ..address });
     assert_eq!(call.resume, call.target);
+    let view = link_calls(address, BTreeMap::from([(address, pair)]), &AAPCS)?;
+    assert!(matches!(&view.blocks[0].term, Term::Call { .. }));
+    let head = Gba.lift(Window {
+        address,
+        bytes: &bytes[..2],
+    })?;
+    assert!(head.direct_call.is_none());
     let tail = Gba.lift(Window {
         address: Address { pc: 0, ..address },
         bytes: &bytes[2..],
     })?;
-    assert!(Gba::direct_call(&tail).is_none());
+    assert!(tail.direct_call.is_none());
+    Ok(())
+}
+
+#[test]
+fn conditional_arm_bl_is_only_a_call_on_the_taken_path() -> Result<(), String> {
+    let address = at(0x1000);
+    let unit = Gba.lift(Window {
+        address,
+        bytes: &0x0b00_0002u32.to_le_bytes(), // bleq 0x1010
+    })?;
+    let call = unit.direct_call.ok_or("missing conditional ARM BL")?;
+    let Term::BranchIf { yes, no, .. } = &unit.function.blocks[0].term else {
+        return Err("missing ARM predicate".into());
+    };
+    assert_eq!(call.block, yes.block);
+    assert_ne!(call.block, no.block);
+    assert_eq!(call.target, at(0x1010));
+    assert_eq!(call.resume, at(0x1004));
+
+    let view = link_calls(address, BTreeMap::from([(address, unit)]), &AAPCS)?;
+    let Term::BranchIf { yes, no, .. } = &view.blocks[0].term else {
+        return Err("analysis lost the ARM predicate".into());
+    };
+    let word = |n| Operand::Imm(Bits::from_u64(Width::B32, n));
+    let fallthrough = Term::IndirectJump {
+        context: word(ARM.0.into()),
+        target: word(call.resume.pc),
+    };
+    assert_eq!(view.blocks[no.block.0 as usize].term, fallthrough);
+    let Term::Call {
+        context,
+        target,
+        continuation,
+    } = &view.blocks[yes.block.0 as usize].term
+    else {
+        return Err("taken ARM branch is not a call".into());
+    };
+    assert_eq!(*context, word(ARM.0.into()));
+    assert_eq!(*target, word(call.target.pc));
+    assert_eq!(view.blocks[continuation.block.0 as usize].term, fallthrough);
     Ok(())
 }

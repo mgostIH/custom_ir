@@ -9,7 +9,8 @@ mod scalar;
 mod simd;
 
 pub struct X86;
-pub const LONG: ContextId = ContextId(2);
+/// Contexts are local to the selected architecture and address space.
+pub const LONG: ContextId = ContextId(0);
 pub const RIP: RegId = RegId(16);
 pub const CF: RegId = RegId(17);
 pub const PF: RegId = RegId(18);
@@ -18,12 +19,11 @@ pub const ZF: RegId = RegId(20);
 pub const SF: RegId = RegId(21);
 pub const OF: RegId = RegId(22);
 pub const MXCSR: RegId = RegId(23);
-pub const UNIMPLEMENTED: u32 = 1;
-pub const GP: u32 = 2;
+pub const GP: TrapReason = TrapReason::Arch(2);
 pub const fn canonical(address: u64) -> bool {
     ((address << 16) as i64 >> 16) as u64 == address
 }
-pub const SS: u32 = 3;
+pub const SS: TrapReason = TrapReason::Arch(3);
 
 /// Integer/pointer SysV AMD64 register convention; floating-point argument classification
 /// requires source-level aggregate information and is not inferred by this preset.
@@ -96,7 +96,7 @@ impl Lifter for X86 {
             blocks: if supported {
                 b.finish()
             } else {
-                vec![Builder::trap(UNIMPLEMENTED)]
+                vec![Builder::trap(TrapReason::Unimplemented)]
             },
         };
         let bundle: Bundle = vec![SourceInst {
@@ -115,6 +115,7 @@ impl Lifter for X86 {
         Ok(Lifted {
             function,
             provenance,
+            direct_call: None,
             len,
         })
     }

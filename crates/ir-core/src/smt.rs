@@ -4,28 +4,32 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Write};
 
 use crate::ast::{
-    Access, Binary, Edge, Function, Inst, Op, Operand, RegId, Term, Unary, ValueId, Width,
+    Access, BarrierReason, Binary, Edge, Function, Inst, Op, Operand, RegId, Term, TrapReason,
+    Unary, ValueId, Width,
 };
+use crate::memory::{MemoryContract, RegisterEffect};
 use crate::verify::verify;
 
 /// Exports a satisfiability query for a counterexample to behavioral equivalence.
 /// `unsat` proves equivalence; `sat` means some shared input or host behavior
 /// distinguishes the functions. The functions must have identical parameter
 /// widths, agree on the widths of shared registers, and be verified and acyclic.
-/// Call/resume terminators are not supported.
+/// A call suspends at its target and resumes with registers supplied by the host.
 ///
-/// Registers are independent, infallible storage cells. Their accesses are not
-/// events, but their contents are observed immediately before each host operation
-/// and at exit. Only registers named by either function are tracked: all others
-/// start equal and can change only through the host. Memory, devices, barriers,
-/// and traps are opaque ordered host operations, not a particular memory or device
-/// implementation. Each event ordinal has shared, arbitrary successful read
-/// results and post-event register contents. This checks all hosts consistent
-/// with the same initial state: if event prefixes match, the host can respond
-/// (or fail) identically on both sides; a different prefix already distinguishes
-/// the functions. The query also checks hosts that never fail, so failure cannot
-/// mask a later difference in the query.
+/// Default: ordinary memory is ordered but does not inspect or change registers. For a
+/// comparison that must preserve register snapshots on memory faults use `PreciseFaults`.
 pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> {
+    equivalence_with_contract(left, right, MemoryContract::Normal)
+}
+
+/// Read results and arbitrary external register changes are shared by dynamic event ordinal.
+/// Comparing the snapshot at *every* precise access checks all possible fault prefixes without
+/// guessing a fault address. Return/jump/trap exits always compare the entire register bank.
+pub fn equivalence_with_contract(
+    left: &Function,
+    right: &Function,
+    contract: MemoryContract,
+) -> Result<String, String> {
     verify(left).map_err(|error| format!("left: {error}"))?;
     verify(right).map_err(|error| format!("right: {error}"))?;
     if left
@@ -41,9 +45,16 @@ pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> 
     let mut regs = BTreeMap::new();
     let mut read_widths = BTreeSet::new();
     let mut max_events = 0;
+    let mut can_clobber = false;
     for function in [left, right] {
-        let mut events = 0;
+        let mut events = function
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Term::Call { .. }))
+            .count();
+        can_clobber |= events != 0;
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
+            can_clobber |= contract.register_effect(&inst.op) == RegisterEffect::Clobber;
             match inst.op {
                 Op::Fp(_) => {
                     return Err(
@@ -88,7 +99,7 @@ pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> 
     // Even the terminal observation at ordinal max_events must fit without wrap.
     let ordinal_bits = bit_length(max_events);
     let mut smt = Smt::new(
-        if max_events != 0 && (!registers.is_empty() || !read_widths.is_empty()) {
+        if (can_clobber && !registers.is_empty()) || !read_widths.is_empty() {
             "QF_UFBV"
         } else {
             "QF_BV"
@@ -107,7 +118,7 @@ pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> 
     }
     for &(id, width) in &registers {
         smt.declare(&format!("initial_reg_{}", id.0), None, width.bits());
-        if max_events != 0 {
+        if can_clobber {
             smt.declare(
                 &format!("host_reg_{}", id.0),
                 Some(ordinal_bits),
@@ -117,24 +128,13 @@ pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> 
     }
 
     let mut tags = HashMap::new();
-    let left_observations = lower(
-        &mut smt,
-        "l",
-        left,
-        &orders[0],
-        &registers,
+    let model = Model {
+        registers: &registers,
         ordinal_bits,
-        &mut tags,
-    );
-    let right_observations = lower(
-        &mut smt,
-        "r",
-        right,
-        &orders[1],
-        &registers,
-        ordinal_bits,
-        &mut tags,
-    );
+        contract,
+    };
+    let left_observations = lower(&mut smt, "l", left, &orders[0], &model, &mut tags);
+    let right_observations = lower(&mut smt, "r", right, &orders[1], &model, &mut tags);
     compare(
         &mut smt,
         [&left_observations, &right_observations],
@@ -148,25 +148,9 @@ fn bit_length(value: usize) -> u16 {
     (usize::BITS - value.leading_zeros()).max(1) as u16
 }
 
-fn successors(term: &Term) -> Result<[Option<&Edge>; 2], String> {
-    Ok(match term {
-        Term::Jump(edge) => [Some(edge), None],
-        Term::BranchIf { yes, no, .. } => [Some(yes), Some(no)],
-        Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => [None, None],
-        Term::Call { .. } => {
-            return Err("SMT equivalence does not support call/resume terminators".into());
-        }
-    })
-}
-
 fn topological_order(function: &Function) -> Result<Vec<usize>, String> {
     let mut incoming = vec![0_usize; function.blocks.len()];
-    let edges: Vec<_> = function
-        .blocks
-        .iter()
-        .map(|block| successors(&block.term))
-        .collect::<Result<_, _>>()?;
-    for edge in edges.iter().flatten().flatten() {
+    for edge in function.blocks.iter().flat_map(|b| b.term.edges()) {
         incoming[edge.block.0 as usize] += 1;
     }
     // The verified CFG is reachable from block 0, so no other block can be a root.
@@ -176,7 +160,7 @@ fn topological_order(function: &Function) -> Result<Vec<usize>, String> {
     }
     let mut cursor = 0;
     while let Some(&block) = order.get(cursor) {
-        for edge in edges[block].into_iter().flatten() {
+        for edge in function.blocks[block].term.edges() {
             let dest = edge.block.0 as usize;
             incoming[dest] -= 1;
             if incoming[dest] == 0 {
@@ -303,11 +287,12 @@ enum Tag<'a> {
     WriteMem(Access),
     DeviceRead(u32, Width),
     DeviceWrite(u32, Width),
-    Trap(u32),
-    Barrier(u32),
+    Trap(TrapReason),
+    Barrier(BarrierReason),
     Return(&'a [Width]),
     IndirectJump,
-    TrapExit(u32),
+    Call,
+    TrapExit(TrapReason),
 }
 
 struct Observation {
@@ -328,15 +313,41 @@ struct Incoming<'a> {
     edge: &'a Edge,
 }
 
+struct Model<'a> {
+    registers: &'a [(RegId, Width)],
+    ordinal_bits: u16,
+    contract: MemoryContract,
+}
+impl Model<'_> {
+    fn advance(&self, smt: &mut Smt, state: &mut State, clobber: bool) {
+        if clobber {
+            for ((id, width), reg) in self.registers.iter().zip(&mut state.regs) {
+                *reg = smt.temp(
+                    width.bits(),
+                    format_args!("(host_reg_{} {})", id.0, state.ordinal),
+                );
+            }
+        }
+        state.ordinal = smt.temp(
+            self.ordinal_bits,
+            format_args!("(bvadd {} {})", state.ordinal, bv(1, self.ordinal_bits)),
+        );
+    }
+}
+
 fn lower<'f>(
     smt: &mut Smt,
     side: &str,
     function: &'f Function,
     order: &[usize],
-    registers: &[(RegId, Width)],
-    ordinal_bits: u16,
+    model: &Model<'_>,
     tags: &mut HashMap<Tag<'f>, usize>,
 ) -> Vec<Observation> {
+    let Model {
+        registers,
+        ordinal_bits,
+        contract,
+    } = *model;
     let mut values = Values {
         side,
         widths: HashMap::new(),
@@ -399,7 +410,7 @@ fn lower<'f>(
             }
             (active, State { ordinal, regs })
         };
-        let mut observe = |smt: &mut Smt, state: &State, tag, args| {
+        let mut observe = |smt: &mut Smt, state: &State, tag, args, snapshot: bool| {
             let next_tag = tags.len() + 1; // Zero represents no observation at the probe.
             let tag = *tags.entry(tag).or_insert(next_tag);
             let selected = smt.temp(
@@ -410,7 +421,11 @@ fn lower<'f>(
                 selected,
                 tag,
                 args,
-                regs: state.regs.clone(),
+                regs: if snapshot {
+                    state.regs.clone()
+                } else {
+                    Vec::new()
+                },
             });
         };
         for inst in &block.insts {
@@ -467,7 +482,8 @@ fn lower<'f>(
                 if matches!(tag, Tag::ReadMem(_) | Tag::WriteMem(_)) {
                     args[0] = address(&args[0]);
                 }
-                observe(smt, &state, tag, args);
+                let effect = contract.register_effect(&inst.op);
+                observe(smt, &state, tag, args, effect != RegisterEffect::Preserve);
                 if let [result] = inst.results.as_slice() {
                     let bits = result.width.bits();
                     smt.define(
@@ -476,16 +492,7 @@ fn lower<'f>(
                         format_args!("(host_read_{bits} {})", state.ordinal),
                     );
                 }
-                for ((id, width), reg) in registers.iter().zip(&mut state.regs) {
-                    *reg = smt.temp(
-                        width.bits(),
-                        format_args!("(host_reg_{} {})", id.0, state.ordinal),
-                    );
-                }
-                state.ordinal = smt.temp(
-                    ordinal_bits,
-                    format_args!("(bvadd {} {})", state.ordinal, bv(1, ordinal_bits)),
-                );
+                model.advance(smt, &mut state, effect == RegisterEffect::Clobber);
             }
             for result in &inst.results {
                 values.widths.insert(result.id, result.width);
@@ -518,15 +525,31 @@ fn lower<'f>(
                 &state,
                 Tag::Return(&function.returns),
                 args.iter().map(|v| values.arg(v)).collect(),
+                true,
             ),
             Term::IndirectJump { context, target } => observe(
                 smt,
                 &state,
                 Tag::IndirectJump,
                 vec![values.arg(context), address(&values.arg(target))],
+                true,
             ),
-            Term::TrapExit(reason) => observe(smt, &state, Tag::TrapExit(*reason), vec![]),
-            Term::Call { .. } => unreachable!("rejected by topological_order"),
+            Term::TrapExit(reason) => observe(smt, &state, Tag::TrapExit(*reason), vec![], true),
+            Term::Call {
+                context,
+                target,
+                continuation,
+            } => {
+                observe(
+                    smt,
+                    &state,
+                    Tag::Call,
+                    vec![values.arg(context), address(&values.arg(target))],
+                    true,
+                );
+                model.advance(smt, &mut state, true);
+                send(continuation, active.clone());
+            }
         }
         ends[index] = Some(state);
     }
@@ -620,7 +643,12 @@ fn compare(smt: &mut Smt, sides: [&[Observation]; 2], registers: &[(RegId, Width
         });
     }
     for (i, (_, width)) in registers.iter().enumerate() {
-        column(width.bits(), &|obs| obs.regs[i].clone());
+        column(width.bits(), &|obs| {
+            obs.regs
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| bv(0, width.bits()))
+        });
     }
     if let [only] = differences.as_slice() {
         writeln!(smt.text, "(assert {only})").expect("writing to String");

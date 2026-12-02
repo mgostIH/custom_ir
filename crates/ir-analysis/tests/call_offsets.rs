@@ -110,6 +110,70 @@ fn composes_nested_call_offsets_without_mixing_caller_instances() -> Result<(), 
 }
 
 #[test]
+fn returned_affine_addresses_remain_polymorphic_at_independent_calls() -> Result<(), String> {
+    let caller = parse(
+        "fn @caller(%left: bv32, %right: bv32) -> () {
+        entry:
+            %first: bv32 = add %left, 4:bv32
+            write_reg[0, bv32] %first
+            call 0:bv32, 8192:bv32, next
+        next:
+            %a: bv32 = read_reg[0, bv32]
+            %b: bv32 = add %a, 8:bv32
+            %data: bv16 = read_mem[bv16, le, align=2] %b
+            %second: bv32 = add %right, 16:bv32
+            write_reg[0, bv32] %second
+            call 0:bv32, 8192:bv32, done
+        done:
+            %c: bv32 = read_reg[0, bv32]
+            write_mem[bv8, le, align=1] %c, 42:bv8
+            ret
+        }",
+    )?;
+    let interior = parse(
+        "fn @interior() -> () {
+        entry:
+            %in: bv32 = read_reg[0, bv32]
+            %out: bv32 = add %in, 4:bv32
+            write_reg[0, bv32] %out
+            ret
+        }",
+    )?;
+    let a = analyze(
+        &BTreeMap::from([(at(4096), caller), (at(8192), interior)]),
+        &AAPCS,
+    )?;
+    let [left, right] = a.signatures[&at(4096)].params.as_slice() else {
+        panic!("expected two independent caller bases");
+    };
+    for (node, field) in [
+        (
+            *left,
+            Field {
+                offset: 16,
+                access: AccessKind::Load,
+                width: Width::B16,
+            },
+        ),
+        (
+            *right,
+            Field {
+                offset: 20,
+                access: AccessKind::Store,
+                width: Width::B8,
+            },
+        ),
+    ] {
+        assert_eq!(
+            a.types[node.0].fields.keys().copied().collect::<Vec<_>>(),
+            [field]
+        );
+    }
+    assert!(input(&a, 8192, 0).fields.is_empty());
+    Ok(())
+}
+
+#[test]
 fn does_not_translate_across_a_shared_supertype() -> Result<(), String> {
     let caller = parse(
         "fn @caller() -> () {
@@ -213,31 +277,52 @@ fn wide_identity_rotations_preserve_type_evidence() -> Result<(), String> {
 }
 
 #[test]
-fn observes_loop_header_before_projecting_earlier_listed_latch() -> Result<(), String> {
-    let f = parse(
-        "fn @walk(%0: bv32, %1: bv1) -> () {
-        entry:
-            jump header(%0)
-        latch:
-            %2: bv32 = add %3, 4:bv32
-            write_reg[0, bv32] %2
-            call 0:bv32, 8192:bv32, header(%2)
-        header(%3: bv32):
-            %4: bv8 = read_mem[bv8, le, align=1] %3
-            br_if %1, latch, done
-        done:
-            ret
-    }",
-    )?;
-    let a = analyze(
-        &BTreeMap::from([(at(4096), f), (at(8192), load()?)]),
-        &AAPCS,
-    )?;
-    let header = a.values[&(at(4096), ir_core::ast::ValueId(3))];
-    assert!(a.types[header.0].fields.contains_key(&Field {
-        offset: 12,
-        width: Width::B16,
-        access: AccessKind::Load
-    }));
+fn projects_latch_and_header_fields_independently_of_block_order() -> Result<(), String> {
+    for delta in [0, 4] {
+        for latch_first in [false, true] {
+            let header = "header(%3: bv32):
+                br_if %1, latch, done";
+            let latch = format!(
+                "latch:
+                %2: bv32 = add %3, {delta}:bv32
+                %5: bv32 = read_mem[bv32, le, align=1] %2
+                write_reg[0, bv32] %2
+                call 0:bv32, 8192:bv32, header(%2)"
+            );
+            let [first, second] = if latch_first {
+                [latch.as_str(), header]
+            } else {
+                [header, latch.as_str()]
+            };
+            let f = parse(&format!(
+                "fn @walk(%0: bv32, %1: bv1) -> () {{
+                 entry:
+                    jump header(%0)
+                 {first}
+                 {second}
+                 done:
+                    %4: bv8 = read_mem[bv8, le, align=1] %3
+                    ret
+                 }}"
+            ))?;
+            let a = analyze(
+                &BTreeMap::from([(at(4096), f), (at(8192), load()?)]),
+                &AAPCS,
+            )?;
+            let header = a.values[&(at(4096), ir_core::ast::ValueId(3))];
+            assert!(a.types[header.0].fields.contains_key(&Field {
+                offset: 8 + delta,
+                width: Width::B16,
+                access: AccessKind::Load
+            }));
+            if delta != 0 {
+                assert!(!a.types[header.0].fields.contains_key(&Field {
+                    offset: 8 + 2 * delta,
+                    width: Width::B16,
+                    access: AccessKind::Load
+                }));
+            }
+        }
+    }
     Ok(())
 }

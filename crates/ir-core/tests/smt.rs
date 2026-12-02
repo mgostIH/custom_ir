@@ -91,18 +91,13 @@ fn lowers_host_responses_by_dynamic_ordinal_and_preserves_register_snapshots() {
     assert!(smt.contains("(define-fun l_v2 () (_ BitVec 8) (host_read_8 t_"));
     assert!(smt.contains("(define-fun l_v3 () (_ BitVec 8) t_"));
     assert!(smt.contains("((_ zero_extend 56) l_v0)"));
-    assert!(smt.contains(" l_v0 (ite ")); // A pre-event phi / snapshot sees the written value.
 }
 
 #[test]
-fn rejects_cycles_calls_and_incompatible_initial_state() {
+fn rejects_cycles_and_incompatible_initial_state() {
     let cycle = ir("fn @loop() -> () { entry:\n jump entry\n }");
     let error = equivalence(&cycle, &cycle).expect_err("cyclic IR must not yield a proof");
     assert!(error.contains("acyclic"), "{error}");
-
-    let call = ir("fn @calls() -> () { entry:\n call 0:bv32, 0:bv32, resume\n resume:\n ret\n }");
-    let error = equivalence(&call, &call).expect_err("call/resume is unsupported");
-    assert!(error.contains("call/resume"), "{error}");
 
     let left = ir("fn @left(%0: bv8) -> () { entry:\n ret\n }");
     let right = ir("fn @right(%0: bv16) -> () { entry:\n ret\n }");

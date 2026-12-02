@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, PC, T, THUMB};
-use ir_core::{ast::*, provenance::Address};
+use ir_core::{
+    ast::*,
+    provenance::{Address, Bundle, Site, SourceInst},
+};
 use ir_eval::{Event, Executable, Exit, MachineEnv};
-use ir_passes::cfg::{link, link_with_origins};
+use ir_passes::cfg::{link, link_with_origins, link_with_provenance};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Host {
@@ -113,6 +116,34 @@ fn arm_backward_branch_and_predicated_instructions_match_replay() -> Result<(), 
 }
 
 #[test]
+fn linked_thumb_bl_keeps_the_ordered_bundle_for_every_micro_op() -> Result<(), String> {
+    let entry = at(THUMB, 0x1000);
+    let bl = at(THUMB, 0x1008);
+    let mut units = BTreeMap::new();
+    add_gba(&mut units, entry, &[2, 0xe0])?; // b 0x1008
+    add_gba(&mut units, bl, &[0, 0xf0, 0x10, 0xf8])?;
+    let (function, provenance) = link_with_provenance(entry, &units)?;
+    assert_eq!(function.blocks.len(), 2);
+    assert!(matches!(&function.blocks[0].term, Term::Jump(edge) if edge.block == BlockId(1)));
+    let bundle = &provenance[&Site::Term(BlockId(1))];
+    assert!(Bundle::ptr_eq(
+        bundle,
+        &units[&bl].provenance[&Site::Term(BlockId(0))]
+    ));
+    assert_eq!(bundle[0].address, bl);
+    assert_eq!(&*bundle[0].bytes, &[0, 0xf0]);
+    assert_eq!(bundle[1].address, at(THUMB, 0x100a));
+    assert_eq!(&*bundle[1].bytes, &[0x10, 0xf8]);
+    for j in 0..function.blocks[1].insts.len() {
+        assert!(Bundle::ptr_eq(
+            &provenance[&Site::Inst(BlockId(1), j)],
+            bundle
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn thumb_bx_pc_links_to_aligned_arm_address_not_same_pc_thumb() -> Result<(), String> {
     let entry = at(THUMB, 0x0800_0100);
     let bx = at(THUMB, 0x0800_0102);
@@ -175,6 +206,7 @@ fn window(blocks: Vec<Block>, returns: Vec<Width>) -> Lifted {
             blocks,
         },
         provenance: BTreeMap::new(),
+        direct_call: None,
         len: 1,
     }
 }
@@ -292,15 +324,56 @@ fn constant_block_arguments_and_dead_fragments_are_resolved_locally() -> Result<
         )],
         vec![Width::B32],
     );
-    let trap = window(vec![block(vec![], Term::TrapExit(7))], vec![]);
-    let units = BTreeMap::from([
-        (entry, window(blocks, vec![])),
-        (destination, returns),
-        (dead, trap),
-    ]);
+    let trap = window(
+        vec![block(vec![], Term::TrapExit(TrapReason::Arch(7)))],
+        vec![],
+    );
+    let mut root = window(blocks, vec![]);
+    let tag = |byte: u8| -> Bundle {
+        [
+            SourceInst {
+                address: at(ARM, u64::from(byte) * 4),
+                bytes: Box::new([byte]),
+            },
+            SourceInst {
+                address: at(ARM, u64::from(byte) * 4 + 2),
+                bytes: Box::new([0xff, byte]),
+            },
+        ]
+        .into()
+    };
+    for (i, block) in root.function.blocks.iter().enumerate() {
+        let id = BlockId(i as u32);
+        if i != 4 {
+            // Block 4 is synthetic: no source instruction for its jump.
+            root.provenance.insert(Site::Term(id), tag(i as u8));
+        }
+        for j in 0..block.insts.len() {
+            root.provenance
+                .insert(Site::Inst(id, j), tag((i * 8 + j + 8) as u8));
+        }
+    }
+    let units = BTreeMap::from([(entry, root), (destination, returns), (dead, trap)]);
     let (function, origins) = link_with_origins(entry, &units)?;
     assert_eq!(function, link(entry, &units)?);
     assert_eq!(origins, [entry, entry, entry, entry, entry, destination]);
+    let (mapped, provenance) = link_with_provenance(entry, &units)?;
+    assert_eq!(function, mapped);
+    assert_eq!(
+        provenance,
+        BTreeMap::from([
+            (Site::Inst(BlockId(0), 0), tag(8)),
+            (Site::Term(BlockId(0)), tag(0)),
+            (Site::Inst(BlockId(1), 0), tag(24)),
+            (Site::Inst(BlockId(1), 1), tag(25)),
+            (Site::Term(BlockId(1)), tag(2)),
+            (Site::Inst(BlockId(3), 0), tag(48)),
+            (Site::Term(BlockId(3)), tag(5)),
+            (Site::Term(BlockId(4)), tag(3)),
+        ])
+    );
+    assert!(matches!(&mapped.blocks[0].term, Term::Jump(edge) if edge.block == BlockId(1)));
+    assert!(matches!(&mapped.blocks[4].term, Term::Jump(edge) if edge.block == BlockId(5)));
     assert_eq!(
         function
             .blocks
@@ -366,7 +439,10 @@ fn local_loop_can_invalidate_an_apparent_constant_target() -> Result<(), String>
             )),
         ),
     ];
-    let trap = window(vec![block(vec![], Term::TrapExit(7))], vec![]);
+    let trap = window(
+        vec![block(vec![], Term::TrapExit(TrapReason::Arch(7)))],
+        vec![],
+    );
     let units = BTreeMap::from([
         (entry, window(blocks, vec![])),
         (a, trap.clone()),
@@ -414,7 +490,10 @@ fn calls_suspend_even_if_their_target_is_supplied() -> Result<(), String> {
         ),
         (
             callee,
-            window(vec![block(vec![], Term::TrapExit(7))], vec![]),
+            window(
+                vec![block(vec![], Term::TrapExit(TrapReason::Arch(7)))],
+                vec![],
+            ),
         ),
     ]);
     let (function, origins) = link_with_origins(entry, &units)?;

@@ -1,13 +1,16 @@
 mod common;
 
+use std::collections::BTreeMap;
+
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, C, Gba, N, T, THUMB, UNIMPLEMENTED, V, Z};
+use arch_gba::{ARM, C, Gba, N, T, THUMB, V, Z, bus::GbaBus};
 use common::{run, state};
 use ir_core::{
-    ast::{Access, Bits, ContextId, Endian, RegId, Width},
+    ast::{Access, Binary, Bits, ContextId, Endian, Function, Op, RegId, TrapReason, Width},
     provenance::Address,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
+use ir_passes::{MemoryContract, canonicalize, canonicalize_with_contract, cfg::link};
 
 const BASE: u32 = 0x0200_0000;
 const PC: u32 = 0x0800_0100;
@@ -292,41 +295,68 @@ enum Observed {
     Read(u32, Width),
     Write(u32, Width, u32),
     Reg(u16, u32),
-    Trap(u32),
+    Trap(TrapReason),
 }
 
 fn trace_arm(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>) {
-    use Observed::{Read, Reg, Trap, Write};
+    let (exit, _, physical) = trace_arm_buses(opcode, ram);
+    (exit, physical)
+}
+
+fn trace_arm_buses(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>, Vec<Observed>) {
+    fn memory_event(event: Event<'_>, physical: bool) -> Option<Observed> {
+        let width = |access: Access| {
+            assert_eq!(access.endian, Endian::Little);
+            assert_eq!(
+                access.align,
+                if physical { access.width.bits() / 8 } else { 1 }
+            );
+            access.width
+        };
+        match event {
+            Event::ReadMem(addr, a) => Some(Observed::Read(addr as u32, width(a))),
+            Event::WriteMem(addr, a, v) => {
+                Some(Observed::Write(addr as u32, width(a), v.low_u64() as u32))
+            }
+            Event::ReadReg(..)
+            | Event::WriteReg(..)
+            | Event::Trap(_)
+            | Event::Barrier(_)
+            | Event::DeviceRead(..)
+            | Event::DeviceWrite(..) => None,
+        }
+    }
+
+    use Observed::{Reg, Trap};
     struct Bus<'a> {
         ram: &'a mut Ram,
         trace: Vec<Observed>,
     }
     impl MachineEnv for Bus<'_> {
         fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
-            fn width(a: Access) -> Width {
-                assert_eq!(a.endian, Endian::Little);
-                assert_eq!(a.align, a.width.bits() / 8);
-                a.width
-            }
-            match event {
-                Event::ReadMem(addr, a) => self.trace.push(Read(addr as u32, width(a))),
-                Event::WriteMem(addr, a, v) => {
-                    self.trace
-                        .push(Write(addr as u32, width(a), v.low_u64() as u32))
-                }
-                Event::WriteReg(id, v) => self.trace.push(Reg(id.0, v.low_u64() as u32)),
-                Event::Trap(code) => {
-                    self.trace.push(Trap(code));
-                    return Ok(None);
-                }
-                Event::ReadReg(..)
-                | Event::Barrier(_)
-                | Event::DeviceRead(..)
-                | Event::DeviceWrite(..) => {}
+            if let Some(memory) = memory_event(event, true) {
+                self.trace.push(memory);
+            } else if let Event::WriteReg(id, v) = event {
+                self.trace.push(Reg(id.0, v.low_u64() as u32));
+            } else if let Event::Trap(code) = event {
+                self.trace.push(Trap(code));
+                return Ok(None);
             }
             self.ram.event(event)
         }
     }
+
+    struct Cpu<'a> {
+        physical: GbaBus<Bus<'a>>,
+        memory: Vec<Observed>,
+    }
+    impl MachineEnv for Cpu<'_> {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            self.memory.extend(memory_event(event, false));
+            self.physical.event(event)
+        }
+    }
+
     put(ram, 15, PC);
     let lifted = Gba
         .lift(Window {
@@ -338,16 +368,21 @@ fn trace_arm(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>) {
         })
         .expect("ARM transfer lifts");
     let executable = Executable::new(&lifted.function).expect("transfer IR verifies");
-    let mut bus = Bus {
-        ram,
-        trace: Vec::new(),
+    let mut bus = Cpu {
+        physical: GbaBus {
+            inner: Bus {
+                ram,
+                trace: Vec::new(),
+            },
+        },
+        memory: Vec::new(),
     };
     let exit = executable
         .start(&[])
         .expect("no parameters")
         .run(&mut bus, 64)
         .expect("transfer replays");
-    (exit, bus.trace)
+    (exit, bus.memory, bus.physical.inner.trace)
 }
 
 #[test]
@@ -388,6 +423,124 @@ fn swaps_read_before_write_and_handle_unaligned_words_and_aliased_registers() {
             Reg(15, PC + 4)
         ]
     );
+}
+
+#[test]
+fn word_swap_preserves_cpu_address_and_orders_physical_save_byte_transactions() {
+    use Observed::{Read, Reg, Write};
+    for (base, read, write, previous) in [
+        (
+            BASE,
+            Read(BASE, Width::B32),
+            Write(BASE, Width::B32, 0xdead_beef),
+            0x3322_1144,
+        ),
+        (
+            0x0f00_0000,
+            Read(0x0f00_0003, Width::B8),
+            Write(0x0f00_0003, Width::B8, 0xde),
+            0x4444_4444,
+        ),
+    ] {
+        let mut ram = state();
+        ram.base = base.into();
+        put_word(&mut ram, 0, 0x4433_2211);
+        put(&mut ram, 1, base + 3);
+        put(&mut ram, 2, 0xdead_beef);
+        let (exit, cpu, physical) = trace_arm_buses(0xe101_0092, &mut ram); // SWP r0,r2,[r1]
+        assert_eq!(exit, jump(ARM, PC + 4));
+        assert_eq!(
+            cpu,
+            [
+                Read(base + 3, Width::B32),
+                Write(base + 3, Width::B32, 0xdead_beef),
+            ]
+        );
+        assert_eq!(physical, [read, write, Reg(0, previous), Reg(15, PC + 4)]);
+    }
+}
+
+#[test]
+fn normal_memory_does_not_keep_overwritten_multiply_carry_live() -> Result<(), String> {
+    let entry = Address {
+        context: ARM,
+        pc: PC.into(),
+    };
+    let mut units = BTreeMap::new();
+    for (i, opcode) in [
+        0xe010_0291_u32, // MULS r0,r1,r2
+        0xe595_4000,     // LDR r4,[r5]
+        0xe356_0001,     // CMP r6,#1
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let address = Address {
+            pc: entry.pc + i as u64 * 4,
+            ..entry
+        };
+        units.insert(
+            address,
+            Gba.lift(Window {
+                address,
+                bytes: &opcode.to_le_bytes(),
+            })?,
+        );
+    }
+    let l0 = link(entry, &units)?;
+    let normal = canonicalize(&l0)?;
+    let precise = canonicalize_with_contract(&l0, MemoryContract::PreciseFaults)?;
+    let has_booth = |f: &Function| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::Select) && i.results[0].width.bits() == 31)
+    };
+    assert!(has_booth(&l0));
+    assert!(
+        has_booth(&precise),
+        "a precise fault observes carry at the load"
+    );
+    let ops = || normal.blocks.iter().flat_map(|b| &b.insts).map(|i| &i.op);
+    assert!(!ops().any(|op| matches!(op, Op::Select)));
+    assert!(ops().any(|op| matches!(op, Op::Binary(Binary::Mul))));
+    assert!(ops().any(|op| matches!(op, Op::ReadMem(a) if a.width == Width::B32)));
+
+    let mut initial = state();
+    put(&mut initial, 1, 0x1234_5678);
+    put(&mut initial, 2, 0xa5);
+    put(&mut initial, 5, BASE + 1);
+    put(&mut initial, 15, PC);
+    put_word(&mut initial, 0, 0x4433_2211);
+    let replay = |f: &Function, ram| -> Result<Ram, String> {
+        let mut bus = GbaBus { inner: ram };
+        assert_eq!(
+            Executable::new(f)?.start(&[])?.run(&mut bus, 1024)?,
+            jump(ARM, PC + 12)
+        );
+        Ok(bus.inner)
+    };
+    let expected = replay(&l0, initial.clone())?;
+    assert_eq!(get(&expected, 0), 0xbbbb_bb58);
+    assert_eq!(get(&expected, 4), 0x1144_3322);
+    assert_eq!(get(&expected, C.0), 0);
+    assert_eq!(replay(&normal, initial.clone())?.regs, expected.regs);
+    assert_eq!(replay(&precise, initial.clone())?.regs, expected.regs);
+
+    initial.bytes.clear();
+    let fault = |f: &Function| -> Result<Ram, String> {
+        let mut bus = GbaBus {
+            inner: initial.clone(),
+        };
+        let result = Executable::new(f)?.start(&[])?.run(&mut bus, 1024);
+        assert_eq!(result, Err(format!("unmapped access at {BASE:#x}")));
+        Ok(bus.inner)
+    };
+    let expected = fault(&l0)?;
+    assert_eq!(get(&expected, C.0), 1);
+    assert_eq!(get(&expected, 15), PC + 4);
+    assert_eq!(fault(&precise)?.regs, expected.regs);
+    Ok(())
 }
 
 #[test]
@@ -468,7 +621,11 @@ fn unmodeled_transfer_forms_trap_before_memory_or_writeback() {
         0xe101_f092, // SWP pc,r2,[r1]: prohibited PC operand
     ] {
         let (exit, trace) = trace_arm(opcode, &mut ram);
-        assert_eq!(exit, Exit::Trap(UNIMPLEMENTED), "{opcode:08x}");
-        assert_eq!(trace, [Observed::Trap(UNIMPLEMENTED)], "{opcode:08x}");
+        assert_eq!(exit, Exit::Trap(TrapReason::Unimplemented), "{opcode:08x}");
+        assert_eq!(
+            trace,
+            [Observed::Trap(TrapReason::Unimplemented)],
+            "{opcode:08x}"
+        );
     }
 }

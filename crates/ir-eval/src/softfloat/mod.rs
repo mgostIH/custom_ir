@@ -1,6 +1,7 @@
 //! Binary floating-point arithmetic uses only integer operations. The exact finite magnitude at
 //! the packing boundary is `(mag + discarded_fraction) * 2^exp`, with the fraction in [0,1).
 //! All arithmetic paths round once, after normalization and any gradual underflow.
+use crate::pure::PureError;
 use ir_core::ast::*;
 mod arithmetic;
 mod convert;
@@ -10,7 +11,7 @@ const DIVZERO: u8 = 8;
 const OVERFLOW: u8 = 4;
 const UNDERFLOW: u8 = 2;
 const INEXACT: u8 = 1;
-type Answer = Result<(u64, u8), String>;
+type Answer = Result<(u64, u8), PureError>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
     NearestEven,
@@ -37,7 +38,7 @@ fn zero(f: FpFormat, sign: bool) -> u64 {
 fn infinity(f: FpFormat, sign: bool) -> u64 {
     zero(f, sign) | f.exp_mask()
 }
-fn decode(f: FpFormat, p: FpPolicy, mut raw: u64) -> Result<Number, String> {
+fn decode(f: FpFormat, p: FpPolicy, mut raw: u64) -> Result<Number, PureError> {
     let sign = raw & f.sign_mask() != 0;
     let frac = raw & f.frac_mask();
     let field = raw & f.exp_mask();
@@ -45,7 +46,7 @@ fn decode(f: FpFormat, p: FpPolicy, mut raw: u64) -> Result<Number, String> {
         if frac == 0 {
             Class::Zero
         } else if p.trap_subnormal {
-            return Err("floating-point subnormal input trap".into());
+            return Err(PureError::Trap(TrapReason::FpSubnormal));
         } else if p.daz {
             raw = zero(f, sign);
             Class::Zero
@@ -71,8 +72,8 @@ fn decode(f: FpFormat, p: FpPolicy, mut raw: u64) -> Result<Number, String> {
     };
     Ok(Number { sign, raw, class })
 }
-/// Propagate the first NaN (even if a later operand is signaling). A signaling operand or an
-/// independent invalid operation raises invalid. A default NaN is positive and quiet.
+/// A signaling operand or independent invalid operation raises invalid. The policy
+/// selects a quieted first NaN (even if a later operand is signaling) or a canonical NaN.
 fn nan(
     src: FpFormat,
     dst: FpFormat,
@@ -91,7 +92,7 @@ fn nan(
     }
     let mut result = dst.exp_mask() | dst.quiet_mask();
     if let Some(n) = first
-        && p.nan == NanPolicy::First
+        && p.nan != NanPolicy::Canonical
     {
         let payload = n.raw & src.frac_mask();
         result |= zero(dst, n.sign)
@@ -100,6 +101,8 @@ fn nan(
             } else {
                 payload >> (src.frac() - dst.frac())
             };
+    } else if p.nan == NanPolicy::FirstNegative {
+        result |= dst.sign_mask();
     }
     Some((result, flags))
 }
@@ -189,7 +192,7 @@ fn pack(
     };
     if sub && sig != 0 {
         if p.trap_subnormal {
-            return Err("floating-point subnormal output trap".into());
+            return Err(PureError::Trap(TrapReason::FpSubnormal));
         }
         if p.ftz {
             return Ok((zero(f, sign), UNDERFLOW | INEXACT));
@@ -205,14 +208,14 @@ fn pack(
         flags,
     ))
 }
-pub(super) fn evaluate(i: FpInst, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), String> {
+pub(super) fn evaluate(i: FpInst, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), PureError> {
     let (mode, raw) = args.split_last().ok_or("missing FP rounding mode")?;
     let rm = match mode.low_u64() {
         0 => Mode::NearestEven,
         1 => Mode::Zero,
         2 => Mode::Down,
         3 => Mode::Up,
-        _ => return Err("reserved floating-point rounding mode".into()),
+        _ => return Err(PureError::Trap(TrapReason::FpRoundingMode)),
     };
     let (bits, flags) = match i.kind {
         FpKind::Add | FpKind::Sub | FpKind::Mul | FpKind::Div | FpKind::Sqrt | FpKind::Fma => {

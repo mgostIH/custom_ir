@@ -13,6 +13,8 @@ pub struct Window<'a> {
 pub struct Lifted {
     pub function: Function,
     pub provenance: Provenance,
+    /// The architecture's statically recognized taken call exit, if any.
+    pub direct_call: Option<DirectCall>,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }

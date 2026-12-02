@@ -597,7 +597,7 @@ fn rewrite_branches(
         let b = &mut f.blocks[block];
         match update {
             BranchUpdate::Jump(taken) => {
-                let term = std::mem::replace(&mut b.term, Term::TrapExit(0));
+                let term = std::mem::replace(&mut b.term, Term::TrapExit(TrapReason::Arch(0)));
                 let Term::BranchIf { yes, no, .. } = term else {
                     unreachable!()
                 };
@@ -847,7 +847,8 @@ fn merge_jumps(f: &mut Function, cfg: &Cfg) {
             // after the source; moving the pair together preserves the position of each event.
             let mut tail = std::mem::take(&mut f.blocks[to].insts);
             f.blocks[from].insts.append(&mut tail);
-            let term = std::mem::replace(&mut f.blocks[to].term, Term::TrapExit(0));
+            let term =
+                std::mem::replace(&mut f.blocks[to].term, Term::TrapExit(TrapReason::Arch(0)));
             f.blocks[from].term = term;
             keep[to] = false;
             changed = true;

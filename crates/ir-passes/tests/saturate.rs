@@ -177,7 +177,7 @@ fn effects_cut_regions_and_aliases_follow_dominance_not_block_number() -> Result
         consumer.insts[0].args[0],
         Operand::Value(after.params[0].id)
     );
-    assert_eq!(consumer.insts[1].op, Op::Barrier(2));
+    assert_eq!(consumer.insts[1].op, Op::Barrier(BarrierReason::Arch(2)));
     assert_eq!(consumer.insts[2].op, Op::Binary(Binary::Sub));
     assert!(after.blocks[2].insts.is_empty());
     let Term::Jump(edge) = &after.blocks[2].term else {

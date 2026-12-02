@@ -59,7 +59,7 @@ impl MachineEnv for Bus {
                 self.device = b.low_u64();
                 Ok(None)
             }
-            Event::Trap(11) => {
+            Event::Trap(TrapReason::Arch(11)) => {
                 self.device += 1;
                 Ok(None)
             }
@@ -96,7 +96,7 @@ fn replay_respects_register_flags_memory_endianness_and_order() -> Result<(), St
                 inst(&[], Op::WriteReg(RegId(4), b1), vec![v(2)]),
                 inst(&[], Op::WriteReg(RegId(5), b1), vec![v(3)]),
                 inst(&[], Op::WriteMem(a), vec![addr.clone(), v(1)]),
-                inst(&[], Op::Barrier(3), vec![]),
+                inst(&[], Op::Barrier(BarrierReason::Arch(3)), vec![]),
                 inst(
                     &[(4, b16)],
                     Op::ReadMem(Access {
@@ -106,7 +106,7 @@ fn replay_respects_register_flags_memory_endianness_and_order() -> Result<(), St
                     vec![addr],
                 ),
                 inst(&[], Op::DeviceWrite(7, b16), vec![v(4)]),
-                inst(&[], Op::Trap(11), vec![]),
+                inst(&[], Op::Trap(TrapReason::Arch(11)), vec![]),
                 inst(&[(5, b16)], Op::DeviceRead(7, b16), vec![]),
                 inst(&[], Op::WriteReg(RegId(3), b16), vec![v(5)]),
             ],
@@ -225,7 +225,7 @@ fn misaligned_write_is_atomic_and_fault_is_not_replayed() -> Result<(), String> 
                 Op::WriteMem(a),
                 vec![imm(Width::B32, 1), imm(Width::B32, 0)],
             )],
-            term: Term::TrapExit(19),
+            term: Term::TrapExit(TrapReason::Arch(19)),
         }],
         vec![],
     );
@@ -245,13 +245,69 @@ fn misaligned_write_is_atomic_and_fault_is_not_replayed() -> Result<(), String> 
         vec![Block {
             params: vec![],
             insts: vec![],
-            term: Term::TrapExit(19),
+            term: Term::TrapExit(TrapReason::Arch(19)),
         }],
         vec![],
     );
     assert_eq!(
         Executable::new(&f)?.start(&[])?.run(&mut bus, 1)?,
-        Exit::Trap(19)
+        Exit::Trap(TrapReason::Arch(19))
     );
+    Ok(())
+}
+
+#[test]
+fn replay_keeps_trap_events_and_exits_distinct() -> Result<(), String> {
+    #[derive(Default)]
+    struct Host {
+        traps: Vec<TrapReason>,
+        barriers: Vec<BarrierReason>,
+    }
+
+    impl MachineEnv for Host {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            match event {
+                Event::Trap(reason) => self.traps.push(reason),
+                Event::Barrier(reason) => self.barriers.push(reason),
+                Event::ReadReg(..)
+                | Event::WriteReg(..)
+                | Event::ReadMem(..)
+                | Event::WriteMem(..)
+                | Event::DeviceRead(..)
+                | Event::DeviceWrite(..) => return Err(format!("unexpected event {event:?}")),
+            }
+            Ok(None)
+        }
+    }
+
+    use BarrierReason::Fence;
+    use TrapReason::{Arch, FpRoundingMode, FpSubnormal, Unimplemented};
+    for (trap, exit, barrier) in [
+        (Unimplemented, Arch(1), Fence),
+        (FpSubnormal, Arch(2), BarrierReason::Arch(0)),
+        (FpRoundingMode, Arch(3), Fence),
+        (Arch(1), Unimplemented, BarrierReason::Arch(0)),
+        (Arch(2), FpSubnormal, Fence),
+        (Arch(3), FpRoundingMode, BarrierReason::Arch(0)),
+    ] {
+        let f = function(
+            vec![Block {
+                params: vec![],
+                insts: vec![
+                    inst(&[], Op::Barrier(barrier), vec![]),
+                    inst(&[], Op::Trap(trap), vec![]),
+                ],
+                term: Term::TrapExit(exit),
+            }],
+            vec![],
+        );
+        let mut host = Host::default();
+        assert_eq!(
+            Executable::new(&f)?.start(&[])?.run(&mut host, 3)?,
+            Exit::Trap(exit)
+        );
+        assert_eq!(host.traps, [trap]);
+        assert_eq!(host.barriers, [barrier]);
+    }
     Ok(())
 }

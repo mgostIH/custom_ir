@@ -118,7 +118,7 @@ impl Builder {
             term,
         });
     }
-    pub(crate) fn trap(reason: u32) -> Block {
+    pub(crate) fn trap(reason: TrapReason) -> Block {
         Block {
             params: vec![],
             insts: vec![Inst {
@@ -129,7 +129,7 @@ impl Builder {
             term: Term::TrapExit(reason),
         }
     }
-    pub(crate) fn require(&mut self, cond: Val, reason: u32) {
+    pub(crate) fn require(&mut self, cond: Val, reason: TrapReason) {
         let n = self.blocks.len() as u32;
         let edge = |i| Edge {
             block: BlockId(i),
@@ -174,7 +174,7 @@ impl Builder {
         self.exit(lit(Width::B64, no));
         self.target = None;
     }
-    fn canonical(&mut self, v: Val, reason: u32) {
+    fn canonical(&mut self, v: Val, reason: TrapReason) {
         if let Val::Imm(_, x) = v
             && crate::canonical(x)
         {

@@ -1,5 +1,5 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_x86::{LONG, MXCSR, RIP, UNIMPLEMENTED, X86};
+use arch_x86::{LONG, MXCSR, RIP, X86};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 
@@ -24,7 +24,7 @@ fn xmm(value: u128) -> Bits {
 struct State {
     ram: Ram,
     writes: Vec<RegId>,
-    traps: Vec<u32>,
+    traps: Vec<TrapReason>,
 }
 
 impl State {
@@ -108,9 +108,9 @@ fn check(
 fn check_trap(exec: &Executable<'_>, mut state: State) -> Result<(), String> {
     assert_eq!(
         exec.start(&[])?.run(&mut state, 256)?,
-        Exit::Trap(UNIMPLEMENTED)
+        Exit::Trap(TrapReason::Unimplemented)
     );
-    assert_eq!(state.traps, [UNIMPLEMENTED]);
+    assert_eq!(state.traps, [TrapReason::Unimplemented]);
     assert!(state.writes.is_empty());
     Ok(())
 }
@@ -306,6 +306,87 @@ fn scalar_exceptions_are_sticky_and_invalid_results_are_indefinite() -> Result<(
 }
 
 #[test]
+fn scalar_special_values_follow_sse_rules() -> Result<(), String> {
+    for (prefix, one, inf, sign, quiet) in [
+        (
+            0xf3,
+            0x3f80_0000,
+            0x7f80_0000,
+            0x8000_0000_u128,
+            0x0040_0000,
+        ),
+        (
+            0xf2,
+            0x3ff0_0000_0000_0000,
+            0x7ff0_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x0008_0000_0000_0000,
+        ),
+    ] {
+        let upper_mask = !((sign << 1) - 1);
+        let dst = UPPER & upper_mask;
+        let src = SRC_UPPER & upper_mask;
+        let csr = RESET | DE | PE;
+        let check_case = |opcode, lhs, rhs, result, status| {
+            check(
+                &[prefix, 0x0f, opcode, 0xc1],
+                dst | lhs,
+                src | rhs,
+                csr,
+                dst | result,
+                csr | status,
+            )
+        };
+        let ninf = sign | inf;
+        let indefinite = ninf | quiet;
+        let qnan = indefinite | 0x51;
+        let snan = inf | 0x137;
+        let other_qnan = inf | quiet | 0x25;
+        let other_snan = ninf | 0x185;
+
+        for opcode in [0x58, 0x5c, 0x59, 0x5e] {
+            // Legacy SSE prefers the destination NaN even if the source is signaling.
+            // An unselected sNaN still raises IE; a selected one is quieted in-place.
+            for (lhs, rhs, result, status) in [
+                (qnan, one, qnan, 0),
+                (one, qnan, qnan, 0),
+                (snan, one, snan | quiet, IE),
+                (one, snan, snan | quiet, IE),
+                (qnan, snan, qnan, IE),
+                (snan, qnan, snan | quiet, IE),
+                (qnan, other_qnan, qnan, 0),
+                (snan, other_snan, snan | quiet, IE),
+            ] {
+                check_case(opcode, lhs, rhs, result, status)?;
+            }
+        }
+        for (opcode, lhs, rhs, result, status) in [
+            (0x58, inf, ninf, indefinite, IE), // +inf + -inf
+            (0x58, ninf, inf, indefinite, IE),
+            (0x58, ninf, ninf, ninf, 0),
+            (0x5c, inf, inf, indefinite, IE),
+            (0x5c, one, inf, ninf, 0),
+            (0x5c, inf, ninf, inf, 0),
+            (0x59, inf, 0, indefinite, IE),
+            (0x59, sign, ninf, indefinite, IE),
+            (0x59, ninf, sign | one, inf, 0),
+            (0x5e, inf, ninf, indefinite, IE),
+            (0x5e, 0, sign, indefinite, IE),
+            (0x5e, ninf, sign, inf, 0),
+            (0x5e, sign | one, inf, sign, 0),
+            (0x51, snan, inf, inf, 0), // SQRT ignores the destination.
+            (0x51, 0, ninf, indefinite, IE),
+            (0x51, 0, sign, sign, 0),
+            (0x51, snan, qnan, qnan, 0),
+            (0x51, qnan, other_snan, other_snan | quiet, IE),
+        ] {
+            check_case(opcode, lhs, rhs, result, status)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unmodeled_inputs_and_controls_trap_without_writes_in_l0_and_l1() -> Result<(), String> {
     let code = [0xf3, 0x0f, 0x5e, 0xc1];
     let lifted = lift(&code)?;
@@ -313,25 +394,23 @@ fn unmodeled_inputs_and_controls_trap_without_writes_in_l0_and_l1() -> Result<()
     let normal = u128::from(1.0_f32.to_bits());
     for function in [&lifted.function, &optimized] {
         let exec = Executable::new(function)?;
-        for special in [0x7fc0_0001, 0x7f80_0001, 0xff80_0000, 0x8000_0001] {
-            check_trap(&exec, State::new(UPPER | special, normal, RESET))?;
-            check_trap(&exec, State::new(UPPER | normal, special, RESET))?;
+        for subnormal in [1, 0x8000_0001] {
+            check_trap(&exec, State::new(UPPER | subnormal, normal, RESET))?;
+            check_trap(&exec, State::new(UPPER | normal, subnormal, RESET))?;
         }
         for csr in [RESET | 0x40, RESET | 0x8000, RESET | 0x10000, RESET & !0x80] {
             check_trap(&exec, State::new(UPPER | normal, normal, csr))?;
         }
-        let mut state = State::new(UPPER, 0, RESET | DE);
-        let exit = exec.start(&[])?.run(&mut state, 256)?;
-        executed(&code, exit, &state, UPPER | 0xffc0_0000, 0, RESET | DE | IE);
+        for (dst, src, result) in [(0, 0, 0xffc0_0000), (0x7f80_0191, 0xff80_0000, 0x7fc0_0191)] {
+            let mut state = State::new(UPPER | dst, src, RESET | DE);
+            let exit = exec.start(&[])?.run(&mut state, 256)?;
+            executed(&code, exit, &state, UPPER | result, src, RESET | DE | IE);
+        }
     }
     let lifted = lift(&[0xf2, 0x0f, 0x5e, 0xc1])?;
     let exec = Executable::new(&lifted.function)?;
-    for special in [
-        0x7ff8_0000_0000_0001,
-        0x7ff0_0000_0000_0000,
-        0x8000_0000_0000_0001,
-    ] {
-        check_trap(&exec, State::new(0x3ff0_0000_0000_0000, special, RESET))?;
+    for subnormal in [1, 0x8000_0000_0000_0001] {
+        check_trap(&exec, State::new(0x3ff0_0000_0000_0000, subnormal, RESET))?;
     }
     Ok(())
 }

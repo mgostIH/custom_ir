@@ -11,7 +11,6 @@ pub(crate) struct Local {
     pub values: BTreeMap<ValueId, Node>,
     pub signature: Signature,
     pub calls: BTreeMap<BlockId, CallInfo>,
-    pub origins: BTreeMap<Node, (Node, i64, Width)>,
 }
 type Regs = BTreeSet<RegId>;
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -19,7 +18,7 @@ pub(crate) struct Interface {
     inputs: Regs,
     outputs: Regs,
 }
-fn destination(term: &Term) -> Option<Address> {
+pub(crate) fn destination(term: &Term) -> Option<Address> {
     if let Term::Call {
         context: Operand::Imm(c),
         target: Operand::Imm(t),
@@ -146,188 +145,131 @@ fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>) -
 pub(crate) fn interfaces(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
+    components: impl IntoIterator<Item = impl IntoIterator<Item = Address>>,
 ) -> BTreeMap<Address, Interface> {
     let mut known: BTreeMap<_, _> = fs.keys().map(|&a| (a, Interface::default())).collect();
-    loop {
-        let mut changed = false;
-        for (&a, f) in fs {
-            let outputs = returned(f, abi, &known);
-            let live = liveness(f, &outputs, &known, abi);
-            let inputs = abi
-                .args
-                .iter()
-                .filter(|r| live[0].contains(r))
-                .copied()
-                .collect();
-            let new = Interface { inputs, outputs };
-            if known[&a] != new {
-                known.insert(a, new);
-                changed = true;
+    for members in components {
+        let members: Vec<_> = members.into_iter().collect();
+        loop {
+            let mut changed = false;
+            for &a in &members {
+                let f = &fs[&a];
+                let outputs = returned(f, abi, &known);
+                let live = liveness(f, &outputs, &known, abi);
+                let inputs = abi
+                    .args
+                    .iter()
+                    .filter(|r| live[0].contains(r))
+                    .copied()
+                    .collect();
+                let new = Interface { inputs, outputs };
+                if known[&a] != new {
+                    known.insert(a, new);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            return known;
-        }
     }
+    known
 }
 
-/// The symbolic address vocabulary is intentionally small. An aligned access supplies a
-/// candidate field of the *logical* base; a mask does not establish a C alignment guarantee.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Shape {
-    Constant(i64),
-    Base(Node, i64, Option<Width>),
-}
-#[derive(Default)]
-struct Origins {
-    defs: BTreeMap<Node, Recipe>,
-    cache: BTreeMap<Node, Shape>,
-}
-enum Recipe {
-    Const(i64),
-    Copies(Vec<Node>),
-    Add(Node, Node, Width),
-    Sub(Node, Node, Width),
-    Align(Node),
-}
-impl Origins {
-    fn copy(&mut self, src: Node, dst: Node) {
-        if src == dst {
-            return;
-        }
-        match self
-            .defs
-            .entry(dst)
-            .or_insert_with(|| Recipe::Copies(vec![]))
-        {
-            Recipe::Copies(v) => {
-                if !v.contains(&src) {
-                    v.push(src);
-                }
-            }
-            Recipe::Const(_) | Recipe::Add(..) | Recipe::Sub(..) | Recipe::Align(_) => {
-                unreachable!("one kind of SSA definition per node")
-            }
-        }
-    }
-    fn shape(&mut self, start: Node, logical_access: bool) -> Shape {
-        if let Some(&known) = self.cache.get(&start) {
-            return known;
-        }
-        if !self.defs.contains_key(&start) {
-            return Shape::Base(start, 0, None);
-        }
-        // Explicit postorder; unbounded chains of moves cannot overflow the host stack.
-        let mut stack = vec![(start, false)];
-        let mut visiting = BTreeSet::new();
-        while let Some((n, done)) = stack.pop() {
-            if self.cache.contains_key(&n) {
-                continue;
-            }
-            if !done {
-                if !visiting.insert(n) {
-                    self.cache.insert(n, Shape::Base(n, 0, None));
-                    continue;
-                }
-                stack.push((n, true));
-                match self.defs.get(&n) {
-                    Some(Recipe::Copies(v)) => stack.extend(v.iter().map(|&x| (x, false))),
-                    Some(Recipe::Add(a, b, _) | Recipe::Sub(a, b, _)) => {
-                        stack.push((*a, false));
-                        stack.push((*b, false));
-                    }
-                    Some(Recipe::Align(a)) if logical_access => stack.push((*a, false)),
-                    _ => {}
-                }
-            } else {
-                let root = Shape::Base(n, 0, None);
-                let get = |v: &Node| {
-                    self.cache
-                        .get(v)
-                        .copied()
-                        .unwrap_or(Shape::Base(*v, 0, None))
-                };
-                // Displacements use the arithmetic width, not host i64 addition.
-                let add = |s: Shape, k: i64, w: Width| {
-                    if w.bits() > 64 {
-                        return root;
-                    }
-                    let norm = |a: i64| {
-                        a.wrapping_add(k).wrapping_shl((64 - w.bits()).into()) >> (64 - w.bits())
-                    };
-                    match s {
-                        Shape::Constant(v) => Shape::Constant(norm(v)),
-                        Shape::Base(v, off, _) => {
-                            let delta = norm(off);
-                            Shape::Base(v, delta, (delta != 0).then_some(w))
-                        }
-                    }
-                };
-                let result = match self.defs.get(&n) {
-                    Some(Recipe::Const(v)) => Shape::Constant(*v),
-                    Some(Recipe::Copies(v)) => v.first().map_or(root, |a| {
-                        let s = get(a);
-                        if v.iter().all(|b| get(b) == s) {
-                            s
-                        } else {
-                            root
-                        }
-                    }),
-                    Some(Recipe::Align(v)) if logical_access => {
-                        if let s @ Shape::Base(..) = get(v) {
-                            s
-                        } else {
-                            root
-                        }
-                    }
-                    Some(Recipe::Align(_)) => root,
-                    Some(Recipe::Add(a, b, w)) => match (get(a), get(b)) {
-                        (s, Shape::Constant(v)) | (Shape::Constant(v), s) => add(s, v, *w),
-                        _ => root,
-                    },
-                    Some(Recipe::Sub(a, b, w)) => {
-                        if let Shape::Constant(v) = get(b) {
-                            add(get(a), v.wrapping_neg(), *w)
-                        } else {
-                            root
-                        }
-                    }
-                    None => root,
-                };
-                self.cache.insert(n, result);
-                visiting.remove(&n);
-            }
-        }
-        self.cache[&start]
-    }
-}
 fn signed_constant(b: &Bits) -> Option<i64> {
     let w = b.width().bits();
     (w <= 64).then(|| ((b.low_u64() << (64 - w)) as i64) >> (64 - w))
 }
-struct Extract {
+struct Extract<'a> {
     g: Graph,
     ids: BTreeMap<ValueId, Node>,
-    origins: Origins,
+    defs: BTreeMap<ValueId, &'a Inst>,
+    pointer_width: Width,
     mem: Vec<(Site, Node, Field, Node)>,
 }
-impl Extract {
+impl Extract<'_> {
     fn arg(&mut self, v: &Operand) -> Node {
         match v {
             Operand::Value(id) => self.ids[id],
-            Operand::Imm(b) => {
-                let n = self.g.fresh();
-                if let Some(v) = signed_constant(b) {
-                    self.origins.defs.insert(n, Recipe::Const(v));
-                }
-                n
-            }
+            Operand::Imm(_) => self.g.fresh(),
         }
     }
-    fn copy(&mut self, a: Node, b: Node) {
-        self.g.flow(a, b);
-        self.origins.copy(a, b);
+
+    fn defining_inst(&self, operand: &Operand) -> Option<&Inst> {
+        match operand {
+            Operand::Value(id) => self.defs.get(id).copied(),
+            Operand::Imm(_) => None,
+        }
     }
+
+    fn constant<'a>(&'a self, operand: &'a Operand) -> Option<&'a Bits> {
+        if let Operand::Imm(bits) = operand {
+            return Some(bits);
+        }
+        let Op::Const(bits) = &self.defining_inst(operand)?.op else {
+            return None;
+        };
+        Some(bits)
+    }
+
+    fn arithmetic(&mut self, i: &Inst, x: Node, y: Node, result: Node, sub: bool) {
+        let width = i.results[0].width;
+        if width.bits() > 64 {
+            return;
+        }
+        let lhs = self.constant(&i.args[0]).and_then(signed_constant);
+        let rhs = self.constant(&i.args[1]).and_then(signed_constant);
+        let (base, delta) = match (lhs, rhs) {
+            (None, Some(k)) => (x, if sub { k.wrapping_neg() } else { k }),
+            (Some(k), None) if !sub => (y, k),
+            _ => return,
+        };
+        self.g.affine(Affine {
+            base,
+            result,
+            delta,
+            width,
+            kind: AffineKind::Exact,
+        });
+    }
+
+    fn word_load_rotate(&self, i: &Inst) -> bool {
+        if self.pointer_width != Width::B32 {
+            return false;
+        }
+        // ARM7TDMI word reads rotate an unextended bus word right by 8 * (EA & 3).
+        // A possibly-zero rotate count, a different EA, or a narrow load does not
+        // make the source a witness for the resulting value.
+        let Some(load) = self.defining_inst(&i.args[0]) else {
+            return false;
+        };
+        if load.op
+            != Op::ReadMem(Access {
+                width: Width::B32,
+                endian: Endian::Little,
+                align: 1,
+            })
+        {
+            return false;
+        }
+        let Some(shift) = self.defining_inst(&i.args[1]) else {
+            return false;
+        };
+        let is_three = |operand: &Operand| {
+            self.constant(operand)
+                .is_some_and(|k| k.width() == Width::B32 && k.low_u64() == 3)
+        };
+        if shift.op != Op::Binary(Binary::Shl) || !is_three(&shift.args[1]) {
+            return false;
+        }
+        let Some(mask) = self.defining_inst(&shift.args[0]) else {
+            return false;
+        };
+        mask.op == Op::Binary(Binary::And)
+            && ((mask.args[0] == load.args[0] && is_three(&mask.args[1]))
+                || (mask.args[1] == load.args[0] && is_three(&mask.args[0])))
+    }
+
     fn ordinary(&mut self, i: &Inst, site: Site) {
         let mut args = i.args.iter().map(|x| self.arg(x));
         let a = args.next();
@@ -361,44 +303,34 @@ impl Extract {
                     value,
                 ));
             }
-            Op::Const(v) => {
-                if let Some(k) = signed_constant(v) {
-                    self.origins
-                        .defs
-                        .insert(result.expect("constant result"), Recipe::Const(k));
-                }
-            }
+            Op::Const(_) => {}
             Op::Select => {
                 let n = result.expect("select result");
                 self.g.require(a.expect("condition"), Tag::Boolean);
-                self.copy(b.expect("true"), n);
-                self.copy(c.expect("false"), n);
+                self.g.flow(b.expect("true"), n);
+                self.g.flow(c.expect("false"), n);
             }
             Op::Binary(op) => {
                 let (x, y) = ab();
                 let n = result.expect("binary result");
                 match op {
                     Binary::Add | Binary::Sub => {
-                        let width = i.results[0].width;
-                        let recipe = if *op == Binary::Add {
-                            Recipe::Add(x, y, width)
-                        } else {
-                            Recipe::Sub(x, y, width)
-                        };
-                        self.origins.defs.insert(n, recipe);
+                        self.arithmetic(i, x, y, n, *op == Binary::Sub);
                     }
                     Binary::And => {
                         let align_mask = |operand: &Operand| {
-                            if let Operand::Imm(k) = operand {
-                                signed_constant(k).is_some_and(|s| [-2, -4, -8, -16].contains(&s))
-                            } else {
-                                false
-                            }
+                            self.constant(operand)
+                                .and_then(signed_constant)
+                                .is_some_and(|s| [-2, -4, -8, -16].contains(&s))
                         };
                         if let Some(idx) = i.args.iter().position(align_mask) {
-                            self.origins
-                                .defs
-                                .insert(n, Recipe::Align(if idx == 0 { y } else { x }));
+                            self.g.affine(Affine {
+                                base: if idx == 0 { y } else { x },
+                                result: n,
+                                delta: 0,
+                                width: i.results[0].width,
+                                kind: AffineKind::Alignment,
+                            });
                         } else {
                             self.numeric(n, &[x, y], None);
                         }
@@ -414,10 +346,9 @@ impl Extract {
                         self.g.require(y, Tag::Integer);
                     }
                     Binary::Rol | Binary::Ror => {
-                        // Dynamic rotate includes a zero-count path (e.g. aligned word loads).
-                        if let Operand::Imm(k) = &i.args[1] {
-                            let width = u64::from(k.width().bits());
-                            let identity = k.as_biguint().map_or_else(
+                        let identity = self.constant(&i.args[1]).is_some_and(|k| {
+                            let width = u64::from(i.results[0].width.bits());
+                            k.as_biguint().map_or_else(
                                 || k.low_u64().is_multiple_of(width),
                                 |n| {
                                     n.iter_u32_digits()
@@ -425,11 +356,9 @@ impl Extract {
                                         .fold(0u64, |rem, d| ((rem << 32) | u64::from(d)) % width)
                                         == 0
                                 },
-                            );
-                            if identity {
-                                self.g.flow(x, n);
-                            }
-                        } else {
+                            )
+                        });
+                        if identity || (*op == Binary::Ror && self.word_load_rotate(i)) {
                             self.g.flow(x, n);
                         }
                         self.g.require(y, Tag::Integer);
@@ -443,15 +372,11 @@ impl Extract {
             Op::Adc | Op::Sbb => {
                 let (x, y) = ab();
                 let n = result.expect("arithmetic result");
-                if matches!(&i.args[2],Operand::Imm(flag) if flag.low_u64()==0) {
-                    self.origins.defs.insert(
-                        n,
-                        if i.op == Op::Adc {
-                            Recipe::Add(x, y, i.results[0].width)
-                        } else {
-                            Recipe::Sub(x, y, i.results[0].width)
-                        },
-                    );
+                if self
+                    .constant(&i.args[2])
+                    .is_some_and(|flag| flag.low_u64() == 0)
+                {
+                    self.arithmetic(i, x, y, n, i.op == Op::Sbb);
                 }
                 self.g.require(c.expect("flag"), Tag::Boolean);
                 for p in &i.results[1..] {
@@ -555,7 +480,13 @@ pub(crate) fn extract(
     let mut x = Extract {
         g,
         ids,
-        origins: Origins::default(),
+        defs: f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .flat_map(|i| i.results.iter().map(move |p| (p.id, i)))
+            .collect(),
+        pointer_width: abi.pointer_width,
         mem: vec![],
     };
     let interface = &known[&key];
@@ -572,7 +503,7 @@ pub(crate) fn extract(
         // The external entry is an additional predecessor, not the loop backedge.
         for value in initial.values_mut() {
             let external = x.g.fresh();
-            x.copy(external, *value);
+            x.g.flow(external, *value);
             *value = external;
         }
     }
@@ -593,7 +524,7 @@ pub(crate) fn extract(
         for (index, i) in bb.insts.iter().enumerate() {
             if let Op::ReadReg(r, _) = i.op {
                 let val = *regs.entry(r).or_insert_with(|| x.g.fresh());
-                x.copy(val, x.ids[&i.results[0].id]);
+                x.g.flow(val, x.ids[&i.results[0].id]);
             } else if let Op::WriteReg(r, _) = i.op {
                 let val = x.arg(&i.args[0]);
                 regs.insert(r, val);
@@ -646,11 +577,11 @@ pub(crate) fn extract(
             let idx = edge.block.0 as usize;
             for (&r, &dst) in &entries[idx] {
                 let src = *regs.entry(r).or_insert_with(|| x.g.fresh());
-                x.copy(src, dst);
+                x.g.flow(src, dst);
             }
             for (p, o) in f.blocks[idx].params.iter().zip(&edge.args) {
                 let src = x.arg(o);
-                x.copy(src, x.ids[&p.id]);
+                x.g.flow(src, x.ids[&p.id]);
             }
         }
     }
@@ -661,46 +592,12 @@ pub(crate) fn extract(
             slots.insert(site, offset);
         }
     }
-    // Choose observed address roots first, not whichever SSA temporary happens to have the
-    // lowest ID. In particular, keep a loop-header pointer as the base of its latch increment.
-    for &(_, addr, _, _) in &x.mem {
-        x.origins.shape(addr, false);
-    }
-    let mut origins = BTreeMap::new();
-    for raw in 0..x.g.count {
-        let id = Node(raw);
-        if let Shape::Base(base, delta, width) = x.origins.shape(id, false)
-            && base != id
-        {
-            if delta == 0 {
-                // Modular cancellation restores the original value even when there was no
-                // syntactic copy edge. Existing copy chains do not need a transitive shortcut.
-                if matches!(
-                    x.origins.defs.get(&id),
-                    Some(Recipe::Add(..) | Recipe::Sub(..))
-                ) {
-                    x.g.flow(base, id);
-                }
-            } else if let Some(width) = width {
-                origins.insert(id, (base, delta, width));
-            }
-        }
-    }
-    // Only the local bus-access heuristic may look through alignment masks.
-    x.origins.cache.clear();
     for (site, addr, mut field, val) in x.mem {
         if let Some(&off) = slots.get(&site) {
             field.offset = off;
             x.g.field(stack, field, val);
         } else {
-            let base = match x.origins.shape(addr, true) {
-                Shape::Base(n, off, _) => {
-                    field.offset = off;
-                    n
-                }
-                Shape::Constant(_) => addr,
-            };
-            x.g.field(base, field, val);
+            x.g.field(addr, field, val);
         }
     }
     Local {
@@ -708,6 +605,5 @@ pub(crate) fn extract(
         values: x.ids,
         signature,
         calls,
-        origins,
     }
 }

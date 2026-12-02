@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
-use ir_core::ast::{Access, Binary, Bits, Endian, Op, RegId, Unary, Width};
+use ir_core::ast::{
+    Access, BarrierReason, Binary, Bits, Endian, Op, RegId, TrapReason, Unary, Width,
+};
 use ir_eval::pure::eval_pure;
 use num_bigint::BigUint;
 
@@ -525,8 +527,8 @@ fn evaluation_appends_and_rejects_architectural_ops() {
         Op::WriteReg(RegId(3), width(8)),
         Op::ReadMem(access),
         Op::WriteMem(access),
-        Op::Trap(0),
-        Op::Barrier(0),
+        Op::Trap(TrapReason::Arch(0)),
+        Op::Barrier(BarrierReason::Arch(0)),
         Op::DeviceRead(0, width(8)),
         Op::DeviceWrite(0, width(8)),
     ] {

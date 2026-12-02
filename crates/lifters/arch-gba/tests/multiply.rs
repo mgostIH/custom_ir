@@ -1,8 +1,8 @@
 mod common;
 
-use arch_gba::{ARM, C, N, T, THUMB, UNIMPLEMENTED, V, Z};
+use arch_gba::{ARM, C, N, T, THUMB, V, Z};
 use ir_core::{
-    ast::{Bits, ContextId, RegId, Width},
+    ast::{Bits, ContextId, RegId, TrapReason, Width},
     provenance::Address,
 };
 use ir_eval::{Exit, memory::Ram};
@@ -218,7 +218,7 @@ fn arm_multiply_traps_unpredictable_registers_and_reserved_bits() {
         let mut ram = state([1, 2, 3, 4], 0b1011);
         assert_eq!(
             common::run(&opcode.to_le_bytes(), ARM, PC, &mut ram).expect("execute trapping form"),
-            Exit::Trap(UNIMPLEMENTED),
+            Exit::Trap(TrapReason::Unimplemented),
             "{opcode:08x}"
         );
         assert_eq!(flags(&ram), 0b1011);

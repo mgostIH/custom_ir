@@ -67,6 +67,42 @@ pub struct Access {
     pub align: u16,
 }
 
+/// An IR-defined trap or an architecture-specific trap code.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TrapReason {
+    Unimplemented,
+    FpSubnormal,
+    FpRoundingMode,
+    Arch(u32),
+}
+
+impl std::fmt::Display for TrapReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unimplemented => f.write_str("unimplemented"),
+            Self::FpSubnormal => f.write_str("fp_subnormal"),
+            Self::FpRoundingMode => f.write_str("fp_rounding_mode"),
+            Self::Arch(code) => std::fmt::Display::fmt(code, f),
+        }
+    }
+}
+
+/// A general ordering fence or an architecture-specific barrier code.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum BarrierReason {
+    Fence,
+    Arch(u32),
+}
+
+impl std::fmt::Display for BarrierReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fence => f.write_str("fence"),
+            Self::Arch(code) => std::fmt::Display::fmt(code, f),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Op {
     Const(Bits),
@@ -87,8 +123,8 @@ pub enum Op {
     WriteReg(RegId, Width),
     ReadMem(Access),
     WriteMem(Access),
-    Trap(u32),
-    Barrier(u32),
+    Trap(TrapReason),
+    Barrier(BarrierReason),
     DeviceRead(u32, Width),
     DeviceWrite(u32, Width),
 }
@@ -154,7 +190,7 @@ pub enum Term {
         continuation: Edge,
     },
     Return(Vec<Operand>),
-    TrapExit(u32),
+    TrapExit(TrapReason),
 }
 
 macro_rules! term_visitors {

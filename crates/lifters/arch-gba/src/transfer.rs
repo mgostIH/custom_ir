@@ -181,7 +181,7 @@ fn single(b: &mut Builder, load: bool, data: Data, rd: Reg, index: Index) {
         } else {
             store_reg(b, rd)
         };
-        store(b, address, data.width(), value);
+        write_mem(b, address, data.width(), value);
         if index.writeback {
             b.write(rn, updated);
         }
@@ -196,70 +196,16 @@ fn add(b: &mut Builder, base: Val, offset: u32) -> Val {
     }
 }
 
-fn access(width: Width) -> Access {
+fn cpu_access(width: Width) -> Access {
     Access {
         width,
         endian: Endian::Little,
-        align: width.bits() / 8,
-    }
-}
-
-fn align_down(b: &mut Builder, addr: Val, mask: u32) -> Val {
-    match addr {
-        Val::Lit(_, n) => word(n as u32 & !mask),
-        Val::Ssa(_) => b.bin(Binary::And, addr, word(!mask)),
+        align: 1,
     }
 }
 
 fn read_mem(b: &mut Builder, address: Val, width: Width) -> Val {
-    b.emit(Op::ReadMem(access(width)), width, &[address])
-}
-
-// Game Pak save has an 8-bit bus, including its 0x0F mirror. Alignment is applied by the
-// destination, not before region selection: the save chip sees the original low address bits.
-fn bus_arms<const K: usize>(
-    b: &mut Builder,
-    address: Val,
-    widths: [Width; K],
-    save: impl FnOnce(&mut Builder) -> [Val; K],
-    normal: impl FnOnce(&mut Builder) -> [Val; K],
-) -> [Val; K] {
-    if let Val::Lit(_, n) = address {
-        return if crate::bus::region(n as u32) == crate::bus::Region::GamePakSave {
-            save(b)
-        } else {
-            normal(b)
-        };
-    }
-    let window = b.bin(Binary::And, address, word(0xfe00_0000));
-    let is_save = b.bin(Binary::Eq, window, word(0x0e00_0000));
-    b.fork(is_save, widths, save, normal)
-}
-
-fn bus_read(b: &mut Builder, address: Val, width: Width) -> Val {
-    if width == Width::B8 {
-        return read_mem(b, address, width);
-    }
-    let [v] = bus_arms(
-        b,
-        address,
-        [width],
-        |b| {
-            let byte = read_mem(b, address, Width::B8);
-            let byte = b.emit(Op::ZExt(width), width, &[byte]);
-            let repeated = if width == Width::B16 {
-                0x101
-            } else {
-                0x0101_0101
-            };
-            [b.bin(Binary::Mul, byte, crate::build::lit(width, repeated))]
-        },
-        |b| {
-            let aligned = align_down(b, address, u32::from(width.bits() / 8 - 1));
-            [read_mem(b, aligned, width)]
-        },
-    );
-    v
+    b.emit(Op::ReadMem(cpu_access(width)), width, &[address])
 }
 
 fn extend(b: &mut Builder, value: Val, signed: bool) -> Val {
@@ -285,7 +231,7 @@ fn read(b: &mut Builder, address: Val, data: Data) -> Val {
         Data::SignedHalf => {
             // Exactly one bus read: GBA LDRSH at an odd address behaves as LDRSB.
             let signed_read = |b: &mut Builder, width| {
-                let value = bus_read(b, address, width);
+                let value = read_mem(b, address, width);
                 extend(b, value, true)
             };
             match address {
@@ -305,10 +251,10 @@ fn read(b: &mut Builder, address: Val, data: Data) -> Val {
     }
 }
 
-// LDR and LDRH rotate a zero-extended aligned fetch, not the address or a narrow value.
+// LDR and LDRH rotate the bus result, zero-extending a halfword before rotation.
 fn read_rotated(b: &mut Builder, address: Val, width: Width) -> Val {
     let mask = u32::from(width.bits() / 8 - 1);
-    let mut value = bus_read(b, address, width);
+    let mut value = read_mem(b, address, width);
     if width == Width::B16 {
         value = extend(b, value, false);
     }
@@ -334,32 +280,7 @@ fn write_mem(b: &mut Builder, address: Val, width: Width, value: Val) {
     } else {
         b.emit(Op::Trunc(width), width, &[value])
     };
-    b.effect(Op::WriteMem(access(width)), &[address, value]);
-}
-
-fn store(b: &mut Builder, address: Val, width: Width, value: Val) {
-    let mask = u32::from(width.bits() / 8 - 1);
-    if mask == 0 {
-        write_mem(b, address, width, value);
-        return;
-    }
-    bus_arms(
-        b,
-        address,
-        [],
-        |b| {
-            let lane = b.bin(Binary::And, address, word(mask));
-            let shift = b.bin(Binary::Shl, lane, word(3));
-            let selected = b.bin(Binary::LShr, value, shift);
-            write_mem(b, address, Width::B8, selected);
-            []
-        },
-        |b| {
-            let aligned = align_down(b, address, mask);
-            write_mem(b, aligned, width, value);
-            []
-        },
-    );
+    b.effect(Op::WriteMem(cpu_access(width)), &[address, value]);
 }
 
 fn store_reg(b: &mut Builder, reg: Reg) -> Val {
@@ -411,7 +332,7 @@ fn multiple(
         let address = add(b, start, i as u32 * 4);
         if load {
             // Unlike LDR, LDM reads an aligned word without rotation.
-            let value = bus_read(b, address, Width::B32);
+            let value = read_mem(b, address, Width::B32);
             // ARM LDM writes back after the first read; a subsequent load of Rn wins.
             // Thumb LDM encodes no writeback when Rn is in the list (as decoded).
             if i == 0 && writeback {
@@ -425,7 +346,7 @@ fn multiple(
             } else {
                 store_reg(b, reg)
             };
-            store(b, address, Width::B32, value);
+            write_mem(b, address, Width::B32, value);
             if i == 0 && writeback {
                 b.write(rn, updated);
             }
@@ -497,6 +418,6 @@ fn swap(b: &mut Builder, data: Data, rd: Reg, rm: Reg, rn: Reg) {
     // Single-threaded replay runs both memory effects within the same instruction, in bus order.
     let width = data.width();
     let previous = read(b, address, data);
-    store(b, address, width, source);
+    write_mem(b, address, width, source);
     b.write(rd, previous);
 }

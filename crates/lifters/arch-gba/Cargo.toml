@@ -6,10 +6,10 @@ edition.workspace = true
 [dependencies]
 arch-common = { path = "../arch-common" }
 ir-core = { path = "../../ir-core" }
+ir-eval = { path = "../../ir-eval" }
 unarm = { version = "2.3.0", default-features = false, features = ["arm", "thumb", "v4t"] }
 
 [dev-dependencies]
-ir-eval = { path = "../../ir-eval" }
 ir-passes = { path = "../../ir-passes" }
 
 [lints]

@@ -8,7 +8,8 @@ use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB};
 use ir_core::{
     ast::{
-        Binding, Bits, Block, ContextId, Function, Inst, Op, Operand, RegId, Term, ValueId, Width,
+        BarrierReason, Binding, Bits, Block, ContextId, Function, Inst, Op, Operand, RegId, Term,
+        ValueId, Width,
     },
     provenance::Address,
     smt,
@@ -108,7 +109,7 @@ fn host_state_cases(out: &mut impl Write) -> Result<(), String> {
                     args: vec![value.clone()],
                 },
                 Inst {
-                    op: Op::Barrier(0),
+                    op: Op::Barrier(BarrierReason::Fence),
                     results: vec![],
                     args: vec![],
                 },
@@ -135,6 +136,53 @@ fn host_state_cases(out: &mut impl Write) -> Result<(), String> {
     let mut stale = f.clone();
     stale.blocks[0].term = Term::Return(vec![value]);
     emit(out, "host-stale-read", &f, &stale)
+}
+
+fn memory_cases(out: &mut impl Write) -> Result<(), String> {
+    use ir_core::{
+        MemoryContract::{Normal, PreciseFaults},
+        text::parse,
+    };
+    use ir_passes::canonicalize_with_contract;
+    let f = parse(
+        "fn @mem() -> bv8 {
+        entry:
+            write_reg[0, bv8] 7:bv8
+            write_mem[bv8, le, align=1] 3:bv32, 1:bv8
+            %v: bv8 = read_mem[bv8, le, align=1] 4:bv32
+            %r: bv8 = read_reg[0, bv8]
+            write_reg[0, bv8] %v
+            ret %r
+    }",
+    )?;
+    let normal = canonicalize_with_contract(&f, Normal)?;
+    let precise = canonicalize_with_contract(&f, PreciseFaults)?;
+    for (name, contract, rhs) in [
+        ("mem-normal", Normal, &normal),
+        ("mem-precise", PreciseFaults, &precise),
+        ("mem-missing-fault-snapshot", PreciseFaults, &normal),
+    ] {
+        writeln!(
+            out,
+            "; case {name}\n{}",
+            smt::equivalence_with_contract(&f, rhs, contract)?
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let before = parse(
+        "fn @caller() -> bv8 {
+        entry:
+            write_reg[0, bv8] 7:bv8
+            call 0:bv32, 256:bv32, resume
+        resume:
+            %r: bv8 = read_reg[0, bv8]
+            ret %r
+    }",
+    )?;
+    emit(out, "call-suspension", &before, &before)?;
+    let mut stale = before.clone();
+    stale.blocks[1].term = Term::Return(vec![Operand::Imm(Bits::from_u64(Width::B8, 7))]);
+    emit(out, "call-clobber", &before, &stale)
 }
 
 fn main() -> Result<(), String> {
@@ -175,6 +223,7 @@ fn main() -> Result<(), String> {
     emit(&mut out, "dereference-state", &thumb, &thumb_dest)?;
 
     host_state_cases(&mut out)?;
+    memory_cases(&mut out)?;
 
     out.flush().map_err(|error| error.to_string())
 }

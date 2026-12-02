@@ -1,5 +1,16 @@
-//! Decode the CPU address window only. Timing, Game Pak GPIO/EEPROM, BIOS read protection,
-//! and open-bus values require an external system model; never turn those into ordinary RAM.
+//! Translate ARM7TDMI data-memory requests to physical GBA bus transactions.
+//!
+//! Timing, Game Pak GPIO/EEPROM, BIOS read protection, and open bus still require an
+//! external system model; the adapter does not turn those regions into ordinary RAM.
+use ir_core::ast::{Access, Bits, Endian, Width};
+use ir_eval::{Event, MachineEnv};
+
+const BYTE: Access = Access {
+    width: Width::B8,
+    endian: Endian::Little,
+    align: 1,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Region {
     Bios,
@@ -28,4 +39,70 @@ pub fn region(address: u32) -> Region {
         14..=15 => Region::GamePakSave,
         _ => Region::Unmapped,
     }
+}
+
+/// Wrap the physical bus host when replaying IR from the GBA lifter.
+///
+/// CPU memory events carry the original effective address, the CPU transfer width,
+/// and `align=1` (the CPU accepts unaligned addresses). The physical host sees one
+/// naturally aligned transaction per event on the normal bus. On the 8-bit Game Pak
+/// save bus it sees one byte transaction at the original address: reads replicate the
+/// byte across the CPU result, and writes select the lane named by the low address bits.
+/// The CPU's own word/halfword load rotation happens in IR after the read.
+/// Non-memory events and callback errors pass through in order.
+pub struct GbaBus<E> {
+    pub inner: E,
+}
+
+impl<E: MachineEnv> MachineEnv for GbaBus<E> {
+    fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        match event {
+            Event::ReadMem(address, cpu) => {
+                let (address, physical) = physical_access(address, cpu)?;
+                let result = self.inner.event(Event::ReadMem(address, physical))?;
+                if physical.width == cpu.width {
+                    return Ok(result);
+                }
+                result
+                    .map(|byte| {
+                        if byte.width() != Width::B8 {
+                            return Err("GBA save bus read did not return a byte".into());
+                        }
+                        Ok(Bits::from_u64(cpu.width, byte.low_u64() * 0x0101_0101))
+                    })
+                    .transpose()
+            }
+            Event::WriteMem(address, cpu, value) => {
+                let (address, physical) = physical_access(address, cpu)?;
+                if physical.width == cpu.width {
+                    return self.inner.event(Event::WriteMem(address, physical, value));
+                }
+                let lane = address & u64::from(cpu.width.bits() / 8 - 1);
+                let byte = Bits::from_u64(Width::B8, value.low_u64() >> (lane * 8));
+                self.inner.event(Event::WriteMem(address, physical, &byte))
+            }
+            other @ (Event::ReadReg(..)
+            | Event::WriteReg(..)
+            | Event::Trap(_)
+            | Event::Barrier(_)
+            | Event::DeviceRead(..)
+            | Event::DeviceWrite(..)) => self.inner.event(other),
+        }
+    }
+}
+
+fn physical_access(address: u64, cpu: Access) -> Result<(u64, Access), String> {
+    let cpu_address = u32::try_from(address).map_err(|_| "GBA address exceeds 32 bits")?;
+    if cpu.endian != Endian::Little
+        || cpu.align != 1
+        || !matches!(cpu.width, Width::B8 | Width::B16 | Width::B32)
+    {
+        return Err("invalid GBA CPU memory access".into());
+    }
+    // Select the bus before alignment: the save chip sees the original low address bits.
+    if region(cpu_address) == Region::GamePakSave {
+        return Ok((address, BYTE));
+    }
+    let align = cpu.width.bits() / 8;
+    Ok((address & !u64::from(align - 1), Access { align, ..cpu }))
 }

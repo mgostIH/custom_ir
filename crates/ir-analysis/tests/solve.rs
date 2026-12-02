@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use ir_analysis::model::{Affine, AffineKind};
 use ir_analysis::{AccessKind, Field, Graph, Node, Tag, solve::solve};
 use ir_core::ast::Width;
 
@@ -17,6 +18,16 @@ fn store(offset: i64, width: Width) -> Field {
         width,
         access: AccessKind::Store,
     }
+}
+
+fn shift(g: &mut Graph, base: Node, result: Node, delta: i64) {
+    g.affine(Affine {
+        base,
+        result,
+        delta,
+        width: Width::B32,
+        kind: AffineKind::Exact,
+    });
 }
 
 #[test]
@@ -340,6 +351,116 @@ fn projections_at_the_same_base_participate_in_variance() -> Result<(), String> 
 }
 
 #[test]
+fn affine_fields_follow_inherited_variance_evidence() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [
+        base,
+        interior,
+        slot,
+        reloaded,
+        view,
+        payload,
+        sibling,
+        other_base,
+        other_value,
+    ] = std::array::from_fn(|_| g.fresh());
+    shift(&mut g, base, interior, 4);
+    shift(&mut g, reloaded, view, 8);
+    g.field(slot, store(0, Width::B32), interior);
+    g.field(slot, load(0, Width::B32), reloaded);
+    g.field(view, load(0, Width::B16), payload);
+    // Sharing a supertype with the reloaded address does not couple its base.
+    shift(&mut g, other_base, sibling, 16);
+    let joined = g.fresh();
+    g.flow(view, joined);
+    g.flow(sibling, joined);
+    g.field(other_base, load(16, Width::B32), other_value);
+    g.produce(payload, Tag::Signed);
+
+    let types = solve(&g)?;
+    for (node, offset) in [(view, 0), (reloaded, 8), (interior, 8), (base, 12)] {
+        assert_eq!(
+            types[node.0].fields[&load(offset, Width::B16)],
+            BTreeSet::from([payload])
+        );
+    }
+    assert!(
+        !types[other_base.0]
+            .fields
+            .contains_key(&load(16, Width::B16))
+    );
+    assert!(types[other_value.0].tags.is_empty());
+    Ok(())
+}
+
+#[test]
+fn affine_demands_do_not_turn_sibling_loads_into_observations() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [base, derived, left, right, l, r] = std::array::from_fn(|_| g.fresh());
+    shift(&mut g, base, derived, 8);
+    g.flow(derived, left);
+    g.flow(derived, right);
+    g.field(left, load(0, Width::B32), l);
+    g.field(right, load(0, Width::B32), r);
+    g.produce(l, Tag::Signed);
+    g.produce(r, Tag::Unsigned);
+    let types = solve(&g)?;
+    assert_eq!(
+        types[base.0].fields[&load(8, Width::B32)],
+        BTreeSet::from([l, r])
+    );
+    assert_eq!(types[l.0].tags, BTreeSet::from([Tag::Signed]));
+    assert_eq!(types[r.0].tags, BTreeSet::from([Tag::Unsigned]));
+    Ok(())
+}
+
+#[test]
+fn exact_affine_closure_keeps_first_loop_displacements_only() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [base, by_four, by_eight, first_step, second_step, payload] =
+        std::array::from_fn(|_| g.fresh());
+    shift(&mut g, base, by_four, 4);
+    shift(&mut g, base, by_eight, 8);
+    shift(&mut g, base, first_step, 16);
+    shift(&mut g, first_step, second_step, 32);
+    for predecessor in [by_four, by_eight, second_step] {
+        g.flow(predecessor, base);
+    }
+    g.field(base, load(0, Width::B32), payload);
+
+    let types = solve(&g)?;
+    assert_eq!(
+        types[base.0]
+            .fields
+            .keys()
+            .map(|field| field.offset)
+            .collect::<Vec<_>>(),
+        [0, 4, 8, 48]
+    );
+    Ok(())
+}
+
+#[test]
+fn affine_offsets_are_modular_and_zero_is_value_flow() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [base, copy, shifted, restored, payload] = std::array::from_fn(|_| g.fresh());
+    shift(&mut g, base, copy, 1 << 32);
+    shift(&mut g, copy, shifted, i64::from(i32::MAX));
+    shift(&mut g, shifted, restored, -i64::from(i32::MAX));
+    g.produce(base, Tag::Signed);
+    g.field(shifted, load(8, Width::B16), payload);
+
+    let types = solve(&g)?;
+    let wrapped = load(i64::from(i32::MIN) + 7, Width::B16);
+    assert_eq!(types[base.0].fields[&wrapped], BTreeSet::from([payload]));
+    assert_eq!(types[copy.0].fields[&wrapped], BTreeSet::from([payload]));
+    assert!(!types[shifted.0].tags.contains(&Tag::Signed));
+    assert!(types[copy.0].tags.contains(&Tag::Signed));
+    assert!(types[restored.0].tags.contains(&Tag::Signed));
+    Ok(())
+}
+
+#[test]
 fn rejects_out_of_range_ids_in_all_input_relations() -> Result<(), String> {
     let g = Graph {
         count: 1,
@@ -355,6 +476,11 @@ fn rejects_out_of_range_ids_in_all_input_relations() -> Result<(), String> {
     for (base, target) in [(valid, bad), (bad, valid)] {
         let mut malformed = g.clone();
         malformed.fields.insert((base, load(0, Width::B8), target));
+        assert!(solve(&malformed).is_err());
+    }
+    for (base, result) in [(valid, bad), (bad, valid)] {
+        let mut malformed = g.clone();
+        shift(&mut malformed, base, result, 4);
         assert!(solve(&malformed).is_err());
     }
     let mut malformed = g.clone();

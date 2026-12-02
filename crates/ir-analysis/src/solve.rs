@@ -1,14 +1,17 @@
 //! Finite Retypd-style closure over the observed nodes and field labels.
 use egglog::{Core, EGraph, Error, FullState, Read, Value, Write};
 use ir_core::ast::Width;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::model::{AccessKind, Field, Graph, Inferred, Node, Tag};
+use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag};
 
 // A projection is keyed by (base, access, offset, width), with access 0 = load, 1 = store.
 // Sub holds generating edges, not all reachable pairs. Carry observed projections through
 // those edges so that only paths relevant to variance are explored.
 const RULES: &str = r#"
 (relation Sub (i64 i64))
+(relation Variance (i64 i64))
+(relation AffineBase (i64 i64))
 (relation FieldEdge (i64 i64 i64 i64 i64))
 (relation SuperField (i64 i64 i64 i64 i64))
 (relation Requires (i64 i64))
@@ -21,14 +24,17 @@ const RULES: &str = r#"
 
 ; Meet inherited supertype witnesses only at an observed projection of the same access.
 ; Two inherited loads (or two inherited stores) have no variance relation to each other.
-(rule ((FieldEdge a 0 o w x) (SuperField a 0 o w y) (!= x y)) ((Sub x y)))
-(rule ((FieldEdge a 1 o w x) (SuperField a 1 o w y) (!= x y)) ((Sub y x)))
+(rule ((FieldEdge a 0 o w x) (SuperField a 0 o w y) (!= x y)) ((Variance x y)))
+(rule ((FieldEdge a 1 o w x) (SuperField a 1 o w y) (!= x y)) ((Variance y x)))
 
 ; A common subtype p can accept a store through a and supply a load through b:
 ; a.store <: p.store <: p.load <: b.load. Neither missing projection needs a fresh node.
-(rule ((SuperField p 1 o w x) (SuperField p 0 o w y) (!= x y)) ((Sub x y)))
+(rule ((SuperField p 1 o w x) (SuperField p 0 o w y) (!= x y)) ((Variance x y)))
+(rule ((Variance a b)) ((Sub a b)))
 
 (rule ((Sub a b) (Requires b t)) ((Requires a t)))
+; Pointer demand crosses exact address arithmetic; scalar evidence does not.
+(rule ((AffineBase base result) (Requires result 3)) ((Requires base 3)))
 (rule ((Sub a b) (Produces a t)) ((Produces b t)))
 (rule ((Requires a t)) ((Evidence a t)))
 (rule ((Produces a t)) ((Evidence a t)))
@@ -61,17 +67,52 @@ const fn tag_code(tag: Tag) -> i64 {
     }
 }
 
+type Observation = (Node, Field, Node);
+type Subtypes = BTreeSet<(Node, Node)>;
+
+pub(crate) struct Saturation {
+    pub types: Vec<Inferred>,
+    pub subtypes: Subtypes,
+    pub fields: BTreeSet<Observation>,
+    pub requires: BTreeSet<(Node, Tag)>,
+    pub produces: BTreeSet<(Node, Tag)>,
+}
+
 /// Saturate the graph, returning one sketch per input node. Edges refer to those same
 /// nodes, so recursive shapes remain finite. Scalar evidence is not checked for consistency.
 pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
+    Ok(solve_inner(g, false)?.types)
+}
+
+pub(crate) fn saturate(g: &Graph) -> Result<Saturation, String> {
+    solve_inner(g, true)
+}
+
+fn solve_inner(g: &Graph, collect: bool) -> Result<Saturation, String> {
     let count = validate(g)?;
     let mut types = Vec::new();
     types
         .try_reserve_exact(g.count)
         .map_err(|error| format!("allocating sketches for {} nodes: {error}", g.count))?;
     types.resize_with(g.count, Inferred::default);
-    if count == 0 {
-        return Ok(types);
+    let mut result = Saturation {
+        types,
+        subtypes: if collect || !g.affines.is_empty() {
+            g.subtypes.clone()
+        } else {
+            BTreeSet::new()
+        },
+        fields: if collect {
+            g.fields.clone()
+        } else {
+            BTreeSet::new()
+        },
+        requires: BTreeSet::new(),
+        produces: BTreeSet::new(),
+    };
+    add_affine_identities(&g.affines, &mut result.subtypes);
+    if count == 0 || (g.fields.is_empty() && g.requires.is_empty() && g.produces.is_empty()) {
+        return Ok(result);
     }
 
     let mut db = EGraph::default().with_num_threads(1);
@@ -81,20 +122,19 @@ pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
         for &(sub, sup) in &g.subtypes {
             state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
         }
-        if !g.fields.is_empty() || !g.requires.is_empty() || !g.produces.is_empty() {
-            add_chain_shortcuts(&mut state, g)?;
+        for &(sub, sup) in &result.subtypes {
+            if !g.subtypes.contains(&(sub, sup)) {
+                state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
+            }
         }
-        for &(base, field, target) in &g.fields {
-            state.add(
-                "FieldEdge",
-                (
-                    base.0 as i64,
-                    i64::from(field.access == AccessKind::Store),
-                    field.offset,
-                    i64::from(field.width.bits()),
-                    target.0 as i64,
-                ),
-            )?;
+        for &a in &g.affines {
+            if a.kind == AffineKind::Exact && a.base != a.result {
+                state.add("AffineBase", (a.base.0 as i64, a.result.0 as i64))?;
+            }
+        }
+        add_chain_shortcuts(&mut state, g)?;
+        for &observation in &g.fields {
+            add_field(&mut state, "FieldEdge", observation)?;
         }
         for &(node, tag) in &g.requires {
             state.add("Requires", (node.0 as i64, tag_code(tag)))?;
@@ -105,21 +145,70 @@ pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
         Ok(())
     })
     .map_err(egg_error)?;
-    db.parse_and_run_program(None, "(run-schedule (saturate (run)))")
+    let mut projected = Projected::default();
+    loop {
+        if !g.affines.is_empty() && !g.fields.is_empty() {
+            let incoming = AddressGraph::new(g.count, &result.subtypes, &g.affines);
+            let next = incoming.project(&g.fields)?;
+            db.update(|mut state| {
+                for &field in next.direct.difference(&projected.direct) {
+                    add_field(&mut state, "FieldEdge", field)?;
+                }
+                for &field in next.inherited.difference(&projected.inherited) {
+                    add_field(&mut state, "SuperField", field)?;
+                    add_field(&mut state, "SketchEdge", field)?;
+                }
+                for &field in next.aligned.difference(&projected.aligned) {
+                    add_field(&mut state, "SketchEdge", field)?;
+                }
+                Ok(())
+            })
+            .map_err(egg_error)?;
+            projected.direct.extend(next.direct);
+            projected.inherited.extend(next.inherited);
+            projected.aligned.extend(next.aligned);
+        }
+        db.parse_and_run_program(None, "(run-schedule (saturate (run)))")
+            .map_err(egg_error)?;
+        if !collect && (g.affines.is_empty() || g.fields.is_empty()) {
+            break;
+        }
+        let before = result.subtypes.len();
+        db.update(|state| {
+            read_relation(&state, "Variance", |[a, b]| {
+                result.subtypes.insert((node_id(a)?, node_id(b)?));
+                Ok(())
+            })
+        })
         .map_err(egg_error)?;
+        if result.subtypes.len() == before || g.affines.is_empty() {
+            break;
+        }
+    }
 
-    for &(base, field, target) in &g.fields {
-        record_field(&mut types, base, field, target)?;
+    if collect {
+        result.fields.extend(projected.direct.iter().copied());
+    }
+    let types = &mut result.types;
+    for &(base, field, target) in g.fields.iter().chain(&projected.direct) {
+        record_field(types, base, field, target)?;
     }
     db.update(|state| {
         read_relation(&state, "Evidence", |[n, tag]| {
-            let tag = usize::try_from(tag)
-                .ok()
-                .and_then(|i| TAGS.get(i))
-                .ok_or_else(|| format!("invalid inferred tag {tag}"))?;
-            sketch(&mut types, node_id(n)?)?.tags.insert(*tag);
+            sketch(types, node_id(n)?)?.tags.insert(inferred_tag(tag)?);
             Ok(())
         })?;
+        if collect {
+            for (relation, evidence) in [
+                ("Requires", &mut result.requires),
+                ("Produces", &mut result.produces),
+            ] {
+                read_relation(&state, relation, |[n, tag]| {
+                    evidence.insert((node_id(n)?, inferred_tag(tag)?));
+                    Ok(())
+                })?;
+            }
+        }
         read_relation(
             &state,
             "SketchEdge",
@@ -142,19 +231,332 @@ pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
                 };
                 // Prefer a base's own projection when it was observed. For absent labels,
                 // use the existing witness nodes instead of inventing or unifying projections.
-                if g.fields
-                    .range((base, field, Node(0))..=(base, field, Node(usize::MAX)))
-                    .next()
-                    .is_none()
+                let key = (base, field, Node(0))..=(base, field, Node(usize::MAX));
+                if g.fields.range(key.clone()).next().is_none()
+                    && projected.direct.range(key).next().is_none()
                 {
-                    record_field(&mut types, base, field, target)?;
+                    record_field(types, base, field, target)?;
                 }
                 Ok(())
             },
         )
     })
     .map_err(egg_error)?;
-    Ok(types)
+    Ok(result)
+}
+
+fn inferred_tag(tag: i64) -> Result<Tag, String> {
+    usize::try_from(tag)
+        .ok()
+        .and_then(|i| TAGS.get(i))
+        .copied()
+        .ok_or_else(|| format!("invalid inferred tag {tag}"))
+}
+
+fn add_field(
+    state: &mut FullState<'_, '_>,
+    relation: &str,
+    (base, field, target): Observation,
+) -> Result<(), Error> {
+    state.add(
+        relation,
+        (
+            base.0 as i64,
+            i64::from(field.access == AccessKind::Store),
+            field.offset,
+            i64::from(field.width.bits()),
+            target.0 as i64,
+        ),
+    )?;
+    Ok(())
+}
+
+fn add_affine_identities(affines: &BTreeSet<Affine>, subtypes: &mut Subtypes) {
+    let mut incoming = BTreeMap::new();
+    for &a in affines.iter().filter(|a| a.kind == AffineKind::Exact) {
+        if a.identity() && a.base != a.result {
+            subtypes.insert((a.base, a.result));
+        }
+        incoming
+            .entry((a.width, a.result))
+            .and_modify(|edge| *edge = None)
+            .or_insert(Some(a));
+    }
+
+    // On a chain of same-width exact definitions, a repeated modular displacement
+    // proves that the later value equals its ancestor. Match along that path only:
+    // do not conflate distinct projections of a common base or any control-flow join.
+    let mut children = BTreeMap::<_, Vec<Affine>>::new();
+    for a in incoming.values().flatten() {
+        children.entry((a.width, a.base)).or_default().push(*a);
+    }
+    let mut path = BTreeMap::new();
+    let mut stack = Vec::new();
+    for &(width, root) in children.keys() {
+        if matches!(incoming.get(&(width, root)), Some(Some(_))) {
+            // This node is already on an acyclic chain, or belongs to a cycle
+            // with no exact-only root; cyclic projection handles the latter.
+            continue;
+        }
+        path.clear();
+        path.insert(0i64, root);
+        stack.push((0, None, children[&(width, root)].iter()));
+        while let Some((offset, previous, next)) = stack.last_mut() {
+            if let Some(&a) = next.next() {
+                let offset = a.shift(*offset);
+                let previous = path.insert(offset, a.result);
+                if let Some(base) = previous
+                    && base != a.result
+                {
+                    subtypes.insert((base, a.result));
+                }
+                if let Some(next) = children.get(&(width, a.result)) {
+                    stack.push((offset, previous, next.iter()));
+                } else if let Some(base) = previous {
+                    path.insert(offset, base);
+                } else {
+                    path.remove(&offset);
+                }
+            } else {
+                if let Some(base) = *previous {
+                    path.insert(*offset, base);
+                } else {
+                    path.remove(offset);
+                }
+                stack.pop();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Projected {
+    direct: BTreeSet<Observation>,
+    inherited: BTreeSet<Observation>,
+    aligned: BTreeSet<Observation>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ProjectionKind {
+    Direct,
+    Inherited,
+    Aligned,
+}
+
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    to: Node,
+    affine: Option<&'a Affine>,
+}
+
+impl Step<'_> {
+    fn shifts(self) -> bool {
+        self.affine
+            .is_some_and(|a| a.kind == AffineKind::Exact && !a.identity())
+    }
+
+    fn translate(self, offset: i64, kind: ProjectionKind) -> Option<(i64, ProjectionKind)> {
+        use ProjectionKind::{Aligned, Direct, Inherited};
+        match self.affine {
+            None if kind == Aligned => None,
+            None => Some((offset, Inherited)),
+            Some(a) if a.kind == AffineKind::Exact => Some((a.shift(offset), kind)),
+            Some(_) if kind == Direct || kind == Aligned => Some((offset, Aligned)),
+            Some(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Demand {
+    at: Node,
+    offset: i64,
+    kind: ProjectionKind,
+    // Both reset on entering another SCC. In acyclic components there is no rank.
+    entry: Option<Node>,
+    widened: bool,
+}
+
+struct AddressGraph<'a> {
+    backward: Vec<Vec<Step<'a>>>,
+    component: Vec<usize>,
+    cyclic: Vec<bool>,
+}
+
+impl<'a> AddressGraph<'a> {
+    fn new(count: usize, subtypes: &Subtypes, affines: &'a BTreeSet<Affine>) -> Self {
+        let mut backward = vec![vec![]; count];
+        let mut forward = vec![vec![]; count];
+        for (base, result, affine) in subtypes
+            .iter()
+            .map(|&(a, b)| (a, b, None))
+            .chain(affines.iter().map(|a| (a.base, a.result, Some(a))))
+        {
+            backward[result.0].push(Step { to: base, affine });
+            forward[base.0].push(result);
+        }
+
+        // Only a supertype of an affine result can project through that relation.
+        let mut relevant = vec![false; count];
+        let mut pending = Vec::new();
+        let mut finished = Vec::new();
+        for seed in affines.iter().map(|a| a.result) {
+            if std::mem::replace(&mut relevant[seed.0], true) {
+                continue;
+            }
+            pending.push((seed, forward[seed.0].iter()));
+            while let Some((at, edges)) = pending.last_mut() {
+                if let Some(&next) = edges.next() {
+                    if !std::mem::replace(&mut relevant[next.0], true) {
+                        pending.push((next, forward[next.0].iter()));
+                    }
+                } else {
+                    finished.push(*at);
+                    pending.pop();
+                }
+            }
+        }
+
+        let mut component = vec![usize::MAX; count];
+        let mut cyclic = Vec::new();
+        let mut members = Vec::new();
+        for seed in finished.into_iter().rev() {
+            if component[seed.0] != usize::MAX {
+                continue;
+            }
+            let id = cyclic.len();
+            let mut displaces = false;
+            component[seed.0] = id;
+            members.push(seed);
+            while let Some(at) = members.pop() {
+                for step in &backward[at.0] {
+                    if relevant[step.to.0] && component[step.to.0] == usize::MAX {
+                        component[step.to.0] = id;
+                        members.push(step.to);
+                    }
+                    displaces |= component[step.to.0] == id && step.shifts();
+                }
+            }
+            cyclic.push(displaces);
+        }
+        Self {
+            backward,
+            component,
+            cyclic,
+        }
+    }
+
+    // Shortest internal rank is the minimum number of nonzero displacements from
+    // one incoming witness. A first pass may move on a shortest path, and the first
+    // non-shortest hop is retained as a boundary observation. After that, let it
+    // exit the SCC (including through copies), but do not shift it internally again.
+    // Thus a backedge can contribute its first offset, not its arbitrary repetitions.
+    fn ranks(&self, seed: Node) -> BTreeMap<Node, usize> {
+        let here = self.component[seed.0];
+        let mut pending = VecDeque::from([(seed, 0)]);
+        let mut distance = BTreeMap::from([(seed, 0)]);
+        while let Some((at, rank)) = pending.pop_front() {
+            if distance[&at] != rank {
+                continue;
+            }
+            for step in &self.backward[at.0] {
+                if self.component[step.to.0] != here {
+                    continue;
+                }
+                let shifted = step.shifts();
+                let next = rank + usize::from(shifted);
+                let prev = distance.entry(step.to).or_insert(usize::MAX);
+                if next < *prev {
+                    *prev = next;
+                    if shifted {
+                        pending.push_back((step.to, next));
+                    } else {
+                        pending.push_front((step.to, next));
+                    }
+                }
+            }
+        }
+        distance
+    }
+
+    fn entry(&self, n: Node) -> Option<Node> {
+        self.cyclic[self.component[n.0]].then_some(n)
+    }
+
+    fn project(&self, observations: &BTreeSet<Observation>) -> Result<Projected, String> {
+        // Acyclic joins can also have exponentially many candidate offsets. Fail
+        // explicitly on such inputs rather than conflating independent paths.
+        const MAX_DEMANDS: usize = 1_000_000;
+        let mut out = Projected::default();
+        let mut pending = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut ranks = BTreeMap::new();
+        let mut remaining = MAX_DEMANDS;
+        for &(at, field, target) in observations {
+            if self.component[at.0] == usize::MAX {
+                continue;
+            }
+            seen.clear();
+            ranks.clear();
+            let seed = Demand {
+                at,
+                offset: field.offset,
+                kind: ProjectionKind::Direct,
+                entry: self.entry(at),
+                widened: false,
+            };
+            seen.insert(seed);
+            pending.push(seed);
+            while let Some(d) = pending.pop() {
+                let here = self.component[d.at.0];
+                for &step in &self.backward[d.at.0] {
+                    let there = self.component[step.to.0];
+                    let same = here == there;
+                    if same && d.widened && step.shifts() {
+                        continue;
+                    }
+                    let Some((offset, kind)) = step.translate(d.offset, d.kind) else {
+                        continue;
+                    };
+                    if step.affine.is_some() {
+                        let dest = match kind {
+                            ProjectionKind::Direct => &mut out.direct,
+                            ProjectionKind::Inherited => &mut out.inherited,
+                            ProjectionKind::Aligned => &mut out.aligned,
+                        };
+                        dest.insert((step.to, Field { offset, ..field }, target));
+                    }
+                    if there == usize::MAX {
+                        continue;
+                    }
+                    let (entry, widened) = if same {
+                        let recur = !d.widened
+                            && d.entry.is_some_and(|seed| {
+                                let ranks = ranks.entry(seed).or_insert_with(|| self.ranks(seed));
+                                ranks[&d.at] + usize::from(step.shifts()) > ranks[&step.to]
+                            });
+                        (d.entry, d.widened || recur)
+                    } else {
+                        (self.entry(step.to), false)
+                    };
+                    let next = Demand {
+                        at: step.to,
+                        offset,
+                        kind,
+                        entry,
+                        widened,
+                    };
+                    if seen.insert(next) {
+                        remaining = remaining
+                            .checked_sub(1)
+                            .ok_or("affine field projection exceeds analysis state budget")?;
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 // Egglog propagates witnesses one edge per round. Along an unbranched path, add a link
@@ -232,6 +634,13 @@ fn validate(g: &Graph) -> Result<i64, String> {
     for &(base, _, target) in &g.fields {
         check(base)?;
         check(target)?;
+    }
+    for &a in &g.affines {
+        check(a.base)?;
+        check(a.result)?;
+        if a.width.bits() > 64 || (a.kind == AffineKind::Alignment && a.delta != 0) {
+            return Err(format!("invalid affine displacement: {a:?}"));
+        }
     }
     for &(node, _) in g.requires.iter().chain(&g.produces) {
         check(node)?;
