@@ -49,6 +49,53 @@ fn requirements_and_productions_follow_opposite_directions_on_a_chain() -> Resul
 }
 
 #[test]
+fn long_chain_propagates_sparse_evidence_and_projections() -> Result<(), String> {
+    let mut g = Graph::default();
+    let first = g.fresh();
+    let last = (1..10_000).fold(first, |prev, _| {
+        let next = g.fresh();
+        g.flow(prev, next);
+        next
+    });
+    let [first_value, last_value] = std::array::from_fn(|_| g.fresh());
+    let read = load(-8, Width::B32);
+    g.field(first, read, first_value);
+    g.field(last, read, last_value);
+    g.produce(first, Tag::Integer);
+    g.require(last, Tag::Unsigned);
+    g.require(first, Tag::Boolean);
+    g.produce(last, Tag::Float64);
+    g.produce(first_value, Tag::Signed);
+    g.require(last_value, Tag::Integer);
+
+    let types = solve(&g)?;
+    let inherited = BTreeSet::from([first_value, last_value]);
+    let common = [Tag::Pointer, Tag::Integer, Tag::Unsigned];
+    let common_tags = BTreeSet::from(common);
+    for middle in &types[first.0 + 1..last.0] {
+        assert_eq!(middle.fields[&read], inherited);
+        assert_eq!(middle.tags, common_tags);
+    }
+    assert_eq!(types[first.0].fields[&read], BTreeSet::from([first_value]));
+    assert_eq!(types[last.0].fields[&read], BTreeSet::from([last_value]));
+    assert_eq!(
+        types[first.0].tags,
+        BTreeSet::from_iter(common.into_iter().chain([Tag::Boolean]))
+    );
+    assert_eq!(
+        types[last.0].tags,
+        BTreeSet::from_iter(common.into_iter().chain([Tag::Float64]))
+    );
+    for value in [first_value, last_value] {
+        assert_eq!(
+            types[value.0].tags,
+            BTreeSet::from([Tag::Integer, Tag::Signed])
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn matching_fields_keep_their_variance_across_a_diamond() -> Result<(), String> {
     let mut g = Graph::default();
     let [
@@ -111,6 +158,8 @@ fn stores_flow_to_loads_at_matching_width_and_offset_through_a_shared_subtype() 
     let mut g = Graph::default();
     let [
         alias,
+        write_view,
+        read_view,
         writable,
         readable,
         stored,
@@ -118,8 +167,10 @@ fn stores_flow_to_loads_at_matching_width_and_offset_through_a_shared_subtype() 
         wrong_width,
         wrong_offset,
     ] = std::array::from_fn(|_| g.fresh());
-    g.flow(alias, writable);
-    g.flow(alias, readable);
+    g.flow(alias, write_view);
+    g.flow(alias, read_view);
+    g.flow(write_view, writable);
+    g.flow(read_view, readable);
     let write = store(8, Width::B64);
     let read = load(8, Width::B64);
     g.field(writable, write, stored);
@@ -229,6 +280,62 @@ fn unrelated_values_with_a_shared_supertype_do_not_unify() -> Result<(), String>
     );
     assert_eq!(types[joined.0].fields[&read], BTreeSet::from([rvalue]));
     assert_eq!(types[joined.0].fields[&write], BTreeSet::from([lvalue]));
+    Ok(())
+}
+
+#[test]
+fn sibling_projections_of_the_same_access_do_not_gain_variance() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [bottom, left, right, top] = std::array::from_fn(|_| g.fresh());
+    for (sub, sup) in [(bottom, left), (bottom, right), (left, top), (right, top)] {
+        g.flow(sub, sup);
+    }
+    let projections = [load(0, Width::B64), store(8, Width::B64)].map(|field| {
+        let [left_value, right_value] = std::array::from_fn(|_| g.fresh());
+        g.field(left, field, left_value);
+        g.field(right, field, right_value);
+        g.produce(left_value, Tag::Signed);
+        g.produce(right_value, Tag::Unsigned);
+        (field, left_value, right_value)
+    });
+    let types = solve(&g)?;
+    for (field, left_value, right_value) in projections {
+        for bridge in [bottom, top] {
+            assert_eq!(
+                types[bridge.0].fields[&field],
+                BTreeSet::from([left_value, right_value])
+            );
+        }
+        assert_eq!(types[left_value.0].tags, BTreeSet::from([Tag::Signed]));
+        assert_eq!(types[right_value.0].tags, BTreeSet::from([Tag::Unsigned]));
+    }
+    Ok(())
+}
+
+#[test]
+fn projections_at_the_same_base_participate_in_variance() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [base, stored, loaded, other_load] = std::array::from_fn(|_| g.fresh());
+    let read = load(0, Width::B32);
+    g.field(base, read, loaded);
+    g.field(base, read, other_load);
+    g.field(base, store(0, Width::B32), stored);
+    g.produce(stored, Tag::Signed);
+    g.produce(loaded, Tag::Integer);
+    g.produce(other_load, Tag::Float32);
+
+    let types = solve(&g)?;
+    assert_eq!(
+        types[base.0].fields[&read],
+        BTreeSet::from([loaded, other_load])
+    );
+    assert_eq!(types[stored.0].tags, BTreeSet::from([Tag::Signed]));
+    for value in [loaded, other_load] {
+        assert_eq!(
+            types[value.0].tags,
+            BTreeSet::from([Tag::Integer, Tag::Signed, Tag::Float32])
+        );
+    }
     Ok(())
 }
 

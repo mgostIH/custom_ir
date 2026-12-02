@@ -1,0 +1,174 @@
+use arch_gba::{AAPCS, ARM};
+use ir_analysis::{AccessKind, Analysis, Field, Inferred, Tag, analyze};
+use ir_core::{
+    ast::{BlockId, Function, RegId, Width},
+    provenance::Address,
+    text::parse,
+};
+use std::collections::BTreeMap;
+
+fn at(pc: u64) -> Address {
+    Address { context: ARM, pc }
+}
+
+fn input(r: &Analysis, pc: u64, register: u16) -> &Inferred {
+    &r.types[r.signatures[&at(pc)].inputs[&RegId(register)].0]
+}
+
+fn offsets(ty: &Inferred) -> Vec<i64> {
+    ty.fields.keys().map(|field| field.offset).collect()
+}
+
+fn forward(target: u32, delta: i32) -> Result<Function, String> {
+    parse(&format!(
+        "fn @forward() -> () {{
+        entry:
+            %base: bv32 = read_reg[0, bv32]
+            %arg: bv32 = add %base, {:#x}:bv32
+            write_reg[0, bv32] %arg
+            call 0:bv32, {target}:bv32, done
+        done:
+            ret
+        }}",
+        delta as u32
+    ))
+}
+
+fn load() -> Result<Function, String> {
+    parse(
+        "fn @load() -> () {
+        entry:
+            %arg: bv32 = read_reg[0, bv32]
+            %addr: bv32 = add %arg, 8:bv32
+            %value: bv16 = read_mem[bv16, le, align=2] %addr
+            ret
+        }",
+    )
+}
+
+#[test]
+fn rebases_a_field_without_equating_the_argument_and_its_base() -> Result<(), String> {
+    let fs = BTreeMap::from([(at(4096), forward(8192, 4)?), (at(8192), load()?)]);
+    let result = analyze(&fs, &AAPCS)?;
+    let base = input(&result, 4096, 0);
+    let argument = result.calls[&(at(4096), BlockId(0))].signature.inputs[&RegId(0)];
+    let argument = &result.types[argument.0];
+    let original = Field {
+        offset: 8,
+        width: Width::B16,
+        access: AccessKind::Load,
+    };
+    let shifted = Field {
+        offset: 12,
+        ..original
+    };
+    assert!(base.tags.contains(&Tag::Pointer));
+    assert_eq!(offsets(base), [12]);
+    assert_eq!(offsets(argument), [8]);
+    assert_eq!(base.fields[&shifted], argument.fields[&original]);
+    assert_eq!(offsets(input(&result, 8192, 0)), [8]);
+    Ok(())
+}
+
+#[test]
+fn composes_call_offsets_at_the_address_arithmetic_width() -> Result<(), String> {
+    let fs = BTreeMap::from([(at(4096), forward(8192, i32::MAX)?), (at(8192), load()?)]);
+    let result = analyze(&fs, &AAPCS)?;
+    assert_eq!(offsets(input(&result, 4096, 0)), [i64::from(i32::MIN) + 7]);
+    Ok(())
+}
+
+#[test]
+fn composes_nested_call_offsets_without_mixing_caller_instances() -> Result<(), String> {
+    let store = parse(
+        "fn @store() -> () {
+        entry:
+            %arg: bv32 = read_reg[0, bv32]
+            %addr: bv32 = add %arg, 8:bv32
+            write_mem[bv8, le, align=1] %addr, 42:bv8
+            ret
+        }",
+    )?;
+    let fs = BTreeMap::from([
+        (at(4096), forward(8192, 20)?),
+        (at(8192), forward(12288, -12)?),
+        (at(12288), store),
+        (at(16384), forward(8192, -8)?),
+    ]);
+    let result = analyze(&fs, &AAPCS)?;
+    for (pc, offset) in [(4096, 16), (8192, -4), (12288, 8), (16384, -12)] {
+        let ty = input(&result, pc, 0);
+        assert!(ty.tags.contains(&Tag::Pointer));
+        let expected = Field {
+            offset,
+            width: Width::B8,
+            access: AccessKind::Store,
+        };
+        assert_eq!(ty.fields.keys().copied().collect::<Vec<_>>(), [expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn does_not_translate_across_a_shared_supertype() -> Result<(), String> {
+    let caller = parse(
+        "fn @caller() -> () {
+        entry:
+            %a: bv32 = read_reg[0, bv32]
+            %b: bv32 = read_reg[1, bv32]
+            %first: bv32 = add %a, 4:bv32
+            %second: bv32 = add %b, 16:bv32
+            write_reg[0, bv32] %first
+            call 0:bv32, 8192:bv32, merge
+        merge:
+            write_reg[0, bv32] %first
+            write_reg[1, bv32] %second
+            call 0:bv32, 12288:bv32, done
+        done:
+            ret
+        }",
+    )?;
+    let join = parse(
+        "fn @join() -> () {
+        entry:
+            %a: bv32 = read_reg[0, bv32]
+            %b: bv32 = read_reg[1, bv32]
+            %test: bv1 = eq %a, 0:bv32
+            %value: bv32 = select %test, %a, %b
+            write_reg[0, bv32] %value
+            ret
+        }",
+    )?;
+    let fs = BTreeMap::from([(at(4096), caller), (at(8192), load()?), (at(12288), join)]);
+    let result = analyze(&fs, &AAPCS)?;
+    assert_eq!(offsets(input(&result, 4096, 0)), [12]);
+    let unrelated = input(&result, 4096, 1);
+    assert!(unrelated.fields.is_empty());
+    assert!(!unrelated.tags.contains(&Tag::Pointer));
+    Ok(())
+}
+
+#[test]
+fn bounds_recursive_displacement_but_keeps_the_first_shift() -> Result<(), String> {
+    let walk = parse(
+        "fn @walk() -> () {
+        entry:
+            %base: bv32 = read_reg[0, bv32]
+            %addr: bv32 = add %base, 8:bv32
+            %value: bv8 = read_mem[bv8, le, align=1] %addr
+            %stop: bv1 = eq %value, 0:bv8
+            br_if %stop, done, again
+        again:
+            %arg: bv32 = add %base, 4:bv32
+            write_reg[0, bv32] %arg
+            call 0:bv32, 8192:bv32, done
+        done:
+            ret
+        }",
+    )?;
+    let fs = BTreeMap::from([(at(4096), forward(8192, 20)?), (at(8192), walk)]);
+    let result = analyze(&fs, &AAPCS)?;
+    assert_eq!(offsets(input(&result, 8192, 0)), [8, 12]);
+    assert_eq!(offsets(input(&result, 4096, 0)), [28, 32]);
+    Ok(())
+}

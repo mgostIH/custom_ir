@@ -4,13 +4,14 @@ use ir_core::{
     ast::*,
     provenance::{Address, Site},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) struct Local {
     pub graph: Graph,
     pub values: BTreeMap<ValueId, Node>,
     pub signature: Signature,
     pub calls: BTreeMap<BlockId, CallInfo>,
+    pub origins: BTreeMap<Node, (Node, i64, Width)>,
 }
 type Regs = BTreeSet<RegId>;
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -95,6 +96,53 @@ fn liveness(
     }
     before
 }
+/// May-definitions of ABI result registers, restricted to paths reaching a normal exit.
+/// A callee can produce a new return or clobber a caller-saved value; neither a dead-end
+/// trap branch nor a pre-call value killed on every path contributes a return register.
+fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>) -> Regs {
+    let mut before = vec![None; f.blocks.len()];
+    before[0] = Some(Regs::new());
+    let mut work = VecDeque::from([0]);
+    let mut queued = vec![false; f.blocks.len()];
+    let mut results = Regs::new();
+    while let Some(n) = work.pop_front() {
+        queued[n] = false;
+        let b = &f.blocks[n];
+        let mut state = before[n].as_ref().expect("reached").clone();
+        for i in &b.insts {
+            if let Op::WriteReg(r, _) = i.op {
+                if abi.results.contains(&r) {
+                    state.insert(r);
+                }
+            } else if opaque(&i.op) {
+                state.clear();
+            }
+        }
+        if matches!(b.term, Term::Call { .. }) {
+            state.retain(|r| preserved(abi, *r));
+            state.extend(call_regs(&b.term, known, abi).outputs);
+        }
+        if ordinary_exit(&b.term) {
+            results.extend(&state);
+        }
+        for e in b.term.edges() {
+            let idx = e.block.0 as usize;
+            let changed = if let Some(prev) = before[idx].as_mut() {
+                let len = prev.len();
+                prev.extend(&state);
+                prev.len() != len
+            } else {
+                before[idx] = Some(state.clone());
+                true
+            };
+            if changed && !queued[idx] {
+                work.push_back(idx);
+                queued[idx] = true;
+            }
+        }
+    }
+    results
+}
 pub(crate) fn interfaces(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
@@ -103,22 +151,7 @@ pub(crate) fn interfaces(
     loop {
         let mut changed = false;
         for (&a, f) in fs {
-            let mut outputs = Regs::new();
-            for b in &f.blocks {
-                for i in &b.insts {
-                    if let Op::WriteReg(r, _) = i.op
-                        && abi.results.contains(&r)
-                    {
-                        outputs.insert(r);
-                    }
-                }
-                if matches!(b.term, Term::Call { .. }) {
-                    outputs.extend(call_regs(&b.term, &known, abi).outputs);
-                }
-            }
-            if !f.blocks.iter().any(|b| ordinary_exit(&b.term)) {
-                outputs.clear();
-            }
+            let outputs = returned(f, abi, &known);
             let live = liveness(f, &outputs, &known, abi);
             let inputs = abi
                 .args
@@ -143,7 +176,7 @@ pub(crate) fn interfaces(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Shape {
     Constant(i64),
-    Base(Node, i64),
+    Base(Node, i64, Option<Width>),
 }
 #[derive(Default)]
 struct Origins {
@@ -153,8 +186,8 @@ struct Origins {
 enum Recipe {
     Const(i64),
     Copies(Vec<Node>),
-    Add(Node, Node),
-    Sub(Node, Node),
+    Add(Node, Node, Width),
+    Sub(Node, Node, Width),
     Align(Node),
 }
 impl Origins {
@@ -178,6 +211,12 @@ impl Origins {
         }
     }
     fn shape(&mut self, start: Node) -> Shape {
+        if let Some(&known) = self.cache.get(&start) {
+            return known;
+        }
+        if !self.defs.contains_key(&start) {
+            return Shape::Base(start, 0, None);
+        }
         // Explicit postorder; unbounded chains of moves cannot overflow the host stack.
         let mut stack = vec![(start, false)];
         let mut visiting = BTreeSet::new();
@@ -187,13 +226,13 @@ impl Origins {
             }
             if !done {
                 if !visiting.insert(n) {
-                    self.cache.insert(n, Shape::Base(n, 0));
+                    self.cache.insert(n, Shape::Base(n, 0, None));
                     continue;
                 }
                 stack.push((n, true));
                 match self.defs.get(&n) {
                     Some(Recipe::Copies(v)) => stack.extend(v.iter().map(|&x| (x, false))),
-                    Some(Recipe::Add(a, b) | Recipe::Sub(a, b)) => {
+                    Some(Recipe::Add(a, b, _) | Recipe::Sub(a, b, _)) => {
                         stack.push((*a, false));
                         stack.push((*b, false));
                     }
@@ -201,11 +240,28 @@ impl Origins {
                     _ => {}
                 }
             } else {
-                let root = Shape::Base(n, 0);
-                let get = |v: &Node| self.cache.get(v).copied().unwrap_or(Shape::Base(*v, 0));
-                let add = |s: Shape, k: i64| match s {
-                    Shape::Constant(n) => Shape::Constant(n.wrapping_add(k)),
-                    Shape::Base(v, off) => off.checked_add(k).map_or(root, |o| Shape::Base(v, o)),
+                let root = Shape::Base(n, 0, None);
+                let get = |v: &Node| {
+                    self.cache
+                        .get(v)
+                        .copied()
+                        .unwrap_or(Shape::Base(*v, 0, None))
+                };
+                // Displacements use the arithmetic width, not host i64 addition.
+                let add = |s: Shape, k: i64, w: Width| {
+                    if w.bits() > 64 {
+                        return root;
+                    }
+                    let norm = |a: i64| {
+                        a.wrapping_add(k).wrapping_shl((64 - w.bits()).into()) >> (64 - w.bits())
+                    };
+                    match s {
+                        Shape::Constant(v) => Shape::Constant(norm(v)),
+                        Shape::Base(v, off, _) => {
+                            let delta = norm(off);
+                            Shape::Base(v, delta, (delta != 0).then_some(w))
+                        }
+                    }
                 };
                 let result = match self.defs.get(&n) {
                     Some(Recipe::Const(v)) => Shape::Constant(*v),
@@ -224,13 +280,13 @@ impl Origins {
                             root
                         }
                     }
-                    Some(Recipe::Add(a, b)) => match (get(a), get(b)) {
-                        (s, Shape::Constant(v)) | (Shape::Constant(v), s) => add(s, v),
+                    Some(Recipe::Add(a, b, w)) => match (get(a), get(b)) {
+                        (s, Shape::Constant(v)) | (Shape::Constant(v), s) => add(s, v, *w),
                         _ => root,
                     },
-                    Some(Recipe::Sub(a, b)) => {
+                    Some(Recipe::Sub(a, b, w)) => {
                         if let Shape::Constant(v) = get(b) {
-                            add(get(a), v.wrapping_neg())
+                            add(get(a), v.wrapping_neg(), *w)
                         } else {
                             root
                         }
@@ -320,21 +376,59 @@ impl Extract {
             Op::Binary(op) => {
                 let (x, y) = ab();
                 let n = result.expect("binary result");
-                match op{
-                    Binary::Add|Binary::Sub=>{self.origins.defs.insert(n,if *op==Binary::Add{Recipe::Add(x,y)}else{Recipe::Sub(x,y)});}
-                    Binary::And=>{if let Some((v,_))=i.args.iter().enumerate().find(|(_,a)|matches!(a,Operand::Imm(k) if signed_constant(k).is_some_and(|s|[-2,-4,-8,-16].contains(&s)))){
-                        self.origins.defs.insert(n,Recipe::Align(if v==0{y}else{x}));
-                    }else{self.numeric(n,&[x,y],None);}}
-                    Binary::SDiv|Binary::SRem|Binary::SLt|Binary::SLe=>self.numeric(n,&[x,y],Some(Tag::Signed)),
-                    Binary::UDiv|Binary::URem|Binary::ULt|Binary::ULe=>self.numeric(n,&[x,y],Some(Tag::Unsigned)),
-                    Binary::AShr=>{self.numeric(n,&[x],Some(Tag::Signed));self.g.require(y,Tag::Integer);}
-                    Binary::Rol|Binary::Ror=>{
-                        // A dynamic rotate can return the unchanged value (notably GBA's rotated
-                        // aligned word load). Preserve that possible value flow, not an equality.
-                        if !matches!(&i.args[1],Operand::Imm(k) if k.low_u64()!=0){self.g.flow(x,n);}
-                        self.g.require(y,Tag::Integer);
+                match op {
+                    Binary::Add | Binary::Sub => {
+                        let width = i.results[0].width;
+                        let recipe = if *op == Binary::Add {
+                            Recipe::Add(x, y, width)
+                        } else {
+                            Recipe::Sub(x, y, width)
+                        };
+                        self.origins.defs.insert(n, recipe);
                     }
-                    Binary::Eq|Binary::Ne=>{},Binary::Xor|Binary::Or|Binary::Shl|Binary::LShr|Binary::Mul=>self.numeric(n,&[x,y],None),
+                    Binary::And => {
+                        let align_mask = |operand: &Operand| {
+                            if let Operand::Imm(k) = operand {
+                                signed_constant(k).is_some_and(|s| [-2, -4, -8, -16].contains(&s))
+                            } else {
+                                false
+                            }
+                        };
+                        if let Some(idx) = i.args.iter().position(align_mask) {
+                            self.origins
+                                .defs
+                                .insert(n, Recipe::Align(if idx == 0 { y } else { x }));
+                        } else {
+                            self.numeric(n, &[x, y], None);
+                        }
+                    }
+                    Binary::SDiv | Binary::SRem | Binary::SLt | Binary::SLe => {
+                        self.numeric(n, &[x, y], Some(Tag::Signed))
+                    }
+                    Binary::UDiv | Binary::URem | Binary::ULt | Binary::ULe => {
+                        self.numeric(n, &[x, y], Some(Tag::Unsigned))
+                    }
+                    Binary::AShr => {
+                        self.numeric(n, &[x], Some(Tag::Signed));
+                        self.g.require(y, Tag::Integer);
+                    }
+                    Binary::Rol | Binary::Ror => {
+                        // Dynamic rotate includes a zero-count path (e.g. aligned word loads).
+                        if let Operand::Imm(k) = &i.args[1] {
+                            if k.width().bits() <= 64
+                                && k.low_u64().is_multiple_of(u64::from(k.width().bits()))
+                            {
+                                self.g.flow(x, n);
+                            }
+                        } else {
+                            self.g.flow(x, n);
+                        }
+                        self.g.require(y, Tag::Integer);
+                    }
+                    Binary::Eq | Binary::Ne => {}
+                    Binary::Xor | Binary::Or | Binary::Shl | Binary::LShr | Binary::Mul => {
+                        self.numeric(n, &[x, y], None)
+                    }
                 }
             }
             Op::Adc | Op::Sbb => {
@@ -344,9 +438,9 @@ impl Extract {
                     self.origins.defs.insert(
                         n,
                         if i.op == Op::Adc {
-                            Recipe::Add(x, y)
+                            Recipe::Add(x, y, i.results[0].width)
                         } else {
-                            Recipe::Sub(x, y)
+                            Recipe::Sub(x, y, i.results[0].width)
                         },
                     );
                 }
@@ -364,6 +458,7 @@ impl Extract {
                     Tag::Unsigned
                 };
                 self.numeric(n, &[x], Some(tag));
+                self.g.produce(n, tag);
             }
             Op::Trunc(_) | Op::Extract { .. } => {
                 let x = a.expect("slice input");
@@ -563,7 +658,7 @@ pub(crate) fn extract(
             x.g.field(stack, field, val);
         } else {
             let base = match x.origins.shape(addr) {
-                Shape::Base(n, off) => {
+                Shape::Base(n, off, _) => {
                     field.offset = off;
                     n
                 }
@@ -572,10 +667,21 @@ pub(crate) fn extract(
             x.g.field(base, field, val);
         }
     }
+    let mut origins = BTreeMap::new();
+    for raw in 0..x.g.count {
+        let id = Node(raw);
+        if let Shape::Base(base, delta, Some(width)) = x.origins.shape(id)
+            && delta != 0
+            && base != id
+        {
+            origins.insert(id, (base, delta, width));
+        }
+    }
     Local {
         graph: x.g,
         values: x.ids,
         signature,
         calls,
+        origins,
     }
 }

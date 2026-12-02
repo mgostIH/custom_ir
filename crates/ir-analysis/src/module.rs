@@ -7,11 +7,15 @@ use crate::{
 };
 use arch_common::Abi;
 use ir_core::{
-    ast::{BlockId, Function},
+    ast::{BlockId, Function, Width},
     provenance::Address,
     verify::verify,
 };
 use std::collections::{BTreeMap, btree_map::Iter};
+
+mod projections;
+
+type AddressStep = (Node, (Node, i64, Width));
 
 fn rebase(n: Node, offset: usize) -> Node {
     Node(n.0 + offset)
@@ -24,7 +28,13 @@ fn signature(s: &Signature, o: usize) -> Signature {
         returns: s.returns.iter().map(|&v| rebase(v, o)).collect(),
     }
 }
-fn instantiate(g: &mut Graph, local: &Graph, limit: usize) -> Result<usize, String> {
+fn instantiate(
+    g: &mut Graph,
+    origins: &mut Vec<AddressStep>,
+    scheme: &Local,
+    limit: usize,
+) -> Result<usize, String> {
+    let local = &scheme.graph;
     let offset = g.count;
     g.count = offset
         .checked_add(local.count)
@@ -39,6 +49,12 @@ fn instantiate(g: &mut Graph, local: &Graph, limit: usize) -> Result<usize, Stri
         .extend(local.requires.iter().map(|&(a, t)| (v(a), t)));
     g.produces
         .extend(local.produces.iter().map(|&(a, t)| (v(a), t)));
+    origins.extend(
+        scheme
+            .origins
+            .iter()
+            .map(|(&n, &(base, delta, width))| (v(n), (v(base), delta, width))),
+    );
     Ok(offset)
 }
 struct Instance<'a> {
@@ -53,6 +69,7 @@ fn expand(
     base: usize,
     schemes: &BTreeMap<Address, Local>,
     g: &mut Graph,
+    origins: &mut Vec<AddressStep>,
     limit: usize,
 ) -> Result<(), String> {
     let new = |addr, base| Instance {
@@ -74,7 +91,7 @@ fn expand(
         };
         let fresh = !active.contains_key(&target);
         let location = if fresh {
-            instantiate(g, &callee.graph, limit)?
+            instantiate(g, origins, callee, limit)?
         } else {
             active[&target]
         };
@@ -112,11 +129,12 @@ pub(super) fn analyze(
         frames.insert(a, frame);
     }
     let mut constraints = Graph::default();
+    let mut origins = Vec::new();
     let mut values = BTreeMap::new();
     let mut signatures = BTreeMap::new();
     let mut calls = BTreeMap::new();
     for (&addr, s) in &schemes {
-        let o = instantiate(&mut constraints, &s.graph, limit)?;
+        let o = instantiate(&mut constraints, &mut origins, s, limit)?;
         signatures.insert(addr, signature(&s.signature, o));
         for (&id, &n) in &s.values {
             values.insert((addr, id), rebase(n, o));
@@ -130,8 +148,9 @@ pub(super) fn analyze(
                 },
             );
         }
-        expand(addr, o, &schemes, &mut constraints, limit)?;
+        expand(addr, o, &schemes, &mut constraints, &mut origins, limit)?;
     }
+    projections::project(&mut constraints, origins)?;
     let types = solve::solve(&constraints)?;
     Ok(Analysis {
         types,
