@@ -6,7 +6,7 @@ use ir_core::{ast::Function, verify::verify};
 pub mod cfg;
 pub mod promote;
 mod readonly;
-pub use readonly::fold_readonly_memory;
+pub use readonly::{fold_readonly_memory, fold_readonly_memory_with_sites};
 pub mod saturate;
 pub mod simplify;
 

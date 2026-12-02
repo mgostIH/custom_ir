@@ -6,18 +6,19 @@ use ir_eval::pure::eval_pure;
 
 /// Simplify a verified function in place without moving or discarding live architectural events.
 pub fn simplify(f: &mut Function) -> Result<(), String> {
-    simplify_with_reads(f, |_, _| None)
+    simplify_with_reads(f, |_, _| None, |_| {})
 }
 
 pub(super) fn simplify_with_reads(
     f: &mut Function,
     read: impl Fn(u64, Access) -> Option<Bits>,
+    mut substituted: impl FnMut(ValueId),
 ) -> Result<(), String> {
     loop {
         let cfg = Cfg::new(f);
         let mut defs = definitions(f);
         let mut fresh = 0;
-        propagate(f, &cfg, &defs, &read)?;
+        propagate(f, &cfg, &defs, &read, &mut substituted)?;
         let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
         if changed_edges {
             let reachable = Cfg::new(f);
@@ -189,6 +190,7 @@ fn propagate(
     cfg: &Cfg,
     defs: &Defs,
     read: &impl Fn(u64, Access) -> Option<Bits>,
+    substituted: &mut impl FnMut(ValueId),
 ) -> Result<(), String> {
     let mut aliases = HashMap::new();
     let mut folded = Vec::new();
@@ -212,10 +214,11 @@ fn propagate(
             }
         }
         let b = &mut f.blocks[block];
-        let substitute = |o: &mut Operand, aliases: &HashMap<ValueId, Operand>| {
+        let mut substitute = |o: &mut Operand, aliases: &HashMap<ValueId, Operand>| {
             if let Operand::Value(id) = o
                 && let Some(a) = aliases.get(id)
             {
+                substituted(*id);
                 *o = a.clone();
             }
         };
