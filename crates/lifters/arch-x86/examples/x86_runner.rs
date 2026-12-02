@@ -19,12 +19,13 @@ const FLAGS: [(RegId, u32); 6] = [(CF, 0), (PF, 2), (AF, 4), (ZF, 6), (SF, 7), (
 const XMMS: std::ops::Range<u16> = 32..48;
 const MAX_INSN_BYTES: usize = 15;
 
-struct Env {
+struct Env<'a> {
+    code: &'a Ram,
     ram: Ram,
     pcs: Vec<u64>,
 }
 
-impl MachineEnv for Env {
+impl MachineEnv for Env<'_> {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         if let Event::WriteReg(reg, value) = event {
             let slot = self
@@ -36,6 +37,13 @@ impl MachineEnv for Env {
             *slot = value.clone();
             return Ok(None);
         }
+        if let Event::ReadMem(addr, access) = event
+            && addr
+                .checked_sub(self.code.base)
+                .is_some_and(|offset| offset < self.code.bytes.len() as u64)
+        {
+            return self.code.load(addr, access).map(Some);
+        }
         self.ram.event(event)
     }
 }
@@ -44,7 +52,7 @@ struct Request {
     budget: u64,
     entry: u64,
     stop: u64,
-    code: Vec<u8>,
+    code: Ram,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -62,8 +70,9 @@ struct Cached {
 type Cache = HashMap<Key, Cached>;
 
 impl Request {
-    fn replay(&self, cache: &mut Cache, ram: Ram, optimized: bool) -> Result<Env, String> {
+    fn replay(&self, cache: &mut Cache, ram: Ram, optimized: bool) -> Result<Env<'_>, String> {
         let mut env = Env {
+            code: &self.code,
             ram,
             pcs: Vec::new(),
         };
@@ -78,7 +87,7 @@ impl Request {
             let bytes = pc
                 .checked_sub(self.entry)
                 .and_then(|offset| usize::try_from(offset).ok())
-                .and_then(|offset| self.code.get(offset..))
+                .and_then(|offset| self.code.bytes.get(offset..))
                 .filter(|bytes| !bytes.is_empty())
                 .ok_or_else(|| format!("fetch outside code image at {pc:#x}"))?;
             let bytes = &bytes[..bytes.len().min(MAX_INSN_BYTES)];
@@ -224,7 +233,16 @@ fn parse(line: &str) -> Result<(Request, Ram), String> {
         ram.regs
             .insert(RegId(id), Bits::from_le_bytes(wide, &n.to_le_bytes()));
     }
-    let code = hex_bytes(next()?)?;
+    let mut image = hex_bytes(next()?)?;
+    if image.len() > 4096 || entry & 4095 != 0 {
+        return Err("expected one aligned code page".into());
+    }
+    image.resize(4096, 0);
+    let code = Ram {
+        bytes: image,
+        base: entry,
+        ..Ram::default()
+    };
     ram.bytes = hex_bytes(next()?)?;
     if fields.next().is_some() {
         return Err("extra request field".into());

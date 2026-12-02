@@ -26,3 +26,23 @@ pub trait Lifter {
     fn register(&self, id: RegId) -> Option<RegDesc>;
     fn lift(&self, window: Window<'_>) -> Result<Lifted, String>;
 }
+
+/// A direct machine call recognized by the architecture. This describes one taken exit, not
+/// the predicate's not-taken path. It does not replace the original L0 terminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectCall {
+    pub block: ir_core::ast::BlockId,
+    pub target: Address,
+    pub resume: Address,
+}
+
+/// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
+#[derive(Clone, Copy, Debug)]
+pub struct Abi<'a> {
+    pub stack_pointer: RegId,
+    pub stack_alignment: u16,
+    pub pointer_width: Width,
+    pub args: &'a [RegId],
+    pub results: &'a [RegId],
+    pub callee_saved: &'a [RegId],
+}

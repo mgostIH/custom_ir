@@ -1,0 +1,218 @@
+//! Finite Retypd-style closure over the observed nodes and field labels.
+use egglog::{Core, EGraph, Error, FullState, Read, Value, Write};
+use ir_core::ast::Width;
+
+use crate::model::{AccessKind, Field, Graph, Inferred, Node, Tag};
+
+// A projection is keyed by (base, access, offset, width), with access 0 = load, 1 = store.
+// Only observed projections participate in variance proofs: treating inherited targets as
+// observed at their new base would incorrectly make comparable projections equivalent.
+const RULES: &str = r#"
+(relation Sub (i64 i64))
+(relation FieldEdge (i64 i64 i64 i64 i64))
+(relation Requires (i64 i64))
+(relation Produces (i64 i64))
+(relation Evidence (i64 i64))
+(relation SketchEdge (i64 i64 i64 i64 i64))
+
+(rule ((Sub a b) (Sub b c)) ((Sub a c)))
+(rule ((Sub a b) (FieldEdge a 0 o w x) (FieldEdge b 0 o w y)) ((Sub x y)))
+(rule ((Sub a b) (FieldEdge a 1 o w x) (FieldEdge b 1 o w y)) ((Sub y x)))
+
+; A common subtype p can accept a store through a and supply a load through b:
+; a.store <: p.store <: p.load <: b.load. Neither missing projection needs a fresh node.
+(rule ((Sub p a) (Sub p b) (FieldEdge a 1 o w x) (FieldEdge b 0 o w y)) ((Sub x y)))
+
+(rule ((Sub a b) (Requires b t)) ((Requires a t)))
+(rule ((Sub a b) (Produces a t)) ((Produces b t)))
+(rule ((Requires a t)) ((Evidence a t)))
+(rule ((Produces a t)) ((Evidence a t)))
+
+; Retypd's shape inheritance runs in both directions. Keep this independent of Sub.
+(rule ((FieldEdge a k o w x)) ((SketchEdge a k o w x)))
+(rule ((Sub a b) (SketchEdge a k o w x)) ((SketchEdge b k o w x)))
+(rule ((Sub a b) (SketchEdge b k o w x)) ((SketchEdge a k o w x)))
+"#;
+
+const TAGS: [Tag; 7] = [
+    Tag::Integer,
+    Tag::Signed,
+    Tag::Unsigned,
+    Tag::Pointer,
+    Tag::Float32,
+    Tag::Float64,
+    Tag::Boolean,
+];
+
+const fn tag_code(tag: Tag) -> i64 {
+    match tag {
+        Tag::Integer => 0,
+        Tag::Signed => 1,
+        Tag::Unsigned => 2,
+        Tag::Pointer => 3,
+        Tag::Float32 => 4,
+        Tag::Float64 => 5,
+        Tag::Boolean => 6,
+    }
+}
+
+/// Saturate the graph, returning one sketch per input node. Edges refer to those same
+/// nodes, so recursive shapes remain finite. Scalar evidence is not checked for consistency.
+pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
+    let count = validate(g)?;
+    let mut types = Vec::new();
+    types
+        .try_reserve_exact(g.count)
+        .map_err(|error| format!("allocating sketches for {} nodes: {error}", g.count))?;
+    types.resize_with(g.count, Inferred::default);
+    if count == 0 {
+        return Ok(types);
+    }
+
+    let mut db = EGraph::default().with_num_threads(1);
+    db.parse_and_run_program(Some("subtyping.egg".into()), RULES)
+        .map_err(egg_error)?;
+    db.update(|mut state| {
+        for n in 0..count {
+            state.add("Sub", (n, n))?;
+        }
+        for &(sub, sup) in &g.subtypes {
+            state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
+        }
+        for &(base, field, target) in &g.fields {
+            state.add(
+                "FieldEdge",
+                (
+                    base.0 as i64,
+                    i64::from(field.access == AccessKind::Store),
+                    field.offset,
+                    i64::from(field.width.bits()),
+                    target.0 as i64,
+                ),
+            )?;
+        }
+        for &(node, tag) in &g.requires {
+            state.add("Requires", (node.0 as i64, tag_code(tag)))?;
+        }
+        for &(node, tag) in &g.produces {
+            state.add("Produces", (node.0 as i64, tag_code(tag)))?;
+        }
+        Ok(())
+    })
+    .map_err(egg_error)?;
+    db.parse_and_run_program(None, "(run-schedule (saturate (run)))")
+        .map_err(egg_error)?;
+
+    for &(base, field, target) in &g.fields {
+        record_field(&mut types, base, field, target)?;
+    }
+    db.update(|state| {
+        read_relation(&state, "Evidence", |[n, tag]| {
+            let tag = usize::try_from(tag)
+                .ok()
+                .and_then(|i| TAGS.get(i))
+                .ok_or_else(|| format!("invalid inferred tag {tag}"))?;
+            sketch(&mut types, node_id(n)?)?.tags.insert(*tag);
+            Ok(())
+        })?;
+        read_relation(
+            &state,
+            "SketchEdge",
+            |[n, access, offset, width, target]| {
+                let base = node_id(n)?;
+                let target = node_id(target)?;
+                let width = u16::try_from(width)
+                    .ok()
+                    .and_then(Width::new)
+                    .ok_or_else(|| format!("invalid inferred width {width}"))?;
+                let access = match access {
+                    0 => AccessKind::Load,
+                    1 => AccessKind::Store,
+                    _ => return Err(format!("invalid inferred access kind {access}")),
+                };
+                let field = Field {
+                    offset,
+                    width,
+                    access,
+                };
+                // Prefer a base's own projection when it was observed. For absent labels,
+                // use the existing witness nodes instead of inventing or unifying projections.
+                if g.fields
+                    .range((base, field, Node(0))..=(base, field, Node(usize::MAX)))
+                    .next()
+                    .is_none()
+                {
+                    record_field(&mut types, base, field, target)?;
+                }
+                Ok(())
+            },
+        )
+    })
+    .map_err(egg_error)?;
+    Ok(types)
+}
+
+fn validate(g: &Graph) -> Result<i64, String> {
+    let check = |Node(id)| {
+        if id < g.count {
+            Ok(())
+        } else {
+            Err(format!("graph node {id} is outside 0..{}", g.count))
+        }
+    };
+    for &(sub, sup) in &g.subtypes {
+        check(sub)?;
+        check(sup)?;
+    }
+    for &(base, _, target) in &g.fields {
+        check(base)?;
+        check(target)?;
+    }
+    for &(node, _) in g.requires.iter().chain(&g.produces) {
+        check(node)?;
+    }
+    i64::try_from(g.count).map_err(|_| format!("too many graph nodes: {}", g.count))
+}
+
+fn egg_error(error: Error) -> String {
+    format!("egglog subtyping: {error}")
+}
+
+fn node_id(id: i64) -> Result<Node, String> {
+    usize::try_from(id)
+        .map(Node)
+        .map_err(|_| format!("invalid inferred node {id}"))
+}
+
+fn sketch(types: &mut [Inferred], node: Node) -> Result<&mut Inferred, String> {
+    types
+        .get_mut(node.0)
+        .ok_or_else(|| format!("invalid inferred node {}", node.0))
+}
+
+fn record_field(
+    types: &mut [Inferred],
+    base: Node,
+    field: Field,
+    target: Node,
+) -> Result<(), String> {
+    let ty = sketch(types, base)?;
+    ty.tags.insert(Tag::Pointer);
+    ty.fields.entry(field).or_default().insert(target);
+    Ok(())
+}
+
+fn read_relation<const N: usize>(
+    state: &FullState<'_, '_>,
+    name: &str,
+    mut visit: impl FnMut([i64; N]) -> Result<(), String>,
+) -> Result<(), Error> {
+    let mut result = Ok(());
+    state.constructor_enodes_while(name, |row| {
+        result = <&[Value; N]>::try_from(row.children)
+            .map_err(|_| format!("unexpected arity for {name}"))
+            .and_then(|columns| visit(columns.map(|column| state.value_to_base(column))));
+        result.is_ok()
+    })?;
+    result.map_err(Error::BackendError)
+}

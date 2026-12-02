@@ -332,6 +332,8 @@ def floating(rng, index, *, tie=False, rc=None):
 def fixtures(rng):
     yield subregisters(rng)
     yield memory(rng, 0)
+    yield make_case("read-own-opcode", rng, bytes.fromhex("8a 05 fa ff ff ff"))
+    yield make_case("read-code-page-padding", rng, bytes.fromhex("8b 05 02 00 00 00"))
     yield loop(rng)
     yield make_case("adc-ah-bh", rng, bytes.fromhex("10 fc 90"), gprs={0: 0x7F00, 3: 0}, flags=CF)
     yield make_case("sbb-spl-r8b", rng, bytes.fromhex("44 18 c4 90"), gprs={4: 0, 8: 0}, flags=CF)

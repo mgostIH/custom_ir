@@ -1,0 +1,90 @@
+use arch_common::{Lifter, Window};
+use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use ir_analysis::{Tag, analyze, analyze_bounded, view::link_calls};
+use ir_core::{ast::*, provenance::Address, text::parse};
+use std::collections::BTreeMap;
+fn at(pc: u64) -> Address {
+    Address { context: ARM, pc }
+}
+fn linked(pc: u64, words: &[u32]) -> Result<Function, String> {
+    let mut units = BTreeMap::new();
+    let mut calls = BTreeMap::new();
+    for (n, &word) in words.iter().enumerate() {
+        let address = at(pc + n as u64 * 4);
+        let unit = Gba.lift(Window {
+            address,
+            bytes: &word.to_le_bytes(),
+        })?;
+        if let Some(call) = Gba::direct_call(&unit) {
+            calls.insert(address, call);
+        }
+        units.insert(address, unit);
+    }
+    link_calls(at(pc), units, &calls, &AAPCS)
+}
+#[test]
+fn different_callers_can_instantiate_one_register_identity_differently() -> Result<(), String> {
+    let callee = linked(0x2000, &[0xe1a00001, 0xe12fff1e])?; // mov r0,r1; bx lr
+    let make = |pc: u32, op| {
+        let off = (0x2000i32 - (pc + 4 + 8) as i32) >> 2;
+        linked(
+            pc.into(),
+            &[
+                0xe1a0400e,
+                0xeb000000 | (off as u32 & 0xffffff),
+                op,
+                0xe12fff14,
+            ],
+        )
+    };
+    let ptr = make(0x1000, 0xe5d00003)?; // ldrb r0,[r0,#3]
+    let integer = make(0x3000, 0xe2200001)?; // eor r0,r0,#1
+    let fs = BTreeMap::from([
+        (at(0x1000), ptr),
+        (at(0x2000), callee),
+        (at(0x3000), integer),
+    ]);
+    let result = analyze(&fs, &AAPCS)?;
+    let evidence = |pc| &result.types[result.signatures[&at(pc)].inputs[&RegId(1)].0].tags;
+    assert!(evidence(0x1000).contains(&Tag::Pointer));
+    assert!(evidence(0x3000).contains(&Tag::Integer));
+    assert!(!evidence(0x3000).contains(&Tag::Pointer));
+    assert!(!evidence(0x2000).contains(&Tag::Pointer));
+    assert_eq!(result.calls.len(), 2);
+    for site in result.calls.values() {
+        assert_eq!(site.target, Some(at(0x2000)));
+    }
+    Ok(())
+}
+#[test]
+fn recursive_calls_terminate_without_collapsing_unrelated_roots() -> Result<(), String> {
+    let f = parse(
+        "fn @self() -> () {\n bb0:\n %a: bv32 = read_reg[0, bv32]\n %c: bv1 = eq %a, 0:bv32\n br_if %c, done, again\n again:\n call 0:bv32, 4096:bv32, done\n done:\n ret\n }",
+    )?;
+    let fs = BTreeMap::from([(at(4096), f)]);
+    let r = analyze_bounded(&fs, &AAPCS, 100)?;
+    assert_eq!(r.calls.len(), 1);
+    assert!(analyze_bounded(&fs, &AAPCS, 1).is_err());
+    Ok(())
+}
+#[test]
+fn thumb_bundle_reports_call_but_standalone_suffix_does_not() -> Result<(), String> {
+    let address = Address {
+        context: THUMB,
+        pc: 0xffff_fffe,
+    };
+    let bytes = [0, 0xf0, 0, 0xf8];
+    let pair = Gba.lift(Window {
+        address,
+        bytes: &bytes,
+    })?;
+    let call = Gba::direct_call(&pair).ok_or("missing Thumb BL")?;
+    assert_eq!(call.target, Address { pc: 2, ..address });
+    assert_eq!(call.resume, call.target);
+    let tail = Gba.lift(Window {
+        address: Address { pc: 0, ..address },
+        bytes: &bytes[2..],
+    })?;
+    assert!(Gba::direct_call(&tail).is_none());
+    Ok(())
+}

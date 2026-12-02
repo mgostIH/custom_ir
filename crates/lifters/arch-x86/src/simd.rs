@@ -9,7 +9,10 @@ const XMM_WIDTH: Width = Width::new(128).expect("positive XMM width");
 const MXCSR_EXCEPTIONS_MASKED: u32 = 0x1f80;
 const MXCSR_FLAGS_AND_RC: u32 = 0x603f;
 
-#[allow(clippy::wildcard_enum_match_arm, reason = "only the documented SSE2 subset dispatches here")]
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the documented SSE2 subset dispatches here"
+)]
 pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     // The parent dispatch admits legacy encodings only. Here we also exclude MMX forms
     // and memory forms, whose alignment and fault behavior are not modeled here.

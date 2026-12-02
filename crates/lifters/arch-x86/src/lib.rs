@@ -24,6 +24,25 @@ pub const fn canonical(address: u64) -> bool {
     ((address << 16) as i64 >> 16) as u64 == address
 }
 pub const SS: u32 = 3;
+
+/// Integer/pointer SysV AMD64 register convention; floating-point argument classification
+/// requires source-level aggregate information and is not inferred by this preset.
+pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
+    stack_pointer: RegId(4),
+    stack_alignment: 8,
+    pointer_width: Width::B64,
+    args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
+    results: &[RegId(0), RegId(2)],
+    callee_saved: &[
+        RegId(3),
+        RegId(4),
+        RegId(5),
+        RegId(12),
+        RegId(13),
+        RegId(14),
+        RegId(15),
+    ],
+};
 impl Lifter for X86 {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         const NAMES: [&str; 24] = [

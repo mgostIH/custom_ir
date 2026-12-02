@@ -689,6 +689,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-analysis"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "arch-x86",
+ "egglog",
+ "ir-core",
+ "ir-passes",
+]
+
+[[package]]
 name = "ir-core"
 version = "0.1.0"
 dependencies = [

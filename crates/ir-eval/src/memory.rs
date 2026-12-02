@@ -32,6 +32,25 @@ impl Ram {
             })
             .ok_or_else(|| format!("unmapped access at {address:#x}"))
     }
+    pub fn load(&self, addr: u64, a: Access) -> Result<Bits, String> {
+        let bytes = &self.bytes[self.range(addr, a)?];
+        Ok(if a.width.bits() <= 64 {
+            let mut word = [0; 8];
+            if a.endian == Endian::Little {
+                word[..bytes.len()].copy_from_slice(bytes);
+            } else {
+                for (dst, src) in word.iter_mut().zip(bytes.iter().rev()) {
+                    *dst = *src;
+                }
+            }
+            Bits::from_u64(a.width, u64::from_le_bytes(word))
+        } else if a.endian == Endian::Little {
+            Bits::from_le_bytes(a.width, bytes)
+        } else {
+            let reversed: Vec<_> = bytes.iter().rev().copied().collect();
+            Bits::from_le_bytes(a.width, &reversed)
+        })
+    }
 }
 impl MachineEnv for Ram {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
@@ -47,26 +66,7 @@ impl MachineEnv for Ram {
                 self.regs.insert(id, v.clone());
                 Ok(None)
             }
-            Event::ReadMem(addr, a) => {
-                let bytes = &self.bytes[self.range(addr, a)?];
-                let v = if a.width.bits() <= 64 {
-                    let mut word = [0; 8];
-                    if a.endian == Endian::Little {
-                        word[..bytes.len()].copy_from_slice(bytes);
-                    } else {
-                        for (dst, src) in word.iter_mut().zip(bytes.iter().rev()) {
-                            *dst = *src;
-                        }
-                    }
-                    Bits::from_u64(a.width, u64::from_le_bytes(word))
-                } else if a.endian == Endian::Little {
-                    Bits::from_le_bytes(a.width, bytes)
-                } else {
-                    let reversed: Vec<_> = bytes.iter().rev().copied().collect();
-                    Bits::from_le_bytes(a.width, &reversed)
-                };
-                Ok(Some(v))
-            }
+            Event::ReadMem(addr, a) => self.load(addr, a).map(Some),
             Event::WriteMem(addr, a, v) => {
                 if a.width != v.width() {
                     return Err("incorrect store width".into());

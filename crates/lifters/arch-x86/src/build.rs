@@ -256,7 +256,11 @@ impl Builder {
             return Err("FS/GS base not modeled".into());
         }
         let addr = self.address(i)?;
-        let reason = if i.memory_segment() == Register::SS {
+        // Long mode ignores CS/DS/ES/SS overrides. #SS vs #GP still depends on the default base.
+        let reason = if matches!(
+            i.memory_base(),
+            Register::RSP | Register::RBP | Register::ESP | Register::EBP
+        ) {
             crate::SS
         } else {
             GP

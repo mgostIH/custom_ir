@@ -26,6 +26,71 @@ pub const T: RegId = RegId(20);
 pub const UNIMPLEMENTED: u32 = 1;
 pub struct Gba;
 
+impl Gba {
+    /// Decode optional call metadata from the original bytes, including fused Thumb BL.
+    /// A lone suffix depends on runtime LR and therefore has no statically known target.
+    pub fn direct_call(unit: &Lifted) -> Option<arch_common::DirectCall> {
+        let bundle = unit.provenance.get(&Site::Term(BlockId(0)))?;
+        let first = bundle.first()?;
+        let here = first.address;
+        let pc = u32::try_from(here.pc).ok()?;
+        let options = Options {
+            version: Version::V4T,
+            ..Options::default()
+        };
+        let ins = match (here.context, bundle.as_ref()) {
+            (ARM, [inst]) => unarm::parse_arm(
+                u32::from_le_bytes(inst.bytes.as_ref().try_into().ok()?),
+                pc,
+                &options,
+            ),
+            (THUMB, [lo, hi]) => {
+                let lo = u16::from_le_bytes(lo.bytes.as_ref().try_into().ok()?);
+                let hi = u16::from_le_bytes(hi.bytes.as_ref().try_into().ok()?);
+                unarm::parse_thumb(u32::from(lo) | (u32::from(hi) << 16), pc, &options).0
+            }
+            _ => return None,
+        };
+        let Ins::Bl { target, .. } = ins else {
+            return None;
+        };
+        let block = unit.function.blocks.iter().position(|b| {
+            matches!(b.term, Term::IndirectJump { .. })
+                && b.insts.iter().any(|i| matches!(i.op, Op::WriteReg(LR, _)))
+        })?;
+        Some(arch_common::DirectCall {
+            block: BlockId(block as u32),
+            target: Address {
+                pc: target.addr.into(),
+                ..here
+            },
+            resume: Address {
+                pc: pc.wrapping_add(unit.len as u32).into(),
+                ..here
+            },
+        })
+    }
+}
+
+pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
+    stack_pointer: SP,
+    stack_alignment: 8,
+    pointer_width: Width::B32,
+    args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
+    results: &[RegId(0), RegId(1)],
+    callee_saved: &[
+        RegId(4),
+        RegId(5),
+        RegId(6),
+        RegId(7),
+        RegId(8),
+        RegId(9),
+        RegId(10),
+        RegId(11),
+        SP,
+    ],
+};
+
 fn predicate(b: &mut Builder, cond: Cond) -> Option<Val> {
     // Odd-numbered conditions invert the immediately preceding condition.
     let x = match cond {

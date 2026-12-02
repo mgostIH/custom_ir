@@ -105,6 +105,8 @@ fn invalid_faulting_and_unsupported_instructions_are_distinct() -> Result<(), St
     for (r, bytes, reason) in [
         (RegId(0), &[0x8b, 0x00][..], GP),
         (RegId(4), &[0x8b, 0x04, 0x24][..], SS),
+        (RegId(4), &[0x3e, 0x8b, 0x04, 0x24][..], SS),
+        (RegId(0), &[0x36, 0x8b, 0x00][..], GP),
     ] {
         set(&mut b, r, 0x8000_0000_0000);
         assert_eq!(run(bytes, &mut b)?, Exit::Trap(reason));
