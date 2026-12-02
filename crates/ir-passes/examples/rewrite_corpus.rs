@@ -1,0 +1,345 @@
+//! Measure the shipping L0 → canonical L1 → saturation → cleanup pipeline.
+//! Run with `cargo run -p ir-passes --example rewrite_corpus -- [--dump]`.
+//! ELF inputs use the exact function symbol extents and ARM mapping symbols; literal pools
+//! are not decoded as code. No ROM load folding is applied, just as in `optimize`.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    error::Error,
+    fs, io,
+    ops::Bound::Excluded,
+    path::PathBuf,
+};
+
+use arch_common::{Lifted, Lifter, Window};
+use arch_gba::{ARM, Gba, THUMB};
+use arch_x86::{LONG, X86};
+use ir_core::{
+    ast::{Function, Inst, Op, Operand, Term, TrapReason, ValueId},
+    provenance::Address,
+    verify::verify,
+};
+use ir_passes::{canonicalize, cfg, saturate::saturate_profiled, simplify::simplify};
+use object::{
+    Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionIndex,
+    SectionKind,
+    elf::{STT_FUNC, STT_NOTYPE},
+    read::elf::ElfFile32,
+};
+
+const FIXTURES: [(&str, Mode, &str); 3] = [
+    (
+        "recover-arm",
+        Mode::Arm,
+        include_str!("../../ir-analysis/tests/fixtures/recover-arm.hex"),
+    ),
+    (
+        "recover-thumb",
+        Mode::Thumb,
+        include_str!("../../ir-analysis/tests/fixtures/recover-thumb.hex"),
+    ),
+    (
+        "recover-x86",
+        Mode::X86,
+        include_str!("../../ir-analysis/tests/fixtures/recover-x86.hex"),
+    ),
+];
+const EMERALD: [&str; 5] = [
+    "GetBackgroundEventAtPosition",
+    "GetCameraCoords",
+    "CalcCRC16",
+    "CalcCRC16WithTable",
+    "CountTrailingZeroBits",
+];
+const DEFAULT_ELF: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../Github/pokeemerald/pokeemerald.elf"
+);
+
+type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
+type Windows = BTreeMap<Address, Lifted>;
+
+// Context IDs are local to the lifter: ARM and x86 both use zero.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Arm,
+    Thumb,
+    X86,
+}
+
+impl Mode {
+    fn address(self, pc: u64) -> Address {
+        let context = match self {
+            Self::Arm => ARM,
+            Self::Thumb => THUMB,
+            Self::X86 => LONG,
+        };
+        Address { context, pc }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Arm => "ARM",
+            Self::Thumb => "Thumb",
+            Self::X86 => "x86-64",
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mut elf = None;
+    let mut dump = false;
+    let mut requested = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--dump") => dump = true,
+            Some("--elf") if elf.is_none() => {
+                elf = Some(PathBuf::from(args.next().ok_or("--elf requires a path")?));
+            }
+            Some("--case") => {
+                let case = args.next().ok_or("--case requires a name")?;
+                if !FIXTURES.iter().any(|&(name, _, _)| case == name)
+                    && !EMERALD.iter().any(|&name| case == name)
+                {
+                    return Err(format!("unknown case {case:?}; see --help").into());
+                }
+                requested.push(case);
+            }
+            Some("--help" | "-h") => {
+                println!(
+                    "Usage: rewrite_corpus [--elf PATH] [--case NAME]... [--dump]\n\
+                     Fixtures: {}\nEmerald symbols: {}\nDefault ELF: {DEFAULT_ELF}\n\
+                     Without --case, run all cases (skip Emerald only if the default ELF is absent).\n\
+                     --dump prints optimized mnemonic IR.\n\
+                     IR instruction counts exclude terminators. Depth counts pure non-constant\n\
+                     operations along the longest SSA def-use chain; literals, function and\n\
+                     block parameters, and effectful definitions are depth-zero leaves.",
+                    FIXTURES.map(|(name, _, _)| name).join(", "),
+                    EMERALD.join(", ")
+                );
+                return Ok(());
+            }
+            _ => return Err(format!("unknown option {arg:?}; see --help").into()),
+        }
+    }
+    let selected = |name| requested.is_empty() || requested.iter().any(|case| case == name);
+    println!("stages: L0 -> canonical L1 -> optimized L1");
+    for (name, mode, hex) in FIXTURES.into_iter().filter(|&(name, _, _)| selected(name)) {
+        let bytes = hex
+            .split_ascii_whitespace()
+            .map(|pair| u8::from_str_radix(pair, 16))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let pc = 0x0800_0000;
+        let mut units = Windows::new();
+        lift_region(&mut units, mode, pc, &bytes)?;
+        measure(name, mode, pc, &units, bytes.len(), bytes.len(), dump)?;
+    }
+    let names: Vec<_> = EMERALD.into_iter().filter(|&name| selected(name)).collect();
+    if !names.is_empty() {
+        let default_optional = elf.is_none() && requested.is_empty();
+        let path = elf.unwrap_or_else(|| PathBuf::from(DEFAULT_ELF));
+        match fs::read(&path) {
+            Ok(image) => {
+                println!("Emerald ELF: {}", path.display());
+                measure_emerald(&image, &names, dump)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            }
+            Err(error) if default_optional && error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("Skipping Emerald cases: {} not found", path.display());
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        }
+    }
+    Ok(())
+}
+
+fn measure_emerald(image: &[u8], names: &[&str], dump: bool) -> Result<()> {
+    let elf = ElfFile32::<LittleEndian>::parse(image)?;
+    if elf.architecture() != Architecture::Arm || elf.kind() != ObjectKind::Executable {
+        return Err("expected a little-endian ARM32 executable ELF".into());
+    }
+    if elf.symbol_table().is_none() {
+        return Err("missing ELF symbol table; use an unstripped Emerald ELF".into());
+    }
+    let mut functions = HashMap::new();
+    let mut mappings: HashMap<SectionIndex, BTreeMap<u64, Option<Mode>>> = HashMap::new();
+    for symbol in elf.symbols() {
+        let Some(section) = symbol.section_index() else {
+            continue;
+        };
+        let kind = symbol.elf_symbol().st_type();
+        if kind == STT_FUNC && symbol.size() != 0 {
+            let raw_name = symbol.name_bytes()?;
+            if let Some(&name) = names.iter().find(|name| name.as_bytes() == raw_name)
+                && functions
+                    .insert(name, (section, symbol.address(), symbol.size()))
+                    .is_some()
+            {
+                return Err(format!("multiple defined, sized function symbols for {name}").into());
+            }
+        } else if kind == STT_NOTYPE {
+            let name = symbol.name_bytes()?;
+            let mode = match name.split(|&byte| byte == b'.').next() {
+                Some(b"$a") => Some(Mode::Arm),
+                Some(b"$t") => Some(Mode::Thumb),
+                Some(b"$d") => None,
+                _ => continue,
+            };
+            let address = symbol.address();
+            if let Some(old) = mappings.entry(section).or_default().insert(address, mode)
+                && old != mode
+            {
+                return Err(format!("conflicting ELF mapping symbols at {address:#x}").into());
+            }
+        }
+    }
+
+    for &name in names {
+        let &(section, tagged_pc, size) = functions
+            .get(name)
+            .ok_or_else(|| format!("missing defined, sized function symbol for {name}"))?;
+        let pc = tagged_pc & !1;
+        let mode = if tagged_pc & 1 == 0 {
+            Mode::Arm
+        } else {
+            Mode::Thumb
+        };
+        let end = pc + size;
+        let section = elf.section_by_index(section)?;
+        let bytes = section
+            .data_range(pc, size)?
+            .filter(|_| section.kind() == SectionKind::Text)
+            .ok_or_else(|| format!("{name} extends outside file-backed executable code"))?;
+        let map = mappings
+            .get(&section.index())
+            .ok_or_else(|| format!("missing ELF mapping symbols for {name}"))?;
+        let mut region_mode = map.range(..=pc).next_back().and_then(|(_, &mode)| mode);
+        if region_mode != Some(mode) {
+            return Err(format!("entry mode and ELF mapping disagree for {name}").into());
+        }
+        let mut units = Windows::new();
+        let mut start = pc;
+        let mut code_len = 0;
+        for (&boundary, &next) in map
+            .range((Excluded(pc), Excluded(end)))
+            .chain(std::iter::once((&end, &None)))
+        {
+            if let Some(region_mode) = region_mode {
+                let region = &bytes[(start - pc) as usize..(boundary - pc) as usize];
+                lift_region(&mut units, region_mode, start, region)
+                    .map_err(|error| format!("{name}: {error}"))?;
+                code_len += region.len();
+            }
+            start = boundary;
+            region_mode = next;
+        }
+        measure(name, mode, pc, &units, bytes.len(), code_len, dump)?;
+    }
+    Ok(())
+}
+
+fn lift_region(units: &mut Windows, mode: Mode, start: u64, bytes: &[u8]) -> Result<()> {
+    let lifter: &dyn Lifter = match mode {
+        Mode::Arm | Mode::Thumb => &Gba,
+        Mode::X86 => &X86,
+    };
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let address = mode.address(start + offset as u64);
+        let unit = lifter
+            .lift(Window {
+                address,
+                bytes: &bytes[offset..],
+            })
+            .map_err(|error| format!("lifting {:#x}: {error}", address.pc))?;
+        if !(1..=bytes.len() - offset).contains(&unit.len) {
+            return Err(format!("invalid lift length at {:#x}", address.pc).into());
+        }
+        // A Thumb BL suffix is also a legal independent entry, separate from the fused BL.
+        offset += if mode == Mode::Thumb { 2 } else { unit.len };
+        units.insert(address, unit);
+    }
+    Ok(())
+}
+
+fn measure(
+    name: &str,
+    mode: Mode,
+    pc: u64,
+    units: &Windows,
+    extent: usize,
+    code: usize,
+    dump: bool,
+) -> Result<()> {
+    let (mut l0, origins) = cfg::link_with_origins(mode.address(pc), units)?;
+    l0.name = name.to_owned();
+    for (block, address) in l0.blocks.iter().zip(&origins) {
+        if matches!(block.term, Term::TrapExit(TrapReason::Unimplemented)) {
+            return Err(format!("{name}: unsupported instruction at {:#x}", address.pc).into());
+        }
+    }
+    let linked: BTreeSet<_> = origins.into_iter().collect();
+    let mut l1 = canonicalize(&l0)?;
+    let before = metrics(&l0);
+    let canonical = metrics(&l1);
+    let stats = saturate_profiled(&mut l1)?;
+    simplify(&mut l1)?;
+    verify(&l1)?;
+    let optimized = metrics(&l1);
+    println!(
+        "{name}: {} {pc:#010x}, {extent} bytes ({code} code), {}/{} linked windows",
+        mode.name(),
+        linked.len(),
+        units.len()
+    );
+    println!(
+        "  IR instructions: {} -> {} -> {}; max pure DAG depth: {} -> {} -> {}",
+        before.0, canonical.0, optimized.0, before.1, canonical.1, optimized.1
+    );
+    print!("  matches:");
+    for (rule, count) in stats.matches {
+        print!(" {rule}={count}");
+    }
+    println!();
+    if dump {
+        print!("{l1}");
+    }
+    Ok(())
+}
+
+// Count only explicit SSA def-use edges, never phi predecessors (which can form cycles).
+fn metrics(function: &Function) -> (usize, usize) {
+    let mut count = 0;
+    let mut defs = HashMap::new();
+    for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+        count += 1;
+        if inst.op.is_pure() && !matches!(inst.op, Op::Const(_)) {
+            defs.extend(inst.results.iter().map(|binding| (binding.id, inst)));
+        }
+    }
+    let mut memo = HashMap::new();
+    let max = defs
+        .keys()
+        .map(|&id| depth(id, &defs, &mut memo))
+        .max()
+        .unwrap_or(0);
+    (count, max)
+}
+
+fn depth(id: ValueId, defs: &HashMap<ValueId, &Inst>, memo: &mut HashMap<ValueId, usize>) -> usize {
+    if let Some(&depth) = memo.get(&id) {
+        return depth;
+    }
+    let Some(inst) = defs.get(&id) else { return 0 };
+    let result = 1 + inst
+        .args
+        .iter()
+        .filter_map(|arg| match arg {
+            Operand::Value(id) => Some(depth(*id, defs, memo)),
+            Operand::Imm(_) => None,
+        })
+        .max()
+        .unwrap_or(0);
+    memo.insert(id, result);
+    result
+}

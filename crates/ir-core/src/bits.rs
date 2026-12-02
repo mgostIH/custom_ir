@@ -55,6 +55,30 @@ impl Bits {
         Self { width, repr }
     }
 
+    /// A width-indexed low-bit mask. Counts at or above the width produce all ones.
+    pub fn low_ones(width: Width, count: u16) -> Self {
+        let n = count.min(width.bits());
+        if n <= 64 {
+            Self::from_u64(
+                width,
+                1u64.checked_shl(n.into()).unwrap_or(0).wrapping_sub(1),
+            )
+        } else {
+            Self::from_biguint(width, (BigUint::from(1u8) << n) - 1u8)
+        }
+    }
+
+    /// The exact unsigned literal 2^bit, or None if it would not fit.
+    pub fn one_hot(width: Width, bit: u16) -> Option<Self> {
+        if bit >= width.bits() {
+            None
+        } else if bit < 64 {
+            Some(Self::from_u64(width, 1u64 << bit))
+        } else {
+            Some(Self::from_biguint(width, BigUint::from(1u8) << bit))
+        }
+    }
+
     /// Constructs a bitvector, discarding bits above `width`.
     pub fn from_biguint(width: Width, mut value: BigUint) -> Self {
         if width.bits() <= 64 {

@@ -21,7 +21,7 @@ import z3
 REGISTRY = Path(__file__).resolve().parents[1] / "crates/ir-passes/src/saturate.egg"
 WIDTHS = (1, 2, 8, 32, 64, 128, 512, 513, 514, 515)
 MAX_WIDTH = 65535  # ir-core Width is a positive u16.
-MAX_LITERAL = 65535  # K stores only these small unsigned immediates.
+MAX_LITERAL = 65535  # K and the OnesLshr count use u16 immediates.
 
 
 class Infeasible(ValueError):
@@ -186,6 +186,11 @@ class Model:
                 t = Term("K", w, payload=k)
             case ("Ones", bits):
                 t = Term("Ones", self.width(bits, rhs))
+            case (op, bits, literal) if op in ("OnesLshr", "Pow2"):
+                w = self.width(bits, rhs)
+                k = self.integer(literal, not rhs)
+                self.constraints.extend((k >= 0, k <= MAX_LITERAL if op == "OnesLshr" else k < w))
+                t = Term(op, w, payload=k)
             case (op, bits, a, b) if op in BINARY or op in COMPARE:
                 w = self.width(bits, rhs)
                 if op in SHIFT and isinstance(b, str):
@@ -246,6 +251,14 @@ def bitvector(term, replacements, amounts):
         return z3.BitVecVal(k.as_long(), w) if z3.is_int_value(k) else z3.Int2BV(k, w)
     if op == "Ones":
         return z3.BitVecVal(-1, w)
+    if op in ("OnesLshr", "Pow2"):
+        k = ground(term.payload, replacements)
+        amount = z3.BitVecVal(k.as_long(), w) if z3.is_int_value(k) else z3.Int2BV(k, w)
+        if op == "Pow2":
+            return z3.BitVecVal(1, w) << amount
+        # A natural count need not fit in w bits. Test saturation before using
+        # the truncated BV count, which is exact on the non-saturating branch.
+        return z3.If(k >= w, z3.BitVecVal(0, w), z3.LShR(z3.BitVecVal(-1, w), amount))
     args = [bitvector(a, replacements, amounts) for a in term.args]
     if op in BINARY:
         return BINARY[op](*args)
@@ -266,8 +279,11 @@ def bitvector(term, replacements, amounts):
         case "Select":
             return z3.If(a != 0, args[1], args[2])
         case "Slice":
-            lo = ground(term.payload, replacements).as_long()
-            return z3.Extract(lo + w - 1, lo, a)
+            lo = ground(term.payload, replacements)
+            if z3.is_int_value(lo):
+                start = lo.as_long()
+                return z3.Extract(start + w - 1, start, a)
+            return z3.Extract(w - 1, 0, z3.LShR(a, z3.Int2BV(lo, a.size())))
     raise ValueError(f"unsupported BV operation: {op}")
 
 
@@ -334,6 +350,10 @@ class IndexedBits:
             return self.inputs[term.payload](i)
         if op == "Ones":
             return z3.BoolVal(True)
+        if op == "OnesLshr":
+            return i + term.payload < w
+        if op == "Pow2":
+            return i == term.payload
         if op == "K":
             k = term.payload
             if z3.is_int_value(k):
@@ -399,6 +419,69 @@ class IndexedBits:
         return z3.If(sign_a == sign_b, unsigned, sign_a)
 
 
+class UnsignedValues:
+    """Translate a subset of IR to unsigned integers with symbolic powers."""
+
+    def __init__(self):
+        self.powers = {z3.IntVal(0): z3.IntVal(1)}
+        self.constraints = []
+
+    def power(self, exponent):
+        exponent = z3.simplify(exponent)
+        if exponent not in self.powers:
+            p = z3.Int(f"power:{len(self.powers)}")
+            # Overapproximate 2**exponent by its doubling laws. Every actual
+            # nonnegative exponent assignment embeds in this model, and no
+            # multiplication of symbolic powers is needed for these laws.
+            for other, q in self.powers.items():
+                delta = exponent - other
+                self.constraints.extend((
+                    z3.Implies(delta == 0, p == q),
+                    z3.Implies(delta == 1, p == 2 * q),
+                    z3.Implies(delta == -1, q == 2 * p),
+                    z3.Implies(delta > 0, p >= 2 * q),
+                    z3.Implies(delta < 0, q >= 2 * p),
+                ))
+            self.powers[exponent] = p
+        return self.powers[exponent]
+
+    def value(self, term):
+        op, w = term.op, term.width
+        match op:
+            case "Var":
+                x = z3.Int(f"unsigned-value:{term.payload}")
+                self.constraints.extend((x >= 0, x < self.power(w)))
+                return x
+            case "K":
+                return term.payload
+            case "Pow2":
+                return self.power(term.payload)
+            case "Add":
+                total = sum(self.value(a) for a in term.args)
+                modulus = self.power(w)
+                # Both operands are in [0, modulus); there is at most one carry.
+                return z3.If(total < modulus, total, total - modulus)
+            case "Low":
+                a, = term.args
+                x = self.value(a)
+                modulus, outer = self.power(w), self.power(a.width)
+                # outer is divisible by modulus for actual powers. Expose the
+                # exact remainders in the first and last blocks without asking
+                # the solver to discover these with non-linear arithmetic.
+                tail = outer - modulus
+                return z3.If(x < modulus, x, z3.If(x >= tail, x - tail, x % modulus))
+            case "Sext":
+                a, = term.args
+                x = self.value(a)
+                source_modulus, sign = self.power(a.width), self.power(a.width - 1)
+                return z3.If(x < sign, x, x + self.power(w) - source_modulus)
+            case "Eq" | "Ne" | "Ult" | "Ule":
+                a, b = map(self.value, term.args)
+                compare = {"Eq": operator.eq, "Ne": operator.ne, "Ult": operator.lt, "Ule": operator.le}
+                return z3.If(compare[op](a, b), 1, 0)
+        raise NotInAlgebra
+
+
 def parametric(model):
     # A BV equality is a zero test on the difference of its operands in the
     # same modulo ring, including when those operands wrap. Compare differences
@@ -427,9 +510,18 @@ def parametric(model):
     try:
         left, right = bits.bit(model.left, i), bits.bit(model.right, i)
     except NotInAlgebra:
+        pass
+    else:
+        query = solver_for(model.match, i >= 0, i < model.left.width, *bits.constraints, left != right)
+        if query.check() == z3.unsat:
+            return "symbolic bit index and width"
+    values = UnsignedValues()
+    try:
+        left, right = values.value(model.left), values.value(model.right)
+    except NotInAlgebra:
         return None
-    query = solver_for(model.match, i >= 0, i < model.left.width, *bits.constraints, left != right)
-    return "symbolic bit index and width" if query.check() == z3.unsat else None
+    query = solver_for(model.match, *values.constraints, left != right)
+    return "symbolic powers and unsigned values" if query.check() == z3.unsat else None
 
 
 def check_instance(model, replacements, premise, algebra):
@@ -502,13 +594,17 @@ def prove(rule: Rule) -> tuple[int, str]:
 
 
 def controls():
-    wrong, infeasible = rules("""
+    wrong, infeasible, wrong_bias = rules("""
         ; rule: wrong
         (rewrite (Add w a (K w 1)) a)
         ; rule: infeasible
         (rewrite (Add w a (K w 1)) a :when ((< w 1)))
+        ; rule: wrong-narrowing-bias
+        (rewrite (Eq w (Sext w n (Low n w a)) a)
+                 (Ult w (Add w a (Pow2 w n)) (Pow2 w n))
+                 :when ((< n w)))
     """)
-    for rule, expected in ((wrong, Counterexample), (infeasible, Infeasible)):
+    for rule, expected in ((wrong, Counterexample), (infeasible, Infeasible), (wrong_bias, Counterexample)):
         try:
             prove(rule)
         except expected:

@@ -5,7 +5,10 @@ use arch_gba::{ARM, Gba};
 use arch_x86::{LONG, X86};
 use ir_core::{ast::*, provenance::Address, text::parse, verify::verify};
 use ir_eval::{Executable, Exit, memory::Ram};
-use ir_passes::{canonicalize, cfg, saturate::saturate};
+use ir_passes::{
+    canonicalize, cfg,
+    saturate::{saturate, saturate_profiled},
+};
 
 fn assert_parity<const N: usize>(
     before: &Function,
@@ -32,6 +35,132 @@ fn compare(source: &str) -> Result<(Function, Function), String> {
     saturate(&mut repeat)?;
     assert_eq!(after, repeat, "egglog extraction must be deterministic");
     Ok((before, after))
+}
+
+#[test]
+fn signed_narrow_range_keeps_both_modular_interval_boundaries() -> Result<(), String> {
+    let (before, after) = compare(
+        "fn @fit(%x: bv128) -> bv1 {
+        entry:
+            %n: bv65 = trunc[bv65] %x
+            %s: bv128 = sext[bv128] %n
+            %fits: bv1 = eq %s, %x
+            ret %fits
+        }",
+    )?;
+    assert_eq!(after.blocks[0].insts.len(), 2);
+    let width = Width::new(128).expect("positive width");
+    let bias = 1u128 << 64;
+    for (n, fits) in [
+        (0, true),
+        (bias - 1, true),
+        (bias, false),
+        (0u128.wrapping_sub(bias), true),
+        (u128::MAX - bias, false),
+        (u128::MAX, true),
+    ] {
+        let arg = Bits::from_le_bytes(width, &n.to_le_bytes());
+        for f in [&before, &after] {
+            let exit = Executable::new(f)?
+                .start(std::slice::from_ref(&arg))?
+                .run(&mut Ram::default(), 8)?;
+            assert_eq!(
+                exit,
+                Exit::Return(vec![Bits::from_u64(Width::B1, u64::from(fits))])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn opposing_shifts_keep_the_wide_mask_but_discard_shifted_out_flags() -> Result<(), String> {
+    let (before, after) = compare(
+        "fn @mask(%x: bv129) -> (bv129, bv8, bv1) {
+        entry:
+            %l: bv129 = shl %x, 32:bv129
+            %r: bv129 = lshr %l, 32:bv129
+            %low: bv8 = extract[5, bv8] %l
+            %high: bv1 = extract[128, bv1] %r
+            ret %r, %low, %high
+        }",
+    )?;
+    let ops = &after.blocks[0].insts;
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].op, Op::Binary(Binary::And));
+    let w = Width::new(129).expect("positive width");
+    let expected = Bits::parse(w, "0x1ffffffffffffffffffffffff")?; // 97 low bits
+    assert!(ops[0].args.contains(&Operand::Imm(expected)));
+    assert_parity(
+        &before,
+        &after,
+        [
+            [Bits::from_le_bytes(w, &[0xff; 17])],
+            [Bits::parse(w, "0x100000000000022223333444455556666")?],
+        ],
+    )
+}
+
+#[test]
+fn profiled_counts_engine_matches_across_rounds_and_regions() -> Result<(), String> {
+    let mut single = parse(
+        "fn @single(%a: bv8) -> bv8 {
+        entry:
+            %l: bv8 = shl %a, 3:bv8
+            %r: bv8 = lshr %a, 5:bv8
+            %rot: bv8 = or %r, %l
+            ret %rot
+        }",
+    )?;
+    let mut multiple = parse(
+        "fn @multiple(%a: bv8) -> bv8 {
+        entry:
+            %l: bv8 = shl %a, 3:bv8
+            %r: bv8 = lshr %a, 5:bv8
+            %rot: bv8 = or %r, %l
+            write_mem[bv8, le, align=1] 0:bv8, %rot
+            %l2: bv8 = shl %a, 3:bv8
+            %r2: bv8 = lshr %a, 5:bv8
+            %rot2: bv8 = or %r2, %l2
+            ret %rot2
+        }",
+    )?;
+    verify(&single)?;
+    verify(&multiple)?;
+    let mut unprofiled = multiple.clone();
+    saturate(&mut unprofiled)?;
+    let all = saturate_profiled(&mut multiple)?;
+    let once = saturate_profiled(&mut single)?;
+    assert_eq!(multiple, unprofiled);
+    verify(&multiple)?;
+    assert_eq!(multiple.blocks[0].insts.len(), 3);
+
+    // The rotate can match only after commutation inserts the other orientation.
+    assert!(once.matches["rotate-left-shift-pair"] > 0);
+    assert!(once.matches["or-commute"] >= 2);
+    assert_eq!(once.matches["xor-self"], 0);
+    assert_eq!(all.matches.len(), once.matches.len());
+    for (slug, count) in once.matches {
+        assert_eq!(all.matches[&slug], 2 * count, "{slug}");
+    }
+    Ok(())
+}
+
+#[test]
+fn profiled_includes_unmatched_rules_without_live_regions() -> Result<(), String> {
+    let mut f = parse(
+        "fn @dead(%a: bv8) -> bv8 {
+        entry:
+            %unused: bv8 = xor %a, %a
+            ret %a
+        }",
+    )?;
+    verify(&f)?;
+    let stats = saturate_profiled(&mut f)?;
+    assert_eq!(stats.matches["xor-self"], 0);
+    assert!(stats.matches.values().all(|&count| count == 0));
+    assert!(f.blocks[0].insts.is_empty());
+    Ok(())
 }
 
 #[test]

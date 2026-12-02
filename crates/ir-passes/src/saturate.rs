@@ -1,9 +1,9 @@
 //! Equality saturation of bounded, effect-free regions of verified L1 SSA.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem;
 use std::ops::Range;
 
-use egglog::ast::Literal;
+use egglog::ast::{Literal, ResolvedCommand, Span};
 use egglog::extract::{Extractor, TreeAdditiveCostModel};
 use egglog::prelude::run_ruleset;
 use egglog::{CommandOutput, EGraph, Error, FullState, Read, Term, TermDag, TermId, Value, Write};
@@ -20,6 +20,88 @@ type Widths = HashMap<ValueId, Width>;
 /// Simplify total bitvector DAGs in verified L1 without moving any architectural events.
 /// Block boundaries, effects, and operations without an egglog encoding cut the DAG into regions.
 pub fn saturate(f: &mut Function) -> Result<(), String> {
+    saturate_impl(f, None)
+}
+
+/// Egglog match counts for a single saturation pass.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SaturationStats {
+    /// Matches across all executed rounds and regions, keyed by registry slug.
+    /// Rules with no matches are included.
+    pub matches: BTreeMap<String, usize>,
+}
+
+/// Run [`saturate`] and also collect counts from egglog's run reports.
+pub fn saturate_profiled(f: &mut Function) -> Result<SaturationStats, String> {
+    let mut profile = Profile::new()?;
+    saturate_impl(f, Some(&mut profile))?;
+    Ok(SaturationStats {
+        matches: profile.matches,
+    })
+}
+
+struct Profile {
+    slugs: HashMap<String, &'static str>,
+    matches: BTreeMap<String, usize>,
+}
+
+impl Profile {
+    fn new() -> Result<Self, String> {
+        // Desugaring supplies the exact names used by the engine's reports.
+        // Its source spans link those names to the labels the proofs use.
+        let commands = EGraph::default()
+            .with_num_threads(1)
+            .resolve_program(Some("saturate.egg".into()), RULES)
+            .map_err(egg_error)?;
+        let mut slugs = HashMap::new();
+        let mut matches = BTreeMap::new();
+        let mut end = 0;
+        for command in commands {
+            let (span, name) = if let ResolvedCommand::Function { span, .. } = command {
+                (span, None)
+            } else if let ResolvedCommand::Rule { rule } = command {
+                (rule.span, Some(rule.name))
+            } else {
+                continue;
+            };
+            let Span::Egglog(span) = span else {
+                return Err("missing egglog registry source span".into());
+            };
+            if let Some(name) = name {
+                let mut labels = RULES[end..span.i].lines().filter_map(|line| {
+                    line.trim_start()
+                        .strip_prefix(';')?
+                        .trim_start()
+                        .strip_prefix("rule:")
+                        .map(str::trim)
+                });
+                let slug = labels
+                    .next()
+                    .filter(|slug| !slug.is_empty())
+                    .ok_or_else(|| format!("missing registry label for {name}"))?;
+                if labels.next().is_some() || matches.insert(slug.into(), 0).is_some() {
+                    return Err(format!("ambiguous registry label for {name}"));
+                }
+                slugs.insert(name, slug);
+            }
+            end = span.j;
+        }
+        Ok(Self { slugs, matches })
+    }
+
+    fn record(&mut self, graph: &EGraph) -> Result<(), String> {
+        for (key, &count) in &graph.get_overall_run_report().num_matches_per_rule {
+            let &slug = self
+                .slugs
+                .get(key.as_ref())
+                .ok_or_else(|| format!("unknown egglog rule in run report: {key}"))?;
+            *self.matches.get_mut(slug).expect("registered rule slug") += count;
+        }
+        Ok(())
+    }
+}
+
+fn saturate_impl(f: &mut Function, mut profile: Option<&mut Profile>) -> Result<(), String> {
     let mut widths = Widths::new();
     let mut uses = HashMap::new();
     for &param in &f.params {
@@ -71,9 +153,14 @@ pub fn saturate(f: &mut Function) -> Result<(), String> {
             let roots = region.iter().map(|i| i.results[0]).filter(|p| {
                 uses.get(&p.id).copied().unwrap_or(0) > local_uses.get(&p.id).copied().unwrap_or(0)
             });
-            if let Some((replacement, new_aliases, next_fresh)) =
-                rewrite_region(&mut template, region, roots, &widths, fresh)?
-            {
+            if let Some((replacement, new_aliases, next_fresh)) = rewrite_region(
+                &mut template,
+                region,
+                roots,
+                &widths,
+                fresh,
+                profile.as_deref_mut(),
+            )? {
                 changes.push((start..end, replacement));
                 aliases.extend(new_aliases);
                 fresh = next_fresh;
@@ -332,6 +419,7 @@ fn rewrite_region(
     roots: impl Iterator<Item = Binding>,
     widths: &Widths,
     fresh: u64,
+    profile: Option<&mut Profile>,
 ) -> Result<Option<RegionRewrite>, String> {
     let roots: Vec<_> = roots.collect();
     if roots.is_empty() {
@@ -377,6 +465,11 @@ fn rewrite_region(
         {
             break;
         }
+    }
+    if let Some(profile) = profile {
+        // Each region clones the untouched template; its accumulated report
+        // contains every executed round, including the final unchanged one.
+        profile.record(&graph)?;
     }
 
     let sort = graph
@@ -506,12 +599,18 @@ impl Output<'_> {
             }
             ("Ones", [w]) => {
                 let w = self.width(*w)?;
-                static ONES: [u8; 8192] = [u8::MAX; 8192];
-                let bits = if w.bits() <= 64 {
-                    Bits::from_u64(w, u64::MAX)
-                } else {
-                    Bits::from_le_bytes(w, &ONES)
-                };
+                Ok((w, Operand::Imm(Bits::low_ones(w, w.bits()))))
+            }
+            ("OnesLshr", [w, k]) => {
+                let w = self.width(*w)?;
+                let shift = u16::try_from(self.int(*k)?).map_err(|_| "invalid literal shift")?;
+                let bits = Bits::low_ones(w, w.bits().saturating_sub(shift));
+                Ok((w, Operand::Imm(bits)))
+            }
+            ("Pow2", [w, k]) => {
+                let w = self.width(*w)?;
+                let k = u16::try_from(self.int(*k)?).map_err(|_| "invalid power-of-two index")?;
+                let bits = Bits::one_hot(w, k).ok_or("power of two does not fit its width")?;
                 Ok((w, Operand::Imm(bits)))
             }
             ("Not" | "Neg" | "Sign", [w, a]) => {

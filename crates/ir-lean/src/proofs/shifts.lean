@@ -91,4 +91,24 @@ theorem extract_shifted_low : IRRewrite.extract_shifted_low := by
   rw [BitVec.ushiftRight_ofNat_eq, Nat.mod_eq_of_lt hk]
   exact BitVec.setWidth_ushiftRight_eq_extractLsb
 
+theorem narrow_shift_mask : IRRewrite.narrow_shift_mask := by
+  intro w k a _ _ _ hk _ _
+  rw [BitVec.shiftLeft_ofNat_eq, BitVec.ushiftRight_ofNat_eq, Nat.mod_eq_of_lt hk]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  simp [show ¬ k + i < k by omega, Bool.and_comm]
+
+theorem sign_of_positive_lshr : IRRewrite.sign_of_positive_lshr := by
+  intro w k a _ _ _ hk hpos
+  rw [BitVec.ushiftRight_ofNat_eq, Nat.mod_eq_of_lt hk]
+  simp [hpos]
+
+theorem slice_of_shl_zero : IRRewrite.slice_of_shl_zero := by
+  intro out w lo k a _ _ _ _ _ _ _ hk hbelow
+  rw [BitVec.shiftLeft_ofNat_eq, Nat.mod_eq_of_lt hk]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hik : lo + i < k := by omega
+  simp [hik]
+
 end IRRewrite.Proofs

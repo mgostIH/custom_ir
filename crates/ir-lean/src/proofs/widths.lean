@@ -59,4 +59,55 @@ theorem zext_sign : IRRewrite.zext_sign := by
   rw [msb_zeroExtend_of_lt a hStrict]
   rfl
 
+private theorem signExtend_truncate_eq_iff {n w : Nat} (a : BitVec w)
+    (hn : 0 < n) (hnw : n ≤ w) :
+    (a.truncate n).signExtend w = a ↔
+      -(2 : Int) ^ (n - 1) ≤ a.toInt ∧ a.toInt < 2 ^ (n - 1) := by
+  have htrunc : (a.truncate n).toInt = (BitVec.ofInt n a.toInt).toInt := by
+    rw [BitVec.truncate_eq_setWidth, BitVec.toInt_setWidth, BitVec.toInt_ofInt,
+      BitVec.toInt_eq_toNat_bmod, Int.bmod_bmod_of_dvd (Nat.pow_dvd_pow 2 hnw)]
+  rw [← BitVec.toInt_inj, BitVec.toInt_signExtend_of_le hnw]
+  constructor
+  · intro he
+    rw [← he]
+    exact ⟨BitVec.le_toInt _, BitVec.toInt_lt⟩
+  · intro ⟨hl, hh⟩
+    rw [htrunc, BitVec.toInt_ofInt_eq_self hn hl hh]
+
+private theorem narrow_bias_iff {n w : Nat} (a : BitVec w)
+    (hn : 0 < n) (hnw : n < w) :
+    (a.toNat + 2 ^ (n - 1)) % 2 ^ w < 2 ^ n ↔
+      -(2 : Int) ^ (n - 1) ≤ a.toInt ∧ a.toInt < 2 ^ (n - 1) := by
+  have hn2 := Nat.two_pow_pred_add_two_pow_pred hn
+  have hw2 := Nat.two_pow_pred_add_two_pow_pred (show 0 < w by omega)
+  have hhalf : 2 ^ n ≤ 2 ^ (w - 1) := Nat.pow_le_pow_right (by decide) (by omega)
+  have hpos := Nat.two_pow_pos (n - 1)
+  have ha := a.isLt
+  have hcast : ((2 ^ (n - 1) : Nat) : Int) = (2 : Int) ^ (n - 1) :=
+    Int.natCast_pow 2 (n - 1)
+  rw [BitVec.toInt_eq_toNat_cond, ← hcast]
+  -- Nonnegative inputs cannot wrap. For negative inputs, the bias test
+  -- passes exactly when the addition wraps into the low unsigned range.
+  by_cases hs : 2 * a.toNat < 2 ^ w
+  · simp only [hs, ite_true]
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+  · simp only [hs, ite_false]
+    by_cases h : a.toNat + 2 ^ (n - 1) < 2 ^ w
+    · rw [Nat.mod_eq_of_lt h]
+      omega
+    · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+      omega
+
+theorem signed_narrow_fits : IRRewrite.signed_narrow_fits := by
+  intro w n a _ _ _ hn hnle hnw
+  have hp : n - 1 < w := by omega
+  refine ⟨hp, ?_⟩
+  apply congrArg BitVec.ofBool
+  apply Bool.eq_iff_iff.mpr
+  simp only [decide_eq_true_eq, BitVec.ult_iff_toNat_lt, BitVec.toNat_add, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (show 1 < 2 by decide) hp),
+    Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (show 1 < 2 by decide) hnw)]
+  exact (signExtend_truncate_eq_iff a hn hnle).trans (narrow_bias_iff a hn hnw).symm
+
 end IRRewrite.Proofs

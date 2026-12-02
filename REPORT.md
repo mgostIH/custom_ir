@@ -38,6 +38,23 @@ The regression also covers bidirectional copy diamonds before and after a choice
 
 On this pokeemerald `GetCameraCoords`, folding changed 25 SSA values to 22 and 1 constant memory site to 2. The newly visible load of `0x03005d8c` yields a pointer with unsigned 16-bit fields at `+0` and `+2`. `uv run tools/diff_gba.py --fold-readonly --require-real-fixtures --cases 0` checks the full trace; it observed 11 executed literal replacements across `CalcCRC16` cases and one in `GetCameraCoords`.
 
+## Measured rewrite expansion
+
+`cargo run --locked -p ir-passes --example rewrite_corpus` measures the three compiled C fixtures and, when available, five named functions from the unstripped Emerald ELF. Use `--case NAME --dump` to inspect optimized IR and all per-rule egglog match counts, including zeros. ARM mapping symbols exclude inline data from the code. Counts exclude terminators; depth follows pure SSA operands, stopping at constants, events and block/function parameters. ROM folding is off.
+
+| Function | Canonical L1 ops | 80-rule ops | 84-rule ops | Max depth: canonical / 80 / 84 |
+|---|---:|---:|---:|---|
+| recover (ARM) | 39 | 39 | 39 | 5 / 5 / 5 |
+| recover (Thumb) | 46 | 46 | 46 | 6 / 6 / 6 |
+| recover (x86-64) | 202 | 200 | 188 | 14 / 14 / 14 |
+| GetBackgroundEventAtPosition | 102 | 102 | 98 | 9 / 9 / 9 |
+| GetCameraCoords | 32 | 32 | 32 | 8 / 8 / 8 |
+| CalcCRC16 | 81 | 77 | 71 | 4 / 4 / 3 |
+| CalcCRC16WithTable | 73 | 70 | 66 | 10 / 9 / 9 |
+| CountTrailingZeroBits | 36 | 34 | 33 | 5 / 5 / 4 |
+
+Across these functions, optimized IR fell from 600 to 573 operations. The x86 fixture contains 12 tests of whether sign-extending a truncated word recovers its original value. `signed-narrow-fits` replaces these with a biased unsigned range check. The other new rules collapse equal-distance shift pairs to a mask (11 matches) and prove shifted-out sign or slice bits zero (4 and 2 matches). Total engine matches rose from 263 to 338; matches are not instructions saved. The existing 128-op region limit, six-round limit and 8,192-tuple stopping threshold are unchanged. No general associative expansion or concat splitting was added. These are static IR measurements, not native execution speedups.
+
 ## Phase 7: interfaces and limits
 
 - **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.
@@ -70,7 +87,9 @@ uv run tools/verify_rules.py
 uv run --with z3-solver==4.15.3.0 cargo test -p ir-core --test smt -- --ignored
 ```
 
-The GBA differential ran 10,240 seeded sequences and 29 executions of real routines from `../Github/pokeemerald/pokeemerald.elf` at each pipeline level. It compared all GPRs, PC, NZCV/T, test RAM and ordered data accesses. The x86 differential matched 324 sequences on Unicorn, L0 and optimized IR, including code-page reads. `verify_equiv.py` accepted equivalent ARM/Thumb blocks and found counterexamples to deliberately incorrect branches, memory accesses and host-state handling. `verify_rules.py` consumes the **actual** egglog registry, checks its guards and width-indexed identities, and rejects deliberately bad controls.
+The full GBA differential compares 10,240 seeded sequences and 29 executions of real routines from `../Github/pokeemerald/pokeemerald.elf` at each pipeline level, including all GPRs, PC, NZCV/T, test RAM and ordered data accesses. The expanded x86 differential compares 916 sequences on Unicorn, L0 and optimized IR, including code-page reads and stack calls. For undefined flags it checks every defined bit before a guest CMP normalizes the flags, and checks the chosen input bits on the Rust side. `RET imm16` values above `0x7fff` have a Rust architectural regression because Unicorn 2.1.4 sign-extends the immediate. `verify_equiv.py` checks equivalent ARM/Thumb blocks and deliberate counterexamples. `verify_rules.py` consumes the **actual** egglog registry, checks guards and width-indexed identities, and rejects deliberately bad controls.
+
+At the 84-rule milestone, `cargo test --locked` passed 242 tests; all five opt-in Lean/Z3 tests also passed when enabled. Workspace Clippy passed with warnings denied. Lean checked the aggregate 84-field certificate, Z3 accepted every registered identity and rejected the negative controls, and all 15 translation cases returned their expected results. Each full Unicorn sweep above completed with zero mismatches.
 
 An additional temporary oracle compared **3,456,000** results and complete exception-flag words in **288** F32/F64 operation, rounding and tininess combinations against [Berkeley TestFloat](https://www.jhauser.us/arithmetic/TestFloat.html). Quiet NaNs were compared by class in that external check; Rust tests check configured payload/sign propagation separately. The temporary generator and harness are not project dependencies.
 

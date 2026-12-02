@@ -93,6 +93,8 @@ enum Constructor {
     Leaf,
     Literal,
     Ones,
+    OnesLshr,
+    Pow2,
     Unary(&'static str),
     Infix(&'static str),
     Call2(&'static str),
@@ -112,6 +114,8 @@ const CONSTRUCTORS: &[(&str, Constructor)] = &[
     ("Leaf", Leaf),
     ("K", Literal),
     ("Ones", Ones),
+    ("OnesLshr", OnesLshr),
+    ("Pow2", Pow2),
     ("Not", Unary("~~~")),
     ("Neg", Unary("-")),
     ("Add", Infix("+")),
@@ -142,7 +146,7 @@ const CONSTRUCTORS: &[(&str, Constructor)] = &[
 impl Constructor {
     fn signature(self) -> &'static [&'static str] {
         match self {
-            Leaf | Literal => &["i64", "i64", ":cost", "0"],
+            Leaf | Literal | OnesLshr | Pow2 => &["i64", "i64", ":cost", "0"],
             Ones => &["i64", ":cost", "0"],
             Unary(_) | Sign => &["i64", "E"],
             Infix(_) | Call2(_) | Rotate(_) | Equality(_) | Compare(_) => &["i64", "E", "E"],
@@ -463,6 +467,31 @@ impl<'a> Scope<'a> {
                 write!(out, "BitVec.allOnes {w}").expect("String write");
                 w
             }
+            (OnesLshr, [k]) => {
+                let k = self.index(k, true)?;
+                write!(out, "BitVec.allOnes {w} >>> ({k} : Nat)").expect("String write");
+                w
+            }
+            (Pow2, [k]) => {
+                write!(out, "BitVec.ofNat {w} (2 ^ ").expect("String write");
+                if let List(fields) = k
+                    && let [Atom("-"), base, Atom("1")] = fields.as_slice()
+                {
+                    let base = self.index(base, false)?;
+                    // This makes natural subtraction agree with egglog's i64 subtraction.
+                    if !matches!(base, Index::Num(1..)) {
+                        self.require(format!("0 < {base}"));
+                    }
+                    self.require(format!("({base} - 1) < {w}"));
+                    write!(out, "({base} - 1)").expect("String write");
+                } else {
+                    let k = self.index(k, true)?;
+                    self.require(format!("{k} < {w}"));
+                    write!(out, "{k}").expect("String write");
+                }
+                out.push(')');
+                w
+            }
             (Unary(op), [a]) => {
                 out.push_str(op);
                 self.arg(a, w, out)?;
@@ -609,6 +638,8 @@ mod tests {
             ("(<= w k)", "(> w k)"),
             ("(<= w k)", "(<= w not_matched)"),
             ("(+ k j)", "(- k j)"),
+            ("(Pow2 w (- n 1))", "(Pow2 w (- n 2))"),
+            ("(Pow2 w (- n 1))", "(Pow2 w (- unbound 1))"),
         ] {
             assert!(
                 RULES.contains(from),

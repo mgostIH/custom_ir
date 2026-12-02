@@ -14,6 +14,13 @@ example (x : BitVec 8) :
     8 ≤ 32 ∧ BitVec.zeroExtend 32 (BitVec.zeroExtend 16 x) = BitVec.zeroExtend 32 x := by
   apply IRRewrite.all_valid.zext_chain 32 16 8 x <;> decide
 
+-- A narrowing to one bit accepts -1; adding its bias wraps to zero.
+example :
+    BitVec.ofBool (decide ((BitVec.truncate 1 (3 : BitVec 2)).signExtend 2 = 3)) =
+    BitVec.ofBool ((3 + (1 : BitVec 2)).ult 2) := by
+  exact (IRRewrite.all_valid.signed_narrow_fits 2 1 3
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).2
+
 #print axioms IRRewrite.all_valid
 "#,
     );
