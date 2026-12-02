@@ -38,6 +38,8 @@ The regression also covers bidirectional copy diamonds before and after a choice
 - **Execution backends.** `ir_eval::execute_op` executes one verified operation on concrete operands, appends the ordered results, and calls the same host and softfloat implementation as the interpreter. `ControlFlow::Break(reason)` means the host already received the synchronous trap; do not bind a result or deliver the trap again. This is a Rust reference fallback, not a C ABI, native-code emitter, or host-float fast path.
 - **Concrete traces.** `ir_eval::trace::Recorder` observes actual host replies, including errors, without calling the host twice. `Replay` accepts an iterator of typed `Record`s. It rejects different requests and early EOF; call `finish()` to reject unread records and compare the machine's `Exit` separately. Choose the same IR level, initial arguments and side of the bus adapter. `Machine::step_with_branch` reports the concrete condition operand, selected edge and source `Site`, including branches whose two edges target the same block. It does not infer a symbolic path, inject interrupts, model DMA timing, or parse a vendor-specific emulator file.
 
+The public borrowed `Event` remains an enum (variant imports work); `trace::Request` owns payloads only when retaining a record. The interpreter binds host read results directly, without allocating a scratch buffer for event-only code. Phase 7 verification included 174 affected-package Rust tests, Clippy with warnings denied, both opt-in Lean tests on Lean 4.35.0, and all four full Unicorn sweep modes described below.
+
 ```sh
 cargo run --quiet -p ir-lean --example export < function.ir > Function.lean
 cargo run --quiet -p ir-lean --example export -- --rules > Rewrites.lean

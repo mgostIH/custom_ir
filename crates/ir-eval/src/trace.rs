@@ -2,20 +2,48 @@
 //! Record and replay the same IR level and the same side of any bus adapter. A
 //! physical device log is not a log of CPU register accesses. No emulator-specific
 //! file format, instruction timing, or implicit initial RAM state is assumed.
-use crate::{Event, MachineEnv, MachineEvent};
-use ir_core::ast::Bits;
+use crate::{Event, MachineEnv};
+use ir_core::ast::{Access, BarrierReason, Bits, RegId, TrapReason, Width};
 
-impl<T> MachineEvent<T> {
-    fn map_write<'a, U>(&'a self, payload: impl FnOnce(&'a T) -> U) -> MachineEvent<U> {
+/// Owned wire-format-neutral counterpart to the borrowed execution event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Request {
+    ReadReg(RegId, Width),
+    WriteReg(RegId, Bits),
+    ReadMem(u64, Access),
+    WriteMem(u64, Access, Bits),
+    Trap(TrapReason),
+    Barrier(BarrierReason),
+    DeviceRead(u32, Width),
+    DeviceWrite(u32, Bits),
+}
+
+impl From<Event<'_>> for Request {
+    fn from(event: Event<'_>) -> Self {
+        match event {
+            Event::ReadReg(r, w) => Self::ReadReg(r, w),
+            Event::WriteReg(r, v) => Self::WriteReg(r, v.clone()),
+            Event::ReadMem(a, m) => Self::ReadMem(a, m),
+            Event::WriteMem(a, m, v) => Self::WriteMem(a, m, v.clone()),
+            Event::Trap(r) => Self::Trap(r),
+            Event::Barrier(r) => Self::Barrier(r),
+            Event::DeviceRead(id, w) => Self::DeviceRead(id, w),
+            Event::DeviceWrite(id, v) => Self::DeviceWrite(id, v.clone()),
+        }
+    }
+}
+
+impl Request {
+    fn as_event(&self) -> Event<'_> {
         match self {
-            Self::ReadReg(r, w) => MachineEvent::ReadReg(*r, *w),
-            Self::WriteReg(r, v) => MachineEvent::WriteReg(*r, payload(v)),
-            Self::ReadMem(a, m) => MachineEvent::ReadMem(*a, *m),
-            Self::WriteMem(a, m, v) => MachineEvent::WriteMem(*a, *m, payload(v)),
-            Self::Trap(r) => MachineEvent::Trap(*r),
-            Self::Barrier(r) => MachineEvent::Barrier(*r),
-            Self::DeviceRead(id, w) => MachineEvent::DeviceRead(*id, *w),
-            Self::DeviceWrite(id, v) => MachineEvent::DeviceWrite(*id, payload(v)),
+            Self::ReadReg(r, w) => Event::ReadReg(*r, *w),
+            Self::WriteReg(r, v) => Event::WriteReg(*r, v),
+            Self::ReadMem(a, m) => Event::ReadMem(*a, *m),
+            Self::WriteMem(a, m, v) => Event::WriteMem(*a, *m, v),
+            Self::Trap(r) => Event::Trap(*r),
+            Self::Barrier(r) => Event::Barrier(*r),
+            Self::DeviceRead(id, w) => Event::DeviceRead(*id, *w),
+            Self::DeviceWrite(id, v) => Event::DeviceWrite(*id, v),
         }
     }
 }
@@ -23,14 +51,14 @@ impl<T> MachineEvent<T> {
 /// One imported host interaction, including a rejected request if the host faulted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Record {
-    pub request: MachineEvent<Bits>,
+    pub request: Request,
     pub outcome: Result<Option<Bits>, String>,
 }
 
 impl Record {
     pub fn capture(event: Event<'_>, outcome: &Result<Option<Bits>, String>) -> Self {
         Self {
-            request: event.map_write(|v| (*v).clone()),
+            request: event.into(),
             outcome: outcome.clone(),
         }
     }
@@ -103,7 +131,7 @@ impl<I: Iterator<Item = Record>> MachineEnv for Replay<I> {
             .records
             .next()
             .ok_or_else(|| format!("trace ended before event {}: {actual:?}", self.index))?;
-        let expected = record.request.map_write(|v| v);
+        let expected = record.request.as_event();
         if actual != expected {
             return Err(format!(
                 "trace event {}: expected {expected:?}, got {actual:?}",

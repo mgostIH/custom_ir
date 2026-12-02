@@ -14,17 +14,16 @@ pub mod trace;
 
 /// An architectural request. Live execution borrows write payloads; a trace owns them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MachineEvent<V> {
+pub enum Event<'a> {
     ReadReg(RegId, Width),
-    WriteReg(RegId, V),
+    WriteReg(RegId, &'a Bits),
     ReadMem(u64, Access),
-    WriteMem(u64, Access, V),
+    WriteMem(u64, Access, &'a Bits),
     Trap(TrapReason),
     Barrier(BarrierReason),
     DeviceRead(u32, Width),
-    DeviceWrite(u32, V),
+    DeviceWrite(u32, &'a Bits),
 }
-pub type Event<'a> = MachineEvent<&'a Bits>;
 
 /// The host observes one callback per executed architectural operation, in IR order.
 /// Return a value only for reads. Returning an error ends execution (no implicit retries).
@@ -158,14 +157,18 @@ impl Machine<'_> {
                 [a, b, c, mode] => &[read(a), read(b), read(c), read(mode)],
                 _ => return Err("unsupported instruction arity".into()),
             };
-            if let ControlFlow::Break(reason) = execute_op(&inst.op, args, &mut self.scratch, env)?
-            {
-                return Ok(Step::Exit(Exit::Trap(reason)));
-            }
-            debug_assert_eq!(inst.results.len(), self.scratch.len());
-            for (p, v) in inst.results.iter().zip(self.scratch.drain(..)) {
-                debug_assert_eq!(p.width, v.width());
-                self.values.insert(p.id, v);
+            match dispatch(&inst.op, args, &mut self.scratch, env)? {
+                ControlFlow::Break(reason) => return Ok(Step::Exit(Exit::Trap(reason))),
+                ControlFlow::Continue(Some(read)) => {
+                    self.values.insert(inst.results[0].id, read);
+                }
+                ControlFlow::Continue(None) => {
+                    debug_assert_eq!(inst.results.len(), self.scratch.len());
+                    for (p, v) in inst.results.iter().zip(self.scratch.drain(..)) {
+                        debug_assert_eq!(p.width, v.width());
+                        self.values.insert(p.id, v);
+                    }
+                }
             }
             self.ip += 1;
         } else {
@@ -233,6 +236,25 @@ pub fn execute_op(
     out: &mut Vec<Bits>,
     env: &mut impl MachineEnv,
 ) -> Result<ControlFlow<TrapReason>, String> {
+    match dispatch(op, args, out, env)? {
+        ControlFlow::Break(reason) => Ok(ControlFlow::Break(reason)),
+        ControlFlow::Continue(read) => {
+            if let Some(read) = read {
+                out.push(read);
+            }
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+}
+
+// Return the owned host read directly so the interpreter can bind it without
+// allocating a scratch vector on an event-only path. Pure ops append to `out`.
+fn dispatch(
+    op: &Op,
+    args: &[&Bits],
+    out: &mut Vec<Bits>,
+    env: &mut impl MachineEnv,
+) -> Result<ControlFlow<TrapReason, Option<Bits>>, String> {
     if let Some(event) = as_event(op, args) {
         let expected = match event {
             Event::ReadReg(_, w) | Event::DeviceRead(_, w) => Some(w),
@@ -245,7 +267,7 @@ pub fn execute_op(
         };
         match (expected, env.event(event)?) {
             (None, None) => {}
-            (Some(w), Some(v)) if w == v.width() => out.push(v),
+            (Some(w), Some(v)) if w == v.width() => return Ok(ControlFlow::Continue(Some(v))),
             _ => return Err("host supplied wrong result for architectural event".into()),
         }
     } else {
@@ -260,7 +282,7 @@ pub fn execute_op(
             }
         }
     }
-    Ok(ControlFlow::Continue(()))
+    Ok(ControlFlow::Continue(None))
 }
 
 fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {

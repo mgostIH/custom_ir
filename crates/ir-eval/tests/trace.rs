@@ -1,8 +1,9 @@
 use std::ops::ControlFlow;
 
 use ir_core::{ast::*, provenance::Site, text::parse};
-use ir_eval::trace::{Record, Recorder, Replay};
-use ir_eval::{Event, Executable, Exit, MachineEnv, MachineEvent, Step, execute_op, memory::Ram};
+use ir_eval::Event::{ReadMem, WriteMem};
+use ir_eval::trace::{Record, Recorder, Replay, Request};
+use ir_eval::{Event, Executable, Exit, MachineEnv, Step, execute_op, memory::Ram};
 
 #[test]
 fn replay_selects_the_recorded_edge_arguments_without_the_original_host() -> Result<(), String> {
@@ -61,15 +62,15 @@ fn imported_trace_checks_access_attributes_writes_and_both_ends_of_stream() -> R
     };
     let value = Bits::from_u64(Width::B16, 0xabcd);
     let store = Record {
-        request: MachineEvent::WriteMem(0x10, m, value.clone()),
+        request: Request::WriteMem(0x10, m, value.clone()),
         outcome: Ok(None),
     };
     let reject = Record {
-        request: MachineEvent::ReadMem(0x12, m),
+        request: Request::ReadMem(0x12, m),
         outcome: Err("bus fault".into()),
     };
     for wrong in [
-        Event::WriteMem(
+        WriteMem(
             0x10,
             Access {
                 endian: Endian::Little,
@@ -77,10 +78,10 @@ fn imported_trace_checks_access_attributes_writes_and_both_ends_of_stream() -> R
             },
             &value,
         ),
-        Event::WriteMem(0x10, Access { align: 1, ..m }, &value),
-        Event::WriteMem(0x12, m, &value),
-        Event::WriteMem(0x10, m, &Bits::from_u64(Width::B16, 0xcdab)),
-        Event::ReadMem(0x10, m),
+        WriteMem(0x10, Access { align: 1, ..m }, &value),
+        WriteMem(0x12, m, &value),
+        WriteMem(0x10, m, &Bits::from_u64(Width::B16, 0xcdab)),
+        ReadMem(0x10, m),
     ] {
         let mut replay = Replay::new([store.clone(), reject.clone()].into_iter());
         assert!(replay.event(wrong).is_err());
@@ -116,7 +117,7 @@ fn backend_fallback_appends_flags_but_not_results_for_a_synchronous_fault() -> R
     let mut out = vec![Bits::from_u64(Width::B1, 1)];
     let mut host = Replay::new(
         [Record {
-            request: MachineEvent::Trap(TrapReason::FpRoundingMode),
+            request: Request::Trap(TrapReason::FpRoundingMode),
             outcome: Ok(None),
         }]
         .into_iter(),
