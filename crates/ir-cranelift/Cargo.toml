@@ -1,0 +1,29 @@
+[package]
+name = "ir-cranelift"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+ir-core = { path = "../ir-core" }
+ir-eval = { path = "../ir-eval" }
+cranelift-codegen = "=0.138.0"
+cranelift-frontend = "=0.138.0"
+cranelift-native = "=0.138.0"
+cranelift-module = "=0.138.0"
+cranelift-object = "=0.138.0"
+dynasmrt = "=5.1.0"
+
+[dev-dependencies]
+ir-passes = { path = "../ir-passes" }
+arch-common = { path = "../lifters/arch-common" }
+arch-gba = { path = "../lifters/arch-gba" }
+arch-x86 = { path = "../lifters/arch-x86" }
+object = { version = "0.41", default-features = false, features = ["read", "std"] }
+
+# Denied throughout; only the private invocation function locally permits unsafe.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+wildcard_enum_match_arm = "deny"
