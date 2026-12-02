@@ -30,6 +30,8 @@ Post-review regressions cover a caller and callee reading the same field through
 
 The 62-node loop that exhausted the budget at `ae38d6445f` is now a regression test. Its 20 copy diamonds and one `+4` return produce exactly the byte fields at `+0` and `+4`. The solver reuses a completed projection across branches while the ancestors that limited it are still active. A separate two-arm test checks the converse: once a blocking ancestor leaves, the other arm can expose a previously unreachable `+12` field. The projection budget is unchanged.
 
+The regression also covers bidirectional copy diamonds before and after a choice of `+4` or `+8` at the same recurrence point. When all internal affine edges leave one node in projection order, the solver can visit the copy region without tracking ancestors: a second shift must revisit that node. Multi-source cycles retain path-sensitive widening and can still require distinct traversal contexts. Their blocker bookkeeping merges sets at frame exit rather than rescanning the active stack on every backedge.
+
 ## Reproduction
 
 ```sh

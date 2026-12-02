@@ -466,24 +466,35 @@ fn shared_induction_step_keeps_both_first_pass_offsets() -> Result<(), String> {
 
 #[test]
 fn copy_diamonds_in_an_induction_loop_preserve_one_shift() -> Result<(), String> {
-    let mut g = Graph::default();
-    let [header, payload] = std::array::from_fn(|_| g.fresh());
-    let mut tail = header;
-    for _ in 0..20 {
-        let [left, right, join] = std::array::from_fn(|_| g.fresh());
-        g.flow(tail, left);
-        g.flow(tail, right);
-        g.flow(left, join);
-        g.flow(right, join);
-        tail = join;
+    for (reversible, displacements) in [(false, &[4][..]), (true, &[4, 8][..])] {
+        let mut g = Graph::default();
+        let [header, payload] = std::array::from_fn(|_| g.fresh());
+        let mut tail = header;
+        for _ in 0..20 {
+            let [left, right, join] = std::array::from_fn(|_| g.fresh());
+            for (a, b) in [(tail, left), (tail, right), (left, join), (right, join)] {
+                g.flow(a, b);
+                if reversible {
+                    g.flow(b, a);
+                }
+            }
+            tail = join;
+        }
+        for &delta in displacements {
+            shift(&mut g, tail, header, delta);
+        }
+        // Observe the opposite end as well: copies can cycle before OR after the shift.
+        g.field(header, load(0, Width::B8), payload);
+        if reversible {
+            g.field(tail, load(1, Width::B8), payload);
+        }
+        let types = solve(&g)?;
+        let expected = (0..=i64::from(reversible))
+            .flat_map(|base| std::iter::once(&0).chain(displacements).map(move |d| base + d))
+            .map(|off| (load(off, Width::B8), BTreeSet::from([payload])))
+            .collect();
+        assert_eq!(types[header.0].fields, expected);
     }
-    shift(&mut g, tail, header, 4);
-    g.field(header, load(0, Width::B8), payload);
-
-    let types = solve(&g)?;
-    let expected = [load(0, Width::B8), load(4, Width::B8)]
-        .map(|field| (field, BTreeSet::from([payload])));
-    assert_eq!(types[header.0].fields, expected.into());
     Ok(())
 }
 

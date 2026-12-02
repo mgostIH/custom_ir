@@ -379,8 +379,8 @@ struct Frame {
     demand: Demand,
     cursor: usize,
     visit: usize,
-    // Deepest ancestor outside this subtree whose presence cut off a shift path.
-    blocker: Option<usize>,
+    // Ancestor cuts encountered in this subtree, including hits on scoped memo entries.
+    blockers: BTreeSet<usize>,
 }
 
 impl Frame {
@@ -389,24 +389,18 @@ impl Frame {
             demand,
             cursor: 0,
             visit,
-            blocker: None,
+            blockers: BTreeSet::new(),
         }
     }
 
-    fn depend_on(path: &mut [Self], depth: usize) {
-        // The frame at `depth` recreates this blocker on entry; only its
-        // descendants depend on the caller supplying it.
-        let mut end = path.len();
-        while end > depth + 1 {
-            let frame = &mut path[end - 1];
-            match frame.blocker {
-                Some(old) if old == depth => break, // already propagated this prefix
-                Some(old) if old > depth => end = old + 1, // prefix below old is covered
-                _ => {
-                    frame.blocker = Some(depth);
-                    end -= 1;
-                }
-            }
+    fn inherit(&mut self, mut child: BTreeSet<usize>) {
+        // Move the larger tree; only reinsert the smaller side. A backedge
+        // records one depth at the tip, not one update per intervening frame.
+        if self.blockers.len() < child.len() {
+            std::mem::swap(&mut self.blockers, &mut child);
+        }
+        for depth in child {
+            self.blockers.insert(depth);
         }
     }
 }
@@ -418,10 +412,19 @@ enum Scope {
     Under { depth: usize, visit: usize },
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Cycle {
+    NoShift,
+    // Every internal affine edge leaves this node in projection direction.
+    // Before reaching it, internal paths consist solely of subtype copies.
+    OneSource(Node),
+    General,
+}
+
 struct AddressGraph<'a> {
     backward: Vec<Vec<Step<'a>>>,
     component: Vec<usize>,
-    cyclic: Vec<bool>,
+    cycles: Vec<Cycle>,
 }
 
 impl<'a> AddressGraph<'a> {
@@ -459,13 +462,14 @@ impl<'a> AddressGraph<'a> {
         }
 
         let mut component = vec![usize::MAX; count];
-        let mut cyclic = Vec::new();
+        let mut cycles = Vec::new();
         let mut members = Vec::new();
         for seed in finished.into_iter().rev() {
             if component[seed.0] != usize::MAX {
                 continue;
             }
-            let id = cyclic.len();
+            let id = cycles.len();
+            let mut sources = Cycle::NoShift;
             let mut displaces = false;
             component[seed.0] = id;
             members.push(seed);
@@ -475,15 +479,22 @@ impl<'a> AddressGraph<'a> {
                         component[step.to.0] = id;
                         members.push(step.to);
                     }
-                    displaces |= component[step.to.0] == id && step.shifts();
+                    if component[step.to.0] == id && step.affine.is_some() {
+                        displaces |= step.shifts();
+                        sources = match sources {
+                            Cycle::NoShift => Cycle::OneSource(at),
+                            Cycle::OneSource(n) if n == at => sources,
+                            Cycle::OneSource(_) | Cycle::General => Cycle::General,
+                        };
+                    }
                 }
             }
-            cyclic.push(displaces);
+            cycles.push(if displaces { sources } else { Cycle::NoShift });
         }
         Self {
             backward,
             component,
-            cyclic,
+            cycles,
         }
     }
 
@@ -512,13 +523,15 @@ impl<'a> AddressGraph<'a> {
                 kind: ProjectionKind::Direct,
                 widened: false,
             };
-            if self.cyclic[self.component[at.0]] {
+            if self.cycles[self.component[at.0]] == Cycle::General {
                 on_path[at.0] = Some(0);
             } else {
                 memo.insert(seed, Scope::Global);
             }
             pending.push(Frame::new(seed, remaining));
-            while let Some(frame) = pending.last_mut() {
+            while !pending.is_empty() {
+                let tip = pending.len() - 1;
+                let frame = &mut pending[tip];
                 let d = frame.demand;
                 let here = self.component[d.at.0];
                 if let Some(&step) = self.backward[d.at.0].get(frame.cursor) {
@@ -542,9 +555,13 @@ impl<'a> AddressGraph<'a> {
                     if there == usize::MAX {
                         continue;
                     }
-                    let mut closed = same && d.widened;
+                    // Copy-only cycles before the sole affine source need no
+                    // path history. After leaving it, another shift would have
+                    // to revisit it first, so zero-step closure suffices.
+                    let mut closed =
+                        same && (d.widened || self.cycles[here] == Cycle::OneSource(d.at));
                     if same && !closed && let Some(depth) = on_path[step.to.0] {
-                        Frame::depend_on(&mut pending, depth);
+                        frame.blockers.insert(depth);
                         closed = true;
                     }
                     let next = Demand {
@@ -558,7 +575,7 @@ impl<'a> AddressGraph<'a> {
                         Some(Scope::Under { depth, visit })
                             if pending.get(depth).is_some_and(|f| f.visit == visit) =>
                         {
-                            Frame::depend_on(&mut pending, depth);
+                            pending[tip].blockers.insert(depth);
                             continue;
                         }
                         _ => {}
@@ -566,22 +583,28 @@ impl<'a> AddressGraph<'a> {
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or("affine field projection exceeds analysis state budget")?;
-                    if self.cyclic[there] && !closed {
+                    if self.cycles[there] == Cycle::General && !closed {
                         on_path[step.to.0] = Some(pending.len());
                     } else {
                         memo.insert(next, Scope::Global);
                     }
                     pending.push(Frame::new(next, remaining));
                 } else {
-                    let blocker = frame.blocker;
+                    let mut blockers = std::mem::take(&mut frame.blockers);
                     pending.pop();
-                    if self.cyclic[here] && !d.widened {
+                    if self.cycles[here] == Cycle::General && !d.widened {
                         on_path[d.at.0] = None;
-                        let scope = blocker.map_or(Scope::Global, |depth| Scope::Under {
+                        // This traversal recreates its own cut; only strict
+                        // ancestors constrain reuse by another branch.
+                        blockers.remove(&pending.len());
+                        let scope = blockers.last().map_or(Scope::Global, |&depth| Scope::Under {
                             depth,
                             visit: pending[depth].visit,
                         });
                         memo.insert(d, scope);
+                        if let Some(parent) = pending.last_mut() {
+                            parent.inherit(blockers);
+                        }
                     }
                 }
             }
