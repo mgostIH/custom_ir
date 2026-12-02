@@ -13,7 +13,7 @@ fn stack_access(b: &mut Builder, addr: Val, width: Width) -> Access {
     }
 }
 
-fn push(b: &mut Builder, value: Val) {
+fn push(b: &mut Builder, value: Val, call_target: Option<Val>) {
     let sp = b.read(RSP, Width::B64);
     let next = b.bin(
         Binary::Sub,
@@ -21,6 +21,11 @@ fn push(b: &mut Builder, value: Val) {
         lit(Width::B64, u64::from(value.width().bits() / 8)),
     );
     let access = stack_access(b, next, value.width());
+    if let Some(target) = call_target {
+        // Check the stack slot before the control-transfer target, but commit
+        // neither the return address nor RSP on a canonical-address fault.
+        b.jump(target);
+    }
     b.write_mem(next, access, value);
     b.write(RSP, next);
 }
@@ -53,7 +58,7 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         };
         // PUSH RSP and PUSH [RSP+disp] both use the original SP.
         let value = b.operand(i, 0, w)?;
-        push(b, value);
+        push(b, value, None);
     } else if matches!(
         code,
         Code::Pop_r16 | Code::Pop_rm16 | Code::Pop_r64 | Code::Pop_rm64
@@ -82,9 +87,7 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         } else {
             b.operand(i, 0, Width::B64)?
         };
-        // Reject a noncanonical target before making the stack write visible.
-        b.jump(target);
-        push(b, lit(Width::B64, i.next_ip()));
+        push(b, lit(Width::B64, i.next_ip()), Some(target));
     } else if matches!(code, Code::Retnq | Code::Retnq_imm16) {
         let discard = if i.code() == Code::Retnq_imm16 {
             i.immediate16()

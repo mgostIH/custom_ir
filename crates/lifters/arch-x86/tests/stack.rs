@@ -73,6 +73,10 @@ fn stack_and_target_faults_do_not_commit_partial_state() -> Result<(), String> {
     assert_eq!(h.0.regs[&RSP].low_u64(), 0x1010);
     assert_eq!(h.0.bytes, [0x55; 16]);
     assert_eq!(h.0.regs[&RIP].low_u64(), ENTRY.pc);
+    let mut both = host(0x1000, bad + 16, &[]);
+    both.0.regs.insert(RegId(0), Bits::from_u64(Width::B64, bad));
+    assert_eq!(exec(&indirect, &mut both)?, Exit::Trap(SS));
+    assert_eq!(both.0.regs[&RSP].low_u64(), bad + 16);
     let mut h = host(0x1000, 0x1000, &bad.to_le_bytes());
     assert_eq!(exec(&lift(&[0xc3])?, &mut h)?, Exit::Trap(GP));
     assert_eq!(h.0.regs[&RSP].low_u64(), 0x1000);
