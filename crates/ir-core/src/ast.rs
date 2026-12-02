@@ -1,5 +1,6 @@
 //! Algebraic IR. Block identifiers index `Function::blocks`; value identifiers are function-local.
 pub use crate::bits::{Bits, Width};
+pub use crate::fp::*;
 
 macro_rules! id {
     ($name:ident, $ty:ty) => {
@@ -81,6 +82,7 @@ pub enum Op {
     Trunc(Width),
     LaneMap { lane: Width, op: Binary },
     ByteSelect,
+    Fp(FpInst),
     ReadReg(RegId, Width),
     WriteReg(RegId, Width),
     ReadMem(Access),
@@ -91,6 +93,10 @@ pub enum Op {
     DeviceWrite(u32, Width),
 }
 impl Op {
+    /// Only total pure operations can be speculated, eliminated, or moved across a state write.
+    pub fn is_total_pure(&self) -> bool {
+        self.is_pure() && !matches!(self, Self::Fp(_))
+    }
     pub fn is_pure(&self) -> bool {
         match self {
             Self::Const(_)
@@ -105,6 +111,7 @@ impl Op {
             | Self::SExt(_)
             | Self::Trunc(_)
             | Self::LaneMap { .. }
+            | Self::Fp(_)
             | Self::ByteSelect => true,
             Self::ReadReg(..)
             | Self::WriteReg(..)

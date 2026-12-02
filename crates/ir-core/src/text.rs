@@ -5,8 +5,8 @@ use std::fmt::{self, Display, Formatter, Write};
 use std::str::FromStr;
 
 use crate::ast::{
-    Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand,
-    RegId, Term, Unary, ValueId, Width,
+    Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst, FpKind,
+    FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, Unary, ValueId, Width,
 };
 use crate::span::Span;
 
@@ -19,6 +19,12 @@ use crate::span::Span;
 ///
 /// Operation attributes are positional, for example `extract[8, bv16]`, `lane_map[bv8, add]`,
 /// `read_reg[4, bv32]`, and `read_mem[bv32, le, align=4]`.
+///
+/// FP instructions end their attribute list with `ieee` or an explicit policy such as
+/// `daz=on, ftz=off, nan=canonical, tininess=before, trap_subnormal=on`. Conversion
+/// attributes are source first: `ftoi[f32, signed, bv16, ieee]`,
+/// `itof[unsigned, bv64, f64, ieee]`, and `fconvert[f32, f64, ieee]`.
+/// The final operand is a `bv3` rounding mode, and the final result is `bv5` flags.
 pub fn parse(source: &str) -> Result<Function, String> {
     Parser::new(source).function()
 }
@@ -416,6 +422,92 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn fp_format(&mut self) -> Result<FpFormat, String> {
+        let token = self.next();
+        match token.text {
+            "f32" => Ok(FpFormat::F32),
+            "f64" => Ok(FpFormat::F64),
+            _ => Err(self.expected(token, "`f32` or `f64`")),
+        }
+    }
+
+    fn fp_int(&mut self) -> Result<(Width, bool), String> {
+        let token = self.next();
+        let signed = match token.text {
+            "signed" => true,
+            "unsigned" => false,
+            _ => return Err(self.expected(token, "`signed` or `unsigned`")),
+        };
+        self.expect(",")?;
+        Ok((self.width()?, signed))
+    }
+
+    fn fp_toggle(&mut self, name: &str) -> Result<bool, String> {
+        self.expect(name)?;
+        self.expect("=")?;
+        let token = self.next();
+        match token.text {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => Err(self.expected(token, "`on` or `off`")),
+        }
+    }
+
+    fn fp_policy(&mut self) -> Result<FpPolicy, String> {
+        if self.take("ieee") {
+            return Ok(FpPolicy::default());
+        }
+        let daz = self.fp_toggle("daz")?;
+        self.expect(",")?;
+        let ftz = self.fp_toggle("ftz")?;
+        self.expect(",")?;
+        self.expect("nan")?;
+        self.expect("=")?;
+        let token = self.next();
+        let nan = match token.text {
+            "first" => NanPolicy::First,
+            "canonical" => NanPolicy::Canonical,
+            _ => return Err(self.expected(token, "`first` or `canonical`")),
+        };
+        self.expect(",")?;
+        self.expect("tininess")?;
+        self.expect("=")?;
+        let token = self.next();
+        let tininess = match token.text {
+            "before" => Tininess::Before,
+            "after" => Tininess::After,
+            _ => return Err(self.expected(token, "`before` or `after`")),
+        };
+        self.expect(",")?;
+        let trap_subnormal = self.fp_toggle("trap_subnormal")?;
+        Ok(FpPolicy {
+            daz,
+            ftz,
+            nan,
+            tininess,
+            trap_subnormal,
+        })
+    }
+
+    fn fp(&mut self, kind: FpKind) -> Result<Op, String> {
+        self.fp_with(|p| Ok((p.fp_format()?, kind)))
+    }
+
+    fn fp_with(
+        &mut self,
+        fields: impl FnOnce(&mut Self) -> Result<(FpFormat, FpKind), String>,
+    ) -> Result<Op, String> {
+        self.brackets(|p| {
+            let (format, kind) = fields(p)?;
+            p.expect(",")?;
+            Ok(Op::Fp(FpInst {
+                kind,
+                format,
+                policy: p.fp_policy()?,
+            }))
+        })
+    }
+
     fn op(&mut self, mnemonic: Token<'_>) -> Result<Op, String> {
         Ok(match mnemonic.text {
             "adc" => Op::Adc,
@@ -437,6 +529,32 @@ impl<'a> Parser<'a> {
                 Ok(Op::LaneMap { lane, op })
             })?,
             "byte_select" => Op::ByteSelect,
+            "fadd" => self.fp(FpKind::Add)?,
+            "fsub" => self.fp(FpKind::Sub)?,
+            "fmul" => self.fp(FpKind::Mul)?,
+            "fdiv" => self.fp(FpKind::Div)?,
+            "fsqrt" => self.fp(FpKind::Sqrt)?,
+            "ffma" => self.fp(FpKind::Fma)?,
+            "feq" => self.fp(FpKind::Eq)?,
+            "flt" => self.fp(FpKind::Lt)?,
+            "fle" => self.fp(FpKind::Le)?,
+            "funordered" => self.fp(FpKind::Unordered)?,
+            "ftoi" => self.fp_with(|p| {
+                let format = p.fp_format()?;
+                p.expect(",")?;
+                let (width, signed) = p.fp_int()?;
+                Ok((format, FpKind::ToInt { width, signed }))
+            })?,
+            "itof" => self.fp_with(|p| {
+                let (width, signed) = p.fp_int()?;
+                p.expect(",")?;
+                Ok((p.fp_format()?, FpKind::FromInt { width, signed }))
+            })?,
+            "fconvert" => self.fp_with(|p| {
+                let src = p.fp_format()?;
+                p.expect(",")?;
+                Ok((src, FpKind::Convert(p.fp_format()?)))
+            })?,
             "read_reg" | "write_reg" => {
                 let (reg, width) = self.brackets(Self::number_width)?;
                 if mnemonic.text == "read_reg" {
@@ -749,6 +867,62 @@ fn access(f: &mut Formatter<'_>, access: &Access) -> fmt::Result {
     write!(f, "[{}, {endian}, align={}]", access.width, access.align)
 }
 
+fn fp_format_name(format: FpFormat) -> &'static str {
+    match format {
+        FpFormat::F32 => "f32",
+        FpFormat::F64 => "f64",
+    }
+}
+
+fn fp_policy(f: &mut Formatter<'_>, policy: FpPolicy) -> fmt::Result {
+    if policy == FpPolicy::default() {
+        return f.write_str("ieee");
+    }
+    let toggle = |enabled| if enabled { "on" } else { "off" };
+    let nan = match policy.nan {
+        NanPolicy::First => "first",
+        NanPolicy::Canonical => "canonical",
+    };
+    let tininess = match policy.tininess {
+        Tininess::Before => "before",
+        Tininess::After => "after",
+    };
+    write!(
+        f,
+        "daz={}, ftz={}, nan={nan}, tininess={tininess}, trap_subnormal={}",
+        toggle(policy.daz),
+        toggle(policy.ftz),
+        toggle(policy.trap_subnormal)
+    )
+}
+
+fn fp(f: &mut Formatter<'_>, inst: FpInst) -> fmt::Result {
+    let format = fp_format_name(inst.format);
+    let signedness = |signed| if signed { "signed" } else { "unsigned" };
+    match inst.kind {
+        FpKind::Add => write!(f, "fadd[{format}")?,
+        FpKind::Sub => write!(f, "fsub[{format}")?,
+        FpKind::Mul => write!(f, "fmul[{format}")?,
+        FpKind::Div => write!(f, "fdiv[{format}")?,
+        FpKind::Sqrt => write!(f, "fsqrt[{format}")?,
+        FpKind::Fma => write!(f, "ffma[{format}")?,
+        FpKind::Eq => write!(f, "feq[{format}")?,
+        FpKind::Lt => write!(f, "flt[{format}")?,
+        FpKind::Le => write!(f, "fle[{format}")?,
+        FpKind::Unordered => write!(f, "funordered[{format}")?,
+        FpKind::ToInt { width, signed } => {
+            write!(f, "ftoi[{format}, {}, {width}", signedness(signed))?;
+        }
+        FpKind::FromInt { width, signed } => {
+            write!(f, "itof[{}, {width}, {format}", signedness(signed))?;
+        }
+        FpKind::Convert(dst) => write!(f, "fconvert[{format}, {}", fp_format_name(dst))?,
+    }
+    f.write_str(", ")?;
+    fp_policy(f, inst.policy)?;
+    f.write_char(']')
+}
+
 fn instruction(f: &mut Formatter<'_>, inst: &Inst) -> fmt::Result {
     if !inst.results.is_empty() {
         list(f, &inst.results, binding)?;
@@ -781,6 +955,7 @@ fn instruction(f: &mut Formatter<'_>, inst: &Inst) -> fmt::Result {
         Op::Trunc(width) => write!(f, "trunc[{width}]")?,
         Op::LaneMap { lane, op } => write!(f, "lane_map[{lane}, {}]", op.name())?,
         Op::ByteSelect => f.write_str("byte_select")?,
+        Op::Fp(inst) => fp(f, *inst)?,
         Op::ReadReg(reg, width) => write!(f, "read_reg[{}, {width}]", reg.0)?,
         Op::WriteReg(reg, width) => write!(f, "write_reg[{}, {width}]", reg.0)?,
         Op::ReadMem(attrs) => {

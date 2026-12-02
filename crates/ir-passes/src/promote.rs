@@ -11,7 +11,7 @@ fn transfer(b: &Block, known: &mut Facts) {
             known.entry(r).or_insert(false);
         } else if let Op::WriteReg(r, _) = i.op {
             known.insert(r, true);
-        } else if !i.op.is_pure() {
+        } else if !i.op.is_total_pure() {
             known.clear();
         }
     }
@@ -160,7 +160,7 @@ pub(crate) fn registers(f: &mut Function) -> Result<(), String> {
                     },
                 );
             } else {
-                if !i.op.is_pure() {
+                if !i.op.is_total_pure() {
                     flush(&cache, &mut insts, |_| true);
                     cache.clear();
                 }

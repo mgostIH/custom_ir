@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 pub mod memory;
 pub mod pure;
+mod softfloat;
 
 /// The host observes exactly one callback per executed architectural operation, in IR order.
 /// Return a value only for reads. Returning an error ends execution (no implicit retries).
@@ -126,6 +127,7 @@ impl Machine<'_> {
                 [a] => &[read(a)],
                 [a, b] => &[read(a), read(b)],
                 [a, b, c] => &[read(a), read(b), read(c)],
+                [a, b, c, mode] => &[read(a), read(b), read(c), read(mode)],
                 _ => return Err("unsupported instruction arity".into()),
             };
             if let Some(event) = as_event(&inst.op, args) {
@@ -213,6 +215,7 @@ fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {
         | Op::SExt(_)
         | Op::Trunc(_)
         | Op::LaneMap { .. }
+        | Op::Fp(_)
         | Op::ByteSelect => return None,
     })
 }

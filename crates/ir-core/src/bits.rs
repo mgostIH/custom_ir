@@ -8,6 +8,8 @@ pub struct Width(u16);
 
 impl Width {
     pub const B1: Self = Self(1);
+    pub const B3: Self = Self(3);
+    pub const B5: Self = Self(5);
     pub const B8: Self = Self(8);
     pub const B16: Self = Self(16);
     pub const B32: Self = Self(32);

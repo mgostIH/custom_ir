@@ -1,7 +1,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 
-use crate::ast::{Access, Binding, Edge, Function, Op, Operand, Term, ValueId, Width};
+use crate::ast::{Access, Binding, Edge, FpKind, Function, Op, Operand, Term, ValueId, Width};
 
 /// Check an operation's operand widths and infer its ordered result widths.
 ///
@@ -16,6 +16,7 @@ pub fn result_widths(op: &Op, args: &[Width]) -> Result<Vec<Width>, String> {
 enum Results {
     None,
     Single(Width),
+    Pair([Width; 2]),
     Flagged([Width; 3]),
 }
 
@@ -24,6 +25,7 @@ impl Results {
         match self {
             Self::None => &[],
             Self::Single(width) => std::slice::from_ref(width),
+            Self::Pair(widths) => widths,
             Self::Flagged(widths) => widths,
         }
     }
@@ -137,6 +139,35 @@ fn infer_widths<T>(
             }
             Results::Single(width)
         }
+        Op::Fp(fp) => {
+            let float = fp.format.width();
+            let (input, count) = match fp.kind {
+                FpKind::Add
+                | FpKind::Sub
+                | FpKind::Mul
+                | FpKind::Div
+                | FpKind::Eq
+                | FpKind::Lt
+                | FpKind::Le
+                | FpKind::Unordered => (float, 2),
+                FpKind::Fma => (float, 3),
+                FpKind::Sqrt | FpKind::Convert(_) => (float, 1),
+                FpKind::ToInt { width, .. } => {
+                    check_fp_int_width(width)?;
+                    (float, 1)
+                }
+                FpKind::FromInt { width, .. } => {
+                    check_fp_int_width(width)?;
+                    (width, 1)
+                }
+            };
+            arity(count + 1)?;
+            for i in 0..count {
+                check_width(at(i)?, input)?;
+            }
+            check_width(at(count)?, Width::B3)?;
+            Results::Pair([fp.result_width(), Width::B5])
+        }
         Op::ReadReg(_, width) | Op::DeviceRead(_, width) => {
             arity(0)?;
             Results::Single(*width)
@@ -179,6 +210,15 @@ fn check_width(actual: Width, expected: Width) -> Result<(), String> {
             "expected bv{}, found bv{}",
             expected.bits(),
             actual.bits()
+        ));
+    }
+    Ok(())
+}
+
+fn check_fp_int_width(width: Width) -> Result<(), String> {
+    if width.bits() > 64 {
+        return Err(format!(
+            "floating-point integer conversion requires 1..=64 bits, found {width}"
         ));
     }
     Ok(())

@@ -211,7 +211,7 @@ fn propagate(f: &mut Function, cfg: &Cfg, defs: &Defs) -> Result<(), String> {
             for a in &mut i.args {
                 substitute(a, &aliases);
             }
-            if !i.op.is_pure() {
+            if !i.op.is_total_pure() {
                 continue;
             }
             let constants: &[&Bits] = match i.args.as_slice() {
@@ -680,7 +680,7 @@ fn mark_live(f: &Function, cfg: &Cfg, defs: &Defs) -> HashSet<ValueId> {
     };
     for b in &f.blocks {
         for i in &b.insts {
-            if !i.op.is_pure() {
+            if !i.op.is_total_pure() {
                 i.args.iter().for_each(&mut push);
             }
         }
@@ -707,7 +707,9 @@ fn mark_live(f: &Function, cfg: &Cfg, defs: &Defs) -> HashSet<ValueId> {
             Def::Input => {}
             Def::Inst(b, i, _) => {
                 let i = &f.blocks[b].insts[i];
-                if i.op.is_pure() && !i.results.iter().any(|r| r.id != id && live.contains(&r.id)) {
+                if i.op.is_total_pure()
+                    && !i.results.iter().any(|r| r.id != id && live.contains(&r.id))
+                {
                     work.extend(i.args.iter().filter_map(value_id));
                 }
             }
@@ -749,7 +751,7 @@ fn eliminate_dead(
             keep
         });
         b.insts
-            .retain(|i| !i.op.is_pure() || i.results.iter().any(|p| live.contains(&p.id)));
+            .retain(|i| !i.op.is_total_pure() || i.results.iter().any(|p| live.contains(&p.id)));
     }
     first_param.push(keep_param.len());
     for b in &mut f.blocks {

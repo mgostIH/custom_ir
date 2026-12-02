@@ -9,6 +9,7 @@ use num_traits::Zero;
 /// Operand widths must satisfy the verifier's rules. Architectural operations return an error.
 pub fn eval_pure(op: &Op, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), String> {
     let result = match op {
+        Op::Fp(i) => return crate::softfloat::evaluate(*i, args, out),
         Op::Const(value) => {
             let [] = operands(args)?;
             value.clone()

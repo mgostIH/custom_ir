@@ -368,7 +368,7 @@ fn evaluate(inst: &Inst, facts: &mut Facts, scratch: &mut Vec<Bits>) -> Result<b
     if inst.results.is_empty() {
         return Ok(false);
     }
-    if inst.op.is_pure() {
+    if inst.op.is_total_pure() {
         if inst.op == Op::Select
             && let [cond, yes, no] = inst.args.as_slice()
         {

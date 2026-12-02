@@ -45,6 +45,11 @@ pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> 
         let mut events = 0;
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             match inst.op {
+                Op::Fp(_) => {
+                    return Err(
+                        "SMT exporter supports bitvector operations, not floating point".into(),
+                    );
+                }
                 Op::ReadReg(id, width) | Op::WriteReg(id, width) => {
                     if regs.insert(id, width).is_some_and(|prior| prior != width) {
                         return Err(format!(
@@ -451,6 +456,7 @@ fn lower<'f>(
                     | Op::SExt(_)
                     | Op::Trunc(_)
                     | Op::LaneMap { .. }
+                    | Op::Fp(_)
                     | Op::ByteSelect => unreachable!("classified as pure"),
                 };
                 let mut args: Vec<_> = inst
@@ -668,6 +674,7 @@ fn pure(smt: &mut Smt, values: &Values<'_>, inst: &Inst, args: &mut [Value]) {
             materialize(smt, args);
             byte_select(smt, &args[0], &args[1])
         }
+        Op::Fp(_) => unreachable!("floating point rejected before bitvector encoding"),
         Op::ReadReg(..)
         | Op::WriteReg(..)
         | Op::ReadMem(_)

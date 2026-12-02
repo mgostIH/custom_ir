@@ -47,7 +47,9 @@ fn main() -> Result<(), String> {
             address,
             bytes: &bytes[offset..],
         })?;
-        offset += unit.len;
+        // A Thumb BL suffix is a legal independent entry point even when fallthrough from
+        // the prefix uses the fused bundle. Unreachable suffixes are discarded by the linker.
+        offset += if ctx == THUMB { 2 } else { unit.len };
         units.insert(address, unit);
     }
     let f = cfg::link(entry, &units)?;
