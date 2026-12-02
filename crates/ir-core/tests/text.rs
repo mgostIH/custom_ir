@@ -92,6 +92,7 @@ fn @flags(%17: bv32, %72: bv1) -> (bv32, bv1, bv1) {
     %9: bv32 = read_mem[bv32, be, align=4] %17
     %8: bv32, %4294967295: bv1, %1: bv1 = adc %9, 1:bv32, %72
     write_reg[7, bv32] %8
+    %10: bv1 = read_input[4294967295, bv1]
     ret %8, %4294967295, %1
 }
 ";
@@ -291,6 +292,7 @@ fn every_operation(name: String, width: Width, high: u64, low: u64, initial_id: 
     emit(Op::Trap(TrapReason::Arch(initial_id)), &[], vec![]);
     emit(Op::Barrier(BarrierReason::Arch(!initial_id)), &[], vec![]);
     emit(Op::DeviceRead(initial_id, width), &[width], vec![]);
+    emit(Op::ReadInput(initial_id, width), &[width], vec![]);
     emit(Op::DeviceWrite(!initial_id, width), &[], vec![rhs]);
 
     if width.bits().is_multiple_of(8) {

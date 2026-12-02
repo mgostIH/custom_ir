@@ -91,6 +91,7 @@ impl MachineEnv for Ram {
                 }
                 Ok(None)
             }
+            Event::ReadInput(id, _) => Err(format!("unconfigured input {id}")),
             Event::Barrier(_) => Ok(None), // All RAM operations have already completed.
             Event::Trap(n) => Err(format!("unhandled trap {n}")),
             Event::DeviceRead(id, _) | Event::DeviceWrite(id, _) => {

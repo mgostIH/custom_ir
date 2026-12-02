@@ -6,7 +6,9 @@ use iced_x86::{Decoder, DecoderOptions, EncodingKind};
 use ir_core::{ast::*, provenance::*};
 mod build;
 mod scalar;
+mod shift;
 mod simd;
+mod stack;
 
 pub struct X86;
 /// Contexts are local to the selected architecture and address space.
@@ -20,16 +22,22 @@ pub const SF: RegId = RegId(21);
 pub const OF: RegId = RegId(22);
 pub const MXCSR: RegId = RegId(23);
 pub const GP: TrapReason = TrapReason::Arch(2);
+pub const RSP: RegId = RegId(4);
 pub const fn canonical(address: u64) -> bool {
     ((address << 16) as i64 >> 16) as u64 == address
 }
 pub const SS: TrapReason = TrapReason::Arch(3);
 
+/// One ordered `ReadInput` supplies architecturally undefined status bits in
+/// their RFLAGS positions. A host may reject the request instead of choosing.
+pub const UNDEFINED_FLAGS: u32 = 0;
+
 /// Integer/pointer SysV AMD64 register convention; floating-point argument classification
 /// requires source-level aggregate information and is not inferred by this preset.
 pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
-    stack_pointer: RegId(4),
+    stack_pointer: RSP,
     stack_alignment: 8,
+    call_return_stack_adjust: 8,
     pointer_width: Width::B64,
     args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
     results: &[RegId(0), RegId(2)],
@@ -80,15 +88,30 @@ impl Lifter for X86 {
             return Err("instruction fetch crosses canonical address boundary".into());
         }
         let mut b = Builder::new(i.next_ip());
-        let supported = i.encoding() == EncodingKind::Legacy
-            && !i.has_lock_prefix()
-            && (scalar::lift(&mut b, &i).and_then(|done| {
-                if done {
-                    Ok(true)
-                } else {
-                    simd::lift(&mut b, &i)
-                }
-            }) == Ok(true));
+        let supported =
+            i.encoding() == EncodingKind::Legacy
+                && !i.has_lock_prefix()
+                && (|| -> Result<bool, String> {
+                    Ok(scalar::lift(&mut b, &i)?
+                        || stack::lift(&mut b, &i)?
+                        || simd::lift(&mut b, &i)?)
+                })() == Ok(true);
+        // A successful direct call has one final taken exit after all memory and
+        // canonical-address guards. Never attach metadata to a rejected encoding.
+        let direct_call = (supported
+            && i.code() == iced_x86::Code::Call_rel32_64
+            && canonical(i.near_branch_target()))
+        .then(|| arch_common::DirectCall {
+            block: b.current_block(),
+            target: Address {
+                context: LONG,
+                pc: i.near_branch_target(),
+            },
+            resume: Address {
+                context: LONG,
+                pc: i.next_ip(),
+            },
+        });
         let function = Function {
             name: format!("x86_{:016x}", w.address.pc),
             params: vec![],
@@ -115,7 +138,7 @@ impl Lifter for X86 {
         Ok(Lifted {
             function,
             provenance,
-            direct_call: None,
+            direct_call,
             len,
         })
     }

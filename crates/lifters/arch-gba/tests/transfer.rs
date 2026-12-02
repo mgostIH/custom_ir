@@ -320,6 +320,7 @@ fn trace_arm_buses(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>, Vec<Obse
             }
             Event::ReadReg(..)
             | Event::WriteReg(..)
+            | Event::ReadInput(..)
             | Event::Trap(_)
             | Event::Barrier(_)
             | Event::DeviceRead(..)

@@ -2,6 +2,7 @@ use crate::{CallInfo, Signature, frame::Frame, model::*};
 use arch_common::Abi;
 use ir_core::{
     ast::*,
+    memory::{MemoryContract, RegisterEffect},
     provenance::{Address, Site},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -37,10 +38,7 @@ fn ordinary_exit(t: &Term) -> bool {
     matches!(t, Term::Return(_) | Term::IndirectJump { .. })
 }
 fn opaque(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_)
-    )
+    MemoryContract::Normal.register_effect(op) == RegisterEffect::Clobber
 }
 fn preserved(abi: &Abi<'_>, r: RegId) -> bool {
     r == abi.stack_pointer || abi.callee_saved.contains(&r)
@@ -445,7 +443,11 @@ impl Extract<'_> {
                 self.g.produce(result.expect("FP result"), output_tag);
             }
             Op::ReadReg(..) | Op::WriteReg(..) => unreachable!("versioned register handling"),
-            Op::Barrier(_) | Op::Trap(_) | Op::DeviceWrite(..) | Op::DeviceRead(..) => {}
+            Op::Barrier(_)
+            | Op::Trap(_)
+            | Op::DeviceWrite(..)
+            | Op::DeviceRead(..)
+            | Op::ReadInput(..) => {}
         }
     }
     fn numeric(&mut self, result: Node, args: &[Node], tag: Option<Tag>) {
@@ -547,6 +549,19 @@ pub(crate) fn extract(
                     .insert(r, *regs.entry(r).or_insert_with(|| x.g.fresh()));
             }
             regs.retain(|r, _| preserved(abi, *r));
+            if abi.call_return_stack_adjust != 0
+                && let Some(sp) = regs.get_mut(&abi.stack_pointer)
+            {
+                let result = x.g.fresh();
+                x.g.affine(Affine {
+                    base: *sp,
+                    result,
+                    delta: i64::from(abi.call_return_stack_adjust),
+                    width: abi.pointer_width,
+                    kind: AffineKind::Exact,
+                });
+                *sp = result;
+            }
             for r in footprint.outputs {
                 let val = x.g.fresh();
                 sig.outputs.insert(r, val);

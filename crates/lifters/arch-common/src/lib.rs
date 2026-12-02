@@ -43,6 +43,9 @@ pub struct DirectCall {
 pub struct Abi<'a> {
     pub stack_pointer: RegId,
     pub stack_alignment: u16,
+    /// Bytes added to SP by an ABI-conforming return on a `Term::Call` continuation.
+    /// The call instruction's explicit effects, such as pushing a return address, precede it.
+    pub call_return_stack_adjust: u16,
     pub pointer_width: Width,
     pub args: &'a [RegId],
     pub results: &'a [RegId],

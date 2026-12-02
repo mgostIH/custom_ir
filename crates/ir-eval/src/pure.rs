@@ -98,6 +98,7 @@ pub fn eval_pure(op: &Op, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), Pur
         | Op::WriteReg(..)
         | Op::ReadMem(_)
         | Op::WriteMem(_)
+        | Op::ReadInput(..)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

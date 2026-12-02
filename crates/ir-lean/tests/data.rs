@@ -59,6 +59,12 @@ example : (exportedFunction.blocks[0]?.bind fun block => block.insts[3]?) = some
       daz := true, ftz := false, nan := .firstNegative, tininess := .before, trapSubnormal := true } }
     args := [.imm (BitVec.ofNat 64 1), .value 1]
   } := rfl
+
+example : (exportedFunction.blocks[0]?.bind fun block => block.insts[6]?) = some {
+    results := [{ id := 17, width := 1 }]
+    op := .event (.readInput 4294967295 1)
+    args := []
+  } := rfl
 "#,
     );
     check(

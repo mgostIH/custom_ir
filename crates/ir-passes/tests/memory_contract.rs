@@ -1,6 +1,6 @@
 use ir_core::{MemoryContract, ast::*, text::parse};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{canonicalize, canonicalize_with_contract};
+use ir_passes::{canonicalize, canonicalize_with_contract, optimize_with_contract};
 
 struct Host {
     ram: Ram,
@@ -19,8 +19,17 @@ impl MachineEnv for Host {
                 }
             }
             Event::WriteMem(..) => self.log.push("mem!"),
+            Event::ReadInput(7, Width::B8) => {
+                self.log.push("input?");
+                return if self.fault {
+                    Err("input unavailable".into())
+                } else {
+                    Ok(Some(Bits::from_u64(Width::B8, 42)))
+                };
+            }
             Event::Barrier(..)
             | Event::Trap(..)
+            | Event::ReadInput(..)
             | Event::DeviceRead(..)
             | Event::DeviceWrite(..) => panic!("unexpected {e:?}"),
         }
@@ -66,6 +75,56 @@ fn ordinary_memory_never_clobbers_and_precise_commits_only_dirty_registers() -> 
                 expected.extend(["mem!", "reg!"]);
             }
             assert_eq!(h.log, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inputs_preserve_cached_registers_and_expose_precise_fault_snapshots() -> Result<(), String> {
+    let f = parse(
+        "fn @inputs() -> (bv8, bv8) {
+        bb0:
+            write_reg[0, bv8] 6:bv8
+            %unused: bv8 = read_input[7, bv8]
+            %value: bv8 = read_input[7, bv8]
+            %cached: bv8 = read_reg[0, bv8]
+            ret %cached, %value
+        }",
+    )?;
+    for contract in [MemoryContract::Normal, MemoryContract::PreciseFaults] {
+        let optimized = optimize_with_contract(&f, contract)?;
+        let exec = Executable::new(&optimized)?;
+        let precise = contract == MemoryContract::PreciseFaults;
+        for fault in [false, true] {
+            let mut h = Host {
+                ram: Ram::default(),
+                log: vec![],
+                fault,
+            };
+            h.ram.regs.insert(RegId(0), Bits::from_u64(Width::B8, 5));
+            let exit = exec.start(&[])?.run(&mut h, 100);
+            if fault {
+                assert_eq!(exit, Err("input unavailable".into()));
+                assert_eq!(h.ram.regs[&RegId(0)].low_u64(), if precise { 6 } else { 5 });
+                if precise {
+                    assert_eq!(h.log, ["reg!", "input?"]);
+                } else {
+                    assert_eq!(h.log, ["input?"]);
+                }
+            } else {
+                let values = [6, 42].map(|value| Bits::from_u64(Width::B8, value));
+                assert_eq!(exit?, Exit::Return(values.to_vec()));
+                assert_eq!(h.ram.regs[&RegId(0)].low_u64(), 6);
+                assert_eq!(
+                    h.log,
+                    if precise {
+                        ["reg!", "input?", "input?"]
+                    } else {
+                        ["input?", "input?", "reg!"]
+                    }
+                );
+            }
         }
     }
     Ok(())

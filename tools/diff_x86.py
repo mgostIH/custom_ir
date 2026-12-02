@@ -16,7 +16,7 @@ import random
 import struct
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError
@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CODE, RAM = 0x1_0010_0000, 0x1_0020_0000
 PAGE = 4096
 BUDGET = 64
+DATA = RAM + 0x101
+DATA_BASE, DISP = 13, -13
+FLAG_RESET = b"\x38\xc0"  # CMP AL,AL: deterministic status flags without touching data.
 CF, PF, AF, ZF, SF, OF = (1 << bit for bit in (0, 2, 4, 6, 7, 11))
 FLAGS = CF | PF | AF | ZF | SF | OF
 MXCSR_MASKED = 0x1F80
@@ -37,6 +40,11 @@ GPRS = tuple(getattr(x86, f"UC_X86_REG_{name.upper()}") for name in GPR_NAMES)
 XMMS = tuple(getattr(x86, f"UC_X86_REG_{name.upper()}") for name in XMM_NAMES)
 WIDTHS = (8, 16, 32, 64)
 ALU = (("add", 0x00, 0), ("adc", 0x10, 2), ("sbb", 0x18, 3), ("sub", 0x28, 5), ("cmp", 0x38, 7))
+LOGIC = (("or", 0x08, 1, 0x0C), ("and", 0x20, 4, 0x24),
+         ("xor", 0x30, 6, 0x34), ("test", 0x84, 0, 0xA8))
+UNARY = (("not", 2), ("neg", 3))
+SHIFTS = (("rol", 0), ("ror", 1), ("shl", 4), ("shr", 5), ("sal", 6), ("sar", 7))
+CALLS = ("direct", "reg", "mem", "stack", "rip")
 PACKED = (
     ("pxor", 0xEF), ("por", 0xEB), ("pand", 0xDB),
     ("paddb", 0xFC), ("paddw", 0xFD), ("paddd", 0xFE), ("paddq", 0xD4),
@@ -55,6 +63,7 @@ class State:
     xmms: tuple[int, ...]
     ram: bytes
     pcs: tuple[int, ...] = ()
+    probed_flags: int | None = None
 
 
 @dataclass(frozen=True)
@@ -62,18 +71,24 @@ class Case:
     name: str
     code: bytes
     initial: State
+    undefined_flags: int = 0
 
     @property
     def stop(self):
         return self.initial.rip + len(self.code)
 
+    @property
+    def flag_probe(self):
+        return self.stop - len(FLAG_RESET) if self.undefined_flags else 0
+
     def request(self):
         state = self.initial
-        values = (BUDGET, state.rip, self.stop, RAM, state.flags, state.mxcsr, *state.gprs, *state.xmms)
+        values = (BUDGET, state.rip, self.stop, self.flag_probe, RAM, state.flags, state.mxcsr,
+                  *state.gprs, *state.xmms)
         return " ".join([*(f"{v:x}" for v in values), self.code.hex(), state.ram.hex()]) + "\n"
 
 
-def make_case(name, rng, code, *, gprs=None, xmms=None, flags=None, mxcsr=None):
+def make_case(name, rng, code, *, gprs=None, xmms=None, flags=None, mxcsr=None, patches=(), undefined_flags=0):
     registers = [rng.getrandbits(64) for _ in GPRS]
     vectors = [rng.getrandbits(128) for _ in XMMS]
     for i, value in (gprs or {}).items():
@@ -84,7 +99,14 @@ def make_case(name, rng, code, *, gprs=None, xmms=None, flags=None, mxcsr=None):
         flags = rng.getrandbits(12) & FLAGS
     if mxcsr is None:
         mxcsr = MXCSR_MASKED | (rng.randrange(4) << 13) | rng.randrange(64)
-    return Case(name, code, State(CODE, flags, mxcsr, tuple(registers), tuple(vectors), rng.randbytes(PAGE)))
+    ram = bytearray(rng.randbytes(PAGE))
+    for address, data in patches:
+        i = address - RAM
+        ram[i:i + len(data)] = data
+    if undefined_flags:
+        code += FLAG_RESET
+    return Case(name, code, State(CODE, flags, mxcsr, tuple(registers), tuple(vectors), bytes(ram)),
+                undefined_flags)
 
 
 def unicorn_state(case):
@@ -102,8 +124,12 @@ def unicorn_state(case):
     for reg, value in zip(XMMS, state.xmms, strict=True):
         uc.reg_write(reg, value)
     pcs = []
+    probed_flags = None
 
-    def trace(_uc, address, _size, _data):
+    def trace(guest, address, _size, _data):
+        nonlocal probed_flags
+        if address == case.flag_probe:
+            probed_flags = guest.reg_read(x86.UC_X86_REG_EFLAGS) & FLAGS
         pcs.append(address)
 
     uc.hook_add(UC_HOOK_CODE, trace)
@@ -114,19 +140,20 @@ def unicorn_state(case):
     return State(
         rip, uc.reg_read(x86.UC_X86_REG_EFLAGS) & FLAGS, uc.reg_read(x86.UC_X86_REG_MXCSR),
         tuple(uc.reg_read(reg) for reg in GPRS), tuple(uc.reg_read(reg) for reg in XMMS),
-        bytes(uc.mem_read(RAM, PAGE)), tuple(pcs),
+        bytes(uc.mem_read(RAM, PAGE)), tuple(pcs), probed_flags,
     )
 
 
 def rust_state(line):
     fields = line.split()
-    if len(fields) < 38 or fields[0] != "OK":
+    if len(fields) < 39 or fields[0] != "OK":
         raise RuntimeError(line.strip() or "x86_runner closed stdout unexpectedly")
-    rip, flags, mxcsr, *rest = fields[1:]
+    rip, flags, mxcsr, probe, *rest = fields[1:]
     gprs = tuple(int(value, 16) for value in rest[:16])
     xmms = tuple(int(value, 16) for value in rest[16:32])
     pcs = () if rest[33:] == ["-"] else tuple(int(pc, 16) for pc in rest[33:])
-    return State(int(rip, 16), int(flags, 16), int(mxcsr, 16), gprs, xmms, bytes.fromhex(rest[32]), pcs)
+    return State(int(rip, 16), int(flags, 16), int(mxcsr, 16), gprs, xmms, bytes.fromhex(rest[32]), pcs,
+                 None if probe == "-" else int(probe, 16))
 
 
 def differences(expected, actual):
@@ -146,6 +173,11 @@ def differences(expected, actual):
                          "changed_bytes": len(delta), "first_differences": delta[:16]}
     if expected.pcs != actual.pcs:
         result["executed_pcs"] = {"unicorn": list(map(hex, expected.pcs)), "rust": list(map(hex, actual.pcs))}
+    if expected.probed_flags != actual.probed_flags:
+        result["probed_rflags"] = {
+            "defined_unicorn_with_zero_undefined": hex(expected.probed_flags) if expected.probed_flags is not None else None,
+            "rust": hex(actual.probed_flags) if actual.probed_flags is not None else None,
+        }
     return result
 
 
@@ -153,6 +185,13 @@ def compare(process, case, seed, index, count):
     mode, delta = "Unicorn", {}
     try:
         expected = unicorn_state(case)
+        if case.flag_probe:
+            if expected.probed_flags is None:
+                raise RuntimeError(f"Unicorn skipped the flag probe at {case.flag_probe:#x}")
+            # Compare every defined bit before the guest CMP, including flags preserved
+            # by the instruction. Apply the zero policy only to the reference's
+            # undefined bits; the runner's raw bits then also check that policy.
+            expected = replace(expected, probed_flags=expected.probed_flags & ~case.undefined_flags)
         mode = "runner"
         process.stdin.write(case.request())
         process.stdin.flush()
@@ -186,7 +225,25 @@ def size_prefix(width, reg=0, rm=0, *, high_byte=False, register_rm=True):
 
 
 def rr(opcode, width, reg, rm, *, high_byte=False):
-    return size_prefix(width, reg, rm, high_byte=high_byte) + bytes([opcode, 0xC0 | ((reg & 7) << 3) | (rm & 7)])
+    opcode = bytes([opcode]) if isinstance(opcode, int) else opcode
+    return size_prefix(width, reg, rm, high_byte=high_byte) + opcode + bytes([0xC0 | ((reg & 7) << 3) | (rm & 7)])
+
+
+def memory_operand(opcode, width, reg, base=DATA_BASE, disp=DISP):
+    opcode = bytes([opcode]) if isinstance(opcode, int) else opcode
+    sib = b"\x24" if base & 7 == 4 else b""
+    return (size_prefix(width, reg, base, register_rm=False) + opcode
+            + bytes([0x40 | (reg & 7) << 3 | (base & 7)]) + sib + struct.pack("<b", disp))
+
+
+def with_lane(rng, width, value, *, high_byte=False):
+    offset = 8 if high_byte else 0
+    mask = ((1 << width) - 1) << offset
+    return ((rng.getrandbits(64) | 1 << 63) & ~mask) | value << offset
+
+
+def little(width, value):
+    return value.to_bytes(width // 8, "little")
 
 
 def alu_reg(rng, index):
@@ -231,6 +288,115 @@ def inc_dec(rng, index):
     return make_case("dec" if extension else "inc", rng, code, gprs={0 if width == 8 else target: initial})
 
 
+def logic(rng, index, *, edge=False):
+    group, op = divmod(index, len(LOGIC))
+    width = WIDTHS[group % len(WIDTHS)]
+    name, opcode, extension, accumulator = LOGIC[op]
+    word = width != 8
+    form = group // len(WIDTHS) % 6 if edge else rng.randrange(6)
+    test = name == "test"
+    sign = 1 << (width - 1)
+    lhs = sign | 0x15 if edge else rng.getrandbits(width)
+    rhs = sign | 0x03 if edge else rng.getrandbits(width)
+    patches = ()
+    if form == 0 or (form == 2 and test):
+        if width == 8 and edge and form == 0:
+            code = rr(opcode, width, 4, 0, high_byte=True)  # AH and AL alias RAX.
+            registers = {0: with_lane(rng, 16, rhs << 8 | lhs)}
+        else:
+            src = (11 if form == 0 else 10) if edge else rng.choice((10, 11))
+            code = rr(opcode + word, width, src, 11)
+            registers = {11: with_lane(rng, width, lhs)}
+            if src != 11:
+                registers[src] = with_lane(rng, width, rhs)
+        label = "reg-reg"
+    elif form in (1, 2):
+        code = memory_operand(opcode + word + (2 if form == 2 else 0), width, 10)
+        registers = {DATA_BASE: DATA - DISP, 10: with_lane(rng, width, rhs)}
+        patches = ((DATA, little(width, lhs)),)
+        label = "mem-reg" if form == 1 else "reg-mem"
+    else:
+        imm_bits = 8 if form == 3 and not test else min(width, 32)
+        imm = (1 << (imm_bits - 1)) | 0x25 if edge else rng.getrandbits(imm_bits)
+        if form == 4:
+            code = size_prefix(width) + bytes([accumulator + word])
+            registers = {0: with_lane(rng, width, lhs)}
+            label = "acc-imm"
+        elif form == 3 and test:
+            code = rr(0xF6 + word, width, extension, 11)
+            registers = {11: with_lane(rng, width, lhs)}
+            label = f"reg-imm{imm_bits}"
+        else:
+            group_opcode = (0xF6 + word if test else 0x80 if not word else 0x83 if imm_bits == 8 else 0x81)
+            code = memory_operand(group_opcode, width, extension)
+            registers = {DATA_BASE: DATA - DISP}
+            patches = ((DATA, little(width, lhs)),)
+            label = f"mem-imm{imm_bits}"
+        code += little(imm_bits, imm)
+    return make_case(f"{name}-{label}-{width}", rng, code, gprs=registers, patches=patches, undefined_flags=AF,
+                     flags=CF | AF | OF if edge else None)
+
+
+def unary(rng, index, *, edge=False):
+    group, op = divmod(index, len(UNARY))
+    width = WIDTHS[group % len(WIDTHS)]
+    name, extension = UNARY[op]
+    opcode = 0xF6 + (width != 8)
+    memory = bool(group // len(WIDTHS) % 2 if edge else rng.getrandbits(1))
+    value = ((0, 1, 1 << (width - 1))[group // (2 * len(WIDTHS))] if edge else rng.getrandbits(width))
+    if memory:
+        code = memory_operand(opcode, width, extension)
+        return make_case(f"{name}-mem-{width}", rng, code, gprs={DATA_BASE: DATA - DISP},
+                         patches=((DATA, little(width, value)),))
+    high_byte = width == 8 and (edge or rng.getrandbits(1))
+    target = 4 if high_byte else 12
+    code = rr(opcode, width, extension, target, high_byte=high_byte)
+    return make_case(f"{name}-reg-{width}", rng, code,
+                     gprs={0 if high_byte else target: with_lane(rng, width, value, high_byte=high_byte)})
+
+
+def shift(rng, index, *, edge=None):
+    group, op = divmod(index, len(SHIFTS))
+    width = WIDTHS[group % len(WIDTHS)]
+    name, extension = SHIFTS[op]
+    if edge is None:
+        source = rng.choice(("one", "imm", "cl"))
+        raw_count = 1 if source == "one" else rng.randrange(256)
+        memory = bool(rng.getrandbits(1))
+    else:
+        raw_count, source, memory = edge
+    mask = 63 if width == 64 else 31
+    count = raw_count & mask
+    opcode = {"one": 0xD0, "cl": 0xD2, "imm": 0xC0}[source] + (width != 8)
+    undefined = 0
+    if count:
+        undefined |= OF if count != 1 else 0
+        if extension >= 4:
+            undefined |= AF
+            if name != "sar" and count >= width:
+                undefined |= CF
+    value = rng.getrandbits(width) if edge is None else (1 << (width - 1)) | 0x15
+    if memory:
+        code = memory_operand(opcode, width, extension)
+        registers = {DATA_BASE: DATA - DISP}
+        patches = ((DATA, little(width, value)),)
+    else:
+        high_byte = width == 8 and raw_count % 3 == 1
+        target = 5 if high_byte else 1 if source == "cl" else 10
+        code = rr(opcode, width, extension, target, high_byte=high_byte)
+        registers = {1 if high_byte else target: with_lane(rng, width, value, high_byte=high_byte)}
+        patches = ()
+    if source == "cl":
+        # If the destination aliases RCX, CL is the original low byte of that destination.
+        rcx = registers.get(1)
+        registers[1] = ((rng.getrandbits(64) if rcx is None else rcx) & ~0xFF) | raw_count
+    elif source == "imm":
+        code += bytes([raw_count])
+    return make_case(f"{name}-{'mem' if memory else 'reg'}-{width}-{source}-{raw_count}", rng, code,
+                     gprs=registers, patches=patches, undefined_flags=undefined,
+                     flags=(FLAGS if not count else FLAGS & ~CF) if edge is not None else None)
+
+
 def rip_relative(code, opcode, address):
     return opcode + struct.pack("<i", address - (CODE + len(code) + len(opcode) + 4))
 
@@ -247,6 +413,80 @@ def memory(rng, _index):
     code += rip_relative(code, bytes.fromhex("48 89 0d"), RAM + 288)  # MOV [RIP+disp32],RCX
     return make_case("sib-rip-relative-memory", rng, code, gprs={4: RAM + 512, 6: RAM // 4 + 16,
                                                                   13: RAM + 96, 14: 3})
+
+
+def stack(rng, index, *, edge=False):
+    rsp = RAM + (0x980 if edge else rng.randrange(0x800, 0xA00))
+    form = index % 3
+    patches = ()
+    if form == 0:
+        # PUSH RSP uses the original RSP; PUSH/POP SP have 16-bit operand and 64-bit address sizes.
+        code = bytes.fromhex("54 41 59  66 41 54 66 58  66 54 66 5c")
+        # Sign-extended imm8 and imm32 pushes, and both immediate encodings with operand size 16.
+        imm8 = 0x80 if edge else rng.randrange(256)
+        imm32 = 0x80000000 if edge else rng.getrandbits(32)
+        code += b"\x6a" + bytes([imm8]) + b"\x41\x5a" + b"\x68" + little(32, imm32) + b"\x41\x5b"
+        code += b"\x66\x6a" + bytes([imm8]) + b"\x66\x41\x5d"
+        code += b"\x66\x68" + little(16, 0xCAFE if edge else rng.getrandbits(16)) + b"\x66\x41\x5e"
+        name = "stack-reg-imm"
+    elif form == 1:
+        # PUSH reads with old RSP, POP stores with incremented RSP (including partial overlap).
+        code = bytes.fromhex("ff 74 24 f8  8f 04 24  66 ff 74 24 03  66 8f 44 24 ff")
+        name = "stack-memory-alias"
+    else:
+        # POP RSP installs the popped value, not that value plus eight.
+        code = bytes.fromhex("5c  41 57  8f 44 24 08")  # POP RSP; PUSH R15; POP [RSP+8].
+        patches = ((rsp, little(64, rsp + 0x50)),)
+        name = "pop-rsp"
+    return make_case(name, rng, code, gprs={4: rsp}, patches=patches)
+
+
+def call(rng, index, *, edge=False, redirect=False):
+    form = CALLS[index % len(CALLS)]
+    # Unicorn 2.1.4 sign-extends RET's imm16, unlike native x86. Exercise the
+    # shared range here; the architectural tests cover the high bit separately.
+    pop_form = index // len(CALLS) % 3
+    pop = (None, 0x7FFF if edge else rng.randrange(1 << 15), 0)[pop_form]
+    rsp = RAM + (0x981 if edge else rng.randrange(0x800, 0xA00))
+    gprs = {4: rsp}
+    patches = ()
+    if form == "direct":
+        invoke = b"\xe8" + bytes(4)
+    elif form == "reg":
+        invoke = b"\x41\xff\xd4"  # CALL R12
+    elif form == "mem":
+        invoke = memory_operand(0xFF, 32, 2)  # FF /2 is implicitly 64-bit in long mode.
+    elif form == "stack":
+        invoke = memory_operand(0xFF, 32, 2, base=4, disp=-8)
+    else:
+        invoke = rip_relative(b"", b"\xff\x15", DATA)
+    skipped = rr(0x89, 64, 1, 3) if redirect else b""
+    resume = rr(0x89, 64, 4, 8)  # Observe the post-RET RSP.
+    callee = bytes.fromhex("4c 8b 1c 24")  # MOV R11,[RSP]: observe the stored return PC.
+    if redirect:
+        gprs[15] = CODE + len(invoke) + len(skipped)
+        callee += bytes.fromhex("4c 89 3c 24")  # Change the return PC in memory.
+    callee += b"\xc3" if pop is None else b"\xc2" + little(16, pop)
+    target = CODE + len(invoke) + len(skipped) + len(resume) + 2
+    if form == "direct":
+        invoke = b"\xe8" + struct.pack("<i", target - CODE - len(invoke))
+    elif form == "reg":
+        gprs[12] = target
+    else:
+        if form == "mem":
+            gprs[DATA_BASE] = DATA - DISP
+        patches = ((rsp - 8 if form == "stack" else DATA, little(64, target)),)
+    code = invoke + skipped + resume + bytes([0xEB, len(callee)]) + callee
+    label = "ret" if pop is None else f"ret-{pop:x}"
+    return make_case(f"call-{form}-{label}{'-redirect' if redirect else ''}", rng, code,
+                     gprs=gprs, patches=patches)
+
+
+def backward_call(rng):
+    callee = bytes.fromhex("4c 8b 1c 24 c3")  # MOV R11,[RSP]; RET
+    invoke = b"\xe8" + struct.pack("<i", -(len(callee) + 5))
+    code = bytes([0xEB, len(callee)]) + callee + invoke + rr(0x89, 64, 4, 8)
+    return make_case("call-backward", rng, code, gprs={4: RAM + 0x981})
 
 
 def subregisters(rng):
@@ -276,6 +516,26 @@ def branch(rng, index):
     flags = JCC_TRUE[cc if taken else cc ^ 1] | (rng.getrandbits(5) & AF)
     return make_case(f"jcc-{cc:x}-{'near' if near else 'short'}-{'taken' if taken else 'fallthrough'}",
                      rng, code, flags=flags)
+
+
+def condition(rng, index, *, flags=None):
+    cc, taken = divmod(index % 32, 2)
+    if flags is None:
+        flags = JCC_TRUE[cc if taken else cc ^ 1] | (AF if taken else 0)
+    cmov = bytes([0x0F, 0x40 + cc])
+    setcc = bytes([0x0F, 0x90 + cc])
+    # False CMOV32 still zero-extends its aliased destination; each other result is independent.
+    code = rr(cmov, 16, 8, 15) + rr(cmov, 32, 9, 9) + rr(cmov, 64, 10, 15)
+    code += rr(cmov, 32, 6, 15)
+    code += b"".join(memory_operand(cmov, width, dest) for width, dest in zip((16, 32, 64), (11, 12, 14)))
+    code += rr(setcc, 8, 0, 4, high_byte=True) + rr(setcc, 8, 0, 4) + memory_operand(setcc, 8, 0)
+    return make_case(f"cmov/setcc-{cc:x}-flags-{flags:x}", rng, code, flags=flags,
+                     gprs={DATA_BASE: DATA - DISP, 9: with_lane(rng, 32, rng.getrandbits(32)),
+                           12: with_lane(rng, 32, rng.getrandbits(32))})
+
+
+def random_condition(rng, index):
+    return condition(rng, index * 2, flags=rng.getrandbits(12) & FLAGS)
 
 
 def loop(rng):
@@ -339,6 +599,36 @@ def fixtures(rng):
     yield make_case("sbb-spl-r8b", rng, bytes.fromhex("44 18 c4 90"), gprs={4: 0, 8: 0}, flags=CF)
     for index in range(32):
         yield branch(rng, index)
+        yield condition(rng, index)
+    # Compound conditions exercise each input independently, even when the baseline
+    # taken/fallthrough pair would leave an input fixed.
+    for cc, inputs in ((6, (CF, ZF)), (12, (SF, OF)), (14, (ZF, SF, OF))):
+        for pattern in range(1 << len(inputs)):
+            flags = AF | sum(flag for bit, flag in enumerate(inputs) if pattern >> bit & 1)
+            for predicate in (cc, cc + 1):
+                yield condition(rng, predicate * 2, flags=flags)
+    for index in range(len(LOGIC) * len(WIDTHS) * 6):
+        yield logic(rng, index, edge=True)
+    for index in range(len(UNARY) * len(WIDTHS) * 6):
+        yield unary(rng, index, edge=True)
+    for width_index, width in enumerate(WIDTHS):
+        mask_bits = 64 if width == 64 else 32
+        counts = dict.fromkeys((0, 1, 2, width - 1, width, width + 1, mask_bits, mask_bits + 1, 255))
+        for op in range(len(SHIFTS)):
+            index = width_index * len(SHIFTS) + op
+            yield shift(rng, index, edge=(1, "one", False))
+            yield shift(rng, index, edge=(mask_bits, "imm", True))
+            for position, count in enumerate(counts):
+                # Whole-operand rotations update CF even though the result is unchanged.
+                source = "imm" if count == width or position % 2 else "cl"
+                yield shift(rng, index, edge=(count, source, position % 3 == 2))
+    for index in range(3):
+        yield stack(rng, index, edge=True)
+    for index in range(len(CALLS) * 2):
+        yield call(rng, index, edge=True)
+    yield call(rng, CALLS.index("stack"), edge=True, redirect=True)
+    yield call(rng, 2 * len(CALLS), edge=True)
+    yield backward_call(rng)
     for index in range(len(PACKED)):
         yield packed(rng, index)
     for index in range(2 * len(FP)):
@@ -348,7 +638,8 @@ def fixtures(rng):
             yield floating(rng, width_index * len(FP), tie=True, rc=rc)
 
 
-GENERATORS = (alu_reg, alu_mem, inc_dec, memory, packed, floating, branch)
+GENERATORS = (alu_reg, alu_mem, inc_dec, memory, packed, floating, branch,
+              logic, unary, shift, stack, call, random_condition)
 
 
 def cases(seed, count):
@@ -361,7 +652,7 @@ def cases(seed, count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cases", type=int, default=256, help="seeded sequences besides fixtures (default: %(default)s)")
+    parser.add_argument("--cases", type=int, default=384, help="seeded sequences besides fixtures (default: %(default)s)")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0x5EED8664, help="decimal or 0x-prefixed seed")
     parser.add_argument("--case", type=int, help="only run the given zero-based case index (fixtures precede seeded cases)")
     args = parser.parse_args()

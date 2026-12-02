@@ -2,7 +2,12 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use arch_common::Abi;
-use ir_core::{ast::*, provenance::Site, verify::verify};
+use ir_core::{
+    ast::*,
+    memory::{MemoryContract, RegisterEffect},
+    provenance::Site,
+    verify::verify,
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Frame {
@@ -235,8 +240,8 @@ impl Inputs {
 }
 
 /// Recover accesses whose address is a single constant displacement from entry SP on all paths.
-/// Ordinary memory operations do not change register facts. Calls preserve the ABI's SP and
-/// callee-saved registers; opaque device, trap, and barrier events may change any register.
+/// Calls preserve callee-saved registers and apply the ABI's return adjustment to SP
+/// at the continuation. Clobbering host effects may change any register.
 pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
     verify(f)?;
     if abi.pointer_width.bits() > 64 {
@@ -281,10 +286,7 @@ pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
                 } else {
                     regs.remove(&reg);
                 }
-            } else if matches!(
-                inst.op,
-                Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Trap(_) | Op::Barrier(_)
-            ) {
+            } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
                 regs.clear();
             } else if let Some(binding) = inst.results.first() {
                 let fact = result(inst, &values, &regs, abi);
@@ -293,6 +295,19 @@ pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
         }
         if matches!(body.term, Term::Call { .. }) {
             regs.retain(|reg, _| *reg == abi.stack_pointer || abi.callee_saved.contains(reg));
+            if abi.call_return_stack_adjust != 0
+                && let Some(sp) = regs.get_mut(&abi.stack_pointer)
+            {
+                *sp = binary(
+                    Binary::Add,
+                    *sp,
+                    Fact::Const(abi.call_return_stack_adjust.into()),
+                    0,
+                    abi.pointer_width,
+                    abi.stack_alignment.into(),
+                )
+                .expect("adding a constant to SP");
+            }
         }
         // If a fact is lost, the other edge becomes reachable as well. Unknown never deletes an
         // earlier contribution. Edge arguments read the source SSA values in parallel.

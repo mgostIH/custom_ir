@@ -83,6 +83,7 @@ impl<E: MachineEnv> MachineEnv for GbaBus<E> {
             }
             other @ (Event::ReadReg(..)
             | Event::WriteReg(..)
+            | Event::ReadInput(..)
             | Event::Trap(_)
             | Event::Barrier(_)
             | Event::DeviceRead(..)

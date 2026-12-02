@@ -42,6 +42,9 @@ impl Builder {
             checked: None,
         }
     }
+    pub(crate) fn current_block(&self) -> BlockId {
+        BlockId(self.blocks.len() as u32)
+    }
     fn bind(&mut self, width: Width) -> Binding {
         let id = ValueId(self.next);
         self.next += 1;
@@ -174,6 +177,42 @@ impl Builder {
         self.exit(lit(Width::B64, no));
         self.target = None;
     }
+
+    pub(crate) fn conditional(
+        &mut self,
+        cond: Val,
+        yes: impl FnOnce(&mut Self) -> Result<(), String>,
+        no: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let edge = |i| Edge {
+            block: BlockId(i as u32),
+            args: vec![],
+        };
+        let branch = self.blocks.len();
+        let yes_start = branch + 1;
+        // The size of either arm is only known once it has been built.
+        self.end(Term::Jump(edge(yes_start)));
+        let memory = (self.ea, self.checked);
+        yes(self)?;
+        let yes_end = self.blocks.len();
+        let no_start = yes_end + 1;
+        self.end(Term::Jump(edge(no_start)));
+        (self.ea, self.checked) = memory;
+        no(self)?;
+        if self.blocks.len() != no_start || !self.insts.is_empty() {
+            let join = self.blocks.len() + 1;
+            self.end(Term::Jump(edge(join)));
+            self.blocks[yes_end].term = Term::Jump(edge(join));
+        }
+        // Only checks and addresses from before the branch dominate the join.
+        (self.ea, self.checked) = memory;
+        self.blocks[branch].term = Term::BranchIf {
+            cond: cond.operand(),
+            yes: edge(yes_start),
+            no: edge(no_start),
+        };
+        Ok(())
+    }
     fn canonical(&mut self, v: Val, reason: TrapReason) {
         if let Val::Imm(_, x) = v
             && crate::canonical(x)
@@ -202,6 +241,11 @@ impl Builder {
         Ok(self.extract(full, lo, reg_width(r)?))
     }
     pub(crate) fn address(&mut self, i: &Instruction) -> Result<Val, String> {
+        self.address_with_rsp(i, None)
+    }
+    // POP [RSP+disp] evaluates its explicit destination with the incremented
+    // SP, without committing RSP until the possibly faulting store succeeds.
+    fn address_with_rsp(&mut self, i: &Instruction, rsp: Option<Val>) -> Result<Val, String> {
         if let Some(v) = self.ea {
             return Ok(v);
         }
@@ -223,6 +267,10 @@ impl Builder {
         let disp = i.memory_displacement64();
         let mut base = if r == Register::None {
             None
+        } else if let Some(sp) = rsp
+            && r.full_register() == Register::RSP
+        {
+            Some(self.extract(sp, 0, w))
         } else {
             Some(self.gpr(r)?)
         };
@@ -252,10 +300,18 @@ impl Builder {
         Ok(value)
     }
     fn memory(&mut self, i: &Instruction, w: Width) -> Result<(Val, Access), String> {
+        self.memory_with_rsp(i, w, None)
+    }
+    pub(crate) fn memory_with_rsp(
+        &mut self,
+        i: &Instruction,
+        w: Width,
+        rsp: Option<Val>,
+    ) -> Result<(Val, Access), String> {
         if matches!(i.memory_segment(), Register::FS | Register::GS) {
             return Err("FS/GS base not modeled".into());
         }
-        let addr = self.address(i)?;
+        let addr = self.address_with_rsp(i, rsp)?;
         // Long mode ignores CS/DS/ES/SS overrides. #SS vs #GP still depends on the default base.
         let reason = if matches!(
             i.memory_base(),
@@ -273,14 +329,24 @@ impl Builder {
         if self.checked == Some(w) {
             return Ok((addr, access));
         }
+        self.check_access(addr, w, reason);
+        self.checked = Some(w);
+        Ok((addr, access))
+    }
+    pub(crate) fn check_access(&mut self, addr: Val, w: Width, reason: TrapReason) {
         self.canonical(addr, reason);
         let count = w.bits() / 8;
         if count > 1 {
             let last = self.bin(Binary::Add, addr, lit(Width::B64, u64::from(count) - 1));
             self.canonical(last, reason);
         }
-        self.checked = Some(w);
-        Ok((addr, access))
+    }
+    pub(crate) fn write_mem(&mut self, addr: Val, access: Access, value: Val) {
+        self.insts.push(Inst {
+            op: Op::WriteMem(access),
+            args: vec![addr.operand(), value.operand()],
+            results: vec![],
+        });
     }
     pub(crate) fn operand(&mut self, i: &Instruction, n: u32, w: Width) -> Result<Val, String> {
         if i.op_kind(n) == OpKind::Register {
@@ -304,11 +370,7 @@ impl Builder {
     pub(crate) fn store(&mut self, i: &Instruction, n: u32, v: Val) -> Result<(), String> {
         if i.op_kind(n) == OpKind::Memory {
             let (addr, m) = self.memory(i, v.width())?;
-            self.insts.push(Inst {
-                op: Op::WriteMem(m),
-                args: vec![addr.operand(), v.operand()],
-                results: vec![],
-            });
+            self.write_mem(addr, m, v);
             return Ok(());
         }
         if i.op_kind(n) != OpKind::Register {

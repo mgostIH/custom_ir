@@ -228,6 +228,9 @@ impl Emit {
                 self.access(access);
                 self.text(")");
             }
+            Op::ReadInput(id, width) => {
+                self.write(format_args!(".event (.readInput {id} {})", width.bits()));
+            }
             Op::Trap(reason) => {
                 self.text(".event (.trap (");
                 self.trap_reason(*reason);

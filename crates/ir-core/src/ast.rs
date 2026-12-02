@@ -111,18 +111,27 @@ pub enum Op {
     Adc,
     Sbb,
     Select,
-    Extract { lo: u16, width: Width },
+    Extract {
+        lo: u16,
+        width: Width,
+    },
     Concat,
     ZExt(Width),
     SExt(Width),
     Trunc(Width),
-    LaneMap { lane: Width, op: Binary },
+    LaneMap {
+        lane: Width,
+        op: Binary,
+    },
     ByteSelect,
     Fp(FpInst),
     ReadReg(RegId, Width),
     WriteReg(RegId, Width),
     ReadMem(Access),
     WriteMem(Access),
+    /// Ordered host input by ID. The host cannot change CPU registers; it only observes
+    /// them through a fault snapshot under the precise-fault contract.
+    ReadInput(u32, Width),
     Trap(TrapReason),
     Barrier(BarrierReason),
     DeviceRead(u32, Width),
@@ -153,6 +162,7 @@ impl Op {
             | Self::WriteReg(..)
             | Self::ReadMem(_)
             | Self::WriteMem(_)
+            | Self::ReadInput(..)
             | Self::Trap(_)
             | Self::Barrier(_)
             | Self::DeviceRead(..)

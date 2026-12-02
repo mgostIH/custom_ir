@@ -62,6 +62,7 @@ impl MachineEnv for &mut Env {
             Event::WriteReg(id, value) => self.regs.write(id, value).map(|()| None),
             Event::Trap(..)
             | Event::Barrier(..)
+            | Event::ReadInput(..)
             | Event::DeviceRead(..)
             | Event::DeviceWrite(..) => self.ram.event(event),
         }

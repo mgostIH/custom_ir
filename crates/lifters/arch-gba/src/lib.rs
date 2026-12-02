@@ -28,6 +28,7 @@ pub struct Gba;
 pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: SP,
     stack_alignment: 8,
+    call_return_stack_adjust: 0,
     pointer_width: Width::B32,
     args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
     results: &[RegId(0), RegId(1)],

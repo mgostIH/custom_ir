@@ -2,6 +2,7 @@ use ir_core::ast::{
     Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op,
     Operand, RegId, Term, TrapReason, Unary, ValueId, Width,
 };
+use ir_core::memory::{MemoryContract, RegisterEffect};
 use ir_core::verify::{result_widths, verify};
 
 const B1: Width = Width::B1;
@@ -118,6 +119,7 @@ fn infer_every_operation_signature_without_declared_results() {
         (Op::WriteReg(reg, B32), &[B32], &[]),
         (Op::ReadMem(access), &[B1], &[b128]),
         (Op::WriteMem(access), &[B64, b128], &[]),
+        (Op::ReadInput(u32::MAX, B1), &[], &[B1]),
         (Op::Trap(TrapReason::Arch(0)), &[], &[]),
         (Op::Barrier(BarrierReason::Arch(0)), &[], &[]),
         (Op::DeviceRead(3, B8), &[], &[B8]),
@@ -131,6 +133,21 @@ fn infer_every_operation_signature_without_declared_results() {
             result_widths(op, &extra).is_err(),
             "{op:?} accepted excess operands"
         );
+    }
+}
+
+#[test]
+fn input_reads_only_observe_registers_on_precise_faults() {
+    let input = Op::ReadInput(3, B1);
+    let device = Op::DeviceRead(3, B1);
+    assert!(!input.is_pure());
+    assert!(!input.is_total_pure());
+    for (contract, effect) in [
+        (MemoryContract::Normal, RegisterEffect::Preserve),
+        (MemoryContract::PreciseFaults, RegisterEffect::Observe),
+    ] {
+        assert_eq!(contract.register_effect(&input), effect);
+        assert_eq!(contract.register_effect(&device), RegisterEffect::Clobber);
     }
 }
 

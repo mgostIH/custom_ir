@@ -19,6 +19,8 @@ pub enum Event<'a> {
     WriteReg(RegId, &'a Bits),
     ReadMem(u64, Access),
     WriteMem(u64, Access, &'a Bits),
+    /// Read host-supplied bits from an input source, not a device.
+    ReadInput(u32, Width),
     Trap(TrapReason),
     Barrier(BarrierReason),
     DeviceRead(u32, Width),
@@ -31,6 +33,10 @@ pub enum Event<'a> {
 /// memory never mutates architectural registers; a host that inspects them on a memory
 /// fault requires `PreciseFaults`. Asynchronous/device state changes need an explicit
 /// observation point, not a hidden side effect of a normal RAM access.
+///
+/// An input read supplies a bit pattern of the requested width or returns an error. It
+/// never changes architectural registers and may inspect them only when reporting a
+/// fault under `PreciseFaults`.
 pub trait MachineEnv {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String>;
 }
@@ -257,7 +263,7 @@ fn dispatch(
 ) -> Result<ControlFlow<TrapReason, Option<Bits>>, String> {
     if let Some(event) = as_event(op, args) {
         let expected = match event {
-            Event::ReadReg(_, w) | Event::DeviceRead(_, w) => Some(w),
+            Event::ReadReg(_, w) | Event::ReadInput(_, w) | Event::DeviceRead(_, w) => Some(w),
             Event::ReadMem(_, a) => Some(a.width),
             Event::WriteReg(..)
             | Event::WriteMem(..)
@@ -291,6 +297,7 @@ fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {
         Op::WriteReg(r, _) => Event::WriteReg(r, a[0]),
         Op::ReadMem(m) => Event::ReadMem(a[0].low_u64(), m),
         Op::WriteMem(m) => Event::WriteMem(a[0].low_u64(), m, a[1]),
+        Op::ReadInput(id, w) => Event::ReadInput(id, w),
         Op::Trap(n) => Event::Trap(n),
         Op::Barrier(n) => Event::Barrier(n),
         Op::DeviceRead(n, w) => Event::DeviceRead(n, w),

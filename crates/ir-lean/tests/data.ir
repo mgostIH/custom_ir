@@ -6,6 +6,7 @@ fn @"wide \"name\" \\\n\u{202e}\u{0}"(%0: bv1, %1: bv3) -> (bv129, bv32, bv5) {
     %5: bv32, %6: bv5 = fconvert[f64, f32, daz=on, ftz=off, nan=first_negative, tininess=before, trap_subnormal=on] 0x1:bv64, %1
     write_mem[bv32, le, align=8] 0x100:bv64, %5
     write_reg[65535, bv64] %3
+    %17: bv1 = read_input[4294967295, bv1]
     %7: bv32 = device_read[65535, bv32]
     device_write[65535, bv32] %7
     barrier[fence]

@@ -168,7 +168,7 @@ fn infer_widths<T>(
             check_width(at(count)?, Width::B3)?;
             Results::Pair([fp.result_width(), Width::B5])
         }
-        Op::ReadReg(_, width) | Op::DeviceRead(_, width) => {
+        Op::ReadReg(_, width) | Op::ReadInput(_, width) | Op::DeviceRead(_, width) => {
             arity(0)?;
             Results::Single(*width)
         }

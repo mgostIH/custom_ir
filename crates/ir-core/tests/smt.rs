@@ -1,7 +1,12 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use ir_core::{ast::Function, smt::equivalence, text::parse};
+use ir_core::{
+    MemoryContract,
+    ast::Function,
+    smt::{equivalence, equivalence_with_contract},
+    text::parse,
+};
 
 fn ir(source: &str) -> Function {
     parse(source).expect("IR fixture parses")
@@ -93,6 +98,32 @@ fn lowers_host_responses_by_dynamic_ordinal_and_preserves_register_snapshots() {
     assert!(smt.contains("((_ zero_extend 56) l_v0)"));
 }
 
+const INPUT_SEQUENCE: &str = "
+fn @inputs() -> (bv8, bv8, bv8) {
+  entry:
+    write_reg[17, bv8] 7:bv8
+    %0: bv8 = read_input[4, bv8]
+    write_mem[bv8, le, align=1] 0:bv8, 41:bv8
+    %1: bv8 = read_input[4, bv8]
+    %2: bv8 = read_reg[17, bv8]
+    ret %0, %1, %2
+}
+";
+
+#[test]
+fn input_reads_use_dynamic_ordinals_without_clobbering_registers() {
+    let function = ir(INPUT_SEQUENCE);
+    for contract in [MemoryContract::Normal, MemoryContract::PreciseFaults] {
+        let smt = equivalence_with_contract(&function, &function, contract)
+            .expect("verified SMT fixture");
+        assert!(smt.contains("(declare-fun host_read_8 ((_ BitVec 2)) (_ BitVec 8))"));
+        assert!(smt.contains("(define-fun l_v0 () (_ BitVec 8) (host_read_8 (_ bv0 2)))"));
+        assert!(smt.contains("(define-fun l_v1 () (_ BitVec 8) (host_read_8 t_"));
+        assert!(smt.contains("(define-fun l_v2 () (_ BitVec 8) (_ bv7 8))"));
+        assert!(!smt.contains("host_reg_17"));
+    }
+}
+
 #[test]
 fn rejects_cycles_and_incompatible_initial_state() {
     let cycle = ir("fn @loop() -> () { entry:\n jump entry\n }");
@@ -114,7 +145,7 @@ fn rejects_cycles_and_incompatible_initial_state() {
     assert!(error.starts_with("left: "), "{error}");
 }
 
-fn check_with_z3(cases: &[(&str, &str, &str)]) {
+fn check_with_z3(contract: MemoryContract, cases: &[(&str, &str, &str)]) {
     let mut z3 = Command::new("z3")
         .args(["-in", "-smt2"])
         .stdin(Stdio::piped())
@@ -124,9 +155,9 @@ fn check_with_z3(cases: &[(&str, &str, &str)]) {
         .expect("start z3 CLI");
     let mut input = z3.stdin.take().expect("z3 stdin");
     for (left, right, _) in cases {
-        input
-            .write_all(query(left, right).as_bytes())
-            .expect("send SMT query");
+        let smt = equivalence_with_contract(&ir(left), &ir(right), contract)
+            .expect("verified SMT fixture");
+        input.write_all(smt.as_bytes()).expect("send SMT query");
         writeln!(input, "(reset)").expect("reset z3 between queries");
     }
     drop(input);
@@ -170,20 +201,54 @@ fn solver_checks_dynamic_branches_host_responses_and_typed_exits() {
     let trap_event = "fn @trap_event() -> () { entry:\n trap[7]\n ret\n }";
     let byte = "fn @byte() -> bv8 { entry:\n ret 7:bv8\n }";
     let word = "fn @word() -> bv16 { entry:\n ret 7:bv16\n }";
-    check_with_z3(&[
-        (DIAMOND, SELECT, "unsat"),
-        (DIAMOND, &wrong_select, "sat"),
-        (HOST_DIAMOND, &reversed, "unsat"),
-        (HOST_DIAMOND, &different_access, "sat"),
-        (HOST_DIAMOND, &different_order, "sat"),
-        (HOST_DIAMOND, &different_reg, "sat"),
-        (HOST_DIAMOND, &different_state, "sat"),
-        (indirect, indirect_wide, "unsat"),
-        (indirect, indirect_context, "sat"),
-        (indirect, trap, "sat"),
-        (trap, trap_event, "sat"),
-        (byte, word, "sat"),
-    ]);
+    check_with_z3(
+        MemoryContract::Normal,
+        &[
+            (DIAMOND, SELECT, "unsat"),
+            (DIAMOND, &wrong_select, "sat"),
+            (HOST_DIAMOND, &reversed, "unsat"),
+            (HOST_DIAMOND, &different_access, "sat"),
+            (HOST_DIAMOND, &different_order, "sat"),
+            (HOST_DIAMOND, &different_reg, "sat"),
+            (HOST_DIAMOND, &different_state, "sat"),
+            (indirect, indirect_wide, "unsat"),
+            (indirect, indirect_context, "sat"),
+            (indirect, trap, "sat"),
+            (trap, trap_event, "sat"),
+            (byte, word, "sat"),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires z3 CLI"]
+fn solver_distinguishes_input_events_and_precise_input_faults() {
+    let moved_write = INPUT_SEQUENCE.replace(
+        "    write_reg[17, bv8] 7:bv8\n    %0: bv8 = read_input[4, bv8]",
+        "    %0: bv8 = read_input[4, bv8]\n    write_reg[17, bv8] 7:bv8",
+    );
+    let reordered = INPUT_SEQUENCE.replace(
+        "    write_mem[bv8, le, align=1] 0:bv8, 41:bv8\n    %1: bv8 = read_input[4, bv8]",
+        "    %1: bv8 = read_input[4, bv8]\n    write_mem[bv8, le, align=1] 0:bv8, 41:bv8",
+    );
+    let swapped_results = INPUT_SEQUENCE.replace("ret %0, %1, %2", "ret %1, %0, %2");
+    let single_input = "fn @input() -> bv8 { entry:\n %0: bv8 = read_input[4, bv8]\n ret %0\n }";
+    let other_id = single_input.replace("read_input[4", "read_input[5");
+    let device = single_input.replace("read_input", "device_read");
+    check_with_z3(
+        MemoryContract::Normal,
+        &[
+            (INPUT_SEQUENCE, &moved_write, "unsat"),
+            (INPUT_SEQUENCE, &reordered, "sat"),
+            (INPUT_SEQUENCE, &swapped_results, "sat"),
+            (single_input, &other_id, "sat"),
+            (single_input, &device, "sat"),
+        ],
+    );
+    check_with_z3(
+        MemoryContract::PreciseFaults,
+        &[(INPUT_SEQUENCE, &moved_write, "sat")],
+    );
 }
 
 #[test]
@@ -251,5 +316,5 @@ fn @expected() -> (bv8, bv8, bv8, bv8, bv8, bv8, bv8, bv8, bv8, bv8, bv8, bv8, b
     ret 24:bv8, 204:bv8, 236:bv8, 6:bv8, 0:bv8, 14:bv8, 242:bv8, 34:bv8, 246:bv8, 212:bv8, 0:bv8, 0:bv8, 255:bv8, 188:bv8, 0:bv1, 1:bv1, 0:bv1, 0:bv1, 1:bv1, 1:bv1, 203:bv8, 1:bv8, 255:bv8, 128:bv8, 128:bv8, 0:bv1, 1:bv1, 0:bv8, 1:bv1, 0:bv1, 127:bv8, 0:bv1, 1:bv1, 0:bv8, 1:bv1, 0:bv1, 0:bv65, 64:bv65, 2:bv65, 3:bv9, 5:bv9, 9:bv9, 9:bv9, 0x00ff0000:bv32, 0x00442200:bv32, 0:bv8, 192:bv8, 255:bv16, 0xff80:bv16, 203:bv8, 165:bv8, 252:bv8
 }
 ";
-    check_with_z3(&[(ops, expected, "unsat")]);
+    check_with_z3(MemoryContract::Normal, &[(ops, expected, "unsat")]);
 }

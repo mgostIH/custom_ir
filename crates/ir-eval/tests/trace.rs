@@ -54,6 +54,63 @@ fn replay_selects_the_recorded_edge_arguments_without_the_original_host() -> Res
 }
 
 #[test]
+fn replay_keeps_ordered_inputs_distinct_from_device_reads() -> Result<(), String> {
+    struct Host(std::array::IntoIter<u64, 2>);
+    impl MachineEnv for Host {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            let value = if event == Event::ReadInput(7, Width::B8) {
+                self.0.next().ok_or("input exhausted")?
+            } else if event == Event::DeviceRead(7, Width::B8) {
+                0x80
+            } else {
+                return Err(format!("unexpected event {event:?}"));
+            };
+            Ok(Some(Bits::from_u64(Width::B8, value)))
+        }
+    }
+
+    let f = parse(
+        "fn @inputs() -> (bv8, bv8, bv8) {
+        entry:
+            %first: bv8 = read_input[7, bv8]
+            %device: bv8 = device_read[7, bv8]
+            %last: bv8 = read_input[7, bv8]
+            ret %first, %device, %last
+        }",
+    )?;
+    let exec = Executable::new(&f)?;
+    let expected = Exit::Return(
+        [0x12, 0x80, 0x34]
+            .into_iter()
+            .map(|value| Bits::from_u64(Width::B8, value))
+            .collect(),
+    );
+    let mut host = Host([0x12, 0x34].into_iter());
+    let mut trace = Vec::new();
+    let mut tap = Recorder::new(&mut host, |event, reply| {
+        trace.push(Record::capture(event, reply));
+        Ok(())
+    });
+    assert_eq!(exec.start(&[])?.run(&mut tap, 4)?, expected);
+    assert_eq!(trace[0].request, Request::ReadInput(7, Width::B8));
+    assert_eq!(trace[1].request, Request::DeviceRead(7, Width::B8));
+    assert_eq!(trace[2].request, Request::ReadInput(7, Width::B8));
+
+    for wrong in [
+        Event::DeviceRead(7, Width::B8),
+        Event::ReadInput(8, Width::B8),
+        Event::ReadInput(7, Width::B16),
+    ] {
+        let mut replay = Replay::new(std::iter::once(trace[0].clone()));
+        assert!(replay.event(wrong).is_err());
+        assert!(replay.finish().is_err());
+    }
+    let mut replay = Replay::new(trace.into_iter());
+    assert_eq!(exec.start(&[])?.run(&mut replay, 4)?, expected);
+    replay.finish()
+}
+
+#[test]
 fn imported_trace_checks_access_attributes_writes_and_both_ends_of_stream() -> Result<(), String> {
     let m = Access {
         width: Width::B16,

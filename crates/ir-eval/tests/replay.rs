@@ -48,6 +48,7 @@ impl MachineEnv for Bus {
             Event::WriteReg(..) => "reg!",
             Event::ReadMem(..) => "mem?",
             Event::WriteMem(..) => "mem!",
+            Event::ReadInput(..) => "input?",
             Event::Trap(_) => "trap",
             Event::Barrier(_) => "barrier",
             Event::DeviceRead(..) => "io?",
@@ -70,6 +71,7 @@ impl MachineEnv for Bus {
             | Event::WriteReg(..)
             | Event::ReadMem(..)
             | Event::WriteMem(..)
+            | Event::ReadInput(..)
             | Event::Barrier(_) => self.ram.event(e),
         }
     }
@@ -273,6 +275,7 @@ fn replay_keeps_trap_events_and_exits_distinct() -> Result<(), String> {
                 | Event::WriteReg(..)
                 | Event::ReadMem(..)
                 | Event::WriteMem(..)
+                | Event::ReadInput(..)
                 | Event::DeviceRead(..)
                 | Event::DeviceWrite(..) => return Err(format!("unexpected event {event:?}")),
             }

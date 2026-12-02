@@ -1,10 +1,11 @@
 //! Persistent subprocess for tools/diff_x86.py. All integers and bytes on the wire are hex.
 //!
-//! Request: budget entry stop RAM-base RFLAGS MXCSR RAX..R15 XMM0..XMM15 code RAM.
+//! Request: budget entry stop flag-probe-PC (0 for none) RAM-base RFLAGS MXCSR
+//!          RAX..R15 XMM0..XMM15 code RAM.
 //! Replies: one line each for L0 and optimized IR, or one BAD line for an invalid request.
-//! Each success carries RIP RFLAGS MXCSR RAX..R15 XMM0..XMM15 RAM and executed PCs.
+//! Success: RIP RFLAGS MXCSR probed-RFLAGS (or "-") RAX..R15 XMM0..XMM15 RAM executed-PCs.
 use arch_common::{Lifter, Window};
-use arch_x86::{AF, CF, LONG, MXCSR, OF, PF, RIP, SF, X86, ZF};
+use arch_x86::{AF, CF, LONG, MXCSR, OF, PF, RIP, SF, UNDEFINED_FLAGS, X86, ZF};
 use ir_core::{
     ast::{Bits, Function, RegId, Width},
     provenance::Address,
@@ -23,10 +24,15 @@ struct Env<'a> {
     code: &'a Ram,
     ram: Ram,
     pcs: Vec<u64>,
+    probed_flags: Option<u64>,
 }
 
 impl MachineEnv for Env<'_> {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        if let Event::ReadInput(UNDEFINED_FLAGS, Width::B16) = event {
+            // Choose one repeatable value for the nonarchitectural part of RFLAGS.
+            return Ok(Some(Bits::from_u64(Width::B16, 0)));
+        }
         if let Event::WriteReg(reg, value) = event {
             let slot = self
                 .ram
@@ -52,6 +58,7 @@ struct Request {
     budget: u64,
     entry: u64,
     stop: u64,
+    flag_probe: Option<u64>,
     code: Ram,
 }
 
@@ -75,6 +82,7 @@ impl Request {
             code: &self.code,
             ram,
             pcs: Vec::new(),
+            probed_flags: None,
         };
         let mut pc = self.entry;
         for step in 0..=self.budget {
@@ -83,6 +91,12 @@ impl Request {
             }
             if step == self.budget {
                 return Err(format!("instruction budget exhausted at {pc:#x}"));
+            }
+            if self.flag_probe == Some(pc) {
+                if env.probed_flags.is_some() {
+                    return Err(format!("flag probe executed more than once at {pc:#x}"));
+                }
+                env.probed_flags = Some(flags(&env));
             }
             let bytes = pc
                 .checked_sub(self.entry)
@@ -149,20 +163,28 @@ fn reg(env: &Env, id: RegId) -> u64 {
     env.ram.regs[&id].low_u64()
 }
 
+fn flags(env: &Env) -> u64 {
+    FLAGS
+        .into_iter()
+        .fold(0, |acc, (id, bit)| acc | (reg(env, id) << bit))
+}
+
 fn reply(out: &mut impl Write, outcome: Result<Env, String>) -> io::Result<()> {
     let env = match outcome {
         Ok(env) => env,
         Err(error) => return writeln!(out, "ERR {}", error.escape_default()),
     };
-    let flags = FLAGS
-        .into_iter()
-        .fold(0, |acc, (id, bit)| acc | (reg(&env, id) << bit));
+    let flags = flags(&env);
     write!(
         out,
         "OK {:016x} {flags:04x} {:08x}",
         reg(&env, RIP),
         reg(&env, MXCSR)
     )?;
+    match env.probed_flags {
+        Some(value) => write!(out, " {value:04x}")?,
+        None => write!(out, " -")?,
+    }
     for id in 0..16 {
         write!(out, " {:016x}", reg(&env, RegId(id)))?;
     }
@@ -202,6 +224,7 @@ fn parse(line: &str) -> Result<(Request, Ram), String> {
     let budget = num()?;
     let entry = num()?;
     let stop = num()?;
+    let flag_probe = num()?;
     let base = num()?;
     let flags = num()?;
     let mxcsr = num()?;
@@ -252,6 +275,7 @@ fn parse(line: &str) -> Result<(Request, Ram), String> {
             budget,
             entry,
             stop,
+            flag_probe: (flag_probe != 0).then_some(flag_probe),
             code,
         },
         ram,

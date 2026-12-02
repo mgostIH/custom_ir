@@ -35,6 +35,38 @@ fn compare(source: &str) -> Result<(Function, Function), String> {
 }
 
 #[test]
+fn retains_unused_input_reads_in_host_event_order() -> Result<(), String> {
+    let (before, after) = compare(
+        "fn @inputs(%a: bv8) -> bv8 {
+        entry:
+            %unused: bv8 = read_input[9, bv8]
+            %x: bv8 = xor %a, %a
+            write_mem[bv8, le, align=1] 0:bv8, %x
+            %input: bv8 = read_input[9, bv8]
+            ret %input
+        }",
+    )?;
+    let effect_positions = [0, 2, 3];
+    let block = &after.blocks[0];
+    assert_eq!(
+        block
+            .insts
+            .iter()
+            .filter(|inst| !inst.op.is_pure())
+            .map(|inst| &inst.op)
+            .collect::<Vec<_>>(),
+        effect_positions.map(|index| &before.blocks[0].insts[index].op),
+    );
+    assert_eq!(
+        block.term,
+        Term::Return(vec![Operand::Value(
+            block.insts.last().ok_or("missing input read")?.results[0].id,
+        )]),
+    );
+    Ok(())
+}
+
+#[test]
 fn cancels_reassociated_xor_and_affine_terms() -> Result<(), String> {
     let (before, after) = compare(
         "fn @cancel(%a: bv13, %b: bv13, %c: bv13) -> (bv13, bv13, bv13) {

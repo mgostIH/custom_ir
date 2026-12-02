@@ -527,6 +527,7 @@ fn evaluation_appends_and_rejects_architectural_ops() {
         Op::WriteReg(RegId(3), width(8)),
         Op::ReadMem(access),
         Op::WriteMem(access),
+        Op::ReadInput(0, width(8)),
         Op::Trap(TrapReason::Arch(0)),
         Op::Barrier(BarrierReason::Arch(0)),
         Op::DeviceRead(0, width(8)),

@@ -191,6 +191,7 @@ fn supported(op: &Op) -> bool {
         | Op::WriteReg(..)
         | Op::ReadMem(_)
         | Op::WriteMem(_)
+        | Op::ReadInput(..)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

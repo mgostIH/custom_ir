@@ -1,4 +1,5 @@
 use arch_gba::{AAPCS, ARM};
+use arch_x86::{LONG, SYSV};
 use ir_analysis::{AccessKind, Analysis, Field, Inferred, Tag, analyze};
 use ir_core::{
     ast::{BlockId, Function, RegId, Width},
@@ -324,5 +325,28 @@ fn projects_latch_and_header_fields_independently_of_block_order() -> Result<(),
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn rebases_sysv_stack_pointer_on_the_call_resume_edge() -> Result<(), String> {
+    let entry = Address {
+        context: LONG,
+        pc: 0x1000,
+    };
+    let caller = parse(
+        "fn @call(%callee_sp: bv64) -> () {
+        entry:
+            write_reg[4, bv64] %callee_sp
+            call 0:bv32, 0x2000:bv64, resume
+        resume:
+            %caller_sp: bv64 = read_reg[4, bv64]
+            %slot: bv8 = read_mem[bv8, le, align=1] %caller_sp
+            ret
+        }",
+    )?;
+    let analysis = analyze(&BTreeMap::from([(entry, caller)]), &SYSV)?;
+    let callee_sp = analysis.signatures[&entry].params[0];
+    assert_eq!(offsets(&analysis.types[callee_sp.0]), [8]);
     Ok(())
 }

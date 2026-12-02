@@ -50,6 +50,7 @@ inductive Event where
   | writeReg (reg width : Nat)
   | readMem (access : Access)
   | writeMem (access : Access)
+  | readInput (id width : Nat)
   | trap (reason : TrapReason)
   | barrier (reason : BarrierReason)
   | deviceRead (device width : Nat)

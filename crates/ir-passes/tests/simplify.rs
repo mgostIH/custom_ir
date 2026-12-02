@@ -338,6 +338,7 @@ impl MachineEnv for Host {
             | Event::WriteReg(..)
             | Event::ReadMem(..)
             | Event::WriteMem(..)
+            | Event::ReadInput(..)
             | Event::Trap(..)
             | Event::Barrier(..)
             | Event::DeviceRead(..)

@@ -1,15 +1,15 @@
 //! Observable register state at instruction boundaries. This contract does not weaken memory
-//! ordering or change access addresses, widths, values, callbacks, or trap/device ordering.
+//! ordering or change access addresses, widths, values, callbacks, or host event ordering.
 use crate::ast::Op;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MemoryContract {
-    /// Ordinary memory neither observes nor changes CPU registers. If it faults, the register
-    /// snapshot at that fault is not part of equivalence; the faulting access itself still is.
+    /// Ordinary memory and input reads neither observe nor change CPU registers. On failure,
+    /// the register snapshot is not part of equivalence; the faulting operation itself still is.
     #[default]
     Normal,
-    /// An ordinary memory fault exposes all registers at the faulting instruction. A successful
-    /// access still cannot change them. Use this when precise architectural exceptions matter.
+    /// An ordinary memory or input fault exposes all registers at the faulting instruction.
+    /// Success still cannot change them. Use this when precise architectural exceptions matter.
     PreciseFaults,
 }
 
@@ -27,7 +27,7 @@ impl MemoryContract {
     /// directly by promotion and symbolic execution, not as opaque host calls.
     pub fn register_effect(self, op: &Op) -> RegisterEffect {
         match op {
-            Op::ReadMem(_) | Op::WriteMem(_) => match self {
+            Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) => match self {
                 Self::Normal => RegisterEffect::Preserve,
                 Self::PreciseFaults => RegisterEffect::Observe,
             },

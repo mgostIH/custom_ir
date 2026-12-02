@@ -16,8 +16,8 @@ use crate::verify::verify;
 /// widths, agree on the widths of shared registers, and be verified and acyclic.
 /// A call suspends at its target and resumes with registers supplied by the host.
 ///
-/// Default: ordinary memory is ordered but does not inspect or change registers. For a
-/// comparison that must preserve register snapshots on memory faults use `PreciseFaults`.
+/// Default: ordinary memory and input reads are ordered but do not inspect or change registers.
+/// Use `PreciseFaults` to compare register snapshots at their faults.
 pub fn equivalence(left: &Function, right: &Function) -> Result<String, String> {
     equivalence_with_contract(left, right, MemoryContract::Normal)
 }
@@ -73,7 +73,7 @@ pub fn equivalence_with_contract(
                     events += 1;
                     read_widths.insert(access.width);
                 }
-                Op::DeviceRead(_, width) => {
+                Op::ReadInput(_, width) | Op::DeviceRead(_, width) => {
                     events += 1;
                     read_widths.insert(width);
                 }
@@ -285,6 +285,7 @@ impl Values<'_> {
 enum Tag<'a> {
     ReadMem(Access),
     WriteMem(Access),
+    ReadInput(u32, Width),
     DeviceRead(u32, Width),
     DeviceWrite(u32, Width),
     Trap(TrapReason),
@@ -455,6 +456,7 @@ fn lower<'f>(
                     }
                     Op::ReadMem(access) => Tag::ReadMem(access),
                     Op::WriteMem(access) => Tag::WriteMem(access),
+                    Op::ReadInput(id, width) => Tag::ReadInput(id, width),
                     Op::DeviceRead(id, width) => Tag::DeviceRead(id, width),
                     Op::DeviceWrite(id, width) => Tag::DeviceWrite(id, width),
                     Op::Trap(reason) => Tag::Trap(reason),
@@ -707,6 +709,7 @@ fn pure(smt: &mut Smt, values: &Values<'_>, inst: &Inst, args: &mut [Value]) {
         | Op::WriteReg(..)
         | Op::ReadMem(_)
         | Op::WriteMem(_)
+        | Op::ReadInput(..)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

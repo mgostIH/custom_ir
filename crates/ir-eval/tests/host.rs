@@ -1,5 +1,5 @@
 use ir_core::ast::*;
-use ir_eval::{Event, Executable, MachineEnv, memory::Ram};
+use ir_eval::{Event, Executable, MachineEnv, execute_op, memory::Ram};
 
 #[test]
 fn wide_big_endian_load_and_store_are_inverse() -> Result<(), String> {
@@ -69,4 +69,34 @@ fn wrong_width_device_read_cannot_replay_or_reach_a_store() -> Result<(), String
     assert!(m.step(&mut env).is_err());
     assert_eq!(env.0, 1);
     Ok(())
+}
+
+#[test]
+fn input_reads_require_a_configured_host_and_a_result_of_the_requested_width() {
+    let op = Op::ReadInput(3, Width::B32);
+    let mut out = vec![];
+    let mut ram = Ram::default();
+    assert_eq!(
+        execute_op(&op, &[], &mut out, &mut ram),
+        Err("unconfigured input 3".into())
+    );
+    assert_eq!(
+        ram.event(Event::DeviceRead(3, Width::B32)),
+        Err("unmapped device 3".into())
+    );
+
+    struct BadInput(Option<Bits>);
+    impl MachineEnv for BadInput {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            assert_eq!(event, Event::ReadInput(3, Width::B32));
+            Ok(self.0.take())
+        }
+    }
+    for bad_reply in [None, Some(Bits::from_u64(Width::B1, 1))] {
+        assert_eq!(
+            execute_op(&op, &[], &mut out, &mut BadInput(bad_reply)),
+            Err("host supplied wrong result for architectural event".into())
+        );
+    }
+    assert!(out.is_empty());
 }
