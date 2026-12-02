@@ -1,0 +1,844 @@
+//! May-effects over verified L1. Regions describe addresses touched by observed operations,
+//! not must-effects, object bounds, or alias classes. Type sketches are not used as proofs.
+use crate::{Analysis, module::components::callee_first, value::ValueAnalysis};
+use arch_common::Abi;
+use ir_core::{
+    ast::*,
+    memory::{MemoryContract, RegisterEffect},
+    provenance::{Address, Site},
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RegionBase {
+    Global(u64),
+    /// Value of an ABI argument register at function entry.
+    Register(RegId),
+    /// Index in the function's explicit SSA parameters (not an ABI register).
+    Parameter(usize),
+    /// Value of the ABI stack pointer at function entry.
+    Stack,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Stride {
+    pub step: i64,
+    /// Inclusive index bounds, if known. This is not a loop trip count.
+    pub index_bounds: Option<(u64, u64)>,
+}
+
+/// The access starts at `base + offset + step * index` modulo `address_width`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MemoryRegion {
+    pub base: RegionBase,
+    pub offset: i64,
+    pub address_width: Width,
+    pub width: Width,
+    pub stride: Option<Stride>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    /// Explicit reads that may observe the entry value, including through known calls.
+    pub register_inputs: BTreeSet<RegId>,
+    /// Explicit may-writes, including non-ABI-result registers and writes before traps.
+    pub register_outputs: BTreeSet<RegId>,
+    pub memory_reads: BTreeSet<MemoryRegion>,
+    pub memory_writes: BTreeSet<MemoryRegion>,
+    /// Statically identified destinations, including destinations outside the module.
+    pub direct_callees: BTreeSet<Address>,
+    /// All statically identified destinations reachable through calls, including direct ones.
+    pub transitive_callees: BTreeSet<Address>,
+    pub unresolved_indirect: bool,
+    pub device_read: bool,
+    pub device_write: bool,
+    pub trap: bool,
+    pub barrier: bool,
+    pub read_input: bool,
+    /// A reachable call has no body in this module or no proven target. Its other
+    /// effects are unknown, even when a flag or register is not reported above.
+    pub unknown_call: bool,
+    /// There may be memory reads in addition to the reported regions.
+    pub unknown_memory_read: bool,
+    /// There may be memory writes in addition to the reported regions.
+    pub unknown_memory_write: bool,
+}
+
+const MAX_WORK: usize = 2_000_000;
+// A recursive call with a nonzero argument displacement can generate an entire address
+// space. Keep the local observations and only this many additional regions per direction.
+const PROPAGATED_REGIONS: usize = 128;
+
+struct Budget(usize);
+
+impl Budget {
+    fn spend(&mut self, work: usize) -> Result<(), String> {
+        self.0 = self
+            .0
+            .checked_sub(work)
+            .ok_or("effect summary work budget exceeded")?;
+        Ok(())
+    }
+}
+
+struct Work {
+    pending: VecDeque<usize>,
+    queued: Vec<bool>,
+}
+
+impl Work {
+    fn new(size: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            queued: vec![false; size],
+        }
+    }
+
+    fn push(&mut self, id: usize) {
+        if !std::mem::replace(&mut self.queued[id], true) {
+            self.pending.push_back(id);
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let id = self.pending.pop_front()?;
+        self.queued[id] = false;
+        Some(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Location {
+    base: RegionBase,
+    offset: i64,
+    width: Width,
+}
+
+impl Location {
+    fn new(base: RegionBase, width: Width) -> Self {
+        Self {
+            base,
+            offset: 0,
+            width,
+        }
+    }
+
+    fn constant(self) -> Option<u64> {
+        if let RegionBase::Global(address) = self.base {
+            Some(address)
+        } else {
+            None
+        }
+    }
+
+    fn shift(self, amount: i64) -> Self {
+        let extension = 64 - self.width.bits();
+        if let RegionBase::Global(address) = self.base {
+            let address = address.wrapping_add(amount as u64) & (u64::MAX >> extension);
+            Self::new(RegionBase::Global(address), self.width)
+        } else {
+            let offset = (self.offset.wrapping_add(amount) << extension) >> extension;
+            Self { offset, ..self }
+        }
+    }
+
+    fn region(self, width: Width, stride: Option<Stride>) -> MemoryRegion {
+        MemoryRegion {
+            base: self.base,
+            offset: self.offset,
+            address_width: self.width,
+            width,
+            stride,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    regs: HashMap<RegId, Location>,
+    // Registers definitely overwritten locally before this point. Calls preserve this
+    // property, but a callee's *may*-writes cannot establish it.
+    overwritten: BTreeSet<RegId>,
+}
+
+impl State {
+    fn copy_from(&mut self, other: &Self) {
+        self.regs.clone_from(&other.regs);
+        self.overwritten.clone_from(&other.overwritten);
+    }
+
+    fn apply(&mut self, inst: &Inst, values: &Values) {
+        if let Op::WriteReg(reg, _) = inst.op {
+            self.overwritten.insert(reg);
+            if let Some(loc) = operand(values, &inst.args[0]) {
+                self.regs.insert(reg, loc);
+            } else {
+                self.regs.remove(&reg);
+            }
+        } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+            self.regs.clear();
+        }
+    }
+
+    fn after_call(&mut self, abi: &Abi<'_>) {
+        // Use the same caller-clobber and stack-return convention as frame recovery.
+        self.regs
+            .retain(|reg, _| *reg == abi.stack_pointer || abi.callee_saved.contains(reg));
+        if abi.call_return_stack_adjust != 0
+            && let Some(sp) = self.regs.get_mut(&abi.stack_pointer)
+        {
+            if sp.width == abi.pointer_width {
+                *sp = sp.shift(i64::from(abi.call_return_stack_adjust));
+            } else {
+                self.regs.remove(&abi.stack_pointer);
+            }
+        }
+    }
+}
+
+struct Entry {
+    state: State,
+    params: Vec<Option<Location>>,
+}
+
+impl Entry {
+    fn merge(&mut self, state: &State, params: impl Iterator<Item = Option<Location>>) -> bool {
+        // A location is a proof only if all incoming values agree. Do not recover
+        // it from an arbitrary reaching definition or a reversed type-sketch edge.
+        let old = (self.state.regs.len(), self.state.overwritten.len());
+        self.state
+            .regs
+            .retain(|reg, loc| state.regs.get(reg) == Some(loc));
+        self.state
+            .overwritten
+            .retain(|reg| state.overwritten.contains(reg));
+        let mut changed = old != (self.state.regs.len(), self.state.overwritten.len());
+        for (prior, next) in self.params.iter_mut().zip(params) {
+            if prior.is_some() && *prior != next {
+                *prior = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Default)]
+struct Definition {
+    block: Option<usize>,
+    exact_constant: Option<Location>,
+    current: Option<Location>,
+    users: Vec<usize>,
+}
+
+type Values = HashMap<ValueId, Definition>;
+
+fn literal(bits: &Bits) -> Option<Location> {
+    (bits.width().bits() <= 64)
+        .then(|| Location::new(RegionBase::Global(bits.low_u64()), bits.width()))
+}
+
+fn operand(values: &Values, arg: &Operand) -> Option<Location> {
+    match arg {
+        Operand::Imm(bits) => literal(bits),
+        Operand::Value(id) => values.get(id)?.current,
+    }
+}
+
+fn singleton(value: crate::value::AbsVal) -> Option<Location> {
+    let (lo, hi) = value.unsigned()?;
+    (lo == hi).then(|| Location::new(RegionBase::Global(lo), value.width()))
+}
+
+fn at_block(ranges: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<Location> {
+    singleton(ranges.operand(block, arg)?)
+}
+
+fn result(inst: &Inst, width: Width, values: &Values, state: &State) -> Option<Location> {
+    if width.bits() > 64 {
+        return None;
+    }
+    let arg = |i: usize| operand(values, &inst.args[i]);
+    if let Op::Const(bits) = &inst.op {
+        literal(bits)
+    } else if let Op::ReadReg(reg, _) = inst.op {
+        state
+            .regs
+            .get(&reg)
+            .copied()
+            .filter(|loc| loc.width == width)
+    } else if matches!(
+        inst.op,
+        Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb
+    ) {
+        let (lhs, rhs) = (arg(0)?, arg(1)?);
+        let carry = if matches!(inst.op, Op::Adc | Op::Sbb) {
+            arg(2)?.constant()? as i64
+        } else {
+            0
+        };
+        let subtract = matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb);
+        if let Some(delta) = rhs.constant() {
+            let amount = (delta as i64).wrapping_add(carry);
+            Some(lhs.shift(if subtract {
+                amount.wrapping_neg()
+            } else {
+                amount
+            }))
+        } else if !subtract {
+            Some(rhs.shift((lhs.constant()? as i64).wrapping_add(carry)))
+        } else {
+            None
+        }
+    } else if inst.op == Op::Select {
+        if let Some(cond) = arg(0).and_then(Location::constant) {
+            arg(if cond == 0 { 2 } else { 1 })
+        } else {
+            let (yes, no) = (arg(1)?, arg(2)?);
+            (yes == no).then_some(yes)
+        }
+    } else if matches!(
+        inst.op,
+        Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Extract { lo: 0, .. }
+    ) {
+        arg(0).filter(|loc| loc.width == width)
+    } else {
+        None
+    }
+}
+
+fn define(values: &mut Values, id: ValueId, loc: Option<Location>, work: &mut Work) {
+    let def = values.get_mut(&id).expect("verified SSA definition");
+    let next = def.exact_constant.or(loc);
+    if def.current != next {
+        def.current = next;
+        for &user in &def.users {
+            work.push(user);
+        }
+    }
+}
+
+// Track directional value origins across actual SSA and register versions. The value
+// analysis supplies numeric constants; other facts are exact single-base displacements.
+fn origins(
+    key: Address,
+    f: &Function,
+    analysis: &Analysis,
+    ranges: &ValueAnalysis,
+    abi: &Abi<'_>,
+    budget: &mut Budget,
+) -> Result<(Values, Vec<Option<Entry>>), String> {
+    let mut values = Values::new();
+    for (index, p) in f.params.iter().enumerate() {
+        values.insert(
+            p.id,
+            Definition {
+                current: (p.width.bits() <= 64)
+                    .then(|| Location::new(RegionBase::Parameter(index), p.width)),
+                ..Definition::default()
+            },
+        );
+    }
+    for (block, body) in f.blocks.iter().enumerate() {
+        for p in body
+            .params
+            .iter()
+            .chain(body.insts.iter().flat_map(|i| &i.results))
+        {
+            let constant = analysis
+                .values
+                .get(&(key, p.id))
+                .and_then(|n| analysis.facts.get(n))
+                .and_then(|&v| singleton(v));
+            values.insert(
+                p.id,
+                Definition {
+                    block: Some(block),
+                    exact_constant: constant,
+                    current: constant,
+                    users: Vec::new(),
+                },
+            );
+        }
+        budget.spend(1 + body.insts.len())?;
+    }
+    for (block, body) in f.blocks.iter().enumerate() {
+        // Uses in the same block are recomputed by the current visit. A dominating
+        // definition may also change the facts in blocks reached through other edges.
+        let mut watch = |arg: &Operand| {
+            if let Operand::Value(id) = arg
+                && let Some(def) = values.get_mut(id)
+                && def.block.is_some_and(|definition| definition != block)
+                && def.users.last() != Some(&block)
+            {
+                def.users.push(block);
+            }
+        };
+        body.insts.iter().flat_map(|i| &i.args).for_each(&mut watch);
+        body.term.visit_operands(watch);
+    }
+
+    let mut work = Work::new(f.blocks.len());
+    work.push(0);
+    let mut entries: Vec<Option<Entry>> = f.blocks.iter().map(|_| None).collect();
+    let width = abi.pointer_width;
+    let mut state = State::default();
+    state.regs.extend(
+        abi.args
+            .iter()
+            .map(|&r| (r, Location::new(RegionBase::Register(r), width))),
+    );
+    state
+        .regs
+        .insert(abi.stack_pointer, Location::new(RegionBase::Stack, width));
+    entries[0] = Some(Entry {
+        state,
+        params: Vec::new(),
+    });
+    let mut state = State::default();
+    while let Some(block) = work.pop() {
+        let Some(entry) = &entries[block] else {
+            continue;
+        };
+        let body = &f.blocks[block];
+        budget
+            .spend(1 + entry.state.regs.len() + entry.state.overwritten.len() + body.insts.len())?;
+        state.copy_from(&entry.state);
+        for (p, &loc) in body.params.iter().zip(&entry.params) {
+            define(&mut values, p.id, loc, &mut work);
+        }
+        for inst in &body.insts {
+            if let Some(p) = inst.results.first() {
+                let loc = result(inst, p.width, &values, &state);
+                define(&mut values, p.id, loc, &mut work);
+            }
+            state.apply(inst, &values);
+        }
+        if matches!(body.term, Term::Call { .. }) {
+            state.after_call(abi);
+        }
+        let taken = if let Term::BranchIf { cond, .. } = &body.term {
+            at_block(ranges, BlockId(block as u32), cond)
+                .and_then(Location::constant)
+                .map(|bit| usize::from(bit == 0))
+        } else {
+            None
+        };
+        for (which, edge) in body.term.edges().enumerate() {
+            let dest = edge.block.0 as usize;
+            if !ranges.reachable(edge.block) || taken.is_some_and(|taken| which != taken) {
+                continue;
+            }
+            budget.spend(1 + state.regs.len() + state.overwritten.len() + edge.args.len())?;
+            let params = edge.args.iter().map(|arg| operand(&values, arg));
+            let changed = if let Some(next) = &mut entries[dest] {
+                next.merge(&state, params)
+            } else {
+                let mut next = Entry {
+                    state: State::default(),
+                    params: params.collect(),
+                };
+                next.state.copy_from(&state);
+                entries[dest] = Some(next);
+                true
+            };
+            if changed {
+                work.push(dest);
+            }
+        }
+    }
+    Ok((values, entries))
+}
+
+struct Call {
+    callee: usize,
+    state: State,
+}
+
+impl Call {
+    fn rebase(&self, effect: MemoryRegion, stack: RegId) -> Option<MemoryRegion> {
+        let reg = match effect.base {
+            RegionBase::Global(_) => return Some(effect),
+            RegionBase::Stack => stack,
+            RegionBase::Register(reg) => reg,
+            // A Term::Call carries a destination and continuation, not SSA arguments.
+            RegionBase::Parameter(_) => return None,
+        };
+        let loc = *self.state.regs.get(&reg)?;
+        (loc.width == effect.address_width)
+            .then(|| loc.shift(effect.offset).region(effect.width, effect.stride))
+    }
+}
+
+fn local(
+    key: Address,
+    f: &Function,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    indices: &BTreeMap<Address, usize>,
+    budget: &mut Budget,
+) -> Result<(Effects, Vec<Call>), String> {
+    let ranges = analysis
+        .ranges
+        .get(&key)
+        .ok_or("missing value analysis for effect summary")?;
+    let frame = analysis
+        .frames
+        .get(&key)
+        .ok_or("missing frame analysis for effect summary")?;
+    let (values, entries) = origins(key, f, analysis, ranges, abi, budget)?;
+    let stack: BTreeMap<_, _> = frame
+        .slots
+        .values()
+        .flat_map(|slot| {
+            slot.reads
+                .iter()
+                .chain(&slot.writes)
+                .map(|&site| (site, slot.offset))
+        })
+        .collect();
+    let stride_sites = analysis
+        .strided
+        .range((key, Site::Inst(BlockId(0), 0))..=(key, Site::Term(BlockId(u32::MAX))));
+    let bases: BTreeSet<_> = stride_sites
+        .filter(|(_, a)| a.constant_base.is_none())
+        .map(|(_, a)| a.base)
+        .collect();
+    let by_node: HashMap<_, _> = if bases.is_empty() {
+        HashMap::new()
+    } else {
+        analysis
+            .values
+            .range((key, ValueId(0))..=(key, ValueId(u32::MAX)))
+            .filter(|&(_, node)| bases.contains(node))
+            .filter_map(|(&(_, id), &node)| Some((node, values.get(&id)?.current?)))
+            .collect()
+    };
+    let mut effects = Effects::default();
+    let mut calls = Vec::new();
+    for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
+        let Some(Entry { mut state, .. }) = entry else {
+            continue;
+        };
+        let block = BlockId(n as u32);
+        for (i, inst) in body.insts.iter().enumerate() {
+            match inst.op {
+                Op::ReadReg(reg, _) => {
+                    if !state.overwritten.contains(&reg) {
+                        effects.register_inputs.insert(reg);
+                    }
+                }
+                Op::WriteReg(reg, _) => {
+                    effects.register_outputs.insert(reg);
+                }
+                Op::ReadMem(access) | Op::WriteMem(access) => {
+                    let arg = &inst.args[0];
+                    let site = Site::Inst(block, i);
+                    let input = ranges
+                        .operand(block, arg)
+                        .ok_or("missing operand in effect value analysis")?;
+                    let addr = singleton(input)
+                        .or_else(|| operand(&values, arg))
+                        .or_else(|| {
+                            let offset = *stack.get(&site)?;
+                            (input.width() == abi.pointer_width).then(|| {
+                                Location::new(RegionBase::Stack, input.width()).shift(offset)
+                            })
+                        });
+                    let region = addr.map(|loc| loc.region(access.width, None)).or_else(|| {
+                        let a = analysis.strided.get(&(key, site))?;
+                        let base = if let Some(pc) = a.constant_base {
+                            Location::new(RegionBase::Global(pc), input.width())
+                        } else {
+                            *by_node.get(&a.base)?
+                        };
+                        (base.width == input.width()).then(|| {
+                            base.shift(a.offset).region(
+                                access.width,
+                                Some(Stride {
+                                    step: a.stride,
+                                    index_bounds: a.count_bound,
+                                }),
+                            )
+                        })
+                    });
+                    if matches!(inst.op, Op::ReadMem(_)) {
+                        insert_region(
+                            &mut effects.memory_reads,
+                            &mut effects.unknown_memory_read,
+                            region,
+                            usize::MAX,
+                        );
+                    } else {
+                        insert_region(
+                            &mut effects.memory_writes,
+                            &mut effects.unknown_memory_write,
+                            region,
+                            usize::MAX,
+                        );
+                    }
+                }
+                Op::ReadInput(..) => effects.read_input = true,
+                Op::Trap(_) => effects.trap = true,
+                Op::Barrier(_) => effects.barrier = true,
+                Op::DeviceRead(..) => effects.device_read = true,
+                Op::DeviceWrite(..) => effects.device_write = true,
+                Op::Const(_)
+                | Op::Unary(_)
+                | Op::Binary(_)
+                | Op::Adc
+                | Op::Sbb
+                | Op::Select
+                | Op::Extract { .. }
+                | Op::Concat
+                | Op::ZExt(_)
+                | Op::SExt(_)
+                | Op::Trunc(_)
+                | Op::LaneMap { .. }
+                | Op::ByteSelect
+                | Op::Fp(_) => {}
+            }
+            state.apply(inst, &values);
+        }
+        let constant = |arg| {
+            at_block(ranges, block, arg)
+                .or_else(|| operand(&values, arg))
+                .and_then(Location::constant)
+        };
+        let destination = |context, target| {
+            Some(Address {
+                context: ContextId(constant(context)? as u32),
+                pc: constant(target)?,
+            })
+        };
+        match &body.term {
+            Term::Call {
+                context, target, ..
+            } => {
+                let target = destination(context, target);
+                if let Some(target) = target {
+                    effects.direct_callees.insert(target);
+                }
+                if let Some(&callee) = target.as_ref().and_then(|target| indices.get(target)) {
+                    state
+                        .regs
+                        .retain(|reg, _| *reg == abi.stack_pointer || abi.args.contains(reg));
+                    calls.push(Call { callee, state });
+                } else {
+                    effects.unknown_call = true;
+                    effects.unknown_memory_read = true;
+                    effects.unknown_memory_write = true;
+                }
+            }
+            Term::IndirectJump { context, target } => {
+                effects.unresolved_indirect |= destination(context, target).is_none();
+            }
+            Term::TrapExit(_) => effects.trap = true,
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
+        }
+    }
+    effects.transitive_callees.extend(&effects.direct_callees);
+    Ok((effects, calls))
+}
+
+fn insert_region(
+    regions: &mut BTreeSet<MemoryRegion>,
+    unknown: &mut bool,
+    region: Option<MemoryRegion>,
+    limit: usize,
+) -> bool {
+    if let Some(region) = region {
+        if regions.len() < limit {
+            return regions.insert(region);
+        }
+        if regions.contains(&region) {
+            return false;
+        }
+    }
+    !std::mem::replace(unknown, true)
+}
+
+fn add_flag(current: &mut bool, incoming: bool) -> bool {
+    incoming && !std::mem::replace(current, true)
+}
+
+fn transfer(
+    into: &mut Effects,
+    from: &Effects,
+    call: &Call,
+    stack: RegId,
+    limits: (usize, usize),
+    budget: &mut Budget,
+) -> Result<bool, String> {
+    budget.spend(
+        1 + from.register_inputs.len()
+            + from.register_outputs.len()
+            + from.transitive_callees.len()
+            + from.memory_reads.len()
+            + from.memory_writes.len(),
+    )?;
+    let before = (
+        into.register_inputs.len(),
+        into.register_outputs.len(),
+        into.transitive_callees.len(),
+    );
+    into.register_inputs.extend(
+        from.register_inputs
+            .iter()
+            .filter(|&r| !call.state.overwritten.contains(r)),
+    );
+    into.register_outputs.extend(&from.register_outputs);
+    into.transitive_callees.extend(&from.transitive_callees);
+    let mut changed = before
+        != (
+            into.register_inputs.len(),
+            into.register_outputs.len(),
+            into.transitive_callees.len(),
+        );
+    changed |= add_flag(&mut into.unresolved_indirect, from.unresolved_indirect);
+    changed |= add_flag(&mut into.device_read, from.device_read);
+    changed |= add_flag(&mut into.device_write, from.device_write);
+    changed |= add_flag(&mut into.trap, from.trap);
+    changed |= add_flag(&mut into.barrier, from.barrier);
+    changed |= add_flag(&mut into.read_input, from.read_input);
+    changed |= add_flag(&mut into.unknown_call, from.unknown_call);
+    changed |= add_flag(&mut into.unknown_memory_read, from.unknown_memory_read);
+    changed |= add_flag(&mut into.unknown_memory_write, from.unknown_memory_write);
+    for &read in &from.memory_reads {
+        changed |= insert_region(
+            &mut into.memory_reads,
+            &mut into.unknown_memory_read,
+            call.rebase(read, stack),
+            limits.0,
+        );
+    }
+    for &write in &from.memory_writes {
+        changed |= insert_region(
+            &mut into.memory_writes,
+            &mut into.unknown_memory_write,
+            call.rebase(write, stack),
+            limits.1,
+        );
+    }
+    Ok(changed)
+}
+
+fn transfer_self(
+    into: &mut Effects,
+    call: &Call,
+    stack: RegId,
+    limits: (usize, usize),
+    scratch: &mut Vec<Option<MemoryRegion>>,
+    budget: &mut Budget,
+) -> Result<bool, String> {
+    // All non-memory information from a self-edge is already included. Stage only
+    // the rebased regions so a single edge observes the previous iteration's set.
+    let mut changed = false;
+    for (regions, unknown, limit) in [
+        (
+            &mut into.memory_reads,
+            &mut into.unknown_memory_read,
+            limits.0,
+        ),
+        (
+            &mut into.memory_writes,
+            &mut into.unknown_memory_write,
+            limits.1,
+        ),
+    ] {
+        budget.spend(1 + regions.len())?;
+        scratch.extend(regions.iter().map(|&region| call.rebase(region, stack)));
+        for region in scratch.drain(..) {
+            changed |= insert_region(regions, unknown, region, limit);
+        }
+    }
+    Ok(changed)
+}
+
+/// Summarize the exact verified functions and ABI used for `analysis`. Unmodeled
+/// addresses, missing callees, and widened regions are explicitly unknown.
+/// Register values across calls follow the ABI's callee-saved and stack-return conventions.
+pub fn summarize(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    if abi.pointer_width.bits() > 64 {
+        return Err("effect summary pointer width exceeds 64 bits".into());
+    }
+    let indices: BTreeMap<_, _> = functions.keys().copied().zip(0..).collect();
+    let mut budget = Budget(MAX_WORK);
+    let mut effects = Vec::with_capacity(functions.len());
+    let mut calls = Vec::with_capacity(functions.len());
+    for (&key, f) in functions {
+        ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
+        let (summary, sites) = local(key, f, analysis, abi, &indices, &mut budget)?;
+        effects.push(summary);
+        calls.push(sites);
+    }
+    let limits: Vec<_> = effects
+        .iter()
+        .map(|e| {
+            (
+                e.memory_reads.len() + PROPAGATED_REGIONS,
+                e.memory_writes.len() + PROPAGATED_REGIONS,
+            )
+        })
+        .collect();
+    let edges: Vec<Vec<_>> = calls
+        .iter()
+        .map(|sites| sites.iter().map(|site| site.callee).collect())
+        .collect();
+    let components = callee_first(&edges);
+    let mut component = vec![0; effects.len()];
+    for (id, members) in components.iter().enumerate() {
+        for &member in members {
+            component[member] = id;
+        }
+    }
+    let mut callers = vec![Vec::new(); effects.len()];
+    for (caller, callees) in edges.into_iter().enumerate() {
+        for callee in callees {
+            if component[caller] == component[callee] {
+                callers[callee].push(caller);
+            }
+        }
+    }
+    let mut work = Work::new(effects.len());
+    let mut scratch = Vec::new();
+    for members in components {
+        for caller in members {
+            work.push(caller);
+        }
+        while let Some(caller) = work.pop() {
+            let mut changed = false;
+            for call in &calls[caller] {
+                if let Ok([into, from]) = effects.get_disjoint_mut([caller, call.callee]) {
+                    changed |= transfer(
+                        into,
+                        from,
+                        call,
+                        abi.stack_pointer,
+                        limits[caller],
+                        &mut budget,
+                    )?;
+                } else {
+                    changed |= transfer_self(
+                        &mut effects[caller],
+                        call,
+                        abi.stack_pointer,
+                        limits[caller],
+                        &mut scratch,
+                        &mut budget,
+                    )?;
+                }
+            }
+            if changed {
+                for &parent in &callers[caller] {
+                    work.push(parent);
+                }
+            }
+        }
+    }
+    Ok(functions.keys().copied().zip(effects).collect())
+}

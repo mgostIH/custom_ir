@@ -1,7 +1,7 @@
 //! Sparse abstract values at block terminators of a verified SSA CFG.
 mod domain;
 
-use domain::transfer_into;
+pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
 use ir_core::{ast::*, verify::verify};
 use std::{
@@ -52,6 +52,11 @@ pub struct ValueAnalysis {
 }
 
 impl ValueAnalysis {
+    /// False for an unknown block or a block proven unreachable.
+    pub fn reachable(&self, block: BlockId) -> bool {
+        self.exits.get(block.0 as usize).is_some_and(Option::is_some)
+    }
+
     /// Abstract value at the block terminator. Unreachable blocks and operands that
     /// are not in scope have no value; unconstrained in-scope operands yield top.
     pub fn operand(&self, block: BlockId, arg: &Operand) -> Option<AbsVal> {

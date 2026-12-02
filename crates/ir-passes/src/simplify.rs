@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use ir_core::ast::*;
 use ir_eval::pure::eval_pure;
+use super::readonly::BlockOrigin;
 
 /// Simplify a verified function in place without moving or discarding live architectural events.
 pub fn simplify(f: &mut Function) -> Result<(), String> {
@@ -12,7 +13,16 @@ pub fn simplify(f: &mut Function) -> Result<(), String> {
 pub(super) fn simplify_with_reads(
     f: &mut Function,
     read: impl Fn(u64, Access) -> Option<Bits>,
+    substituted: impl FnMut(ValueId),
+) -> Result<(), String> {
+    simplify_tracked(f, read, substituted, None)
+}
+
+pub(super) fn simplify_tracked(
+    f: &mut Function,
+    read: impl Fn(u64, Access) -> Option<Bits>,
     mut substituted: impl FnMut(ValueId),
+    mut origins: Option<&mut Vec<BlockOrigin>>,
 ) -> Result<(), String> {
     loop {
         let cfg = Cfg::new(f);
@@ -26,14 +36,14 @@ pub(super) fn simplify_with_reads(
             for i in reachable.order {
                 keep[i] = true;
             }
-            compact_blocks(f, &keep);
+            compact_blocks(f, &keep, origins.as_deref_mut());
             continue;
         }
         if !changed_tests {
             normalize_addresses(f, &cfg);
         }
         if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests {
-            let merged = merge_jumps(f, &cfg);
+            let merged = merge_jumps(f, &cfg, origins.as_deref_mut());
             sink_trap_only(f, &cfg, &defs, merged);
             return Ok(());
         }
@@ -1025,7 +1035,7 @@ fn sink_trap_only(f: &mut Function, cfg: &Cfg, defs: &Defs, merged: bool) {
     }
 }
 
-fn merge_jumps(f: &mut Function, cfg: &Cfg) -> bool {
+fn merge_jumps(f: &mut Function, cfg: &Cfg, mut origins: Option<&mut Vec<BlockOrigin>>) -> bool {
     let mut keep = vec![true; f.blocks.len()];
     let mut changed = false;
     for &from in &cfg.order {
@@ -1049,17 +1059,22 @@ fn merge_jumps(f: &mut Function, cfg: &Cfg) -> bool {
             let term =
                 std::mem::replace(&mut f.blocks[to].term, Term::TrapExit(TrapReason::Arch(0)));
             f.blocks[from].term = term;
+            if let Some(origins) = origins.as_deref_mut() {
+                let tail = std::mem::take(&mut origins[to].events);
+                origins[from].events.extend(tail);
+                origins[from].term = origins[to].term;
+            }
             keep[to] = false;
             changed = true;
         }
     }
     if changed {
-        compact_blocks(f, &keep);
+        compact_blocks(f, &keep, origins);
     }
     changed
 }
 
-fn compact_blocks(f: &mut Function, keep: &[bool]) {
+fn compact_blocks(f: &mut Function, keep: &[bool], origins: Option<&mut Vec<BlockOrigin>>) {
     let mut next = 0;
     let remap: Vec<_> = keep
         .iter()
@@ -1069,6 +1084,10 @@ fn compact_blocks(f: &mut Function, keep: &[bool]) {
             id
         })
         .collect();
+    if let Some(origins) = origins {
+        let mut masks = keep.iter().copied();
+        origins.retain(|_| masks.next().expect("one liveness bit per origin"));
+    }
     let mut keep = keep.iter();
     f.blocks.retain_mut(|b| {
         let live = *keep.next().expect("one liveness bit per block");

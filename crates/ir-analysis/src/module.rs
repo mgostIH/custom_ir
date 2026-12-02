@@ -9,7 +9,7 @@ use arch_common::Abi;
 use ir_core::{ast::Function, provenance::Address, verify::verify};
 use std::collections::BTreeMap;
 
-mod components;
+pub(crate) mod components;
 mod summary;
 
 fn rebase(n: Node, offset: usize) -> Node {

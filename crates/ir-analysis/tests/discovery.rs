@@ -1,0 +1,230 @@
+use std::collections::BTreeSet;
+
+use arch_common::{Lifted, Lifter, Window};
+use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
+use ir_analysis::discover::{DiagnosticKind, Discovery, IndirectRequest, IndirectTargets, Limits, discover};
+use ir_core::{ast::{BlockId, ContextId, Op, Term}, provenance::{Address, Site}, verify::verify};
+
+fn at(context: ContextId, pc: u64) -> Address {
+    Address { context, pc }
+}
+
+fn source(result: &Discovery, entry: Address, site: Site) -> Option<Address> {
+    result.provenance[&entry].get(&site)?.last().map(|instruction| instruction.address)
+}
+
+fn exit_at(result: &Discovery, entry: Address, address: Address, test: impl Fn(&Term) -> bool) -> bool {
+    result.functions[&entry].blocks.iter().enumerate().any(|(i, b)| {
+        test(&b.term) && source(result, entry, Site::Term(BlockId(i as u32))) == Some(address)
+    })
+}
+
+const ARM_BASE: u64 = 0x0800_0000;
+
+#[test]
+fn arm_call_and_readonly_pool_resolve_without_linear_sweeping() -> Result<(), String> {
+    let entry = at(ARM, ARM_BASE);
+    let callee = at(ARM, ARM_BASE + 0x20);
+    let jump_target = at(ARM, ARM_BASE + 0x18);
+    let literal = ((ARM_BASE + 0x18) as u32).to_le_bytes();
+    let readonly = [(ARM_BASE + 0x10, literal.as_slice())];
+    let mut decoded = BTreeSet::new();
+    let result = discover(&[entry], &AAPCS, &readonly, Limits::default(), |address| {
+        assert!(decoded.insert(address), "repeated decode of {address:?}");
+        let word: u32 = match address.pc - ARM_BASE {
+            0 => 0xeb00_0006,    // bl +0x20
+            4 => 0xe59f_3004,    // ldr r3, [pc, #4] -> literal at +0x10
+            8 => 0xe12f_ff13,    // bx r3
+            0x18 | 0x20 => 0xe12f_ff1e, // bx lr
+            _ => panic!("discovery tried to decode data or return fallthrough at {address:?}"),
+        };
+        Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
+    }, None)?;
+    assert_eq!(decoded, BTreeSet::from([entry, at(ARM, ARM_BASE + 4), at(ARM, ARM_BASE + 8), jump_target, callee]));
+    assert_eq!(result.functions.keys().copied().collect::<Vec<_>>(), [entry, callee]);
+    let function = &result.functions[&entry];
+    verify(function)?;
+    assert!(exit_at(&result, entry, entry, |term| matches!(term, Term::Call { .. })));
+    assert!(exit_at(&result, entry, jump_target, |term| matches!(term, Term::IndirectJump { .. })));
+    assert!(function.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().enumerate().any(|(i, inst)| {
+        matches!(inst.op, Op::ReadMem(_)) && source(&result, entry, Site::Inst(BlockId(b as u32), i)) == Some(at(ARM, ARM_BASE + 4))
+    })));
+    Ok(())
+}
+
+#[test]
+fn thumb_bundle_calls_external_code_without_decoding_past_the_return() -> Result<(), String> {
+    let entry = at(THUMB, ARM_BASE);
+    let resume = at(THUMB, ARM_BASE + 4);
+    let external = at(THUMB, ARM_BASE + 0x24);
+    let mut decoded = Vec::new();
+    let result = discover(&[entry], &AAPCS, &[], Limits::default(), |address| {
+        decoded.push(address);
+        let bytes: &[u8] = match address.pc - ARM_BASE {
+            0 => &[0x00, 0xf0, 0x10, 0xf8], // paired BL with displacement 32
+            4 => &[0x70, 0x47], // bx lr
+            0x24 => return Ok(None),
+            _ => panic!("unexpected Thumb decode {address:?}"),
+        };
+        Gba.lift(Window { address, bytes }).map(Some)
+    }, None)?;
+    assert_eq!(decoded, [entry, resume, external]);
+    assert_eq!(result.functions.len(), 1);
+    assert!(exit_at(&result, entry, resume, |term| matches!(term, Term::IndirectJump { .. })));
+    let (b, _) = result.functions[&entry].blocks.iter().enumerate()
+        .find(|(_, b)| matches!(b.term, Term::Call { .. })).ok_or("missing Thumb call")?;
+    let bundle = &result.provenance[&entry][&Site::Term(BlockId(b as u32))];
+    assert_eq!(bundle.iter().map(|i| i.address).collect::<Vec<_>>(), [entry, at(THUMB, ARM_BASE + 2)]);
+    assert!(result.diagnostics.iter().any(|d| d.source == bundle[1].address && d.target == Some(external) && d.kind == DiagnosticKind::Unavailable));
+    Ok(())
+}
+
+const X86: Address = Address { context: LONG, pc: 0x1000 };
+const DISPATCH: Address = Address { context: LONG, pc: 0x100e };
+const CASES: [u64; 3] = [0x1020, 0x1030, 0x1040];
+
+fn decode_switch(address: Address) -> Result<Option<Lifted>, String> {
+    if address.context != LONG { return Ok(None); }
+    let bytes: &[u8] = match address.pc {
+        0x1000 => &[0x48, 0x83, 0xff, 0x02], // cmp rdi, 2
+        0x1004 => &[0x77, 0x12],             // ja 0x1018
+        0x1006 => &[0x48, 0x8b, 0x04, 0xfd, 0x00, 0x20, 0x00, 0x00], // mov rax,[rdi*8+0x2000]
+        0x100e => &[0xff, 0xe0],             // jmp rax
+        0x1018 | 0x1025 | 0x1035 | 0x1045 => &[0xc3], // ret
+        0x1020 => &[0xb8, 1, 0, 0, 0],      // mov eax, 1
+        0x1030 => &[0xb8, 2, 0, 0, 0],      // mov eax, 2
+        0x1040 => &[0xb8, 3, 0, 0, 0],      // mov eax, 3
+        _ => return Ok(None),
+    };
+    assume_canonical_memory_and_control_targets().lift(Window { address, bytes }).map(Some)
+}
+
+fn residual(result: &Discovery) -> bool {
+    exit_at(result, X86, DISPATCH, |term| matches!(term, Term::IndirectJump { .. }))
+}
+
+#[test]
+fn full_multiblock_table_integrates_cases_not_callees() -> Result<(), String> {
+    let table = CASES.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    let mut decoded = BTreeSet::new();
+    let result = discover(&[X86], &SYSV, &[(0x2000, &table)], Limits::default(), |address| {
+        assert!(decoded.insert(address), "repeated decode of {address:?}");
+        assert!(address.pc < 0x2000, "read-only data passed to decode");
+        decode_switch(address)
+    }, None)?;
+    assert_eq!(result.functions.len(), 1);
+    verify(&result.functions[&X86])?;
+    assert!(!residual(&result), "{:#?}", result.diagnostics);
+    assert!(exit_at(&result, X86, DISPATCH, |term| matches!(term, Term::BranchIf { .. })));
+    for pc in CASES {
+        assert!(decoded.contains(&at(LONG, pc)), "undecoded switch case {pc:#x}");
+        assert!(exit_at(&result, X86, at(LONG, pc + 5), |term| matches!(term, Term::IndirectJump { .. })));
+    }
+    assert!(!result.functions[&X86].blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
+    assert!(!result.diagnostics.iter().any(|d| d.source == DISPATCH));
+    Ok(())
+}
+
+#[test]
+fn partial_table_and_hook_preserve_the_original_residual() -> Result<(), String> {
+    let table = CASES[0].to_le_bytes();
+    let mut decoded = BTreeSet::new();
+    let mut calls = 0;
+    let unavailable = at(LONG, 0x3000);
+    let mut hook = |request: IndirectRequest<'_>| {
+        if request.source != DISPATCH { return Ok(IndirectTargets::default()); }
+        calls += 1;
+        assert!(matches!(&request.function.blocks[request.block.0 as usize].term, Term::IndirectJump { context, target }
+            if context == request.context && target == request.target));
+        assert_eq!(request.readonly[0].0, 0x2000);
+        Ok(IndirectTargets { targets: vec![at(LONG, CASES[1]), unavailable], exhaustive: false })
+    };
+    let result = discover(&[X86], &SYSV, &[(0x2000, &table)], Limits::default(), |address| {
+        assert!(decoded.insert(address), "repeated decode of {address:?}");
+        decode_switch(address)
+    }, Some(&mut hook))?;
+    assert!(calls > 0);
+    assert!(residual(&result));
+    assert!(exit_at(&result, X86, DISPATCH, |term| matches!(term, Term::BranchIf { .. })));
+    assert!(decoded.contains(&at(LONG, CASES[0])));
+    assert!(decoded.contains(&at(LONG, CASES[1])));
+    assert!(!decoded.contains(&at(LONG, CASES[2])));
+    for kind in [DiagnosticKind::ReadOnlyBytesUnavailable, DiagnosticKind::ResidualIndirect] {
+        assert!(result.diagnostics.iter().any(|d| d.source == DISPATCH && d.kind == kind), "{:#?}", result.diagnostics);
+    }
+    assert!(result.diagnostics.iter().any(|d| d.source == DISPATCH && d.target == Some(unavailable) && d.kind == DiagnosticKind::Unavailable));
+    assert_eq!(result.functions.len(), 1);
+    verify(&result.functions[&X86])?;
+    Ok(())
+}
+
+#[test]
+fn per_site_limit_and_block_limit_keep_still_unknown_exits() -> Result<(), String> {
+    let table = CASES.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    let limits = Limits { max_indirect_targets: 1, ..Limits::default() };
+    let result = discover(&[X86], &SYSV, &[(0x2000, &table)], limits, decode_switch, None)?;
+    assert!(residual(&result));
+    assert!(result.diagnostics.iter().any(|d| d.source == DISPATCH && d.kind == DiagnosticKind::IndirectLimit));
+    let limits = Limits { max_blocks_per_function: 1, ..Limits::default() };
+    let mut decoded = Vec::new();
+    let result = discover(&[X86], &SYSV, &[], limits, |address| {
+        decoded.push(address);
+        decode_switch(address)
+    }, None)?;
+    assert_eq!(decoded, [X86]);
+    assert_eq!(result.functions[&X86].blocks.len(), 1);
+    assert!(result.diagnostics.iter().any(|d| d.source == X86 && d.kind == DiagnosticKind::BlockLimit));
+    Ok(())
+}
+
+#[test]
+fn narrow_relative_table_decodes_only_its_checked_entries() -> Result<(), String> {
+    let jump = at(LONG, 0x1014);
+    let mut decoded = BTreeSet::new();
+    let result = discover(&[X86], &SYSV, &[(0x2000, &[0x20, 0x30, 0x40])], Limits::default(), |address| {
+        assert!(decoded.insert(address), "repeated decode of {address:?}");
+        let bytes: &[u8] = match address.pc {
+            0x1006 => &[0x0f, 0xb6, 0x04, 0x3d, 0x00, 0x20, 0x00, 0x00], // movzx eax, byte ptr [rdi+0x2000]
+            0x100e => &[0x48, 0x05, 0x00, 0x10, 0x00, 0x00], // add rax, 0x1000
+            0x1014 => &[0xff, 0xe0], // jmp rax
+            0x1000 | 0x1004 | 0x1018 | 0x1020 | 0x1025 | 0x1030 | 0x1035 | 0x1040 | 0x1045 => {
+                return decode_switch(address);
+            }
+            _ => panic!("decoded a target absent from the table: {address:?}"),
+        };
+        assume_canonical_memory_and_control_targets().lift(Window { address, bytes }).map(Some)
+    }, None)?;
+    for pc in CASES {
+        assert!(decoded.contains(&at(LONG, pc)), "undecoded switch case {pc:#x}");
+    }
+    assert!(!exit_at(&result, X86, jump, |term| matches!(term, Term::IndirectJump { .. })));
+    assert!(exit_at(&result, X86, jump, |term| matches!(term, Term::BranchIf { .. })));
+    Ok(())
+}
+
+#[test]
+fn a_new_backedge_reopens_the_initial_singleton_transfer() -> Result<(), String> {
+    let entry = at(LONG, 0x2000);
+    let jump = at(LONG, 0x2010);
+    let final_target = at(LONG, 0x2040);
+    let mut decoded = BTreeSet::new();
+    let result = discover(&[entry], &SYSV, &[], Limits::default(), |address| {
+        assert!(decoded.insert(address), "repeated decode of {address:?}");
+        let bytes: &[u8] = match address.pc {
+            0x2000 => &[0xb8, 0x30, 0x20, 0x00, 0x00], // mov eax, 0x2030
+            0x2005 => &[0xeb, 0x09], // jmp 0x2010
+            0x2010 => &[0xff, 0xe0], // jmp rax
+            0x2030 => &[0xb8, 0x40, 0x20, 0x00, 0x00], // mov eax, 0x2040
+            0x2035 => &[0xeb, 0xd9], // jmp 0x2010
+            0x2040 => &[0xc3], // ret
+            _ => panic!("unexpected local destination {address:?}"),
+        };
+        assume_canonical_memory_and_control_targets().lift(Window { address, bytes }).map(Some)
+    }, None)?;
+    assert!(decoded.contains(&final_target));
+    assert!(exit_at(&result, entry, jump, |term| matches!(term, Term::BranchIf { .. })));
+    assert!(exit_at(&result, entry, final_target, |term| matches!(term, Term::IndirectJump { .. })));
+    assert!(!exit_at(&result, entry, jump, |term| matches!(term, Term::IndirectJump { .. })));
+    Ok(())
+}

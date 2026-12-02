@@ -10,11 +10,15 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 use std::collections::BTreeMap;
+pub mod discover;
+pub mod effects;
 mod extract;
 pub mod frame;
+pub mod globals;
 pub mod layout;
 pub mod model;
 mod module;
+pub mod slice;
 pub mod solve;
 pub mod stride;
 pub mod value;

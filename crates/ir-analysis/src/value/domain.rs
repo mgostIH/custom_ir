@@ -3,7 +3,7 @@ use ir_core::ast::Width;
 
 mod transfer;
 pub use transfer::transfer;
-pub(super) use transfer::transfer_into;
+pub(crate) use transfer::transfer_into;
 
 #[cfg(test)]
 mod tests;

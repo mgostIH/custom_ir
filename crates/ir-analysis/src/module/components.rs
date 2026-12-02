@@ -1,6 +1,6 @@
 /// Strongly connected components of caller -> callee edges, in callee-first order.
 /// Both passes are iterative so a long call chain does not use the Rust stack.
-pub(super) fn callee_first(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn callee_first(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut callers = vec![Vec::new(); edges.len()];
     for (caller, callees) in edges.iter().enumerate() {
         for &callee in callees {

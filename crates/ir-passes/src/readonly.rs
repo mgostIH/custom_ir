@@ -1,6 +1,11 @@
 use std::{borrow::Cow, collections::HashSet};
 
-use ir_core::{ast::*, provenance::Site, verify::verify};
+use ir_core::{
+    MemoryContract,
+    ast::*,
+    provenance::{Bundle, Provenance, Site},
+    verify::verify,
+};
 
 /// Produce an independent L1 view specialized to caller-supplied immutable bytes.
 /// Every successful read in a supplied range must agree with the byte image for
@@ -45,53 +50,131 @@ fn fold(
     substituted: impl FnMut(ValueId),
 ) -> Result<Function, String> {
     verify(l1)?;
-    let ordered = if ranges.iter().all(|(_, bytes)| !bytes.is_empty())
-        && ranges.is_sorted_by_key(|&(base, _)| base)
-    {
-        Cow::Borrowed(ranges)
-    } else {
-        let mut v: Vec<_> = ranges
-            .iter()
-            .copied()
-            .filter(|(_, b)| !b.is_empty())
-            .collect();
-        v.sort_unstable_by_key(|&(base, _)| base);
-        Cow::Owned(v)
-    };
-    let mut previous_end = None;
-    for &(base, bytes) in ordered.iter() {
-        if previous_end.is_some_and(|last| base <= last) {
-            return Err(format!("overlapping read-only range at {base:#x}"));
-        }
-        previous_end = Some(
-            base.checked_add((bytes.len() - 1) as u64)
-                .ok_or("read-only range crosses the address space")?,
-        );
-    }
-
+    let image = ReadOnlyImage::new(ranges)?;
     let mut view = l1.clone();
-    if !ordered.is_empty() {
+    if !image.ranges.is_empty() {
         super::simplify::simplify_with_reads(
             &mut view,
-            |addr, access| {
-                let count = u64::from(access.width.bits() / 8);
-                if !addr.is_multiple_of(count) || !addr.is_multiple_of(u64::from(access.align)) {
-                    return None;
-                }
-                let i = ordered
-                    .partition_point(|&(base, _)| base <= addr)
-                    .checked_sub(1)?;
-                let (base, image) = ordered[i];
-                let offset = usize::try_from(addr - base).ok()?;
-                let bytes = image.get(offset..)?.get(..count as usize)?;
-                Some(match access.endian {
-                    Endian::Little => Bits::from_le_bytes(access.width, bytes),
-                    Endian::Big => Bits::from_be_bytes(access.width, bytes),
-                })
-            },
+            |addr, access| image.read(addr, access),
             substituted,
         )?;
         verify(&view)?;
     }
     Ok(view)
+}
+
+/// Validated caller-provided immutable byte ranges. See [`fold_readonly_memory`]
+/// for the memory contract. Sorting and validation are shared by all reads.
+pub struct ReadOnlyImage<'a> {
+    ranges: Cow<'a, [(u64, &'a [u8])]>,
+}
+
+impl<'a> ReadOnlyImage<'a> {
+    pub fn new(ranges: &'a [(u64, &'a [u8])]) -> Result<Self, String> {
+        let ordered = if ranges.iter().all(|(_, bytes)| !bytes.is_empty())
+            && ranges.is_sorted_by_key(|&(base, _)| base)
+        {
+            Cow::Borrowed(ranges)
+        } else {
+            let mut v: Vec<_> = ranges
+                .iter()
+                .copied()
+                .filter(|(_, b)| !b.is_empty())
+                .collect();
+            v.sort_unstable_by_key(|&(base, _)| base);
+            Cow::Owned(v)
+        };
+        let mut previous_end = None;
+        for &(base, bytes) in ordered.iter() {
+            if previous_end.is_some_and(|last| base <= last) {
+                return Err(format!("overlapping read-only range at {base:#x}"));
+            }
+            previous_end = Some(
+                base.checked_add((bytes.len() - 1) as u64)
+                    .ok_or("read-only range crosses the address space")?,
+            );
+        }
+        Ok(Self { ranges: ordered })
+    }
+
+    pub fn read(&self, addr: u64, access: Access) -> Option<Bits> {
+        let count = u64::from(access.width.bits() / 8);
+        if count == 0 || !addr.is_multiple_of(count) || !addr.is_multiple_of(u64::from(access.align)) {
+            return None;
+        }
+        let i = self.ranges
+            .partition_point(|&(base, _)| base <= addr)
+            .checked_sub(1)?;
+        let (base, image) = self.ranges[i];
+        let offset = usize::try_from(addr - base).ok()?;
+        let bytes = image.get(offset..)?.get(..count as usize)?;
+        Some(match access.endian {
+            Endian::Little => Bits::from_le_bytes(access.width, bytes),
+            Endian::Big => Bits::from_be_bytes(access.width, bytes),
+        })
+    }
+}
+
+/// Source locations for unchanged non-register events and for terminators in
+/// the canonicalized output. Synthetic and rewritten pure operations are unmapped.
+pub struct ViewSources {
+    pub provenance: Provenance,
+    pub terminators: Vec<BlockId>,
+}
+
+pub(super) struct BlockOrigin {
+    pub term: BlockId,
+    pub events: Vec<Option<Bundle>>,
+}
+
+pub(super) fn tracked_event(op: &Op) -> bool {
+    !op.is_total_pure() && !matches!(op, Op::ReadReg(..) | Op::WriteReg(..))
+}
+
+/// Promote registers and specialize immutable reads in an owned analysis copy,
+/// remapping exact source sites through block removal and fusion.
+pub fn canonicalize_with_sources(
+    f: &mut Function,
+    source: &Provenance,
+    image: &ReadOnlyImage<'_>,
+) -> Result<ViewSources, String> {
+    verify(f)?;
+    let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
+        let term = BlockId(index as u32);
+        let events = block.insts.iter().enumerate()
+            .filter(|(_, inst)| tracked_event(&inst.op))
+            .map(|(index, _)| source.get(&Site::Inst(term, index)).cloned())
+            .collect();
+        BlockOrigin { term, events }
+    }).collect();
+    super::promote::registers(f, MemoryContract::Normal)?;
+    super::simplify::simplify_tracked(
+        f,
+        |addr, access| image.read(addr, access),
+        |_| {},
+        Some(&mut origins),
+    )?;
+    verify(f)?;
+
+    let mut provenance = Provenance::new();
+    let mut terminators = Vec::with_capacity(origins.len());
+    for (index, (block, origin)) in f.blocks.iter().zip(origins).enumerate() {
+        let id = BlockId(index as u32);
+        let mut events = origin.events.into_iter();
+        for (index, inst) in block.insts.iter().enumerate() {
+            if tracked_event(&inst.op)
+                && let Some(bundle) = events.next().ok_or("analysis view lost an event origin")?
+            {
+                provenance.insert(Site::Inst(id, index), bundle);
+            }
+        }
+        if events.next().is_some() {
+            return Err("analysis view retained a stale event origin".into());
+        }
+        if let Some(bundle) = source.get(&Site::Term(origin.term)) {
+            provenance.insert(Site::Term(id), bundle.clone());
+        }
+        terminators.push(origin.term);
+    }
+    Ok(ViewSources { provenance, terminators })
 }

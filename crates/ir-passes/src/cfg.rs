@@ -41,22 +41,73 @@ pub fn link_with_provenance(
 ) -> Result<(Function, Provenance), String> {
     let mut provenance = Provenance::new();
     let function = link_impl(entry, units, |window, start| {
-        let source = &window.unit.provenance;
-        for (index, &(local, _)) in window.blocks.iter().enumerate() {
-            let old = BlockId(local as u32);
-            let new = BlockId((start + index) as u32);
-            let len = window.unit.function.blocks[local].insts.len();
-            for (&site, bundle) in source.range(Site::Inst(old, 0)..Site::Inst(old, len)) {
-                if let Site::Inst(_, j) = site {
-                    provenance.insert(Site::Inst(new, j), bundle.clone());
-                }
-            }
-            if let Some(bundle) = source.get(&Site::Term(old)) {
-                provenance.insert(Site::Term(new), bundle.clone());
-            }
-        }
+        record_provenance(&mut provenance, window, start, |_| true);
     })?;
     Ok((function, provenance))
+}
+
+/// Entry-relative block map: each linked block points back to its machine window
+/// and the local block within that window.
+pub type BlockSources = Vec<(Address, BlockId)>;
+
+/// Track exact window block locations and surviving non-register events for
+/// an analysis view. Block locations remain available even without byte provenance.
+pub fn link_with_sources(
+    entry: Address,
+    units: &BTreeMap<Address, Lifted>,
+) -> Result<(Function, Provenance, BlockSources), String> {
+    let mut provenance = Provenance::new();
+    let mut sources = Vec::new();
+    let function = link_impl(entry, units, |window, start| {
+        record_provenance(&mut provenance, window, start, super::readonly::tracked_event);
+        sources.extend(
+            window
+                .blocks
+                .iter()
+                .map(|&(local, _)| (window.address, BlockId(local as u32))),
+        );
+    })?;
+    Ok((function, provenance, sources))
+}
+
+fn record_provenance(
+    provenance: &mut Provenance,
+    window: &PlannedWindow<'_>,
+    start: usize,
+    keep: impl Fn(&Op) -> bool,
+) {
+    let source = &window.unit.provenance;
+    for (index, &(local, _)) in window.blocks.iter().enumerate() {
+        let old = BlockId(local as u32);
+        let new = BlockId((start + index) as u32);
+        let instructions = &window.unit.function.blocks[local].insts;
+        for (&site, bundle) in source.range(Site::Inst(old, 0)..Site::Inst(old, instructions.len())) {
+            if let Site::Inst(_, j) = site && keep(&instructions[j].op) {
+                provenance.insert(Site::Inst(new, j), bundle.clone());
+            }
+        }
+        if let Some(bundle) = source.get(&Site::Term(old)) {
+            provenance.insert(Site::Term(new), bundle.clone());
+        }
+    }
+}
+
+/// Inspect one window using the same reachability and constant transfer rules as
+/// the linker. The count excludes proven-dead local blocks.
+pub fn window_exits(
+    address: Address,
+    unit: &Lifted,
+) -> Result<(usize, Vec<(BlockId, Address)>), String> {
+    let window = PlannedWindow::new(address, unit)?;
+    let exits = window
+        .blocks
+        .iter()
+        .filter_map(|&(local, action)| match action {
+            Action::Indirect(address) => Some((BlockId(local as u32), address)),
+            Action::Keep | Action::Branch(_) => None,
+        })
+        .collect();
+    Ok((window.blocks.len(), exits))
 }
 
 fn link_impl(
@@ -178,13 +229,13 @@ struct Linker<'a> {
 
 impl<'a> Linker<'a> {
     fn schedule(&mut self, address: Address, unit: &'a Lifted) -> Result<BlockId, String> {
+        if let Some(&block) = self.entries.get(&address) {
+            return Ok(block);
+        }
         if self.block_count != 0 && !unit.function.params.is_empty() {
             return Err(format!(
                 "cannot link a jump to parameterized window {address:?}"
             ));
-        }
-        if let Some(&block) = self.entries.get(&address) {
-            return Ok(block);
         }
         let window = PlannedWindow::new(address, unit)
             .map_err(|error| format!("window {address:?}: {error}"))?;
