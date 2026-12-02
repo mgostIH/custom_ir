@@ -1,0 +1,9 @@
+[project]
+name = "custom-ir-oracles"
+version = "0.1.0"
+requires-python = ">=3.11"
+# Keep diff_gba.py's inline dependencies in sync for workspace-root uv run.
+dependencies = ["pyelftools==0.32", "unicorn==2.1.4"]
+
+[tool.uv]
+package = false

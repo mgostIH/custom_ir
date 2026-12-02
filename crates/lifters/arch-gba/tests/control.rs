@@ -1,0 +1,180 @@
+mod common;
+use arch_common::{Lifter, Window};
+use arch_gba::*;
+use common::{run, state};
+use ir_core::{ast::*, provenance::*};
+use ir_eval::Exit;
+
+fn at(context: ContextId, pc: u32) -> Address {
+    Address {
+        context,
+        pc: pc.into(),
+    }
+}
+#[test]
+fn invalid_windows_do_not_lift() {
+    for (ctx, pc, bytes) in [
+        (ARM, 0, &[0; 3][..]),
+        (THUMB, 0, &[0][..]),
+        (ARM, 2, &[0; 4]),
+        (THUMB, 1, &[0; 2]),
+        (ContextId(99), 0, &[0; 4]),
+    ] {
+        assert!(
+            Gba.lift(Window {
+                address: at(ctx, pc),
+                bytes
+            })
+            .is_err()
+        );
+    }
+    assert!(
+        Gba.lift(Window {
+            address: Address {
+                context: ARM,
+                pc: 1u64 << 32
+            },
+            bytes: &[0; 4]
+        })
+        .is_err()
+    );
+}
+#[test]
+fn every_arm_condition_selects_or_suppresses_an_unmapped_store() -> Result<(), String> {
+    let mut ram = state();
+    for f in 0..16u8 {
+        let n = f & 8 != 0;
+        let z = f & 4 != 0;
+        let c = f & 2 != 0;
+        let v = f & 1 != 0;
+        for (reg, value) in [(N, n), (Z, z), (C, c), (V, v)] {
+            ram.regs
+                .insert(reg, Bits::from_u64(Width::B1, value.into()));
+        }
+        let conditions = [
+            z,
+            !z,
+            c,
+            !c,
+            n,
+            !n,
+            v,
+            !v,
+            c && !z,
+            !c || z,
+            n == v,
+            n != v,
+            !z && (n == v),
+            z || (n != v),
+            true,
+        ];
+        for (i, taken) in conditions.iter().enumerate() {
+            // STR{cond} r0,[r1]. r1=0 is unmapped, so even a speculative store would be detected.
+            let code = ((i as u32) << 28 | 0x0581_0000).to_le_bytes();
+            let result = run(&code, ARM, 0x1000, &mut ram);
+            if *taken {
+                assert!(result.is_err(), "pred {i} NZCV={f}");
+            } else {
+                assert_eq!(result?, Exit::IndirectJump(at(ARM, 0x1004)));
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn bx_exchanges_mode_and_aligns_pc() -> Result<(), String> {
+    let mut ram = state();
+    for (ctx, code) in [
+        (ARM, 0xe12f_ff10u32.to_le_bytes().to_vec()),
+        (THUMB, 0x4700u16.to_le_bytes().to_vec()),
+    ] {
+        for (input, dest, mode) in [(0x103, 0x102, THUMB), (0x200, 0x200, ARM)] {
+            ram.regs.insert(RegId(0), Bits::from_u64(Width::B32, input));
+            assert_eq!(
+                run(&code, ctx, 0x4000, &mut ram)?,
+                Exit::IndirectJump(at(mode, dest))
+            );
+            assert_eq!(ram.regs[&RegId(15)].low_u64(), u64::from(dest));
+            assert_eq!(ram.regs[&T].low_u64(), u64::from(mode == THUMB));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn branch_link_replays_bundled_or_separate_halves() -> Result<(), String> {
+    let pc = 0x0800_0100;
+    for (prefix, suffix, delta) in [(0xf000u16, 0xf810u16, 32i32), (0xf7ff, 0xffff, -2)] {
+        let bytes = [prefix.to_le_bytes(), suffix.to_le_bytes()].concat();
+        let lifted = Gba.lift(Window {
+            address: at(THUMB, pc),
+            bytes: &bytes,
+        })?;
+        assert_eq!(lifted.len, 4);
+        let bundle = &lifted.provenance[&Site::Term(BlockId(0))];
+        assert_eq!(bundle.len(), 2);
+        for (i, src) in bundle.iter().enumerate() {
+            assert_eq!(src.address, at(THUMB, pc + 2 * i as u32));
+            assert_eq!(&*src.bytes, &bytes[2 * i..2 * i + 2]);
+        }
+        let mut fused = state();
+        let mut split = state();
+        let result = run(&bytes, THUMB, pc, &mut fused)?;
+        assert_eq!(
+            run(&bytes[..2], THUMB, pc, &mut split)?,
+            Exit::IndirectJump(at(THUMB, pc + 2))
+        );
+        assert_eq!(result, run(&bytes[2..], THUMB, pc + 2, &mut split)?);
+        assert_eq!(
+            result,
+            Exit::IndirectJump(at(THUMB, (pc + 4).wrapping_add_signed(delta)))
+        );
+        assert_eq!(fused.regs, split.regs);
+        assert_eq!(fused.regs[&RegId(14)].low_u64(), u64::from(pc + 5));
+    }
+    let mut ram = state();
+    let bl = 0xebff_fffeu32.to_le_bytes();
+    assert_eq!(
+        run(&bl, ARM, pc, &mut ram)?,
+        Exit::IndirectJump(at(ARM, pc))
+    );
+    assert_eq!(ram.regs[&RegId(14)].low_u64(), u64::from(pc + 4));
+    let lifted = Gba.lift(Window {
+        address: at(ARM, pc),
+        bytes: &bl,
+    })?;
+    for src in lifted.provenance.values() {
+        assert_eq!(src.len(), 1);
+        assert_eq!(src[0].address, at(ARM, pc));
+        assert_eq!(&*src[0].bytes, &bl);
+    }
+    Ok(())
+}
+#[test]
+fn privileged_and_coprocessor_traps_are_predicated() -> Result<(), String> {
+    for code in [
+        0xef00_0042u32,
+        0xe10f_0000,
+        0xe129_f000,
+        0xee10_0f10,
+        0xee00_0f10,
+    ] {
+        let mut ram = state();
+        assert_eq!(
+            run(&code.to_le_bytes(), ARM, 0x4000, &mut ram)?,
+            Exit::Trap(UNIMPLEMENTED)
+        );
+        let eq = code & 0x0fff_ffff;
+        assert_eq!(
+            run(&eq.to_le_bytes(), ARM, 0x4000, &mut ram)?,
+            Exit::IndirectJump(at(ARM, 0x4004))
+        );
+    }
+    let mut ram = state();
+    for code in [0xdf42u16, 0xde00] {
+        assert_eq!(
+            run(&code.to_le_bytes(), THUMB, 0x4000, &mut ram)?,
+            Exit::Trap(UNIMPLEMENTED)
+        );
+    }
+    Ok(())
+}

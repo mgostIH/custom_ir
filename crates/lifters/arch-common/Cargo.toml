@@ -1,0 +1,10 @@
+[package]
+name = "arch-common"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+ir-core = { path = "../../ir-core" }
+
+[lints]
+workspace = true

@@ -3,6 +3,23 @@
 version = 4
 
 [[package]]
+name = "arch-common"
+version = "0.1.0"
+dependencies = [
+ "ir-core",
+]
+
+[[package]]
+name = "arch-gba"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "ir-core",
+ "ir-eval",
+ "unarm",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -425,6 +442,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "unarm"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80223c12405fafe97ecf0e30b93401bd30b18def40df9fde264afd0bc0468111"
 
 [[package]]
 name = "unarray"
