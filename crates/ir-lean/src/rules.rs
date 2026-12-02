@@ -12,7 +12,14 @@ use ir_passes::saturate::RULES;
 /// right-hand-side domain condition is an obligation, not a match assumption.
 /// These statements are not proofs of the rewrites or of the saturation pass.
 pub fn obligations() -> Result<String, String> {
-    export(RULES)
+    export(RULES, false)
+}
+
+/// Emit the obligations and their Lean proofs in one standalone source file.
+/// `IRRewrite.all_valid` supplies one checked field per executable registry entry.
+/// Checking the file requires Lean, but emitting it does not.
+pub fn proved_registry() -> Result<String, String> {
+    export(RULES, true)
 }
 
 #[derive(Debug)]
@@ -180,7 +187,7 @@ fn validate_datatype(fields: &[Form<'_>]) -> Result<(), String> {
     Ok(())
 }
 
-fn export(source: &str) -> Result<String, String> {
+fn export(source: &str, with_proofs: bool) -> Result<String, String> {
     let mut reader = Reader(source);
     let mut datatype = false;
     let mut root = false;
@@ -241,7 +248,31 @@ fn export(source: &str) -> Result<String, String> {
         return Err("empty registry or rule label without a rewrite".into());
     }
     out.push_str("\nend IRRewrite\n");
+    if with_proofs {
+        append_proofs(&mut out, &names);
+    }
     Ok(out)
+}
+
+fn append_proofs(out: &mut String, rules: &[&str]) {
+    out.push_str(concat!(
+        "\nset_option warningAsError true\n\n",
+        include_str!("proofs/algebra.lean"),
+        include_str!("proofs/shifts.lean"),
+        include_str!("proofs/widths.lean"),
+        include_str!("proofs/flags.lean"),
+        "\nnamespace IRRewrite\n\nstructure RegistryValid : Prop where\n",
+    ));
+    // Generate the certificate from the parsed registry, not the proof files. A
+    // new rule without a matching theorem then fails to elaborate in Lean.
+    let mut witnesses = String::from("\ntheorem all_valid : RegistryValid where\n");
+    for rule in rules {
+        let id = rule.replace('-', "_");
+        writeln!(out, "  «{id}» : IRRewrite.«{id}»").expect("String write");
+        writeln!(witnesses, "  «{id}» := Proofs.«{id}»").expect("String write");
+    }
+    out.push_str(&witnesses);
+    out.push_str("\nend IRRewrite\n");
 }
 
 fn valid_label(name: &str) -> bool {
@@ -584,10 +615,10 @@ mod tests {
                 "control no longer changes the registry: {from}"
             );
             assert!(
-                export(&RULES.replacen(from, to, 1)).is_err(),
+                export(&RULES.replacen(from, to, 1), false).is_err(),
                 "accepted: {to}"
             );
         }
-        assert!(export(&format!("{RULES}\n(let hidden (K 1 0))")).is_err());
+        assert!(export(&format!("{RULES}\n(let hidden (K 1 0))"), false).is_err());
     }
 }

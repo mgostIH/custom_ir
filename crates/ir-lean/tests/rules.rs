@@ -1,29 +1,36 @@
 mod common;
 
-use ir_lean::rules::obligations;
+use ir_lean::rules::proved_registry;
 
-/// Opt-in: `cargo test -p ir-lean --test rules lean_elaborates -- --ignored`.
+/// Opt-in: `cargo test -p ir-lean --test rules -- --ignored`.
 #[test]
 #[ignore = "requires Lean 4"]
-fn lean_elaborates_registry_and_checks_guarded_rewrite() {
+fn lean_proves_every_registered_rewrite() {
     let output = common::check(
-        &obligations().expect("valid registry"),
+        &proved_registry().expect("valid registry"),
         r#"
-set_option warningAsError true
-
--- A consumer can derive the RHS width domain; it is not an extra premise.
-example (rule : IRRewrite.zext_chain) (x : BitVec 8) :
+-- Use the checked certificate, not an assumed rewrite.
+example (x : BitVec 8) :
     8 ≤ 32 ∧ BitVec.zeroExtend 32 (BitVec.zeroExtend 16 x) = BitVec.zeroExtend 32 x := by
-  apply rule 32 16 8 x <;> decide
+  apply IRRewrite.all_valid.zext_chain 32 16 8 x <;> decide
 
-theorem checked_shl_saturates : IRRewrite.shl_saturates := by
-  intro w k a _ _ _ hk hs
-  rw [BitVec.shiftLeft_ofNat_eq, Nat.mod_eq_of_lt hk]
-  exact BitVec.shiftLeft_eq_zero hs
-
-#print axioms checked_shl_saturates
+#print axioms IRRewrite.all_valid
 "#,
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("sorryAx"), "{stdout}");
+    // Audit transitive dependencies, not just warnings in this file. In
+    // particular, reject sorryAx, native evaluation axioms and project axioms.
+    let report = stdout.trim();
+    if report != "'IRRewrite.all_valid' does not depend on any axioms" {
+        let axioms = report
+            .strip_prefix("'IRRewrite.all_valid' depends on axioms: [")
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("unexpected Lean axiom report: {report}"));
+        for axiom in axioms.split(',').map(str::trim) {
+            assert!(
+                matches!(axiom, "propext" | "Classical.choice" | "Quot.sound"),
+                "{report}"
+            );
+        }
+    }
 }

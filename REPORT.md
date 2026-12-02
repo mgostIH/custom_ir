@@ -34,7 +34,7 @@ The regression also covers bidirectional copy diamonds before and after a choice
 
 ## Phase 7: interfaces and limits
 
-- **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::obligations` emits named `Prop` definitions from the executable egglog registry, including width domains, guards and RHS validity conditions. Elaborating a proposition does not prove it: the opt-in Lean test proves `shl_saturates`, not every rewrite or pass soundness.
+- **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.
 - **Execution backends.** `ir_eval::execute_op` executes one verified operation on concrete operands, appends the ordered results, and calls the same host and softfloat implementation as the interpreter. `ControlFlow::Break(reason)` means the host already received the synchronous trap; do not bind a result or deliver the trap again. This is a Rust reference fallback, not a C ABI, native-code emitter, or host-float fast path.
 - **Concrete traces.** `ir_eval::trace::Recorder` observes actual host replies, including errors, without calling the host twice. `Replay` accepts an iterator of typed `Record`s. It rejects different requests and early EOF; call `finish()` to reject unread records and compare the machine's `Exit` separately. Choose the same IR level, initial arguments and side of the bus adapter. `Machine::step_with_branch` reports the concrete condition operand, selected edge and source `Site`, including branches whose two edges target the same block. It does not infer a symbolic path, inject interrupts, model DMA timing, or parse a vendor-specific emulator file.
 
@@ -43,6 +43,8 @@ The public borrowed `Event` remains an enum (variant imports work); `trace::Requ
 ```sh
 cargo run --quiet -p ir-lean --example export < function.ir > Function.lean
 cargo run --quiet -p ir-lean --example export -- --rules > Rewrites.lean
+cargo run --quiet -p ir-lean --example export -- --proofs > Certified.lean
+cargo test --locked -p ir-lean --test rules -- --ignored   # check all rewrites with Lean
 cargo test --locked -p ir-lean -- --ignored   # opt-in: Lean 4
 ```
 
