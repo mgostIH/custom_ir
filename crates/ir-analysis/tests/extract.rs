@@ -2,11 +2,11 @@ use arch_gba::{AAPCS, ARM};
 use arch_x86::{LONG, SYSV};
 use ir_analysis::{AccessKind, Field, Tag, analyze};
 use ir_core::{
-    ast::{ValueId, Width},
-    provenance::Address,
+    ast::{BlockId, ValueId, Width},
+    provenance::{Address, Site},
     text::parse,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn gba_word_rotate_reuses_only_the_matching_unextended_bus_load() -> Result<(), String> {
@@ -101,5 +101,64 @@ fn alignment_is_a_local_shape_candidate_without_alias_variance() -> Result<(), S
         width: Width::B8,
     }));
     assert!(!a.types[value.0].tags.contains(&Tag::Signed));
+    Ok(())
+}
+
+#[test]
+fn constant_access_evidence_is_site_local_even_at_the_same_address() -> Result<(), String> {
+    let first = Address {
+        context: ARM,
+        pc: 0x0800_0000,
+    };
+    let second = Address {
+        pc: first.pc + 4,
+        ..first
+    };
+    let f = parse(
+        "fn @same_addr(%value: bv32) -> bv1 {
+            entry:
+                %address: bv32 = const 33558528
+                %loaded: bv16 = read_mem[bv16, le, align=2] %address
+                write_mem[bv32, le, align=4] 33558528:bv32, %value
+                %negative: bv1 = slt %loaded, 0:bv16
+                ret %negative
+        }",
+    )?;
+    let loaded = f.blocks[0].insts[1].results[0].id;
+    let a = analyze(&BTreeMap::from([(first, f.clone()), (second, f)]), &AAPCS)?;
+    assert_eq!(a.constant_accesses.len(), 4);
+    let mut address_nodes = BTreeSet::new();
+    for function in [first, second] {
+        let load = &a.constant_accesses[&(function, Site::Inst(BlockId(0), 1))];
+        let store = &a.constant_accesses[&(function, Site::Inst(BlockId(0), 2))];
+        assert_eq!((load.address, store.address), (0x0200_1000, 0x0200_1000));
+        assert_eq!(
+            load.field,
+            Field {
+                offset: 0,
+                width: Width::B16,
+                access: AccessKind::Load,
+            }
+        );
+        assert_eq!(
+            store.field,
+            Field {
+                offset: 0,
+                width: Width::B32,
+                access: AccessKind::Store,
+            }
+        );
+        assert_eq!(load.payload, a.values[&(function, loaded)]);
+        assert_eq!(store.payload, a.signatures[&function].params[0]);
+        for access in [load, store] {
+            assert!(address_nodes.insert(access.address_node));
+            assert_eq!(
+                a.types[access.address_node.0].fields,
+                BTreeMap::from([(access.field, BTreeSet::from([access.payload]))]),
+            );
+        }
+        assert!(a.types[load.payload.0].tags.contains(&Tag::Signed));
+        assert!(!a.types[store.payload.0].tags.contains(&Tag::Signed));
+    }
     Ok(())
 }

@@ -10,12 +10,13 @@ use ir_analysis::{
     view::link_calls,
 };
 use ir_core::{
-    ast::{ContextId, Function, Op, RegId, Term, Width},
+    ast::{BlockId, ContextId, Function, Inst, Op, RegId, Term, Width},
     provenance::{Address, Site},
 };
 use ir_passes::{
     canonicalize,
-    cfg::{link, link_with_origins},
+    cfg::{link, link_with_origins, link_with_provenance},
+    fold_readonly_memory,
     optimize,
 };
 
@@ -190,6 +191,138 @@ fn arm_recovers_compiled_list_and_spill() -> Result<(), String> {
 #[test]
 fn thumb_recovers_compiled_list_and_spill() -> Result<(), String> {
     recovered_list_and_spill(THUMB, include_str!("fixtures/recover-thumb.hex"))
+}
+
+fn memory_sites(f: &Function) -> impl Iterator<Item = (Site, &Inst)> {
+    f.blocks.iter().enumerate().flat_map(|(block, b)| {
+        b.insts.iter().enumerate().filter_map(move |(index, i)| {
+            matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_))
+                .then_some((Site::Inst(BlockId(block as u32), index), i))
+        })
+    })
+}
+
+#[test]
+fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<(), String> {
+    let (entry, units) = lift_fixture(
+        Gba,
+        THUMB,
+        concat!(
+            "03 4b ", // ldr r3, [pc, #12]: literal at entry + 0x10
+            "1b 68 ", // ldr r3, [r3]: mutable global containing a struct pointer
+            "18 88 ", // ldrh r0, [r3]
+            "59 88 ", // ldrh r1, [r3, #2]
+            "58 80 ", // strh r0, [r3, #2]
+            "70 47 ", // bx lr
+            "1a 88",  // detached ldrh r2, [r3]: not part of the linked function
+        ),
+    )?;
+    let (l0, provenance) = link_with_provenance(entry, &units)?;
+    let reached: BTreeSet<_> = provenance
+        .values()
+        .flat_map(|bundle| bundle.iter().map(|source| source.address.pc))
+        .collect();
+    assert_eq!(
+        reached,
+        (0..12).step_by(2).map(|offset| entry.pc + offset).collect(),
+    );
+    for (offset, (site, _)) in memory_sites(&l0).enumerate() {
+        let bundle = &provenance[&site];
+        let [source] = bundle.as_ref() else {
+            panic!("expected the original Thumb instruction at {site:?}");
+        };
+        assert_eq!(source.address.pc, entry.pc + 2 * offset as u64);
+        assert!(
+            units[&source.address]
+                .provenance
+                .values()
+                .any(|original| std::sync::Arc::ptr_eq(original, bundle))
+        );
+    }
+
+    let before_funcs = BTreeMap::from([(entry, canonicalize(&l0)?)]);
+    let l1 = &before_funcs[&entry];
+    let literal = entry.pc + 0x10;
+    let global = 0x0200_1000u32;
+    let after_funcs = BTreeMap::from([(
+        entry,
+        fold_readonly_memory(l1, &[(literal, &global.to_le_bytes())])?,
+    )]);
+    let folded = &after_funcs[&entry];
+    let before_sites: Vec<_> = memory_sites(l1).collect();
+    let after_sites: Vec<_> = memory_sites(folded).collect();
+    assert_eq!(after_sites.len(), 5);
+    assert!(
+        before_sites
+            .iter()
+            .map(|(_, i)| &i.op)
+            .eq(after_sites.iter().map(|(_, i)| &i.op))
+    );
+    for f in [l1, folded] {
+        assert_eq!(
+            f.blocks
+                .iter()
+                .filter(|b| matches!(b.term, Term::IndirectJump { .. }))
+                .count(),
+            1,
+        );
+    }
+
+    let before = analyze(&before_funcs, &AAPCS)?;
+    assert_eq!(before.constant_accesses.len(), 1);
+    let original_literal = &before.constant_accesses[&(entry, before_sites[0].0)];
+    assert_eq!(original_literal.address, literal);
+    let before_pointer = before.values[&(entry, before_sites[1].1.results[0].id)];
+    assert!(
+        before.types[original_literal.payload.0].fields[&Field {
+            offset: 0,
+            width: Width::B32,
+            access: AccessKind::Load,
+        }]
+            .contains(&before_pointer)
+    );
+    let after = analyze(&after_funcs, &AAPCS)?;
+    assert_eq!(after.constant_accesses.len(), 2);
+    assert_eq!(
+        after.constant_accesses[&(entry, after_sites[0].0)].address,
+        literal,
+    );
+    let (site, load) = after_sites[1];
+    let access = &after.constant_accesses[&(entry, site)];
+    assert_eq!(access.address, u64::from(global));
+    assert_eq!(
+        access.field,
+        Field {
+            offset: 0,
+            width: Width::B32,
+            access: AccessKind::Load,
+        }
+    );
+    assert_eq!(access.payload, after.values[&(entry, load.results[0].id)]);
+    let address_ty = &after.types[access.address_node.0];
+    assert!(address_ty.tags.contains(&Tag::Pointer));
+    assert!(address_ty.fields[&access.field].contains(&access.payload));
+    for payload_ty in [
+        &before.types[before_pointer.0],
+        &after.types[access.payload.0],
+    ] {
+        assert!(payload_ty.tags.contains(&Tag::Pointer));
+        for (offset, kind) in [
+            (0, AccessKind::Load),
+            (2, AccessKind::Load),
+            (2, AccessKind::Store),
+        ] {
+            assert!(
+                payload_ty.fields.contains_key(&Field {
+                    offset,
+                    width: Width::B16,
+                    access: kind,
+                }),
+                "{payload_ty:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -32,6 +32,12 @@ The 62-node loop that exhausted the budget at `ae38d6445f` is now a regression t
 
 The regression also covers bidirectional copy diamonds before and after a choice of `+4` or `+8` at the same recurrence point. When all internal affine edges leave one node in projection order, the solver can visit the copy region without tracking ancestors: a second shift must revisit that node. Multi-source cycles retain path-sensitive widening and can still require distinct traversal contexts. Their blocker bookkeeping merges sets at frame exit rather than rescanning the active stack on every backedge.
 
+## Read-only memory views
+
+`ir_passes::fold_readonly_memory(&l1, &[(base, bytes)])` specializes uses of read results, **not the callbacks**. L0, default L1, precise faults and ordered traces are unchanged. Each matching range must be a true immutable byte image on the chosen bus; do not include MMIO, cartridge GPIO, EEPROM or save windows. Only constant, naturally aligned accesses satisfying the IR alignment and wholly contained in one slice qualify. Unaligned ARM7 rotations remain the bus and CPU's responsibility. L2's `constant_accesses` reports exact addresses and typed payloads per site, not a guessed alias class for equal constants.
+
+On this pokeemerald `GetCameraCoords`, folding changed 25 SSA values to 22 and 1 constant memory site to 2. The newly visible load of `0x03005d8c` yields a pointer with unsigned 16-bit fields at `+0` and `+2`. `uv run tools/diff_gba.py --fold-readonly --require-real-fixtures --cases 0` checks the full trace; it observed 11 executed literal replacements across `CalcCRC16` cases and one in `GetCameraCoords`.
+
 ## Phase 7: interfaces and limits
 
 - **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.

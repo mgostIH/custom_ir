@@ -111,6 +111,7 @@ pub(super) fn analyze(
         signatures: BTreeMap::new(),
         frames: BTreeMap::new(),
         calls: BTreeMap::new(),
+        constant_accesses: BTreeMap::new(),
         constraints: Graph::default(),
     };
     let mut local_offsets = vec![0; addresses.len()];
@@ -144,6 +145,11 @@ pub(super) fn analyze(
                 result
                     .values
                     .insert((addr, value), rebase(node, base + offset));
+            }
+            for (site, mut access) in local.constant_accesses {
+                access.address_node = rebase(access.address_node, base + offset);
+                access.payload = rebase(access.payload, base + offset);
+                result.constant_accesses.insert((addr, site), access);
             }
             locals.push((local.signature, local.calls));
         }

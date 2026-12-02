@@ -2,14 +2,17 @@
 //!
 //! Request: stop budget NZCV/T R0..R15 code-base code RAM-base RAM (hex).
 //! Reply: OK/ERR NZCV/T R0..R15 RAM accesses [error]; one line in either direction.
+//! `--fold-readonly` appends an executed literal-fold count before any error.
 use arch_common::{Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, bus::GbaBus, cpu::RegisterFile};
 use ir_core::{
-    ast::{Bits, RegId, Width},
+    ast::{Bits, Function, Op, Operand, RegId, Width},
     provenance::Address,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{MemoryContract, canonicalize_with_contract, optimize_with_contract};
+use ir_passes::{
+    MemoryContract, canonicalize_with_contract, fold_readonly_memory, optimize_with_contract,
+};
 use std::io::{self, BufRead, Write};
 
 const T_BIT: u32 = 1 << 5;
@@ -21,13 +24,17 @@ enum Pipeline {
     L0,
     L1,
     Egglog,
+    FoldReadonly,
 }
+
+type AccessRecord = (char, u64, u16, u64);
 
 struct Env {
     regs: RegisterFile,
     ram: Ram,
     code: Ram,
-    accesses: Vec<(char, u64, u16, u64)>,
+    accesses: Vec<AccessRecord>,
+    folded_reads: usize,
 }
 
 impl MachineEnv for &mut Env {
@@ -40,7 +47,7 @@ impl MachineEnv for &mut Env {
         match event {
             Event::ReadMem(address, access) => {
                 let result = if in_code(address) {
-                    self.code.event(event)
+                    self.code.load(address, access).map(Some)
                 } else {
                     self.ram.event(event)
                 }?;
@@ -85,6 +92,17 @@ impl Env {
         }
     }
 
+    fn readonly_rom(&self) -> Option<(u64, &[u8])> {
+        let start = self.code.base;
+        let end = start.checked_add(self.code.bytes.len() as u64)?;
+        // Only the primary Game Pak ROM window, not the EEPROM or save windows.
+        // Decline spans that overlap the cartridge GPIO registers.
+        ((0x0800_0000..0x0a00_0000).contains(&start)
+            && end <= 0x0a00_0000
+            && (end <= 0x0800_00c4 || start >= 0x0800_00ca))
+            .then_some((start, self.code.bytes.as_slice()))
+    }
+
     fn replay(&mut self, stop: u64, budget: u32, pipeline: Pipeline) -> Result<(), String> {
         // Error replies include the architectural state at the faulting memory access.
         let contract = MemoryContract::PreciseFaults;
@@ -112,7 +130,7 @@ impl Env {
             };
             let failed_at = |error| format!("{address:?}: {error}");
             // Code is immutable for one request. Reuse lifted functions on real loop backedges.
-            let function = match functions.entry(address) {
+            let (function, folded_literals) = match functions.entry(address) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     let f = Gba
@@ -120,19 +138,36 @@ impl Env {
                         .map_err(failed_at)?
                         .function;
                     e.insert(match pipeline {
-                        Pipeline::L0 => f,
-                        Pipeline::L1 => {
-                            canonicalize_with_contract(&f, contract).map_err(failed_at)?
+                        Pipeline::L0 => (f, Vec::new()),
+                        Pipeline::L1 | Pipeline::FoldReadonly => {
+                            let l1 = canonicalize_with_contract(&f, contract).map_err(failed_at)?;
+                            if matches!(pipeline, Pipeline::FoldReadonly) {
+                                let rom = self.readonly_rom();
+                                let folded = fold_readonly_memory(&l1, rom.as_slice())
+                                    .map_err(failed_at)?;
+                                let literals = folded_literal_writes(&l1, &folded);
+                                (folded, literals)
+                            } else {
+                                (l1, Vec::new())
+                            }
                         }
-                        Pipeline::Egglog => {
-                            optimize_with_contract(&f, contract).map_err(failed_at)?
-                        }
+                        Pipeline::Egglog => (
+                            optimize_with_contract(&f, contract).map_err(failed_at)?,
+                            Vec::new(),
+                        ),
                     })
                 }
             };
+            let access_start = self.accesses.len();
             let machine = Executable::new(function).and_then(|code| code.start(&[]));
             let mut bus = GbaBus { inner: &mut *self };
             let exit = machine.and_then(|mut machine| machine.run(&mut bus, 1024));
+            if !folded_literals.is_empty() {
+                self.folded_reads += self.accesses[access_start..]
+                    .iter()
+                    .filter(|access| folded_literals.contains(access))
+                    .count();
+            }
             match exit.map_err(failed_at)? {
                 Exit::IndirectJump(next) if next == self.address() => {}
                 exit
@@ -147,7 +182,12 @@ impl Env {
         unreachable!()
     }
 
-    fn respond(&self, out: &mut impl Write, result: Result<(), String>) -> io::Result<()> {
+    fn respond(
+        &self,
+        out: &mut impl Write,
+        result: Result<(), String>,
+        pipeline: Pipeline,
+    ) -> io::Result<()> {
         let flags = self.regs.cpsr() & FLAGS;
         write!(
             out,
@@ -171,11 +211,49 @@ impl Env {
             }
             write!(out, "{kind}{addr:08x}:{width}:{value:x}")?;
         }
+        if matches!(pipeline, Pipeline::FoldReadonly) {
+            write!(out, " {}", self.folded_reads)?;
+        }
         if let Err(error) = result {
             write!(out, " {}", error.escape_default())?;
         }
         writeln!(out)
     }
+}
+
+/// Evidence for the literal-load fixtures: the original memory event survives,
+/// but a register write consuming its result now consumes the literal instead.
+fn folded_literal_writes(l1: &Function, folded: &Function) -> Vec<AccessRecord> {
+    let before = l1.blocks.iter().flat_map(|block| &block.insts);
+    let after = || folded.blocks.iter().flat_map(|block| &block.insts);
+    before
+        .clone()
+        .filter_map(|read| {
+            let (Op::ReadMem(access), [Operand::Imm(address)], [result]) =
+                (&read.op, read.args.as_slice(), read.results.as_slice())
+            else {
+                return None;
+            };
+            if !after().any(|inst| inst == read) {
+                return None;
+            }
+            before.clone().find_map(|write| {
+                if !matches!(write.op, Op::WriteReg(..))
+                    || write.args.as_slice() != [Operand::Value(result.id)]
+                {
+                    return None;
+                }
+                after().find_map(|inst| {
+                    let [Operand::Imm(value)] = inst.args.as_slice() else {
+                        return None;
+                    };
+                    (inst.op == write.op).then(|| {
+                        ('r', address.low_u64(), access.width.bits() / 8, value.low_u64())
+                    })
+                })
+            })
+        })
+        .collect()
 }
 
 fn parse(line: &str) -> Result<(Env, u64, u32), String> {
@@ -209,6 +287,7 @@ fn parse(line: &str) -> Result<(Env, u64, u32), String> {
             ram,
             code,
             accesses: Vec::new(),
+            folded_reads: 0,
         },
         stop,
         budget,
@@ -230,14 +309,15 @@ fn main() -> io::Result<()> {
         [] => Pipeline::L0,
         [arg] if arg == "--l1" => Pipeline::L1,
         [arg] if arg == "--egglog" => Pipeline::Egglog,
-        _ => return Err(io::Error::other("usage: gba_runner [--l1|--egglog]")),
+        [arg] if arg == "--fold-readonly" => Pipeline::FoldReadonly,
+        _ => return Err(io::Error::other("usage: gba_runner [--l1|--egglog|--fold-readonly]")),
     };
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         match parse(&line?) {
             Ok((mut env, stop, budget)) => {
                 let result = env.replay(stop, budget, pipeline);
-                env.respond(&mut out, result)?;
+                env.respond(&mut out, result, pipeline)?;
             }
             Err(error) => writeln!(out, "BAD {error}")?,
         }

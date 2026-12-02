@@ -12,6 +12,7 @@ pub(crate) struct Local {
     pub values: BTreeMap<ValueId, Node>,
     pub signature: Signature,
     pub calls: BTreeMap<BlockId, CallInfo>,
+    pub constant_accesses: Vec<(Site, ConstantAccess)>,
 }
 type Regs = BTreeSet<RegId>;
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -184,6 +185,7 @@ struct Extract<'a> {
     defs: BTreeMap<ValueId, &'a Inst>,
     pointer_width: Width,
     mem: Vec<(Site, Node, Field, Node)>,
+    constant_accesses: Vec<(Site, ConstantAccess)>,
 }
 impl Extract<'_> {
     fn arg(&mut self, v: &Operand) -> Node {
@@ -290,16 +292,23 @@ impl Extract<'_> {
                 } else {
                     (AccessKind::Store, b.expect("verified store"))
                 };
-                self.mem.push((
-                    site,
-                    addr,
-                    Field {
-                        offset: 0,
-                        width: m.width,
-                        access,
-                    },
-                    value,
-                ));
+                let field = Field {
+                    offset: 0,
+                    width: m.width,
+                    access,
+                };
+                if let Some(address) = self.constant(&i.args[0]).map(Bits::low_u64) {
+                    self.constant_accesses.push((
+                        site,
+                        ConstantAccess {
+                            address,
+                            address_node: addr,
+                            field,
+                            payload: value,
+                        },
+                    ));
+                }
+                self.mem.push((site, addr, field, value));
             }
             Op::Const(_) => {}
             Op::Select => {
@@ -490,6 +499,7 @@ pub(crate) fn extract(
             .collect(),
         pointer_width: abi.pointer_width,
         mem: vec![],
+        constant_accesses: vec![],
     };
     let interface = &known[&key];
     let live = liveness(f, &interface.outputs, known, abi);
@@ -624,5 +634,6 @@ pub(crate) fn extract(
         values: x.ids,
         signature,
         calls,
+        constant_accesses: x.constant_accesses,
     }
 }

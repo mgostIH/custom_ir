@@ -105,6 +105,19 @@ impl Bits {
         }
     }
 
+    /// Constructs from unsigned big-endian bytes, truncating or zero-padding to `width`.
+    pub fn from_be_bytes(width: Width, bytes: &[u8]) -> Self {
+        let len = bytes.len().min(usize::from(width.bits().div_ceil(8)));
+        let bytes = &bytes[bytes.len() - len..];
+        if width.bits() <= 64 {
+            let mut word = [0; 8];
+            word[8 - len..].copy_from_slice(bytes);
+            Self::from_u64(width, u64::from_be_bytes(word))
+        } else {
+            Self::from_biguint(width, BigUint::from_bytes_be(bytes))
+        }
+    }
+
     /// Returns exactly `ceil(width / 8)` little-endian bytes, with zero high padding.
     pub fn to_le_bytes(&self) -> Vec<u8> {
         let len = usize::from(self.width.bits().div_ceil(8));

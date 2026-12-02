@@ -14,6 +14,11 @@ registers or bytes are masked, and no mismatches are ignored.
 Compare complete RAM and ordered data access addresses/sizes/values (including
 ROM literal reads), both execution modes and every GPR including the canonical PC.
 Unicorn and Rust start at the same address and stop at the same sentinel PC.
+
+Use `uv run tools/diff_gba.py --fold-readonly --cases 0` to compare folded
+canonical L1 on the real Emerald fixtures plus a global-pointer accessor.
+This mode requires the ELF and verifies that executed ROM reads actually
+became literals at their uses without removing those reads from the trace.
 """
 
 import argparse
@@ -27,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from elftools.common.exceptions import ELFError
+from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
 from unicorn import (
     UC_ARCH_ARM,
@@ -63,6 +69,7 @@ FLAGS = 0xF0000000 | T
 REGS = (*range(UC_ARM_REG_R0, UC_ARM_REG_R12 + 1), UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC)
 WORDS = (0, 1, 2, 0x7FFFFFFE, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF)
 SHIFTS = (0, 1, 7, 31, 32, 33, 63, 64, 127, 254, 255, 256, 257, 0x80000000, 0x80000020)
+CAMERA_ROUTINE = "GetCameraCoords"
 Access = tuple[str, int, int, int]
 
 
@@ -76,10 +83,11 @@ class Case:
     regs: tuple[int, ...]
     flags: int
     ram: bytes
+    ram_base: int = RAM
 
     def request(self) -> str:
         fields = (self.stop, self.budget, self.flags, *self.regs, self.code_base)
-        return " ".join([*(f"{v:x}" for v in fields), self.code.hex(), f"{RAM:x}", self.ram.hex()]) + "\n"
+        return " ".join([*(f"{v:x}" for v in fields), self.code.hex(), f"{self.ram_base:x}", self.ram.hex()]) + "\n"
 
     def describe(self) -> dict:
         return dict(
@@ -88,7 +96,7 @@ class Case:
             code=self.code.hex(),
             stop=hex(self.stop),
             budget=self.budget,
-            ram_base=hex(RAM),
+            ram_base=hex(self.ram_base),
             regs=list(map(hex, self.regs)),
             nzcv_t=hex(self.flags),
             ram=self.ram.hex(),
@@ -113,15 +121,16 @@ class State:
         )
 
 
-def rust_state(process: subprocess.Popen, case: Case) -> State:
+def rust_state(process: subprocess.Popen, case: Case, fold_readonly: bool) -> tuple[State, int]:
     process.stdin.write(case.request())
     process.stdin.flush()
     line = process.stdout.readline()
     if not line:
         raise RuntimeError("Rust runner exited without a response")
-    fields = line.rstrip("\n").split(" ", maxsplit=20)
+    state_fields = 21 if fold_readonly else 20
+    fields = line.rstrip("\n").split(" ", maxsplit=state_fields)
     status = fields[0]
-    if status not in ("OK", "ERR") or len(fields) != (20 if status == "OK" else 21):
+    if status not in ("OK", "ERR") or len(fields) != state_fields + (status == "ERR"):
         raise RuntimeError(f"bad Rust runner response: {line.rstrip()}")
     accesses = []
     if fields[19] != "-":
@@ -133,8 +142,8 @@ def rust_state(process: subprocess.Popen, case: Case) -> State:
         int(fields[1], 16),
         bytes.fromhex(fields[18]),
         tuple(accesses),
-        fields[20] if status == "ERR" else None,
-    )
+        fields[state_fields] if status == "ERR" else None,
+    ), int(fields[20]) if fold_readonly else 0
 
 
 def oracle_state(case: Case) -> State:
@@ -144,8 +153,10 @@ def oracle_state(case: Case) -> State:
     code_end = case.code_base + len(case.code)
     uc.mem_map(page, ((code_end - page + PAGE - 1) & -PAGE), UC_PROT_READ | UC_PROT_EXEC)
     uc.mem_write(case.code_base, case.code)
-    uc.mem_map(RAM, PAGE, UC_PROT_READ | UC_PROT_WRITE)
-    uc.mem_write(RAM, case.ram)
+    ram_page = case.ram_base & -PAGE
+    ram_end = case.ram_base + len(case.ram)
+    uc.mem_map(ram_page, ((ram_end - ram_page + PAGE - 1) & -PAGE), UC_PROT_READ | UC_PROT_WRITE)
+    uc.mem_write(case.ram_base, case.ram)
     # Select System mode before writing its banked SP/LR; emu_start's low bit enters Thumb.
     uc.reg_write(UC_ARM_REG_CPSR, (case.flags & ~T) | 0x1F)
     uc.reg_write_batch(tuple(zip(REGS, case.regs)))
@@ -163,7 +174,7 @@ def oracle_state(case: Case) -> State:
         reading = kind == UC_MEM_READ
         if size > 1 and address % size:
             error = f"unaligned {size}-byte data access outside oracle overlap at {address:#x}"
-        elif not (RAM <= address <= RAM + len(case.ram) - size
+        elif not (case.ram_base <= address <= ram_end - size
                   or (reading and case.code_base <= address <= code_end - size)):
             error = f"data access outside mapped image at {address:#x}"
         if error is not None:
@@ -187,7 +198,7 @@ def oracle_state(case: Case) -> State:
     return State(
         regs,
         uc.reg_read(UC_ARM_REG_CPSR) & FLAGS,
-        bytes(uc.mem_read(RAM, len(case.ram))),
+        bytes(uc.mem_read(case.ram_base, len(case.ram))),
         tuple(accesses),
         error,
     )
@@ -202,15 +213,15 @@ def thumb(*insns: int) -> bytes:
 
 
 def make_case(name, rng, index, code, *, is_thumb=False, regs=None, ram=None,
-              code_base=CODE, entry=None, stop=None, budget=128):
+              code_base=CODE, entry=None, stop=None, budget=128, ram_base=RAM):
     initial = [rng.choice(WORDS) if rng.getrandbits(1) else rng.getrandbits(32) for _ in range(13)]
-    initial.extend((RAM + 240, rng.getrandbits(32), code_base if entry is None else entry))
+    initial.extend((ram_base + 240, rng.getrandbits(32), code_base if entry is None else entry))
     for reg, value in (regs or {}).items():
         initial[reg] = value
     return Case(
         name, code_base, code, code_base + len(code) if stop is None else stop, budget,
         tuple(initial), ((index & 15) << 28) | (T if is_thumb else 0),
-        rng.randbytes(RAM_SIZE) if ram is None else bytes(ram),
+        rng.randbytes(RAM_SIZE) if ram is None else bytes(ram), ram_base,
     )
 
 
@@ -418,7 +429,7 @@ def mixed_mode(rng, index):
 GENERATORS = (arm_alu, thumb_alu, arm_memory, thumb_memory, arm_control, thumb_control, arm_multiply, mixed_mode)
 
 
-def compiled_routines(path: Path) -> dict[str, tuple[int, bytes]]:
+def compiled_routines(path: Path, *, fold_readonly: bool) -> tuple[dict[str, tuple[int, bytes]], int | None]:
     with path.open("rb") as file:
         elf = ELFFile(file)
         if elf["e_machine"] != "EM_ARM" or elf.elfclass != 32 or not elf.little_endian:
@@ -426,16 +437,25 @@ def compiled_routines(path: Path) -> dict[str, tuple[int, bytes]]:
         symbols = elf.get_section_by_name(".symtab")
         if symbols is None:
             raise ValueError(f"{path} has no symbol table; use an unstripped Emerald ELF")
-        result = {}
-        for name in ROUTINES:
+
+        def defined_symbol(name, kind):
             found = [sym for sym in symbols.get_symbol_by_name(name) or ()
-                     if sym["st_info"]["type"] == "STT_FUNC" and sym["st_size"]
+                     if sym["st_info"]["type"] == kind and sym["st_size"]
                      and isinstance(sym["st_shndx"], int)]
             if len(found) != 1:
-                raise ValueError(f"expected one defined {name} function symbol in {path}, got {len(found)}")
-            sym = found[0]
+                raise ValueError(f"expected one defined {name} {kind} symbol in {path}, got {len(found)}")
+            return found[0]
+
+        result = {}
+        names = (*ROUTINES, CAMERA_ROUTINE) if fold_readonly else ROUTINES
+        for name in names:
+            sym = defined_symbol(name, "STT_FUNC")
             entry = sym["st_value"]
             section = elf.get_section(sym["st_shndx"])
+            flags = section["sh_flags"]
+            if fold_readonly and (section["sh_type"] != "SHT_PROGBITS"
+                                  or not flags & SH_FLAGS.SHF_ALLOC or flags & SH_FLAGS.SHF_WRITE):
+                raise ValueError(f"{name} is not in a file-backed read-only section in {path}")
             offset = (entry & ~1) - section["sh_addr"]
             if not 0 <= offset <= section["sh_size"] - sym["st_size"]:
                 raise ValueError(f"{name} extends outside its ELF section")
@@ -444,7 +464,13 @@ def compiled_routines(path: Path) -> dict[str, tuple[int, bytes]]:
             if len(code) != sym["st_size"]:
                 raise ValueError(f"truncated code for {name} in {path}")
             result[name] = (entry, code)
-        return result
+        global_pointer = None
+        if fold_readonly:
+            sym = defined_symbol("gSaveBlock1Ptr", "STT_OBJECT")
+            global_pointer = sym["st_value"]
+            if sym["st_size"] != 4 or global_pointer % 4 or not 0x03000000 <= global_pointer <= 0x03007FFC:
+                raise ValueError(f"gSaveBlock1Ptr is not an aligned IWRAM pointer in {path}")
+        return result, global_pointer
 
 
 def fallback_routines() -> dict[str, tuple[int, bytes]]:
@@ -502,11 +528,26 @@ def fixture_cases(routines, seed) -> Iterator[Case]:
                             code_base=entry & ~1, stop=RETURN, regs=regs, ram=ram, budget=4096)
 
 
-def compare(process, case, seed, index):
+def camera_case(routines, seed, global_pointer):
+    entry, code = routines[CAMERA_ROUTINE]
+    rng = random.Random(seed)
+    ram_base = global_pointer & -RAM_SIZE
+    # Keep the mutable pointer at its ELF address. Put the pointed-to camera
+    # fields, output slots, and stack in the other half of the same RAM image.
+    half = RAM_SIZE // 2
+    scratch = ram_base + (half if global_pointer - ram_base < half else 0)
+    ram = bytearray(rng.randbytes(RAM_SIZE))
+    struct.pack_into("<I", ram, global_pointer - ram_base, scratch)
+    regs = {0: scratch + 4, 1: scratch + 6, 13: scratch + half, 14: RETURN | (entry & 1)}
+    return make_case(CAMERA_ROUTINE, rng, 0, code, is_thumb=bool(entry & 1),
+                     code_base=entry & ~1, stop=RETURN, regs=regs, ram=ram, ram_base=ram_base)
+
+
+def compare(process, case, seed, index, fold_readonly) -> int | None:
     oracle = lifted = None
     try:
         oracle = oracle_state(case)
-        lifted = rust_state(process, case)
+        lifted, folded_reads = rust_state(process, case, fold_readonly)
         if oracle.error or lifted.error or oracle != lifted:
             raise RuntimeError("execution error" if oracle.error or lifted.error else "state mismatch")
     except (OSError, RuntimeError, ValueError, UcError) as exc:
@@ -515,16 +556,20 @@ def compare(process, case, seed, index):
             unicorn=oracle.describe() if oracle is not None else None,
             rust=lifted.describe() if lifted is not None else None,
         ), indent=2), file=sys.stderr)
-        return False
-    return True
+        return None
+    return folded_reads
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cases", type=int, default=10240, help="randomized sequences (default: %(default)s; 0 runs only fixtures)")
     pipeline = parser.add_mutually_exclusive_group()
-    pipeline.add_argument("--l1", action="store_true", help="execute canonicalized L1 rather than raw L0")
-    pipeline.add_argument("--egglog", action="store_true", help="execute equality-saturated L1")
+    pipeline.add_argument("--l1", dest="runner_arg", action="store_const", const="--l1",
+                          help="execute canonicalized L1 rather than raw L0")
+    pipeline.add_argument("--egglog", dest="runner_arg", action="store_const", const="--egglog",
+                          help="execute equality-saturated L1")
+    pipeline.add_argument("--fold-readonly", dest="runner_arg", action="store_const", const="--fold-readonly",
+                          help="fold ROM read results in canonical L1 (requires real Emerald fixtures)")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0xA7D1, help="random seed, decimal or 0x-prefixed")
     parser.add_argument("--elf", type=Path, help=f"unstripped Emerald ELF (auto-detects {DEFAULT_ELF})")
     parser.add_argument("--require-real-fixtures", action="store_true", help="fail rather than use built-in snippets when the ELF is absent")
@@ -532,9 +577,11 @@ def main() -> int:
     if args.cases < 0:
         parser.error("--cases must be nonnegative")
     path = args.elf or DEFAULT_ELF
-    if args.elf or args.require_real_fixtures or path.is_file():
+    fold_readonly = args.runner_arg == "--fold-readonly"
+    global_pointer = None
+    if args.elf or args.require_real_fixtures or fold_readonly or path.is_file():
         try:
-            routines = compiled_routines(path)
+            routines, global_pointer = compiled_routines(path, fold_readonly=fold_readonly)
         except (OSError, ValueError, ELFError) as exc:
             parser.error(str(exc))
         source = str(path)
@@ -543,29 +590,44 @@ def main() -> int:
         source = "built-in snippets (Emerald ELF absent)"
     with subprocess.Popen(
         ["cargo", "run", "--quiet", "--release", "-p", "arch-gba", "--example", "gba_runner",
-         *(["--", "--egglog"] if args.egglog else ["--", "--l1"] if args.l1 else [])],
+         *(["--", args.runner_arg] if args.runner_arg else [])],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
     ) as process:
         rng = random.Random(args.seed)
         for index in range(args.cases):
             group, slot = divmod(index, len(GENERATORS))
             case = GENERATORS[slot](rng, group)
-            if not compare(process, case, args.seed, index):
+            if compare(process, case, args.seed, index, fold_readonly) is None:
                 return 1
         # Stop between halves with one instruction of fuel; a fused BL would skip the sentinel.
         pc = CODE + PAGE - 2
         boundary = make_case("page-crossing-bl-prefix", rng, 0, thumb(0xF000, 0xF800),
                              is_thumb=True, code_base=pc, stop=pc + 2, budget=1)
-        if not compare(process, boundary, args.seed, None):
+        if compare(process, boundary, args.seed, None, fold_readonly) is None:
             return 1
-        count = 0
+        count = crc_folds = 0
         for case in fixture_cases(routines, args.seed):
-            if not compare(process, case, args.seed, None):
+            folds = compare(process, case, args.seed, None, fold_readonly)
+            if folds is None:
                 return 1
             count += 1
+            if case.name.startswith("CalcCRC16/"):
+                crc_folds += folds
+        if global_pointer is not None:
+            camera_folds = compare(process, camera_case(routines, args.seed, global_pointer),
+                                   args.seed, None, fold_readonly)
+            if camera_folds is None:
+                return 1
+            if not crc_folds or not camera_folds:
+                print(f"missing executed ROM literal replacements: CalcCRC16={crc_folds}, "
+                      f"{CAMERA_ROUTINE}={camera_folds}", file=sys.stderr)
+                return 1
     if process.returncode:
         return 1
     print(f"matched {args.cases} randomized sequences and {count} fixture runs ({source}); seed={args.seed:#x}")
+    if global_pointer is not None:
+        print(f"matched {CAMERA_ROUTINE}; executed ROM literal replacements: "
+              f"CalcCRC16={crc_folds}, {CAMERA_ROUTINE}={camera_folds}")
     return 0
 
 

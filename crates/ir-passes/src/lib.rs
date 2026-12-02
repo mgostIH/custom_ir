@@ -5,6 +5,8 @@ pub use ir_core::MemoryContract;
 use ir_core::{ast::Function, verify::verify};
 pub mod cfg;
 pub mod promote;
+mod readonly;
+pub use readonly::fold_readonly_memory;
 pub mod saturate;
 pub mod simplify;
 

@@ -6,11 +6,18 @@ use ir_eval::pure::eval_pure;
 
 /// Simplify a verified function in place without moving or discarding live architectural events.
 pub fn simplify(f: &mut Function) -> Result<(), String> {
+    simplify_with_reads(f, |_, _| None)
+}
+
+pub(super) fn simplify_with_reads(
+    f: &mut Function,
+    read: impl Fn(u64, Access) -> Option<Bits>,
+) -> Result<(), String> {
     loop {
         let cfg = Cfg::new(f);
         let mut defs = definitions(f);
         let mut fresh = 0;
-        propagate(f, &cfg, &defs)?;
+        propagate(f, &cfg, &defs, &read)?;
         let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
         if changed_edges {
             let reachable = Cfg::new(f);
@@ -177,7 +184,12 @@ fn copy_source<'a>(i: &'a Inst, defs: &Defs) -> Option<&'a Operand> {
     }
 }
 
-fn propagate(f: &mut Function, cfg: &Cfg, defs: &Defs) -> Result<(), String> {
+fn propagate(
+    f: &mut Function,
+    cfg: &Cfg,
+    defs: &Defs,
+    read: &impl Fn(u64, Access) -> Option<Bits>,
+) -> Result<(), String> {
     let mut aliases = HashMap::new();
     let mut folded = Vec::new();
     for &block in &cfg.order {
@@ -210,6 +222,13 @@ fn propagate(f: &mut Function, cfg: &Cfg, defs: &Defs) -> Result<(), String> {
         for i in &mut b.insts {
             for a in &mut i.args {
                 substitute(a, &aliases);
+            }
+            // Specialize the successful result, not the event. Replay must
+            // still see exactly this access (including faults and ordering).
+            if let (Op::ReadMem(access), [Operand::Imm(addr)]) = (&i.op, i.args.as_slice())
+                && let Some(value) = read(addr.low_u64(), *access)
+            {
+                aliases.insert(i.results[0].id, Operand::Imm(value));
             }
             if !i.op.is_total_pure() {
                 continue;

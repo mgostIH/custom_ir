@@ -5,7 +5,10 @@
 //! This is a finite, direct-call analysis of observed capabilities, not Retypd's
 //! full pushdown constraint-language inference or a C type reconstruction pass.
 use arch_common::Abi;
-use ir_core::{ast::*, provenance::Address};
+use ir_core::{
+    ast::*,
+    provenance::{Address, Site},
+};
 use std::collections::BTreeMap;
 mod extract;
 pub mod frame;
@@ -13,7 +16,7 @@ pub mod model;
 mod module;
 pub mod solve;
 pub mod view;
-pub use model::{AccessKind, Field, Graph, Inferred, Node, Tag};
+pub use model::{AccessKind, ConstantAccess, Field, Graph, Inferred, Node, Tag};
 #[derive(Clone, Debug, Default)]
 pub struct Signature {
     /// ABI registers actually observed as live-ins; outputs are possible returned registers,
@@ -34,6 +37,9 @@ pub struct Analysis {
     pub signatures: BTreeMap<Address, Signature>,
     pub frames: BTreeMap<Address, frame::Frame>,
     pub calls: BTreeMap<(Address, BlockId), CallInfo>,
+    /// Constant effective addresses in the analyzed IR, keyed by function and IR site.
+    /// Sites are not source-machine provenance and are not stable across IR transforms.
+    pub constant_accesses: BTreeMap<(Address, Site), ConstantAccess>,
     pub constraints: Graph,
 }
 /// Analyze direct calls from callees to callers. Mutually recursive functions share a

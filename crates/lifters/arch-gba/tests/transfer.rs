@@ -156,6 +156,28 @@ fn arm_literal_load_and_pc_writes() {
 }
 
 #[test]
+fn readonly_view_does_not_replace_an_unaligned_rotating_rom_read() -> Result<(), String> {
+    let l0 = Gba
+        .lift(Window {
+            address: Address {
+                context: ARM,
+                pc: PC.into(),
+            },
+            bytes: &0xe59f_0001u32.to_le_bytes(), // LDR r0,[pc,#1]
+        })?
+        .function;
+    let mut ram = state();
+    ram.base = u64::from(PC + 8);
+    put_word(&mut ram, 0, 0x4433_2211);
+    put_word(&mut ram, 4, 0xddcc_bbaa);
+    let view = ir_passes::fold_readonly_memory(&canonicalize(&l0)?, &[(ram.base, &ram.bytes)])?;
+    let mut bus = GbaBus { inner: ram };
+    Executable::new(&view)?.start(&[])?.run(&mut bus, 64)?;
+    assert_eq!(get(&bus.inner, 0), 0x1144_3322);
+    Ok(())
+}
+
+#[test]
 fn thumb_literal_aligns_pipeline_pc_and_never_uses_ldr_rotation() {
     let mut ram = state();
     put_word(&mut ram, 8, 0x1122_3344);

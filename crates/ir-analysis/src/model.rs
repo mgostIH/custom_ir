@@ -26,6 +26,19 @@ pub struct Field {
     pub access: AccessKind,
 }
 
+/// One memory reference whose effective address is a literal or SSA constant. The number
+/// is not a recovered symbol, object boundary, or alias class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConstantAccess {
+    pub address: u64,
+    /// The pointer evidence node for this address operand, not interned by numeric address.
+    pub address_node: Node,
+    /// The observed access at offset zero from the exact effective address.
+    pub field: Field,
+    /// The value read from or written to memory, indexing `Analysis::types`.
+    pub payload: Node,
+}
+
 /// A directional address preimage, from a derived address back to its base.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct Affine {
