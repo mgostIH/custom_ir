@@ -222,17 +222,6 @@ fn check_widths(
     Ok(())
 }
 
-fn edges(term: &Term) -> [Option<&Edge>; 2] {
-    match term {
-        Term::Jump(edge)
-        | Term::Call {
-            continuation: edge, ..
-        } => [Some(edge), None],
-        Term::BranchIf { yes, no, .. } => [Some(yes), Some(no)],
-        Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => [None, None],
-    }
-}
-
 // Store incoming edges in one allocation rather than a separate vector per block.
 struct Incoming {
     block: usize,
@@ -260,7 +249,7 @@ fn cfg(function: &Function) -> Result<Cfg, String> {
     let mut incoming = Vec::with_capacity(n - 1);
     let mut seen = vec![false; n];
     let mut order = Vec::with_capacity(n);
-    let mut stack = vec![(0, edges(&function.blocks[0].term).into_iter().flatten())];
+    let mut stack = vec![(0, function.blocks[0].term.edges())];
     seen[0] = true;
     while let Some((from, successors)) = stack.last_mut() {
         if let Some(edge) = successors.next() {
@@ -275,7 +264,7 @@ fn cfg(function: &Function) -> Result<Cfg, String> {
             *head = Some(incoming.len() - 1);
             if !seen[to] {
                 seen[to] = true;
-                stack.push((to, edges(&function.blocks[to].term).into_iter().flatten()));
+                stack.push((to, function.blocks[to].term.edges()));
             }
         } else {
             order.push(*from);

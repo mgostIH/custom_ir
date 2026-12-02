@@ -16,6 +16,7 @@ dependencies = [
  "arch-common",
  "ir-core",
  "ir-eval",
+ "ir-passes",
  "unarm",
 ]
 
@@ -190,6 +191,16 @@ dependencies = [
  "ir-core",
  "num-bigint",
  "num-traits",
+]
+
+[[package]]
+name = "ir-passes"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "ir-core",
+ "ir-eval",
 ]
 
 [[package]]

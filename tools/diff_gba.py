@@ -522,6 +522,7 @@ def compare(process, case, seed, index):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cases", type=int, default=10240, help="randomized sequences (default: %(default)s; 0 runs only fixtures)")
+    parser.add_argument("--l1", action="store_true", help="execute canonicalized L1 rather than raw L0")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0xA7D1, help="random seed, decimal or 0x-prefixed")
     parser.add_argument("--elf", type=Path, help=f"unstripped Emerald ELF (auto-detects {DEFAULT_ELF})")
     parser.add_argument("--require-real-fixtures", action="store_true", help="fail rather than use built-in snippets when the ELF is absent")
@@ -539,7 +540,8 @@ def main() -> int:
         routines = fallback_routines()
         source = "built-in snippets (Emerald ELF absent)"
     with subprocess.Popen(
-        ["cargo", "run", "--quiet", "--release", "-p", "arch-gba", "--example", "gba_runner"],
+        ["cargo", "run", "--quiet", "--release", "-p", "arch-gba", "--example", "gba_runner",
+         *(["--", "--l1"] if args.l1 else [])],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
     ) as process:
         rng = random.Random(args.seed)
@@ -548,6 +550,12 @@ def main() -> int:
             case = GENERATORS[slot](rng, group)
             if not compare(process, case, args.seed, index):
                 return 1
+        # Stop between halves with one instruction of fuel; a fused BL would skip the sentinel.
+        pc = CODE + PAGE - 2
+        boundary = make_case("page-crossing-bl-prefix", rng, 0, thumb(0xF000, 0xF800),
+                             is_thumb=True, code_base=pc, stop=pc + 2, budget=1)
+        if not compare(process, boundary, args.seed, None):
+            return 1
         count = 0
         for case in fixture_cases(routines, args.seed):
             if not compare(process, case, args.seed, None):

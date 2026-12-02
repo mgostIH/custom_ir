@@ -76,7 +76,7 @@ impl Env {
         }
     }
 
-    fn replay(&mut self, stop: u64, budget: u32) -> Result<(), String> {
+    fn replay(&mut self, stop: u64, budget: u32, l1: bool) -> Result<(), String> {
         for step in 0..=budget {
             let address = self.address();
             if address.pc == stop {
@@ -92,8 +92,17 @@ impl Env {
                 .and_then(|offset| self.code.bytes.get(offset..))
                 .filter(|bytes| !bytes.is_empty())
                 .ok_or_else(|| format!("fetch outside code image at {address:?}"))?;
+            // Unicorn translates Thumb BL halves separately across a 4-KiB guest page.
+            let bytes = if address.context == THUMB && address.pc & 0xfff == 0xffe {
+                &bytes[..bytes.len().min(2)]
+            } else {
+                bytes
+            };
             let failed_at = |error| format!("{address:?}: {error}");
-            let lifted = Gba.lift(Window { address, bytes }).map_err(failed_at)?;
+            let mut lifted = Gba.lift(Window { address, bytes }).map_err(failed_at)?;
+            if l1 {
+                lifted.function = ir_passes::canonicalize(&lifted.function).map_err(failed_at)?;
+            }
             let machine = Executable::new(&lifted.function).and_then(|code| code.start(&[]));
             let exit = machine.and_then(|mut machine| machine.run(self, 1024));
             match exit.map_err(failed_at)? {
@@ -189,11 +198,16 @@ fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn main() -> io::Result<()> {
+    let l1 = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [arg] if arg == "--l1" => true,
+        _ => return Err(io::Error::other("usage: gba_runner [--l1]")),
+    };
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         match parse(&line?) {
             Ok((mut env, stop, budget)) => {
-                let result = env.replay(stop, budget);
+                let result = env.replay(stop, budget, l1);
                 env.respond(&mut out, result)?;
             }
             Err(error) => writeln!(out, "BAD {error}")?,

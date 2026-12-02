@@ -149,6 +149,31 @@ pub enum Term {
     Return(Vec<Operand>),
     TrapExit(u32),
 }
+
+macro_rules! term_visitors {
+    ($edges:ident, $visit:ident $(,$mut:tt)?) => {
+        pub fn $edges(&$($mut)? self) -> impl Iterator<Item=&$($mut)? Edge> {
+            match self {
+                Self::Jump(e) | Self::Call{continuation:e,..} => [Some(e), None],
+                Self::BranchIf{yes,no,..} => [Some(yes),Some(no)],
+                Self::IndirectJump{..}|Self::Return(_)|Self::TrapExit(_) => [None,None],
+            }.into_iter().flatten()
+        }
+        pub fn $visit(&$($mut)? self, mut f: impl FnMut(&$($mut)? Operand)) {
+            match self {
+                Self::BranchIf{cond,..}=>f(cond),
+                Self::IndirectJump{context,target}|Self::Call{context,target,..}=>{f(context);f(target);}
+                Self::Return(vs)=>vs.into_iter().for_each(&mut f),
+                Self::Jump(_)|Self::TrapExit(_)=>{}
+            }
+            for edge in self.$edges(){for v in &$($mut)? edge.args{f(v);}}
+        }
+    };
+}
+impl Term {
+    term_visitors!(edges, visit_operands);
+    term_visitors!(edges_mut, visit_operands_mut, mut);
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
     pub params: Vec<Binding>,

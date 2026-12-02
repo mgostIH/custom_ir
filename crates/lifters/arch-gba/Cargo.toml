@@ -10,6 +10,7 @@ unarm = { version = "2.3.0", default-features = false, features = ["arm", "thumb
 
 [dev-dependencies]
 ir-eval = { path = "../../ir-eval" }
+ir-passes = { path = "../../ir-passes" }
 
 [lints]
 workspace = true

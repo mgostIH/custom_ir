@@ -1,0 +1,452 @@
+use ir_core::{ast::*, text::parse, verify::verify};
+use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
+use ir_passes::simplify::simplify;
+
+fn bits(w: Width, n: u64) -> Bits {
+    Bits::from_u64(w, n)
+}
+
+fn imm(w: Width, n: u64) -> Operand {
+    Operand::Imm(bits(w, n))
+}
+
+fn optimized(source: &str) -> Result<(Function, Function), String> {
+    let before = parse(source)?;
+    verify(&before)?;
+    let mut after = before.clone();
+    simplify(&mut after)?;
+    verify(&after)?;
+    let mut again = after.clone();
+    simplify(&mut again)?;
+    assert_eq!(after, again, "simplifying twice changed the result");
+    Ok((before, after))
+}
+
+fn pure_parity<const N: usize>(
+    before: &Function,
+    after: &Function,
+    cases: impl IntoIterator<Item = [Bits; N]>,
+) -> Result<(), String> {
+    let before = Executable::new(before)?;
+    let after = Executable::new(after)?;
+    for args in cases {
+        let expected = before.start(&args)?.run(&mut Ram::default(), 1000)?;
+        let actual = after.start(&args)?.run(&mut Ram::default(), 1000)?;
+        assert_eq!(expected, actual, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn copies_and_multi_result_literals_cross_non_topological_blocks() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @copies(%x: bv8) -> (bv8, bv8, bv1, bv1, bv8, bv1, bv1) {
+        entry:
+            jump producer
+        consumer(%p: bv8):
+            %copy: bv8 = select 1:bv1, %p, %x
+            %copy2: bv8 = trunc[bv8] %copy
+            ret %copy2, %sum, %c, %v, %diff, %b, %o
+        producer:
+            %one: bv1 = const 1
+            %zero: bv1 = const 0
+            %sum: bv8, %c: bv1, %v: bv1 = adc 255:bv8, 0:bv8, %one
+            %diff: bv8, %b: bv1, %o: bv1 = sbb 128:bv8, 1:bv8, %zero
+            %input: bv8 = or %x, 0:bv8
+            %dead: bv8 = xor %x, %diff
+            jump consumer(%input)
+    }",
+    )?;
+    assert_eq!(after.blocks.len(), 1);
+    assert!(after.blocks[0].insts.is_empty());
+    assert_eq!(
+        after.blocks[0].term,
+        Term::Return(vec![
+            Operand::Value(after.params[0].id),
+            imm(Width::B8, 0),
+            imm(Width::B1, 1),
+            imm(Width::B1, 0),
+            imm(Width::B8, 127),
+            imm(Width::B1, 0),
+            imm(Width::B1, 1),
+        ])
+    );
+    pure_parity(&before, &after, [0, 3, 255].map(|x| [bits(Width::B8, x)]))
+}
+
+#[test]
+fn live_loop_parameters_still_swap_in_parallel_after_pruning_dead_cycles() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @swap(%n: bv8) -> (bv8, bv8) {
+        entry:
+            jump header(%n, 3:bv8, 7:bv8, 11:bv8, 23:bv8)
+        backedge:
+            %next: bv8 = sub %i, 1:bv8
+            %unused: bv8 = add %q, 3:bv8
+            jump header(%next, %b, %a, %unused, %p)
+        header(%i: bv8, %a: bv8, %b: bv8, %p: bv8, %q: bv8):
+            %more: bv1 = ne %i, 0:bv8
+            br_if %more, backedge, done(%a, %b)
+        done(%left: bv8, %right: bv8):
+            ret %left, %right
+    }",
+    )?;
+    let header = &after.blocks[2];
+    assert_eq!(header.params.len(), 3);
+    assert_eq!(after.blocks[1].insts.len(), 1);
+    let Term::Jump(backedge) = &after.blocks[1].term else {
+        panic!("expected a loop backedge")
+    };
+    assert_eq!(
+        &backedge.args[1..],
+        &[
+            Operand::Value(header.params[2].id),
+            Operand::Value(header.params[1].id),
+        ]
+    );
+    assert!(after.blocks[3].params.is_empty());
+    pure_parity(
+        &before,
+        &after,
+        [0, 1, 2, 3, 32, 63].map(|n| [bits(Width::B8, n)]),
+    )
+}
+
+#[test]
+fn parallel_edges_and_the_call_continuation_drop_only_dead_arguments() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @parallel(%take: bv1, %arg: bv8) -> bv8 {
+        entry:
+            br_if %take, invoke(%arg, 1:bv8), invoke(%arg, 2:bv8)
+        invoke(%live: bv8, %dead: bv8):
+            call 1:bv32, 0x8000000:bv32, resume(%live, %dead)
+        resume(%out: bv8, %discard: bv8):
+            ret %out
+    }",
+    )?;
+    assert_eq!(after.blocks.len(), 2);
+    let Term::Call { continuation, .. } = &after.blocks[0].term else {
+        panic!("lost call")
+    };
+    assert_eq!(continuation.block, BlockId(1));
+    assert!(continuation.args.is_empty());
+    assert!(after.blocks[1].params.is_empty());
+    let before = Executable::new(&before)?;
+    let after = Executable::new(&after)?;
+    for take in [0, 1] {
+        let args = [bits(Width::B1, take), bits(Width::B8, 0x96)];
+        let mut a = before.start(&args)?;
+        let mut b = after.start(&args)?;
+        let first = a.run(&mut Ram::default(), 30)?;
+        assert!(matches!(first, Exit::Call(_)));
+        assert_eq!(first, b.run(&mut Ram::default(), 30)?);
+        let second = a.run(&mut Ram::default(), 30)?;
+        assert_eq!(second, Exit::Return(vec![args[1].clone()]));
+        assert_eq!(second, b.run(&mut Ram::default(), 30)?);
+    }
+    Ok(())
+}
+
+fn condition_definition(f: &Function) -> &Inst {
+    let Operand::Value(cond) = f
+        .blocks
+        .iter()
+        .find_map(|b| {
+            if let Term::BranchIf { cond, .. } = &b.term {
+                Some(cond)
+            } else {
+                None
+            }
+        })
+        .expect("expected a conditional branch")
+    else {
+        panic!("comparison must produce an SSA value")
+    };
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.results.iter().any(|b| b.id == *cond))
+        .expect("expected an instruction defining the branch condition")
+}
+
+#[test]
+fn arm_cmp_flag_idioms_become_direct_signed_unsigned_and_equality_branches() -> Result<(), String> {
+    use Binary::*;
+    for (cond, op, swapped) in [
+        ("%z", Eq, false),
+        ("%nz", Ne, false),
+        ("%c", ULe, true),
+        ("%borrow", ULt, false),
+        ("%hi", ULt, true),
+        ("%ls", ULe, false),
+        ("%ge", SLe, true),
+        ("%lt", SLt, false),
+        ("%gt", SLt, true),
+        ("%le", SLe, false),
+    ] {
+        // The flag producer occurs later in block numbering and forwards flags on an edge.
+        let (before, after) = optimized(&format!(
+            "fn @cmp(%4294967295: bv8, %rhs: bv8) -> bv8 {{
+            entry:
+                jump producer
+            check(%sum: bv8, %borrow: bv1, %overflow: bv1):
+                %n: bv1 = extract[7, bv1] %sum
+                %z: bv1 = eq %sum, 0:bv8
+                %c: bv1 = not %borrow
+                %nz: bv1 = not %z
+                %hi: bv1 = and %c, %nz
+                %ls: bv1 = not %hi
+                %ge: bv1 = eq %n, %overflow
+                %lt: bv1 = xor %n, %overflow
+                %gt: bv1 = and %ge, %nz
+                %le: bv1 = not %gt
+                br_if {cond}, taken, fallthrough
+            taken:
+                ret 1:bv8
+            fallthrough:
+                ret 0:bv8
+            producer:
+                %r: bv8, %b: bv1, %v: bv1 = sbb %4294967295, %rhs, 0:bv1
+                jump check(%r, %b, %v)
+        }}"
+        ))?;
+        let test = condition_definition(&after);
+        let a = Operand::Value(after.params[usize::from(swapped)].id);
+        let b = Operand::Value(after.params[usize::from(!swapped)].id);
+        assert_eq!(test.op, Op::Binary(op), "{cond}");
+        assert_eq!(test.args, [a, b], "{cond}");
+        assert_eq!(
+            after.blocks.iter().map(|b| b.insts.len()).sum::<usize>(),
+            1,
+            "{cond}"
+        );
+        let samples = [0, 1, 2, 126, 127, 128, 129, 254, 255];
+        pure_parity(
+            &before,
+            &after,
+            samples
+                .into_iter()
+                .flat_map(|a| samples.map(|b| [bits(Width::B8, a), bits(Width::B8, b)])),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn adc_and_borrow_in_compare_correctly_including_single_bit_signed_values() -> Result<(), String> {
+    use Binary::*;
+    for (op, carry, prep, rhs, cond, expected, complement) in [
+        ("adc", 1, "%inv: bv1 = not %b", "%inv", "%c", ULe, false),
+        ("adc", 0, "", "%b", "%c", ULt, true),
+        ("sbb", 1, "", "%b", "%c", ULe, false),
+        ("sbb", 1, "", "%b", "%signed", SLe, false),
+    ] {
+        let (before, after) = optimized(&format!(
+            "fn @flag(%a: bv1, %b: bv1) -> bv1 {{
+            entry:
+                {prep}
+                %r: bv1, %c: bv1, %v: bv1 = {op} %a, {rhs}, {carry}:bv1
+                %n: bv1 = extract[0, bv1] %r
+                %signed: bv1 = ne %n, %v
+                br_if {cond}, taken, fallthrough
+            taken:
+                ret 1:bv1
+            fallthrough:
+                ret 0:bv1
+        }}"
+        ))?;
+        assert_eq!(condition_definition(&after).op, Op::Binary(expected));
+        assert_eq!(after.blocks[0].insts.len(), if complement { 2 } else { 1 });
+        pure_parity(
+            &before,
+            &after,
+            [0, 1]
+                .into_iter()
+                .flat_map(|a| [0, 1].map(|b| [bits(Width::B1, a), bits(Width::B1, b)])),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_pattern_requires_both_flags_from_the_same_arithmetic() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @unrelated(%a: bv8, %b: bv8, %c: bv8) -> bv1 {
+        entry:
+            %r: bv8, %borrow1: bv1, %v1: bv1 = sbb %a, %b, 0:bv1
+            %s: bv8, %borrow2: bv1, %v2: bv1 = sbb %b, %c, 0:bv1
+            %n: bv1 = extract[7, bv1] %r
+            %mixed: bv1 = xor %n, %v2
+            br_if %mixed, taken, fallthrough
+        taken:
+            ret 1:bv1
+        fallthrough:
+            ret 0:bv1
+    }",
+    )?;
+    assert_eq!(condition_definition(&after).op, Op::Binary(Binary::Xor));
+    pure_parity(
+        &before,
+        &after,
+        [[0, 0, 0], [1, 127, 128], [127, 128, 1], [128, 1, 127]]
+            .map(|inputs| inputs.map(|v| bits(Width::B8, v))),
+    )
+}
+
+#[test]
+fn dead_flags_do_not_force_multi_result_arithmetic() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @data(%a: bv8, %b: bv8, %carry: bv1) -> (bv8, bv8, bv8) {
+        entry:
+            %r: bv8, %b0: bv1, %v0: bv1 = sbb %a, %b, 0:bv1
+            %s: bv8, %b1: bv1, %v1: bv1 = sbb %a, %r, %carry
+            %t: bv8, %c: bv1, %v2: bv1 = adc %b, %s, 1:bv1
+            ret %r, %s, %t
+    }",
+    )?;
+    assert!(
+        after.blocks[0]
+            .insts
+            .iter()
+            .all(|i| i.results.len() == 1 && !matches!(i.op, Op::Adc | Op::Sbb))
+    );
+    pure_parity(
+        &before,
+        &after,
+        [[0, 0, 0], [0, 255, 1], [127, 128, 0], [128, 1, 1]]
+            .map(|[a, b, c]| [bits(Width::B8, a), bits(Width::B8, b), bits(Width::B1, c)]),
+    )
+}
+
+#[derive(Default)]
+struct Host {
+    ram: Ram,
+    trace: Vec<(String, Option<Bits>)>,
+}
+impl MachineEnv for Host {
+    fn event(&mut self, e: Event<'_>) -> Result<Option<Bits>, String> {
+        let reg = RegId(0);
+        self.trace
+            .push((format!("{e:?}"), self.ram.regs.get(&reg).cloned()));
+        match e {
+            Event::Barrier(3) => {
+                self.ram.regs.insert(reg, bits(Width::B8, 42));
+                Ok(None)
+            }
+            Event::DeviceWrite(7, _) => Ok(None),
+            Event::ReadReg(..)
+            | Event::WriteReg(..)
+            | Event::ReadMem(..)
+            | Event::WriteMem(..)
+            | Event::Trap(..)
+            | Event::Barrier(..)
+            | Event::DeviceRead(..)
+            | Event::DeviceWrite(..) => self.ram.event(e),
+        }
+    }
+}
+
+#[test]
+fn addresses_keep_one_modular_offset_and_events_keep_order_on_success_and_fault()
+-> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @effects(%base: bv16) -> bv8 {
+        entry:
+            %offset: bv16 = add 65530:bv16, %base
+            %middle: bv16 = add %offset, 30:bv16
+            write_reg[0, bv8] 9:bv8
+            jump access
+        access:
+            %addr: bv16 = sub %middle, 11:bv16
+            %same: bv16 = sub %middle, 24:bv16
+            write_mem[bv8, le, align=1] %addr, 71:bv8
+            barrier[3]
+            %reg: bv8 = read_reg[0, bv8]
+            %unused: bv8 = read_mem[bv8, le, align=1] %same
+            device_write[7, bv8] %reg
+            ret %reg
+    }",
+    )?;
+    assert_eq!(after.blocks.len(), 1);
+    let insts = &after.blocks[0].insts;
+    let adds: Vec<_> = insts.iter().filter(|i| i.op.is_pure()).collect();
+    assert_eq!(adds.len(), 2);
+    for (i, offset) in adds.into_iter().zip([13, 0]) {
+        assert_eq!(i.op, Op::Binary(Binary::Add));
+        assert_eq!(
+            i.args,
+            [Operand::Value(after.params[0].id), imm(Width::B16, offset)]
+        );
+    }
+    let before = Executable::new(&before)?;
+    let after = Executable::new(&after)?;
+    for address in [0, 16, 0xfffd] {
+        let args = [bits(Width::B16, address)];
+        let host = || Host {
+            ram: Ram {
+                bytes: vec![0; 64],
+                ..Ram::default()
+            },
+            ..Host::default()
+        };
+        let (mut original, mut simplified) = (host(), host());
+        let expected = before.start(&args)?.run(&mut original, 100);
+        assert_eq!(expected, after.start(&args)?.run(&mut simplified, 100));
+        if address == 0xfffd {
+            assert!(expected.is_err());
+            assert_eq!(original.trace.len(), 5);
+        } else {
+            assert_eq!(expected, Ok(Exit::Return(vec![bits(Width::B8, 42)])));
+            assert_eq!(original.ram.bytes[(address + 13) as usize], 71);
+            assert_eq!(original.trace.len(), 6);
+        }
+        assert_eq!(original.trace, simplified.trace);
+        assert_eq!(original.ram.bytes, simplified.ram.bytes);
+        assert_eq!(original.ram.regs, simplified.ram.regs);
+    }
+    Ok(())
+}
+
+#[test]
+fn materialized_flags_and_untaken_effects_are_preserved_appropriately() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @observable(%a: bv8, %b: bv8) -> bv1 {
+        entry:
+            %sum: bv8, %borrow: bv1, %overflow: bv1 = sbb %a, %b, 0:bv1
+            write_reg[4, bv1] %overflow
+            br_if %borrow, small, large
+        small:
+            br_if 0:bv1, discarded, done
+        discarded:
+            trap[7]
+            ret 0:bv1
+        done:
+            ret 1:bv1
+        large:
+            ret 0:bv1
+    }",
+    )?;
+    assert_eq!(condition_definition(&after).op, Op::Binary(Binary::ULt));
+    assert!(after.blocks[0].insts.iter().any(|i| i.op == Op::Sbb));
+    assert!(
+        !after
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::Trap(_)))
+    );
+    let before = Executable::new(&before)?;
+    let after = Executable::new(&after)?;
+    for [a, b] in [[0, 1], [0, 0], [127, 255], [128, 1]] {
+        let args = [bits(Width::B8, a), bits(Width::B8, b)];
+        let (mut original, mut simplified) = (Host::default(), Host::default());
+        assert_eq!(
+            before.start(&args)?.run(&mut original, 100)?,
+            after.start(&args)?.run(&mut simplified, 100)?
+        );
+        assert_eq!(original.trace, simplified.trace);
+        assert_eq!(original.ram.regs, simplified.ram.regs);
+        assert!(simplified.ram.regs.contains_key(&RegId(4)));
+    }
+    Ok(())
+}

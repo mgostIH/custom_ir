@@ -1,0 +1,879 @@
+//! Local algebraic cleanup over verified SSA. Architectural operations remain in order.
+use std::collections::{HashMap, HashSet};
+
+use ir_core::ast::*;
+use ir_eval::pure::eval_pure;
+
+/// Simplify a verified function in place without moving or discarding live architectural events.
+pub fn simplify(f: &mut Function) -> Result<(), String> {
+    loop {
+        let cfg = Cfg::new(f);
+        let mut defs = definitions(f);
+        let mut fresh = 0;
+        propagate(f, &cfg, &defs)?;
+        let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
+        if changed_edges {
+            let reachable = Cfg::new(f);
+            let mut keep = vec![false; f.blocks.len()];
+            for i in reachable.order {
+                keep[i] = true;
+            }
+            compact_blocks(f, &keep);
+            continue;
+        }
+        if !changed_tests {
+            normalize_addresses(f, &cfg);
+        }
+        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests {
+            merge_jumps(f, &cfg);
+            return Ok(());
+        }
+    }
+}
+
+struct Incoming {
+    source: usize,
+    edge: usize,
+    next: Option<usize>,
+}
+
+struct Cfg {
+    order: Vec<usize>,
+    rank: Vec<usize>,
+    heads: Vec<Option<usize>>,
+    edges: Vec<Incoming>,
+}
+
+impl Cfg {
+    fn new(f: &Function) -> Self {
+        let n = f.blocks.len();
+        let mut order = Vec::with_capacity(n);
+        let mut rank = vec![usize::MAX; n];
+        let mut heads = vec![None; n];
+        let mut edges = Vec::with_capacity(n - 1);
+        let mut stack = vec![(0, f.blocks[0].term.edges().enumerate())];
+        rank[0] = 0;
+        while let Some((source, successors)) = stack.last_mut() {
+            if let Some((edge, dest)) = successors.next() {
+                let to = dest.block.0 as usize;
+                edges.push(Incoming {
+                    source: *source,
+                    edge,
+                    next: heads[to].replace(edges.len()),
+                });
+                if rank[to] == usize::MAX {
+                    rank[to] = 0;
+                    stack.push((to, f.blocks[to].term.edges().enumerate()));
+                }
+            } else {
+                order.push(*source);
+                stack.pop();
+            }
+        }
+        order.reverse();
+        for (i, &block) in order.iter().enumerate() {
+            rank[block] = i;
+        }
+        Self {
+            order,
+            rank,
+            heads,
+            edges,
+        }
+    }
+
+    fn incoming(&self, block: usize) -> impl Iterator<Item = &Incoming> + Clone {
+        std::iter::successors(self.heads[block], |&i| self.edges[i].next).map(|i| &self.edges[i])
+    }
+}
+
+impl Incoming {
+    fn get<'a>(&self, f: &'a Function) -> &'a Edge {
+        f.blocks[self.source]
+            .term
+            .edges()
+            .nth(self.edge)
+            .expect("CFG matches terminators")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Def {
+    Input,
+    Param(usize, usize),
+    Inst(usize, usize, usize),
+}
+
+type Defs = HashMap<ValueId, (Width, Def)>;
+
+fn definitions(f: &Function) -> Defs {
+    let mut defs = Defs::new();
+    for &p in &f.params {
+        defs.insert(p.id, (p.width, Def::Input));
+    }
+    for (block, b) in f.blocks.iter().enumerate() {
+        for (index, &p) in b.params.iter().enumerate() {
+            defs.insert(p.id, (p.width, Def::Param(block, index)));
+        }
+        for (index, i) in b.insts.iter().enumerate() {
+            for (result, &p) in i.results.iter().enumerate() {
+                defs.insert(p.id, (p.width, Def::Inst(block, index, result)));
+            }
+        }
+    }
+    defs
+}
+
+fn width(o: &Operand, defs: &Defs) -> Width {
+    match o {
+        Operand::Value(id) => defs[id].0,
+        Operand::Imm(bits) => bits.width(),
+    }
+}
+
+fn fresh_id(defs: &Defs, next: &mut u64) -> Result<ValueId, String> {
+    loop {
+        let id = ValueId(u32::try_from(*next).map_err(|_| "SSA identifier space exhausted")?);
+        *next += 1;
+        if !defs.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+}
+
+fn immediate(o: &Operand) -> Option<&Bits> {
+    if let Operand::Imm(bits) = o {
+        Some(bits)
+    } else {
+        None
+    }
+}
+
+fn is_zero(o: &Operand) -> bool {
+    immediate(o).is_some_and(|b| b.low_u64() == 0 && b.as_biguint().is_none_or(|n| n.bits() == 0))
+}
+
+fn bit(o: &Operand) -> Option<bool> {
+    immediate(o)
+        .filter(|b| b.width() == Width::B1)
+        .map(|b| b.low_u64() != 0)
+}
+
+fn copy_source<'a>(i: &'a Inst, defs: &Defs) -> Option<&'a Operand> {
+    use Binary::*;
+    match (&i.op, i.args.as_slice()) {
+        (Op::Select, [c, a, b]) => bit(c)
+            .map(|yes| if yes { a } else { b })
+            .or_else(|| (a == b).then_some(a)),
+        (Op::ZExt(w) | Op::SExt(w) | Op::Trunc(w) | Op::Extract { lo: 0, width: w }, [a])
+            if *w == width(a, defs) =>
+        {
+            Some(a)
+        }
+        (Op::Binary(Or | Xor), [a, b]) if is_zero(a) => Some(b),
+        (Op::Binary(Or | Xor | Shl | LShr | AShr | Rol | Ror), [a, b]) if is_zero(b) => Some(a),
+        (Op::Binary(Or | And), [a, b]) if a == b => Some(a),
+        _ => None,
+    }
+}
+
+fn propagate(f: &mut Function, cfg: &Cfg, defs: &Defs) -> Result<(), String> {
+    let mut aliases = HashMap::new();
+    let mut folded = Vec::new();
+    for &block in &cfg.order {
+        if !f.blocks[block].params.is_empty()
+            && cfg
+                .incoming(block)
+                .all(|p| cfg.rank[p.source] < cfg.rank[block])
+        {
+            // Every incoming argument is already substituted. Without a backedge, a value
+            // passed identically on every edge also dominates this block (including call
+            // continuations, whose arguments are sampled before entering the callee).
+            let mut incoming = cfg.incoming(block).map(|p| &p.get(f).args);
+            if let Some(first) = incoming.next() {
+                for (n, p) in f.blocks[block].params.iter().enumerate() {
+                    let a = &first[n];
+                    if incoming.clone().all(|args| &args[n] == a) {
+                        aliases.insert(p.id, a.clone());
+                    }
+                }
+            }
+        }
+        let b = &mut f.blocks[block];
+        let substitute = |o: &mut Operand, aliases: &HashMap<ValueId, Operand>| {
+            if let Operand::Value(id) = o
+                && let Some(a) = aliases.get(id)
+            {
+                *o = a.clone();
+            }
+        };
+        for i in &mut b.insts {
+            for a in &mut i.args {
+                substitute(a, &aliases);
+            }
+            if !i.op.is_pure() {
+                continue;
+            }
+            let constants: &[&Bits] = match i.args.as_slice() {
+                [] => &[],
+                [Operand::Imm(a)] => &[a],
+                [Operand::Imm(a), Operand::Imm(b)] => &[a, b],
+                [Operand::Imm(a), Operand::Imm(b), Operand::Imm(c)] => &[a, b, c],
+                _ => {
+                    if let Some(a) = copy_source(i, defs) {
+                        aliases.insert(i.results[0].id, a.clone());
+                    }
+                    continue;
+                }
+            };
+            eval_pure(&i.op, constants, &mut folded)?;
+            for (p, value) in i.results.iter().zip(folded.drain(..)) {
+                aliases.insert(p.id, Operand::Imm(value));
+            }
+        }
+        b.term.visit_operands_mut(|o| substitute(o, &aliases));
+    }
+    Ok(())
+}
+
+fn defining_inst<'a>(f: &'a Function, defs: &Defs, o: &Operand) -> Option<(&'a Inst, usize)> {
+    let Operand::Value(id) = o else { return None };
+    let (_, Def::Inst(b, i, r)) = defs[id] else {
+        return None;
+    };
+    Some((&f.blocks[b].insts[i], r))
+}
+
+const LESS: u8 = 1;
+const EQUAL: u8 = 2;
+const GREATER: u8 = 4;
+const ALL: u8 = LESS | EQUAL | GREATER;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rhs<'a> {
+    Plain(&'a Operand),
+    Not(&'a Operand),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    Either,
+    Signed,
+    Unsigned,
+}
+
+#[derive(Clone, Copy)]
+struct Comparison<'a> {
+    lhs: &'a Operand,
+    rhs: Rhs<'a>,
+    order: Order,
+    accepts: u8,
+}
+
+impl Comparison<'_> {
+    fn negate(self) -> Self {
+        Self {
+            accepts: self.accepts ^ ALL,
+            ..self
+        }
+    }
+
+    fn combine(self, rhs: Self, op: Binary) -> Option<Self> {
+        if self.lhs != rhs.lhs || self.rhs != rhs.rhs {
+            return None;
+        }
+        let order = if self.order == Order::Either {
+            rhs.order
+        } else if rhs.order == Order::Either || self.order == rhs.order {
+            self.order
+        } else {
+            return None;
+        };
+        Some(Self {
+            order,
+            accepts: boolean_mask(op, self.accepts, rhs.accepts)?,
+            ..self
+        })
+    }
+}
+
+fn boolean_mask(op: Binary, a: u8, b: u8) -> Option<u8> {
+    match op {
+        Binary::And => Some(a & b),
+        Binary::Or => Some(a | b),
+        Binary::Xor | Binary::Ne => Some(a ^ b),
+        Binary::Eq => Some((a ^ b) ^ ALL),
+        Binary::Add
+        | Binary::Sub
+        | Binary::Mul
+        | Binary::UDiv
+        | Binary::SDiv
+        | Binary::URem
+        | Binary::SRem
+        | Binary::Shl
+        | Binary::LShr
+        | Binary::AShr
+        | Binary::Rol
+        | Binary::Ror
+        | Binary::ULt
+        | Binary::ULe
+        | Binary::SLt
+        | Binary::SLe => None,
+    }
+}
+
+/// ADC(a, b, c) is SBB(a, !b, !c), with the same result and signed overflow
+/// but complemented carry/borrow. Use the same relation for both idioms.
+fn subtraction<'a>(f: &'a Function, defs: &Defs, i: &'a Inst) -> Option<(Comparison<'a>, bool)> {
+    let adc = i.op == Op::Adc;
+    if !adc && i.op != Op::Sbb {
+        return None;
+    }
+    let [a, b, carry] = i.args.as_slice() else {
+        return None;
+    };
+    let carry = bit(carry)?;
+    let (lhs, rhs, borrow) = if adc {
+        let unnot = |o| {
+            let (def, _) = defining_inst(f, defs, o)?;
+            if def.op == Op::Unary(Unary::Not) {
+                def.args.first()
+            } else {
+                None
+            }
+        };
+        if let Some(b) = unnot(b) {
+            (a, Rhs::Plain(b), !carry)
+        } else if let Some(a) = unnot(a) {
+            (b, Rhs::Plain(a), !carry)
+        } else {
+            (a, Rhs::Not(b), !carry)
+        }
+    } else {
+        (a, Rhs::Plain(b), carry)
+    };
+    Some((
+        Comparison {
+            lhs,
+            rhs,
+            order: Order::Either,
+            accepts: 0,
+        },
+        borrow,
+    ))
+}
+
+fn equal_from_zero<'a>(
+    f: &'a Function,
+    defs: &Defs,
+    a: &Operand,
+    b: &Operand,
+) -> Option<Comparison<'a>> {
+    let a = if is_zero(b) {
+        a
+    } else if is_zero(a) {
+        b
+    } else {
+        return None;
+    };
+    let (def, result) = defining_inst(f, defs, a)?;
+    if result != 0 {
+        return None;
+    }
+    if def.op == Op::Binary(Binary::Sub) {
+        return Some(Comparison {
+            lhs: &def.args[0],
+            rhs: Rhs::Plain(&def.args[1]),
+            order: Order::Either,
+            accepts: EQUAL,
+        });
+    }
+    let (cmp, borrow) = subtraction(f, defs, def)?;
+    (!borrow).then_some(Comparison {
+        accepts: EQUAL,
+        ..cmp
+    })
+}
+
+fn signed_from_flags<'a>(
+    f: &'a Function,
+    defs: &Defs,
+    n: &Operand,
+    v: &Operand,
+) -> Option<Comparison<'a>> {
+    let (n_def, n_result) = defining_inst(f, defs, n)?;
+    let (sum, offset) = if let Op::Extract {
+        lo,
+        width: Width::B1,
+    } = n_def.op
+    {
+        (n_def.args.first()?, lo)
+    } else if n_def.results[n_result].width == Width::B1 {
+        (n, 0)
+    } else {
+        return None;
+    };
+    let (arith, index) = defining_inst(f, defs, sum)?;
+    let (overflow, v_result) = defining_inst(f, defs, v)?;
+    if index != 0
+        || v_result != 2
+        || !std::ptr::eq(arith, overflow)
+        || offset != arith.results[0].width.bits() - 1
+    {
+        return None;
+    }
+    let (cmp, borrow) = subtraction(f, defs, arith)?;
+    // N xor V is a signed less-than (less-or-equal when subtracting a borrow-in).
+    Some(Comparison {
+        order: Order::Signed,
+        accepts: LESS | if borrow { EQUAL } else { 0 },
+        ..cmp
+    })
+}
+
+fn branch_tests<'a>(f: &'a Function, cfg: &Cfg, defs: &Defs) -> HashMap<ValueId, Comparison<'a>> {
+    let mut tests = HashMap::<_, Comparison<'a>>::new();
+    let lookup = |tests: &HashMap<_, _>, arg: &Operand| match arg {
+        Operand::Value(id) => tests.get(id).copied(),
+        Operand::Imm(_) => None,
+    };
+    for &block in &cfg.order {
+        for i in &f.blocks[block].insts {
+            if let Some((cmp, borrow)) = subtraction(f, defs, i) {
+                let cmp = Comparison {
+                    order: Order::Unsigned,
+                    accepts: LESS | if borrow { EQUAL } else { 0 },
+                    ..cmp
+                };
+                tests.insert(
+                    i.results[1].id,
+                    if i.op == Op::Adc { cmp.negate() } else { cmp },
+                );
+                continue;
+            }
+            let test = match (&i.op, i.args.as_slice()) {
+                (Op::Unary(Unary::Not), [a]) => lookup(&tests, a).map(Comparison::negate),
+                (Op::Binary(op), [a, b]) => {
+                    let signed = || {
+                        signed_from_flags(f, defs, a, b)
+                            .or_else(|| signed_from_flags(f, defs, b, a))
+                    };
+                    let flags = if *op == Binary::Eq {
+                        signed()
+                            .map(Comparison::negate)
+                            .or_else(|| equal_from_zero(f, defs, a, b))
+                    } else if *op == Binary::Ne {
+                        signed().or_else(|| equal_from_zero(f, defs, a, b).map(Comparison::negate))
+                    } else if *op == Binary::Xor {
+                        signed()
+                    } else {
+                        None
+                    };
+                    flags.or_else(|| match (lookup(&tests, a), lookup(&tests, b)) {
+                        (Some(a), Some(b)) => a.combine(b, *op),
+                        (Some(test), None) => Some(Comparison {
+                            accepts: boolean_mask(
+                                *op,
+                                test.accepts,
+                                if bit(b)? { ALL } else { 0 },
+                            )?,
+                            ..test
+                        }),
+                        (None, Some(test)) => Some(Comparison {
+                            accepts: boolean_mask(
+                                *op,
+                                if bit(a)? { ALL } else { 0 },
+                                test.accepts,
+                            )?,
+                            ..test
+                        }),
+                        (None, None) => None,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(test) = test {
+                tests.insert(i.results[0].id, test);
+            }
+        }
+    }
+    tests
+}
+
+enum BranchUpdate {
+    Jump(bool),
+    Compare(Option<Inst>, Inst),
+}
+
+fn direct_branch(
+    cmp: Comparison<'_>,
+    defs: &Defs,
+    fresh: &mut u64,
+    scratch: &mut Vec<Bits>,
+) -> Result<BranchUpdate, String> {
+    let signed = cmp.order == Order::Signed;
+    let (op, swap) = match cmp.accepts {
+        0 => return Ok(BranchUpdate::Jump(false)),
+        ALL => return Ok(BranchUpdate::Jump(true)),
+        EQUAL => (Binary::Eq, false),
+        mask if mask == LESS | GREATER => (Binary::Ne, false),
+        mask if mask & EQUAL != 0 => (
+            if signed { Binary::SLe } else { Binary::ULe },
+            mask & GREATER != 0,
+        ),
+        mask => (
+            if signed { Binary::SLt } else { Binary::ULt },
+            mask & GREATER != 0,
+        ),
+    };
+    let mut setup = None;
+    let rhs = match cmp.rhs {
+        Rhs::Plain(o) => o.clone(),
+        Rhs::Not(Operand::Imm(bits)) => {
+            eval_pure(&Op::Unary(Unary::Not), &[bits], scratch)?;
+            Operand::Imm(scratch.pop().expect("not has one result"))
+        }
+        Rhs::Not(o) => {
+            let id = fresh_id(defs, fresh)?;
+            setup = Some(Inst {
+                op: Op::Unary(Unary::Not),
+                args: vec![o.clone()],
+                results: vec![Binding {
+                    id,
+                    width: width(o, defs),
+                }],
+            });
+            Operand::Value(id)
+        }
+    };
+    let lhs = cmp.lhs.clone();
+    let args = if swap { vec![rhs, lhs] } else { vec![lhs, rhs] };
+    Ok(BranchUpdate::Compare(
+        setup,
+        Inst {
+            op: Op::Binary(op),
+            args,
+            results: vec![Binding {
+                id: fresh_id(defs, fresh)?,
+                width: Width::B1,
+            }],
+        },
+    ))
+}
+
+fn rewrite_branches(
+    f: &mut Function,
+    cfg: &Cfg,
+    defs: &mut Defs,
+    fresh: &mut u64,
+) -> Result<(bool, bool), String> {
+    let mut updates = Vec::new();
+    let mut scratch = Vec::new();
+    let mut tests = None;
+    for (block, b) in f.blocks.iter().enumerate() {
+        if let Term::BranchIf { cond, yes, no } = &b.term {
+            let update = if yes == no {
+                BranchUpdate::Jump(true)
+            } else if let Some(taken) = bit(cond) {
+                BranchUpdate::Jump(taken)
+            } else {
+                let Operand::Value(id) = cond else {
+                    unreachable!("verified branch condition")
+                };
+                let Some(&cmp) = tests
+                    .get_or_insert_with(|| branch_tests(f, cfg, defs))
+                    .get(id)
+                else {
+                    continue;
+                };
+                direct_branch(cmp, defs, fresh, &mut scratch)?
+            };
+            updates.push((block, update));
+        }
+    }
+    let mut changed_edges = false;
+    let mut changed_tests = false;
+    for (block, update) in updates {
+        let b = &mut f.blocks[block];
+        match update {
+            BranchUpdate::Jump(taken) => {
+                let term = std::mem::replace(&mut b.term, Term::TrapExit(0));
+                let Term::BranchIf { yes, no, .. } = term else {
+                    unreachable!()
+                };
+                b.term = Term::Jump(if taken { yes } else { no });
+                changed_edges = true;
+            }
+            BranchUpdate::Compare(setup, test) => {
+                changed_tests = true;
+                let Term::BranchIf { cond, .. } = &mut b.term else {
+                    unreachable!()
+                };
+                *cond = Operand::Value(test.results[0].id);
+                for i in setup.into_iter().chain([test]) {
+                    let p = i.results[0];
+                    defs.insert(p.id, (p.width, Def::Inst(block, b.insts.len(), 0)));
+                    b.insts.push(i);
+                }
+            }
+        }
+    }
+    Ok((changed_edges, changed_tests))
+}
+
+fn normalize_addresses(f: &mut Function, cfg: &Cfg) {
+    let addresses: HashSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| {
+            if matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_))
+                && let Operand::Value(id) = i.args[0]
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if addresses.is_empty() {
+        return;
+    }
+    // All verified addresses fit in u64; truncating the aggregate once to the
+    // expression's width is the same as truncating each modular addition.
+    let mut offsets = HashMap::<ValueId, (ValueId, u64)>::new();
+    for &block in &cfg.order {
+        for i in &mut f.blocks[block].insts {
+            let (base, offset, width) = match (&i.op, i.args.as_slice()) {
+                (
+                    Op::Binary(Binary::Add),
+                    [Operand::Value(base), Operand::Imm(offset)]
+                    | [Operand::Imm(offset), Operand::Value(base)],
+                ) => (*base, offset.low_u64(), offset.width()),
+                (Op::Binary(Binary::Sub), [Operand::Value(base), Operand::Imm(offset)]) => {
+                    (*base, offset.low_u64().wrapping_neg(), offset.width())
+                }
+                _ => continue,
+            };
+            if width.bits() > 64 {
+                continue;
+            }
+            let (root, previous) = offsets.get(&base).copied().unwrap_or((base, 0));
+            let total = previous.wrapping_add(offset);
+            let id = i.results[0].id;
+            offsets.insert(id, (root, total));
+            if addresses.contains(&id) {
+                i.op = Op::Binary(Binary::Add);
+                i.args[0] = Operand::Value(root);
+                i.args[1] = Operand::Imm(Bits::from_u64(width, total));
+            }
+        }
+    }
+}
+
+fn mark_live(f: &Function, cfg: &Cfg, defs: &Defs) -> HashSet<ValueId> {
+    let mut work = Vec::new();
+    let mut push = |o: &Operand| {
+        if let Operand::Value(id) = o {
+            work.push(*id);
+        }
+    };
+    for b in &f.blocks {
+        for i in &b.insts {
+            if !i.op.is_pure() {
+                i.args.iter().for_each(&mut push);
+            }
+        }
+        // Edge arguments become live only when the corresponding destination parameter is live.
+        match &b.term {
+            Term::BranchIf { cond, .. } => push(cond),
+            Term::IndirectJump { context, target }
+            | Term::Call {
+                context, target, ..
+            } => {
+                push(context);
+                push(target);
+            }
+            Term::Return(values) => values.iter().for_each(&mut push),
+            Term::Jump(_) | Term::TrapExit(_) => {}
+        }
+    }
+    let mut live = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !live.insert(id) {
+            continue;
+        }
+        match defs[&id].1 {
+            Def::Input => {}
+            Def::Inst(b, i, _) => {
+                let i = &f.blocks[b].insts[i];
+                if i.op.is_pure() && !i.results.iter().any(|r| r.id != id && live.contains(&r.id)) {
+                    work.extend(i.args.iter().filter_map(value_id));
+                }
+            }
+            Def::Param(block, n) => {
+                work.extend(
+                    cfg.incoming(block)
+                        .filter_map(|edge| value_id(&edge.get(f).args[n])),
+                );
+            }
+        }
+    }
+    live
+}
+
+fn value_id(o: &Operand) -> Option<ValueId> {
+    if let Operand::Value(id) = o {
+        Some(*id)
+    } else {
+        None
+    }
+}
+
+fn eliminate_dead(
+    f: &mut Function,
+    cfg: &Cfg,
+    defs: &Defs,
+    fresh: &mut u64,
+) -> Result<bool, String> {
+    let live = mark_live(f, cfg, defs);
+    let mut first_param = Vec::with_capacity(f.blocks.len() + 1);
+    let mut keep_param = Vec::new();
+    let mut changed = false;
+    for b in &mut f.blocks {
+        first_param.push(keep_param.len());
+        b.params.retain(|p| {
+            let keep = live.contains(&p.id);
+            keep_param.push(keep);
+            changed |= !keep;
+            keep
+        });
+        b.insts
+            .retain(|i| !i.op.is_pure() || i.results.iter().any(|p| live.contains(&p.id)));
+    }
+    first_param.push(keep_param.len());
+    for b in &mut f.blocks {
+        for e in b.term.edges_mut() {
+            let to = e.block.0 as usize;
+            let mut keep = keep_param[first_param[to]..first_param[to + 1]].iter();
+            e.args
+                .retain(|_| *keep.next().expect("verified edge arity"));
+        }
+        // The arithmetic operation has fixed result arity. If just the data result is
+        // live, replace the whole instruction rather than leaving dummy flag bindings.
+        let data_only = |i: &Inst| {
+            matches!(i.op, Op::Adc | Op::Sbb)
+                && i.results[1..].iter().all(|p| !live.contains(&p.id))
+        };
+        let mut expand = false;
+        for i in &mut b.insts {
+            if data_only(i) {
+                changed = true;
+                if bit(&i.args[2]) == Some(false) {
+                    i.op = Op::Binary(arithmetic_kind(&i.op));
+                    i.results.truncate(1);
+                    i.args.truncate(2);
+                } else {
+                    expand = true;
+                }
+            }
+        }
+        if expand {
+            let old = std::mem::take(&mut b.insts);
+            b.insts.reserve(old.len());
+            for mut i in old {
+                if data_only(&i) {
+                    let carry = i.args.pop().expect("verified carry input");
+                    let width = i.results[0].width;
+                    let op = Op::Binary(arithmetic_kind(&i.op));
+                    let partial = fresh_id(defs, fresh)?;
+                    b.insts.push(Inst {
+                        op: op.clone(),
+                        args: std::mem::take(&mut i.args),
+                        results: vec![Binding { id: partial, width }],
+                    });
+                    let carry = if bit(&carry) == Some(true) {
+                        Operand::Imm(Bits::from_u64(width, 1))
+                    } else if width == Width::B1 {
+                        carry
+                    } else {
+                        let id = fresh_id(defs, fresh)?;
+                        b.insts.push(Inst {
+                            op: Op::ZExt(width),
+                            args: vec![carry],
+                            results: vec![Binding { id, width }],
+                        });
+                        Operand::Value(id)
+                    };
+                    i.op = op;
+                    i.args = vec![Operand::Value(partial), carry];
+                    i.results.truncate(1);
+                }
+                b.insts.push(i);
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn arithmetic_kind(op: &Op) -> Binary {
+    if *op == Op::Sbb {
+        Binary::Sub
+    } else {
+        Binary::Add
+    }
+}
+
+fn merge_jumps(f: &mut Function, cfg: &Cfg) {
+    let mut keep = vec![true; f.blocks.len()];
+    let mut changed = false;
+    for &from in &cfg.order {
+        if !keep[from] {
+            continue;
+        }
+        while let Term::Jump(edge) = &f.blocks[from].term {
+            let to = edge.block.0 as usize;
+            if to == 0
+                || to == from
+                || !keep[to]
+                || !f.blocks[to].params.is_empty()
+                || cfg.incoming(to).nth(1).is_some()
+            {
+                break;
+            }
+            // Only the removed jump enters the target. Its body continues immediately
+            // after the source; moving the pair together preserves the position of each event.
+            let mut tail = std::mem::take(&mut f.blocks[to].insts);
+            f.blocks[from].insts.append(&mut tail);
+            let term = std::mem::replace(&mut f.blocks[to].term, Term::TrapExit(0));
+            f.blocks[from].term = term;
+            keep[to] = false;
+            changed = true;
+        }
+    }
+    if changed {
+        compact_blocks(f, &keep);
+    }
+}
+
+fn compact_blocks(f: &mut Function, keep: &[bool]) {
+    let mut next = 0;
+    let remap: Vec<_> = keep
+        .iter()
+        .map(|&keep| {
+            let id = BlockId(next);
+            next += u32::from(keep);
+            id
+        })
+        .collect();
+    let mut keep = keep.iter();
+    f.blocks.retain_mut(|b| {
+        let live = *keep.next().expect("one liveness bit per block");
+        if live {
+            for e in b.term.edges_mut() {
+                e.block = remap[e.block.0 as usize];
+            }
+        }
+        live
+    });
+}

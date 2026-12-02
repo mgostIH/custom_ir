@@ -202,6 +202,16 @@ impl Builder {
         yes: impl FnOnce(&mut Self) -> Val,
         no: impl FnOnce(&mut Self) -> Val,
     ) -> Val {
+        let [v] = self.fork(cond, [width], |b| [yes(b)], |b| [no(b)]);
+        v
+    }
+    pub(crate) fn fork<const K: usize>(
+        &mut self,
+        cond: Val,
+        widths: [Width; K],
+        yes: impl FnOnce(&mut Self) -> [Val; K],
+        no: impl FnOnce(&mut Self) -> [Val; K],
+    ) -> [Val; K] {
         let left = self.reserve();
         let right = self.reserve();
         let join = self.reserve();
@@ -210,18 +220,20 @@ impl Builder {
         let v = yes(self);
         self.end(Term::Jump(Edge {
             block: join,
-            args: vec![v.operand()],
+            args: v.into_iter().map(Val::operand).collect(),
         }));
         self.here = right;
         let v = no(self);
         self.end(Term::Jump(Edge {
             block: join,
-            args: vec![v.operand()],
+            args: v.into_iter().map(Val::operand).collect(),
         }));
         self.here = join;
-        let result = self.binding(width);
-        self.params.push(result);
-        Val::Ssa(result)
+        widths.map(|width| {
+            let result = self.binding(width);
+            self.params.push(result);
+            Val::Ssa(result)
+        })
     }
     pub(crate) fn finish(mut self, next: u32) -> Vec<Block> {
         self.finish_exit(next);

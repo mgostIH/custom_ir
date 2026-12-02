@@ -1,0 +1,222 @@
+//! Promote an architectural register only when every incoming path supplies its value.
+//! A non-register event is a state observation and invalidation point, not just a memory fence.
+use ir_core::ast::*;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+// Only available cells are present. A true bit means at least one path has an uncommitted write.
+type Facts = BTreeMap<RegId, bool>;
+fn transfer(b: &Block, known: &mut Facts) {
+    for i in &b.insts {
+        if let Op::ReadReg(r, _) = i.op {
+            known.entry(r).or_insert(false);
+        } else if let Op::WriteReg(r, _) = i.op {
+            known.insert(r, true);
+        } else if !i.op.is_pure() {
+            known.clear();
+        }
+    }
+    if matches!(b.term, Term::Call { .. }) {
+        known.clear();
+    }
+}
+/// A missing predecessor has not been visited yet (not bottom). Meet known cells by intersection,
+/// dirty bits by union. Entry always has an additional incoming edge from the external caller.
+fn incoming(f: &Function) -> Vec<Facts> {
+    let mut ins = vec![None; f.blocks.len()];
+    ins[0] = Some(Facts::new());
+    let mut work = VecDeque::from([0]);
+    let mut queued = vec![false; f.blocks.len()];
+    while let Some(i) = work.pop_front() {
+        queued[i] = false;
+        let mut out = ins[i].as_ref().expect("reachable block").clone();
+        transfer(&f.blocks[i], &mut out);
+        for edge in f.blocks[i].term.edges() {
+            let dest = edge.block.0 as usize;
+            if dest == 0 {
+                continue;
+            }
+            let changed = if let Some(current) = &mut ins[dest] {
+                let mut changed = false;
+                current.retain(|r, dirty| {
+                    if let Some(&d) = out.get(r) {
+                        if d && !*dirty {
+                            *dirty = true;
+                            changed = true;
+                        }
+                        true
+                    } else {
+                        changed = true;
+                        false
+                    }
+                });
+                changed
+            } else {
+                ins[dest] = Some(out.clone());
+                true
+            };
+            if changed && !queued[dest] {
+                work.push_back(dest);
+                queued[dest] = true;
+            }
+        }
+    }
+    ins.into_iter()
+        .map(|s| s.expect("verified CFG is reachable"))
+        .collect()
+}
+#[derive(Clone)]
+struct Cell {
+    value: Operand,
+    dirty: bool,
+    width: Width,
+}
+type Cache = BTreeMap<RegId, Cell>;
+fn flush(cache: &Cache, out: &mut Vec<Inst>, need: impl Fn(RegId) -> bool) {
+    for (&r, cell) in cache {
+        if cell.dirty && need(r) {
+            out.push(Inst {
+                results: vec![],
+                op: Op::WriteReg(r, cell.width),
+                args: vec![cell.value.clone()],
+            });
+        }
+    }
+}
+
+/// The caller has verified the SSA namespace. Allocate in the gaps rather than trusting a
+/// possibly huge `max_id+1`; `%4294967295` is legal text.
+pub(crate) fn registers(f: &mut Function) -> Result<(), String> {
+    let mut widths = BTreeMap::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            if let Op::ReadReg(r, w) | Op::WriteReg(r, w) = i.op {
+                widths.insert(r, w);
+            }
+        }
+    }
+    if widths.is_empty() {
+        return Ok(());
+    }
+    let incoming = incoming(f);
+    let used: HashSet<_> = f
+        .params
+        .iter()
+        .chain(f.blocks.iter().flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.insts.iter().flat_map(|i| &i.results))
+        }))
+        .map(|p| p.id)
+        .collect();
+    let mut candidate = 0u64;
+    let mut aliases = HashMap::new();
+    for (idx, b) in f.blocks.iter_mut().enumerate() {
+        let mut cache = Cache::new();
+        for (&r, &dirty) in &incoming[idx] {
+            let id = loop {
+                let id = ValueId(
+                    u32::try_from(candidate).map_err(|_| "SSA identifier space exhausted")?,
+                );
+                candidate += 1;
+                if !used.contains(&id) {
+                    break id;
+                }
+            };
+            let width = widths[&r];
+            b.params.push(Binding { id, width });
+            cache.insert(
+                r,
+                Cell {
+                    value: Operand::Value(id),
+                    dirty,
+                    width,
+                },
+            );
+        }
+        let mut insts = Vec::with_capacity(b.insts.len());
+        for mut i in std::mem::take(&mut b.insts) {
+            if let Op::ReadReg(r, width) = i.op {
+                let id = i.results[0].id;
+                if let Some(cell) = cache.get(&r) {
+                    aliases.insert(id, cell.value.clone());
+                } else {
+                    cache.insert(
+                        r,
+                        Cell {
+                            value: Operand::Value(id),
+                            dirty: false,
+                            width,
+                        },
+                    );
+                    insts.push(i);
+                }
+            } else if let Op::WriteReg(r, width) = i.op {
+                cache.insert(
+                    r,
+                    Cell {
+                        value: i.args.pop().expect("verified register write"),
+                        dirty: true,
+                        width,
+                    },
+                );
+            } else {
+                if !i.op.is_pure() {
+                    flush(&cache, &mut insts, |_| true);
+                    cache.clear();
+                }
+                insts.push(i);
+            }
+        }
+        // If a successor cannot carry a register (a join with an uninitialized path), spill it
+        // on this predecessor. No read is speculated on the other incoming path.
+        let escapes = !matches!(b.term, Term::Jump(_) | Term::BranchIf { .. });
+        flush(&cache, &mut insts, |r| {
+            escapes
+                || b.term
+                    .edges()
+                    .any(|e| !incoming[e.block.0 as usize].contains_key(&r))
+        });
+        for edge in b.term.edges_mut() {
+            edge.args.extend(
+                incoming[edge.block.0 as usize]
+                    .keys()
+                    .map(|r| cache[r].value.clone()),
+            );
+        }
+        b.insts = insts;
+    }
+    // Resolve replacements after all blocks: numbering need not be topological. Block parameters
+    // break loop-carried cycles. Compress paths so a chain of read/write copies stays linear.
+    let ids: Vec<_> = aliases.keys().copied().collect();
+    let mut path = Vec::new();
+    for id in ids {
+        let mut value = &aliases[&id];
+        while let Operand::Value(next) = value
+            && let Some(v) = aliases.get(next)
+        {
+            path.push(*next);
+            value = v;
+        }
+        if !path.is_empty() {
+            let value = value.clone();
+            aliases.insert(id, value.clone());
+            for k in path.drain(..) {
+                aliases.insert(k, value.clone());
+            }
+        }
+    }
+    let replace = |o: &mut Operand| {
+        if let Operand::Value(id) = o
+            && let Some(v) = aliases.get(id)
+        {
+            *o = v.clone();
+        }
+    };
+    for b in &mut f.blocks {
+        for i in &mut b.insts {
+            i.args.iter_mut().for_each(replace);
+        }
+        b.term.visit_operands_mut(replace);
+    }
+    Ok(())
+}
