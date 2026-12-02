@@ -14,7 +14,7 @@ The executable pipeline is L0 lift/replay → L1 canonicalization and equality s
 | `359cfc09c0` | Width-indexed egglog rules, Z3 rule checks, x86-64 GPR/subregister and SSE2 subset using the same L0/L1 pipeline. |
 | `40567d92a3` | Stack recovery, field variance, type and call-site sketches, ABI summaries, compiled ARM/Thumb benchmark. |
 
-Later fixes address post-commit review findings; the hashes above identify the feature introductions, not isolated versions to use instead of HEAD. Phase 7 is intentionally hooks only: algebraic AST, provenance side tables and event stepping, not a Lean exporter, native compiler or concolic executor.
+Later fixes address post-commit review findings; the hashes above identify the feature introductions, not isolated versions to use instead of HEAD.
 
 ## Handoff: choosing the right boundary
 
@@ -31,6 +31,18 @@ Post-review regressions cover a caller and callee reading the same field through
 The 62-node loop that exhausted the budget at `ae38d6445f` is now a regression test. Its 20 copy diamonds and one `+4` return produce exactly the byte fields at `+0` and `+4`. The solver reuses a completed projection across branches while the ancestors that limited it are still active. A separate two-arm test checks the converse: once a blocking ancestor leaves, the other arm can expose a previously unreachable `+12` field. The projection budget is unchanged.
 
 The regression also covers bidirectional copy diamonds before and after a choice of `+4` or `+8` at the same recurrence point. When all internal affine edges leave one node in projection order, the solver can visit the copy region without tracking ancestors: a second shift must revisit that node. Multi-source cycles retain path-sensitive widening and can still require distinct traversal contexts. Their blocker bookkeeping merges sets at frame exit rather than rescanning the active stack on every backedge.
+
+## Phase 7: interfaces and limits
+
+- **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::obligations` emits named `Prop` definitions from the executable egglog registry, including width domains, guards and RHS validity conditions. Elaborating a proposition does not prove it: the opt-in Lean test proves `shl_saturates`, not every rewrite or pass soundness.
+- **Execution backends.** `ir_eval::execute_op` executes one verified operation on concrete operands, appends the ordered results, and calls the same host and softfloat implementation as the interpreter. `ControlFlow::Break(reason)` means the host already received the synchronous trap; do not bind a result or deliver the trap again. This is a Rust reference fallback, not a C ABI, native-code emitter, or host-float fast path.
+- **Concrete traces.** `ir_eval::trace::Recorder` observes actual host replies, including errors, without calling the host twice. `Replay` accepts an iterator of typed `Record`s. It rejects different requests and early EOF; call `finish()` to reject unread records and compare the machine's `Exit` separately. Choose the same IR level, initial arguments and side of the bus adapter. `Machine::step_with_branch` reports the concrete condition operand, selected edge and source `Site`, including branches whose two edges target the same block. It does not infer a symbolic path, inject interrupts, model DMA timing, or parse a vendor-specific emulator file.
+
+```sh
+cargo run --quiet -p ir-lean --example export < function.ir > Function.lean
+cargo run --quiet -p ir-lean --example export -- --rules > Rewrites.lean
+cargo test --locked -p ir-lean -- --ignored   # opt-in: elan + Lean 4.35.0
+```
 
 ## Reproduction
 

@@ -9,7 +9,8 @@ use egglog::prelude::run_ruleset;
 use egglog::{CommandOutput, EGraph, Error, FullState, Read, Term, TermDag, TermId, Value, Write};
 use ir_core::ast::{Binary, Binding, Bits, Function, Inst, Op, Operand, Unary, ValueId, Width};
 
-const RULES: &str = include_str!("saturate.egg");
+/// The executable egglog registry, also used to publish rewrite proof obligations.
+pub const RULES: &str = include_str!("saturate.egg");
 const REGION_LIMIT: usize = 128;
 const ITERATION_LIMIT: usize = 6;
 const TUPLE_LIMIT: usize = 8192;

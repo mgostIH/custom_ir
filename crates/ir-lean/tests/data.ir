@@ -1,0 +1,27 @@
+fn @"wide \"name\" \\\n\u{202e}\u{0}"(%0: bv1, %1: bv3) -> (bv129, bv32, bv5) {
+  entry:
+    %2: bv129 = const 0x100000000000000010000000000000001
+    %3: bv64 = read_reg[65535, bv64]
+    %4: bv32 = read_mem[bv32, be, align=4] %3
+    %5: bv32, %6: bv5 = fconvert[f64, f32, daz=on, ftz=off, nan=first_negative, tininess=before, trap_subnormal=on] 0x1:bv64, %1
+    write_mem[bv32, le, align=8] 0x100:bv64, %5
+    write_reg[65535, bv64] %3
+    %7: bv32 = device_read[65535, bv32]
+    device_write[65535, bv32] %7
+    barrier[fence]
+    barrier[4294967295]
+    br_if %0, via(%2, %5, %6), choose
+  via(%8: bv129, %9: bv32, %10: bv5):
+    call 17:bv32, 0xffffffffffffffff:bv64, done(%8, %9, %10)
+  choose:
+    br_if %0, indirect, trapped
+  indirect:
+    indirect_jump 19:bv32, 0x1000:bv16
+  trapped:
+    trap[3]
+    trap_exit[fp_subnormal]
+  done(%11: bv129, %12: bv32, %13: bv5):
+    jump result(0x100000000000000000000000000000003:bv129, %12, %13)
+  result(%14: bv129, %15: bv32, %16: bv5):
+    ret %14, %15, %16
+}

@@ -719,6 +719,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-lean"
+version = "0.1.0"
+dependencies = [
+ "ir-core",
+ "ir-passes",
+]
+
+[[package]]
 name = "ir-passes"
 version = "0.1.0"
 dependencies = [

@@ -560,7 +560,10 @@ impl<'a> AddressGraph<'a> {
                     // to revisit it first, so zero-step closure suffices.
                     let mut closed =
                         same && (d.widened || self.cycles[here] == Cycle::OneSource(d.at));
-                    if same && !closed && let Some(depth) = on_path[step.to.0] {
+                    if same
+                        && !closed
+                        && let Some(depth) = on_path[step.to.0]
+                    {
                         frame.blockers.insert(depth);
                         closed = true;
                     }
@@ -597,10 +600,12 @@ impl<'a> AddressGraph<'a> {
                         // This traversal recreates its own cut; only strict
                         // ancestors constrain reuse by another branch.
                         blockers.remove(&pending.len());
-                        let scope = blockers.last().map_or(Scope::Global, |&depth| Scope::Under {
-                            depth,
-                            visit: pending[depth].visit,
-                        });
+                        let scope = blockers
+                            .last()
+                            .map_or(Scope::Global, |&depth| Scope::Under {
+                                depth,
+                                visit: pending[depth].visit,
+                            });
                         memo.insert(d, scope);
                         if let Some(parent) = pending.last_mut() {
                             parent.inherit(blockers);

@@ -1,0 +1,409 @@
+//! Export verified IR syntax as self-contained Lean 4 data, not an execution model
+//! or a proof that a pass preserves behavior. Export does not invoke Lean.
+
+use std::fmt::{self, Write};
+
+use ir_core::ast::{
+    Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst,
+    FpKind, FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, TrapReason,
+    Unary, ValueId, Width,
+};
+use ir_core::verify::verify;
+
+pub mod rules;
+
+/// Verify `function`, then emit Lean source defining `CustomIR.exportedFunction`.
+/// The function name is stored as data, never used as a Lean identifier.
+/// Errors are the IR verifier's diagnostics.
+pub fn export(function: &Function) -> Result<String, String> {
+    verify(function)?;
+    let mut lean = Emit(String::from(include_str!("data.lean")));
+    lean.function(function);
+    Ok(lean.0)
+}
+
+struct Emit(String);
+
+impl Emit {
+    fn text(&mut self, text: &str) {
+        self.0.push_str(text);
+    }
+
+    fn write(&mut self, args: fmt::Arguments<'_>) {
+        self.0
+            .write_fmt(args)
+            .expect("writing to String is infallible");
+    }
+
+    fn items<T>(&mut self, values: &[T], separator: &str, emit: fn(&mut Self, &T)) {
+        for (i, value) in values.iter().enumerate() {
+            if i != 0 {
+                self.text(separator);
+            }
+            emit(self, value);
+        }
+    }
+
+    fn list<T>(&mut self, values: &[T], emit: fn(&mut Self, &T)) {
+        self.text("[");
+        self.items(values, ", ", emit);
+        self.text("]");
+    }
+
+    fn name(&mut self, name: &str) {
+        // Lean's \u escape has four digits. Encode supplementary scalars as
+        // numeric data rather than inserting any raw non-ASCII source characters.
+        if name.chars().any(|ch| u32::from(ch) > 0xffff) {
+            self.text("String.ofList [");
+            for (i, ch) in name.chars().enumerate() {
+                if i != 0 {
+                    self.text(", ");
+                }
+                self.write(format_args!("Char.ofNat 0x{:x}", u32::from(ch)));
+            }
+            self.text("]");
+            return;
+        }
+        self.text("\"");
+        for ch in name.chars() {
+            match ch {
+                '"' => self.text("\\\""),
+                '\\' => self.text("\\\\"),
+                '\n' => self.text("\\n"),
+                '\r' => self.text("\\r"),
+                '\t' => self.text("\\t"),
+                ' '..='~' => self.0.push(ch),
+                ch => self.write(format_args!("\\u{:04x}", u32::from(ch))),
+            }
+        }
+        self.text("\"");
+    }
+
+    fn bits(&mut self, bits: &Bits) {
+        self.write(format_args!("(BitVec.ofNat {} 0x", bits.width().bits()));
+        if let Some(value) = bits.as_biguint() {
+            self.write(format_args!("{value:x})"));
+        } else {
+            self.write(format_args!("{:x})", bits.low_u64()));
+        }
+    }
+
+    fn binding(
+        &mut self,
+        &Binding {
+            id: ValueId(id),
+            width,
+        }: &Binding,
+    ) {
+        self.write(format_args!("{{ id := {id}, width := {} }}", width.bits()));
+    }
+
+    fn operand(&mut self, operand: &Operand) {
+        match operand {
+            Operand::Value(ValueId(id)) => self.write(format_args!(".value {id}")),
+            Operand::Imm(bits) => {
+                self.text(".imm ");
+                self.bits(bits);
+            }
+        }
+    }
+
+    fn access(
+        &mut self,
+        &Access {
+            width,
+            endian,
+            align,
+        }: &Access,
+    ) {
+        let endian = match endian {
+            Endian::Little => ".little",
+            Endian::Big => ".big",
+        };
+        self.write(format_args!(
+            "{{ width := {}, endian := {endian}, align := {align} }}",
+            width.bits()
+        ));
+    }
+
+    fn trap_reason(&mut self, reason: TrapReason) {
+        match reason {
+            TrapReason::Unimplemented => self.text(".unimplemented"),
+            TrapReason::FpSubnormal => self.text(".fpSubnormal"),
+            TrapReason::FpRoundingMode => self.text(".fpRoundingMode"),
+            TrapReason::Arch(code) => self.write(format_args!(".arch {code}")),
+        }
+    }
+
+    fn fp(
+        &mut self,
+        &FpInst {
+            kind,
+            format,
+            policy,
+        }: &FpInst,
+    ) {
+        self.text("{ kind := ");
+        match kind {
+            FpKind::Add => self.text(".add"),
+            FpKind::Sub => self.text(".sub"),
+            FpKind::Mul => self.text(".mul"),
+            FpKind::Div => self.text(".div"),
+            FpKind::Sqrt => self.text(".sqrt"),
+            FpKind::Fma => self.text(".fma"),
+            FpKind::Eq => self.text(".eq"),
+            FpKind::Lt => self.text(".lt"),
+            FpKind::Le => self.text(".le"),
+            FpKind::Unordered => self.text(".unordered"),
+            FpKind::ToInt { width, signed } => {
+                self.write(format_args!(".toInt {} {signed}", width.bits()));
+            }
+            FpKind::FromInt { width, signed } => {
+                self.write(format_args!(".fromInt {} {signed}", width.bits()));
+            }
+            FpKind::Convert(dst) => self.write(format_args!(".convert {}", fp_format(dst))),
+        }
+        let FpPolicy {
+            daz,
+            ftz,
+            nan,
+            tininess,
+            trap_subnormal,
+        } = policy;
+        let nan = match nan {
+            NanPolicy::First => ".first",
+            NanPolicy::FirstNegative => ".firstNegative",
+            NanPolicy::Canonical => ".canonical",
+        };
+        let tininess = match tininess {
+            Tininess::Before => ".before",
+            Tininess::After => ".after",
+        };
+        self.write(format_args!(
+            ", format := {}, policy := {{ daz := {daz}, ftz := {ftz}, nan := {nan}, \
+             tininess := {tininess}, trapSubnormal := {trap_subnormal} }} }}",
+            fp_format(format)
+        ));
+    }
+
+    fn op(&mut self, op: &Op) {
+        match op {
+            Op::Const(bits) => {
+                self.text(".const ");
+                self.bits(bits);
+            }
+            Op::Unary(op) => self.write(format_args!(".unary {}", unary(*op))),
+            Op::Binary(op) => self.write(format_args!(".binary {}", binary(*op))),
+            Op::Adc => self.text(".adc"),
+            Op::Sbb => self.text(".sbb"),
+            Op::Select => self.text(".select"),
+            Op::Extract { lo, width } => {
+                self.write(format_args!(".extract {lo} {}", width.bits()));
+            }
+            Op::Concat => self.text(".concat"),
+            Op::ZExt(width) => self.write(format_args!(".zext {}", width.bits())),
+            Op::SExt(width) => self.write(format_args!(".sext {}", width.bits())),
+            Op::Trunc(width) => self.write(format_args!(".trunc {}", width.bits())),
+            Op::LaneMap { lane, op } => {
+                self.write(format_args!(".laneMap {} {}", lane.bits(), binary(*op)));
+            }
+            Op::ByteSelect => self.text(".byteSelect"),
+            Op::Fp(fp) => {
+                self.text(".fp ");
+                self.fp(fp);
+            }
+            Op::ReadReg(RegId(reg), width) => {
+                self.write(format_args!(".event (.readReg {reg} {})", width.bits()));
+            }
+            Op::WriteReg(RegId(reg), width) => {
+                self.write(format_args!(".event (.writeReg {reg} {})", width.bits()));
+            }
+            Op::ReadMem(access) => {
+                self.text(".event (.readMem ");
+                self.access(access);
+                self.text(")");
+            }
+            Op::WriteMem(access) => {
+                self.text(".event (.writeMem ");
+                self.access(access);
+                self.text(")");
+            }
+            Op::Trap(reason) => {
+                self.text(".event (.trap (");
+                self.trap_reason(*reason);
+                self.text("))");
+            }
+            Op::Barrier(reason) => match reason {
+                BarrierReason::Fence => self.text(".event (.barrier .fence)"),
+                BarrierReason::Arch(code) => {
+                    self.write(format_args!(".event (.barrier (.arch {code}))"));
+                }
+            },
+            Op::DeviceRead(device, width) => {
+                self.write(format_args!(
+                    ".event (.deviceRead {device} {})",
+                    width.bits()
+                ));
+            }
+            Op::DeviceWrite(device, width) => {
+                self.write(format_args!(
+                    ".event (.deviceWrite {device} {})",
+                    width.bits()
+                ));
+            }
+        }
+    }
+
+    fn inst(&mut self, Inst { results, op, args }: &Inst) {
+        self.text("{ results := ");
+        self.list(results, Self::binding);
+        self.text(", op := ");
+        self.op(op);
+        self.text(", args := ");
+        self.list(args, Self::operand);
+        self.text(" }");
+    }
+
+    fn edge(
+        &mut self,
+        Edge {
+            block: BlockId(block),
+            args,
+        }: &Edge,
+    ) {
+        self.write(format_args!("{{ block := {block}, args := "));
+        self.list(args, Self::operand);
+        self.text(" }");
+    }
+
+    fn term(&mut self, term: &Term) {
+        match term {
+            Term::Jump(edge) => {
+                self.text(".jump ");
+                self.edge(edge);
+            }
+            Term::BranchIf { cond, yes, no } => {
+                self.text(".branchIf (");
+                self.operand(cond);
+                self.text(") ");
+                self.edge(yes);
+                self.text(" ");
+                self.edge(no);
+            }
+            Term::IndirectJump { context, target } => {
+                self.text(".indirectJump (");
+                self.operand(context);
+                self.text(") (");
+                self.operand(target);
+                self.text(")");
+            }
+            Term::Call {
+                context,
+                target,
+                continuation,
+            } => {
+                self.text(".call (");
+                self.operand(context);
+                self.text(") (");
+                self.operand(target);
+                self.text(") ");
+                self.edge(continuation);
+            }
+            Term::Return(values) => {
+                self.text(".ret ");
+                self.list(values, Self::operand);
+            }
+            Term::TrapExit(reason) => {
+                self.text(".trapExit (");
+                self.trap_reason(*reason);
+                self.text(")");
+            }
+        }
+    }
+
+    fn block(
+        &mut self,
+        Block {
+            params,
+            insts,
+            term,
+        }: &Block,
+    ) {
+        self.text("{ params := ");
+        self.list(params, Self::binding);
+        self.text("\n      insts := [");
+        if !insts.is_empty() {
+            self.text("\n        ");
+            self.items(insts, ",\n        ", Self::inst);
+            self.text("\n      ");
+        }
+        self.text("]\n      term := ");
+        self.term(term);
+        self.text("\n    }");
+    }
+
+    fn function(
+        &mut self,
+        Function {
+            name,
+            params,
+            returns,
+            blocks,
+        }: &Function,
+    ) {
+        self.text("\ndef exportedFunction : Function := {\n  name := ");
+        self.name(name);
+        self.text("\n  params := ");
+        self.list(params, Self::binding);
+        self.text("\n  returns := ");
+        self.list(returns, |emit, width: &Width| {
+            emit.write(format_args!("{}", width.bits()))
+        });
+        self.text("\n  blocks := [\n    ");
+        self.items(blocks, ",\n    ", Self::block);
+        self.text("\n  ]\n}\n\nend CustomIR\n");
+    }
+}
+
+fn unary(op: Unary) -> &'static str {
+    match op {
+        Unary::Not => ".not",
+        Unary::Neg => ".neg",
+        Unary::Clz => ".clz",
+        Unary::Ctz => ".ctz",
+        Unary::Popcnt => ".popcnt",
+    }
+}
+
+fn binary(op: Binary) -> &'static str {
+    match op {
+        Binary::Add => ".add",
+        Binary::Sub => ".sub",
+        Binary::Mul => ".mul",
+        Binary::UDiv => ".udiv",
+        Binary::SDiv => ".sdiv",
+        Binary::URem => ".urem",
+        Binary::SRem => ".srem",
+        Binary::And => ".and",
+        Binary::Or => ".or",
+        Binary::Xor => ".xor",
+        Binary::Shl => ".shl",
+        Binary::LShr => ".lshr",
+        Binary::AShr => ".ashr",
+        Binary::Rol => ".rol",
+        Binary::Ror => ".ror",
+        Binary::Eq => ".eq",
+        Binary::Ne => ".ne",
+        Binary::ULt => ".ult",
+        Binary::ULe => ".ule",
+        Binary::SLt => ".slt",
+        Binary::SLe => ".sle",
+    }
+}
+
+fn fp_format(format: FpFormat) -> &'static str {
+    match format {
+        FpFormat::F32 => ".f32",
+        FpFormat::F64 => ".f64",
+    }
+}

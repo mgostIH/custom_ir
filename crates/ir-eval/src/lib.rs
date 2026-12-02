@@ -5,24 +5,29 @@ use ir_core::{
     verify::verify,
 };
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 pub mod memory;
 pub mod pure;
 mod softfloat;
+pub mod trace;
 
-/// The host observes exactly one callback per executed architectural operation, in IR order.
-/// Return a value only for reads. Returning an error ends execution (no implicit retries).
+/// An architectural request. Live execution borrows write payloads; a trace owns them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Event<'a> {
+pub enum MachineEvent<V> {
     ReadReg(RegId, Width),
-    WriteReg(RegId, &'a Bits),
+    WriteReg(RegId, V),
     ReadMem(u64, Access),
-    WriteMem(u64, Access, &'a Bits),
+    WriteMem(u64, Access, V),
     Trap(TrapReason),
     Barrier(BarrierReason),
     DeviceRead(u32, Width),
-    DeviceWrite(u32, &'a Bits),
+    DeviceWrite(u32, V),
 }
+pub type Event<'a> = MachineEvent<&'a Bits>;
+
+/// The host observes one callback per executed architectural operation, in IR order.
+/// Return a value only for reads. Returning an error ends execution (no implicit retries).
 /// An L1 host must respect the memory contract used to transform its function. Ordinary
 /// memory never mutates architectural registers; a host that inspects them on a memory
 /// fault requires `PreciseFaults`. Asynchronous/device state changes need an explicit
@@ -43,6 +48,15 @@ pub enum Exit {
 pub enum Step {
     Advanced(Site),
     Exit(Exit),
+}
+
+/// The concrete decision, reported before the selected edge assigns its block parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct BranchDecision<'a> {
+    pub site: Site,
+    pub condition: &'a Operand,
+    pub taken: bool,
+    pub edge: &'a Edge,
 }
 
 /// Validate once, then start as many independent replays as needed.
@@ -120,6 +134,16 @@ impl Machine<'_> {
         self.ip = 0;
     }
     pub fn step(&mut self, env: &mut impl MachineEnv) -> Result<Step, String> {
+        self.step_with_branch(env, |_| {})
+    }
+
+    /// Like `step`, but expose the branch actually taken, even if both arms target
+    /// the same block with different arguments. Non-branches do not call `observe`.
+    pub fn step_with_branch(
+        &mut self,
+        env: &mut impl MachineEnv,
+        observe: impl FnOnce(BranchDecision<'_>),
+    ) -> Result<Step, String> {
         let site = self.site().ok_or("machine already stopped")?;
         let block = &self.function.blocks[self.block.0 as usize];
         // Fail closed on host or arithmetic errors. A callback may already have side effects.
@@ -134,33 +158,14 @@ impl Machine<'_> {
                 [a, b, c, mode] => &[read(a), read(b), read(c), read(mode)],
                 _ => return Err("unsupported instruction arity".into()),
             };
-            if let Some(event) = as_event(&inst.op, args) {
-                let result = env.event(event)?;
-                match (inst.results.as_slice(), result) {
-                    ([], None) => (),
-                    ([p], Some(v)) if v.width() == p.width => {
-                        self.values.insert(p.id, v);
-                    }
-                    _ => return Err("host supplied wrong result for architectural event".into()),
-                }
-            } else {
-                match pure::eval_pure(&inst.op, args, &mut self.scratch) {
-                    Ok(()) => (),
-                    Err(pure::PureError::Invalid(message)) => return Err(message),
-                    Err(pure::PureError::Trap(reason)) => {
-                        // Synchronous fault: no SSA result exists and no subsequent instruction
-                        // executes. A host may accept and dispatch this exit, or reject it.
-                        if env.event(Event::Trap(reason))?.is_some() {
-                            return Err("trap handler returned an unexpected value".into());
-                        }
-                        return Ok(Step::Exit(Exit::Trap(reason)));
-                    }
-                }
-                debug_assert_eq!(inst.results.len(), self.scratch.len());
-                for (p, v) in inst.results.iter().zip(self.scratch.drain(..)) {
-                    debug_assert_eq!(p.width, v.width());
-                    self.values.insert(p.id, v);
-                }
+            if let ControlFlow::Break(reason) = execute_op(&inst.op, args, &mut self.scratch, env)?
+            {
+                return Ok(Step::Exit(Exit::Trap(reason)));
+            }
+            debug_assert_eq!(inst.results.len(), self.scratch.len());
+            for (p, v) in inst.results.iter().zip(self.scratch.drain(..)) {
+                debug_assert_eq!(p.width, v.width());
+                self.values.insert(p.id, v);
             }
             self.ip += 1;
         } else {
@@ -172,7 +177,15 @@ impl Machine<'_> {
             match &block.term {
                 Term::Jump(e) => self.enter(e),
                 Term::BranchIf { cond, yes, no } => {
-                    self.enter(if read(cond).low_u64() != 0 { yes } else { no })
+                    let taken = read(cond).low_u64() != 0;
+                    let edge = if taken { yes } else { no };
+                    observe(BranchDecision {
+                        site,
+                        condition: cond,
+                        taken,
+                        edge,
+                    });
+                    self.enter(edge);
                 }
                 Term::Return(values) => {
                     return Ok(Step::Exit(Exit::Return(
@@ -208,6 +221,48 @@ impl Machine<'_> {
         Err("execution fuel exhausted".into())
     }
 }
+
+/// Reference fallback for execution backends, shared with the interpreter. Supply a
+/// verified operation and concrete operands of its declared widths. Results append in
+/// SSA binding order; no host-float substitution is made, even for default `FpPolicy`.
+/// A synchronous FP fault notifies the host once and breaks before binding any result.
+/// An explicit `Op::Trap` event continues if accepted; the terminator determines its exit.
+pub fn execute_op(
+    op: &Op,
+    args: &[&Bits],
+    out: &mut Vec<Bits>,
+    env: &mut impl MachineEnv,
+) -> Result<ControlFlow<TrapReason>, String> {
+    if let Some(event) = as_event(op, args) {
+        let expected = match event {
+            Event::ReadReg(_, w) | Event::DeviceRead(_, w) => Some(w),
+            Event::ReadMem(_, a) => Some(a.width),
+            Event::WriteReg(..)
+            | Event::WriteMem(..)
+            | Event::DeviceWrite(..)
+            | Event::Trap(_)
+            | Event::Barrier(_) => None,
+        };
+        match (expected, env.event(event)?) {
+            (None, None) => {}
+            (Some(w), Some(v)) if w == v.width() => out.push(v),
+            _ => return Err("host supplied wrong result for architectural event".into()),
+        }
+    } else {
+        match pure::eval_pure(op, args, out) {
+            Ok(()) => {}
+            Err(pure::PureError::Invalid(message)) => return Err(message),
+            Err(pure::PureError::Trap(reason)) => {
+                if env.event(Event::Trap(reason))?.is_some() {
+                    return Err("trap handler returned an unexpected value".into());
+                }
+                return Ok(ControlFlow::Break(reason));
+            }
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
 fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {
     Some(match *op {
         Op::ReadReg(r, w) => Event::ReadReg(r, w),

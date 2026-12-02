@@ -490,7 +490,11 @@ fn copy_diamonds_in_an_induction_loop_preserve_one_shift() -> Result<(), String>
         }
         let types = solve(&g)?;
         let expected = (0..=i64::from(reversible))
-            .flat_map(|base| std::iter::once(&0).chain(displacements).map(move |d| base + d))
+            .flat_map(|base| {
+                std::iter::once(&0)
+                    .chain(displacements)
+                    .map(move |d| base + d)
+            })
             .map(|off| (load(off, Width::B8), BTreeSet::from([payload])))
             .collect();
         assert_eq!(types[header.0].fields, expected);
