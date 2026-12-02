@@ -28,6 +28,8 @@ The handoff integration passed 201 Rust tests with the two optional Z3 CLI tests
 
 Post-review regressions cover a caller and callee reading the same field through an unchanged register, and two loop backedges that share their first induction step. Exact register versions preserve the former; the latter widens on actual path recurrence rather than shortest-path rank. The follow-up passed all 51 analysis tests. Field enumeration is bounded: an acyclic graph can itself have exponentially many displacements, so exceeding the projection budget returns an error rather than publishing a partial sketch.
 
+**Open L2 limitation at `ae38d6445f`:** a loop with 20 consecutive copy-only diamonds and one `+4` return edge exhausts the projection budget even though both arms of every diamond carry the same displacement. Reproduced with 62 nodes: starting at `h`, repeat `src <: left`, `src <: right`, `left <: join`, `right <: join`, assign `src = join`; add the affine relation `h = src + 4` at bv32 and one byte load at `h+0`. `solve` returns `affine field projection exceeds analysis state budget`, not partial types. The remaining issue is to deduplicate equivalent zero-displacement routes inside a displacing SCC without suppressing genuinely different first-pass offsets. This affects type recovery, not execution or the memory-contract proofs.
+
 ## Reproduction
 
 ```sh
