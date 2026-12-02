@@ -101,12 +101,14 @@ In the tested build, Thumb `CalculateChecksum` is at `0x08153164`, the sector pa
 
 | Sector offset | Load | Retypd payload evidence | Source layout label |
 |---|---:|---|---|
-| `+0xff4` | 16 bits | integer, unsigned; observed before and after the call | ID |
-| `+0xff6` | 16 bits | integer, unsigned | checksum |
-| `+0xff8` | 32 bits | pointer tag, **not** a source-type guarantee | signature word |
-| `+0xffc` | 32 bits | no scalar/pointer tag | counter |
+| `+0xff4` | 16 bits | weak unsigned extension; loaded before and after the call | ID |
+| `+0xff6` | 16 bits | weak unsigned extension, equality comparison | checksum |
+| `+0xff8` | 32 bits | unclassified bits, compared to `0x08012025`; **not** a pointer | signature word |
+| `+0xffc` | 32 bits | no strong scalar classification | counter |
 
 These are loads through the sector-pointer cell, not projected fields from unrelated loads. `CalculateChecksum` has 32-bit stack slots at entry SP−8 and SP−4 (one write and read each); the isolated validator path has none. L2 inferred a pointer in `r0` and an integer in `r1` at checksum entry.
+
+The old signature `Pointer` tag was a solver bug, not an ARM interpretation of `0x08012025`. `ldr r1,[r0]` at `0x08152ef4` produces the signature (`bb0.i7`, `%14`); its bus rotation produces `%17`. `cmp` at `0x08152ef8` tests the word, and the signature-reject exit leaves it in `r1`. The checksum-reject exit instead leaves the sector pointer (`%83`, reloaded at `0x08152f14`) in `r1`. Both flow to the same possible ABI output. The genuine halfword demand at `0x08152f1a` (`bb3.i9`, sector `+0xff6`) traveled **as a possible field shape** through that shared output to `%17` and `%14`. `record_field` then stamped `Pointer` on nodes with no pointer demand. The fix separates shape inheritance from directional scalar evidence. No address, register or field-offset exception; no need to discard the actual sector pointer's dereference evidence.
 
 **Release timings on the real ROM.** At `498ec2aa91`, 20 checksum runs took 6.107793 ms in the interpreter and 1.459254 ms in callback-only Cranelift (4.19×). The following are execution totals for **200 runs per backend** with the updated code. Each timed fast invocation includes window setup and validation, but excludes compilation, machine initialization, RAM cloning, trace recording and the final state comparison.
 
@@ -120,6 +122,63 @@ Both current native columns use register-carried fuel; their ratio measures enab
 **SAT synthesis:** starting with zero signature/checksum and a nonzero data byte, 64 input bits were symbolic (two payload bytes plus the two footer fields). Three concrete runs and prefix solves took **4.89 ms** together and covered 8/10 branch outcomes. One witness had signature `0x08012025`, checksum `0x8000` over the 3,968 data bytes, and payload bytes `a5 7f` at `+4`. L0, optimized evaluator, Cranelift and Unicorn accepted ID 1 (`r6=2`, `r8=7`); each one-bit footer corruption was rejected. The complete 4 KiB benchmark and the shorter in-format data checksum are different operations.
 
 After the native memory and fuel changes, `cargo test --locked --workspace` passed 310 tests (5 optional Lean/Z3 tests ignored). `cargo clippy --locked --all-targets -- -D warnings`, `uv run tools/diff_save.py --real`, and `uv run tools/diff_native.py --aot` passed. Cargo separately warns that two external solver manifests do not inherit their own workspace lints.
+
+## L2 module inspection
+
+```sh
+cargo run --locked -p emerald-save --example inspect_module -- --fixture
+cargo run --locked -p emerald-save --example inspect_module -- --real
+cargo test --locked -p emerald-save --test inspection_fixture
+crates/ir-analysis/tests/fixtures/inspect-regenerate.sh --disassemble
+```
+
+`--fixture arm|thumb|x86` selects a single guest architecture. The checked-in images contain compiler-generated code and a short assembly leaf to force the same spill location to hold a pointer and a signed word. The six-way computed branch uses a table of code destinations, not a table of return values. On each ISA, the test follows all six targets, checks both lifetimes against instruction provenance, checks stride-8 records and checks word/halfword overlap in a shared global across functions. No compiler is needed to run it.
+
+`--real [CHECKOUT]` uses the full function symbols and ELF ARM/Thumb/data mapping ranges, checks the ROM against the ELF, and excludes the Game Pak header/GPIO area from read-only folding. The save root discovered `ReadFlashSector` and `CalculateChecksum`, each called twice. `ReadFlash` is an explicit external; the three machine returns remain indirect. The second module has three roots: the camera get/set pair and `GetBackgroundEventAtPosition`. The caller supplies code permissions; the driver does not scan arbitrary ROM as instructions.
+
+**Compiled ARM fixture, selected output lines.** Thumb also has two webs at SP−4; SysV x86-64 has a pointer web and an `s64` web at SP−8. The flags field is `bits16`, not `u16`: its load alone is not strong unsigned evidence.
+
+```text
+SP-0x4 bv32 web#0: ptr -> Shape#0; R1 W1; live b0
+SP-0x4 bv32 web#1: s32; R1 W1; live b0
+n46 (ptr -> Shape#2) +8*%134 (2 accesses): R +0x0 bv32 (s32) index bounds unknown at scan_entries: 0x800003c/ctx0, R +0x4 bv16 (bits16) index bounds unknown at scan_entries: 0x8000040/ctx0
+0x800014c +4*%0 (1 accesses): R +0x0 bv32 (bits32) index [0..5] at dispatch: 0x80000b0/ctx0
+```
+
+**Real save module.** Six loads of the pointer cell at `0x03006204` contribute to one target layout. A callee-saved register holding the *address of the cell* is not a guarantee that its *contents* stay unchanged. These are witnesses from distinct loads:
+
+```text
++0xff4 bv16 R4: bits16 at GetSaveValidStatus: 0x8152f02/ctx1, bits16 at GetSaveValidStatus: 0x8152f2e/ctx1, bits16 at GetSaveValidStatus: 0x8152f9e/ctx1, bits16 at GetSaveValidStatus: 0x8152fca/ctx1
++0xff6 bv16 R2: bits16 at GetSaveValidStatus: 0x8152f1a/ctx1, bits16 at GetSaveValidStatus: 0x8152fb6/ctx1
++0xff8 bv32 R2: bits32 at GetSaveValidStatus: 0x8152ef4/ctx1, bits32 at GetSaveValidStatus: 0x8152f90/ctx1
++0xffc bv32 R2: u32 at GetSaveValidStatus: 0x8152f24/ctx1, u32 at GetSaveValidStatus: 0x8152fc0/ctx1
+```
+
+The full validator, unlike the predicate slice, uses the counter in an unsigned comparison. It has nine coarse stack slots; the checksum leaf has two scoped word webs. Selected effect and slice output:
+
+```text
+register-relative (1): entry r0+0x0+4*i (index bounds unknown) bv32 @bv32
+WriteReg r6 at GetSaveValidStatus@0x8152ec8/ctx1 (IR b15:19): 151/444 IR ops (141 instructions + 10 terminators), 10/65 blocks
+```
+
+**Real camera/field module.** The camera routines share two observed halfword fields through a mutable pointer cell; neither field is forced signed or unsigned. `GetBackgroundEventAtPosition` separately uses a 12-byte record stride.
+
+```text
+[0x3005d8c] bv32 R2: ptr -> Shape#0 at SetCameraCoords: 0x8088b72/ctx1, ptr -> Shape#4 at GetCameraCoords: 0x8088b82/ctx1
+  +0x0 bv16 R1: bits16 at GetCameraCoords: 0x8088b84/ctx1
+  +0x0 bv16 W1: bits16 at SetCameraCoords: 0x8088b74/ctx1
+  +0x2 bv16 R1: bits16 at GetCameraCoords: 0x8088b88/ctx1
+  +0x2 bv16 W1: bits16 at SetCameraCoords: 0x8088b76/ctx1
+n85 (ptr -> Shape#11) +12*%380 (3 accesses): R +0x0 bv16 (bits16) index [0..255] at GetBackgroundEventAtPosition: 0x809d13e/ctx1, R +0x2 bv16 (bits16) index [0..255] at GetBackgroundEventAtPosition: 0x809d144/ctx1, R +0x4 bv8 (bits8) index [0..255] at GetBackgroundEventAtPosition: 0x809d14a/ctx1
+```
+
+Inspection still finds 16 structural shapes for the save module, not 16 source structs. Some include checksum-loop projections alongside local fields. The validator's stride-8 table index has a loose unsigned bound `[0..4278190335]`; the analysis does **not** prove a safe table size. No RAM contents, field names, or external flash effects were assumed to get a cleaner result.
+
+Workspace tests at the five milestones: **318, 343, 354, 386, 392 passed**; five optional Lean/Z3 tests ignored each time. Workspace Clippy passed after each milestone. The final example's two ROM-boundary tests also passed when run explicitly. `uv run tools/diff_save.py --real` matched checksum `0xfdff` on 4 KiB, accepted the SAT sector and rejected both one-bit footer corruptions in Unicorn.
+
+**Reading the results.** Type demands propagate toward inputs and productions toward outputs. A plain zero-extension is weak evidence, not proof of unsigned use. Each claim retains up to four original sites. Guest addresses come from mapped sites only; promoted register writes and rewritten arithmetic can legitimately have only an IR location. Stack webs require exact geometry and no ambiguous clobber. Calls conservatively keep caller slots coarse. Slices report may-dependence on a *successful occurrence* of the selected operation, not trace-equivalence or termination. The example uses the generic ordered bus rather than assuming byte RAM.
+
+The bounded value analysis handles bitvectors through 64 bits; wider values are unknown. Array bounds describe the index at a load, **not** an array declaration or a proven number of iterations. The optional SAT resolver lives in the showcase crate, not `ir-analysis`. It enumerates joint context/PC possibilities in a bounded exit-block expression; missing path facts can add possibilities. Oversized projections stay unresolved.
 
 ## Phase 7: interfaces and limits
 
@@ -178,5 +237,5 @@ The second example reads one contiguous region from the caller's ROM; address an
 - Unicorn’s TI925T model is not a hardware oracle for ARM7-specific multiply carry, unaligned transfers, or the Game Pak save bus. Those use separate Rust goldens and [hardware-derived reference cases](https://github.com/mgba-emu/suite). The [multiply carry model](https://bmchtech.github.io/post/multiply/) is deliberate. No compared-state mismatches were discarded.
 - **x86-64 is a subset**, not a general x86 process emulator. Scalar arithmetic, bitwise operations, masked shifts/rotates, CMOVcc/SETcc and flat near stack transfers are modeled. Architecturally unspecified flags are explicit ordered `read_input` choices, not guessed constants: supply a bv16 in RFLAGS bit positions or reject the instruction. The input is not MMIO and cannot modify CPU registers. Integer pushes/pops support 16- and 64-bit operands; near CALL and RET use 64-bit targets and RET can discard an immediate byte count. Direct calls carry analysis metadata; indirect calls and returns remain machine jumps. No segment stack manipulation, far transfers or CET shadow stack. Unsupported operations and unsupported MXCSR configurations/operands trap. The Unicorn corpus avoids relying on newly raised SSE sticky flags in Unicorn; Rust goldens exercise them.
 - L1 assumes independent, initialized, infallible architectural register cells, not MMIO hidden inside register callbacks. The bitvector SMT checker supports acyclic CFGs including external call/resume with arbitrary register clobbering. It rejects cyclic CFGs and FP instead of proving weakened substitutes. Interpretation covers loops; FP has separate differential and flag tests.
-- **L2 is evidence, not a recovered C declaration.** Pointer fields, scalar interpretations and possible return registers can be ambiguous. This is a finite [Retypd-style](https://arxiv.org/abs/1603.05495) solver for observed labels, not the unrestricted paper algorithm. The caller supplies code boundaries, ABI and function entries. A direct-call analysis view can distinguish a GBA BL from a jump; dynamic indirect targets are not guessed. Argument/result registers are not a full aggregate or varargs calling-convention classifier.
+- **L2 is evidence, not a C declaration.** This is a finite [Retypd-style](https://arxiv.org/abs/1603.05495) solver for observed labels. Supply entry symbols, an ABI and an allowed decode window; the module driver follows calls and bounded computed jumps. Unresolved returns, missing external callees and exhausted bounds are diagnostics. An ABI output is a possible register result, not a C prototype. Raw shape alternatives, candidate global clusters and scalar conflicts do not prove alias identity, object boundaries or source-language types.
 - The checked-in C benchmark and relocation-free machine bytes exercise nested pointers, signed and unsigned byte fields, and a word spill at entry SP−4 on ARM, Thumb and x86-64 SysV. The fixture contains exact regeneration commands; generating it is not part of `cargo test`.

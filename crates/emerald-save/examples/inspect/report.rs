@@ -1,0 +1,843 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use arch_common::Abi;
+use ir_analysis::{
+    AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses,
+    discover::{DiagnosticKind, Discovery},
+    effects::{self, Effects, MemoryRegion, RegionBase},
+    frame::{SlotKind, SlotLifetime},
+    globals::{self, Accesses, Payload, Sites},
+    layout::{FieldGroup, Layout, LayoutField, Region},
+    slice::{Seed, SliceGraph},
+    stride::IndexKind,
+    value::AbsVal,
+};
+use ir_core::{
+    ast::{BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
+    provenance::{Address, Site},
+};
+
+const ITEMS: usize = 6;
+const WITNESSES: usize = 3;
+const ROWS: usize = 12;
+
+// Keep the total even when the display is capped, and render only the displayed items.
+fn preview<T>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+    fmt: impl Fn(T) -> String,
+) -> String {
+    let mut items = items.into_iter();
+    let head: Vec<_> = items.by_ref().take(limit).map(fmt).collect();
+    let omitted = items.count();
+    if omitted != 0 {
+        format!("{}, … (+{omitted})", head.join(", "))
+    } else if head.is_empty() {
+        "none".into()
+    } else {
+        head.join(", ")
+    }
+}
+
+fn rows<T>(items: impl IntoIterator<Item = T>, limit: usize, indent: &str, show: impl Fn(T)) {
+    let mut items = items.into_iter();
+    items.by_ref().take(limit).for_each(show);
+    let omitted = items.count();
+    if omitted != 0 {
+        println!("{indent}… ({omitted} more rows)");
+    }
+}
+
+fn pc(address: Address) -> String {
+    format!("{:#x}/ctx{}", address.pc, address.context.0)
+}
+
+fn ir_site(site: Site) -> String {
+    match site {
+        Site::Inst(block, idx) => format!("b{}:{idx}", block.0),
+        Site::Term(block) => format!("b{}:term", block.0),
+    }
+}
+
+fn off(offset: impl Into<i128>) -> String {
+    let offset = offset.into();
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!("{sign}{:#x}", offset.unsigned_abs())
+}
+
+fn reg(reg: RegId) -> String {
+    format!("r{}", reg.0)
+}
+
+fn operand(arg: &Operand) -> String {
+    match arg {
+        Operand::Value(id) => format!("%{}", id.0),
+        Operand::Imm(bits) => bits.to_string(),
+    }
+}
+
+fn bounds(range: Option<(u64, u64)>) -> String {
+    range.map_or_else(
+        || "index bounds unknown".into(),
+        |(lo, hi)| format!("index [{lo}..{hi}]"),
+    )
+}
+
+fn index_name(kind: IndexKind, index: ValueId) -> String {
+    match kind {
+        IndexKind::Value => format!("%{}", index.0),
+        IndexKind::Iteration => format!("iteration(%{})", index.0),
+    }
+}
+
+fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
+    match kind {
+        DiagnosticKind::Unavailable => ("unavailable code", None),
+        DiagnosticKind::DecodeFailed(msg) => ("decode failed", Some(msg)),
+        DiagnosticKind::InvalidLift(msg) => ("invalid lift", Some(msg)),
+        DiagnosticKind::UnsupportedInstruction => ("unsupported instruction", None),
+        DiagnosticKind::InvalidTarget => ("invalid target", None),
+        DiagnosticKind::FunctionLimit => ("function limit", None),
+        DiagnosticKind::BlockLimit => ("block limit", None),
+        DiagnosticKind::IndirectLimit => ("indirect target limit", None),
+        DiagnosticKind::IndirectAnalysisLimit => ("indirect analysis limit", None),
+        DiagnosticKind::ReadOnlyBytesUnavailable => ("read-only bytes unavailable", None),
+        DiagnosticKind::ValueAnalysisFailed(msg) => ("value analysis failed", Some(msg)),
+        DiagnosticKind::ResolverFailed(msg) => ("resolver failed", Some(msg)),
+        DiagnosticKind::ResidualIndirect => ("residual indirect transfer", None),
+    }
+}
+
+struct Report<'a> {
+    names: &'a BTreeMap<Address, String>,
+    discovery: &'a Discovery,
+    analysis: &'a Analysis,
+    layout: Layout<'a>,
+}
+
+impl Report<'_> {
+    fn name(&self, func: Address) -> &str {
+        self.names.get(&func).map_or("", String::as_str)
+    }
+
+    fn function_label(&self, func: Address) -> String {
+        let name = self.name(func);
+        if name.is_empty() {
+            pc(func)
+        } else {
+            format!("{name}@{}", pc(func))
+        }
+    }
+
+    fn at(&self, function: Address, site: Site) -> String {
+        let Some(bundle) = self
+            .discovery
+            .provenance
+            .get(&function)
+            .and_then(|p| p.get(&site))
+        else {
+            return format!("{} (IR {})", self.function_label(function), ir_site(site));
+        };
+        let addresses: BTreeSet<_> = bundle.iter().map(|source| source.address).collect();
+        if addresses.is_empty() {
+            return format!("{} (IR {})", self.function_label(function), ir_site(site));
+        }
+        let pcs = preview(addresses, WITNESSES, pc);
+        self.guest_in(function, &pcs)
+    }
+
+    fn guest_in(&self, function: Address, pcs: &str) -> String {
+        let name = self.name(function);
+        if name.is_empty() {
+            format!("{pcs} in {}", pc(function))
+        } else {
+            format!("{name}: {pcs}")
+        }
+    }
+
+    fn witness_labels<'a>(&self, witnesses: impl IntoIterator<Item = &'a Origin>) -> String {
+        let sources: BTreeSet<_> = witnesses
+            .into_iter()
+            .map(|origin| {
+                origin.address.map_or_else(
+                    || self.at(origin.function, origin.site),
+                    |address| self.guest_in(origin.function, &pc(address)),
+                )
+            })
+            .collect();
+        preview(sources, WITNESSES, |source| source)
+    }
+
+    fn graph(&self) {
+        println!(
+            "Call graph ({} functions; names and PCs are from this module):",
+            self.discovery.functions.len()
+        );
+        for &function in self.discovery.functions.keys() {
+            let mut calls = BTreeMap::<Option<Address>, Vec<BlockId>>::new();
+            for (&(_, block), call) in self
+                .analysis
+                .calls
+                .range((function, BlockId(0))..=(function, BlockId(u32::MAX)))
+            {
+                let target = call.target.or_else(|| {
+                    let Term::Call {
+                        context, target, ..
+                    } = &self.discovery.functions[&function].blocks[block.0 as usize].term
+                    else {
+                        return None;
+                    };
+                    let values = self.analysis.ranges.get(&function)?;
+                    let singleton = |arg| {
+                        let (lo, hi) = values.operand(block, arg)?.unsigned()?;
+                        (lo == hi).then_some(lo)
+                    };
+                    Some(Address {
+                        context: ContextId(u32::try_from(singleton(context)?).ok()?),
+                        pc: singleton(target)?,
+                    })
+                });
+                calls.entry(target).or_default().push(block);
+            }
+            println!("  {}", self.function_label(function));
+            if calls.is_empty() {
+                println!("    no call sites");
+            }
+            rows(calls, ROWS, "    ", |(target, blocks)| {
+                let label = match target {
+                    Some(target) if self.discovery.functions.contains_key(&target) => {
+                        self.function_label(target)
+                    }
+                    Some(target) => format!("{} [body unavailable]", self.function_label(target)),
+                    None => "unresolved indirect call".into(),
+                };
+                println!(
+                    "    -> {label} ({} sites: {})",
+                    blocks.len(),
+                    preview(blocks, WITNESSES, |block| self
+                        .at(function, Site::Term(block)))
+                );
+            });
+        }
+        println!(
+            "Unresolved sites / discovery diagnostics ({}):",
+            self.discovery.diagnostics.len()
+        );
+        let mut diagnostics = BTreeMap::<_, Vec<_>>::new();
+        for d in &self.discovery.diagnostics {
+            let (kind, detail) = diagnostic_kind(&d.kind);
+            diagnostics.entry(kind).or_default().push((d, detail));
+        }
+        for (kind, sites) in diagnostics {
+            println!(
+                "  {kind} ({}): {}",
+                sites.len(),
+                preview(sites, ITEMS, |(d, detail)| {
+                    let target = d.target.map_or_else(String::new, |target| {
+                        format!(" -> {}", self.function_label(target))
+                    });
+                    let detail = detail.map_or_else(String::new, |detail| format!(": {detail}"));
+                    format!(
+                        "{} in {}{target}{detail}",
+                        pc(d.source),
+                        self.function_label(d.function)
+                    )
+                })
+            );
+        }
+    }
+
+    fn signature(&self, function: Address) {
+        let sig = &self.analysis.signatures[&function];
+        let registers = |regs: &BTreeMap<RegId, Node>| {
+            preview(regs, ITEMS, |(&r, &node)| {
+                format!("{}: {}", reg(r), self.layout.render_node(node))
+            })
+        };
+        let args = |nodes: &[Node]| {
+            preview(nodes.iter().copied().enumerate(), ITEMS, |(i, node)| {
+                format!("#{i}: {}", self.layout.render_node(node))
+            })
+        };
+        println!(
+            "  Signature evidence: live-in [{}] -> possible result [{}]",
+            registers(&sig.inputs),
+            registers(&sig.outputs)
+        );
+        if !(sig.params.is_empty() && sig.returns.is_empty()) {
+            println!(
+                "    explicit IR params [{}] -> results [{}]",
+                args(&sig.params),
+                args(&sig.returns)
+            );
+        }
+    }
+
+    fn frame(&self, function: Address) {
+        let frame = &self.analysis.frames[&function];
+        let locals = self.layout.locals(function);
+        let coarse = |slot: &&ir_analysis::frame::Slot| slot.lifetime == SlotLifetime::Escaping;
+        let coarse_count = frame.slots.values().filter(coarse).count();
+        println!(
+            "  Stack (entry SP): {} scoped webs, {coarse_count} coarse slots",
+            locals.len()
+        );
+        rows(locals, ROWS, "    ", |local| {
+            let slot = local.slot;
+            println!(
+                "    SP{} {} web#{}: {}; R{} W{}; live {}",
+                off(slot.offset),
+                slot.width,
+                slot.web_id,
+                self.layout.render_node(local.node),
+                slot.reads.len(),
+                slot.writes.len(),
+                preview(&slot.live_blocks, ITEMS, |b| format!("b{}", b.0))
+            );
+        });
+        rows(frame.slots.values().filter(coarse), ITEMS, "    ", |slot| {
+            let kind = match slot.kind {
+                SlotKind::Local => "local",
+                SlotKind::Incoming => "incoming",
+            };
+            println!(
+                "    SP{} {} coarse {kind} (escape/overlap/opaque alias possible): R{} W{}",
+                off(slot.offset),
+                slot.width,
+                slot.reads.len(),
+                slot.writes.len()
+            );
+        });
+    }
+
+    fn ranges(&self, function: Address) {
+        let facts = self
+            .analysis
+            .values
+            .range((function, ValueId(0))..=(function, ValueId(u32::MAX)))
+            .filter_map(|(&(_, id), node)| Some((id, *self.analysis.facts.get(node)?)));
+        let mut ranges: Vec<_> = facts
+            .filter(|(_, fact)| {
+                fact.unsigned().is_some_and(|(lo, hi)| lo != hi)
+                    && *fact != AbsVal::top(fact.width())
+            })
+            .collect();
+        // Show distinct facts, not six SSA spellings of the same promoted flag.
+        // The narrowest non-Boolean ranges usually describe indices or counts.
+        ranges.sort_unstable_by_key(|&(id, fact)| {
+            let span = fact.unsigned().map_or(u64::MAX, |(lo, hi)| hi - lo);
+            let full = AbsVal::top(fact.width())
+                .unsigned()
+                .map_or(u64::MAX, |(_, hi)| hi);
+            (
+                span == full,
+                span <= 1,
+                span,
+                fact.width(),
+                fact.unsigned(),
+                fact.signed(),
+                fact.known_bits(),
+                id,
+            )
+        });
+        let total = ranges.len();
+        ranges.dedup_by_key(|(_, fact)| *fact);
+        println!(
+            "  Value ranges ({total} nonconstant definitions; {} distinct facts): {}",
+            ranges.len(),
+            preview(ranges, 3, |(id, fact)| {
+                let (lo, hi) = fact.unsigned().unwrap_or_default();
+                let (slo, shi) = fact.signed().unwrap_or_default();
+                let (zero, one) = fact.known_bits().unwrap_or_default();
+                format!(
+                    "%{} {} u[{lo}..{hi}] s[{slo}..{shi}] bits(z={zero:#x},o={one:#x})",
+                    id.0,
+                    fact.width()
+                )
+            })
+        );
+        let ivs = self
+            .analysis
+            .inductions
+            .get(&function)
+            .map_or(&[][..], Vec::as_slice);
+        println!(
+            "    Inductions ({}; k counts backedges; arithmetic wraps): {}",
+            ivs.len(),
+            preview(ivs, ITEMS, |iv| {
+                format!(
+                    "b{} %{} = {}{} {:+}*k",
+                    iv.header.0,
+                    iv.variable.0,
+                    operand(&iv.initial),
+                    off(iv.offset),
+                    iv.step
+                )
+            })
+        );
+        let regions = self.layout.regions();
+        let start = regions.partition_point(|region| region.key.function < function);
+        let end = regions.partition_point(|region| region.key.function <= function);
+        println!(
+            "    Strided arrays ({} observed regions; index bounds are not lengths):",
+            end - start
+        );
+        rows(&regions[start..end], ITEMS, "      ", |region| {
+            self.region(region)
+        });
+    }
+
+    fn region(&self, region: &Region) {
+        let key = region.key;
+        let base = key.constant_base.map_or_else(
+            || format!("n{} ({})", key.base.0, self.layout.render_node(key.base)),
+            |base| format!("{base:#x}"),
+        );
+        println!(
+            "      {base} {:+}*{} ({} accesses): {}",
+            key.stride,
+            index_name(key.index_kind, key.index),
+            region.accesses.len(),
+            preview(&region.accesses, ITEMS, |a| {
+                let mode = match a.field.access {
+                    AccessKind::Load => "R",
+                    AccessKind::Store => "W",
+                };
+                format!(
+                    "{mode} {} {} ({}) {} at {}",
+                    off(a.field.offset),
+                    a.field.width,
+                    self.layout.render_node(a.payload),
+                    bounds(a.index_bound),
+                    self.at(key.function, a.site)
+                )
+            })
+        );
+    }
+
+    fn shape_field(&self, indent: &str, field: &LayoutField) {
+        let access = |nodes: &BTreeMap<Node, Witnesses>| {
+            if nodes.is_empty() {
+                return None;
+            }
+            let payloads: BTreeSet<_> = nodes
+                .keys()
+                .map(|&node| self.layout.render_node(node))
+                .collect();
+            let witnesses = self.witness_labels(nodes.values().flat_map(Witnesses::iter));
+            Some(format!(
+                "{} at {witnesses}",
+                preview(payloads, ITEMS, |text| text)
+            ))
+        };
+        let loc = format!("{indent}{} {}", off(field.offset), field.width);
+        match (access(&field.reads), access(&field.writes)) {
+            (Some(read), Some(write)) => println!("{loc} R/W: read {read}; write {write}"),
+            (Some(read), None) => println!("{loc} R: {read}"),
+            (None, Some(write)) => println!("{loc} W: {write}"),
+            (None, None) => {}
+        }
+        let mut claims = BTreeMap::<_, BTreeSet<_>>::new();
+        for &node in field.reads.keys().chain(field.writes.keys()) {
+            if let Some(scalar) = self.layout.scalar(node) {
+                for (&claim, witnesses) in scalar.evidence {
+                    if claim.strength == Strength::Strong && claim.tag != Tag::Integer {
+                        claims.entry(claim).or_default().extend(witnesses.iter());
+                    }
+                }
+            }
+        }
+        if !claims.is_empty() {
+            println!(
+                "{indent}  payload evidence: {}",
+                preview(claims, 2, |(claim, witnesses)| {
+                    let direction = match claim.direction {
+                        Direction::Requires => "requires",
+                        Direction::Produces => "produces",
+                    };
+                    format!(
+                        "{direction} {:?} at {}",
+                        claim.tag,
+                        self.witness_labels(witnesses)
+                    )
+                })
+            );
+        }
+    }
+
+    fn shapes(&self) {
+        let shapes = self.layout.shapes();
+        println!(
+            "Consolidated layouts ({} shapes; field witnesses are bounded evidence, not declarations):",
+            shapes.len()
+        );
+        // Prefer richer shapes over the many one-field views of derived addresses.
+        let mut shapes: Vec<_> = shapes.iter().collect();
+        shapes.sort_unstable_by_key(|shape| {
+            (
+                std::cmp::Reverse(shape.fields.len() + shape.regions.len()),
+                shape.id,
+            )
+        });
+        rows(shapes, 2 * ROWS, "  ", |shape| {
+            let regions = preview(&shape.regions, ITEMS, |&i| {
+                let key = self.layout.regions()[i].key;
+                format!(
+                    "{:+}*{} in {}",
+                    key.stride,
+                    index_name(key.index_kind, key.index),
+                    self.function_label(key.function)
+                )
+            });
+            println!(
+                "  {} ({} field groups; strided: {regions})",
+                shape.id,
+                shape.fields.len()
+            );
+            rows(&shape.fields, ROWS, "    ", |group| match group {
+                FieldGroup::Field(field) => self.shape_field("    ", field),
+                FieldGroup::Overlap { bytes, fields } => {
+                    println!("    Overlap [{}..{})", off(bytes.start), off(bytes.end));
+                    rows(fields, ITEMS, "      ", |field| {
+                        self.shape_field("      ", field)
+                    });
+                }
+            });
+        });
+    }
+
+    fn payload(&self, payload: &Payload) -> String {
+        match payload {
+            Payload::Node(node) => self.layout.render_node(*node),
+            Payload::Immediate(bits) => bits.to_string(),
+        }
+    }
+
+    fn strided_payload(&self, access: &StridedAccess) -> String {
+        format!(
+            "{}; {} {}",
+            self.layout.render_node(access.payload),
+            index_name(access.index_kind, access.index),
+            bounds(access.count_bound)
+        )
+    }
+
+    fn global_access<P>(&self, field: &str, access: &Accesses<P>, payload: impl Fn(&P) -> String) {
+        for (mode, sites) in [("R", &access.reads), ("W", &access.writes)] {
+            if !sites.is_empty() {
+                println!(
+                    "    {field} {mode}{}: {}",
+                    sites.len(),
+                    self.global_sites(sites, &payload)
+                );
+            }
+        }
+    }
+
+    fn global_sites<P>(&self, sites: &Sites<P>, payload: impl Fn(&P) -> String) -> String {
+        preview(sites, ITEMS, |(&(func, site), p)| {
+            format!("{} at {}", payload(p), self.at(func, site))
+        })
+    }
+
+    fn globals(&self, globals: &globals::Globals) {
+        println!(
+            "Global objects ({} observation clusters; half-open byte ranges, not allocations):",
+            globals.clusters.len()
+        );
+        rows(
+            globals.clusters.iter().enumerate(),
+            ROWS,
+            "  ",
+            |(i, cluster)| {
+                println!(
+                    "  cluster #{i}: direct bytes {}; {} indexed bases",
+                    preview(&cluster.direct_bytes, ITEMS, |r| format!(
+                        "[{:#x}..{:#x})",
+                        r.start, r.end
+                    )),
+                    cluster.strided.len()
+                );
+                rows(&cluster.direct, ROWS, "    ", |(&(addr, width), access)| {
+                    self.global_access(&format!("{addr:#x} {width}"), access, |p| {
+                        let value = self.payload(&p.payload);
+                        if let Some(anchor) = p.anchor.filter(|&anchor| anchor != addr) {
+                            format!("{value}; base {anchor:#x}")
+                        } else {
+                            value
+                        }
+                    });
+                });
+                rows(&cluster.strided, ITEMS, "    ", |(key, fields)| {
+                    println!("    base {:#x} stride {:+}", key.base, key.stride);
+                    rows(fields, ITEMS, "    ", |(&(offset, width), access)| {
+                        self.global_access(&format!("{} {width}", off(offset)), access, |p| {
+                            let value = self.strided_payload(&p.observation);
+                            if let Some(r) = &p.byte_envelope {
+                                format!("{value}; envelope [{:#x}..{:#x})", r.start, r.end)
+                            } else {
+                                value
+                            }
+                        });
+                    });
+                });
+            },
+        );
+        println!(
+            "Global pointer cells ({}; loaded pointees are not assumed equal or immutable):",
+            globals.pointer_cells.len()
+        );
+        rows(&globals.pointer_cells, ROWS, "  ", |(cell, fields)| {
+            println!(
+                "  [{:#x}] {} R{}: {}",
+                cell.address,
+                cell.width,
+                fields.loads.len(),
+                self.global_sites(&fields.loads, |&node| self.layout.render_node(node))
+            );
+            rows(
+                &fields.fields,
+                ROWS,
+                "    ",
+                |(&(offset, width), access)| {
+                    self.global_access(&format!("{} {width}", off(offset)), access, |p| {
+                        self.payload(p)
+                    });
+                },
+            );
+            rows(&fields.strided, ITEMS, "    ", |(&stride, fields)| {
+                println!("    pointee stride {stride:+}");
+                rows(fields, ITEMS, "    ", |(&(offset, width), access)| {
+                    self.global_access(&format!("{} {width}", off(offset)), access, |p| {
+                        self.strided_payload(p)
+                    });
+                });
+            });
+        });
+    }
+
+    fn slices(&self, function: Address, body: &Function, abi: &Abi<'_>) {
+        let validator = matches!(self.name(function), "GetSaveValidStatus" | "validator");
+        let computed: BTreeSet<_> = if validator {
+            body.blocks
+                .iter()
+                .flat_map(|block| &block.insts)
+                .filter(|inst| matches!(inst.op, Op::Binary(_) | Op::Select))
+                .flat_map(|inst| inst.results.iter().map(|binding| binding.id))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut candidates = Vec::new();
+        for (b, block) in body.blocks.iter().enumerate() {
+            let id = BlockId(b as u32);
+            for (i, inst) in block.insts.iter().enumerate() {
+                let site = Site::Inst(id, i);
+                if let Op::WriteReg(r, _) = inst.op
+                    && validator
+                    && r == RegId(6)
+                {
+                    // Report arithmetic status updates before register restore or setup.
+                    let priority = match inst.args.first() {
+                        Some(Operand::Value(id)) if computed.contains(id) => 0,
+                        Some(Operand::Imm(_)) => 2,
+                        Some(Operand::Value(_)) | None => 1,
+                    };
+                    candidates.push((priority, site, "WriteReg r6".into()));
+                } else if !validator {
+                    if let Op::WriteReg(r, _) = inst.op
+                        && abi.results.contains(&r)
+                    {
+                        candidates.push((1, site, format!("WriteReg {}", reg(r))));
+                    } else if matches!(inst.op, Op::WriteMem(_)) {
+                        candidates.push((2, site, "WriteMem".into()));
+                    } else if matches!(inst.op, Op::DeviceWrite(..)) {
+                        candidates.push((2, site, "DeviceWrite".into()));
+                    }
+                }
+            }
+            if !validator && matches!(&block.term, Term::Return(values) if !values.is_empty()) {
+                candidates.push((0, Site::Term(id), "explicit return".into()));
+            }
+        }
+        if candidates.is_empty() {
+            let sought = if validator {
+                "WriteReg r6"
+            } else {
+                "explicit return, ABI-result WriteReg, or memory/device write"
+            };
+            println!("  Backward slice: no {sought} seed in this analyzed IR");
+            return;
+        }
+        let graph = match SliceGraph::new(body) {
+            Ok(graph) => graph,
+            Err(err) => {
+                println!("  Backward slice unavailable (generic bus): {err}");
+                return;
+            }
+        };
+        // A representative late result/store is often more informative than setup.
+        candidates
+            .sort_unstable_by_key(|(priority, site, _)| (*priority, std::cmp::Reverse(*site)));
+        let total: usize = body.blocks.iter().map(|block| block.insts.len() + 1).sum();
+        println!(
+            "  Backward slice (generic bus, may-dependence on seed success; {} candidate sites):",
+            candidates.len()
+        );
+        rows(
+            candidates,
+            if validator { ITEMS } else { 1 },
+            "    ",
+            |(_, site, output)| {
+                let where_ = self.at(function, site);
+                match graph.backward(Seed::Site(site)) {
+                    Ok(slice) => {
+                        let insts = slice
+                            .sites
+                            .iter()
+                            .filter(|site| matches!(site, Site::Inst(..)))
+                            .count();
+                        let terms = slice.sites.len() - insts;
+                        let flags = preview(
+                            [
+                                (slice.entry_memory, "memory"),
+                                (slice.entry_host_state, "host state"),
+                                (slice.other_input_regs, "other registers"),
+                            ]
+                            .into_iter()
+                            .filter_map(|(has, label)| has.then_some(label)),
+                            ITEMS,
+                            str::to_owned,
+                        );
+                        println!(
+                            "    {output} at {where_}: {}/{total} IR ops ({insts} instructions + {terms} terminators), {}/{} blocks",
+                            slice.sites.len(),
+                            slice.blocks.len(),
+                            body.blocks.len()
+                        );
+                        println!(
+                            "      entry regs [{}], explicit params [{}], other entry state [{}]; memory reads {}, input reads {}, opaque sites {}",
+                            preview(slice.input_regs, ITEMS, reg),
+                            preview(slice.params, ITEMS, |id| format!("%{}", id.0)),
+                            flags,
+                            slice.memory_reads.len(),
+                            slice.input_reads.len(),
+                            slice.opaque_sites.len()
+                        );
+                    }
+                    Err(err) => println!("    {output} at {where_}: unavailable: {err}"),
+                }
+            },
+        );
+    }
+}
+
+fn memory_effects(direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
+    println!(
+        "    Memory {direction}: {} known regions; unknown additional regions: {}",
+        regions.len(),
+        if unknown { "yes" } else { "no" }
+    );
+    let kind = |base| match base {
+        RegionBase::Global(_) => "absolute/global",
+        RegionBase::Stack => "stack-relative",
+        RegionBase::Register(_) => "register-relative",
+        RegionBase::Parameter(_) => "parameter-relative",
+    };
+    let mut grouped = BTreeMap::<_, Vec<_>>::new();
+    for r in regions {
+        grouped.entry(kind(r.base)).or_default().push(r);
+    }
+    for (kind, regions) in grouped {
+        println!(
+            "      {kind} ({}): {}",
+            regions.len(),
+            preview(regions, ITEMS, |r| {
+                let base = match r.base {
+                    RegionBase::Global(base) => format!("{base:#x}"),
+                    RegionBase::Register(r) => format!("entry {}", reg(r)),
+                    RegionBase::Parameter(i) => format!("param#{i}"),
+                    RegionBase::Stack => "entry SP".into(),
+                };
+                let index = r.stride.map_or_else(String::new, |s| {
+                    format!("{:+}*i ({})", s.step, bounds(s.index_bounds))
+                });
+                format!(
+                    "{base}{}{index} {} @{}",
+                    off(r.offset),
+                    r.width,
+                    r.address_width
+                )
+            })
+        );
+    }
+}
+
+fn show_effects(e: &Effects) {
+    println!(
+        "  May-effects (including resolved callees): entry register reads [{}]; register writes [{}]",
+        preview(e.register_inputs.iter().copied(), ITEMS, reg),
+        preview(e.register_outputs.iter().copied(), ITEMS, reg)
+    );
+    memory_effects("reads", &e.memory_reads, e.unknown_memory_read);
+    memory_effects("writes", &e.memory_writes, e.unknown_memory_write);
+    let flags = [
+        (e.device_read, "device R"),
+        (e.device_write, "device W"),
+        (e.read_input, "input R"),
+        (e.trap, "trap"),
+        (e.barrier, "barrier"),
+        (e.unresolved_indirect, "unresolved indirect jump"),
+        (e.unknown_call, "unknown callee effects"),
+    ];
+    println!(
+        "    Other effects: {}; direct/transitive callee targets: {}/{}",
+        preview(
+            flags
+                .into_iter()
+                .filter_map(|(has, label)| has.then_some(label)),
+            flags.len(),
+            str::to_owned
+        ),
+        e.direct_callees.len(),
+        e.transitive_callees.len()
+    );
+}
+
+pub(super) fn show(
+    label: &str,
+    abi: &Abi<'_>,
+    names: &BTreeMap<Address, String>,
+    discovery: &Discovery,
+    analysis: &Analysis,
+) -> Result<(), String> {
+    let report = Report {
+        names,
+        discovery,
+        analysis,
+        layout: Layout::build(analysis)?,
+    };
+    let effects = effects::summarize(&discovery.functions, analysis, abi)?;
+    println!("\n=== {label} — L2 module inspection ===");
+    report.graph();
+    for (&function, body) in &discovery.functions {
+        println!(
+            "\n{} ({} IR blocks)",
+            report.function_label(function),
+            body.blocks.len()
+        );
+        show_effects(&effects[&function]);
+        report.signature(function);
+        report.frame(function);
+        report.ranges(function);
+        report.slices(function, body, abi);
+    }
+    println!();
+    report.globals(&globals::aggregate(
+        analysis,
+        &discovery.functions,
+        &effects,
+    ));
+    report.shapes();
+    Ok(())
+}

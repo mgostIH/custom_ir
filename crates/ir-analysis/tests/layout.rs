@@ -109,6 +109,74 @@ fn recursive_lists_share_a_shape_only_when_payloads_are_equivalent() -> Result<(
 }
 
 #[test]
+fn width_known_bit_leaves_share_layouts_without_aliasing_payloads() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [left, right, store, shifted, a, b] = std::array::from_fn(|_| g.fresh());
+    let load = field(4, Width::B16, AccessKind::Load);
+    g.field(left, load, a);
+    g.field(right, load, b);
+    g.field(store, field(4, Width::B16, AccessKind::Store), a);
+    g.field(shifted, field(6, Width::B16, AccessKind::Load), a);
+    let witness_a = Witnesses::at(ENTRY, inst(0, 0), None);
+    let witness_b = Witnesses::at(ENTRY, inst(0, 1), None);
+    g.field_origins.insert((left, load, a), witness_a.clone());
+    g.field_origins.insert((right, load, b), witness_b.clone());
+
+    let mut analysis = from_graph(g)?;
+    analysis.widths.remove(&a);
+    analysis.widths.insert(b, Width::B16);
+    analysis.facts.insert(b, AbsVal::constant(Width::B16, 42));
+    let layout = Layout::build(&analysis)?;
+    let shape = layout.shape(left).expect("left layout");
+    assert_eq!(Some(shape), layout.shape(right));
+    assert_ne!(Some(shape), layout.shape(store));
+    assert_ne!(Some(shape), layout.shape(shifted));
+    let [FieldGroup::Field(field)] = &shape.fields[..] else {
+        panic!("one field");
+    };
+    assert_eq!(
+        field.reads,
+        BTreeMap::from([(a, witness_a), (b, witness_b)])
+    );
+    assert_eq!(layout.render_node(a), "bits16");
+    assert_eq!(layout.render_node(b), "bits16 const 0x002a");
+    Ok(())
+}
+
+#[test]
+fn conflicting_field_widths_do_not_supply_a_definition_width() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [wrapper_a, wrapper_b, a, b, typed, factual] = std::array::from_fn(|_| g.fresh());
+    let load = field(0, Width::B32, AccessKind::Load);
+    g.field(wrapper_a, load, a);
+    g.field(wrapper_b, load, b);
+    for payload in [a, b, typed, factual] {
+        let base = g.fresh();
+        g.field(base, load, payload);
+        g.field(base, field(4, Width::B16, AccessKind::Load), payload);
+        g.field(base, field(8, Width::B32, AccessKind::Store), payload);
+    }
+
+    let mut analysis = from_graph(g)?;
+    for node in [a, b, factual] {
+        analysis.widths.remove(&node);
+    }
+    analysis
+        .facts
+        .insert(factual, AbsVal::constant(Width::B64, 42));
+    let layout = Layout::build(&analysis)?;
+    assert_eq!(layout.render_node(a), "unknown");
+    assert_eq!(layout.render_node(b), "unknown");
+    assert_ne!(layout.shape(wrapper_a), layout.shape(wrapper_b));
+    assert_eq!(layout.render_node(typed), "bits32");
+    assert_eq!(
+        layout.render_node(factual),
+        "bits64 const 0x000000000000002a"
+    );
+    Ok(())
+}
+
+#[test]
 fn access_directions_merge_without_losing_payloads_or_overlap_alternatives() -> Result<(), String> {
     let mut g = Graph::default();
     let [base, loaded, stored] = std::array::from_fn(|_| g.fresh());
@@ -179,7 +247,9 @@ fn indexed_fields_keep_per_access_bounds_and_attach_to_the_base() -> Result<(), 
         }",
     )?;
     let i = f.params[1].id;
-    let analysis = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+    let mut analysis = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+    let indexed_payload = analysis.strided[&(ENTRY, inst(1, 2))].payload;
+    analysis.widths.remove(&indexed_payload);
     let base = analysis.signatures[&ENTRY].params[0];
     let layout = Layout::build(&analysis)?;
     let shape = layout.shape(base).expect("array base has a shape");
@@ -201,6 +271,7 @@ fn indexed_fields_keep_per_access_bounds_and_attach_to_the_base() -> Result<(), 
     assert_eq!(region.accesses[0].site, inst(1, 2));
     assert_eq!(region.accesses[0].index_bound, Some((0, 7)));
     assert_eq!(region.accesses[1].site, inst(2, 2));
+    assert_eq!(layout.render_node(indexed_payload), "bits32");
     assert_eq!(region.accesses[1].index_bound, None);
     assert!(layout.render_shape(shape.id).contains("strided +4"));
     assert!(layout.render_region(region).contains("b1.i2, index [0..7]"));
@@ -272,10 +343,12 @@ fn display_only_fields_do_not_turn_a_constant_bit_pattern_into_a_pointer() -> Re
     let mut analysis = from_graph(g)?;
     // A sketch merge can expose someone else's fields here, but it doesn't establish a
     // directional pointer capability on this particular value.
-    analysis.types[constant.0]
-        .fields
-        .insert(access, BTreeSet::from([payload]));
+    analysis.types[constant.0].fields.insert(
+        field(4, Width::B16, AccessKind::Load),
+        BTreeSet::from([payload]),
+    );
     analysis.types[constant.0].tags.insert(Tag::Pointer);
+    analysis.widths.remove(&payload);
     analysis
         .facts
         .insert(constant, AbsVal::constant(Width::B32, 0x0123_4567));
@@ -287,6 +360,7 @@ fn display_only_fields_do_not_turn_a_constant_bit_pattern_into_a_pointer() -> Re
         ScalarKind::Unknown
     );
     assert_eq!(layout.render_node(constant), "bits32 const 0x01234567");
+    assert_eq!(layout.render_node(payload), "bits32");
     Ok(())
 }
 

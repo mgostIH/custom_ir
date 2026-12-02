@@ -1,6 +1,10 @@
 //! May-effects over verified L1. Regions describe addresses touched by observed operations,
 //! not must-effects, object bounds, or alias classes. Type sketches are not used as proofs.
-use crate::{Analysis, module::components::callee_first, value::ValueAnalysis};
+use crate::{
+    Analysis,
+    module::components::callee_first,
+    value::{AbsVal, ValueAnalysis, transfer_into},
+};
 use arch_common::Abi;
 use ir_core::{
     ast::*,
@@ -62,6 +66,9 @@ pub struct Effects {
     pub unknown_memory_read: bool,
     /// There may be memory writes in addition to the reported regions.
     pub unknown_memory_write: bool,
+    /// Additional exact SSA constants from local register/SSA propagation.
+    /// Not populated from transitive effects or inferred pointee types.
+    pub(crate) exact_values: BTreeMap<ValueId, u64>,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -254,7 +261,13 @@ fn at_block(ranges: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<Loc
     singleton(ranges.operand(block, arg)?)
 }
 
-fn result(inst: &Inst, width: Width, values: &Values, state: &State) -> Option<Location> {
+fn result(
+    inst: &Inst,
+    width: Width,
+    values: &Values,
+    state: &State,
+    scratch: &mut Vec<AbsVal>,
+) -> Option<Location> {
     if width.bits() > 64 {
         return None;
     }
@@ -290,6 +303,15 @@ fn result(inst: &Inst, width: Width, values: &Values, state: &State) -> Option<L
         } else {
             None
         }
+    } else if matches!(inst.op, Op::Binary(_)) {
+        let fact = |i| {
+            let loc = arg(i)?;
+            Some(AbsVal::constant(loc.width, loc.constant()?))
+        };
+        // Reuse the numeric transfer for constants newly grounded through registers,
+        // including the mask and shift that compute a lifted word-load rotation.
+        transfer_into(&inst.op, &[fact(0)?, fact(1)?], &inst.results, scratch);
+        singleton(scratch[0])
     } else if inst.op == Op::Select {
         if let Some(cond) = arg(0).and_then(Location::constant) {
             arg(if cond == 0 { 2 } else { 1 })
@@ -396,6 +418,7 @@ fn origins(
         params: Vec::new(),
     });
     let mut state = State::default();
+    let mut scratch = Vec::new();
     while let Some(block) = work.pop() {
         let Some(entry) = &entries[block] else {
             continue;
@@ -409,7 +432,7 @@ fn origins(
         }
         for inst in &body.insts {
             if let Some(p) = inst.results.first() {
-                let loc = result(inst, p.width, &values, &state);
+                let loc = result(inst, p.width, &values, &state, &mut scratch);
                 define(&mut values, p.id, loc, &mut work);
             }
             state.apply(inst, &values);
@@ -638,6 +661,11 @@ fn local(
         }
     }
     effects.transitive_callees.extend(&effects.direct_callees);
+    effects.exact_values = values
+        .into_iter()
+        .filter(|(_, def)| def.exact_constant.is_none())
+        .filter_map(|(id, def)| Some((id, def.current?.constant()?)))
+        .collect();
     Ok((effects, calls))
 }
 

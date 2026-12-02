@@ -1,0 +1,418 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    ops::Bound::Excluded,
+    path::Path,
+};
+
+use arch_common::{Lifted, Lifter, Window};
+use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use ir_core::{ast::ContextId, provenance::Address};
+use object::{
+    Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionFlags,
+    SectionIndex, SectionKind,
+    elf::{SHF_ALLOC, STT_FUNC, STT_NOTYPE},
+    read::elf::ElfFile32,
+};
+
+const ROM: u64 = 0x0800_0000;
+const ROM_END: u64 = 0x0a00_0000;
+// The cartridge entry branch itself is not patched by gbafix.
+const OVERLAY_START: u64 = ROM + 4;
+const HEADER_END: u64 = ROM + 0xc0;
+// The first 0x100 bytes include memory-mapped Game Pak GPIO (RTC and other peripherals).
+const FOLDABLE_START: u64 = ROM + 0x100;
+const SAVE_ROOTS: &[&str] = &["GetSaveValidStatus"];
+const SAVE_HELPERS: &[&str] = &["CalculateChecksum", "ReadFlashSector"];
+const SAVE_EXTERNAL: &str = "ReadFlash";
+const FIELD_ROOTS: &[&str] = &[
+    "GetCameraCoords",
+    "SetCameraCoords",
+    "GetBackgroundEventAtPosition",
+];
+
+type Elf<'a> = ElfFile32<'a, LittleEndian>;
+type Readonly<'a> = Vec<(u64, &'a [u8])>;
+type Mapping = BTreeMap<u64, Option<ContextId>>;
+
+pub(super) fn run(dir: &Path) -> Result<(), String> {
+    let read = |name| {
+        let path = dir.join(name);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        }
+    };
+    let (Some(elf_bytes), Some(rom)) = (read("pokeemerald.elf")?, read("pokeemerald.gba")?) else {
+        println!(
+            "SKIP: missing pokeemerald.elf or pokeemerald.gba in {}",
+            dir.display()
+        );
+        return Ok(());
+    };
+    let elf = Elf::parse(&*elf_bytes).map_err(|e| format!("Emerald ELF: {e}"))?;
+    if elf.architecture() != Architecture::Arm || elf.kind() != ObjectKind::Executable {
+        return Err("expected a linked little-endian ARM32 ELF".into());
+    }
+    if elf.symbol_table().is_none() {
+        return Err("missing ELF symbol table; use an unstripped Emerald ELF".into());
+    }
+    let readonly = verified_rom(&elf, &rom)?;
+    let symbols = Symbols::read(&elf)?;
+    let save = Program::new(
+        &elf,
+        &rom,
+        &symbols,
+        SAVE_ROOTS,
+        SAVE_HELPERS,
+        &[SAVE_EXTERNAL],
+    )?;
+    let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
+    save.inspect("Emerald save", &readonly)?;
+    field.inspect("Emerald camera/field", &readonly)
+}
+
+fn allocated(flags: SectionFlags) -> bool {
+    matches!(flags, SectionFlags::Elf { sh_flags, .. } if sh_flags & SHF_ALLOC == SHF_ALLOC)
+}
+
+fn rom_bytes(rom: &[u8], start: u64, len: usize) -> Result<&[u8], String> {
+    start
+        .checked_sub(ROM)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| rom.get(offset..))
+        .and_then(|suffix| suffix.get(..len))
+        .ok_or_else(|| format!("ROM does not contain {len} bytes at {start:#010x}"))
+}
+
+fn verified_rom<'a>(elf: &Elf<'_>, rom: &'a [u8]) -> Result<Readonly<'a>, String> {
+    if rom.len() as u64 > ROM_END - ROM {
+        return Err("ROM exceeds the primary Game Pak window".into());
+    }
+    let mut sections = Vec::new();
+    for section in elf.sections() {
+        let start = section.address();
+        let end = start + section.size(); // ELF32 address and size widened to u64.
+        if !allocated(section.flags())
+            || section.file_range().is_none()
+            || end <= ROM
+            || start >= ROM_END
+        {
+            continue;
+        }
+        if start < ROM || end > ROM_END {
+            return Err(format!(
+                "ELF section crosses the primary ROM window at {start:#010x}"
+            ));
+        }
+        let bytes = section
+            .data()
+            .map_err(|e| format!("ELF section at {start:#010x}: {e}"))?;
+        if !bytes.is_empty() {
+            sections.push((start, bytes));
+        }
+    }
+    sections.sort_unstable_by_key(|&(start, _)| start);
+    let mut previous_end = ROM;
+    let mut readonly = Vec::new();
+    for (start, bytes) in sections {
+        if start < previous_end {
+            return Err(format!("overlapping ELF ROM sections at {start:#010x}"));
+        }
+        previous_end = start + bytes.len() as u64;
+        check_section(start, bytes, rom, &mut readonly)?;
+    }
+    Ok(readonly)
+}
+
+fn check_section<'a>(
+    start: u64,
+    expected: &[u8],
+    rom: &'a [u8],
+    readonly: &mut Readonly<'a>,
+) -> Result<(), String> {
+    let len = expected.len();
+    let actual = rom_bytes(rom, start, len)?;
+    let before = OVERLAY_START.saturating_sub(start).min(len as u64) as usize;
+    let after = HEADER_END.saturating_sub(start).min(len as u64) as usize;
+    for (lo, hi) in [(0, before), (after, len)] {
+        if lo == hi {
+            continue;
+        }
+        let bytes = &actual[lo..hi];
+        let expected = &expected[lo..hi];
+        if bytes != expected
+            && let Some(diff) = bytes.iter().zip(expected).position(|(r, e)| r != e)
+        {
+            let address = start + (lo + diff) as u64;
+            return Err(format!("ROM/ELF byte mismatch at {address:#010x}"));
+        }
+    }
+    let foldable = FOLDABLE_START.saturating_sub(start).min(len as u64) as usize;
+    if foldable < len {
+        readonly.push((start + foldable as u64, &actual[foldable..]));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Symbol {
+    section: SectionIndex,
+    tagged_pc: u64,
+    size: u64,
+}
+
+struct Symbols<'a> {
+    functions: HashMap<&'a str, Symbol>,
+    mappings: HashMap<SectionIndex, Mapping>,
+}
+
+impl<'a> Symbols<'a> {
+    fn read(elf: &Elf<'a>) -> Result<Self, String> {
+        let mut functions = HashMap::new();
+        let mut mappings: HashMap<SectionIndex, Mapping> = HashMap::new();
+        let names = SAVE_ROOTS
+            .iter()
+            .chain(SAVE_HELPERS)
+            .chain(FIELD_ROOTS)
+            .copied();
+        let names = names.chain(std::iter::once(SAVE_EXTERNAL));
+        for symbol in elf.symbols() {
+            let Some(section) = symbol.section_index() else {
+                continue;
+            };
+            match symbol.elf_symbol().st_type() {
+                STT_FUNC if symbol.size() != 0 => {
+                    let raw = symbol
+                        .name_bytes()
+                        .map_err(|e| format!("ELF function name: {e}"))?;
+                    if let Some(name) = names.clone().find(|name| name.as_bytes() == raw) {
+                        let entry = Symbol {
+                            section,
+                            tagged_pc: symbol.address(),
+                            size: symbol.size(),
+                        };
+                        if functions.insert(name, entry).is_some() {
+                            return Err(format!(
+                                "multiple defined, sized function symbols for {name}"
+                            ));
+                        }
+                    }
+                }
+                STT_NOTYPE => {
+                    let raw = symbol
+                        .name_bytes()
+                        .map_err(|e| format!("ELF mapping name: {e}"))?;
+                    let mode = match raw.split(|&byte| byte == b'.').next() {
+                        Some(b"$a") => Some(ARM),
+                        Some(b"$t") => Some(THUMB),
+                        Some(b"$d") => None,
+                        _ => continue,
+                    };
+                    let pc = symbol.address();
+                    if let Some(old) = mappings.entry(section).or_default().insert(pc, mode)
+                        && old != mode
+                    {
+                        return Err(format!("conflicting ELF mapping symbols at {pc:#010x}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            functions,
+            mappings,
+        })
+    }
+}
+
+struct Code<'a> {
+    start: Address,
+    bytes: &'a [u8],
+}
+
+struct Program<'a> {
+    names: BTreeMap<Address, String>,
+    roots: Vec<Address>,
+    code: Vec<Code<'a>>,
+}
+
+impl<'a> Program<'a> {
+    fn new(
+        elf: &Elf<'_>,
+        rom: &'a [u8],
+        symbols: &Symbols<'_>,
+        roots: &[&str],
+        helpers: &[&str],
+        externals: &[&str],
+    ) -> Result<Self, String> {
+        let mut program = Self {
+            names: BTreeMap::new(),
+            roots: Vec::new(),
+            code: Vec::new(),
+        };
+        let mut extents = Vec::new();
+        for &name in roots.iter().chain(helpers).chain(externals) {
+            let external = externals.contains(&name);
+            let Some(&symbol) = symbols.functions.get(name) else {
+                if external {
+                    continue;
+                }
+                return Err(format!("missing defined, sized function symbol for {name}"));
+            };
+            let pc = symbol.tagged_pc & !1;
+            let end = pc + symbol.size;
+            let mode = if pc == symbol.tagged_pc { ARM } else { THUMB };
+            let entry = Address { context: mode, pc };
+            if program.names.insert(entry, name.to_owned()).is_some() {
+                return Err(format!("multiple named function entries at {pc:#010x}"));
+            }
+            // External symbols label diagnostics, but never authorize a decode.
+            if external {
+                continue;
+            }
+            let section = elf
+                .section_by_index(symbol.section)
+                .map_err(|e| e.to_string())?;
+            if pc < HEADER_END
+                || end > ROM_END
+                || section.kind() != SectionKind::Text
+                || !allocated(section.flags())
+                || section
+                    .data_range(pc, symbol.size)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                return Err(format!("{name} extends outside file-backed executable ROM"));
+            }
+            let map = symbols
+                .mappings
+                .get(&symbol.section)
+                .ok_or_else(|| format!("missing ELF mapping symbols for {name}"))?;
+            let mut active = map.range(..=pc).next_back().and_then(|(_, &mode)| mode);
+            if active != Some(mode) {
+                return Err(format!("entry mode and ELF mapping disagree for {name}"));
+            }
+            let mut start = pc;
+            for (&boundary, &next) in map
+                .range((Excluded(pc), Excluded(end)))
+                .chain(std::iter::once((&end, &None)))
+            {
+                if let Some(context) = active {
+                    let width = if context == THUMB { 2 } else { 4 };
+                    if !start.is_multiple_of(width) || !boundary.is_multiple_of(width) {
+                        return Err(format!(
+                            "misaligned ELF code range for {name} at {start:#010x}"
+                        ));
+                    }
+                    program.code.push(Code {
+                        start: Address { context, pc: start },
+                        bytes: rom_bytes(rom, start, (boundary - start) as usize)?,
+                    });
+                }
+                start = boundary;
+                active = next;
+            }
+            extents.push((pc, end, name));
+            if roots.contains(&name) {
+                program.roots.push(entry);
+            }
+        }
+        extents.sort_unstable();
+        for pair in extents.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(format!(
+                    "overlapping ELF functions {} and {}",
+                    pair[0].2, pair[1].2
+                ));
+            }
+        }
+        program.code.sort_unstable_by_key(|r| r.start.pc);
+        Ok(program)
+    }
+
+    fn decode(&self, address: Address) -> Result<Option<Lifted>, String> {
+        let Some(index) = self
+            .code
+            .partition_point(|r| r.start.pc <= address.pc)
+            .checked_sub(1)
+        else {
+            return Ok(None);
+        };
+        let range = &self.code[index];
+        if range.start.context != address.context {
+            return Ok(None);
+        }
+        let offset = address.pc - range.start.pc;
+        if offset >= range.bytes.len() as u64 {
+            return Ok(None);
+        }
+        Gba.lift(Window {
+            address,
+            bytes: &range.bytes[offset as usize..],
+        })
+        .map(Some)
+    }
+
+    fn inspect(&self, label: &str, readonly: &[(u64, &[u8])]) -> Result<(), String> {
+        super::inspect(label, &AAPCS, &self.names, &self.roots, readonly, |addr| {
+            self.decode(addr)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cartridge_gpio_is_compared_but_not_foldable() -> Result<(), String> {
+        let expected = [0; 0x104];
+        let mut actual = expected;
+        actual[4..0xc0].fill(0xff);
+        let mut readonly = Vec::new();
+        check_section(ROM, &expected, &actual, &mut readonly)?;
+        assert_eq!(readonly, [(FOLDABLE_START, &actual[0x100..])]);
+
+        actual[0xc4] = 1;
+        let mismatch = check_section(ROM, &expected, &actual, &mut Vec::new());
+        assert_eq!(mismatch, Err("ROM/ELF byte mismatch at 0x080000c4".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn decode_does_not_read_into_a_literal_pool() -> Result<(), String> {
+        let bytes = [0x00, 0xf0, 0x00, 0xf8]; // A BL if both halfwords were executable.
+        let start = Address {
+            context: THUMB,
+            pc: HEADER_END,
+        };
+        let program = Program {
+            names: BTreeMap::new(),
+            roots: vec![start],
+            code: vec![Code {
+                start,
+                bytes: &bytes[..2],
+            }],
+        };
+        assert_eq!(program.decode(start)?.map(|unit| unit.len), Some(2));
+        assert!(
+            program
+                .decode(Address {
+                    pc: start.pc + 2,
+                    ..start
+                })?
+                .is_none()
+        );
+        assert!(
+            program
+                .decode(Address {
+                    context: ARM,
+                    ..start
+                })?
+                .is_none()
+        );
+        Ok(())
+    }
+}

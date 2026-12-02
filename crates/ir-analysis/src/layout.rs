@@ -209,9 +209,34 @@ impl Tags {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum FieldWidth {
+    #[default]
+    Unobserved,
+    Known(Width),
+    Conflicting,
+}
+
+impl FieldWidth {
+    fn observe(&mut self, width: Width) {
+        *self = match *self {
+            Self::Unobserved => Self::Known(width),
+            Self::Known(previous) if previous == width => *self,
+            Self::Known(_) | Self::Conflicting => Self::Conflicting,
+        };
+    }
+
+    fn width(self) -> Option<Width> {
+        match self {
+            Self::Known(width) => Some(width),
+            Self::Unobserved | Self::Conflicting => None,
+        }
+    }
+}
+
 impl<'a> Layout<'a> {
     /// Build deterministic shapes without changing the solved graph. Equivalent shapes share
-    /// a name, not storage: payload nodes, directional evidence, and bounds stay separate.
+    /// a name, not alias identity: payload nodes, directional evidence, and bounds stay separate.
     pub fn build(analysis: &'a Analysis) -> Result<Self, String> {
         let count = analysis.types.len();
         let check = |node: Node| {
@@ -225,6 +250,7 @@ impl<'a> Layout<'a> {
             }
         };
         let mut edges = vec![Vec::new(); count];
+        let mut payload_widths = vec![FieldWidth::default(); count];
 
         let mut regions = BTreeMap::<RegionKey, Vec<RegionAccess>>::new();
         for (&(function, site), access) in &analysis.strided {
@@ -248,9 +274,10 @@ impl<'a> Layout<'a> {
                 });
             edges[access.base.0]
                 .push((Label::Indexed(access.stride, access.field), access.payload));
+            payload_widths[access.payload.0].observe(access.field.width);
         }
 
-        let scalars: Vec<_> = analysis
+        let mut scalars: Vec<_> = analysis
             .types
             .iter()
             .enumerate()
@@ -291,22 +318,30 @@ impl<'a> Layout<'a> {
                 for &payload in payloads {
                     check(payload)?;
                     edges[i].push((Label::Field(field), payload));
+                    if scalars[payload.0].width.is_none() {
+                        payload_widths[payload.0].observe(field.width);
+                    }
                 }
             }
         }
 
-        // An unknown scalar can still be a pointer; two unobserved pointees are not evidence
-        // of a common structure. Keep those leaves opaque instead of equating all of them.
-        let keys = scalars.iter().enumerate().map(|(i, scalar)| {
-            let opaque = edges[i].is_empty()
-                && (scalar.strong.contains(Tag::Pointer) || scalar.kind == ScalarKind::Unknown);
-            (
-                scalar.width,
-                // Weak evidence stays on each payload; it is not a structural kind.
-                scalar.strong.interpretations(),
-                opaque.then_some(Node(i)),
-            )
-        });
+        // Instantiated summaries retain their field widths, but not definition widths.
+        // Width-known bits can share a structural color without identifying their values.
+        // An actual pointer with no observed structure (or a wholly unknown leaf) stays opaque.
+        let keys = scalars.iter_mut().zip(payload_widths).enumerate().map(
+            |(i, (scalar, payload_width))| {
+                scalar.width = scalar.width.or_else(|| payload_width.width());
+                let opaque = edges[i].is_empty()
+                    && (scalar.strong.contains(Tag::Pointer)
+                        || (scalar.kind == ScalarKind::Unknown && scalar.width.is_none()));
+                (
+                    scalar.width,
+                    // Weak evidence stays on each payload; it is not a structural kind.
+                    scalar.strong.interpretations(),
+                    opaque.then_some(Node(i)),
+                )
+            },
+        );
         let colors = bisimulation(&edges, keys);
         let mut ids = BTreeMap::new();
         let mut node_shapes = vec![None; count];

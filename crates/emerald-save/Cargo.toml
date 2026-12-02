@@ -15,5 +15,8 @@ ir-passes = { path = "../ir-passes" }
 ir-sat = { path = "../ir-sat" }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 
+[dev-dependencies]
+arch-x86 = { path = "../lifters/arch-x86" }
+
 [lints]
 workspace = true

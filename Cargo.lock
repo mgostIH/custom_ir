@@ -739,6 +739,7 @@ version = "0.1.0"
 dependencies = [
  "arch-common",
  "arch-gba",
+ "arch-x86",
  "ir-analysis",
  "ir-core",
  "ir-cranelift",

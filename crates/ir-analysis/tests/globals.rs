@@ -1,8 +1,9 @@
 use arch_common::{Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use ir_analysis::{
-    analyze,
-    globals::{CellKey, Payload, StrideKey, aggregate},
+    Analysis, analyze,
+    effects::summarize,
+    globals::{CellKey, Globals, Payload, StrideKey, aggregate},
 };
 use ir_core::{
     ast::{Binary, BlockId, Function, Op, Operand, Width},
@@ -18,6 +19,14 @@ fn arm(pc: u64) -> Address {
 
 fn site(function: Address, index: usize) -> (Address, Site) {
     (function, Site::Inst(BlockId(0), index))
+}
+
+fn aggregate_aapcs(
+    analysis: &Analysis,
+    functions: &BTreeMap<Address, Function>,
+) -> Result<Globals, String> {
+    let effects = summarize(functions, analysis, &AAPCS)?;
+    Ok(aggregate(analysis, functions, &effects))
 }
 
 #[test]
@@ -61,7 +70,7 @@ fn direct_accesses_cluster_across_functions_without_claiming_gap_bytes() -> Resu
         ),
     ]);
     let analysis = analyze(&functions, &AAPCS)?;
-    let globals = aggregate(&analysis, &functions);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
     assert_eq!(globals.clusters.len(), 2);
     let first = &globals.clusters[0];
     assert_eq!(first.direct_bytes, [8192..8200, 8224..8226]);
@@ -136,7 +145,7 @@ fn constant_strides_preserve_site_bounds_without_joining_the_envelope() -> Resul
         ),
     ]);
     let analysis = analyze(&functions, &AAPCS)?;
-    let globals = aggregate(&analysis, &functions);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
     assert_eq!(globals.clusters.len(), 2);
     let table = &globals.clusters[0];
     let key = StrideKey {
@@ -193,7 +202,7 @@ fn pointer_cells_do_not_inherit_ambiguous_shape_evidence_or_cap_sites() -> Resul
         )?,
     )]);
     let analysis = analyze(&functions, &AAPCS)?;
-    let globals = aggregate(&analysis, &functions);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
     assert_eq!(
         globals.clusters.len(),
         1,
@@ -251,7 +260,7 @@ fn indexed_pointer_fields_keep_both_the_cell_offset_and_local_expression() -> Re
     )?;
     let functions = BTreeMap::from([(a, f)]);
     let analysis = analyze(&functions, &AAPCS)?;
-    let globals = aggregate(&analysis, &functions);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
     let key = CellKey {
         address: 8192,
         width: Width::B32,
@@ -291,7 +300,7 @@ fn scoped_stack_web_is_not_a_proven_pointer_copy() -> Result<(), String> {
     let functions = BTreeMap::from([(a, f)]);
     let analysis = analyze(&functions, &AAPCS)?;
     assert_eq!(analysis.scoped_nodes.len(), 1);
-    let globals = aggregate(&analysis, &functions);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
     assert!(globals.pointer_cells.is_empty());
     Ok(())
 }
@@ -358,7 +367,7 @@ fn actual_thumb_loads_share_emerald_sector_pointer_layout() -> Result<(), String
         address: CELL.into(),
         width: Width::B32,
     };
-    let before = aggregate(&analyze(&functions, &AAPCS)?, &functions);
+    let before = aggregate_aapcs(&analyze(&functions, &AAPCS)?, &functions)?;
     assert!(
         !before.pointer_cells.contains_key(&cell),
         "unfolded ROM does not ground a RAM address"
@@ -374,7 +383,7 @@ fn actual_thumb_loads_share_emerald_sector_pointer_layout() -> Result<(), String
         *f = fold_readonly_memory(f, &literals)?;
     }
     let analysis = analyze(&functions, &AAPCS)?;
-    let globals = aggregate(&analysis, &functions);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
     assert_eq!(globals.pointer_cells.len(), 1);
     let sector = &globals.pointer_cells[&cell];
     assert_eq!(sector.loads.len(), 2);
@@ -431,7 +440,7 @@ fn thumb_branch_proves_when_the_word_load_rotation_is_identity() -> Result<(), S
         let folded = fold_readonly_memory(&f, &[(entry.pc + 16, &address.to_le_bytes())])?;
         let functions = BTreeMap::from([(entry, folded)]);
         let analysis = analyze(&functions, &AAPCS)?;
-        let globals = aggregate(&analysis, &functions);
+        let globals = aggregate_aapcs(&analysis, &functions)?;
         let key = CellKey {
             address: address.into(),
             width: Width::B32,
@@ -470,5 +479,113 @@ fn thumb_branch_proves_when_the_word_load_rotation_is_identity() -> Result<(), S
             assert!(!globals.pointer_cells.contains_key(&key));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn callee_saved_cell_address_survives_a_call_and_loop() -> Result<(), String> {
+    let (caller, reader, helper) = (arm(0x1000), arm(0x1100), arm(0x1200));
+    let functions = BTreeMap::from([
+        (
+            caller,
+            parse(
+                "fn @looping_reader(%count: bv32) -> () {
+            entry:
+                write_reg[7, bv32] 8192:bv32
+                write_reg[0, bv32] 8192:bv32
+                jump loop(%count)
+            loop(%left: bv32):
+                call 0:bv32, 0x1200:bv32, resume(%left)
+            resume(%left_after_call: bv32):
+                %cell: bv32 = read_reg[7, bv32]
+                %raw: bv32 = read_mem[bv32, le, align=1] %cell
+                %low: bv32 = and %cell, 3:bv32
+                %bits: bv32 = shl %low, 3:bv32
+                %pointer: bv32 = ror %raw, %bits
+                %sig: bv32 = add %pointer, 4088:bv32
+                %signature: bv32 = read_mem[bv32, le, align=1] %sig
+                %id: bv32 = add %pointer, 4084:bv32
+                %sector: bv16 = read_mem[bv16, le, align=1] %id
+                %unaligned: bv32 = add %cell, 1:bv32
+                %other_raw: bv32 = read_mem[bv32, le, align=1] %unaligned
+                %other_low: bv32 = and %unaligned, 3:bv32
+                %other_bits: bv32 = shl %other_low, 3:bv32
+                %other_pointer: bv32 = ror %other_raw, %other_bits
+                %misaligned_byte: bv8 = read_mem[bv8, le, align=1] %other_pointer
+                %volatile: bv32 = read_reg[0, bv32]
+                %unproven: bv32 = read_mem[bv32, le, align=1] %volatile
+                %unproven_byte: bv8 = read_mem[bv8, le, align=1] %unproven
+                %more: bv1 = ne %left_after_call, 0:bv32
+                %next: bv32 = sub %left_after_call, 1:bv32
+                br_if %more, loop(%next), done
+            done:
+                ret
+        }",
+            )?,
+        ),
+        (
+            reader,
+            parse(
+                "fn @other_reader() -> () {
+            entry:
+                %pointer: bv32 = read_mem[bv32, le, align=1] 8192:bv32
+                %checksum: bv32 = add %pointer, 4086:bv32
+                %half: bv16 = read_mem[bv16, le, align=1] %checksum
+                %counter: bv32 = add %pointer, 4092:bv32
+                %word: bv32 = read_mem[bv32, le, align=1] %counter
+                ret
+        }",
+            )?,
+        ),
+        (
+            helper,
+            parse(
+                "fn @clobber_volatile(%next: bv32) -> () {
+            entry:
+                write_reg[0, bv32] %next
+                ret
+        }",
+            )?,
+        ),
+    ]);
+    let analysis = analyze(&functions, &AAPCS)?;
+    let resume = BlockId(2);
+    let address_arg = &functions[&caller].blocks[2].insts[1].args[0];
+    assert_ne!(
+        analysis.ranges[&caller]
+            .operand(resume, address_arg)
+            .and_then(|fact| fact.unsigned()),
+        Some((8192, 8192)),
+        "the cell address requires an ABI-backed register proof"
+    );
+    let globals = aggregate_aapcs(&analysis, &functions)?;
+    assert_eq!(globals.pointer_cells.len(), 1);
+    let sector = &globals.pointer_cells[&CellKey {
+        address: 8192,
+        width: Width::B32,
+    }];
+    let at = |i| (caller, Site::Inst(resume, i));
+    assert_eq!(
+        sector.loads.keys().copied().collect::<Vec<_>>(),
+        [at(1), site(reader, 0)]
+    );
+    assert_eq!(sector.fields.len(), 4);
+    for (offset, width, expected) in [
+        (0xff4, Width::B16, at(8)),
+        (0xff6, Width::B16, site(reader, 2)),
+        (0xff8, Width::B32, at(6)),
+        (0xffc, Width::B32, site(reader, 4)),
+    ] {
+        let field = &sector.fields[&(offset, width)];
+        assert_eq!(field.reads.keys().copied().collect::<Vec<_>>(), [expected]);
+        assert!(field.writes.is_empty());
+    }
+    assert!(sector.strided.is_empty());
+    let direct = globals
+        .clusters
+        .iter()
+        .find_map(|cluster| cluster.direct.get(&(8193, Width::B32)))
+        .expect("the unaligned raw load is still an exact absolute access");
+    assert_eq!(direct.reads.keys().copied().collect::<Vec<_>>(), [at(10)]);
     Ok(())
 }

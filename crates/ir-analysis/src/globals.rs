@@ -1,9 +1,10 @@
 //! Aggregate memory observations in one guest address space, not C objects or alias classes.
 use crate::{
     AccessKind, Analysis, Node, StridedAccess,
+    effects::Effects,
     model::{Affine, AffineKind},
     solve::Disjoint,
-    value::{AbsVal, ValueAnalysis},
+    value::AbsVal,
 };
 use ir_core::{
     ast::{Binary, Bits, BlockId, Function, Op, Operand, ValueId, Width},
@@ -154,10 +155,6 @@ fn constant(value: AbsVal) -> Option<u64> {
     (lo == hi).then_some(lo)
 }
 
-fn operand_constant(values: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<u64> {
-    constant(values.operand(block, arg)?)
-}
-
 fn identity_rotation(amount: AbsVal, width: Width) -> bool {
     let bits = u64::from(width.bits());
     constant(amount).is_some_and(|n| n.is_multiple_of(bits))
@@ -180,12 +177,18 @@ fn bytes(start: u64, width: Width) -> Range<u128> {
 fn collect<'a>(
     analysis: &'a Analysis,
     functions: &'a BTreeMap<Address, Function>,
+    effects: &BTreeMap<Address, Effects>,
 ) -> (Vec<Memory<'a>>, BTreeSet<Node>, Vec<Affine>) {
     let mut memory = Vec::new();
     let mut nonidentity = BTreeSet::new();
     let mut additional = Vec::new();
     for (&function, f) in functions {
         let values = &analysis.ranges[&function];
+        let constants = &effects[&function].exact_values;
+        let origin = |arg: &Operand| match arg {
+            Operand::Value(id) => constants.get(id).copied(),
+            Operand::Imm(_) => None,
+        };
         let node = |v| analysis.values[&(function, v)];
         let mut anchors = HashMap::<ValueId, u64>::new();
         let anchor = |anchors: &HashMap<ValueId, u64>, arg: &Operand| match arg {
@@ -196,10 +199,14 @@ fn collect<'a>(
             let block = BlockId(b as u32);
             for (index, inst) in f.blocks[b].insts.iter().enumerate() {
                 let site = (function, Site::Inst(block, index));
-                let exact = |arg| operand_constant(values, block, arg);
+                let fact = |arg| {
+                    let value = values.operand(block, arg)?;
+                    Some(origin(arg).map_or(value, |n| AbsVal::constant(value.width(), n)))
+                };
+                let exact = |arg| constant(fact(arg)?);
                 if let Op::ReadMem(access) | Op::WriteMem(access) = &inst.op {
                     let arg = &inst.args[0];
-                    let Some(fact) = values.operand(block, arg) else {
+                    let Some(fact) = fact(arg) else {
                         continue;
                     };
                     let indexed = analysis.strided.get(&site);
@@ -282,8 +289,7 @@ fn collect<'a>(
                     // value changes. Such rotations are not exact pointer flows.
                     let result = inst.results[0];
                     let to = node(result.id);
-                    if values
-                        .operand(block, &inst.args[1])
+                    if fact(&inst.args[1])
                         .is_some_and(|amount| identity_rotation(amount, result.width))
                     {
                         if let Operand::Value(id) = inst.args[0] {
@@ -577,13 +583,18 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
     clusters
 }
 
-/// Aggregate reachable memory operations in the exact verified functions used for `analysis`.
+/// Aggregate reachable memory operations in the exact verified functions used for both
+/// `analysis` and `effects`, using the additional local SSA constants proved by the latter.
 /// Numeric addresses share one guest address space, even across code modes. No cell is
 /// treated as writable merely because it supplies a pointer. A ROM literal and a RAM cell
 /// remain observations at their respective addresses; only a proven L1 value can ground
 /// a further absolute access. Pointer cells pool observations, not the values of their loads.
-pub fn aggregate(analysis: &Analysis, functions: &BTreeMap<Address, Function>) -> Globals {
-    let (memory, nonidentity, additional) = collect(analysis, functions);
+pub fn aggregate(
+    analysis: &Analysis,
+    functions: &BTreeMap<Address, Function>,
+    effects: &BTreeMap<Address, Effects>,
+) -> Globals {
+    let (memory, nonidentity, additional) = collect(analysis, functions, effects);
     Globals {
         clusters: clusters(&memory),
         pointer_cells: pointer_cells(analysis, &memory, &nonidentity, &additional),
