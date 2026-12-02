@@ -79,15 +79,17 @@ The rule validator instantiates the actual 84-rule registry, checks the match gu
 
 `ir_cranelift::Native::compile(&l1)?.start(&args)?.run(&mut host, block_budget)` executes verified IR on the compiling CPU. Guest indirect transfers are **guest addresses**, not callable host pointers. `Exit::Call` suspends after sampling the continuation arguments; resume by calling `run` on the same machine after the callee. A budget counts entered blocks, not interpreter steps.
 
-`compile_object` exports `ir_entry` for a native C caller; `Layout` describes the frame and the callback receives IR block/instruction indices. Register, memory, input, trap and device operations still go through the host, and wide, lane and FP arithmetic uses `ir_eval::execute_op`. The JIT checks for unresolved relocations before making its private map executable. No guest memory access dereferences a host pointer.
+`compile_object` exports the four-argument `ir_entry` for a native C caller. `compile_object_with` keeps that ABI for zero windows; a positive `fast_regions` count adds a fifth argument pointing to that many immutable C descriptors (see its rustdoc). Objects contain no backing-buffer addresses. Fuel is carried across internal edges and is visible in `cells[0]` at callbacks and exits; AOT callbacks may update it.
 
-`uv run tools/diff_native.py --aot` matched nine ARM, Thumb and x86 loop runs against Unicorn (1, 3 and 7 iterations per ISA), including a scalar SSE rounding tie. The native/evaluator comparison includes ordered host replies at both raw and optimized levels; Unicorn checks the guest-visible state and data accesses, not IR register callbacks. A separate C executable linked and invoked `ir_entry`, including its callback rejection and budget exits. Offline Rust parity tests cover all scalar widths 1–64, call suspension, wide limbs, IEEE results and flags, and synchronous traps.
+`Native::compile_with` supports up to four flat memory windows per invocation. Use `run_fast` with a `FastMemoryEnv` exposing ordinary, callback-free bytes (`&[Cell<u8>]` for writable memory, `&[u8]` for ROM). A hit checks bounds, permission and guest alignment. `NaturalOnly` sends unaligned accesses to the bus even if the IR permits them. Unmapped, unsupported and device accesses still use `ir_eval::execute_op`; never advertise MMIO or a watched range as flat RAM. Plain `run` disables all windows even on a fast compilation, preserving complete `Recorder`/`Replay` traces. Guest addresses and transfer targets are never treated as native pointers.
+
+`uv run tools/diff_native.py --aot` matched nine ARM, Thumb and x86 loop runs against Unicorn (1, 3 and 7 iterations per ISA), including a scalar SSE rounding tie. The native/evaluator comparison includes ordered host replies at both raw and optimized levels; Unicorn checks the guest-visible state and data accesses, not IR register callbacks. The C harness links and executes both `ir_entry` ABIs, including a fast read/write, a cold miss, and callback changes to fuel. Rust tests check exact exhaustion at loop and resume boundaries and compare memory hits, misses and errors against the evaluator.
 
 ## Emerald save-sector showcase
 
 ```sh
 cargo test --locked -p emerald-save
-cargo run --release --locked -p emerald-save -- --real --iterations 20
+cargo run --release --locked -p emerald-save -- --real --iterations 200
 uv run tools/diff_save.py --real
 ```
 
@@ -106,11 +108,18 @@ In the tested build, Thumb `CalculateChecksum` is at `0x08153164`, the sector pa
 
 These are loads through the sector-pointer cell, not projected fields from unrelated loads. `CalculateChecksum` has 32-bit stack slots at entry SP−8 and SP−4 (one write and read each); the isolated validator path has none. L2 inferred a pointer in `r0` and an integer in `r1` at checksum entry.
 
-**Release measurement, same 4 KiB input, 20 runs:** interpreter 6.108 ms total, Cranelift 1.459 ms total (**4.19×**). Both returned `0xfdff`. Compilation, host initialization and trace recording were excluded. The parity run checked 1,045 ordered IR events, exit, registers and RAM; Unicorn independently executed the original bytes.
+**Release timings on the real ROM.** At `498ec2aa91`, 20 checksum runs took 6.107793 ms in the interpreter and 1.459254 ms in callback-only Cranelift (4.19×). The following are execution totals for **200 runs per backend** with the updated code. Each timed fast invocation includes window setup and validation, but excludes compilation, machine initialization, RAM cloning, trace recording and the final state comparison.
+
+| Guest workload | Interpreter | Cranelift callbacks | Cranelift fast RAM | Fast vs. callbacks | Fast vs. interpreter |
+|---|---:|---:|---:|---:|---:|
+| 4 KiB `CalculateChecksum` | 53.230189 ms | 11.802284 ms | 0.312844 ms | 37.73× | 170.15× |
+| Accepted sector predicate (3,968 data bytes) | 58.011159 ms | 12.018772 ms | 0.443415 ms | 27.11× | 130.83× |
+
+Both current native columns use register-carried fuel; their ratio measures enabling the three memory windows, not a separate fuel-only speedup. EWRAM and IWRAM are writable, ROM is read-only, and all require natural alignment for inline accesses. Checksum returned `0xfdff`. Fast execution agreed with L0 and the evaluator on final registers, RAM and exit for checksum, acceptance and rejection. The separate callback-only run strictly replayed 1,045 checksum events and 1,030 accepted-predicate events.
 
 **SAT synthesis:** starting with zero signature/checksum and a nonzero data byte, 64 input bits were symbolic (two payload bytes plus the two footer fields). Three concrete runs and prefix solves took **4.89 ms** together and covered 8/10 branch outcomes. One witness had signature `0x08012025`, checksum `0x8000` over the 3,968 data bytes, and payload bytes `a5 7f` at `+4`. L0, optimized evaluator, Cranelift and Unicorn accepted ID 1 (`r6=2`, `r8=7`); each one-bit footer corruption was rejected. The complete 4 KiB benchmark and the shorter in-format data checksum are different operations.
 
-The final workspace test run passed 296 tests; the five ignored Lean/Z3 tests also passed when explicitly enabled. `cargo clippy --locked --all-targets -- -D warnings` passed. Cargo separately warns that two **external** solver manifests do not inherit their own workspace lints; neither external checkout was modified.
+After the native memory and fuel changes, `cargo test --locked --workspace` passed 310 tests (5 optional Lean/Z3 tests ignored). `cargo clippy --locked --all-targets -- -D warnings`, `uv run tools/diff_save.py --real`, and `uv run tools/diff_native.py --aot` passed. Cargo separately warns that two external solver manifests do not inherit their own workspace lints.
 
 ## Phase 7: interfaces and limits
 

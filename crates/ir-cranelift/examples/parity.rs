@@ -5,7 +5,9 @@ use ir_core::{
     provenance::Address,
     text::parse,
 };
-use ir_cranelift::{FAILED, FUEL, Layout, Native, compile_object};
+use ir_cranelift::{
+    CompileOptions, FAILED, FUEL, Layout, Native, compile_object, compile_object_with,
+};
 use ir_eval::{
     Executable, Exit,
     memory::Ram,
@@ -285,12 +287,43 @@ fn emit_object(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn emit_window_object(path: &Path) -> Result<(), String> {
+    let f = parse(
+        "fn @windows(%src: bv64, %dst: bv64) -> bv32 {
+        entry:
+            %v: bv32 = read_mem[bv32, be, align=1] %src
+            write_mem[bv32, le, align=1] %dst, %v
+            jump observe
+        observe:
+            barrier[fence]
+            jump done
+        done:
+            ret %v
+    }",
+    )?;
+    let layout = Layout::new(&f)?;
+    let bytes = compile_object_with(&f, CompileOptions { fast_regions: 2 })?;
+    std::fs::write(path, bytes).map_err(|error| error.to_string())?;
+    println!("#define FRAME_WORDS {}", layout.words());
+    println!("#define SRC_SLOT {}", layout.slot(f.params[0].id));
+    println!("#define DST_SLOT {}", layout.slot(f.params[1].id));
+    println!(
+        "#define RESULT_SLOT {}",
+        layout.slot(f.blocks[0].insts[0].results[0].id)
+    );
+    println!("#define STATUS_FAILED UINT32_C({FAILED})");
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => (),
         [mode, path] if mode == "--emit-object" => return emit_object(Path::new(path)),
-        _ => return Err("usage: parity [--emit-object FILE]".into()),
+        [mode, path] if mode == "--emit-window-object" => {
+            return emit_window_object(Path::new(path));
+        }
+        _ => return Err("usage: parity [--emit-object FILE | --emit-window-object FILE]".into()),
     }
     for (name, context, code) in [
         ("arm", arch_gba::ARM, ARM),

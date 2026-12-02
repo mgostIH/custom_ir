@@ -3,7 +3,7 @@ use ir_core::{
     provenance::Address,
     text::parse,
 };
-use ir_cranelift::{Native, compile_object};
+use ir_cranelift::{CompileOptions, Native, compile_object, compile_object_with};
 use ir_eval::{
     Event, Executable, Exit, MachineEnv,
     memory::Ram,
@@ -433,9 +433,20 @@ fn softfloat_rounds_values_and_flags_and_traps_before_any_result_effect() -> Res
 
 #[test]
 fn object_contains_a_defined_executable_entry_point() -> Result<(), String> {
-    let f = parse("fn @leaf(%x: bv64) -> bv64 {\nentry:\n %r: bv64 = add %x, 42:bv64\n ret %r\n}")?;
-    let bytes = compile_object(&f)?;
-    let object = object::File::parse(bytes.as_slice()).map_err(|error| error.to_string())?;
+    let f = parse(
+        "fn @load(%x: bv64) -> bv64 {\nentry:\n %r: bv64 = read_mem[bv64, le, align=1] %x\n ret %r\n}",
+    )?;
+    for bytes in [
+        compile_object(&f)?,
+        compile_object_with(&f, CompileOptions { fast_regions: 2 })?,
+    ] {
+        check_entry(&bytes)?;
+    }
+    Ok(())
+}
+
+fn check_entry(bytes: &[u8]) -> Result<(), String> {
+    let object = object::File::parse(bytes).map_err(|error| error.to_string())?;
     assert_eq!(object.kind(), object::ObjectKind::Relocatable);
     let entry = object
         .symbols()

@@ -2,10 +2,10 @@ use std::time::{Duration, Instant};
 
 use arch_gba::THUMB;
 use ir_core::{
-    ast::{Function, RegId, Term},
+    ast::{Endian, Function, Op, RegId, Term, Width},
     provenance::Address,
 };
-use ir_cranelift::Native;
+use ir_cranelift::{CompileOptions, Native};
 use ir_eval::{
     Executable, Exit, MachineEnv,
     trace::{Record, Recorder, Replay},
@@ -14,7 +14,7 @@ use ir_sat::concolic::{Concolic, Config, Inputs, Limits};
 
 use crate::{
     SECTOR, SENTINEL,
-    host::Host,
+    host::{FAST_REGIONS, Host},
     image::{Image, Pipeline},
 };
 
@@ -60,9 +60,29 @@ fn require_state(actual: &Host<'_>, expected: &Host<'_>, label: &str) -> Result<
     }
 }
 
+fn supports_gba_fast_accesses(function: &Function) -> bool {
+    // NaturalOnly covers address translation for ordinary GBA RAM/ROM, but
+    // cannot enforce the CPU access shapes that GbaBus accepts. Decide once,
+    // before compiling; incompatible functions keep the callback backend.
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .all(|inst| {
+            if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
+                access.endian == Endian::Little
+                    && access.align == 1
+                    && matches!(access.width, Width::B8 | Width::B16 | Width::B32)
+            } else {
+                true
+            }
+        })
+}
+
 struct Backends<'f> {
     evaluator: Executable<'f>,
     native: Native<'f>,
+    fast: Option<Native<'f>>,
 }
 
 impl<'f> Backends<'f> {
@@ -70,6 +90,16 @@ impl<'f> Backends<'f> {
         Ok(Self {
             evaluator: Executable::new(function)?,
             native: Native::compile(function)?,
+            fast: supports_gba_fast_accesses(function)
+                .then(|| {
+                    Native::compile_with(
+                        function,
+                        CompileOptions {
+                            fast_regions: FAST_REGIONS,
+                        },
+                    )
+                })
+                .transpose()?,
         })
     }
 
@@ -105,6 +135,84 @@ impl<'f> Backends<'f> {
         require_state(&native_host, host, label)?;
         Ok(len)
     }
+
+    fn verify_fast(
+        &self,
+        initial: &Host<'_>,
+        baseline: &Host<'_>,
+        expected: &Exit,
+        label: &str,
+    ) -> Result<(), String> {
+        let Some(fast) = &self.fast else {
+            // The strict callback comparison is the only supported run.
+            return Ok(());
+        };
+        let mut host = initial.clone();
+        let exit = host.run_fast(&mut fast.start(&[])?, NATIVE_BLOCKS)?;
+        require_exit(exit, expected, label)?;
+        require_state(&host, baseline, label)
+    }
+
+    fn compared_backends(&self) -> &'static str {
+        if self.fast.is_some() {
+            "L0/optimized/native/fast-RAM"
+        } else {
+            "L0/optimized/native"
+        }
+    }
+
+    fn time(
+        &self,
+        initial: &Host<'_>,
+        baseline: &Host<'_>,
+        iterations: usize,
+        expected: &Exit,
+        label: &str,
+    ) -> Result<(), String> {
+        let interpreter = time_runs(
+            initial,
+            baseline,
+            iterations,
+            expected,
+            label,
+            || self.evaluator.start(&[]),
+            |machine, host| machine.run(host, EVAL_FUEL),
+        )?;
+        let callbacks = time_runs(
+            initial,
+            baseline,
+            iterations,
+            expected,
+            label,
+            || self.native.start(&[]),
+            |machine, host| machine.run(host, NATIVE_BLOCKS),
+        )?;
+        let interpreter_secs = interpreter.as_secs_f64();
+        let callback_secs = callbacks.as_secs_f64();
+        let callback_speedup = interpreter_secs / callback_secs;
+        let Some(fast) = &self.fast else {
+            println!(
+                "{label} timing ({iterations} iterations, execution only): interpreter {interpreter:?}, Cranelift callbacks {callbacks:?} ({callback_speedup:.2}x); fast-RAM unavailable for non-GBA transfers"
+            );
+            return Ok(());
+        };
+        let fast = time_runs(
+            initial,
+            baseline,
+            iterations,
+            expected,
+            label,
+            || fast.start(&[]),
+            |machine, host| host.run_fast(machine, NATIVE_BLOCKS),
+        )?;
+        let fast_secs = fast.as_secs_f64();
+        let fast_speedup = interpreter_secs / fast_secs;
+        let memory_speedup = callback_secs / fast_secs;
+        println!(
+            "{label} timing ({iterations} iterations, execution only): interpreter {interpreter:?}, Cranelift callbacks {callbacks:?}, Cranelift fast-RAM {fast:?}; callbacks {callback_speedup:.2}x and fast-RAM {fast_speedup:.2}x vs interpreter; fast-RAM {memory_speedup:.2}x vs callbacks"
+        );
+        Ok(())
+    }
 }
 
 fn require_checksum(host: &Host<'_>, expected: u64) -> Result<(), String> {
@@ -118,11 +226,12 @@ fn require_checksum(host: &Host<'_>, expected: u64) -> Result<(), String> {
     }
 }
 
-fn time_checksum<'i, M>(
+fn time_runs<'i, M>(
     initial: &Host<'i>,
+    baseline: &Host<'_>,
     iterations: usize,
-    checksum: u64,
     expected: &Exit,
+    label: &str,
     mut start: impl FnMut() -> Result<M, String>,
     mut run: impl FnMut(&mut M, &mut Host<'i>) -> Result<Exit, String>,
 ) -> Result<Duration, String> {
@@ -133,8 +242,8 @@ fn time_checksum<'i, M>(
         let begin = Instant::now();
         let exit = run(&mut machine, &mut host);
         elapsed += begin.elapsed();
-        require_exit(exit?, expected, "timed checksum")?;
-        require_checksum(&host, checksum)?;
+        require_exit(exit?, expected, label)?;
+        require_state(&host, baseline, label)?;
     }
     Ok(elapsed)
 }
@@ -158,30 +267,13 @@ fn showcase_checksum(
     let exit = raw_checksum.start(&[])?.run(&mut raw, EVAL_FUEL)?;
     require_exit(exit, &expected, "L0 checksum")?;
     require_state(&raw, &interpreted, "L0 vs optimized checksum")?;
+    backends.verify_fast(&initial, &interpreted, &expected, "fast-RAM checksum")?;
 
-    let evaluator_time = time_checksum(
-        &initial,
-        iterations,
-        checksum,
-        &expected,
-        || backends.evaluator.start(&[]),
-        |machine, host| machine.run(host, EVAL_FUEL),
-    )?;
-    let native_time = time_checksum(
-        &initial,
-        iterations,
-        checksum,
-        &expected,
-        || backends.native.start(&[]),
-        |machine, host| machine.run(host, NATIVE_BLOCKS),
-    )?;
-    let speedup = evaluator_time.as_secs_f64() / native_time.as_secs_f64();
     println!(
-        "checksum: {SECTOR_SIZE} bytes => {checksum:#06x}; {events} exact replay events; L0/optimized/native registers, RAM and exit agree"
+        "checksum: {SECTOR_SIZE} bytes => {checksum:#06x}; {events} exact replay events; {} registers, RAM and exit agree",
+        backends.compared_backends()
     );
-    println!(
-        "checksum timing ({iterations} iterations, execution only): evaluator {evaluator_time:?}, Cranelift {native_time:?}, {speedup:.2}x speedup"
-    );
+    backends.time(&initial, &interpreted, iterations, &expected, "checksum")?;
     Ok(())
 }
 
@@ -218,10 +310,11 @@ fn require_accepted(host: &Host<'_>) -> Result<(), String> {
     }
 }
 
-fn showcase_validator(
-    image: &Image,
+fn showcase_validator<'i>(
+    image: &'i Image,
     pipeline: &Pipeline,
     raw_checksum: &Executable<'_>,
+    iterations: usize,
 ) -> Result<[u8; SECTOR_SIZE], String> {
     let expected = Exit::IndirectJump(thumb(image.stop));
     let backends = Backends::new(&pipeline.validator)?;
@@ -241,6 +334,22 @@ fn showcase_validator(
         }
         require_exit(exit, &expected, "L0 sector predicate")
     };
+    let verify_case = |initial: &Host<'i>, label: &str| {
+        let mut interpreted = initial.clone();
+        let events = backends.verify(&mut interpreted, &expected, label)?;
+        let mut raw = initial.clone();
+        run_raw(&mut raw)?;
+        require_state(&raw, &interpreted, label)
+            .map_err(|error| format!("L0 vs optimized: {error}"))?;
+        backends
+            .verify_fast(initial, &interpreted, &expected, label)
+            .map_err(|error| format!("fast-RAM: {error}"))?;
+        Ok::<_, String>((events, interpreted))
+    };
+    let reject = |sector: &[u8; SECTOR_SIZE], label: &str| {
+        let (_, host) = verify_case(&Host::validator(image, sector)?, label)?;
+        require_rejected(&host, label)
+    };
     let run_evaluator = |sector: &[u8; SECTOR_SIZE]| {
         let mut host = Host::validator(image, sector)?;
         let exit = backends.evaluator.start(&[])?.run(&mut host, EVAL_FUEL)?;
@@ -254,11 +363,7 @@ fn showcase_validator(
     seed[0] = 0x5b;
     seed[ID..CHECKSUM].copy_from_slice(&SECTOR_ID.to_le_bytes());
     seed[COUNTER..].copy_from_slice(&SAVE_COUNTER.to_le_bytes());
-    let seed_host = run_evaluator(&seed)?;
-    require_rejected(&seed_host, "zero-signature seed")?;
-    let mut raw_seed = Host::validator(image, &seed)?;
-    run_raw(&mut raw_seed)?;
-    require_state(&raw_seed, &seed_host, "L0 vs optimized predicate for seed")?;
+    reject(&seed, "zero-signature seed")?;
 
     let inputs = Inputs {
         memory: SYMBOLIC_PAYLOAD
@@ -328,27 +433,20 @@ fn showcase_validator(
         ));
     }
 
-    let mut interpreted = Host::validator(image, &sector)?;
-    let events = backends.verify(&mut interpreted, &expected, "accepted predicate")?;
+    let initial = Host::validator(image, &sector)?;
+    let (events, interpreted) = verify_case(&initial, "accepted predicate")?;
     require_accepted(&interpreted)?;
-    let mut raw_witness = Host::validator(image, &sector)?;
-    run_raw(&mut raw_witness)?;
-    require_state(
-        &raw_witness,
-        &interpreted,
-        "L0 vs optimized predicate for witness",
-    )?;
 
     let mut signature_only = seed;
     signature_only[SIGNATURE..COUNTER].copy_from_slice(&sector[SIGNATURE..COUNTER]);
-    require_rejected(&run_evaluator(&signature_only)?, "signature-only repair")?;
+    reject(&signature_only, "signature-only repair")?;
     for (offset, label) in [
         (SIGNATURE, "one-bit signature corruption"),
         (CHECKSUM, "one-bit checksum corruption"),
     ] {
         let mut corrupt = sector;
         corrupt[offset] ^= 1;
-        require_rejected(&run_evaluator(&corrupt)?, label)?;
+        reject(&corrupt, label)?;
     }
     let signature = u32::from_le_bytes(
         sector[SIGNATURE..COUNTER]
@@ -356,12 +454,21 @@ fn showcase_validator(
             .expect("four-byte signature"),
     );
     println!(
-        "predicate: seed, signature-only repair, and separate one-bit signature/checksum corruptions rejected"
+        "predicate: seed, signature-only repair, and separate one-bit signature/checksum corruptions rejected; {} registers, RAM and exit agree",
+        backends.compared_backends()
     );
     println!(
-        "witness: id={SECTOR_ID}, signature={signature:#010x}, checksum={stored_checksum:#06x} (reference agrees), payload[4..6]={:02x?}, r6={VALID_MASK:#x}, r8={SAVE_COUNTER}; {events} exact replay events; L0/optimized/native registers, RAM and exit agree",
-        &sector[SYMBOLIC_PAYLOAD]
+        "witness: id={SECTOR_ID}, signature={signature:#010x}, checksum={stored_checksum:#06x} (reference agrees), payload[4..6]={:02x?}, r6={VALID_MASK:#x}, r8={SAVE_COUNTER}; {events} exact replay events; {} registers, RAM and exit agree",
+        &sector[SYMBOLIC_PAYLOAD],
+        backends.compared_backends()
     );
+    backends.time(
+        &initial,
+        &interpreted,
+        iterations,
+        &expected,
+        "predicate (accepted witness)",
+    )?;
     Ok(sector)
 }
 
@@ -372,5 +479,56 @@ pub fn showcase(
 ) -> Result<[u8; 4096], String> {
     let raw_checksum = Executable::new(&pipeline.checksum_l0.function)?;
     showcase_checksum(image, pipeline, &raw_checksum, iterations)?;
-    showcase_validator(image, pipeline, &raw_checksum)
+    showcase_validator(image, pipeline, &raw_checksum, iterations)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::ast::{Access, Bits, Block, Inst, Operand};
+
+    #[test]
+    fn non_gba_transfers_keep_the_callback_error() -> Result<(), String> {
+        let image = Image::fixture()?;
+        let word = Access {
+            width: Width::B32,
+            endian: Endian::Little,
+            align: 1,
+        };
+        for access in [
+            Access {
+                width: Width::B64,
+                ..word
+            },
+            Access {
+                endian: Endian::Big,
+                ..word
+            },
+            Access { align: 4, ..word },
+        ] {
+            let function = Function {
+                name: "non_gba_store".into(),
+                params: vec![],
+                returns: vec![],
+                blocks: vec![Block {
+                    params: vec![],
+                    insts: vec![Inst {
+                        results: vec![],
+                        op: Op::WriteMem(access),
+                        args: vec![
+                            Operand::Imm(Bits::from_u64(Width::B32, SECTOR)),
+                            Operand::Imm(Bits::from_u64(access.width, 0)),
+                        ],
+                    }],
+                    term: Term::Return(vec![]),
+                }],
+            };
+            let backends = Backends::new(&function)?;
+            assert!(backends.fast.is_none());
+            let mut host = Host::checksum(&image, &[0; SECTOR_SIZE], 0)?;
+            let result = backends.native.start(&[])?.run(&mut host, NATIVE_BLOCKS);
+            assert_eq!(result, Err("invalid GBA CPU memory access".into()));
+        }
+        Ok(())
+    }
 }

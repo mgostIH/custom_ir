@@ -249,16 +249,65 @@ int main(void) {
 """
 
 
-def compare_aot():
+WINDOW_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+struct ir_region {
+    uint64_t guest_base, byte_len;
+    const uint8_t *host_ptr;
+    uint32_t flags;
+};
+extern uint32_t ir_entry(uint64_t *, void *, uint32_t (*)(void *, uint32_t, uint32_t),
+                         uint32_t, const struct ir_region *);
+struct host { uint64_t *cells; int miss; unsigned calls; };
+static uint32_t callback(void *ctx, uint32_t block, uint32_t inst) {
+    struct host *h = ctx;
+    ++h->calls;
+    if (block == 0) {
+        assert(h->miss && inst == 0 && h->cells[0] == 1);
+        h->cells[RESULT_SLOT] = UINT32_C(0xaabbccdd);
+        h->cells[0] = 8; /* Slow read rejoins the hot path with updated fuel. */
+    } else {
+        assert(block == 1 && inst == 0 && h->cells[0] == (h->miss ? 7u : 0u));
+        h->cells[0] = 4;
+    }
+    return 0;
+}
+int main(void) {
+    const uint8_t rom[] = {0xaa, 0xbb, 0xcc, 0xdd};
+    for (int miss = 0; miss < 2; ++miss) {
+        uint8_t ram[] = {0, 0, 0, 0, 0};
+        const struct ir_region regions[2] = {
+            {0x4000, miss ? 0 : sizeof rom, miss ? NULL : rom, 2},
+            {UINT64_MAX-4, sizeof ram, ram, 1},
+        };
+        uint64_t cells[FRAME_WORDS] = {[0]=2, [SRC_SLOT]=0x4000, [DST_SLOT]=UINT64_MAX-3};
+        struct host h = {cells, miss, 0};
+        assert(ir_entry(cells, &h, callback, 0, regions) == 2);
+        assert(h.calls == (unsigned)(miss + 1));
+        assert(cells[RESULT_SLOT] == UINT32_C(0xaabbccdd) && cells[0] == 3);
+        assert(memcmp(ram, "\x00\xdd\xcc\xbb\xaa", sizeof ram) == 0);
+        cells[0] = 100;
+        assert(ir_entry(cells, &h, callback, 123, regions) == STATUS_FAILED);
+        assert(cells[0] == 100);
+    }
+    return 0;
+}
+"""
+
+
+def compare_aot(mode, source):
     with tempfile.TemporaryDirectory(prefix="ir-native-") as temp:
         temp = Path(temp)
         obj, harness, exe = (temp / name for name in ("ir.o", "check.c", "check"))
-        layout = subprocess.check_output([*RUNNER, "--emit-object", obj], cwd=ROOT, text=True)
-        harness.write_text(layout + C_HARNESS, encoding="ascii")
+        layout = subprocess.check_output([*RUNNER, mode, obj], cwd=ROOT, text=True)
+        harness.write_text(layout + source, encoding="ascii")
         cc = shlex.split(os.environ.get("CC", "cc"))
         subprocess.run([*cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", harness, obj, "-o", exe], check=True)
         subprocess.run([exe], check=True)
-    print("AOT: linked C invocation, callback, rejection and block budget match")
+    print(f"AOT: linked C invocation passed ({mode})")
 
 
 def main():
@@ -280,7 +329,8 @@ def main():
             print(f"{name}: native, ir-eval and Unicorn match")
         if args.aot:
             name = "AOT"
-            compare_aot()
+            compare_aot("--emit-object", C_HARNESS)
+            compare_aot("--emit-window-object", WINDOW_HARNESS)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, UcError) as error:
         print(f"{name}: {error}", file=sys.stderr)
         return 1

@@ -12,12 +12,16 @@ use ir_core::ast::{
     Binding, Bits, Block as IrBlock, Function, Inst, Op, Operand, Term, ValueId, Width,
 };
 
-use crate::{FAILED, FUEL, Layout, ops};
+use crate::{CompileOptions, FAILED, FUEL, Layout, ops};
+
+mod memory;
+use self::memory::{FastAccess, FastMemory};
 
 pub(crate) fn lower(
     f: &Function,
     layout: &Layout<'_>,
     isa: &dyn TargetIsa,
+    options: CompileOptions,
 ) -> Result<ir::Function, String> {
     let pointer = AbiParam::new(isa.pointer_type());
     let mut uint = AbiParam::new(I32);
@@ -26,6 +30,9 @@ pub(crate) fn lower(
     }
     let mut signature = Signature::new(isa.default_call_conv());
     signature.params.extend([pointer, pointer, pointer, uint]);
+    if options.fast_regions != 0 {
+        signature.params.push(pointer);
+    }
     signature.returns.push(uint);
     let mut callback_signature = Signature::new(isa.default_call_conv());
     callback_signature.params.extend([pointer, uint, uint]);
@@ -36,14 +43,14 @@ pub(crate) fn lower(
     let mut b = FunctionBuilder::new(&mut native, &mut builder_ctx);
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
-    let [cells, context, callback, selector] = b.block_params(entry) else {
-        unreachable!("native entry signature has four parameters");
+    let &[cells, context, callback, selector, ref rest @ ..] = b.block_params(entry) else {
+        unreachable!("native entry signature has four or five parameters");
     };
-    let (cells, context, callback, selector) = (*cells, *context, *callback, *selector);
+    let descriptors = rest.first().copied();
     let callback_signature = b.import_signature(callback_signature);
-    let (failed, fuel) = (b.create_block(), b.create_block());
+    let (failed, exhausted) = (b.create_block(), b.create_block());
     b.set_cold_block(failed);
-    b.set_cold_block(fuel);
+    b.set_cold_block(exhausted);
     let mut blocks = Vec::with_capacity(f.blocks.len());
     for (index, block) in f.blocks.iter().enumerate() {
         let count = block
@@ -51,7 +58,7 @@ pub(crate) fn lower(
             .iter()
             .map(|param| limbs(param.width))
             .sum::<usize>();
-        if count > usize::from(u16::MAX) + 1 {
+        if count > usize::from(u16::MAX) {
             return Err(format!(
                 "bb{index} has too many block parameter limbs for Cranelift"
             ));
@@ -61,15 +68,22 @@ pub(crate) fn lower(
         for _ in 0..count {
             b.append_block_param(header, I64);
         }
+        b.append_block_param(header, I64); // Remaining fuel, before this block's charge.
     }
 
+    b.switch_to_block(entry);
+    let fast =
+        descriptors.and_then(|ptr| FastMemory::load(&mut b, f, isa, ptr, options.fast_regions));
+    let frame = Frame { layout, cells };
+    let initial_fuel = frame.load(&mut b, 0);
     let mut lowering = Lowering {
-        frame: Frame { layout, cells },
+        frame,
+        fast,
         context,
         callback,
         callback_signature,
         failed,
-        fuel,
+        exhausted,
         blocks,
         uses: using_blocks(f),
         cache: Cache::default(),
@@ -78,15 +92,18 @@ pub(crate) fn lower(
         yes: Vec::new(),
         no: Vec::new(),
     };
-    b.switch_to_block(entry);
-    lowering.emit_entry(&mut b, f, selector);
+    lowering.emit_entry(&mut b, f, selector, initial_fuel);
     for (index, block) in f.blocks.iter().enumerate() {
         lowering.emit_block(&mut b, f, index, block);
     }
-    for (block, code) in [(failed, FAILED), (fuel, FUEL)] {
-        b.switch_to_block(block);
-        return_code(&mut b, code);
-    }
+    b.switch_to_block(failed);
+    // The invalid selector and a failed callback both leave the frame's fuel
+    // authoritative, including any fuel change made by the callback.
+    return_code(&mut b, FAILED);
+    b.switch_to_block(exhausted);
+    let zero = b.ins().iconst(I64, 0);
+    lowering.frame.store(&mut b, 0, zero);
+    return_code(&mut b, FUEL);
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
     Ok(native)
@@ -205,13 +222,26 @@ impl Cache {
         &self.words[local.words.clone()]
     }
 
-    fn spill(&mut self, b: &mut FunctionBuilder<'_>, frame: &Frame<'_, '_>, id: ValueId) {
+    fn spill(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        frame: &Frame<'_, '_>,
+        id: ValueId,
+        always: bool,
+    ) {
         if let Some(local) = self.locals.get_mut(&id)
             && local.needs_spill
         {
             frame.store_binding(b, id, &self.words[local.words.clone()]);
-            local.needs_spill = false;
+            // A cold-only spill does not initialize the frame on the hit path.
+            if always {
+                local.needs_spill = false;
+            }
         }
+    }
+
+    fn remember(&mut self, id: ValueId, words: Range<usize>, needs_spill: bool) {
+        self.locals.insert(id, Local { words, needs_spill });
     }
 
     fn operands<T: From<Value>>(
@@ -259,11 +289,12 @@ fn literal<T: From<Value>>(b: &mut FunctionBuilder<'_>, bits: &Bits, out: &mut V
 
 struct Lowering<'a, 'f> {
     frame: Frame<'a, 'f>,
+    fast: Option<FastMemory>,
     context: Value,
     callback: Value,
     callback_signature: SigRef,
     failed: Block,
-    fuel: Block,
+    exhausted: Block,
     blocks: Vec<Block>,
     uses: HashMap<ValueId, usize>,
     cache: Cache,
@@ -274,9 +305,16 @@ struct Lowering<'a, 'f> {
 }
 
 impl Lowering<'_, '_> {
-    fn emit_entry(&mut self, b: &mut FunctionBuilder<'_>, f: &Function, selector: Value) {
+    fn emit_entry(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        f: &Function,
+        selector: Value,
+        fuel: Value,
+    ) {
         let mut switch = Switch::new();
-        switch.set_entry(0, self.blocks[0]);
+        let first = b.create_block();
+        switch.set_entry(0, first);
         let mut resumed = Vec::new();
         for block in &f.blocks {
             let Term::Call { continuation, .. } = &block.term else {
@@ -286,16 +324,13 @@ impl Lowering<'_, '_> {
             if switch.entries().contains_key(&(index as u128)) {
                 continue;
             }
-            let target = if f.blocks[index].params.is_empty() {
-                self.blocks[index]
-            } else {
-                let stub = b.create_block();
-                resumed.push((stub, index));
-                stub
-            };
-            switch.set_entry(index as u128, target);
+            let stub = b.create_block();
+            resumed.push((stub, index));
+            switch.set_entry(index as u128, stub);
         }
         switch.emit(b, selector, self.failed);
+        b.switch_to_block(first);
+        b.ins().jump(self.blocks[0], &[fuel.into()]);
         for (stub, index) in resumed {
             b.switch_to_block(stub);
             self.yes.clear();
@@ -303,8 +338,15 @@ impl Lowering<'_, '_> {
                 self.frame
                     .load_binding(b, param.id, param.width, &mut self.yes);
             }
+            self.yes.push(fuel.into());
             b.ins().jump(self.blocks[index], &self.yes);
         }
+    }
+
+    fn escapes(&self, block: usize, id: ValueId) -> bool {
+        self.uses
+            .get(&id)
+            .is_some_and(|&use_block| use_block != block)
     }
 
     fn bind(
@@ -314,21 +356,12 @@ impl Lowering<'_, '_> {
         id: ValueId,
         words: Range<usize>,
     ) {
-        let escapes = self
-            .uses
-            .get(&id)
-            .is_some_and(|&use_block| use_block != index);
+        let escapes = self.escapes(index, id);
         if escapes {
             self.frame
                 .store_binding(b, id, &self.cache.words[words.clone()]);
         }
-        self.cache.locals.insert(
-            id,
-            Local {
-                words,
-                needs_spill: !escapes,
-            },
-        );
+        self.cache.remember(id, words, !escapes);
     }
 
     fn emit_block(
@@ -340,16 +373,16 @@ impl Lowering<'_, '_> {
     ) {
         let header = self.blocks[index];
         b.switch_to_block(header);
-        let fuel = self.frame.load(b, 0);
-        let body = b.create_block();
-        b.ins().brif(fuel, body, &[], self.fuel, &[]);
-        b.switch_to_block(body);
-        let remaining = b.ins().iadd_imm_s(fuel, -1);
-        self.frame.store(b, 0, remaining);
-
+        let params = b.block_params(header);
+        let (&fuel, params) = params.split_last().expect("blocks have a fuel parameter");
         self.cache.locals.clear();
         self.cache.words.clear();
-        self.cache.words.extend_from_slice(b.block_params(header));
+        self.cache.words.extend_from_slice(params);
+        let body = b.create_block();
+        b.ins().brif(fuel, body, &[], self.exhausted, &[]);
+        b.switch_to_block(body);
+        let mut remaining = b.ins().iadd_imm_s(fuel, -1);
+
         let mut first = 0;
         for param in &block.params {
             let end = first + limbs(param.width);
@@ -357,13 +390,26 @@ impl Lowering<'_, '_> {
             first = end;
         }
         for (ip, inst) in block.insts.iter().enumerate() {
-            self.emit_inst(b, index, ip, inst);
+            self.emit_inst(b, index, ip, inst, &mut remaining);
         }
-        self.emit_term(b, f, index, &block.term);
+        self.emit_term(b, f, index, &block.term, remaining);
     }
 
-    fn emit_inst(&mut self, b: &mut FunctionBuilder<'_>, block: usize, ip: usize, inst: &Inst) {
+    fn emit_inst(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        block: usize,
+        ip: usize,
+        inst: &Inst,
+        remaining: &mut Value,
+    ) {
         if matches!(&inst.op, Op::Const(_)) {
+            return;
+        }
+        if self.fast.is_some()
+            && let Some(access) = FastAccess::of(&inst.op)
+        {
+            *remaining = self.emit_fast(b, block, ip, inst, access, *remaining);
             return;
         }
         self.widths.clear();
@@ -389,38 +435,126 @@ impl Lowering<'_, '_> {
             }
             debug_assert_eq!(first, self.cache.words.len());
         } else {
-            for arg in &inst.args {
-                if let Operand::Value(id) = *arg {
-                    self.cache.spill(b, &self.frame, id);
-                }
-            }
-            let block = code_value(b, block as u32);
-            let ip = code_value(b, ip as u32);
-            let call = b.ins().call_indirect(
-                self.callback_signature,
-                self.callback,
-                &[self.context, block, ip],
-            );
-            let status = b.inst_results(call)[0];
-            let ok = b.create_block();
-            b.ins().brif(status, self.failed, &[], ok, &[]);
-            b.switch_to_block(ok);
+            *remaining = self.emit_callback(b, block, ip, inst, *remaining, false);
             // Results are already in the frame and are loaded on first CLIF use.
         }
     }
 
-    fn emit_term(&mut self, b: &mut FunctionBuilder<'_>, f: &Function, index: usize, term: &Term) {
+    fn emit_callback(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        block: usize,
+        ip: usize,
+        inst: &Inst,
+        remaining: Value,
+        conditional: bool,
+    ) -> Value {
+        for (i, arg) in inst.args.iter().enumerate() {
+            if let Operand::Value(id) = *arg
+                && (!conditional || !inst.args[..i].contains(arg))
+            {
+                self.cache.spill(b, &self.frame, id, !conditional);
+            }
+        }
+        self.frame.store(b, 0, remaining);
+        let block = code_value(b, block as u32);
+        let ip = code_value(b, ip as u32);
+        let call = b.ins().call_indirect(
+            self.callback_signature,
+            self.callback,
+            &[self.context, block, ip],
+        );
+        let status = b.inst_results(call)[0];
+        // AOT callbacks may read and replace the budget via the ABI fuel cell.
+        let remaining = self.frame.load(b, 0);
+        let ok = b.create_block();
+        if conditional {
+            b.set_cold_block(ok);
+        }
+        b.ins().brif(status, self.failed, &[], ok, &[]);
+        b.switch_to_block(ok);
+        remaining
+    }
+
+    fn emit_fast(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        block: usize,
+        ip: usize,
+        inst: &Inst,
+        access: FastAccess,
+        remaining: Value,
+    ) -> Value {
+        // Populate the shared cache before branching; entries defined on only
+        // one of the paths would not dominate later uses.
+        let address = self.cache.scalar(b, &self.frame, &inst.args[0]);
+        let payload = access
+            .write
+            .then(|| self.cache.scalar(b, &self.frame, &inst.args[1]));
+        let miss = b.create_block();
+        b.set_cold_block(miss);
+        let join = b.create_block();
+        let next_fuel = b.append_block_param(join, I64);
+        let result = inst.results.first().map(|result| {
+            let word = b.append_block_param(join, I64);
+            (result.id, word, self.escapes(block, result.id))
+        });
+
+        let memory = self
+            .fast
+            .as_ref()
+            .expect("fast accesses require descriptors");
+        let host = memory.guard(b, access, address, miss);
+        if let Some(payload) = payload {
+            memory.write(b, access, host, payload);
+            b.ins().jump(join, &[remaining.into()]);
+        } else {
+            let value = memory.read(b, access, host);
+            let (id, _, escapes) = result.expect("a memory read has a result");
+            if escapes {
+                self.frame.store(b, self.frame.layout.slot(id), value);
+            }
+            b.ins().jump(join, &[remaining.into(), value.into()]);
+        }
+
+        b.switch_to_block(miss);
+        let remaining = self.emit_callback(b, block, ip, inst, remaining, true);
+        if let Some((id, word, escapes)) = result {
+            let value = self.frame.load(b, self.frame.layout.slot(id));
+            b.ins().jump(join, &[remaining.into(), value.into()]);
+            let first = self.cache.words.len();
+            self.cache.words.push(word);
+            self.cache.remember(id, first..first + 1, !escapes);
+        } else {
+            b.ins().jump(join, &[remaining.into()]);
+        }
+        b.switch_to_block(join);
+        next_fuel
+    }
+
+    fn emit_term(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        f: &Function,
+        index: usize,
+        term: &Term,
+        remaining: Value,
+    ) {
         match term {
             Term::Jump(edge) => {
                 self.cache
                     .operands(b, &self.frame, &edge.args, &mut self.yes);
+                self.yes.push(remaining.into());
                 b.ins().jump(self.blocks[edge.block.0 as usize], &self.yes);
+                return;
             }
             Term::BranchIf { cond, yes, no } => {
                 let cond = self.cache.scalar(b, &self.frame, cond);
                 self.cache
                     .operands(b, &self.frame, &yes.args, &mut self.yes);
                 self.cache.operands(b, &self.frame, &no.args, &mut self.no);
+                self.yes.push(remaining.into());
+                self.no.push(remaining.into());
                 b.ins().brif(
                     cond,
                     self.blocks[yes.block.0 as usize],
@@ -428,6 +562,7 @@ impl Lowering<'_, '_> {
                     self.blocks[no.block.0 as usize],
                     &self.no,
                 );
+                return;
             }
             Term::IndirectJump { context, target }
             | Term::Call {
@@ -450,17 +585,17 @@ impl Lowering<'_, '_> {
                 }
                 self.frame.store(b, 1, context);
                 self.frame.store(b, 2, target);
-                return_code(b, index as u32);
             }
             Term::Return(args) => {
                 for arg in args {
                     if let Operand::Value(id) = *arg {
-                        self.cache.spill(b, &self.frame, id);
+                        self.cache.spill(b, &self.frame, id, true);
                     }
                 }
-                return_code(b, index as u32);
             }
-            Term::TrapExit(_) => return_code(b, index as u32),
+            Term::TrapExit(_) => {}
         }
+        self.frame.store(b, 0, remaining);
+        return_code(b, index as u32);
     }
 }

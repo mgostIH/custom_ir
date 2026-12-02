@@ -12,7 +12,7 @@ use dynasmrt::{
 };
 use ir_core::ast::Function;
 
-use crate::{Layout, lower::lower};
+use crate::{CompileOptions, Layout, lower::lower};
 
 fn host() -> Result<OwnedTargetIsa, String> {
     let mut flags = settings::builder();
@@ -26,9 +26,13 @@ fn host() -> Result<OwnedTargetIsa, String> {
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn jit(f: &Function, layout: &Layout<'_>) -> Result<ExecutableBuffer, String> {
+pub(crate) fn jit(
+    f: &Function,
+    layout: &Layout<'_>,
+    options: CompileOptions,
+) -> Result<ExecutableBuffer, String> {
     let isa = host()?;
-    let mut ctx = Context::for_function(lower(f, layout, &*isa)?);
+    let mut ctx = Context::for_function(lower(f, layout, &*isa, options)?);
     let compiled = ctx
         .compile(&*isa, &mut ControlPlane::default())
         .map_err(|e| format!("Cranelift: {}", e.inner))?;
@@ -57,9 +61,30 @@ pub(crate) fn jit(f: &Function, layout: &Layout<'_>) -> Result<ExecutableBuffer,
 /// terminator. On `Call`, resume at that block's continuation. Object files are
 /// targeted to the compiling host's ISA, including its enabled CPU features.
 pub fn compile_object(f: &Function) -> Result<Vec<u8>, String> {
+    compile_object_with(f, CompileOptions::default())
+}
+
+/// Like [`compile_object`]. With `fast_regions > 0`, `ir_entry` requires a
+/// fifth C argument, `const struct ir_region *regions`, with this native layout:
+/// ```c
+/// struct ir_region {
+///     uint64_t guest_base, byte_len;
+///     const uint8_t *host_ptr;
+///     uint32_t flags; /* bit 0: writable; bit 1: require natural guest alignment */
+/// };
+/// ```
+/// The caller supplies exactly `fast_regions` initialized descriptors in an
+/// immutable, aligned array, including during callbacks. `byte_len == 0`
+/// disables a slot (`host_ptr` may be null). Other slots must map disjoint,
+/// nonwrapping guest ranges onto live flat buffers of at most `PTRDIFF_MAX`
+/// bytes, writable when flagged. Do not map the frame, descriptors, MMIO,
+/// or anything requiring observable callbacks. Supply all-empty slots while
+/// recording. On return and at callbacks `cells[0]` holds the remaining fuel.
+pub fn compile_object_with(f: &Function, options: CompileOptions) -> Result<Vec<u8>, String> {
+    options.validate()?;
     let layout = Layout::new(f)?;
     let isa = host()?;
-    let clif = lower(f, &layout, &*isa)?;
+    let clif = lower(f, &layout, &*isa, options)?;
     let mut module = ObjectModule::new(
         ObjectBuilder::new(isa, "l1", default_libcall_names()).map_err(|e| e.to_string())?,
     );

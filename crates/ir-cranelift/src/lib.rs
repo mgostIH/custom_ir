@@ -1,15 +1,18 @@
-//! Verified IR to native host code. Generated memory operations address only a
-//! private, statically sized spill frame. Guest addresses are data passed to the
-//! host through `ir_eval::execute_op`, never pointers into the host process.
+//! Verified IR to native host code. Guest addresses are never used as host
+//! pointers. Optional flat memory windows translate bounded guest offsets into
+//! borrows of explicitly supplied buffers; all misses go through `execute_op`.
 mod code;
 mod layout;
 mod lower;
+mod memory;
 mod ops;
-pub use code::compile_object;
+pub use code::{compile_object, compile_object_with};
 use dynasmrt::mmap::ExecutableBuffer;
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Exit, MachineEnv, execute_op};
 pub use layout::Layout;
+pub use memory::{CompileOptions, FastAlignment, FastMemoryEnv, FastRegion, MAX_FAST_REGIONS};
+use memory::{Descriptor, Windows};
 use std::{
     cell::Cell,
     ops::ControlFlow,
@@ -24,12 +27,23 @@ pub struct Native<'f> {
     f: &'f Function,
     layout: Layout<'f>,
     code: ExecutableBuffer,
+    options: CompileOptions,
 }
 impl<'f> Native<'f> {
     pub fn compile(f: &'f Function) -> Result<Self, String> {
+        Self::compile_with(f, CompileOptions::default())
+    }
+
+    pub fn compile_with(f: &'f Function, options: CompileOptions) -> Result<Self, String> {
+        options.validate()?;
         let layout = Layout::new(f)?;
-        let code = code::jit(f, &layout)?;
-        Ok(Self { f, layout, code })
+        let code = code::jit(f, &layout, options)?;
+        Ok(Self {
+            f,
+            layout,
+            code,
+            options,
+        })
     }
     pub fn start(&self, args: &[Bits]) -> Result<Machine<'_, 'f>, String> {
         if self.f.params.len() != args.len() {
@@ -58,10 +72,36 @@ pub struct Machine<'n, 'f> {
     scratch: Vec<Bits>,
 }
 impl Machine<'_, '_> {
+    /// Blocks left from the most recent invocation; zero before the first run.
+    pub fn remaining_fuel(&self) -> u64 {
+        self.frame[0].get()
+    }
+
+    /// Opt in to the host's currently published flat byte ranges for this call
+    /// only. Descriptor validation errors leave the machine runnable.
+    pub fn run_fast<'run, 'mem: 'run>(
+        &mut self,
+        host: &'run mut impl FastMemoryEnv<'mem>,
+        block_budget: u64,
+    ) -> Result<Exit, String> {
+        let windows = Windows::new(host.fast_regions(), self.native.options.fast_regions)?;
+        self.run_with(host, block_budget, &windows)
+    }
+
     /// Budget counts entered IR blocks, not micro-ops. A call suspends after
     /// capturing continuation parameters; the host can run the callee and then
     /// resume with another `run`. A fault or exhausted budget stops the machine.
+    /// Always uses the host event path, including on a fast-window compilation.
     pub fn run(&mut self, host: &mut impl MachineEnv, block_budget: u64) -> Result<Exit, String> {
+        self.run_with(host, block_budget, &Windows::EMPTY)
+    }
+
+    fn run_with(
+        &mut self,
+        host: &mut impl MachineEnv,
+        block_budget: u64,
+        windows: &Windows<'_>,
+    ) -> Result<Exit, String> {
         let start = self.next.take().ok_or("native machine already stopped")?;
         self.frame[0].set(block_budget);
         let mut ctx = Callback {
@@ -72,7 +112,7 @@ impl Machine<'_, '_> {
             scratch: &mut self.scratch,
             outcome: None,
         };
-        let code = invoke(&self.native.code, &mut ctx, start);
+        let code = invoke(self.native, &mut ctx, start, windows);
         if let Some(result) = ctx.outcome {
             return result;
         }
@@ -170,24 +210,44 @@ extern "C" fn dispatch<H: MachineEnv>(ctx: &mut Callback<'_, H>, block: u32, ind
 
 #[allow(unsafe_code)]
 fn invoke<H: MachineEnv>(
-    code: &ExecutableBuffer,
+    native: &Native<'_>,
     ctx: &mut Callback<'_, H>,
     start: BlockId,
+    windows: &Windows<'_>,
 ) -> u32 {
-    type Entry<H> = extern "C" fn(
+    type Handler<H> = extern "C" fn(&mut Callback<'_, H>, u32, u32) -> u32;
+    type Entry<H> = extern "C" fn(*const Cell<u64>, &mut Callback<'_, H>, Handler<H>, u32) -> u32;
+    type WindowEntry<H> = extern "C" fn(
         *const Cell<u64>,
         &mut Callback<'_, H>,
-        extern "C" fn(&mut Callback<'_, H>, u32, u32) -> u32,
+        Handler<H>,
         u32,
+        *const Descriptor,
     ) -> u32;
+    let code = &native.code;
     dynasmrt::cache_control::prepare_for_execution(code);
     // SAFETY: private code is generated from verified IR by lower::lower with
-    // exactly this target's C signature. The W^X buffer is immutable and alive
-    // throughout the call. All loads/stores are statically checked frame offsets;
-    // neither guest pointers nor indirect guest targets become native pointers.
-    // The Cell arena permits these single-threaded writes alongside shared frame
-    // references in the callback. Its base never moves while native code runs.
-    // The callback pointer and context live for the call and are never retained.
-    let entry: Entry<H> = unsafe { std::mem::transmute(code.as_ptr()) };
-    entry(ctx.frame.as_ptr(), ctx, dispatch::<H>, start.0)
+    // exactly the C signature selected by the same immutable compile options.
+    // Code, context, callback, frame and descriptor array live through this call.
+    // The JIT writes only checked frame slots and in-bounds parts of writable
+    // windows. Every enabled window borrows its complete slice for the call;
+    // callbacks cannot resize its storage or reborrow it as `&mut [u8]`.
+    // The frame and writable bytes permit shared single-threaded mutation via
+    // Cell. Read-only pointers are never store targets. Guest control targets
+    // are returned as data. Neither code nor callbacks retain these pointers.
+    unsafe {
+        if native.options.fast_regions == 0 {
+            let entry: Entry<H> = std::mem::transmute(code.as_ptr());
+            entry(ctx.frame.as_ptr(), ctx, dispatch::<H>, start.0)
+        } else {
+            let entry: WindowEntry<H> = std::mem::transmute(code.as_ptr());
+            entry(
+                ctx.frame.as_ptr(),
+                ctx,
+                dispatch::<H>,
+                start.0,
+                windows.as_ptr(),
+            )
+        }
+    }
 }
