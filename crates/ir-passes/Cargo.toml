@@ -7,9 +7,11 @@ edition.workspace = true
 ir-core = { path = "../ir-core" }
 ir-eval = { path = "../ir-eval" }
 arch-common = { path = "../lifters/arch-common" }
+egglog = { version = "=3.0.0", default-features = false }
 
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }
+arch-x86 = { path = "../lifters/arch-x86" }
 
 [lints]
 workspace = true

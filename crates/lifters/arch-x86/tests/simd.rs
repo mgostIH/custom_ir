@@ -1,0 +1,359 @@
+use arch_common::{Lifted, Lifter, Window};
+use arch_x86::{LONG, MXCSR, RIP, UNIMPLEMENTED, X86};
+use ir_core::{ast::*, provenance::Address};
+use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
+
+const XMM_WIDTH: Width = Width::new(128).expect("positive XMM width");
+const XMM0: RegId = RegId(32);
+const XMM1: RegId = RegId(33);
+const PC: u64 = 0x1000;
+const RESET: u32 = 0x1f80;
+const IE: u32 = 1;
+const DE: u32 = 1 << 1;
+const ZE: u32 = 1 << 2;
+const OE: u32 = 1 << 3;
+const UE: u32 = 1 << 4;
+const PE: u32 = 1 << 5;
+const UPPER: u128 = 0xfeed_beef_0123_4567_7654_3210_0000_0000;
+const SRC_UPPER: u128 = 0xdeaf_cafe_9876_5432_1357_9bdf_0000_0000;
+
+fn xmm(value: u128) -> Bits {
+    Bits::from_le_bytes(XMM_WIDTH, &value.to_le_bytes())
+}
+
+struct State {
+    ram: Ram,
+    writes: Vec<RegId>,
+    traps: Vec<u32>,
+}
+
+impl State {
+    fn new(dst: u128, src: u128, mxcsr: u32) -> Self {
+        let mut ram = Ram::default();
+        ram.regs.extend([
+            (RIP, Bits::from_u64(Width::B64, PC)),
+            (MXCSR, Bits::from_u64(Width::B32, mxcsr.into())),
+            (XMM0, xmm(dst)),
+            (XMM1, xmm(src)),
+        ]);
+        Self {
+            ram,
+            writes: Vec::new(),
+            traps: Vec::new(),
+        }
+    }
+}
+
+impl MachineEnv for State {
+    fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        if let Event::Trap(reason) = event {
+            self.traps.push(reason);
+            return Ok(None);
+        }
+        if let Event::WriteReg(reg, _) = event {
+            self.writes.push(reg);
+        }
+        self.ram.event(event)
+    }
+}
+
+fn lift(code: &[u8]) -> Result<Lifted, String> {
+    X86.lift(Window {
+        address: Address {
+            context: LONG,
+            pc: PC,
+        },
+        bytes: code,
+    })
+}
+
+fn executed(code: &[u8], exit: Exit, state: &State, dst: u128, src: u128, mxcsr: u32) {
+    let next = PC + code.len() as u64;
+    assert_eq!(
+        exit,
+        Exit::IndirectJump(Address {
+            context: LONG,
+            pc: next,
+        }),
+        "{code:02x?}"
+    );
+    assert_eq!(state.ram.regs[&RIP].low_u64(), next, "{code:02x?}");
+    assert_eq!(state.ram.regs[&XMM0], xmm(dst), "{code:02x?}");
+    assert_eq!(state.ram.regs[&XMM1], xmm(src), "{code:02x?}");
+    assert_eq!(
+        state.ram.regs[&MXCSR].low_u64(),
+        u64::from(mxcsr),
+        "{code:02x?}"
+    );
+    assert!(state.traps.is_empty(), "{code:02x?}");
+}
+
+fn check(
+    code: &[u8],
+    dst: u128,
+    src: u128,
+    mxcsr: u32,
+    result: u128,
+    result_mxcsr: u32,
+) -> Result<(), String> {
+    let lifted = lift(code)?;
+    let mut state = State::new(dst, src, mxcsr);
+    let exit = Executable::new(&lifted.function)?
+        .start(&[])?
+        .run(&mut state, 256)?;
+    executed(code, exit, &state, result, src, result_mxcsr);
+    Ok(())
+}
+
+fn check_trap(exec: &Executable<'_>, mut state: State) -> Result<(), String> {
+    assert_eq!(
+        exec.start(&[])?.run(&mut state, 256)?,
+        Exit::Trap(UNIMPLEMENTED)
+    );
+    assert_eq!(state.traps, [UNIMPLEMENTED]);
+    assert!(state.writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn packed_moves_and_bitwise_ops_ignore_fp_control_state() -> Result<(), String> {
+    // Use both opcode directions (MOVDQU's second encoding reverses reg and r/m).
+    let dst = 0x0123_4567_89ab_cdef_ffff_0000_ffff_0000;
+    let src = 0xf0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0;
+    let csr = RESET | 0x8040 | IE;
+    for (code, expected) in [
+        ([0x66, 0x0f, 0x6f, 0xc1], src),
+        ([0xf3, 0x0f, 0x7f, 0xc8], src),
+        ([0x66, 0x0f, 0xef, 0xc1], dst ^ src),
+        ([0x66, 0x0f, 0xeb, 0xc1], dst | src),
+        ([0x66, 0x0f, 0xdb, 0xc1], dst & src),
+        ([0x66, 0x0f, 0xef, 0xc0], 0),
+    ] {
+        check(&code, dst, src, csr, expected, csr)?;
+    }
+    let code = [0x66, 0x45, 0x0f, 0x6f, 0xfe]; // MOVDQA xmm15, xmm14
+    let lifted = lift(&code)?;
+    let mut state = State::new(dst, src, csr);
+    state
+        .ram
+        .regs
+        .extend([(RegId(47), xmm(dst)), (RegId(46), xmm(src))]);
+    let exit = Executable::new(&lifted.function)?
+        .start(&[])?
+        .run(&mut state, 256)?;
+    executed(&code, exit, &state, dst, src, csr);
+    assert_eq!(state.ram.regs[&RegId(47)], xmm(src));
+    assert_eq!(state.ram.regs[&RegId(46)], xmm(src));
+    Ok(())
+}
+
+#[test]
+fn packed_integers_wrap_per_lane_without_crossing_boundaries() -> Result<(), String> {
+    for (lane, add, sub) in [
+        (Width::B8, 0xfc, 0xf8),
+        (Width::B16, 0xfd, 0xf9),
+        (Width::B32, 0xfe, 0xfa),
+        (Width::B64, 0xd4, 0xfb),
+    ] {
+        let mask = (1_u128 << lane.bits()) - 1;
+        let high_shift = 128 - lane.bits();
+        let src = 1 | (2 << high_shift);
+        let add_result = (u128::MAX ^ (mask | (mask << high_shift))) | (1 << high_shift);
+        let sub_result = mask | ((mask - 1) << high_shift);
+        for (opcode, op, dst, expected) in [
+            (add, Binary::Add, u128::MAX, add_result),
+            (sub, Binary::Sub, 0, sub_result),
+        ] {
+            let code = [0x66, 0x0f, opcode, 0xc1];
+            let lifted = lift(&code)?;
+            let expected_op = Op::LaneMap { lane, op };
+            assert!(
+                lifted
+                    .function
+                    .blocks
+                    .iter()
+                    .flat_map(|bb| &bb.insts)
+                    .any(|inst| inst.op == expected_op)
+            );
+            let mut state = State::new(dst, src, RESET);
+            let exit = Executable::new(&lifted.function)?
+                .start(&[])?
+                .run(&mut state, 256)?;
+            executed(&code, exit, &state, expected, src, RESET);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_arithmetic_preserves_the_old_destination_upper_bits() -> Result<(), String> {
+    let csr = RESET | IE | DE;
+    for (opcode, result) in [(0x58, 6.0_f32), (0x5c, 2.0), (0x59, 8.0), (0x5e, 2.0)] {
+        check(
+            &[0xf3, 0x0f, opcode, 0xc1],
+            UPPER | u128::from(4.0_f32.to_bits()),
+            SRC_UPPER | u128::from(2.0_f32.to_bits()),
+            csr,
+            UPPER | u128::from(result.to_bits()),
+            csr,
+        )?;
+    }
+    let dst_upper = UPPER & !u128::from(u64::MAX);
+    let src_upper = SRC_UPPER & !u128::from(u64::MAX);
+    for (opcode, result) in [(0x58, 6.0_f64), (0x5c, 2.0), (0x59, 8.0), (0x5e, 2.0)] {
+        check(
+            &[0xf2, 0x0f, opcode, 0xc1],
+            dst_upper | u128::from(4.0_f64.to_bits()),
+            src_upper | u128::from(2.0_f64.to_bits()),
+            csr,
+            dst_upper | u128::from(result.to_bits()),
+            csr,
+        )?;
+    }
+    // SQRTSS and SQRTSD ignore the old destination, including a signaling NaN.
+    check(
+        &[0xf3, 0x0f, 0x51, 0xc1],
+        UPPER | 0x7f80_0001,
+        SRC_UPPER | u128::from(4.0_f32.to_bits()),
+        csr,
+        UPPER | u128::from(2.0_f32.to_bits()),
+        csr,
+    )?;
+    check(
+        &[0xf2, 0x0f, 0x51, 0xc1],
+        dst_upper | 0x7ff0_0000_0000_0001,
+        src_upper | u128::from(4.0_f64.to_bits()),
+        csr,
+        dst_upper | u128::from(2.0_f64.to_bits()),
+        csr,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn scalar_rounding_and_negative_zero_follow_mxcsr() -> Result<(), String> {
+    for (rc, pos_increment, neg_increment) in [(0, 1, 1), (1, 0, 1), (2, 1, 0), (3, 0, 0)] {
+        let csr = RESET | (rc << 13) | ZE;
+        for (sign, increment) in [(0, pos_increment), (0x8000_0000, neg_increment)] {
+            // +/-1 +/− (0.75 ulp), with each operand exactly represented.
+            check(
+                &[0xf3, 0x0f, 0x58, 0xc1],
+                UPPER | sign | 0x3f80_0000,
+                SRC_UPPER | sign | 0x33c0_0000,
+                csr,
+                UPPER | sign | (0x3f80_0000 + increment),
+                csr | PE,
+            )?;
+        }
+        check(
+            &[0xf3, 0x0f, 0x5c, 0xc1],
+            UPPER | 0x3f80_0000,
+            SRC_UPPER | 0x3f80_0000,
+            csr,
+            UPPER | if rc == 1 { 0x8000_0000 } else { 0 },
+            csr,
+        )?;
+    }
+    // At halfway, the next significand is even.
+    check(
+        &[0xf2, 0x0f, 0x58, 0xc1],
+        0x3ff0_0000_0000_0001,
+        0x3ca0_0000_0000_0000,
+        RESET,
+        0x3ff0_0000_0000_0002,
+        RESET | PE,
+    )?;
+    check(
+        &[0xf2, 0x0f, 0x51, 0xc1],
+        (UPPER & !u128::from(u64::MAX)) | 0x3ff0_0000_0000_0000,
+        0x8000_0000_0000_0000,
+        RESET,
+        (UPPER & !u128::from(u64::MAX)) | 0x8000_0000_0000_0000,
+        RESET,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn scalar_exceptions_are_sticky_and_invalid_results_are_indefinite() -> Result<(), String> {
+    for (opcode, lhs, rhs, result, status) in [
+        (0x5e, 0, 0x8000_0000, 0xffc0_0000, IE),
+        (0x51, 0, 0xbf80_0000, 0xffc0_0000, IE),
+        (0x5e, 0xbf80_0000, 0, 0xff80_0000, ZE),
+        (0x59, 0x7f7f_ffff, 0x4000_0000, 0x7f80_0000, OE | PE),
+        (0x5e, 0x0080_0000, 0x4040_0000, 0x002a_aaab, UE | PE),
+        (0x59, 0x0080_0000, 0x3f7f_ffff, 0x0080_0000, UE | PE),
+        (0x59, 0x0080_0000, 0x3f00_0000, 0x0040_0000, 0),
+    ] {
+        check(
+            &[0xf3, 0x0f, opcode, 0xc1],
+            UPPER | lhs,
+            SRC_UPPER | rhs,
+            RESET | DE,
+            UPPER | result,
+            RESET | DE | status,
+        )?;
+    }
+    check(
+        &[0xf2, 0x0f, 0x5e, 0xc0],
+        UPPER & !u128::from(u64::MAX),
+        0x7ff0_0000_0000_0001,
+        RESET | PE,
+        (UPPER & !u128::from(u64::MAX)) | 0xfff8_0000_0000_0000,
+        RESET | IE | PE,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn unmodeled_inputs_and_controls_trap_without_writes_in_l0_and_l1() -> Result<(), String> {
+    let code = [0xf3, 0x0f, 0x5e, 0xc1];
+    let lifted = lift(&code)?;
+    let optimized = ir_passes::optimize(&lifted.function)?;
+    let normal = u128::from(1.0_f32.to_bits());
+    for function in [&lifted.function, &optimized] {
+        let exec = Executable::new(function)?;
+        for special in [0x7fc0_0001, 0x7f80_0001, 0xff80_0000, 0x8000_0001] {
+            check_trap(&exec, State::new(UPPER | special, normal, RESET))?;
+            check_trap(&exec, State::new(UPPER | normal, special, RESET))?;
+        }
+        for csr in [RESET | 0x40, RESET | 0x8000, RESET | 0x10000, RESET & !0x80] {
+            check_trap(&exec, State::new(UPPER | normal, normal, csr))?;
+        }
+        let mut state = State::new(UPPER, 0, RESET | DE);
+        let exit = exec.start(&[])?.run(&mut state, 256)?;
+        executed(&code, exit, &state, UPPER | 0xffc0_0000, 0, RESET | DE | IE);
+    }
+    let lifted = lift(&[0xf2, 0x0f, 0x5e, 0xc1])?;
+    let exec = Executable::new(&lifted.function)?;
+    for special in [
+        0x7ff8_0000_0000_0001,
+        0x7ff0_0000_0000_0000,
+        0x8000_0000_0000_0001,
+    ] {
+        check_trap(&exec, State::new(0x3ff0_0000_0000_0000, special, RESET))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn non_legacy_xmm_and_memory_forms_are_explicitly_unsupported() -> Result<(), String> {
+    for code in [
+        &[0x0f, 0xef, 0xc1][..],   // PXOR mm0, mm1
+        &[0xc5, 0xf9, 0xef, 0xc1], // VPXOR xmm0, xmm0, xmm1
+        &[0x66, 0x0f, 0x6f, 0x00], // MOVDQA xmm0, [rax]
+        &[0xf3, 0x0f, 0x7f, 0x00], // MOVDQU [rax], xmm0
+        &[0xf2, 0x0f, 0x58, 0x00], // ADDSD xmm0, [rax]
+    ] {
+        let lifted = lift(code)?;
+        assert_eq!(lifted.len, code.len());
+        for source in lifted.provenance.values() {
+            assert_eq!(source[0].bytes.as_ref(), code);
+        }
+        check_trap(
+            &Executable::new(&lifted.function)?,
+            State::new(UPPER, SRC_UPPER, RESET),
+        )?;
+    }
+    Ok(())
+}

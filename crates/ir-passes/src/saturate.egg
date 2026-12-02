@@ -1,0 +1,202 @@
+; E is a family indexed by positive widths. The host only inserts well-sorted terms,
+; and each rule preserves its result width. Binary indices denote operand widths.
+; K stores an exact small unsigned value; other immediates use an opaque token.
+(datatype E
+  (Leaf i64 i64 :cost 0)
+  (K i64 i64 :cost 0)
+  (Ones i64 :cost 0)
+  (Not i64 E)
+  (Neg i64 E)
+  (Add i64 E E)
+  (Sub i64 E E)
+  (Mul i64 E E)
+  (And i64 E E)
+  (Or i64 E E)
+  (Xor i64 E E)
+  (Shl i64 E E)
+  (Lshr i64 E E)
+  (Ashr i64 E E)
+  (Rotl i64 E E)
+  (Rotr i64 E E)
+  (Eq i64 E E)
+  (Ne i64 E E)
+  (Ult i64 E E)
+  (Ule i64 E E)
+  (Slt i64 E E)
+  (Sle i64 E E)
+  (Zext i64 i64 E)
+  (Sext i64 i64 E)
+  (Low i64 i64 E)
+  (Slice i64 i64 i64 E)
+  (Sign i64 E)
+  (Select i64 E E E))
+(function Root (i64) E :no-merge)
+
+; rule: xor-commute
+(rewrite (Xor w a b) (Xor w b a))
+; rule: xor-self
+(rewrite (Xor w a a) (K w 0))
+; rule: xor-zero
+(rewrite (Xor w a (K w 0)) a)
+; rule: xor-ones
+(rewrite (Xor w a (Ones w)) (Not w a))
+; rule: xor-cancel
+(rewrite (Xor w (Xor w a b) b) a)
+; rule: xor-pair-cancel
+(rewrite (Xor w (Xor w a b) (Xor w b c)) (Xor w a c))
+; rule: not-not
+(rewrite (Not w (Not w a)) a)
+; rule: neg-neg
+(rewrite (Neg w (Neg w a)) a)
+
+; rule: add-commute
+(rewrite (Add w a b) (Add w b a))
+; rule: add-zero
+(rewrite (Add w a (K w 0)) a)
+; rule: sub-zero
+(rewrite (Sub w a (K w 0)) a)
+; rule: sub-self
+(rewrite (Sub w a a) (K w 0))
+; rule: sub-add-cancel
+(rewrite (Sub w (Add w a b) b) a)
+; rule: add-sub-cancel
+(rewrite (Add w (Sub w a b) b) a)
+; rule: sub-then-add
+(rewrite (Sub w a (Sub w a b)) b)
+; rule: add-neg-cancel
+(rewrite (Add w a (Neg w a)) (K w 0))
+; rule: affine-cancel-common
+(rewrite (Sub w (Add w a b) (Add w c b)) (Sub w a c))
+; rule: mul-zero-right
+(rewrite (Mul w a (K w 0)) (K w 0))
+; rule: mul-zero-left
+(rewrite (Mul w (K w 0) a) (K w 0))
+; rule: mul-one-right
+(rewrite (Mul w a (K w 1)) a)
+; rule: mul-one-left
+(rewrite (Mul w (K w 1) a) a)
+
+; rule: and-commute
+(rewrite (And w a b) (And w b a))
+; rule: and-zero
+(rewrite (And w a (K w 0)) (K w 0))
+; rule: and-ones
+(rewrite (And w a (Ones w)) a)
+; rule: and-self
+(rewrite (And w a a) a)
+; rule: and-not
+(rewrite (And w a (Not w a)) (K w 0))
+; rule: and-shl-mask
+(rewrite (And w (Shl w a b) (Shl w c b)) (Shl w (And w a c) b))
+; rule: and-lshr-mask
+(rewrite (And w (Lshr w a b) (Lshr w c b)) (Lshr w (And w a c) b))
+; rule: or-commute
+(rewrite (Or w a b) (Or w b a))
+; rule: or-zero
+(rewrite (Or w a (K w 0)) a)
+; rule: or-self
+(rewrite (Or w a a) a)
+; rule: or-ones
+(rewrite (Or w a (Ones w)) (Ones w))
+; rule: or-not
+(rewrite (Or w a (Not w a)) (Ones w))
+; rule: one-bit-ones
+(rewrite (Ones 1) (K 1 1))
+
+; IR shifts saturate for amounts >= width; rotates instead reduce modulo width.
+; rule: shl-zero-amount
+(rewrite (Shl w a (K w 0)) a)
+; rule: lshr-zero-amount
+(rewrite (Lshr w a (K w 0)) a)
+; rule: ashr-zero-amount
+(rewrite (Ashr w a (K w 0)) a)
+; rule: shl-zero-input
+(rewrite (Shl w (K w 0) a) (K w 0))
+; rule: lshr-zero-input
+(rewrite (Lshr w (K w 0) a) (K w 0))
+; rule: ashr-zero-input
+(rewrite (Ashr w (K w 0) a) (K w 0))
+; rule: shl-saturates
+(rewrite (Shl w a (K w k)) (K w 0) :when ((<= w k)))
+; rule: lshr-saturates
+(rewrite (Lshr w a (K w k)) (K w 0) :when ((<= w k)))
+; rule: rotate-left-shift-pair
+(rewrite (Or w (Shl w a (K w k)) (Lshr w a (K w j))) (Rotl w a (K w k))
+ :when ((< 0 k) (< 0 j) (= w (+ k j))))
+; rule: rotl-zero
+(rewrite (Rotl w a (K w 0)) a)
+; rule: rotr-zero
+(rewrite (Rotr w a (K w 0)) a)
+; rule: rotate-left-right
+(rewrite (Rotr w (Rotl w a b) b) a)
+; rule: rotate-right-left
+(rewrite (Rotl w (Rotr w a b) b) a)
+; rule: extract-shifted-low
+(rewrite (Low out w (Lshr w a (K w k))) (Slice out w k a)
+ :when ((<= (+ k out) w)))
+
+; rule: zext-identity
+(rewrite (Zext w w a) a)
+; rule: sext-identity
+(rewrite (Sext w w a) a)
+; rule: low-identity
+(rewrite (Low w w a) a)
+; rule: zext-chain
+(rewrite (Zext out mid (Zext mid in a)) (Zext out in a))
+; rule: sext-chain
+(rewrite (Sext out mid (Sext mid in a)) (Sext out in a))
+; rule: sext-after-zext
+(rewrite (Sext out mid (Zext mid in a)) (Zext out in a) :when ((< in mid)))
+; rule: low-chain
+(rewrite (Low out mid (Low mid in a)) (Low out in a))
+; rule: low-of-zext
+(rewrite (Low out mid (Zext mid in a)) (Low out in a) :when ((<= out in)))
+; rule: low-of-sext
+(rewrite (Low out mid (Sext mid in a)) (Low out in a) :when ((<= out in)))
+; rule: sext-sign
+(rewrite (Sign out (Sext out in a)) (Sign in a))
+; rule: zext-sign
+(rewrite (Sign out (Zext out in a)) (K 1 0) :when ((< in out)))
+
+; rule: eq-self
+(rewrite (Eq w a a) (K 1 1))
+; rule: ne-self
+(rewrite (Ne w a a) (K 1 0))
+; rule: ult-self
+(rewrite (Ult w a a) (K 1 0))
+; rule: ule-self
+(rewrite (Ule w a a) (K 1 1))
+; rule: slt-self
+(rewrite (Slt w a a) (K 1 0))
+; rule: sle-self
+(rewrite (Sle w a a) (K 1 1))
+; rule: eq-zero-xor
+(rewrite (Eq w (Xor w a b) (K w 0)) (Eq w a b))
+; rule: ne-zero-xor
+(rewrite (Ne w (Xor w a b) (K w 0)) (Ne w a b))
+; rule: eq-zero-sub
+(rewrite (Eq w (Sub w a b) (K w 0)) (Eq w a b))
+; rule: ne-zero-sub
+(rewrite (Ne w (Sub w a b) (K w 0)) (Ne w a b))
+; rule: slt-zero-sign
+(rewrite (Slt w a (K w 0)) (Sign w a))
+; rule: sign-of-one-bit
+(rewrite (Sign 1 a) a)
+; rule: invert-eq-flag
+(rewrite (Not 1 (Eq w a b)) (Ne w a b))
+; rule: invert-ne-flag
+(rewrite (Not 1 (Ne w a b)) (Eq w a b))
+; rule: not-one-bit-xor
+(rewrite (Xor 1 a (K 1 1)) (Not 1 a))
+; rule: and-true
+(rewrite (And 1 a (K 1 1)) a)
+; rule: or-true
+(rewrite (Or 1 a (K 1 1)) (K 1 1))
+; rule: select-same
+(rewrite (Select w a b b) b)
+; rule: select-false
+(rewrite (Select w (K 1 0) a b) b)
+; rule: select-true
+(rewrite (Select w (K 1 1) a b) a)
+; rule: select-condition
+(rewrite (Select 1 a (K 1 1) (K 1 0)) a)

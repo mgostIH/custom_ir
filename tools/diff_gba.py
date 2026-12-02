@@ -522,7 +522,9 @@ def compare(process, case, seed, index):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cases", type=int, default=10240, help="randomized sequences (default: %(default)s; 0 runs only fixtures)")
-    parser.add_argument("--l1", action="store_true", help="execute canonicalized L1 rather than raw L0")
+    pipeline = parser.add_mutually_exclusive_group()
+    pipeline.add_argument("--l1", action="store_true", help="execute canonicalized L1 rather than raw L0")
+    pipeline.add_argument("--egglog", action="store_true", help="execute equality-saturated L1")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0xA7D1, help="random seed, decimal or 0x-prefixed")
     parser.add_argument("--elf", type=Path, help=f"unstripped Emerald ELF (auto-detects {DEFAULT_ELF})")
     parser.add_argument("--require-real-fixtures", action="store_true", help="fail rather than use built-in snippets when the ELF is absent")
@@ -541,7 +543,7 @@ def main() -> int:
         source = "built-in snippets (Emerald ELF absent)"
     with subprocess.Popen(
         ["cargo", "run", "--quiet", "--release", "-p", "arch-gba", "--example", "gba_runner",
-         *(["--", "--l1"] if args.l1 else [])],
+         *(["--", "--egglog"] if args.egglog else ["--", "--l1"] if args.l1 else [])],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
     ) as process:
         rng = random.Random(args.seed)

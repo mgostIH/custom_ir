@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ir-core", "crates/ir-eval", "crates/ir-passes", "crates/lifters/arch-common", "crates/lifters/arch-gba"]
+members = ["crates/ir-core", "crates/ir-eval", "crates/ir-passes", "crates/lifters/arch-common", "crates/lifters/arch-gba", "crates/lifters/arch-x86"]
 resolver = "3"
 
 [workspace.package]

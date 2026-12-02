@@ -15,6 +15,13 @@ const T_BIT: u32 = 1 << 5;
 const FLAGS: u32 = 0xf000_0000 | T_BIT;
 const SYSTEM_MODE: u32 = 0x1f;
 
+#[derive(Clone, Copy)]
+enum Pipeline {
+    L0,
+    L1,
+    Egglog,
+}
+
 struct Env {
     regs: RegisterFile,
     ram: Ram,
@@ -76,7 +83,8 @@ impl Env {
         }
     }
 
-    fn replay(&mut self, stop: u64, budget: u32, l1: bool) -> Result<(), String> {
+    fn replay(&mut self, stop: u64, budget: u32, pipeline: Pipeline) -> Result<(), String> {
+        let mut functions = std::collections::BTreeMap::new();
         for step in 0..=budget {
             let address = self.address();
             if address.pc == stop {
@@ -99,11 +107,22 @@ impl Env {
                 bytes
             };
             let failed_at = |error| format!("{address:?}: {error}");
-            let mut lifted = Gba.lift(Window { address, bytes }).map_err(failed_at)?;
-            if l1 {
-                lifted.function = ir_passes::canonicalize(&lifted.function).map_err(failed_at)?;
-            }
-            let machine = Executable::new(&lifted.function).and_then(|code| code.start(&[]));
+            // Code is immutable for one request. Reuse lifted functions on real loop backedges.
+            let function = match functions.entry(address) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let f = Gba
+                        .lift(Window { address, bytes })
+                        .map_err(failed_at)?
+                        .function;
+                    e.insert(match pipeline {
+                        Pipeline::L0 => f,
+                        Pipeline::L1 => ir_passes::canonicalize(&f).map_err(failed_at)?,
+                        Pipeline::Egglog => ir_passes::optimize(&f).map_err(failed_at)?,
+                    })
+                }
+            };
+            let machine = Executable::new(function).and_then(|code| code.start(&[]));
             let exit = machine.and_then(|mut machine| machine.run(self, 1024));
             match exit.map_err(failed_at)? {
                 Exit::IndirectJump(next) if next == self.address() => {}
@@ -198,16 +217,17 @@ fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn main() -> io::Result<()> {
-    let l1 = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [arg] if arg == "--l1" => true,
-        _ => return Err(io::Error::other("usage: gba_runner [--l1]")),
+    let pipeline = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => Pipeline::L0,
+        [arg] if arg == "--l1" => Pipeline::L1,
+        [arg] if arg == "--egglog" => Pipeline::Egglog,
+        _ => return Err(io::Error::other("usage: gba_runner [--l1|--egglog]")),
     };
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         match parse(&line?) {
             Ok((mut env, stop, budget)) => {
-                let result = env.replay(stop, budget, l1);
+                let result = env.replay(stop, budget, pipeline);
                 env.respond(&mut out, result)?;
             }
             Err(error) => writeln!(out, "BAD {error}")?,

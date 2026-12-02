@@ -1,0 +1,363 @@
+use crate::{GP, LONG, RIP};
+use iced_x86::{Instruction, OpKind, Register};
+use ir_core::ast::*;
+#[derive(Clone, Copy)]
+pub(crate) enum Val {
+    Imm(Width, u64),
+    Ssa(Binding),
+}
+pub(crate) fn lit(w: Width, v: u64) -> Val {
+    Val::Imm(w, v)
+}
+impl Val {
+    pub(crate) fn width(self) -> Width {
+        match self {
+            Self::Imm(w, _) => w,
+            Self::Ssa(b) => b.width,
+        }
+    }
+    fn operand(self) -> Operand {
+        match self {
+            Self::Imm(w, v) => Operand::Imm(Bits::from_u64(w, v)),
+            Self::Ssa(b) => Operand::Value(b.id),
+        }
+    }
+}
+pub(crate) struct Builder {
+    next: u32,
+    blocks: Vec<Block>,
+    insts: Vec<Inst>,
+    target: Option<Val>,
+    ea: Option<Val>,
+    checked: Option<Width>,
+}
+impl Builder {
+    pub(crate) fn new(next_ip: u64) -> Self {
+        Self {
+            next: 0,
+            blocks: vec![],
+            insts: vec![],
+            target: Some(lit(Width::B64, next_ip)),
+            ea: None,
+            checked: None,
+        }
+    }
+    fn bind(&mut self, width: Width) -> Binding {
+        let id = ValueId(self.next);
+        self.next += 1;
+        Binding { id, width }
+    }
+    pub(crate) fn emit(&mut self, op: Op, w: Width, args: &[Val]) -> Val {
+        let b = self.bind(w);
+        self.insts.push(Inst {
+            op,
+            results: vec![b],
+            args: args.iter().map(|x| x.operand()).collect(),
+        });
+        Val::Ssa(b)
+    }
+    fn multi<const K: usize>(&mut self, op: Op, widths: [Width; K], args: &[Val]) -> [Val; K] {
+        let r = widths.map(|w| self.bind(w));
+        self.insts.push(Inst {
+            op,
+            results: r.to_vec(),
+            args: args.iter().map(|x| x.operand()).collect(),
+        });
+        r.map(Val::Ssa)
+    }
+    pub(crate) fn fp(&mut self, i: FpInst, args: &[Val]) -> (Val, Val) {
+        let [r, f] = self.multi(Op::Fp(i), [i.result_width(), Width::B5], args);
+        (r, f)
+    }
+    pub(crate) fn carry(&mut self, sub: bool, a: Val, b: Val, c: Val) -> [Val; 3] {
+        self.multi(
+            if sub { Op::Sbb } else { Op::Adc },
+            [a.width(), Width::B1, Width::B1],
+            &[a, b, c],
+        )
+    }
+    pub(crate) fn bin(&mut self, k: Binary, a: Val, b: Val) -> Val {
+        self.emit(
+            Op::Binary(k),
+            if k.is_comparison() {
+                Width::B1
+            } else {
+                a.width()
+            },
+            &[a, b],
+        )
+    }
+    pub(crate) fn un(&mut self, k: Unary, v: Val) -> Val {
+        self.emit(Op::Unary(k), v.width(), &[v])
+    }
+    pub(crate) fn extract(&mut self, v: Val, lo: u16, w: Width) -> Val {
+        if lo == 0 && w == v.width() {
+            v
+        } else {
+            self.emit(Op::Extract { lo, width: w }, w, &[v])
+        }
+    }
+    pub(crate) fn concat(&mut self, hi: Val, lo: Val) -> Val {
+        let w = Width::new(hi.width().bits() + lo.width().bits()).expect("x86 register width");
+        self.emit(Op::Concat, w, &[hi, lo])
+    }
+    pub(crate) fn read(&mut self, r: RegId, w: Width) -> Val {
+        self.emit(Op::ReadReg(r, w), w, &[])
+    }
+    pub(crate) fn write(&mut self, r: RegId, v: Val) {
+        self.insts.push(Inst {
+            op: Op::WriteReg(r, v.width()),
+            results: vec![],
+            args: vec![v.operand()],
+        });
+    }
+    fn end(&mut self, term: Term) {
+        self.blocks.push(Block {
+            params: vec![],
+            insts: std::mem::take(&mut self.insts),
+            term,
+        });
+    }
+    pub(crate) fn trap(reason: u32) -> Block {
+        Block {
+            params: vec![],
+            insts: vec![Inst {
+                op: Op::Trap(reason),
+                args: vec![],
+                results: vec![],
+            }],
+            term: Term::TrapExit(reason),
+        }
+    }
+    pub(crate) fn require(&mut self, cond: Val, reason: u32) {
+        let n = self.blocks.len() as u32;
+        let edge = |i| Edge {
+            block: BlockId(i),
+            args: vec![],
+        };
+        self.end(Term::BranchIf {
+            cond: cond.operand(),
+            yes: edge(n + 2),
+            no: edge(n + 1),
+        });
+        self.blocks.push(Self::trap(reason));
+    }
+    fn exit(&mut self, t: Val) {
+        self.write(RIP, t);
+        self.end(Term::IndirectJump {
+            context: lit(Width::B32, LONG.0.into()).operand(),
+            target: t.operand(),
+        });
+    }
+    pub(crate) fn finish(mut self) -> Vec<Block> {
+        if let Some(t) = self.target {
+            self.exit(t);
+        }
+        self.blocks
+    }
+    pub(crate) fn relative_branch(&mut self, cond: Val, yes: u64, no: u64) {
+        let n = self.blocks.len() as u32;
+        let edge = |i| Edge {
+            block: BlockId(i),
+            args: vec![],
+        };
+        self.end(Term::BranchIf {
+            cond: cond.operand(),
+            yes: edge(n + 1),
+            no: edge(n + 2),
+        });
+        if crate::canonical(yes) {
+            self.exit(lit(Width::B64, yes));
+        } else {
+            self.blocks.push(Self::trap(GP));
+        }
+        self.exit(lit(Width::B64, no));
+        self.target = None;
+    }
+    fn canonical(&mut self, v: Val, reason: u32) {
+        if let Val::Imm(_, x) = v
+            && crate::canonical(x)
+        {
+            return;
+        }
+        let low = self.extract(v, 0, Width::new(48).expect("48 bits"));
+        let full = self.emit(Op::SExt(Width::B64), Width::B64, &[low]);
+        let ok = self.bin(Binary::Eq, full, v);
+        self.require(ok, reason);
+    }
+    pub(crate) fn jump(&mut self, v: Val) {
+        self.canonical(v, GP);
+        self.target = Some(v);
+    }
+    fn gpr(&mut self, r: Register) -> Result<Val, String> {
+        if !r.is_gpr() {
+            return Err("not a general-purpose register".into());
+        }
+        let full = self.read(RegId(r.full_register().number() as u16), Width::B64);
+        let lo = if matches!(r, Register::AH | Register::CH | Register::DH | Register::BH) {
+            8
+        } else {
+            0
+        };
+        Ok(self.extract(full, lo, reg_width(r)?))
+    }
+    pub(crate) fn address(&mut self, i: &Instruction) -> Result<Val, String> {
+        if let Some(v) = self.ea {
+            return Ok(v);
+        }
+        if i.is_ip_rel_memory_operand() {
+            let v = lit(Width::B64, i.ip_rel_memory_address());
+            self.ea = Some(v);
+            return Ok(v);
+        }
+        let r = i.memory_base();
+        let idx = i.memory_index();
+        let w = if r.is_gpr32()
+            || idx.is_gpr32()
+            || (r == Register::None && idx == Register::None && i.memory_displ_size() == 4)
+        {
+            Width::B32
+        } else {
+            Width::B64
+        };
+        let disp = i.memory_displacement64();
+        let mut base = if r == Register::None {
+            None
+        } else {
+            Some(self.gpr(r)?)
+        };
+        if idx != Register::None {
+            let mut val = self.gpr(idx)?;
+            let scale = i.memory_index_scale();
+            if scale != 1 {
+                val = self.bin(Binary::Shl, val, lit(w, scale.trailing_zeros().into()));
+            }
+            base = Some(if let Some(prev) = base {
+                self.bin(Binary::Add, prev, val)
+            } else {
+                val
+            });
+        }
+        let base = match base {
+            Some(v) if disp != 0 => self.bin(Binary::Add, v, lit(w, disp)),
+            Some(v) => v,
+            None => lit(w, disp),
+        };
+        let value = if w == Width::B32 {
+            self.emit(Op::ZExt(Width::B64), Width::B64, &[base])
+        } else {
+            base
+        };
+        self.ea = Some(value);
+        Ok(value)
+    }
+    fn memory(&mut self, i: &Instruction, w: Width) -> Result<(Val, Access), String> {
+        if matches!(i.memory_segment(), Register::FS | Register::GS) {
+            return Err("FS/GS base not modeled".into());
+        }
+        let addr = self.address(i)?;
+        let reason = if i.memory_segment() == Register::SS {
+            crate::SS
+        } else {
+            GP
+        };
+        let access = Access {
+            width: w,
+            endian: Endian::Little,
+            align: 1,
+        };
+        if self.checked == Some(w) {
+            return Ok((addr, access));
+        }
+        self.canonical(addr, reason);
+        let count = w.bits() / 8;
+        if count > 1 {
+            let last = self.bin(Binary::Add, addr, lit(Width::B64, u64::from(count) - 1));
+            self.canonical(last, reason);
+        }
+        self.checked = Some(w);
+        Ok((addr, access))
+    }
+    pub(crate) fn operand(&mut self, i: &Instruction, n: u32, w: Width) -> Result<Val, String> {
+        if i.op_kind(n) == OpKind::Register {
+            let r = i.op_register(n);
+            let v = if r.is_xmm() && r.number() < 16 {
+                self.read(RegId(32 + r.number() as u16), reg_width(r)?)
+            } else {
+                self.gpr(r)?
+            };
+            if v.width() != w {
+                return Err("unsupported register width".into());
+            }
+            Ok(v)
+        } else if i.op_kind(n) == OpKind::Memory {
+            let (a, m) = self.memory(i, w)?;
+            Ok(self.emit(Op::ReadMem(m), w, &[a]))
+        } else {
+            Ok(lit(w, i.try_immediate(n).map_err(|e| e.to_string())?))
+        }
+    }
+    pub(crate) fn store(&mut self, i: &Instruction, n: u32, v: Val) -> Result<(), String> {
+        if i.op_kind(n) == OpKind::Memory {
+            let (addr, m) = self.memory(i, v.width())?;
+            self.insts.push(Inst {
+                op: Op::WriteMem(m),
+                args: vec![addr.operand(), v.operand()],
+                results: vec![],
+            });
+            return Ok(());
+        }
+        if i.op_kind(n) != OpKind::Register {
+            return Err("not a destination operand".into());
+        }
+        let r = i.op_register(n);
+        if reg_width(r)? != v.width() {
+            return Err("incorrect destination width".into());
+        }
+        if r.is_xmm() && r.number() < 16 {
+            self.write(RegId(32 + r.number() as u16), v);
+            return Ok(());
+        }
+        if !r.is_gpr() {
+            return Err("unsupported destination register".into());
+        }
+        let id = RegId(r.full_register().number() as u16);
+        let w = v.width();
+        let value = if w == Width::B64 {
+            v
+        } else if w == Width::B32 {
+            self.emit(Op::ZExt(Width::B64), Width::B64, &[v])
+        } else {
+            let high = matches!(r, Register::AH | Register::CH | Register::DH | Register::BH);
+            let start = if high { 8 } else { 0 };
+            let end = start + w.bits();
+            let old = self.read(id, Width::B64);
+            let upper = self.extract(
+                old,
+                end,
+                Width::new(64 - end).expect("remaining register bits"),
+            );
+            let combined = self.concat(upper, v);
+            if high {
+                let low = self.extract(old, 0, Width::B8);
+                self.concat(combined, low)
+            } else {
+                combined
+            }
+        };
+        self.write(id, value);
+        Ok(())
+    }
+}
+fn reg_width(r: Register) -> Result<Width, String> {
+    Width::new((r.size() * 8) as u16).ok_or_else(|| "register has no bit width".into())
+}
+pub(crate) fn width_of(i: &Instruction, n: u32) -> Result<Width, String> {
+    if i.op_kind(n) == OpKind::Register {
+        reg_width(i.op_register(n))
+    } else if i.op_kind(n) == OpKind::Memory {
+        Width::new((i.memory_size().size() * 8) as u16).ok_or_else(|| "unknown memory width".into())
+    } else {
+        Err("size cannot be inferred from this operand".into())
+    }
+}

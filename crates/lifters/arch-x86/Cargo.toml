@@ -1,0 +1,16 @@
+[package]
+name = "arch-x86"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+arch-common = { path = "../arch-common" }
+ir-core = { path = "../../ir-core" }
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[dev-dependencies]
+ir-eval = { path = "../../ir-eval" }
+ir-passes = { path = "../../ir-passes" }
+
+[lints]
+workspace = true

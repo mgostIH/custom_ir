@@ -41,7 +41,9 @@ fn main() -> Result<(), String> {
     while offset < bytes.len() {
         let address = Address {
             context: ctx,
-            pc: u64::from(pc) + offset as u64,
+            pc: u64::from(pc.wrapping_add(
+                u32::try_from(offset).map_err(|_| "region exceeds GBA address space")?,
+            )),
         };
         let unit = Gba.lift(Window {
             address,

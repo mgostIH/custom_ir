@@ -1,0 +1,102 @@
+//! A flat 48-bit canonical x86-64 user-mode profile with legacy SSE2. Exceptions during
+//! memory translation remain host events. Unsupported encodings trap before architectural writes.
+use arch_common::{Lifted, Lifter, RegDesc, Window};
+use build::Builder;
+use iced_x86::{Decoder, DecoderOptions, EncodingKind};
+use ir_core::{ast::*, provenance::*};
+mod build;
+mod scalar;
+mod simd;
+
+pub struct X86;
+pub const LONG: ContextId = ContextId(2);
+pub const RIP: RegId = RegId(16);
+pub const CF: RegId = RegId(17);
+pub const PF: RegId = RegId(18);
+pub const AF: RegId = RegId(19);
+pub const ZF: RegId = RegId(20);
+pub const SF: RegId = RegId(21);
+pub const OF: RegId = RegId(22);
+pub const MXCSR: RegId = RegId(23);
+pub const UNIMPLEMENTED: u32 = 1;
+pub const GP: u32 = 2;
+pub const fn canonical(address: u64) -> bool {
+    ((address << 16) as i64 >> 16) as u64 == address
+}
+pub const SS: u32 = 3;
+impl Lifter for X86 {
+    fn register(&self, id: RegId) -> Option<RegDesc> {
+        const NAMES: [&str; 24] = [
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15", "rip", "cf", "pf", "af", "zf", "sf", "of", "mxcsr",
+        ];
+        const XMM: [&str; 16] = [
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
+            "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+        ];
+        let (width, name) = match id.0 {
+            0..=16 => (Width::B64, NAMES[id.0 as usize]),
+            17..=22 => (Width::B1, NAMES[id.0 as usize]),
+            23 => (Width::B32, "mxcsr"),
+            32..=47 => (Width::new(128)?, XMM[id.0 as usize - 32]),
+            _ => return None,
+        };
+        Some(RegDesc { id, width, name })
+    }
+    fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
+        if w.address.context != LONG || !canonical(w.address.pc) {
+            return Err("invalid long-mode instruction address".into());
+        }
+        let mut decoder = Decoder::with_ip(64, w.bytes, w.address.pc, DecoderOptions::NONE);
+        let i = decoder.decode();
+        if i.is_invalid() {
+            return Err(format!(
+                "invalid or truncated x86 instruction at {:#x}: {:?}",
+                w.address.pc,
+                decoder.last_error()
+            ));
+        }
+        let len = i.len();
+        if !canonical(w.address.pc.wrapping_add(len as u64 - 1)) {
+            return Err("instruction fetch crosses canonical address boundary".into());
+        }
+        let mut b = Builder::new(i.next_ip());
+        let supported = i.encoding() == EncodingKind::Legacy
+            && !i.has_lock_prefix()
+            && (scalar::lift(&mut b, &i).and_then(|done| {
+                if done {
+                    Ok(true)
+                } else {
+                    simd::lift(&mut b, &i)
+                }
+            }) == Ok(true));
+        let function = Function {
+            name: format!("x86_{:016x}", w.address.pc),
+            params: vec![],
+            returns: vec![],
+            blocks: if supported {
+                b.finish()
+            } else {
+                vec![Builder::trap(UNIMPLEMENTED)]
+            },
+        };
+        let bundle: Bundle = vec![SourceInst {
+            address: w.address,
+            bytes: w.bytes[..len].into(),
+        }]
+        .into();
+        let mut provenance = Provenance::new();
+        for (n, bb) in function.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            for j in 0..bb.insts.len() {
+                provenance.insert(Site::Inst(id, j), bundle.clone());
+            }
+            provenance.insert(Site::Term(id), bundle.clone());
+        }
+        Ok(Lifted {
+            function,
+            provenance,
+            len,
+        })
+    }
+}
