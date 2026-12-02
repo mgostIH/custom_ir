@@ -1,0 +1,11 @@
+//! Exact fixed-width reasoning over IR bitvectors. No external solver process.
+mod aig;
+mod blast;
+pub mod concolic;
+pub mod equiv;
+pub mod rules;
+mod solver;
+
+pub use aig::{Aig, Encoded, Lit, Model, Word};
+pub use blast::blast;
+pub use solver::{Cdcl, SatSolver};

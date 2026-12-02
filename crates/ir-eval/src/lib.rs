@@ -119,6 +119,11 @@ fn get<'a>(values: &'a HashMap<ValueId, Bits>, arg: &'a Operand) -> &'a Bits {
 }
 
 impl Machine<'_> {
+    /// Read a currently bound SSA value without advancing the machine.
+    pub fn value(&self, id: ValueId) -> Option<&Bits> {
+        self.values.get(&id)
+    }
+
     pub fn site(&self) -> Option<Site> {
         (!self.stopped).then(|| {
             if self.ip < self.function.blocks[self.block.0 as usize].insts.len() {

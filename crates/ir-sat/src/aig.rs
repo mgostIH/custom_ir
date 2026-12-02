@@ -1,0 +1,235 @@
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    ops::Not,
+};
+
+use ir_core::ast::{Bits, Width};
+
+use crate::{Cdcl, SatSolver};
+
+/// An edge in its originating AIG. Node zero is false; bit zero of the
+/// encoding complements the edge (including the two constants).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct Lit(u32);
+
+impl Lit {
+    pub const FALSE: Self = Self(0);
+    pub const TRUE: Self = Self(1);
+    pub const fn constant(v: bool) -> Self {
+        Self(v as u32)
+    }
+    pub const fn as_const(self) -> Option<bool> {
+        if self.0 <= 1 { Some(self.0 == 1) } else { None }
+    }
+    fn node(index: usize) -> Self {
+        assert!(
+            index < i32::MAX as usize,
+            "AIG exceeds the DIMACS variable limit"
+        );
+        Self((index as u32 + 1) << 1)
+    }
+    fn dimacs(self) -> i32 {
+        debug_assert!(self.as_const().is_none());
+        let var = (self.0 >> 1) as i32;
+        if self.0 & 1 == 0 { var } else { -var }
+    }
+}
+impl Not for Lit {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(self.0 ^ 1)
+    }
+}
+
+/// Bit zero first, regardless of memory endianness.
+pub type Word = Vec<Lit>;
+
+#[derive(Debug)]
+enum Node {
+    Input,
+    And(Lit, Lit),
+}
+
+#[derive(Debug, Default)]
+pub struct Aig {
+    nodes: Vec<Node>,
+    gates: HashMap<(Lit, Lit), Lit>,
+}
+
+impl Aig {
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn input(&mut self) -> Lit {
+        let id = Lit::node(self.nodes.len());
+        self.nodes.push(Node::Input);
+        id
+    }
+    pub fn fresh(&mut self, width: Width) -> Word {
+        (0..width.bits()).map(|_| self.input()).collect()
+    }
+    pub fn constant(value: &Bits) -> Word {
+        let n = value.width().bits();
+        if let Some(big) = value.as_biguint() {
+            (0..n).map(|i| Lit::constant(big.bit(i.into()))).collect()
+        } else {
+            let x = value.low_u64();
+            (0..n).map(|i| Lit::constant(x >> i & 1 != 0)).collect()
+        }
+    }
+    pub fn and(&mut self, a: Lit, b: Lit) -> Lit {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        if a == Lit::FALSE || a == !b {
+            return Lit::FALSE;
+        }
+        if a == Lit::TRUE || a == b {
+            return b;
+        }
+        match self.gates.entry((a, b)) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let lit = Lit::node(self.nodes.len());
+                self.nodes.push(Node::And(a, b));
+                *e.insert(lit)
+            }
+        }
+    }
+    pub fn or(&mut self, a: Lit, b: Lit) -> Lit {
+        !self.and(!a, !b)
+    }
+    pub fn xor(&mut self, a: Lit, b: Lit) -> Lit {
+        let hi = self.and(a, !b);
+        let lo = self.and(!a, b);
+        self.or(hi, lo)
+    }
+    pub fn mux(&mut self, select: Lit, yes: Lit, no: Lit) -> Lit {
+        if yes == no {
+            return yes;
+        }
+        if let Some(select) = select.as_const() {
+            return if select { yes } else { no };
+        }
+        let yes = self.and(select, yes);
+        let no = self.and(!select, no);
+        self.or(yes, no)
+    }
+    /// Evaluate the graph without using its CNF. Inputs are in creation order.
+    pub fn evaluate(&self, inputs: &[bool]) -> Result<Model, String> {
+        let mut model = Model(Vec::with_capacity(self.nodes.len()));
+        let mut inputs = inputs.iter().copied();
+        for node in &self.nodes {
+            let v = match *node {
+                Node::Input => inputs.next().ok_or("missing AIG input")?,
+                Node::And(a, b) => model.get(a) && model.get(b),
+            };
+            model.0.push(v);
+        }
+        if inputs.next().is_some() {
+            return Err("too many AIG inputs".into());
+        }
+        Ok(model)
+    }
+    /// Tseitin's three clauses per structurally distinct AND. Inputs are free;
+    /// negations and constants need no variables and no clauses.
+    pub fn encode<S: SatSolver>(&self) -> Result<Encoded<S>, String> {
+        let variables = self.nodes.len() as u32;
+        let mut solver = S::new(variables)?;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Node::And(a, b) = *node {
+                let z = Lit::node(i).dimacs();
+                let (a, b) = (a.dimacs(), b.dimacs());
+                solver.add_clause(&[-z, a])?;
+                solver.add_clause(&[-z, b])?;
+                solver.add_clause(&[z, -a, -b])?;
+            }
+        }
+        Ok(Encoded {
+            solver,
+            variables,
+            assumptions: Vec::new(),
+        })
+    }
+    pub fn solve(&self, assertions: &[Lit]) -> Result<Option<Model>, String> {
+        if assertions.contains(&Lit::FALSE) {
+            return Ok(None);
+        }
+        self.encode::<Cdcl>()?.solve(assertions)
+    }
+}
+
+/// Reuse permanent gate clauses across queries. Assumptions only apply to one solve.
+pub struct Encoded<S> {
+    solver: S,
+    variables: u32,
+    assumptions: Vec<i32>,
+}
+impl<S: SatSolver> Encoded<S> {
+    // Drop neutral constants. An absorbing constant settles the whole
+    // conjunction (assumptions) or disjunction (one permanent clause).
+    fn prepare(&mut self, literals: &[Lit], absorbing: bool) -> Result<bool, String> {
+        self.assumptions.clear();
+        let mut settled = false;
+        for &lit in literals {
+            if lit.0 >> 1 > self.variables {
+                return Err("literal outside encoded AIG".into());
+            }
+            match lit.as_const() {
+                Some(value) => settled |= value == absorbing,
+                None => self.assumptions.push(lit.dimacs()),
+            }
+        }
+        Ok(!settled)
+    }
+
+    /// Add a permanent disjunction, e.g. to exclude an enumerated target.
+    pub fn add_clause(&mut self, clause: &[Lit]) -> Result<(), String> {
+        if self.prepare(clause, true)? {
+            self.solver.add_clause(&self.assumptions)?;
+        }
+        Ok(())
+    }
+
+    pub fn solve(&mut self, assertions: &[Lit]) -> Result<Option<Model>, String> {
+        if !self.prepare(assertions, false)? {
+            return Ok(None);
+        }
+        match self.solver.solve(&self.assumptions)? {
+            Some(bits) if bits.len() != self.variables as usize => {
+                Err("incorrect SAT model length".into())
+            }
+            model => Ok(model.map(Model)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Model(Vec<bool>);
+impl Model {
+    pub fn get(&self, lit: Lit) -> bool {
+        let var = lit.0 >> 1;
+        (var != 0 && self.0[var as usize - 1]) ^ (lit.0 & 1 != 0)
+    }
+    pub fn bits(&self, word: &[Lit]) -> Bits {
+        let width = u16::try_from(word.len())
+            .ok()
+            .and_then(Width::new)
+            .expect("IR word width");
+        if word.len() <= 64 {
+            let value = word
+                .iter()
+                .enumerate()
+                .fold(0, |v, (i, &lit)| v | (u64::from(self.get(lit)) << i));
+            Bits::from_u64(width, value)
+        } else {
+            let bytes: Vec<_> = word
+                .chunks(8)
+                .map(|byte| {
+                    byte.iter()
+                        .enumerate()
+                        .fold(0, |v, (i, &lit)| v | (u8::from(self.get(lit)) << i))
+                })
+                .collect();
+            Bits::from_le_bytes(width, &bytes)
+        }
+    }
+}

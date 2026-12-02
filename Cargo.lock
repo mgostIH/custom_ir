@@ -740,6 +740,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-sat"
+version = "0.1.0"
+dependencies = [
+ "ir-core",
+ "ir-eval",
+ "ir-passes",
+ "sat-cdcl",
+ "sat-types",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1122,6 +1133,17 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "sat-cdcl"
+version = "0.1.0"
+dependencies = [
+ "sat-types",
+]
+
+[[package]]
+name = "sat-types"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"

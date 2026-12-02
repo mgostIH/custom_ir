@@ -3,6 +3,9 @@
 use std::fmt::{self, Write as _};
 
 use ir_passes::saturate::RULES;
+use ir_passes::saturate::registry::{self, Constructor as C, Form, Rewrite, variable};
+
+use Form::{Atom, List};
 
 /// Emit one standalone Lean 4 `Prop` definition per named rewrite, in `IRRewrite`.
 ///
@@ -22,74 +25,8 @@ pub fn proved_registry() -> Result<String, String> {
     export(RULES, true)
 }
 
-#[derive(Debug)]
-enum Form<'a> {
-    Atom(&'a str),
-    List(Vec<Form<'a>>),
-}
-
-#[derive(Debug)]
-enum Token<'a> {
-    Open,
-    Close,
-    Atom(&'a str),
-    Label(&'a str),
-}
-
-struct Reader<'a>(&'a str);
-
-impl<'a> Reader<'a> {
-    fn token(&mut self) -> Option<Token<'a>> {
-        loop {
-            self.0 = self.0.trim_start();
-            match self.0.as_bytes().first()? {
-                b'(' => {
-                    self.0 = &self.0[1..];
-                    return Some(Token::Open);
-                }
-                b')' => {
-                    self.0 = &self.0[1..];
-                    return Some(Token::Close);
-                }
-                b';' => {
-                    let end = self.0.find('\n').unwrap_or(self.0.len());
-                    let (comment, rest) = self.0.split_at(end);
-                    self.0 = rest;
-                    if let Some(label) = comment[1..].trim_start().strip_prefix("rule:") {
-                        return Some(Token::Label(label.trim()));
-                    }
-                }
-                _ => {
-                    let end = self
-                        .0
-                        .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';'))
-                        .unwrap_or(self.0.len());
-                    let (atom, rest) = self.0.split_at(end);
-                    self.0 = rest;
-                    return Some(Token::Atom(atom));
-                }
-            }
-        }
-    }
-
-    fn list(&mut self) -> Result<Vec<Form<'a>>, String> {
-        let mut fields = Vec::new();
-        loop {
-            match self.token() {
-                Some(Token::Open) => fields.push(Form::List(self.list()?)),
-                Some(Token::Atom(atom)) => fields.push(Form::Atom(atom)),
-                Some(Token::Close) => return Ok(fields),
-                Some(Token::Label(name)) => return Err(format!("misplaced rule label: {name}")),
-                None => return Err("unclosed egglog form".into()),
-            }
-        }
-    }
-}
-
-use Form::{Atom, List};
-
 #[derive(Clone, Copy)]
-enum Constructor {
+enum LeanConstructor {
     Leaf,
     Literal,
     Ones,
@@ -108,157 +45,65 @@ enum Constructor {
     Select,
 }
 
-use Constructor::*;
+use LeanConstructor::*;
 
-const CONSTRUCTORS: &[(&str, Constructor)] = &[
-    ("Leaf", Leaf),
-    ("K", Literal),
-    ("Ones", Ones),
-    ("OnesLshr", OnesLshr),
-    ("Pow2", Pow2),
-    ("Not", Unary("~~~")),
-    ("Neg", Unary("-")),
-    ("Add", Infix("+")),
-    ("Sub", Infix("-")),
-    ("Mul", Infix("*")),
-    ("And", Infix("&&&")),
-    ("Or", Infix("|||")),
-    ("Xor", Infix("^^^")),
-    ("Shl", Infix("<<<")),
-    ("Lshr", Infix(">>>")),
-    ("Ashr", Call2("BitVec.sshiftRight'")),
-    ("Rotl", Rotate("BitVec.rotateLeft")),
-    ("Rotr", Rotate("BitVec.rotateRight")),
-    ("Eq", Equality("=")),
-    ("Ne", Equality("≠")),
-    ("Ult", Compare("BitVec.ult")),
-    ("Ule", Compare("BitVec.ule")),
-    ("Slt", Compare("BitVec.slt")),
-    ("Sle", Compare("BitVec.sle")),
-    ("Zext", Extend("BitVec.zeroExtend")),
-    ("Sext", Extend("BitVec.signExtend")),
-    ("Low", Low),
-    ("Slice", Slice),
-    ("Sign", Sign),
-    ("Select", Select),
-];
-
-impl Constructor {
-    fn signature(self) -> &'static [&'static str] {
-        match self {
-            Leaf | Literal | OnesLshr | Pow2 => &["i64", "i64", ":cost", "0"],
-            Ones => &["i64", ":cost", "0"],
-            Unary(_) | Sign => &["i64", "E"],
-            Infix(_) | Call2(_) | Rotate(_) | Equality(_) | Compare(_) => &["i64", "E", "E"],
-            Extend(_) | Low => &["i64", "i64", "E"],
-            Slice => &["i64", "i64", "i64", "E"],
-            Select => &["i64", "E", "E", "E"],
-        }
-    }
-}
-
-fn constructor(head: &str) -> Option<Constructor> {
-    CONSTRUCTORS
-        .iter()
-        .find_map(|&(name, kind)| (name == head).then_some(kind))
-}
-
-fn validate_datatype(fields: &[Form<'_>]) -> Result<(), String> {
-    let mut declared = Vec::with_capacity(CONSTRUCTORS.len());
-    for field in fields {
-        let List(signature) = field else {
-            return Err(format!("unsupported E constructor declaration: {field:?}"));
-        };
-        let [Atom(name), args @ ..] = signature.as_slice() else {
-            return Err(format!("unsupported E constructor declaration: {field:?}"));
-        };
-        let kind = constructor(name).ok_or_else(|| format!("unknown E constructor: {name}"))?;
-        let signature = kind.signature();
-        if declared.contains(name)
-            || args.len() != signature.len()
-            || !args
-                .iter()
-                .zip(signature)
-                .all(|(arg, want)| matches!(arg, Atom(got) if got == want))
-        {
-            return Err(format!("unsupported E constructor declaration: {field:?}"));
-        }
-        declared.push(*name);
-    }
-    if declared.len() != CONSTRUCTORS.len() {
-        return Err("missing declaration in egglog datatype E".into());
-    }
-    Ok(())
+fn constructor(head: &str) -> Option<LeanConstructor> {
+    Some(match C::parse(head)? {
+        C::Leaf => Leaf,
+        C::K => Literal,
+        C::Ones => Ones,
+        C::OnesLshr => OnesLshr,
+        C::Pow2 => Pow2,
+        C::Not => Unary("~~~"),
+        C::Neg => Unary("-"),
+        C::Add => Infix("+"),
+        C::Sub => Infix("-"),
+        C::Mul => Infix("*"),
+        C::And => Infix("&&&"),
+        C::Or => Infix("|||"),
+        C::Xor => Infix("^^^"),
+        C::Shl => Infix("<<<"),
+        C::Lshr => Infix(">>>"),
+        C::Ashr => Call2("BitVec.sshiftRight'"),
+        C::Rotl => Rotate("BitVec.rotateLeft"),
+        C::Rotr => Rotate("BitVec.rotateRight"),
+        C::Eq => Equality("="),
+        C::Ne => Equality("≠"),
+        C::Ult => Compare("BitVec.ult"),
+        C::Ule => Compare("BitVec.ule"),
+        C::Slt => Compare("BitVec.slt"),
+        C::Sle => Compare("BitVec.sle"),
+        C::Zext => Extend("BitVec.zeroExtend"),
+        C::Sext => Extend("BitVec.signExtend"),
+        C::Low => Low,
+        C::Slice => Slice,
+        C::Sign => Sign,
+        C::Select => Select,
+    })
 }
 
 fn export(source: &str, with_proofs: bool) -> Result<String, String> {
-    let mut reader = Reader(source);
-    let mut datatype = false;
-    let mut root = false;
-    let mut pending = None;
-    let mut names = Vec::new();
+    let rules = registry::parse(source)?;
     let mut out = String::from(
         "import Init.Data.BitVec.Basic\n\nnamespace IRRewrite\n\nset_option autoImplicit false\n",
     );
-    while let Some(token) = reader.token() {
-        match token {
-            Token::Label(name)
-                if root && pending.is_none() && !names.contains(&name) && valid_label(name) =>
-            {
-                pending = Some(name);
-            }
-            Token::Open => {
-                let form = reader.list()?;
-                match form.as_slice() {
-                    [Atom("datatype"), Atom("E"), fields @ ..]
-                        if !datatype && pending.is_none() =>
-                    {
-                        validate_datatype(fields)?;
-                        datatype = true;
-                    }
-                    [
-                        Atom("function"),
-                        Atom("Root"),
-                        List(args),
-                        Atom("E"),
-                        Atom(":no-merge"),
-                    ] if datatype
-                        && !root
-                        && pending.is_none()
-                        && matches!(args.as_slice(), [Atom("i64")]) =>
-                    {
-                        root = true;
-                    }
-                    [Atom("rewrite"), rest @ ..] if let Some(name) = pending.take() => {
-                        match rest {
-                            [lhs @ List(_), rhs] => statement(&mut out, name, lhs, rhs, &[]),
-                            [lhs @ List(_), rhs, Atom(":when"), List(guards)] => {
-                                statement(&mut out, name, lhs, rhs, guards)
-                            }
-                            _ => Err("unsupported rewrite form".into()),
-                        }
-                        .map_err(|error| format!("{name}: {error}"))?;
-                        names.push(name);
-                    }
-                    _ => return Err(format!("unsupported or unlabelled egglog form: {form:?}")),
-                }
-            }
-            Token::Label(_) | Token::Close | Token::Atom(_) => {
-                return Err(format!("unexpected egglog token: {token:?}"));
-            }
-        }
-    }
-    if pending.is_some() || names.is_empty() {
-        return Err("empty registry or rule label without a rewrite".into());
+    for Rewrite {
+        name,
+        lhs,
+        rhs,
+        guards,
+    } in &rules
+    {
+        statement(&mut out, name, lhs, rhs, guards).map_err(|error| format!("{name}: {error}"))?;
     }
     out.push_str("\nend IRRewrite\n");
     if with_proofs {
-        append_proofs(&mut out, &names);
+        append_proofs(&mut out, rules.iter().map(|rule| rule.name));
     }
     Ok(out)
 }
 
-fn append_proofs(out: &mut String, rules: &[&str]) {
+fn append_proofs<'a>(out: &mut String, rules: impl Iterator<Item = &'a str>) {
     out.push_str(concat!(
         "\nset_option warningAsError true\n\n",
         include_str!("proofs/algebra.lean"),
@@ -279,15 +124,6 @@ fn append_proofs(out: &mut String, rules: &[&str]) {
     out.push_str("\nend IRRewrite\n");
 }
 
-fn valid_label(name: &str) -> bool {
-    name.split('-').all(|segment| {
-        !segment.is_empty()
-            && segment
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Index<'a> {
     Num(u16),
@@ -304,13 +140,6 @@ impl fmt::Display for Index<'_> {
 }
 
 const ONE: Index<'static> = Index::Num(1);
-
-fn variable(name: &str) -> bool {
-    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-}
 
 #[derive(Default)]
 struct Scope<'a> {

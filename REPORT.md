@@ -67,6 +67,14 @@ Checked L1: 200 canonical ops → 186 optimized, 25 blocks. Under both assumptio
 On the checked path, `simplify` moves total-pure dependency chains into their sole consuming trap block. Hot uses, distinct trap consumers, and edge arguments pin their definitions. `uv run tools/verify_equiv.py` found no counterexample to the sunk chain and found one when a hot return was incorrectly replaced.
 
 
+## Pure-Rust SAT
+
+`ir-sat` links the Rust `sat-cdcl` and `sat-types` libraries from the sibling `../sat_solver` checkout (tested revision `bbc576a`). They are build-time source dependencies, not subprocesses. Cargo's lockfile does not pin the contents of path dependencies. `cargo test --locked -p ir-sat` requires neither Z3 nor Python.
+
+The bit-level representation uses little-endian bit vectors, complemented AIG edges, and one shared node per distinct AND. Each AND emits three Tseitin clauses. `Aig::encode` retains clauses for incremental assumption queries; `SatSolver` isolates the CDCL API. Only UNSAT proves a fixed-width identity; `Unknown` is an error, not success.
+
+The rule validator instantiates the actual 84-rule registry, checks the match guard and RHS domain, and reports concrete inputs for a false identity. `equiv::equivalence_with_contract` compares acyclic exits, registers and ordered host observations; responses are fresh at each dynamic ordinal. Cycles and FP are errors, not proofs. `concolic::Concolic` instead follows concrete loops, shadows selected RAM bytes and inputs, and re-executes generated witnesses. Symbolic addresses are constrained to their observed values; RAM must be ordinary and nonaliasing. Uncovered branch and indirect-target search is bounded. An imported trace is evidence for its original input and must not be used as a host for a changed path.
+
 ## Phase 7: interfaces and limits
 
 - **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.

@@ -494,7 +494,12 @@ fn cold_chain_sinks_across_blocks_without_moving_events() -> Result<(), String> 
 
     let before = Executable::new(&before)?;
     let after = Executable::new(&after)?;
-    let cases = [(0, 0, 7, 42), (1, 0, 127, 2), (1, 1, 127, 2), (1, 1, 18, 245)];
+    let cases = [
+        (0, 0, 7, 42),
+        (1, 0, 127, 2),
+        (1, 1, 127, 2),
+        (1, 1, 18, 245),
+    ];
     for (enter, fail, a, b) in cases {
         let args = [
             bits(Width::B1, enter),
