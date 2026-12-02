@@ -375,6 +375,49 @@ struct Demand {
     widened: bool,
 }
 
+struct Frame {
+    demand: Demand,
+    cursor: usize,
+    visit: usize,
+    // Deepest ancestor outside this subtree whose presence cut off a shift path.
+    blocker: Option<usize>,
+}
+
+impl Frame {
+    fn new(demand: Demand, visit: usize) -> Self {
+        Self {
+            demand,
+            cursor: 0,
+            visit,
+            blocker: None,
+        }
+    }
+
+    fn depend_on(path: &mut [Self], depth: usize) {
+        // The frame at `depth` recreates this blocker on entry; only its
+        // descendants depend on the caller supplying it.
+        let mut end = path.len();
+        while end > depth + 1 {
+            let frame = &mut path[end - 1];
+            match frame.blocker {
+                Some(old) if old == depth => break, // already propagated this prefix
+                Some(old) if old > depth => end = old + 1, // prefix below old is covered
+                _ => {
+                    frame.blocker = Some(depth);
+                    end -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Global,
+    // The visit stamp distinguishes unrelated DFS branches at the same depth.
+    Under { depth: usize, visit: usize },
+}
+
 struct AddressGraph<'a> {
     backward: Vec<Vec<Step<'a>>>,
     component: Vec<usize>,
@@ -451,16 +494,17 @@ impl<'a> AddressGraph<'a> {
         let mut remaining = MAX_DEMANDS;
         let mut out = Projected::default();
         let mut pending = Vec::new();
-        // Memoize paths in the condensation DAG, and zero-step propagation after widening.
-        // Inside a displacing SCC, a longer path can still be a first visit (two backedges
-        // can share their induction step). Only revisiting an ancestor closes a cycle.
-        let mut seen = BTreeSet::new();
-        let mut on_path = vec![false; self.component.len()];
+        // A completed demand covers another visit with additional blocked paths:
+        // widening only removes transitions. It does NOT cover a visit that can
+        // bypass one of its original blockers. Keep the result until the deepest
+        // such ancestor leaves the stack (all shallower ancestors stay with it).
+        let mut memo = BTreeMap::new();
+        let mut on_path = vec![None; self.component.len()];
         for &(at, field, target) in observations {
             if self.component[at.0] == usize::MAX {
                 continue;
             }
-            seen.clear();
+            memo.clear();
             debug_assert!(pending.is_empty());
             let seed = Demand {
                 at,
@@ -468,14 +512,17 @@ impl<'a> AddressGraph<'a> {
                 kind: ProjectionKind::Direct,
                 widened: false,
             };
-            seen.insert(seed);
-            pending.push((seed, 0usize));
-            on_path[at.0] = self.cyclic[self.component[at.0]];
-            while let Some((d, cursor)) = pending.last_mut() {
-                let d = *d;
+            if self.cyclic[self.component[at.0]] {
+                on_path[at.0] = Some(0);
+            } else {
+                memo.insert(seed, Scope::Global);
+            }
+            pending.push(Frame::new(seed, remaining));
+            while let Some(frame) = pending.last_mut() {
+                let d = frame.demand;
                 let here = self.component[d.at.0];
-                if let Some(&step) = self.backward[d.at.0].get(*cursor) {
-                    *cursor += 1;
+                if let Some(&step) = self.backward[d.at.0].get(frame.cursor) {
+                    frame.cursor += 1;
                     let there = self.component[step.to.0];
                     let same = here == there;
                     if same && d.widened && step.shifts() {
@@ -495,30 +542,47 @@ impl<'a> AddressGraph<'a> {
                     if there == usize::MAX {
                         continue;
                     }
-                    let in_cycle = self.cyclic[there];
-                    let closed = same && (d.widened || (in_cycle && on_path[step.to.0]));
+                    let mut closed = same && d.widened;
+                    if same && !closed && let Some(depth) = on_path[step.to.0] {
+                        Frame::depend_on(&mut pending, depth);
+                        closed = true;
+                    }
                     let next = Demand {
                         at: step.to,
                         offset,
                         kind,
                         widened: closed,
                     };
-                    // Inside a fresh cyclic traversal, the active ancestors affect which
-                    // transitions close a cycle: globally caching this state would lose arms.
-                    if (same && in_cycle && !closed) || seen.insert(next) {
-                        remaining = remaining
-                            .checked_sub(1)
-                            .ok_or("affine field projection exceeds analysis state budget")?;
-                        if in_cycle && !closed {
-                            on_path[step.to.0] = true;
+                    match memo.get(&next).copied() {
+                        Some(Scope::Global) => continue,
+                        Some(Scope::Under { depth, visit })
+                            if pending.get(depth).is_some_and(|f| f.visit == visit) =>
+                        {
+                            Frame::depend_on(&mut pending, depth);
+                            continue;
                         }
-                        pending.push((next, 0));
+                        _ => {}
                     }
+                    remaining = remaining
+                        .checked_sub(1)
+                        .ok_or("affine field projection exceeds analysis state budget")?;
+                    if self.cyclic[there] && !closed {
+                        on_path[step.to.0] = Some(pending.len());
+                    } else {
+                        memo.insert(next, Scope::Global);
+                    }
+                    pending.push(Frame::new(next, remaining));
                 } else {
-                    if !d.widened && self.cyclic[here] {
-                        on_path[d.at.0] = false;
-                    }
+                    let blocker = frame.blocker;
                     pending.pop();
+                    if self.cyclic[here] && !d.widened {
+                        on_path[d.at.0] = None;
+                        let scope = blocker.map_or(Scope::Global, |depth| Scope::Under {
+                            depth,
+                            visit: pending[depth].visit,
+                        });
+                        memo.insert(d, scope);
+                    }
                 }
             }
         }

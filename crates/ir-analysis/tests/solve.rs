@@ -465,6 +465,51 @@ fn shared_induction_step_keeps_both_first_pass_offsets() -> Result<(), String> {
 }
 
 #[test]
+fn copy_diamonds_in_an_induction_loop_preserve_one_shift() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [header, payload] = std::array::from_fn(|_| g.fresh());
+    let mut tail = header;
+    for _ in 0..20 {
+        let [left, right, join] = std::array::from_fn(|_| g.fresh());
+        g.flow(tail, left);
+        g.flow(tail, right);
+        g.flow(left, join);
+        g.flow(right, join);
+        tail = join;
+    }
+    shift(&mut g, tail, header, 4);
+    g.field(header, load(0, Width::B8), payload);
+
+    let types = solve(&g)?;
+    let expected = [load(0, Width::B8), load(4, Width::B8)]
+        .map(|field| (field, BTreeSet::from([payload])));
+    assert_eq!(types[header.0].fields, expected.into());
+    Ok(())
+}
+
+#[test]
+fn a_cached_join_does_not_hide_an_offset_after_its_blocker_leaves() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [header, left, right, join, payload] = std::array::from_fn(|_| g.fresh());
+    for arm in [left, right] {
+        g.flow(arm, header);
+        shift(&mut g, join, arm, 4);
+    }
+    g.flow(left, join);
+    shift(&mut g, header, left, 8);
+    g.field(header, load(0, Width::B8), payload);
+
+    // Backward projection reaches join+4 on both arms. Only the right arm
+    // can then go through left+4 without closing a cycle before the +8 step.
+    let types = solve(&g)?;
+    assert_eq!(
+        types[header.0].fields[&load(12, Width::B8)],
+        BTreeSet::from([payload])
+    );
+    Ok(())
+}
+
+#[test]
 fn affine_offsets_are_modular_and_zero_is_value_flow() -> Result<(), String> {
     let mut g = Graph::default();
     let [base, copy, shifted, restored, payload] = std::array::from_fn(|_| g.fresh());
