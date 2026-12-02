@@ -42,6 +42,8 @@ On this pokeemerald `GetCameraCoords`, folding changed 25 SSA values to 22 and 1
 
 `cargo run --locked -p ir-passes --example rewrite_corpus` measures the three compiled C fixtures and, when available, five named functions from the unstripped Emerald ELF. Use `--case NAME --dump` to inspect optimized IR and all per-rule egglog match counts, including zeros. ARM mapping symbols exclude inline data from the code. Counts exclude terminators; depth follows pure SSA operands, stopping at constants, events and block/function parameters. ROM folding is off.
 
+The corpus meter rejects recognized direct calls and symbols with unlinked code windows: it does not publish an intraprocedural prefix as a whole-function measurement. All eight functions below linked completely.
+
 | Function | Canonical L1 ops | 80-rule ops | 84-rule ops | Max depth: canonical / 80 / 84 |
 |---|---:|---:|---:|---|
 | recover (ARM) | 39 | 39 | 39 | 5 / 5 / 5 |

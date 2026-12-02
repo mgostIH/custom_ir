@@ -279,6 +279,24 @@ fn measure(
         }
     }
     let linked: BTreeSet<_> = origins.into_iter().collect();
+    // This benchmark measures whole intraprocedural functions. The machine
+    // linker treats a call as a jump; it does not schedule its continuation.
+    for (address, unit) in units {
+        if unit.direct_call.is_some() {
+            return Err(format!(
+                "{name}: direct call at {:#x} requires call-aware linkage",
+                address.pc
+            )
+            .into());
+        }
+        if !linked.contains(address) {
+            return Err(format!(
+                "{name}: unlinked code at {:#x}; refusing partial metrics",
+                address.pc
+            )
+            .into());
+        }
+    }
     let mut l1 = canonicalize(&l0)?;
     let before = metrics(&l0);
     let canonical = metrics(&l1);
@@ -342,4 +360,32 @@ fn depth(id: ValueId, defs: &HashMap<ValueId, &Inst>, memo: &mut HashMap<ValueId
         .unwrap_or(0);
     memo.insert(id, result);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_function_call_does_not_publish_a_prefix_as_the_whole_function() -> Result<()> {
+        // Thumb BL to an external helper, followed by MOVS r0,#1; BX lr.
+        // The raw machine CFG ends at BL and cannot measure the return path.
+        let code = [0x00, 0xf0, 0x7e, 0xf8, 0x01, 0x20, 0x70, 0x47];
+        let mut units = Windows::new();
+        let pc = 0x0800_0000;
+        lift_region(&mut units, Mode::Thumb, pc, &code)?;
+        assert!(
+            measure(
+                "caller",
+                Mode::Thumb,
+                pc,
+                &units,
+                code.len(),
+                code.len(),
+                false
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }
