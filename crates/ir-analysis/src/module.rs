@@ -110,6 +110,7 @@ pub(super) fn analyze(
         values: BTreeMap::new(),
         signatures: BTreeMap::new(),
         frames: BTreeMap::new(),
+        scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),
         constant_accesses: BTreeMap::new(),
         constraints: Graph::default(),
@@ -137,6 +138,13 @@ pub(super) fn analyze(
             local_offsets[i] = offset;
             local_positions[i] = locals.len();
             result.frames.insert(addr, frame);
+            result.scoped_nodes.extend(
+                local
+                    .scoped_nodes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(id, node)| ((addr, id), rebase(node, base + offset))),
+            );
             result.signatures.insert(
                 addr,
                 remap_signature(&local.signature, |n| rebase(n, base + offset)),

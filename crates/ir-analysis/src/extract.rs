@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) struct Local {
     pub graph: Graph,
     pub values: BTreeMap<ValueId, Node>,
+    pub scoped_nodes: Vec<Node>,
     pub signature: Signature,
     pub calls: BTreeMap<BlockId, CallInfo>,
     pub constant_accesses: Vec<(Site, ConstantAccess)>,
@@ -614,24 +615,53 @@ pub(crate) fn extract(
             }
         }
     }
+    enum Content {
+        Web(Node),
+        Stack(i64),
+    }
     let mut slots = BTreeMap::new();
-    let stack = x.g.fresh();
-    for (&(offset, _), slot) in &frame.slots {
+    let scoped_nodes = frame
+        .scoped
+        .iter()
+        .map(|web| {
+            let n = x.g.fresh();
+            slots.extend(
+                web.reads
+                    .iter()
+                    .chain(&web.writes)
+                    .map(|&s| (s, Content::Web(n))),
+            );
+            n
+        })
+        .collect();
+    let mut stack = None;
+    for (&(offset, _), slot) in frame
+        .slots
+        .iter()
+        .filter(|(_, slot)| slot.lifetime == crate::frame::SlotLifetime::Escaping)
+    {
         for &site in slot.reads.iter().chain(&slot.writes) {
-            slots.insert(site, offset);
+            slots.insert(site, Content::Stack(offset));
         }
     }
     for (site, addr, mut field, val) in x.mem {
-        if let Some(&off) = slots.get(&site) {
-            field.offset = off;
-            x.g.field(stack, field, val);
-        } else {
-            x.g.field(addr, field, val);
+        match slots.get(&site) {
+            Some(Content::Web(web)) => match field.access {
+                AccessKind::Load => x.g.flow(*web, val),
+                AccessKind::Store => x.g.flow(val, *web),
+            },
+            Some(Content::Stack(off)) => {
+                field.offset = *off;
+                let base = *stack.get_or_insert_with(|| x.g.fresh());
+                x.g.field(base, field, val);
+            }
+            None => x.g.field(addr, field, val),
         }
     }
     Local {
         graph: x.g,
         values: x.ids,
+        scoped_nodes,
         signature,
         calls,
         constant_accesses: x.constant_accesses,

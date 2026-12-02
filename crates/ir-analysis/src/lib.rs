@@ -36,6 +36,8 @@ pub struct Analysis {
     pub values: BTreeMap<(Address, ValueId), Node>,
     pub signatures: BTreeMap<Address, Signature>,
     pub frames: BTreeMap<Address, frame::Frame>,
+    /// Content type of each non-escaping def-use web, indexed by `ScopedSlot::web_id`.
+    pub scoped_nodes: BTreeMap<(Address, usize), Node>,
     pub calls: BTreeMap<(Address, BlockId), CallInfo>,
     /// Constant effective addresses in the analyzed IR, keyed by function and IR site.
     /// Sites are not source-machine provenance and are not stable across IR transforms.
