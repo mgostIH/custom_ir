@@ -10,7 +10,42 @@ mod shift;
 mod simd;
 mod stack;
 
+/// Lossless x86-64 lifter. Use this to retain the original L0 and byte provenance.
 pub struct X86;
+
+/// Lift a separate analysis view under the precondition that every dynamic data
+/// access, including implicit stack accesses, has a wholly canonical byte range
+/// in this 48-bit profile.
+///
+/// Only data canonicality guards are omitted. Statically known noncanonical
+/// ranges, indirect control target checks, and non-address traps are retained.
+/// Memory events still go through the host: this does not assume mapping,
+/// permissions or alignment, or promise fault equivalence for arbitrary hosts or
+/// executions outside the precondition.
+///
+/// Keep the original lift and byte provenance from [`X86`] as L0; lift the same
+/// source windows with this lifter to obtain the specialized analysis view.
+pub fn assume_canonical_memory() -> impl Lifter {
+    CanonicalAssumptions::Memory
+}
+
+/// Like [`assume_canonical_memory`], additionally assuming every dynamic near
+/// control target (indirect `CALL`, indirect `JMP`, or `RET`) is canonical.
+///
+/// Canonical memory addresses do not imply canonical pointer values read from
+/// those addresses. Opt in only when the stronger precondition holds.
+/// Statically known noncanonical control targets are still checked.
+pub fn assume_canonical_memory_and_control_targets() -> impl Lifter {
+    CanonicalAssumptions::MemoryAndControlTargets
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CanonicalAssumptions {
+    None,
+    Memory,
+    MemoryAndControlTargets,
+}
+
 /// Contexts are local to the selected architecture and address space.
 pub const LONG: ContextId = ContextId(0);
 pub const RIP: RegId = RegId(16);
@@ -70,6 +105,17 @@ impl Lifter for X86 {
         };
         Some(RegDesc { id, width, name })
     }
+
+    fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
+        CanonicalAssumptions::None.lift(w)
+    }
+}
+
+impl Lifter for CanonicalAssumptions {
+    fn register(&self, id: RegId) -> Option<RegDesc> {
+        X86.register(id)
+    }
+
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         if w.address.context != LONG || !canonical(w.address.pc) {
             return Err("invalid long-mode instruction address".into());
@@ -87,7 +133,7 @@ impl Lifter for X86 {
         if !canonical(w.address.pc.wrapping_add(len as u64 - 1)) {
             return Err("instruction fetch crosses canonical address boundary".into());
         }
-        let mut b = Builder::new(i.next_ip());
+        let mut b = Builder::new(i.next_ip(), *self);
         let supported =
             i.encoding() == EncodingKind::Legacy
                 && !i.has_lock_prefix()

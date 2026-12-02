@@ -152,6 +152,66 @@ fn invalid_faulting_and_unsupported_instructions_are_distinct() -> Result<(), St
     Ok(())
 }
 
+#[test]
+fn canonical_memory_view_preserves_source_bytes_and_host_memory_events() -> Result<(), String> {
+    let window = Window {
+        address: Address {
+            context: LONG,
+            pc: BASE,
+        },
+        bytes: &[0x48, 0x89, 0x08, 0xff], // mov [rax], rcx; trailing byte is not consumed
+    };
+    let l0 = X86.lift(window)?;
+    let view = assume_canonical_memory().lift(window)?;
+    assert_eq!(l0.function.blocks.len(), 5);
+    assert_eq!(view.function.blocks.len(), 1);
+    for unit in [&l0, &view] {
+        assert_eq!(unit.len, 3);
+        let entry = &unit.provenance[&Site::Term(BlockId(0))];
+        assert_eq!(entry[0].address, window.address);
+        assert_eq!(entry[0].bytes.as_ref(), &window.bytes[..unit.len]);
+
+        let exec = Executable::new(&unit.function)?;
+        let mut b = env();
+        let value = 0x0123_4567_89ab_cdefu64;
+        set(&mut b, RegId(0), BASE);
+        set(&mut b, RegId(1), value);
+        b.deny_store = true;
+        assert!(exec.start(&[])?.run(&mut b, 200).is_err());
+        assert_eq!(&b.ram.bytes[..8], &[0; 8]);
+        b.deny_store = false;
+        assert_eq!(
+            exec.start(&[])?.run(&mut b, 200)?,
+            Exit::IndirectJump(Address {
+                context: LONG,
+                pc: BASE + 3,
+            })
+        );
+        assert_eq!(&b.ram.bytes[..8], &value.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_memory_view_keeps_statically_noncanonical_ranges() -> Result<(), String> {
+    let hole = 1u64 << 47;
+    for pc in [hole - 8, hole - 7] {
+        let window = Window {
+            address: Address { context: LONG, pc },
+            bytes: &[0x48, 0x8b, 0x05, 0, 0, 0, 0], // mov rax, [rip]
+        };
+        // The first access crosses the boundary; the second starts in the hole.
+        let unit = assume_canonical_memory().lift(window)?;
+        assert_eq!(
+            Executable::new(&unit.function)?
+                .start(&[])?
+                .run(&mut env(), 200)?,
+            Exit::Trap(GP)
+        );
+    }
+    Ok(())
+}
+
 const RAX: RegId = RegId(0);
 const RCX: RegId = RegId(1);
 const RBX: RegId = RegId(3);

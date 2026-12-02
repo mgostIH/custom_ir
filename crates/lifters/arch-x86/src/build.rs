@@ -1,4 +1,4 @@
-use crate::{GP, LONG, RIP};
+use crate::{CanonicalAssumptions, GP, LONG, RIP};
 use iced_x86::{Instruction, OpKind, Register};
 use ir_core::ast::*;
 #[derive(Clone, Copy)]
@@ -24,6 +24,7 @@ impl Val {
     }
 }
 pub(crate) struct Builder {
+    assumptions: CanonicalAssumptions,
     next: u32,
     blocks: Vec<Block>,
     insts: Vec<Inst>,
@@ -32,8 +33,9 @@ pub(crate) struct Builder {
     checked: Option<Width>,
 }
 impl Builder {
-    pub(crate) fn new(next_ip: u64) -> Self {
+    pub(crate) fn new(next_ip: u64, assumptions: CanonicalAssumptions) -> Self {
         Self {
+            assumptions,
             next: 0,
             blocks: vec![],
             insts: vec![],
@@ -225,7 +227,11 @@ impl Builder {
         self.require(ok, reason);
     }
     pub(crate) fn jump(&mut self, v: Val) {
-        self.canonical(v, GP);
+        if self.assumptions != CanonicalAssumptions::MemoryAndControlTargets
+            || matches!(v, Val::Imm(..))
+        {
+            self.canonical(v, GP);
+        }
         self.target = Some(v);
     }
     fn gpr(&mut self, r: Register) -> Result<Val, String> {
@@ -334,10 +340,22 @@ impl Builder {
         Ok((addr, access))
     }
     pub(crate) fn check_access(&mut self, addr: Val, w: Width, reason: TrapReason) {
+        let count = u64::from(w.bits() / 8);
+        if self.assumptions != CanonicalAssumptions::None {
+            let omit = match addr {
+                Val::Imm(_, first) => {
+                    crate::canonical(first)
+                        && (count <= 1 || crate::canonical(first.wrapping_add(count - 1)))
+                }
+                Val::Ssa(_) => true,
+            };
+            if omit {
+                return;
+            }
+        }
         self.canonical(addr, reason);
-        let count = w.bits() / 8;
         if count > 1 {
-            let last = self.bin(Binary::Add, addr, lit(Width::B64, u64::from(count) - 1));
+            let last = self.bin(Binary::Add, addr, lit(Width::B64, count - 1));
             self.canonical(last, reason);
         }
     }

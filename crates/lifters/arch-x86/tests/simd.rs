@@ -1,5 +1,5 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_x86::{LONG, MXCSR, RIP, X86};
+use arch_x86::{LONG, MXCSR, RIP, X86, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 
@@ -391,8 +391,15 @@ fn unmodeled_inputs_and_controls_trap_without_writes_in_l0_and_l1() -> Result<()
     let code = [0xf3, 0x0f, 0x5e, 0xc1];
     let lifted = lift(&code)?;
     let optimized = ir_passes::optimize(&lifted.function)?;
+    let assumed = assume_canonical_memory_and_control_targets().lift(Window {
+        address: Address {
+            context: LONG,
+            pc: PC,
+        },
+        bytes: &code,
+    })?;
     let normal = u128::from(1.0_f32.to_bits());
-    for function in [&lifted.function, &optimized] {
+    for function in [&lifted.function, &optimized, &assumed.function] {
         let exec = Executable::new(function)?;
         for subnormal in [1, 0x8000_0001] {
             check_trap(&exec, State::new(UPPER | subnormal, normal, RESET))?;

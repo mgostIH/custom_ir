@@ -1,4 +1,4 @@
-//! Local algebraic cleanup over verified SSA. Architectural operations remain in order.
+//! Algebraic and placement cleanup over verified SSA. Architectural operations remain in order.
 use std::collections::{HashMap, HashSet};
 
 use ir_core::ast::*;
@@ -33,7 +33,8 @@ pub(super) fn simplify_with_reads(
             normalize_addresses(f, &cfg);
         }
         if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests {
-            merge_jumps(f, &cfg);
+            let merged = merge_jumps(f, &cfg);
+            sink_trap_only(f, &cfg, &defs, merged);
             return Ok(());
         }
     }
@@ -185,6 +186,32 @@ fn copy_source<'a>(i: &'a Inst, defs: &Defs) -> Option<&'a Operand> {
     }
 }
 
+// Subregister writes and later low reads can straddle an event, cutting the
+// egglog region. Bypass extension bits the read doesn't actually consume.
+fn narrow_source(f: &Function, defs: &Defs, inst: &Inst) -> Option<(Op, Operand)> {
+    let (Op::Trunc(w) | Op::Extract { lo: 0, width: w }) = inst.op else {
+        return None;
+    };
+    let mut arg = &inst.args[0];
+    let mut op = None;
+    while let Some((producer, _)) = defining_inst(f, defs, arg) {
+        if !matches!(producer.op, Op::ZExt(_) | Op::SExt(_)) {
+            break;
+        }
+        arg = &producer.args[0];
+        if width(arg, defs) < w {
+            op = Some(if matches!(producer.op, Op::ZExt(_)) {
+                Op::ZExt(w)
+            } else {
+                Op::SExt(w)
+            });
+            break;
+        }
+        op = Some(Op::Trunc(w));
+    }
+    op.map(|op| (op, arg.clone()))
+}
+
 fn propagate(
     f: &mut Function,
     cfg: &Cfg,
@@ -213,7 +240,6 @@ fn propagate(
                 }
             }
         }
-        let b = &mut f.blocks[block];
         let mut substitute = |o: &mut Operand, aliases: &HashMap<ValueId, Operand>| {
             if let Operand::Value(id) = o
                 && let Some(a) = aliases.get(id)
@@ -222,9 +248,15 @@ fn propagate(
                 *o = a.clone();
             }
         };
-        for i in &mut b.insts {
-            for a in &mut i.args {
+        for index in 0..f.blocks[block].insts.len() {
+            for a in &mut f.blocks[block].insts[index].args {
                 substitute(a, &aliases);
+            }
+            let narrow = narrow_source(f, defs, &f.blocks[block].insts[index]);
+            let i = &mut f.blocks[block].insts[index];
+            if let Some((op, arg)) = narrow {
+                i.op = op;
+                i.args[0] = arg;
             }
             // Specialize the successful result, not the event. Replay must
             // still see exactly this access (including faults and ordering).
@@ -253,7 +285,9 @@ fn propagate(
                 aliases.insert(p.id, Operand::Imm(value));
             }
         }
-        b.term.visit_operands_mut(|o| substitute(o, &aliases));
+        f.blocks[block]
+            .term
+            .visit_operands_mut(|o| substitute(o, &aliases));
     }
     Ok(())
 }
@@ -848,7 +882,150 @@ fn arithmetic_kind(op: &Op) -> Binary {
     }
 }
 
-fn merge_jumps(f: &mut Function, cfg: &Cfg) {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SinkUse {
+    #[default]
+    Unused,
+    Trap(usize),
+    Pinned,
+}
+
+impl SinkUse {
+    fn merge(self, other: Self) -> Self {
+        if self == Self::Unused || self == other {
+            other
+        } else if other == Self::Unused {
+            self
+        } else {
+            Self::Pinned
+        }
+    }
+}
+
+fn sink_trap_only(f: &mut Function, cfg: &Cfg, defs: &Defs, merged: bool) {
+    if f.blocks.len() < 2 {
+        return;
+    }
+    // DCE has removed dead instructions and edge arguments. The old definitions still
+    // tell us whether an operand has an instruction producer, but its position may have
+    // changed, and merging jumps may also have changed its block.
+    let mut uses = HashMap::<ValueId, SinkUse>::new();
+    for (block, b) in f.blocks.iter().enumerate() {
+        if matches!(b.term, Term::TrapExit(_)) {
+            for id in b
+                .insts
+                .iter()
+                .flat_map(|i| i.args.iter().filter_map(value_id))
+            {
+                if matches!(defs[&id].1, Def::Inst(from, ..) if merged || from != block) {
+                    uses.entry(id).or_default();
+                }
+            }
+        }
+    }
+    if uses.is_empty() {
+        return;
+    }
+    let rebuilt = merged.then(|| Cfg::new(f));
+    let order = &rebuilt.as_ref().unwrap_or(cfg).order;
+
+    // Find the potential cold dependency slice first, so hot uses need not be stored
+    // for unrelated values. Reverse RPO followed by reverse instruction order visits
+    // every ordinary use before its definition by SSA dominance.
+    let mut candidates = false;
+    for &block in order.iter().rev() {
+        let b = &f.blocks[block];
+        if matches!(b.term, Term::TrapExit(_)) {
+            continue;
+        }
+        for i in b.insts.iter().rev() {
+            if i.op.is_total_pure() && i.results.iter().any(|r| uses.contains_key(&r.id)) {
+                candidates = true;
+                for r in &i.results {
+                    uses.entry(r.id).or_default();
+                }
+                for id in i.args.iter().filter_map(value_id) {
+                    if matches!(defs[&id].1, Def::Inst(..)) {
+                        uses.entry(id).or_default();
+                    }
+                }
+            }
+        }
+    }
+    if !candidates {
+        return;
+    }
+
+    let record = |uses: &mut HashMap<ValueId, SinkUse>, o: &Operand, site| {
+        if let Operand::Value(id) = o
+            && let Some(uses) = uses.get_mut(id)
+        {
+            *uses = uses.merge(site);
+        }
+    };
+    let mut moves = Vec::new();
+    for &block in order.iter().rev() {
+        let b = &f.blocks[block];
+        let here = if matches!(b.term, Term::TrapExit(_)) {
+            SinkUse::Trap(block)
+        } else {
+            SinkUse::Pinned
+        };
+        // Edge arguments are evaluated in the source, not at the destination.
+        b.term
+            .visit_operands(|o| record(&mut uses, o, SinkUse::Pinned));
+        for (index, i) in b.insts.iter().enumerate().rev() {
+            let mut site = here;
+            if here == SinkUse::Pinned && i.op.is_total_pure() {
+                let result_uses = i
+                    .results
+                    .iter()
+                    .filter_map(|r| uses.get(&r.id).copied())
+                    .fold(SinkUse::Unused, SinkUse::merge);
+                if let SinkUse::Trap(to) = result_uses {
+                    moves.push((block, index, to));
+                    site = result_uses;
+                }
+            }
+            for o in &i.args {
+                record(&mut uses, o, site);
+            }
+        }
+    }
+
+    // A moved instruction's original operands dominate its destination by transitivity.
+    // Consumers moved to the same trap follow their producers in forward RPO and
+    // instruction order. Prepend the moved computations without reordering trap events.
+    let mut starts = HashMap::new();
+    let mut moves = moves.as_slice();
+    while let Some(&(from, ..)) = moves.last() {
+        let count = moves.iter().rev().take_while(|&&(b, ..)| b == from).count();
+        let (rest, batch) = moves.split_at(moves.len() - count);
+        let mut insts = std::mem::take(&mut f.blocks[from].insts);
+        let mut index = 0;
+        let mut next = batch.iter().rev().peekable();
+        let extracted = insts.extract_if(.., |_| {
+            let take = next.peek().is_some_and(|&&(_, at, _)| at == index);
+            if take {
+                let _ = next.next();
+            }
+            index += 1;
+            take
+        });
+        for (i, &(_, _, to)) in extracted.zip(batch.iter().rev()) {
+            let dest = &mut f.blocks[to].insts;
+            starts.entry(to).or_insert(dest.len());
+            dest.push(i);
+        }
+        f.blocks[from].insts = insts;
+        moves = rest;
+    }
+    for (to, start) in starts {
+        f.blocks[to].insts.rotate_left(start);
+    }
+}
+
+fn merge_jumps(f: &mut Function, cfg: &Cfg) -> bool {
     let mut keep = vec![true; f.blocks.len()];
     let mut changed = false;
     for &from in &cfg.order {
@@ -879,6 +1056,7 @@ fn merge_jumps(f: &mut Function, cfg: &Cfg) {
     if changed {
         compact_blocks(f, &keep);
     }
+    changed
 }
 
 fn compact_blocks(f: &mut Function, keep: &[bool]) {

@@ -42,8 +42,8 @@ fn pipeline(
             .filter(|inst| eliminated(&inst.op))
             .count()
     };
-    assert!(count(&l1) > 0, "missing rewrite witness in canonical L1");
-    assert_eq!(count(&saturated), 0, "egglog did not simplify the witness");
+    assert!(count(&l0) > 0, "missing rewrite witness in the lifted function");
+    assert_eq!(count(&saturated), 0, "optimized IR retained the witness");
     Ok([l0, l1, saturated])
 }
 

@@ -185,6 +185,32 @@ fn memory_cases(out: &mut impl Write) -> Result<(), String> {
     emit(out, "call-clobber", &before, &stale)
 }
 
+fn trap_sink_cases(out: &mut impl Write) -> Result<(), String> {
+    let f = ir_core::text::parse(
+        "fn @trap_sink(%cold: bv1, %a: bv8, %b: bv8, %in: bv1) -> bv8 {
+        entry:
+            %root: bv8 = add %a, %b
+            %sum: bv8, %carry: bv1, %overflow: bv1 = adc %root, %a, %in
+            %word: bv8 = xor %sum, %b
+            br_if %cold, fail, done
+        fail:
+            write_reg[0, bv8] %word
+            write_reg[1, bv1] %carry
+            trap_exit[7]
+        done:
+            ret %a
+    }",
+    )?;
+    emit(out, "trap-sink", &f, &f)?;
+
+    // Unlike the positive case, the result is live on the hot path too. Delaying
+    // the computation until the trap and substituting its input at the return is wrong.
+    let mut hot = f.clone();
+    let word = hot.blocks[0].insts[2].results[0].id;
+    hot.blocks[2].term = Term::Return(vec![Operand::Value(word)]);
+    emit(out, "trap-sink-ignored-hot-use", &hot, &f)
+}
+
 fn main() -> Result<(), String> {
     let mut out = io::BufWriter::new(io::stdout().lock());
 
@@ -224,6 +250,7 @@ fn main() -> Result<(), String> {
 
     host_state_cases(&mut out)?;
     memory_cases(&mut out)?;
+    trap_sink_cases(&mut out)?;
 
     out.flush().map_err(|error| error.to_string())
 }

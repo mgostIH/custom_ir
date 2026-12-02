@@ -57,6 +57,16 @@ The corpus meter rejects recognized direct calls and symbols with unlinked code 
 
 Across these functions, optimized IR fell from 600 to 573 operations. The x86 fixture contains 12 tests of whether sign-extending a truncated word recovers its original value. `signed-narrow-fits` replaces these with a biased unsigned range check. The other new rules collapse equal-distance shift pairs to a mask (11 matches) and prove shifted-out sign or slice bits zero (4 and 2 matches). Total engine matches rose from 263 to 338; matches are not instructions saved. The existing 128-op region limit, six-round limit and 8,192-tuple stopping threshold are unchanged. No general associative expansion or concat splitting was added. These are static IR measurements, not native execution speedups.
 
+## x86 canonical-address specialization
+
+`X86` remains the lossless lifter, including the distinction between stack-segment and general-protection faults. Use `arch_x86::assume_canonical_memory()` on a **separate** lift when all bytes of each data access are known canonical. This does not imply the address loaded by RET is a valid instruction address. Use `assume_canonical_memory_and_control_targets()` only when that second guarantee also holds. A host that needs to observe noncanonical-address exceptions, including the register snapshot before a fault, must use the checked lift.
+
+Compare the two views with `cargo run --locked -p ir-passes --example rewrite_corpus -- --case recover-x86 --dump`, with and without `--assume-canonical-addresses`. Both report the original L0 count.
+Checked L1: 200 canonical ops → 186 optimized, 25 blocks. Under both assumptions: 44 → **43 ops in one block**, versus 188 optimized ops at `aac3892`. All nine windows link through RET; both versions pass the same field-type, spill, and return-slot assertions. The last arithmetic flags remain observable on return. Low reads bypass unused sign/zero-extension bits even across a memory event; the event stays put.
+
+On the checked path, `simplify` moves total-pure dependency chains into their sole consuming trap block. Hot uses, distinct trap consumers, and edge arguments pin their definitions. `uv run tools/verify_equiv.py` found no counterexample to the sunk chain and found one when a hot return was incorrectly replaced.
+
+
 ## Phase 7: interfaces and limits
 
 - **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.

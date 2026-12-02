@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use arch_x86::{LONG, SYSV, X86};
+use arch_x86::{LONG, SYSV, X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
     Analysis, analyze,
     frame::{SlotKind, recover},
@@ -16,8 +16,7 @@ use ir_core::{
 use ir_passes::{
     canonicalize,
     cfg::{link, link_with_origins, link_with_provenance},
-    fold_readonly_memory,
-    optimize,
+    fold_readonly_memory, optimize,
 };
 
 fn loaded_field_types<'a>(
@@ -327,7 +326,16 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
 
 #[test]
 fn x86_sysv_recovers_compiled_list_and_spill() -> Result<(), String> {
-    let (entry, units) = lift_fixture(X86, LONG, include_str!("fixtures/recover-x86.hex"))?;
+    check_x86_list_and_spill(X86, false)
+}
+
+#[test]
+fn x86_sysv_recovers_single_block_under_canonical_address_contract() -> Result<(), String> {
+    check_x86_list_and_spill(assume_canonical_memory_and_control_targets(), true)
+}
+
+fn check_x86_list_and_spill(lifter: impl Lifter, specialized: bool) -> Result<(), String> {
+    let (entry, units) = lift_fixture(lifter, LONG, include_str!("fixtures/recover-x86.hex"))?;
     let (l0, origins) = link_with_origins(entry, &units)?;
     let reached: BTreeSet<_> = origins.into_iter().collect();
     assert!(
@@ -336,6 +344,13 @@ fn x86_sysv_recovers_compiled_list_and_spill() -> Result<(), String> {
     );
 
     let l1 = optimize(&l0)?;
+    if specialized {
+        assert_eq!(
+            l1.blocks.len(),
+            1,
+            "no address guards under the host contract"
+        );
+    }
     assert_eq!(
         l1.blocks
             .iter()

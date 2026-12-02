@@ -451,3 +451,170 @@ fn materialized_flags_and_untaken_effects_are_preserved_appropriately() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn cold_chain_sinks_across_blocks_without_moving_events() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @cold(%enter: bv1, %fail: bv1, %a: bv8, %b: bv8) -> bv8 {
+        entry:
+            %sample: bv8 = read_reg[0, bv8]
+            %root: bv8 = add %a, %sample
+            br_if %enter, producer, hot
+        cold:
+            %flag: bv1 = xor %carry, %overflow
+            write_reg[0, bv8] %mixed
+            write_reg[1, bv1] %flag
+            trap_exit[7]
+        hot:
+            %dead: bv8 = mul %root, %a
+            ret %b
+        producer:
+            %sum: bv8, %carry: bv1, %overflow: bv1 = adc %root, %b, 0:bv1
+            %word: bv8 = xor %sum, %a
+            barrier[3]
+            br_if %fail, relay, hot
+        relay:
+            %mixed: bv8 = xor %word, %b
+            jump cold
+    }",
+    )?;
+    let [entry, hot, producer, trap] = after.blocks.as_slice() else {
+        panic!("expected relay and cold to merge");
+    };
+    assert_eq!(entry.insts, before.blocks[0].insts[..1]);
+    assert!(hot.insts.is_empty());
+    assert_eq!(producer.insts, before.blocks[3].insts[2..]);
+    assert_eq!(trap.term, Term::TrapExit(TrapReason::Arch(7)));
+    let expected = before.blocks[0].insts[1..]
+        .iter()
+        .chain(&before.blocks[3].insts[..2])
+        .chain(&before.blocks[4].insts)
+        .chain(&before.blocks[1].insts);
+    assert!(trap.insts.iter().eq(expected));
+
+    let before = Executable::new(&before)?;
+    let after = Executable::new(&after)?;
+    let cases = [(0, 0, 7, 42), (1, 0, 127, 2), (1, 1, 127, 2), (1, 1, 18, 245)];
+    for (enter, fail, a, b) in cases {
+        let args = [
+            bits(Width::B1, enter),
+            bits(Width::B1, fail),
+            bits(Width::B8, a),
+            bits(Width::B8, b),
+        ];
+        let host = || {
+            let mut host = Host::default();
+            host.ram.regs.insert(RegId(0), bits(Width::B8, 63));
+            host
+        };
+        let (mut original, mut sunk) = (host(), host());
+        assert_eq!(
+            before.start(&args)?.run(&mut original, 100)?,
+            after.start(&args)?.run(&mut sunk, 100)?
+        );
+        assert_eq!(original.trace, sunk.trace);
+        assert_eq!(original.ram.regs, sunk.ram.regs);
+    }
+    Ok(())
+}
+
+#[test]
+fn hot_result_and_live_trap_edge_argument_keep_their_producers() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @pinned(%cold: bv1, %take: bv1, %x: bv8, %y: bv8, %in: bv1) -> bv1 {
+        entry:
+            %sum: bv8, %carry: bv1, %overflow: bv1 = adc %x, %y, %in
+            %edge: bv8 = add %x, 1:bv8
+            br_if %cold, fork, hot
+        fork:
+            br_if %take, trapped(%edge), trapped(%x)
+        trapped(%phi: bv8):
+            write_reg[0, bv8] %sum
+            write_reg[1, bv8] %phi
+            trap_exit[8]
+        hot:
+            ret %carry
+    }",
+    )?;
+    assert_eq!(before, after);
+    Ok(())
+}
+
+#[test]
+fn separate_traps_can_sink_consumers_but_not_their_shared_producer() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @split(%flip: bv1, %x: bv8, %y: bv8) -> () {
+        entry:
+            %r: bv8, %carry: bv1, %overflow: bv1 = adc %x, %y, 0:bv1
+            %word: bv8 = xor %r, %x
+            %flag: bv1 = xor %carry, %flip
+            br_if %flip, left, right
+        left:
+            write_reg[0, bv8] %word
+            trap_exit[1]
+        right:
+            write_reg[1, bv1] %flag
+            trap_exit[2]
+    }",
+    )?;
+    assert_eq!(after.blocks[0].insts, before.blocks[0].insts[..1]);
+    for block in [1, 2] {
+        let insts = &after.blocks[block].insts;
+        assert_eq!(insts[0], before.blocks[0].insts[block]);
+        assert_eq!(insts[1..], before.blocks[block].insts);
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_user_does_not_sink_non_total_fp() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @fp(%cold: bv1, %mode: bv3, %x: bv32) -> bv32 {
+        entry:
+            write_reg[3, bv32] 7:bv32
+            %r: bv32, %flags: bv5 = ffma[f32, ieee] %x, 0:bv32, 0:bv32, %mode
+            %word: bv32 = xor %r, %x
+            write_reg[3, bv32] 9:bv32
+            br_if %cold, fail, done
+        fail:
+            write_reg[4, bv32] %word
+            trap_exit[11]
+        done:
+            ret %x
+    }",
+    )?;
+    let entry = &before.blocks[0].insts;
+    assert!(
+        after.blocks[0]
+            .insts
+            .iter()
+            .eq(entry[..2].iter().chain(&entry[3..]))
+    );
+    assert_eq!(after.blocks[1].insts[0], entry[2]);
+    for f in [&before, &after] {
+        let code = Executable::new(f)?;
+        for cold in [0, 1] {
+            let x = bits(Width::B32, 0x3f80_0000);
+            for mode in [0, 7] {
+                let args = [bits(Width::B1, cold), bits(Width::B3, mode), x.clone()];
+                let mut ram = Ram::default();
+                let exit = code.start(&args)?.run(&mut ram, 100);
+                if mode == 7 {
+                    assert!(exit.is_err());
+                    assert_eq!(ram.regs[&RegId(3)], bits(Width::B32, 7));
+                } else {
+                    assert_eq!(
+                        exit?,
+                        if cold == 0 {
+                            Exit::Return(vec![x.clone()])
+                        } else {
+                            Exit::Trap(TrapReason::Arch(11))
+                        }
+                    );
+                    assert_eq!(ram.regs[&RegId(3)], bits(Width::B32, 9));
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["z3-solver==4.15.3.0"]
 # ///
-"""Prove lifted GBA L0/L1 equivalence with `uv run tools/verify_equiv.py`."""
+"""Check IR translation equivalence with `uv run tools/verify_equiv.py`."""
 
 import re
 import subprocess
@@ -29,6 +29,8 @@ EXPECTED = {
     "mem-missing-fault-snapshot": sat,
     "call-suspension": unsat,
     "call-clobber": sat,
+    "trap-sink": unsat,
+    "trap-sink-ignored-hot-use": sat,
 }
 
 

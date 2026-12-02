@@ -12,7 +12,7 @@ use std::{
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB};
-use arch_x86::{LONG, X86};
+use arch_x86::{LONG, X86, assume_canonical_memory_and_control_targets};
 use ir_core::{
     ast::{Function, Inst, Op, Operand, Term, TrapReason, ValueId},
     provenance::Address,
@@ -89,10 +89,12 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut elf = None;
     let mut dump = false;
+    let mut canonical_addresses = false;
     let mut requested = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--dump") => dump = true,
+            Some("--assume-canonical-addresses") => canonical_addresses = true,
             Some("--elf") if elf.is_none() => {
                 elf = Some(PathBuf::from(args.next().ok_or("--elf requires a path")?));
             }
@@ -107,10 +109,11 @@ fn main() -> Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: rewrite_corpus [--elf PATH] [--case NAME]... [--dump]\n\
+                    "Usage: rewrite_corpus [--elf PATH] [--case NAME]... [--dump] [--assume-canonical-addresses]\n\
                      Fixtures: {}\nEmerald symbols: {}\nDefault ELF: {DEFAULT_ELF}\n\
                      Without --case, run all cases (skip Emerald only if the default ELF is absent).\n\
                      --dump prints optimized mnemonic IR.\n\
+                     --assume-canonical-addresses specializes x86 L1 for canonical memory spans AND control targets.\n\
                      IR instruction counts exclude terminators. Depth counts pure non-constant\n\
                      operations along the longest SSA def-use chain; literals, function and\n\
                      block parameters, and effectful definitions are depth-zero leaves.",
@@ -132,7 +135,28 @@ fn main() -> Result<()> {
         let pc = 0x0800_0000;
         let mut units = Windows::new();
         lift_region(&mut units, mode, pc, &bytes)?;
-        measure(name, mode, pc, &units, bytes.len(), bytes.len(), dump)?;
+        let view = if canonical_addresses && mode == Mode::X86 {
+            let mut view = Windows::new();
+            lift_region_as(
+                &mut view,
+                mode,
+                pc,
+                &bytes,
+                &assume_canonical_memory_and_control_targets(),
+            )?;
+            Some(view)
+        } else {
+            None
+        };
+        measure(
+            name,
+            mode,
+            pc,
+            &units,
+            view.as_ref(),
+            (bytes.len(), bytes.len()),
+            dump,
+        )?;
     }
     let names: Vec<_> = EMERALD.into_iter().filter(|&name| selected(name)).collect();
     if !names.is_empty() {
@@ -233,7 +257,7 @@ fn measure_emerald(image: &[u8], names: &[&str], dump: bool) -> Result<()> {
             start = boundary;
             region_mode = next;
         }
-        measure(name, mode, pc, &units, bytes.len(), code_len, dump)?;
+        measure(name, mode, pc, &units, None, (bytes.len(), code_len), dump)?;
     }
     Ok(())
 }
@@ -243,6 +267,16 @@ fn lift_region(units: &mut Windows, mode: Mode, start: u64, bytes: &[u8]) -> Res
         Mode::Arm | Mode::Thumb => &Gba,
         Mode::X86 => &X86,
     };
+    lift_region_as(units, mode, start, bytes, lifter)
+}
+
+fn lift_region_as(
+    units: &mut Windows,
+    mode: Mode,
+    start: u64,
+    bytes: &[u8],
+    lifter: &dyn Lifter,
+) -> Result<()> {
     let mut offset = 0;
     while offset < bytes.len() {
         let address = mode.address(start + offset as u64);
@@ -262,15 +296,7 @@ fn lift_region(units: &mut Windows, mode: Mode, start: u64, bytes: &[u8]) -> Res
     Ok(())
 }
 
-fn measure(
-    name: &str,
-    mode: Mode,
-    pc: u64,
-    units: &Windows,
-    extent: usize,
-    code: usize,
-    dump: bool,
-) -> Result<()> {
+fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Function> {
     let (mut l0, origins) = cfg::link_with_origins(mode.address(pc), units)?;
     l0.name = name.to_owned();
     for (block, address) in l0.blocks.iter().zip(&origins) {
@@ -297,7 +323,25 @@ fn measure(
             .into());
         }
     }
-    let mut l1 = canonicalize(&l0)?;
+    Ok(l0)
+}
+
+fn measure(
+    name: &str,
+    mode: Mode,
+    pc: u64,
+    units: &Windows,
+    canonical_view: Option<&Windows>,
+    (extent, code): (usize, usize),
+    dump: bool,
+) -> Result<()> {
+    let l0 = link_complete(name, mode, pc, units)?;
+    let mut l1 = if let Some(view) = canonical_view {
+        println!("  x86 L1 assumption: canonical memory spans and control targets");
+        canonicalize(&link_complete(name, mode, pc, view)?)?
+    } else {
+        canonicalize(&l0)?
+    };
     let before = metrics(&l0);
     let canonical = metrics(&l1);
     let stats = saturate_profiled(&mut l1)?;
@@ -305,10 +349,10 @@ fn measure(
     verify(&l1)?;
     let optimized = metrics(&l1);
     println!(
-        "{name}: {} {pc:#010x}, {extent} bytes ({code} code), {}/{} linked windows",
+        "{name}: {} {pc:#010x}, {extent} bytes ({code} code), {} linked windows, {} optimized blocks",
         mode.name(),
-        linked.len(),
-        units.len()
+        units.len(),
+        l1.blocks.len()
     );
     println!(
         "  IR instructions: {} -> {} -> {}; max pure DAG depth: {} -> {} -> {}",
@@ -380,8 +424,8 @@ mod tests {
                 Mode::Thumb,
                 pc,
                 &units,
-                code.len(),
-                code.len(),
+                None,
+                (code.len(), code.len()),
                 false
             )
             .is_err()
