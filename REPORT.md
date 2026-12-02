@@ -43,8 +43,10 @@ The public borrowed `Event` remains an enum (variant imports work); `trace::Requ
 ```sh
 cargo run --quiet -p ir-lean --example export < function.ir > Function.lean
 cargo run --quiet -p ir-lean --example export -- --rules > Rewrites.lean
-cargo test --locked -p ir-lean -- --ignored   # opt-in: elan + Lean 4.35.0
+cargo test --locked -p ir-lean -- --ignored   # opt-in: Lean 4
 ```
+
+The tests run `lean` from `PATH`. With elan, `crates/ir-lean/lean-toolchain` selects the default; set `ELAN_TOOLCHAIN` to override it. Set `LEAN_BIN` to use a specific Lean executable directly, without requiring elan.
 
 ## Reproduction
 

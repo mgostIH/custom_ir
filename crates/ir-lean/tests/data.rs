@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
+use common::check;
 use ir_core::ast::{Bits, Block, Function, Operand, Term, Width};
 use ir_core::text::parse;
 use ir_core::verify::verify;
@@ -33,32 +36,8 @@ fn rejects_unverified_ast_with_the_verifier_diagnostic() {
 }
 
 #[test]
-#[ignore = "requires elan with leanprover/lean4:v4.35.0"]
+#[ignore = "requires Lean 4"]
 fn lean_checks_emitted_data() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    fn check(source: &str, assertions: &str) {
-        let mut lean = Command::new("elan")
-            .args(["run", "leanprover/lean4:v4.35.0", "lean", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = lean.stdin.take().unwrap();
-        input.write_all(source.as_bytes()).unwrap();
-        input.write_all(assertions.as_bytes()).unwrap();
-        drop(input);
-        let output = lean.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "Lean rejected the export:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     check(
         &representative(),
         r#"

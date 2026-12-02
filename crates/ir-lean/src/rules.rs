@@ -186,8 +186,9 @@ fn export(source: &str) -> Result<String, String> {
     let mut root = false;
     let mut pending = None;
     let mut names = Vec::new();
-    let mut out =
-        String::from("import Lean\n\nnamespace IRRewrite\n\nset_option autoImplicit false\n");
+    let mut out = String::from(
+        "import Init.Data.BitVec.Basic\n\nnamespace IRRewrite\n\nset_option autoImplicit false\n",
+    );
     while let Some(token) = reader.token() {
         match token {
             Token::Label(name)
