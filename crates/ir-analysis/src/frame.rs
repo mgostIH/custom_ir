@@ -12,11 +12,32 @@ use ir_core::{
 mod webs;
 pub use webs::ScopedSlot;
 
+/// Memory and call assumptions used to recover stack def-use webs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FrameContract {
+    /// Assume an ABI-conforming, downward-growing stack and ordinary byte-addressed RAM.
+    /// Unrelated ordinary stores do not alias unescaped local bytes below entry SP.
+    /// ABI calls preserve only the part still allocated at the call. Only ABI argument
+    /// registers and the explicit call target/context can expose additional addresses.
+    ///
+    /// Callers selecting this contract must know that the candidate local bytes are not
+    /// also used for unmodeled outgoing stack arguments, register home areas, or other
+    /// callee-addressable storage. `Abi` does not describe those extents. Bytes below the
+    /// current allocation, including a leaf red zone at a call, are never protected this way.
+    #[default]
+    AbiPrivateLocals,
+    /// Do not assume frame isolation: a call or unclassified store may alias any slot.
+    StrictFlatMemory,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Frame {
     pub slots: BTreeMap<(i64, Width), Slot>,
     /// Def-use webs for slots that can be tracked without ambiguous aliases.
     pub scoped: Vec<ScopedSlot>,
+    pub(crate) contract: FrameContract,
+    /// Unclassified ordinary stores proved disjoint from all non-escaping slots.
+    pub(crate) disjoint_writes: Vec<Site>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -201,6 +222,9 @@ fn binary(
         (Binary::And, Stack(offset), Const(bits)) | (Binary::And, Const(bits), Stack(offset)) => {
             let cleared = !bits & mask;
             // These bits of (entry SP + offset) are known from alignment alone.
+            if bits & !(entry_alignment - 1) == 0 {
+                return Some(constant(offset as u64 & bits));
+            }
             if cleared & !(entry_alignment - 1) != 0 {
                 return None;
             }
@@ -210,10 +234,6 @@ fn binary(
     })
 }
 
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "unrecognized expressions lose the affine stack fact"
-)]
 fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
     use Fact::{Const, Stack};
     let width = inst.results.first()?.width;
@@ -252,13 +272,27 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
             };
             Some(Const(folded & (u64::MAX >> (64 - width.bits()))))
         }
-        Op::Extract { lo: 0, .. } | Op::Trunc(_) | Op::ZExt(_) | Op::SExt(_)
-            if width == abi.pointer_width =>
-        {
+        Op::Extract { lo: 0, .. } | Op::Trunc(_) | Op::ZExt(_) | Op::SExt(_) => {
             // A Stack fact already has pointer width, so only identity casts preserve it.
-            arg(0).filter(|fact| matches!(fact, Stack(_)))
+            arg(0).filter(|fact| width == abi.pointer_width && matches!(fact, Stack(_)))
         }
-        _ => None,
+        Op::Unary(_)
+        | Op::Binary(_)
+        | Op::Select
+        | Op::Extract { .. }
+        | Op::Concat
+        | Op::LaneMap { .. }
+        | Op::ByteSelect
+        | Op::Fp(_)
+        | Op::ReadReg(..)
+        | Op::WriteReg(..)
+        | Op::ReadMem(_)
+        | Op::WriteMem(_)
+        | Op::ReadInput(..)
+        | Op::Trap(_)
+        | Op::Barrier(_)
+        | Op::DeviceRead(..)
+        | Op::DeviceWrite(..) => None,
     }
 }
 
@@ -367,51 +401,76 @@ fn mark_overlaps(slots: &mut BTreeMap<(i64, Width), Slot>, pointer_width: Width)
     }
 }
 
-fn exposes_stack(body: &Block, values: &Values, input: &Inputs, abi: &Abi<'_>) -> bool {
-    let exposes = |arg: &Operand| operand(values, arg).stack_derived();
-    let result_exposes = || {
-        // Host clobbers are already accounted for when classifying instructions.
-        abi.results.iter().any(|reg| {
-            body.insts
-                .iter()
-                .rev()
-                .find_map(|inst| {
-                    if let Op::WriteReg(written, _) = inst.op
-                        && written == *reg
-                    {
-                        Some(exposes(&inst.args[0]))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| input.regs.get(reg).is_some_and(|fact| fact.stack_derived()))
-        })
-    };
-    match &body.term {
-        // A call can inspect the register bank and address memory relative to its own SP.
-        // Without a callee effect summary, even the absence of an explicit stack argument
-        // does not prove that the caller's slots are private across the continuation.
-        Term::Call { .. } => true,
-        Term::Return(args) => args.iter().any(exposes) || result_exposes(),
-        // Machine returns are represented by indirect jumps and expose ABI result registers.
-        Term::IndirectJump { context, target } => {
-            exposes(context) || exposes(target) || result_exposes()
-        }
-        Term::BranchIf { cond, .. } => abi.pointer_width == Width::B1 && exposes(cond),
-        Term::Jump(_) | Term::TrapExit(_) => false,
+fn stack_offset(regs: &Registers, abi: &Abi<'_>) -> Option<i64> {
+    if let Some(&Fact::Stack(offset)) = regs.get(&abi.stack_pointer) {
+        Some(offset)
+    } else {
+        None
     }
 }
 
-/// Recover accesses whose address is a single constant displacement from entry SP on all paths.
-/// Calls preserve callee-saved registers and apply the ABI's return adjustment to SP
-/// at the continuation. Clobbering host effects may change any register.
-/// Escaping and potentially aliased slots retain their coarse reads and writes but have no webs.
-pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
-    verify(f)?;
-    recover_verified(f, abi)
+fn call_stack_floor(regs: &Registers, abi: &Abi<'_>) -> Option<i64> {
+    // At a machine call, SP may already include a pushed return address. Those bytes are
+    // not caller locals. Reject a wrapping adjustment rather than treating it as allocation.
+    let caller_sp =
+        stack_offset(regs, abi)?.checked_add(i64::from(abi.call_return_stack_adjust))?;
+    let max = i64::MAX >> (64 - abi.pointer_width.bits());
+    (caller_sp <= max).then_some(caller_sp)
 }
 
-pub(crate) fn recover_verified(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
+#[derive(Default)]
+struct Exposure {
+    all: bool,
+    // Intersect the private ranges across aliasing events. An unclassified ordinary
+    // store can hit incoming bytes; a call can additionally hit bytes below its floor.
+    floor: Option<i64>,
+}
+
+impl Exposure {
+    fn alias_unowned(&mut self, contract: FrameContract, floor: Option<i64>) {
+        if contract == FrameContract::AbiPrivateLocals
+            && let Some(floor) = floor
+        {
+            self.floor = Some(self.floor.map_or(floor, |old| old.max(floor)));
+        } else {
+            self.all = true;
+        }
+    }
+
+    fn aliases(&self, slot: &Slot) -> bool {
+        self.all
+            || self.floor.is_some_and(|floor| {
+                slot.offset < floor || slot.offset > -i64::from(slot.width.bits() / 8)
+            })
+    }
+}
+
+/// Recover accesses whose address is a single constant displacement from entry SP on all paths,
+/// using [`FrameContract::AbiPrivateLocals`].
+pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
+    recover_with_contract(f, abi, FrameContract::default())
+}
+
+/// Recover stack slots under a selected frame-isolation contract.
+///
+/// Affine address recovery treats calls as preserving callee-saved registers and applying the
+/// ABI's return adjustment to SP at the continuation. Clobbering host effects may change any
+/// register. Escaping and potentially aliased slots retain coarse reads and writes but have no
+/// def-use webs.
+pub fn recover_with_contract(
+    f: &Function,
+    abi: &Abi<'_>,
+    contract: FrameContract,
+) -> Result<Frame, String> {
+    verify(f)?;
+    recover_verified(f, abi, contract)
+}
+
+pub(crate) fn recover_verified(
+    f: &Function,
+    abi: &Abi<'_>,
+    contract: FrameContract,
+) -> Result<Frame, String> {
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());
     }
@@ -528,40 +587,59 @@ pub(crate) fn recover_verified(f: &Function, abi: &Abi<'_>) -> Result<Frame, Str
     }
 
     // Emit only fixed-point facts, not provisional offsets seen on the first pass through a loop.
-    let mut frame = Frame::default();
-    let mut escaping = false;
+    let mut frame = Frame {
+        contract,
+        ..Frame::default()
+    };
+    let mut exposure = Exposure::default();
+    let publishes = |arg: &Operand| operand(&values, arg).stack_derived();
+    let registers_publish = |regs: &Registers, interface: &[RegId]| {
+        interface
+            .iter()
+            .any(|reg| regs.get(reg).is_some_and(|fact| fact.stack_derived()))
+    };
     for (block, (body, input)) in f.blocks.iter().zip(&inputs).enumerate() {
         let Some(input) = input else { continue };
+        regs.clear();
+        regs.extend(input.regs.iter().map(|(&id, &fact)| (id, fact)));
         for (index, inst) in body.insts.iter().enumerate() {
+            let site = Site::Inst(BlockId(block as u32), index);
             let (access, write) = if let Op::ReadMem(a) = inst.op {
                 (a, false)
             } else if let Op::WriteMem(a) = inst.op {
                 (a, true)
             } else {
-                // Losing the affine form in an expression exposes an unknown portion
-                // of the frame, as does an opaque host effect.
-                escaping = escaping
-                    || MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
-                    || inst.op.is_pure()
-                        && inst
-                            .results
-                            .first()
-                            .is_some_and(|b| values[&b.id].fact == Fact::StackUnknown)
-                    || inst.op == Op::Select
-                        && abi.pointer_width == Width::B1
-                        && operand(&values, &inst.args[0]).stack_derived();
+                if let Op::WriteReg(reg, width) = inst.op {
+                    write_reg(&mut regs, reg, width, operand(&values, &inst.args[0]), abi);
+                } else if MemoryContract::Normal.register_effect(&inst.op)
+                    == RegisterEffect::Clobber
+                {
+                    exposure.all = true;
+                    regs.clear();
+                } else if inst.op.is_pure() {
+                    exposure.all |= inst
+                        .results
+                        .first()
+                        .is_some_and(|b| values[&b.id].fact == Fact::StackUnknown)
+                        || inst.op == Op::Select
+                            && abi.pointer_width == Width::B1
+                            && publishes(&inst.args[0]);
+                }
                 continue;
             };
             let address = operand(&values, &inst.args[0]);
-            // A lost stack address can access any slot. Unknown ordinary reads cannot kill
-            // reaching stores, but an ordinary write not proven stack-relative has no
-            // frame-disjointness guarantee. Storing an address also exposes the frame.
-            escaping = escaping
-                || address == Fact::StackUnknown
-                || write
-                    && (!matches!(address, Fact::Stack(_))
-                        || operand(&values, &inst.args[1]).stack_derived());
+            // There are no recovered object bounds, so a published or unbounded stack
+            // address may alias anything. Non-stack reads do not kill reaching stores.
+            exposure.all |= address == Fact::StackUnknown || write && publishes(&inst.args[1]);
             let Fact::Stack(offset) = address else {
+                if write && !exposure.all {
+                    // L1 can defer the architectural SP write across ordinary stores.
+                    // Only calls expose the allocation boundary to another stack user.
+                    exposure.alias_unowned(contract, Some(i64::MIN));
+                    if !exposure.all {
+                        frame.disjoint_writes.push(site);
+                    }
+                }
                 continue;
             };
             let width = access.width;
@@ -582,17 +660,37 @@ pub(crate) fn recover_verified(f: &Function, abi: &Abi<'_>) -> Result<Frame, Str
             } else {
                 &mut slot.reads
             };
-            sites.push(Site::Inst(BlockId(block as u32), index));
+            sites.push(site);
         }
-        escaping = escaping || exposes_stack(body, &values, input, abi);
+        match &body.term {
+            Term::Call {
+                context, target, ..
+            } => {
+                exposure.all |=
+                    publishes(context) || publishes(target) || registers_publish(&regs, abi.args);
+                exposure.alias_unowned(contract, call_stack_floor(&regs, abi));
+            }
+            Term::Return(args) => {
+                exposure.all |= args.iter().any(publishes) || registers_publish(&regs, abi.results);
+            }
+            // Machine returns are represented by indirect jumps and expose ABI result registers.
+            Term::IndirectJump { context, target } => {
+                exposure.all |= publishes(context)
+                    || publishes(target)
+                    || registers_publish(&regs, abi.results);
+            }
+            Term::BranchIf { cond, .. } => {
+                exposure.all |= abi.pointer_width == Width::B1 && publishes(cond);
+            }
+            Term::Jump(_) | Term::TrapExit(_) => (),
+        }
     }
-    if escaping {
-        // No stack object bounds are known: a published pointer permits addressing
-        // other parts of the frame, not just the byte at its recovered offset.
-        for slot in frame.slots.values_mut() {
+    for slot in frame.slots.values_mut() {
+        if exposure.aliases(slot) {
             slot.lifetime = SlotLifetime::Escaping;
         }
-    } else {
+    }
+    if !exposure.all {
         mark_overlaps(&mut frame.slots, abi.pointer_width);
     }
     frame.scoped = webs::split(f, &frame.slots)?;

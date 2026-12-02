@@ -75,7 +75,13 @@ pub fn analyze_bounded(
     abi: &Abi<'_>,
     max_nodes: usize,
 ) -> Result<Analysis, String> {
-    module::analyze(functions, abi, max_nodes, &BTreeMap::new())
+    analyze_with_options(
+        functions,
+        abi,
+        max_nodes,
+        &BTreeMap::new(),
+        frame::FrameContract::default(),
+    )
 }
 
 /// Resolve evidence to guest addresses only when the caller provides provenance for
@@ -85,5 +91,22 @@ pub fn analyze_with_provenance(
     abi: &Abi<'_>,
     provenance: &BTreeMap<Address, Provenance>,
 ) -> Result<Analysis, String> {
-    module::analyze(functions, abi, 100_000, provenance)
+    analyze_with_options(
+        functions,
+        abi,
+        100_000,
+        provenance,
+        frame::FrameContract::default(),
+    )
+}
+
+/// Configure the stack-isolation assumption independently of provenance and graph budget.
+pub fn analyze_with_options(
+    functions: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    max_nodes: usize,
+    provenance: &BTreeMap<Address, Provenance>,
+    frame_contract: frame::FrameContract,
+) -> Result<Analysis, String> {
+    module::analyze(functions, abi, max_nodes, provenance, frame_contract)
 }

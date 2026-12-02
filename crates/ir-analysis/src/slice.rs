@@ -7,8 +7,9 @@
 //! traces are outside this contract.
 //! Architectural register accesses are independent cells under either policy. An ordinary
 //! memory or input callback may not observe or change those cells on success. Explicit opaque
-//! effects (including calls) may observe and replace registers, memory, and other host state.
-use crate::frame::{Frame, SlotLifetime};
+//! effects may observe and replace registers, memory, and other host state, subject to the
+//! optional private-slot guarantee in [`MemoryPolicy::PlainRam`].
+use crate::frame::{Frame, FrameContract, SlotLifetime};
 use ir_core::{
     ast::{BlockId, Function, Op, Operand, RegId, Term, ValueId},
     memory::{MemoryContract, RegisterEffect},
@@ -36,7 +37,11 @@ pub enum MemoryPolicy<'a> {
     /// it. Explicit opaque events can interact with both states, including modifying RAM.
     PlainRam {
         /// Frame metadata for this exact function and entry ABI enables strong updates
-        /// for proven disjoint stack slots. Without it, stores are weak updates.
+        /// for proven disjoint stack slots. Supplying an ABI-private frame adopts its
+        /// [`FrameContract::AbiPrivateLocals`] assumptions: conforming calls and unrelated
+        /// stores do not clobber proved private slots. Do not supply it for arbitrary
+        /// call handlers or flat-memory aliasing. Other opaque effects remain conservative.
+        /// Without frame metadata, stores are weak updates.
         frame: Option<&'a Frame>,
     },
 }
@@ -114,6 +119,7 @@ struct BlockNodes {
     term: NodeId,
     control: NodeId,
     branch: bool,
+    call: bool,
 }
 
 /// An immutable graph reusable for both directions. Forward traversal follows exactly the
@@ -412,10 +418,11 @@ struct Definition {
 struct Builder {
     graph: SliceGraph,
     budget: Budget,
-    // Sorted local definitions and one universal clobber list per block. The latter
-    // supplies all tracked and untracked cells without inserting a write for each.
+    // Sorted local definitions and universal instruction clobbers per block. A call
+    // terminator is also a clobber, except on cells proved private across ABI calls.
     writes: HashMap<(usize, Cell), Vec<Definition>>,
     clobbers: Vec<Vec<Definition>>,
+    private_slots: bool,
     // Build entry-state phis lazily, once per demanded (block, cell), not once per
     // reaching definition. Cyclic CFGs become cyclic graph edges, with no path expansion.
     entries: HashMap<(usize, Cell), NodeId>,
@@ -435,11 +442,12 @@ impl Builder {
         let cfg = Cfg::new(f, &mut budget)?;
         let (postdom, reaches_exit) = cfg.postdom(f, &mut budget)?;
         let generic = matches!(policy, MemoryPolicy::Generic);
-        let (slots, host_cells): (_, &[Cell]) = match policy {
-            MemoryPolicy::Generic => (HashMap::new(), &[Cell::Bus]),
+        let (slots, host_cells, private_slots): (_, &[Cell], _) = match policy {
+            MemoryPolicy::Generic => (HashMap::new(), &[Cell::Bus], false),
             MemoryPolicy::PlainRam { frame } => (
                 exact_slots(f, frame, &mut budget)?,
                 &[Cell::Memory, Cell::Host],
+                frame.is_some_and(|frame| frame.contract == FrameContract::AbiPrivateLocals),
             ),
         };
         let mut b = Self {
@@ -452,6 +460,7 @@ impl Builder {
             budget,
             writes: HashMap::new(),
             clobbers: vec![Vec::new(); f.blocks.len()],
+            private_slots,
             entries: HashMap::new(),
             inputs: HashMap::new(),
             pending: Vec::new(),
@@ -489,6 +498,7 @@ impl Builder {
                 term,
                 control,
                 branch: matches!(body.term, Term::BranchIf { .. }),
+                call,
             });
         }
         for param in &f.params {
@@ -537,12 +547,6 @@ impl Builder {
                 }
             }
             b.edge(term, control)?;
-            if matches!(body.term, Term::Call { .. }) {
-                b.clobbers[block].push(Definition {
-                    point: body.insts.len(),
-                    node: term,
-                });
-            }
         }
         for (block, body) in f.blocks.iter().enumerate() {
             let BlockNodes { first, term, .. } = b.graph.blocks[block];
@@ -601,7 +605,7 @@ impl Builder {
                 }
                 Term::Jump(_) | Term::TrapExit(_) => (),
             }
-            let selector = b.selector(f, block);
+            let selector = b.selector(block);
             for edge in body.term.edges() {
                 let dest = edge.block.0 as usize;
                 if !reaches_exit[dest] {
@@ -633,7 +637,7 @@ impl Builder {
                 let def = b.reaching(pred, usize::MAX, cell)?;
                 b.edge(entry, def)?;
                 if join {
-                    b.edge(entry, b.selector(f, pred))?;
+                    b.edge(entry, b.selector(pred))?;
                 }
             }
         }
@@ -675,10 +679,10 @@ impl Builder {
         Ok(())
     }
 
-    fn selector(&self, f: &Function, block: usize) -> NodeId {
+    fn selector(&self, block: usize) -> NodeId {
         let nodes = &self.graph.blocks[block];
         // On normal return the single continuation is not selected by the call's data.
-        if matches!(f.blocks[block].term, Term::Call { .. }) {
+        if nodes.call {
             nodes.control
         } else {
             nodes.term
@@ -722,6 +726,13 @@ impl Builder {
                     + other.len().checked_ilog2().unwrap_or(0) as usize
             },
         )?;
+        let nodes = &self.graph.blocks[block];
+        if point == usize::MAX
+            && nodes.call
+            && !(self.private_slots && matches!(cell, Cell::Slot(_)))
+        {
+            return Ok(nodes.term);
+        }
         if let Some(def) = latest(local)
             .into_iter()
             .chain(latest(other))
@@ -809,8 +820,11 @@ fn exact_slots(
             );
         }
     }
+    budget.spend(frame.disjoint_writes.len())?;
+    stores.extend(frame.disjoint_writes.iter().copied());
     // Frame recovery can prune a constant branch, while this graph follows both CFG arms.
-    // An unclassified store on any such path must not be dropped from an exact load's slice.
+    // Keep an exact cell only if every store is accounted for, including any store we
+    // cannot classify as a stack access but that the frame contract proves disjoint.
     if !exact.is_empty() {
         for (block, body) in f.blocks.iter().enumerate() {
             budget.spend(1usize.saturating_add(body.insts.len()))?;

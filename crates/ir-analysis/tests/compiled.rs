@@ -5,7 +5,7 @@ use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use arch_x86::{LONG, SYSV, X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
     Analysis, analyze,
-    frame::{SlotKind, recover},
+    frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract},
     model::{AccessKind, Field, Inferred, Tag},
     view::link_calls,
 };
@@ -190,6 +190,76 @@ fn arm_recovers_compiled_list_and_spill() -> Result<(), String> {
 #[test]
 fn thumb_recovers_compiled_list_and_spill() -> Result<(), String> {
     recovered_list_and_spill(THUMB, include_str!("fixtures/recover-thumb.hex"))
+}
+
+#[test]
+fn compiled_thumb_nonleaf_reuses_private_spill_around_struct_mutations() -> Result<(), String> {
+    // arm-none-eabi-gcc -O2 -mcpu=arm7tdmi -mthumb:
+    // mutate(object) increments object->state. reuse(object, value) spills object->pointer
+    // to a volatile union, writes object->state, calls mutate, loads a byte via the spill,
+    // then reuses that slot for value. The union address is never passed to mutate.
+    let (callee, units) = lift_fixture(
+        Gba,
+        THUMB,
+        "03 68 07 33 03 60 70 47 10 b5 43 68 82 b0 01 93
+         04 23 0c 00 03 60 ff f7 f3 ff 01 9b 01 94 01 98
+         1b 79 c0 0f c0 18 02 b0 10 bc 02 bc 08 47",
+    )?;
+    let caller = Address {
+        pc: callee.pc + 8,
+        ..callee
+    };
+    let functions = BTreeMap::from([
+        (callee, link_calls(callee, units.clone(), &AAPCS)?),
+        (caller, link_calls(caller, units, &AAPCS)?),
+    ]);
+    let analysis = analyze(&functions, &AAPCS)?;
+    assert!(
+        analysis
+            .calls
+            .values()
+            .any(|call| call.target == Some(callee))
+    );
+    let frame = &analysis.frames[&caller];
+    let slot = &frame.slots[&(-12, Width::B32)];
+    assert_eq!(
+        slot.lifetime,
+        SlotLifetime::NonEscaping,
+        "{}",
+        functions[&caller]
+    );
+    assert_eq!(slot.writes.len(), 2);
+    assert_eq!(slot.reads.len(), 2);
+    let mut webs = frame
+        .scoped
+        .iter()
+        .filter(|web| web.offset == slot.offset && web.width == slot.width);
+    let (Some(pointer), Some(integer), None) = (webs.next(), webs.next(), webs.next()) else {
+        panic!(
+            "volatile union should have two disjoint webs: {:?}",
+            frame.scoped
+        );
+    };
+    for (index, web) in [pointer, integer].into_iter().enumerate() {
+        assert_eq!(web.writes, [slot.writes[index]]);
+        assert_eq!(web.reads, [slot.reads[index]]);
+    }
+    let ty = |web| &analysis.types[analysis.scoped_nodes[&(caller, web)].0];
+    assert_eq!(
+        loaded_field_types(&analysis.types, ty(pointer.web_id), 4, Width::B8).count(),
+        1
+    );
+    assert!(ty(pointer.web_id).tags.contains(&Tag::Pointer));
+    assert!(!ty(integer.web_id).tags.contains(&Tag::Pointer));
+    let strict =
+        recover_with_contract(&functions[&caller], &AAPCS, FrameContract::StrictFlatMemory)?;
+    assert_eq!(
+        strict.slots[&(-12, Width::B32)].lifetime,
+        SlotLifetime::Escaping
+    );
+    assert_eq!(strict.slots[&(-12, Width::B32)].writes, slot.writes);
+    assert!(strict.scoped.is_empty());
+    Ok(())
 }
 
 fn memory_sites(f: &Function) -> impl Iterator<Item = (Site, &Inst)> {

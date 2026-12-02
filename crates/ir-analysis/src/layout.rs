@@ -10,6 +10,8 @@ use std::{
     ops::Range,
 };
 
+mod interior;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ShapeId(pub usize);
 
@@ -17,6 +19,13 @@ impl fmt::Display for ShapeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Shape#{}", self.0)
     }
+}
+
+/// A pointer into an existing shape, at a signed byte displacement from its root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InteriorView {
+    pub root: ShapeId,
+    pub offset: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -139,6 +148,7 @@ pub struct Local<'a> {
 pub struct Layout<'a> {
     scalars: Vec<Scalar<'a>>,
     node_shapes: Vec<Option<ShapeId>>,
+    node_views: Vec<Option<InteriorView>>,
     shapes: Vec<Shape>,
     regions: Vec<Region>,
     locals: BTreeMap<Address, Vec<Local<'a>>>,
@@ -324,6 +334,9 @@ impl<'a> Layout<'a> {
                 }
             }
         }
+        // Field widths can describe a payload sketch, but they do not prove
+        // the arithmetic width of an address from which it was loaded.
+        let mut projections = interior::candidates(analysis, &scalars, check)?;
 
         // Instantiated summaries retain their field widths, but not definition widths.
         // Width-known bits can share a structural color without identifying their values.
@@ -343,13 +356,20 @@ impl<'a> Layout<'a> {
             },
         );
         let colors = bisimulation(&edges, keys);
+        for (i, candidate) in projections.iter_mut().enumerate() {
+            if candidate
+                .is_some_and(|view| !interior::accounted_for(view, i, analysis, &edges, &colors))
+            {
+                *candidate = None;
+            }
+        }
         let mut ids = BTreeMap::new();
         let mut node_shapes = vec![None; count];
         let mut shape_fields = Vec::new();
         for (i, &color) in colors
             .iter()
             .enumerate()
-            .filter(|&(i, _)| !edges[i].is_empty())
+            .filter(|&(i, _)| !edges[i].is_empty() && projections[i].is_none())
         {
             let id = *ids.entry(color).or_insert_with(|| {
                 let id = ShapeId(shape_fields.len());
@@ -367,6 +387,30 @@ impl<'a> Layout<'a> {
                     );
                 }
             }
+        }
+        // Allocate standalone shapes only for colors still used by at least one
+        // independent node. Fold each view's observations into its actual root.
+        let mut node_views = Vec::with_capacity(count);
+        for (i, projection) in projections.into_iter().enumerate() {
+            let view = projection.map(|view| {
+                let root = node_shapes[view.root.0].expect("interior root has a shape");
+                let ty = &analysis.types[i];
+                for (&field, payloads) in &ty.fields {
+                    let translated = view.translate(field).expect("accounted-for field");
+                    for &payload in payloads {
+                        shape_fields[root.0].insert(
+                            translated,
+                            payload,
+                            ty.field_origins.get(&(field, payload)),
+                        );
+                    }
+                }
+                InteriorView {
+                    root,
+                    offset: view.offset,
+                }
+            });
+            node_views.push(view);
         }
         let mut shapes: Vec<_> = shape_fields
             .into_iter()
@@ -420,6 +464,7 @@ impl<'a> Layout<'a> {
         Ok(Self {
             scalars,
             node_shapes,
+            node_views,
             shapes,
             regions,
             locals,
@@ -430,8 +475,14 @@ impl<'a> Layout<'a> {
         self.scalars.get(node.0)
     }
 
+    /// The node's standalone shape, if any. See `interior_view` for shifted pointers.
     pub fn shape(&self, node: Node) -> Option<&Shape> {
         self.shape_by_id(self.node_shapes.get(node.0).copied().flatten()?)
+    }
+
+    /// The canonical shape and signed displacement for a proven interior pointer.
+    pub fn interior_view(&self, node: Node) -> Option<InteriorView> {
+        self.node_views.get(node.0).copied().flatten()
     }
 
     pub fn shape_by_id(&self, id: ShapeId) -> Option<&Shape> {
@@ -473,7 +524,15 @@ impl<'a> Layout<'a> {
                 format!("conflict({tags})")
             }
         };
-        if let Some(shape) = self.shape(node) {
+        if let Some(view) = self.interior_view(node) {
+            let sign = if view.offset < 0 { '-' } else { '+' };
+            let _ = write!(
+                text,
+                " -> {} {sign} {:#x}",
+                view.root,
+                view.offset.unsigned_abs()
+            );
+        } else if let Some(shape) = self.shape(node) {
             let _ = write!(text, " -> {}", shape.id);
         }
         if let Some(fact) = scalar.fact {

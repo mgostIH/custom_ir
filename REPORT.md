@@ -154,7 +154,7 @@ n46 (ptr -> Shape#2) +8*%134 (2 accesses): R +0x0 bv32 (s32) index bounds unknow
 +0xffc bv32 R2: u32 at GetSaveValidStatus: 0x8152f24/ctx1, u32 at GetSaveValidStatus: 0x8152fc0/ctx1
 ```
 
-The full validator, unlike the predicate slice, uses the counter in an unsigned comparison. It has nine coarse stack slots; the checksum leaf has two scoped word webs. Selected effect and slice output:
+At `a8fd1e851d` the full validator, unlike the predicate slice, used the counter in an unsigned comparison. It had nine coarse stack slots; the checksum leaf had two scoped word webs. Selected effect and slice output from that baseline:
 
 ```text
 register-relative (1): entry r0+0x0+4*i (index bounds unknown) bv32 @bv32
@@ -172,13 +172,27 @@ WriteReg r6 at GetSaveValidStatus@0x8152ec8/ctx1 (IR b15:19): 151/444 IR ops (14
 n85 (ptr -> Shape#11) +12*%380 (3 accesses): R +0x0 bv16 (bits16) index [0..255] at GetBackgroundEventAtPosition: 0x809d13e/ctx1, R +0x2 bv16 (bits16) index [0..255] at GetBackgroundEventAtPosition: 0x809d144/ctx1, R +0x4 bv8 (bits8) index [0..255] at GetBackgroundEventAtPosition: 0x809d14a/ctx1
 ```
 
-Inspection still finds 16 structural shapes for the save module, not 16 source structs. Some include checksum-loop projections alongside local fields. The validator's stride-8 table index has a loose unsigned bound `[0..4278190335]`; the analysis does **not** prove a safe table size. No RAM contents, field names, or external flash effects were assumed to get a cleaner result.
+The baseline had 16 structural shapes for the save module, not 16 source structs. Some include checksum-loop projections alongside local fields. No RAM contents, field names, or external flash effects were assumed.
 
 Workspace tests at the five milestones: **318, 343, 354, 386, 392 passed**; five optional Lean/Z3 tests ignored each time. Workspace Clippy passed after each milestone. The final example's two ROM-boundary tests also passed when run explicitly. `uv run tools/diff_save.py --real` matched checksum `0xfdff` on 4 KiB, accepted the SAT sector and rejected both one-bit footer corruptions in Unicorn.
 
-**Reading the results.** Type demands propagate toward inputs and productions toward outputs. A plain zero-extension is weak evidence, not proof of unsigned use. Each claim retains up to four original sites. Guest addresses come from mapped sites only; promoted register writes and rewritten arithmetic can legitimately have only an IR location. Stack webs require exact geometry and no ambiguous clobber. Calls conservatively keep caller slots coarse. Slices report may-dependence on a *successful occurrence* of the selected operation, not trace-equivalence or termination. The example uses the generic ordered bus rather than assuming byte RAM.
+**Reading the results.** Type demands propagate toward inputs and productions toward outputs. A plain zero-extension is weak evidence, not proof of unsigned use. Each claim retains up to four original sites. Guest addresses come from mapped sites only; promoted register writes and rewritten arithmetic can legitimately have only an IR location. Slices report may-dependence on a *successful occurrence* of the selected operation, not trace-equivalence or termination.
 
 The bounded value analysis handles bitvectors through 64 bits; wider values are unknown. Array bounds describe the index at a load, **not** an array declaration or a proven number of iterations. The optional SAT resolver lives in the showcase crate, not `ir-analysis`. It enumerates joint context/PC possibilities in a bounded exit-block expression; missing path facts can add possibilities. Oversized projections stay unresolved.
+
+### ABI-private frames, narrowing and interior views
+
+Measured with the `--real` command above, against the same full `GetSaveValidStatus` and callees:
+
+| Metric | `a8fd1e851d` | After polish |
+|---|---:|---:|
+| Validator scoped webs / coarse slots | 0 / 9 | 9 / 0 |
+| Stride-8 sector-table index (inclusive) | 0..4278190335 | 0..4278190335 |
+| Save-module top-level shapes | 16 | 11 |
+
+The index bound is **attainable**, not widening noise. The `ldrh` at `0x08152f02` (also `0x08152f9e`) takes the unvalidated ID from sector `+0xff4`. For an odd effective address and bus halfword `0xffff`, the ARM7 rotates the zero-extended word by 8, yielding `0xff0000ff`. `lsls #3` computes a wrapped byte offset `0xf80007f8`; the following `ldrh` indexes the caller's table. The later comparison to 13 guards the **loop counter**, not the loaded ID. Two budgeted descending passes can recover actual loop guards without manufacturing an ID check.
+
+`AbiPrivateLocals` assumes ABI-conforming calls and no alias from unrelated stores to unescaped local storage. Use `StrictFlatMemory` for arbitrary code/hosts. At validator `b15:19` the generic-bus `r6` slice is still 151/444 operations; under the explicit plain-RAM/private-frame contract it is 145/444. Interior views affect presentation only: translated fields must exist on the unique root, with compatible directions and payloads. Ambiguous roots remain distinct.
 
 ## Phase 7: interfaces and limits
 

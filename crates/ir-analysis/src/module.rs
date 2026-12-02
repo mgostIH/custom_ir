@@ -82,6 +82,7 @@ pub(super) fn analyze(
     abi: &Abi<'_>,
     limit: usize,
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    frame_contract: frame::FrameContract,
 ) -> Result<Analysis, String> {
     for (a, f) in fs {
         verify(f).map_err(|e| format!("{a:?}: {e}"))?;
@@ -145,7 +146,7 @@ pub(super) fn analyze(
         for &i in &members {
             let addr = addresses[i];
             let f = &fs[&addr];
-            let frame = frame::recover_verified(f, abi)?;
+            let frame = frame::recover_verified(f, abi, frame_contract)?;
             let ranges = crate::value::analyze_verified(f)?;
             let (ivs, indexed) = crate::stride::recover_verified(f, &ranges);
             result.inductions.insert(addr, ivs);

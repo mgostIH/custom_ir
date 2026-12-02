@@ -1,7 +1,7 @@
 use arch_common::Abi;
 use arch_gba::AAPCS;
 use arch_x86::SYSV;
-use ir_analysis::frame::{SlotKind, recover};
+use ir_analysis::frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract};
 use ir_core::{
     ast::{BlockId, RegId, Width},
     provenance::Site,
@@ -288,6 +288,156 @@ fn opaque_events_drop_register_facts_but_keep_immutable_addresses() -> Result<()
             [inst(0, 7), inst(0, 10)],
             "{event}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_call_needs_an_allocation_on_every_path_and_does_not_protect_incoming() -> Result<(), String> {
+    for maybe_deallocate in [false, true] {
+        let allocation = if maybe_deallocate {
+            "%entry_sp"
+        } else {
+            "%frame"
+        };
+        let f = parse(&format!(
+            "fn @call(%pick: bv1, %value: bv32) -> (bv32, bv32, bv32) {{
+            entry:
+                %entry_sp: bv32 = read_reg[13, bv32]
+                %frame: bv32 = sub %entry_sp, 16:bv32
+                %red_zone: bv32 = sub %frame, 4:bv32
+                write_reg[13, bv32] %frame
+                write_mem[bv32, le, align=4] %frame, %value
+                write_mem[bv32, le, align=4] %red_zone, %value
+                write_mem[bv32, le, align=4] %entry_sp, %value
+                br_if %pick, alternate, invoke
+            alternate:
+                write_reg[13, bv32] {allocation}
+                jump invoke
+            invoke:
+                call 0:bv32, 0x1000:bv32, resume
+            resume:
+                %local: bv32 = read_mem[bv32, le, align=4] %frame
+                %below: bv32 = read_mem[bv32, le, align=4] %red_zone
+                %incoming: bv32 = read_mem[bv32, le, align=4] %entry_sp
+                ret %local, %below, %incoming
+            }}"
+        ))?;
+        let frame = recover(&f, &AAPCS)?;
+        assert_eq!(
+            frame.slots[&(-16, Width::B32)].lifetime,
+            if maybe_deallocate {
+                SlotLifetime::Escaping
+            } else {
+                SlotLifetime::NonEscaping
+            }
+        );
+        for offset in [-20, 0] {
+            assert_eq!(
+                frame.slots[&(offset, Width::B32)].lifetime,
+                SlotLifetime::Escaping
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_call_does_not_protect_a_pushed_return_address() -> Result<(), String> {
+    let f = parse(
+        "fn @call() -> (bv64, bv64) {
+        entry:
+            %rsp: bv64 = read_reg[4, bv64]
+            %spill: bv64 = sub %rsp, 8:bv64
+            %pushed: bv64 = sub %spill, 8:bv64
+            write_mem[bv64, le, align=8] %spill, 7:bv64
+            write_mem[bv64, le, align=8] %pushed, 0x1000:bv64
+            write_reg[4, bv64] %pushed
+            call 0:bv32, 0x2000:bv64, resume
+        resume:
+            %caller_sp: bv64 = read_reg[4, bv64]
+            %value: bv64 = read_mem[bv64, le, align=8] %caller_sp
+            %outgoing: bv64 = read_mem[bv64, le, align=8] %pushed
+            ret %value, %outgoing
+        }",
+    )?;
+    let frame = recover(&f, &SYSV)?;
+    assert_eq!(
+        frame.slots[&(-8, Width::B64)].lifetime,
+        SlotLifetime::NonEscaping
+    );
+    assert_eq!(
+        frame.slots[&(-16, Width::B64)].lifetime,
+        SlotLifetime::Escaping
+    );
+    assert_eq!(frame.scoped.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_call_uses_actual_argument_register_state_across_predecessors() -> Result<(), String> {
+    for arg in ["%local", "%ordinary"] {
+        let f = parse(&format!(
+            "fn @call(%pick: bv1, %ordinary: bv32) -> bv32 {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %local: bv32 = sub %sp, 16:bv32
+                write_reg[13, bv32] %local
+                write_mem[bv32, le, align=4] %local, 7:bv32
+                write_reg[0, bv32] %local
+                write_reg[4, bv32] %local
+                write_reg[0, bv32] %ordinary
+                br_if %pick, change_arg, invoke
+            change_arg:
+                write_reg[0, bv32] {arg}
+                jump invoke
+            invoke:
+                call 0:bv32, 0x1000:bv32, resume
+            resume:
+                %value: bv32 = read_mem[bv32, le, align=4] %local
+                ret %value
+            }}"
+        ))?;
+        let frame = recover_with_contract(&f, &AAPCS, FrameContract::AbiPrivateLocals)?;
+        assert_eq!(
+            frame.slots[&(-16, Width::B32)].lifetime,
+            if arg == "%local" {
+                SlotLifetime::Escaping
+            } else {
+                SlotLifetime::NonEscaping
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_writes_still_contaminate_incoming_and_published_slots() -> Result<(), String> {
+    for (payload, local_lifetime) in [
+        ("5:bv32", SlotLifetime::NonEscaping),
+        ("%local", SlotLifetime::Escaping),
+    ] {
+        let f = parse(&format!(
+            "fn @store(%object: bv32) -> (bv32, bv32) {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %local: bv32 = sub %sp, 16:bv32
+                write_mem[bv32, le, align=4] %local, 7:bv32
+                write_mem[bv32, le, align=4] %object, {payload}
+                write_reg[13, bv32] %local
+                %reload: bv32 = read_mem[bv32, le, align=4] %local
+                %incoming: bv32 = read_mem[bv32, le, align=4] %sp
+                ret %reload, %incoming
+            }}"
+        ))?;
+        let private = recover(&f, &AAPCS)?;
+        assert_eq!(private.slots[&(-16, Width::B32)].lifetime, local_lifetime);
+        assert_eq!(
+            private.slots[&(0, Width::B32)].lifetime,
+            SlotLifetime::Escaping
+        );
+        let strict = recover_with_contract(&f, &AAPCS, FrameContract::StrictFlatMemory)?;
+        assert!(strict.scoped.is_empty());
     }
     Ok(())
 }

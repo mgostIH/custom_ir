@@ -1,6 +1,6 @@
 use arch_gba::AAPCS;
 use ir_analysis::{
-    frame::{SlotLifetime, recover},
+    frame::{FrameContract, SlotLifetime, recover, recover_with_contract},
     slice::{MemoryPolicy, Seed, SliceGraph},
 };
 use ir_core::{
@@ -421,6 +421,110 @@ fn stack_loads_use_exact_reaching_defs_even_within_one_web() -> Result<(), Strin
                 Bits::from_u64(Width::B32, last),
             ];
             assert_eq!(evaluate(&exe, &args, ram)?, [old, expected_late, last]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_stack_slice_keeps_a_reaching_store_across_a_call_and_unrelated_write()
+-> Result<(), String> {
+    let f = fixture(
+        "fn @private(%object: bv32, %old: bv32, %new: bv32) -> (bv32, bv32) {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv32, le, align=4] %slot, %old
+            write_mem[bv32, le, align=4] %object, %new
+            write_reg[0, bv32] %object
+            call 0:bv32, 4096:bv32, resume(%slot)
+        resume(%address: bv32):
+            %local: bv32 = read_mem[bv32, le, align=4] %address
+            %incoming: bv32 = read_mem[bv32, le, align=4] %sp
+            ret %local, %incoming
+        }",
+    )?;
+    let private = recover(&f, &AAPCS)?;
+    let strict = recover_with_contract(&f, &AAPCS, FrameContract::StrictFlatMemory)?;
+    let graph = SliceGraph::with_policy(
+        &f,
+        MemoryPolicy::PlainRam {
+            frame: Some(&private),
+        },
+    )?;
+    let local = graph.backward(Seed::Site(inst(1, 0)))?;
+    assert_eq!(local.params, BTreeSet::from([f.params[1].id]));
+    assert_eq!(local.input_regs, BTreeSet::from([RegId(13)]));
+    assert!(local.sites.contains(&inst(0, 3)));
+    assert!(!local.sites.contains(&inst(0, 4)));
+    assert!(local.opaque_sites.is_empty() && !local.entry_memory);
+    assert!(
+        !graph
+            .forward(Seed::Site(inst(0, 4)))?
+            .sites
+            .contains(&inst(1, 0))
+    );
+    assert!(
+        graph
+            .forward(Seed::Site(inst(0, 3)))?
+            .sites
+            .contains(&inst(1, 0))
+    );
+    let incoming = graph.backward(Seed::Site(inst(1, 1)))?;
+    assert!(incoming.opaque_sites.contains(&term(0)));
+    assert!(incoming.sites.contains(&inst(0, 4)) && incoming.entry_memory);
+
+    for policy in [
+        MemoryPolicy::Generic,
+        MemoryPolicy::PlainRam { frame: None },
+        MemoryPolicy::PlainRam {
+            frame: Some(&strict),
+        },
+    ] {
+        let graph = SliceGraph::with_policy(&f, policy)?;
+        let local = graph.backward(Seed::Site(inst(1, 0)))?;
+        assert_eq!(
+            local.params,
+            f.params.iter().map(|param| param.id).collect()
+        );
+        assert!(local.opaque_sites.contains(&term(0)));
+        assert!(local.sites.contains(&inst(0, 4)) && local.entry_memory);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_private_frame_does_not_drop_opaque_or_exposed_slot_clobbers() -> Result<(), String> {
+    for (event, arg) in [("barrier[7]", "%object"), ("", "%slot")] {
+        let f = fixture(&format!(
+            "fn @exposed(%object: bv32, %old: bv32) -> bv32 {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %slot: bv32 = sub %sp, 16:bv32
+                write_reg[13, bv32] %slot
+                write_mem[bv32, le, align=4] %slot, %old
+                write_reg[0, bv32] {arg}
+                {event}
+                call 0:bv32, 4096:bv32, resume
+            resume:
+                %local: bv32 = read_mem[bv32, le, align=4] %slot
+                ret %local
+            }}"
+        ))?;
+        let frame = recover(&f, &AAPCS)?;
+        assert!(frame.scoped.is_empty());
+        let graph = SliceGraph::with_policy(
+            &f,
+            MemoryPolicy::PlainRam {
+                frame: Some(&frame),
+            },
+        )?;
+        let local = graph.backward(Seed::Site(inst(1, 0)))?;
+        assert!(local.sites.contains(&inst(0, 3)) && local.entry_memory);
+        assert!(local.opaque_sites.contains(&term(0)));
+        if !event.is_empty() {
+            assert!(local.opaque_sites.contains(&inst(0, 5)));
         }
     }
     Ok(())

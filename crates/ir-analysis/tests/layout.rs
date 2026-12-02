@@ -1,14 +1,14 @@
 use arch_gba::{AAPCS, ARM};
 use ir_analysis::{
-    AccessKind, Analysis, Field, Graph, Node, Tag, analyze, analyze_with_provenance,
-    layout::{FieldAccess, FieldGroup, Layout, ScalarKind, ShapeId},
-    model::{Claim, Direction, Strength, Witnesses},
+    AccessKind, Analysis, Field, Graph, Node, StridedAccess, Tag, analyze, analyze_with_provenance,
+    layout::{FieldAccess, FieldGroup, InteriorView, Layout, ScalarKind, ShapeId},
+    model::{Affine, AffineKind, Claim, Direction, Strength, Witnesses},
     solve::solve,
     stride::IndexKind,
     value::AbsVal,
 };
 use ir_core::{
-    ast::{BlockId, Width},
+    ast::{BlockId, ValueId, Width},
     provenance::{Address, Provenance, Site, SourceInst},
     text::parse,
 };
@@ -28,6 +28,16 @@ fn field(offset: i64, width: Width, access: AccessKind) -> Field {
         offset,
         width,
         access,
+    }
+}
+
+fn exact(base: Node, result: Node, delta: i64, width: Width) -> Affine {
+    Affine {
+        base,
+        result,
+        delta,
+        width,
+        kind: AffineKind::Exact,
     }
 }
 
@@ -433,5 +443,287 @@ fn scoped_locals_show_live_blocks_and_keep_reused_storage_separate() -> Result<(
     assert!(text.contains("entry SP-16 bv32"));
     assert!(text.contains("live {b0, b1}"));
     assert!(text.contains(": s32; live {b1}"));
+    Ok(())
+}
+
+#[test]
+fn shifted_views_keep_independent_shapes_and_field_witnesses() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [root, tail, before, independent, root_value, view_value, other_value, byte] =
+        std::array::from_fn(|_| g.fresh());
+    g.affine(exact(root, tail, 0xff0, Width::B32));
+    g.affine(exact(root, before, -8, Width::B32));
+    let halfword = field(0, Width::B16, AccessKind::Load);
+    let root_field = field(0xff0, Width::B16, AccessKind::Load);
+    let root_origin = Witnesses::at(ENTRY, inst(0, 0), None);
+    let view_origin = Witnesses::at(ENTRY, inst(0, 1), None);
+    let other_origin = Witnesses::at(ENTRY, inst(0, 2), None);
+    for (node, field, value, origin) in [
+        (root, root_field, root_value, &root_origin),
+        (tail, halfword, view_value, &view_origin),
+        (independent, halfword, other_value, &other_origin),
+    ] {
+        g.field(node, field, value);
+        g.field_origins.insert((node, field, value), origin.clone());
+    }
+    g.field(before, field(0, Width::B8, AccessKind::Load), byte);
+
+    let mut analysis = from_graph(g)?;
+    for node in [root_value, view_value, other_value] {
+        analysis.widths.insert(node, Width::B16);
+    }
+    // Only the equivalent payload is already recorded at the root. Collapsing
+    // the view must not lose the original payload node or its independent site.
+    let root_sketch = &mut analysis.types[root.0];
+    root_sketch
+        .fields
+        .insert(root_field, BTreeSet::from([root_value]));
+    root_sketch.field_origins.remove(&(root_field, view_value));
+    let raw = analysis.types.clone();
+    let layout = Layout::build(&analysis)?;
+    let whole = layout.shape(root).expect("the root stays named");
+    let standalone = layout.shape(independent).expect("still used independently");
+    assert_eq!(layout.shapes().len(), 2);
+    assert_ne!(whole.id, standalone.id);
+    for (node, offset) in [(tail, 0xff0), (before, -8)] {
+        assert_eq!(
+            layout.interior_view(node),
+            Some(InteriorView {
+                root: whole.id,
+                offset,
+            })
+        );
+        assert!(layout.shape(node).is_none());
+    }
+    assert_eq!(
+        layout.render_node(tail),
+        format!("ptr -> {} + 0xff0", whole.id)
+    );
+    assert_eq!(
+        layout.render_node(before),
+        format!("ptr -> {} - 0x8", whole.id)
+    );
+    let [FieldGroup::Field(first), FieldGroup::Field(last)] = &whole.fields[..] else {
+        panic!("one leading byte and one trailing halfword");
+    };
+    assert_eq!(first.offset, -8);
+    assert_eq!(last.offset, 0xff0);
+    assert_eq!(
+        last.reads,
+        BTreeMap::from([(root_value, root_origin), (view_value, view_origin)])
+    );
+    let [FieldGroup::Field(standalone_field)] = &standalone.fields[..] else {
+        panic!("one independent halfword");
+    };
+    assert_eq!(
+        standalone_field.reads,
+        BTreeMap::from([(other_value, other_origin)])
+    );
+    assert_eq!(analysis.types, raw);
+    Ok(())
+}
+
+#[test]
+fn exact_affine_diamond_agrees_on_the_root_and_total_shift() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [root, left, right, join, payload] = std::array::from_fn(|_| g.fresh());
+    for (base, result, shift) in [
+        (root, left, 4),
+        (root, right, 12),
+        (left, join, 4),
+        (right, join, -4),
+    ] {
+        g.affine(exact(base, result, shift, Width::B32));
+    }
+    g.field(join, field(0, Width::B32, AccessKind::Load), payload);
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    assert_eq!(layout.shapes().len(), 1);
+    assert_eq!(
+        layout.interior_view(join),
+        Some(InteriorView {
+            root: layout.shape(root).expect("root shape").id,
+            offset: 8,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn shift_after_a_real_join_keeps_the_join_as_its_own_root() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [left, right, join, tail, payload] = std::array::from_fn(|_| g.fresh());
+    g.flow(left, join);
+    g.flow(right, join);
+    g.affine(exact(join, tail, 4, Width::B32));
+    g.field(left, field(1, Width::B8, AccessKind::Load), payload);
+    g.field(right, field(2, Width::B16, AccessKind::Load), payload);
+    g.field(tail, field(0, Width::B32, AccessKind::Load), payload);
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    assert_eq!(layout.interior_view(join), None);
+    assert_eq!(
+        layout.interior_view(tail),
+        Some(InteriorView {
+            root: layout.shape(join).expect("join shape").id,
+            offset: 4,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_roots_different_shifts_and_opaque_alternatives_are_not_views() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [left, right, root_join, shift_join, flow_join, align_join, opaque, payload] =
+        std::array::from_fn(|_| g.fresh());
+    let access = field(0, Width::B32, AccessKind::Load);
+    for node in [root_join, shift_join, flow_join, align_join] {
+        g.field(node, access, payload);
+        g.affine(exact(left, node, 4, Width::B32));
+    }
+    g.affine(exact(right, root_join, 4, Width::B32));
+    g.affine(exact(left, shift_join, 8, Width::B32));
+    g.flow(opaque, flow_join);
+    g.affine(Affine {
+        kind: AffineKind::Alignment,
+        ..exact(opaque, align_join, 0, Width::B32)
+    });
+    // Even identical root shapes cannot prove one root value.
+    g.field(right, field(8, Width::B32, AccessKind::Load), payload);
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    assert_eq!(layout.shape(left), layout.shape(right));
+    for node in [root_join, shift_join, flow_join, align_join] {
+        assert_eq!(layout.interior_view(node), None);
+        assert!(layout.shape(node).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn affine_cycles_are_not_presented_as_interior_views() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [a, b, phi, next, payload] = std::array::from_fn(|_| g.fresh());
+    for node in [a, b, phi, next] {
+        g.field(node, field(0, Width::B32, AccessKind::Load), payload);
+    }
+    g.affine(exact(a, b, 4, Width::B32));
+    g.affine(exact(b, a, -4, Width::B32));
+    g.affine(exact(phi, next, 4, Width::B32));
+    g.flow(next, phi);
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    for node in [a, b, phi, next] {
+        assert_eq!(layout.interior_view(node), None);
+        assert!(layout.shape(node).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn translated_field_labels_and_payload_shapes_must_match() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [root, derived, pointer, other_pointer, leaf] = std::array::from_fn(|_| g.fresh());
+    let load = |offset| field(offset, Width::B32, AccessKind::Load);
+    g.affine(exact(root, derived, 4, Width::B32));
+    g.field(derived, load(0), pointer);
+    g.field(pointer, load(0), leaf);
+    g.field(other_pointer, load(4), leaf);
+    let mut analysis = from_graph(g)?;
+    for (label, payload) in [
+        (load(8), pointer),
+        (field(4, Width::B16, AccessKind::Load), pointer),
+        (field(4, Width::B32, AccessKind::Store), pointer),
+        (load(4), other_pointer),
+    ] {
+        analysis.types[root.0].fields = BTreeMap::from([(label, BTreeSet::from([payload]))]);
+        let layout = Layout::build(&analysis)?;
+        assert_eq!(layout.interior_view(derived), None);
+        assert!(layout.shape(derived).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn wrapped_coordinates_and_different_address_widths_keep_standalone_shapes() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [root, almost, wrapped_field, wrapped_delta, narrow, payload] =
+        std::array::from_fn(|_| g.fresh());
+    g.affine(exact(root, wrapped_field, i64::from(i32::MAX), Width::B32));
+    g.affine(exact(root, almost, i64::from(i32::MAX), Width::B32));
+    g.affine(exact(almost, wrapped_delta, 1, Width::B32));
+    g.affine(exact(root, narrow, 4, Width::B16));
+    for (node, offset) in [(wrapped_field, 1), (wrapped_delta, 0), (narrow, 0)] {
+        g.field(node, field(offset, Width::B32, AccessKind::Load), payload);
+    }
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    for node in [wrapped_field, wrapped_delta, narrow] {
+        assert_eq!(layout.interior_view(node), None);
+        assert!(layout.shape(node).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_indexed_region_at_a_shifted_base_keeps_its_own_shape() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [root, tail, payload] = std::array::from_fn(|_| g.fresh());
+    let access = field(0, Width::B32, AccessKind::Load);
+    g.affine(exact(root, tail, 4, Width::B32));
+    g.field(tail, access, payload);
+    let mut analysis = from_graph(g)?;
+    analysis.strided.insert(
+        (ENTRY, inst(0, 0)),
+        StridedAccess {
+            base: tail,
+            constant_base: None,
+            offset: 0,
+            stride: 8,
+            index: ValueId(0),
+            index_kind: IndexKind::Value,
+            count_bound: Some((0, 13)),
+            field: access,
+            payload,
+        },
+    );
+    let layout = Layout::build(&analysis)?;
+    assert_eq!(layout.interior_view(tail), None);
+    let &[region] = &layout.shape(tail).expect("indexed shape").regions[..] else {
+        panic!("one indexed region");
+    };
+    assert_eq!(layout.regions()[region].key.base, tail);
+    assert_eq!(
+        layout.regions()[region].accesses[0].index_bound,
+        Some((0, 13))
+    );
+    assert!(layout.shape(root).expect("base shape").regions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn distant_load_offsets_share_one_layout_after_ir_analysis() -> Result<(), String> {
+    let f = parse(
+        "fn @distant(%base: bv32) -> (bv32, bv16) {
+        entry:
+            %head: bv32 = read_mem[bv32, le, align=4] %base
+            %tail: bv32 = add %base, 4080:bv32
+            %flags: bv32 = add %tail, 8:bv32
+            %field: bv16 = read_mem[bv16, le, align=2] %flags
+            ret %head, %field
+        }",
+    )?;
+    let base = f.params[0].id;
+    let tail = f.blocks[0].insts[2].results[0].id;
+    let analysis = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+    let layout = Layout::build(&analysis)?;
+    let root = layout.shape(analysis.values[&(ENTRY, base)]).expect("base");
+    assert_eq!(layout.shapes().len(), 1);
+    assert_eq!(
+        layout.render_node(analysis.values[&(ENTRY, tail)]),
+        format!("ptr -> {} + 0xff8", root.id),
+    );
+    assert!(layout.render_shape(root.id).contains("+4088 bv16 R: bits16"));
     Ok(())
 }

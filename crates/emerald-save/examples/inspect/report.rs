@@ -8,7 +8,7 @@ use ir_analysis::{
     frame::{SlotKind, SlotLifetime},
     globals::{self, Accesses, Payload, Sites},
     layout::{FieldGroup, Layout, LayoutField, Region},
-    slice::{Seed, SliceGraph},
+    slice::{MemoryPolicy, Seed, SliceGraph},
     stride::IndexKind,
     value::AbsVal,
 };
@@ -684,6 +684,15 @@ impl Report<'_> {
             "  Backward slice (generic bus, may-dependence on seed success; {} candidate sites):",
             candidates.len()
         );
+        // A conditional comparison, not a claim that arbitrary cartridge I/O is byte RAM.
+        let private = validator.then(|| {
+            SliceGraph::with_policy(
+                body,
+                MemoryPolicy::PlainRam {
+                    frame: Some(&self.analysis.frames[&function]),
+                },
+            )
+        });
         rows(
             candidates,
             if validator { ITEMS } else { 1 },
@@ -724,6 +733,19 @@ impl Report<'_> {
                             slice.input_reads.len(),
                             slice.opaque_sites.len()
                         );
+                        if let Some(graph) = &private {
+                            match graph
+                                .as_ref()
+                                .map_err(Clone::clone)
+                                .and_then(|graph| graph.backward(Seed::Site(site)))
+                            {
+                                Ok(other) => println!(
+                                    "      if ordinary memory is plain RAM and the ABI protects private slots: {}/{total} IR ops",
+                                    other.sites.len()
+                                ),
+                                Err(e) => println!("      plain RAM comparison unavailable: {e}"),
+                            }
+                        }
                     }
                     Err(err) => println!("    {output} at {where_}: unavailable: {err}"),
                 }

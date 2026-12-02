@@ -12,6 +12,7 @@ use std::{
 
 const MAX_WORK: usize = 2_000_000;
 const WIDEN_AFTER: u8 = 2;
+const NARROW_PASSES: usize = 2;
 type Env = HashMap<ValueId, AbsVal>;
 type Refinements = [Option<(ValueId, AbsVal)>; 3];
 
@@ -147,6 +148,46 @@ impl ValueAnalysis {
         Some(facts)
     }
 
+    fn outgoing<'a>(
+        &'a self,
+        f: &'a Function,
+        body: &'a Block,
+        env: &'a Env,
+    ) -> impl Iterator<Item = (&'a Edge, Option<Refinements>)> {
+        body.term.edges().enumerate().map(move |(index, edge)| {
+            let facts = if let Term::BranchIf { cond, .. } = &body.term {
+                self.branch(f, env, cond, index == 0)
+            } else {
+                Some([None; 3])
+            };
+            (edge, facts)
+        })
+    }
+
+    fn evaluate(
+        &self,
+        body: &Block,
+        env: &mut Env,
+        scratch: &mut Scratch,
+        budget: &mut Budget,
+    ) -> Result<(), String> {
+        budget.spend(1)?;
+        for inst in &body.insts {
+            budget.spend(1 + inst.args.len() + inst.results.len())?;
+            scratch.args.clear();
+            scratch
+                .args
+                .extend(inst.args.iter().map(|arg| self.value(env, arg)));
+            transfer_into(&inst.op, &scratch.args, &inst.results, &mut scratch.results);
+            for (result, &value) in inst.results.iter().zip(&scratch.results) {
+                if !is_top(value) {
+                    env.insert(result.id, value);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn merge(
         &self,
         to: usize,
@@ -213,6 +254,12 @@ impl ValueAnalysis {
             Ok(true)
         }
     }
+}
+
+#[derive(Default)]
+struct Scratch {
+    args: Vec<AbsVal>,
+    results: Vec<AbsVal>,
 }
 
 struct Incoming<'a> {
@@ -433,7 +480,8 @@ fn cfg(f: &Function, budget: &mut Budget) -> Result<Cfg, String> {
     })
 }
 
-/// Propagate abstract values through the CFG, widening repeated backedge updates.
+/// Propagate abstract values through the CFG, widening repeated backedge updates
+/// and then recovering facts in bounded descending passes.
 /// A budget failure reports an error, not a partially converged result.
 pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
     verify(f)?;
@@ -481,52 +529,38 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
     let mut pending = BinaryHeap::from([Reverse(0)]);
     let mut queued = vec![false; n];
     let mut backedge_updates = vec![0; n];
-    let mut args = Vec::new();
-    let mut results = Vec::new();
+    let mut scratch = Scratch::default();
+    let mut widened = false;
     while let Some(Reverse(priority)) = pending.pop() {
         let block = order[priority];
         queued[block] = false;
         let entry = entries[block]
             .as_ref()
             .expect("only reached blocks are queued");
-        budget.spend(1 + entry.capacity())?;
+        budget.spend(entry.capacity())?;
         let mut env = entry.clone();
         let body = &f.blocks[block];
-        for inst in &body.insts {
-            budget.spend(1 + inst.args.len() + inst.results.len())?;
-            args.clear();
-            args.extend(inst.args.iter().map(|arg| analysis.value(&env, arg)));
-            transfer_into(&inst.op, &args, &inst.results, &mut results);
-            for (result, &value) in inst.results.iter().zip(&results) {
-                if !is_top(value) {
-                    env.insert(result.id, value);
-                }
-            }
-        }
+        analysis.evaluate(body, &mut env, &mut scratch, &mut budget)?;
 
-        for (index, edge) in body.term.edges().enumerate() {
-            let facts = if let Term::BranchIf { cond, .. } = &body.term {
-                let Some(facts) = analysis.branch(f, &env, cond, index == 0) else {
-                    continue;
-                };
-                facts
-            } else {
-                [None; 3]
-            };
+        for (edge, facts) in analysis.outgoing(f, body, &env) {
+            budget.spend(1)?;
+            let Some(facts) = facts else { continue };
             let to = edge.block.0 as usize;
             // Removing edges backwards in DFS reverse postorder leaves an
             // acyclic graph. Give each target a few changing backedge joins
             // before widening, so small loops can converge without it.
             let backedge = rank[to] <= priority;
             let updates = &mut backedge_updates[to];
+            let widen = backedge && *updates == WIDEN_AFTER;
             let incoming = Incoming {
                 env: &env,
                 facts: &facts,
                 args: &edge.args,
                 params: &f.blocks[to].params,
-                widen: backedge && *updates == WIDEN_AFTER,
+                widen,
             };
             if analysis.merge(to, &mut entries[to], incoming, &mut budget)? {
+                widened |= widen;
                 if backedge && *updates < WIDEN_AFTER {
                     *updates += 1;
                 }
@@ -538,14 +572,97 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
         }
         analysis.exits[block] = Some(env);
     }
+    if widened {
+        for _ in 0..NARROW_PASSES {
+            narrow(
+                f,
+                &mut analysis,
+                &order,
+                &mut entries,
+                &mut scratch,
+                &mut budget,
+            )?;
+        }
+    }
     analysis.order = order;
     Ok(analysis)
+}
+
+fn narrow(
+    f: &Function,
+    analysis: &mut ValueAnalysis,
+    order: &[usize],
+    entries: &mut [Option<Env>],
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    // Collect every predecessor using the same snapshot. In particular, a later
+    // backedge must not be missing when we replace a loop header's old facts.
+    budget.spend(entries.len() + order.len())?;
+    entries.fill_with(|| None);
+    entries[0] = Some(Env::new());
+    for &block in order {
+        let Some(env) = &analysis.exits[block] else {
+            continue;
+        };
+        for (edge, facts) in analysis.outgoing(f, &f.blocks[block], env) {
+            budget.spend(1)?;
+            let Some(facts) = facts else { continue };
+            let to = edge.block.0 as usize;
+            analysis.merge(
+                to,
+                &mut entries[to],
+                Incoming {
+                    env,
+                    facts: &facts,
+                    args: &edge.args,
+                    params: &f.blocks[to].params,
+                    widen: false,
+                },
+                budget,
+            )?;
+        }
+    }
+
+    // The old exits cover every reachable concrete terminator. Therefore the
+    // rebuilt entries cover every concrete arrival (including function entry),
+    // and transfer covers every concrete exit again. Intersecting these two
+    // overapproximations is descending even for a nonmonotone approximation.
+    budget.spend(order.len())?;
+    for &block in order {
+        let Some(old) = &analysis.exits[block] else {
+            continue;
+        };
+        let Some(mut env) = entries[block].take() else {
+            analysis.exits[block] = None;
+            continue;
+        };
+        analysis.evaluate(&f.blocks[block], &mut env, scratch, budget)?;
+        budget.spend(old.capacity())?;
+        analysis.exits[block] = meet_exit(env, old);
+    }
+    Ok(())
+}
+
+fn meet_exit(mut env: Env, old: &Env) -> Option<Env> {
+    for (&id, &value) in old {
+        match env.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                *entry.get_mut() = value.intersect(*entry.get())?;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+        }
+    }
+    Some(env)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ir_core::text::parse;
+    use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
 
     fn at(values: &ValueAnalysis, block: u32, id: ValueId) -> AbsVal {
         values
@@ -633,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_widens_at_the_header_and_refines_both_exit_edges() -> Result<(), String> {
+    fn a_loop_recovers_the_widened_header_and_exit_bounds() -> Result<(), String> {
         let f = parse(
             "fn @loop() -> () {
             entry:
@@ -652,10 +769,11 @@ mod tests {
         let index = f.blocks[1].params[0].id;
         let more = f.blocks[1].insts[0].results[0].id;
         let next = f.blocks[2].insts[0].results[0].id;
+        assert_eq!(at(&values, 1, index).unsigned(), Some((0, 10)));
         assert_eq!(at(&values, 2, index).unsigned(), Some((0, 9)));
         assert_eq!(at(&values, 2, next).unsigned(), Some((1, 10)));
         assert_eq!(at(&values, 2, more).unsigned(), Some((1, 1)));
-        assert_eq!(at(&values, 3, index).unsigned().map(|(lo, _)| lo), Some(10));
+        assert_eq!(at(&values, 3, index).unsigned(), Some((10, 10)));
         assert_eq!(at(&values, 3, more).unsigned(), Some((0, 0)));
         assert_eq!(values.operand(BlockId(1), &Operand::Value(next)), None);
         assert!(
@@ -664,6 +782,128 @@ mod tests {
                 .expect("reachable header")
                 .contains_key(&next)
         );
+        Ok(())
+    }
+
+    struct NoEvents;
+
+    impl MachineEnv for NoEvents {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            Err(format!("unexpected event in integer loop: {event:?}"))
+        }
+    }
+
+    #[test]
+    fn narrowed_loop_covers_concrete_wrap_borrow_and_overflow_paths() -> Result<(), String> {
+        let f = parse(
+            "fn @wrap(%seed: bv4) -> bv4 {
+            entry:
+                jump header(0:bv4, %seed)
+            header(%i: bv4, %x: bv4):
+                %more: bv1 = ult %i, 6:bv4
+                br_if %more, body, done
+            body:
+                %next: bv4 = add %i, 1:bv4
+                %added: bv4, %carry: bv1, %overflow: bv1 = adc %x, 1:bv4, 0:bv1
+                %back: bv4, %borrow: bv1, %underflow: bv1 = sbb %added, 3:bv4, 0:bv1
+                br_if %carry, wrap, check_signed
+            wrap:
+                jump header(%next, %back)
+            check_signed:
+                br_if %overflow, overflow, check_borrow
+            overflow:
+                jump header(%next, %back)
+            check_borrow:
+                br_if %borrow, borrow, ordinary
+            borrow:
+                jump header(%next, %back)
+            ordinary:
+                jump header(%next, %back)
+            done:
+                ret %x
+            }",
+        )?;
+        let values = analyze(&f)?;
+        assert_eq!(
+            at(&values, 9, f.blocks[1].params[0].id).unsigned(),
+            Some((6, 6))
+        );
+        let executable = Executable::new(&f)?;
+        let mut visited = vec![false; f.blocks.len()];
+        for seed in 0..16 {
+            let mut machine = executable.start(&[Bits::from_u64(f.params[0].width, seed)])?;
+            let mut returned = false;
+            for _ in 0..80 {
+                if let Some(ir_core::provenance::Site::Term(block)) = machine.site() {
+                    visited[block.0 as usize] = true;
+                    assert!(values.reachable(block), "seed {seed}, block {block:?}");
+                    for &id in values.definitions.keys() {
+                        if let Some(range) = values.operand(block, &Operand::Value(id)) {
+                            let actual = machine.value(id).expect("in-scope value").low_u64();
+                            assert!(
+                                range.contains(actual),
+                                "seed {seed}, block {block:?}, value {id:?}: {range:?} misses {actual}"
+                            );
+                        }
+                    }
+                }
+                if let Step::Exit(Exit::Return(_)) = machine.step(&mut NoEvents)? {
+                    returned = true;
+                    break;
+                }
+            }
+            assert!(returned, "seed {seed} should terminate");
+        }
+        assert!(visited.into_iter().all(|block| block));
+        Ok(())
+    }
+
+    #[test]
+    fn thumb_rotated_halfword_table_index_does_not_assume_a_valid_id() -> Result<(), String> {
+        use arch_common::{Lifter, Window};
+        use arch_gba::{Gba, THUMB};
+        use ir_core::provenance::Address;
+        use std::collections::BTreeMap;
+
+        // LDRH r0,[r0]; LSLS r0,r0,#3; ADD r0,r10; LDRH r1,[r0,#4].
+        let bytes = [0x00, 0x88, 0xc0, 0x00, 0x50, 0x44, 0x81, 0x88];
+        let entry = Address {
+            context: THUMB,
+            pc: 0x0815_2f02,
+        };
+        let mut units = BTreeMap::new();
+        for (index, bytes) in bytes.as_chunks::<2>().0.iter().enumerate() {
+            let address = Address {
+                pc: entry.pc + 2 * index as u64,
+                ..entry
+            };
+            units.insert(address, Gba.lift(Window { address, bytes })?);
+        }
+        let f = ir_passes::canonicalize(&ir_passes::cfg::link(entry, &units)?)?;
+        let values = analyze(&f)?;
+        let insts = &f.blocks[0].insts;
+        let rotations: Vec<_> = insts
+            .iter()
+            .filter(|inst| inst.op == Op::Binary(Binary::Ror))
+            .collect();
+        let [id, _len] = rotations.as_slice() else {
+            return Err("expected two rotated Thumb halfword reads".into());
+        };
+        let id = id.results[0].id;
+        let scaled = insts
+            .iter()
+            .find(|inst| inst.op == Op::Binary(Binary::Shl) && inst.args[0] == Operand::Value(id))
+            .expect("halfword ID scaled by eight")
+            .results[0]
+            .id;
+        let raw = at(&values, 0, id);
+        assert_eq!(raw.unsigned(), Some((0, 0xff00_00ff)));
+        assert_eq!(raw.known_bits(), Some((0x00ff_0000, 0)));
+        let scaled = at(&values, 0, scaled);
+        // 0xffff on an odd address attains the upper raw bound. On an even
+        // address it can still exceed the bounds of a fourteen-entry table.
+        assert!(scaled.contains(0xff00_00ffu32.wrapping_shl(3).into()));
+        assert!(scaled.contains(0xffff << 3));
         Ok(())
     }
 
@@ -815,6 +1055,34 @@ mod tests {
         verify(&f)?;
         assert_eq!(
             analyze_with_budget(&f, Budget(5)).expect_err("insufficient work budget"),
+            "value analysis exceeds work budget",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn narrowing_uses_the_same_work_budget() -> Result<(), String> {
+        let f = parse(
+            "fn @budget() -> () {
+            entry:
+                jump done
+            done:
+                ret
+            }",
+        )?;
+        let mut values = analyze(&f)?;
+        let order = values.order.clone();
+        let mut entries = vec![None; f.blocks.len()];
+        assert_eq!(
+            narrow(
+                &f,
+                &mut values,
+                &order,
+                &mut entries,
+                &mut Scratch::default(),
+                &mut Budget(2 * f.blocks.len()),
+            )
+            .expect_err("no budget remains for narrowing the edge"),
             "value analysis exceeds work budget",
         );
         Ok(())
