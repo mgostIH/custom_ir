@@ -734,6 +734,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "emerald-save"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "ir-analysis",
+ "ir-core",
+ "ir-cranelift",
+ "ir-eval",
+ "ir-passes",
+ "ir-sat",
+ "object 0.41.0",
+]
+
+[[package]]
 name = "enum-map"
 version = "2.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

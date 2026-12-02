@@ -83,6 +83,35 @@ The rule validator instantiates the actual 84-rule registry, checks the match gu
 
 `uv run tools/diff_native.py --aot` matched nine ARM, Thumb and x86 loop runs against Unicorn (1, 3 and 7 iterations per ISA), including a scalar SSE rounding tie. The native/evaluator comparison includes ordered host replies at both raw and optimized levels; Unicorn checks the guest-visible state and data accesses, not IR register callbacks. A separate C executable linked and invoked `ir_entry`, including its callback rejection and budget exits. Offline Rust parity tests cover all scalar widths 1–64, call suspension, wide limbs, IEEE results and flags, and synchronous traps.
 
+## Emerald save-sector showcase
+
+```sh
+cargo test --locked -p emerald-save
+cargo run --release --locked -p emerald-save -- --real --iterations 20
+uv run tools/diff_save.py --real
+```
+
+Without `--real`, the binary and the Unicorn oracle use an offline Thumb fixture. `--checkout DIR` selects a specific unstripped ELF and its matching ROM. Missing images skip the opt-in case; an unrecognized or mismatched build is not replaced with the fixture.
+
+The real entry is the first-slot predicate in `GetSaveValidStatus`, immediately **after** `ReadFlashSector`. The caller supplies one staged 4 KiB sector and the sector-location table. Execution includes the actual BL to `CalculateChecksum`, its stack-based return, both conditional rejects, and the update of the accepted-sector bitmask. This establishes acceptance of one sector, not the validity of an entire 14-sector slot. RAM and the counter are not inferred from the ROM; actual literal loads remain observable even after folding.
+
+In the tested build, Thumb `CalculateChecksum` is at `0x08153164`, the sector path is `[0x08152eee, 0x08152f34)`, and `gReadWriteSector` is at `0x03006204`. Five ROM literal substitutions leave 156 optimized operations across 13 blocks including the checksum callee. The separate checksum has 42 operations and 7 blocks.
+
+| Sector offset | Load | Retypd payload evidence | Source layout label |
+|---|---:|---|---|
+| `+0xff4` | 16 bits | integer, unsigned; observed before and after the call | ID |
+| `+0xff6` | 16 bits | integer, unsigned | checksum |
+| `+0xff8` | 32 bits | pointer tag, **not** a source-type guarantee | signature word |
+| `+0xffc` | 32 bits | no scalar/pointer tag | counter |
+
+These are loads through the sector-pointer cell, not projected fields from unrelated loads. `CalculateChecksum` has 32-bit stack slots at entry SP−8 and SP−4 (one write and read each); the isolated validator path has none. L2 inferred a pointer in `r0` and an integer in `r1` at checksum entry.
+
+**Release measurement, same 4 KiB input, 20 runs:** interpreter 6.108 ms total, Cranelift 1.459 ms total (**4.19×**). Both returned `0xfdff`. Compilation, host initialization and trace recording were excluded. The parity run checked 1,045 ordered IR events, exit, registers and RAM; Unicorn independently executed the original bytes.
+
+**SAT synthesis:** starting with zero signature/checksum and a nonzero data byte, 64 input bits were symbolic (two payload bytes plus the two footer fields). Three concrete runs and prefix solves took **4.89 ms** together and covered 8/10 branch outcomes. One witness had signature `0x08012025`, checksum `0x8000` over the 3,968 data bytes, and payload bytes `a5 7f` at `+4`. L0, optimized evaluator, Cranelift and Unicorn accepted ID 1 (`r6=2`, `r8=7`); each one-bit footer corruption was rejected. The complete 4 KiB benchmark and the shorter in-format data checksum are different operations.
+
+The final workspace test run passed 296 tests; the five ignored Lean/Z3 tests also passed when explicitly enabled. `cargo clippy --locked --all-targets -- -D warnings` passed. Cargo separately warns that two **external** solver manifests do not inherit their own workspace lints; neither external checkout was modified.
+
 ## Phase 7: interfaces and limits
 
 - **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.
