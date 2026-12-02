@@ -36,6 +36,8 @@ An additional temporary oracle compared **3,456,000** results and complete excep
 
 A separate structural sweep lifted and verified all 65,536 standalone Thumb halfwords, 131,072 seeded ARM words, and the 114,475 decodable members of 131,072 seeded x86 windows. It checked the bytes and provenance for every emitted operation and terminator, with sampled text round trips. This verifies IR well-formedness, **not** hardware semantics. Z3 also returned `unsat` for L0/L1 counterexample queries on the actual pokeemerald `GetCameraCoords` and `SetCameraCoords` instruction regions.
 
+The 29 real fixture executions were also repeated with each routine linked into one whole-function CFG before optimization. Unicorn matched linked L0, canonicalized L1 and saturated L1 on all 29, including loop backedges.
+
 To inspect IR or recovered evidence:
 
 ```sh

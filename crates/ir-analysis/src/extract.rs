@@ -210,7 +210,7 @@ impl Origins {
             }
         }
     }
-    fn shape(&mut self, start: Node) -> Shape {
+    fn shape(&mut self, start: Node, logical_access: bool) -> Shape {
         if let Some(&known) = self.cache.get(&start) {
             return known;
         }
@@ -236,7 +236,7 @@ impl Origins {
                         stack.push((*a, false));
                         stack.push((*b, false));
                     }
-                    Some(Recipe::Align(a)) => stack.push((*a, false)),
+                    Some(Recipe::Align(a)) if logical_access => stack.push((*a, false)),
                     _ => {}
                 }
             } else {
@@ -273,13 +273,14 @@ impl Origins {
                             root
                         }
                     }),
-                    Some(Recipe::Align(v)) => {
+                    Some(Recipe::Align(v)) if logical_access => {
                         if let s @ Shape::Base(..) = get(v) {
                             s
                         } else {
                             root
                         }
                     }
+                    Some(Recipe::Align(_)) => root,
                     Some(Recipe::Add(a, b, w)) => match (get(a), get(b)) {
                         (s, Shape::Constant(v)) | (Shape::Constant(v), s) => add(s, v, *w),
                         _ => root,
@@ -415,9 +416,17 @@ impl Extract {
                     Binary::Rol | Binary::Ror => {
                         // Dynamic rotate includes a zero-count path (e.g. aligned word loads).
                         if let Operand::Imm(k) = &i.args[1] {
-                            if k.width().bits() <= 64
-                                && k.low_u64().is_multiple_of(u64::from(k.width().bits()))
-                            {
+                            let width = u64::from(k.width().bits());
+                            let identity = k.as_biguint().map_or_else(
+                                || k.low_u64().is_multiple_of(width),
+                                |n| {
+                                    n.iter_u32_digits()
+                                        .rev()
+                                        .fold(0u64, |rem, d| ((rem << 32) | u64::from(d)) % width)
+                                        == 0
+                                },
+                            );
+                            if identity {
                                 self.g.flow(x, n);
                             }
                         } else {
@@ -657,7 +666,7 @@ pub(crate) fn extract(
             field.offset = off;
             x.g.field(stack, field, val);
         } else {
-            let base = match x.origins.shape(addr) {
+            let base = match x.origins.shape(addr, true) {
                 Shape::Base(n, off, _) => {
                     field.offset = off;
                     n
@@ -667,14 +676,27 @@ pub(crate) fn extract(
             x.g.field(base, field, val);
         }
     }
+    // The local bus-access heuristic may look through alignment masks. Interprocedural
+    // projection must use exact arithmetic only; an aligned pointer is a distinct base.
+    x.origins.cache.clear();
     let mut origins = BTreeMap::new();
     for raw in 0..x.g.count {
         let id = Node(raw);
-        if let Shape::Base(base, delta, Some(width)) = x.origins.shape(id)
-            && delta != 0
+        if let Shape::Base(base, delta, width) = x.origins.shape(id, false)
             && base != id
         {
-            origins.insert(id, (base, delta, width));
+            if delta == 0 {
+                // Modular cancellation restores the original value even when there was no
+                // syntactic copy edge. Existing copy chains do not need a transitive shortcut.
+                if matches!(
+                    x.origins.defs.get(&id),
+                    Some(Recipe::Add(..) | Recipe::Sub(..))
+                ) {
+                    x.g.flow(base, id);
+                }
+            } else if let Some(width) = width {
+                origins.insert(id, (base, delta, width));
+            }
         }
     }
     Local {

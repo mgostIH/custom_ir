@@ -172,3 +172,42 @@ fn bounds_recursive_displacement_but_keeps_the_first_shift() -> Result<(), Strin
     assert_eq!(offsets(input(&result, 4096, 0)), [28, 32]);
     Ok(())
 }
+
+#[test]
+fn exact_call_origins_respect_modular_cancellation_and_alignment_masks() -> Result<(), String> {
+    for (ops, expect) in [
+        (
+            "%q: bv32 = add %p, 4:bv32\n %arg: bv32 = sub %q, 4:bv32",
+            vec![8],
+        ),
+        (
+            "%q: bv32 = and %p, 4294967280:bv32\n %r: bv32 = add %q, 4:bv32\n %arg: bv32 = and %r, 4294967280:bv32",
+            vec![],
+        ),
+    ] {
+        let caller = parse(&format!(
+            "fn @caller() -> () {{\n entry:\n %p: bv32 = read_reg[0, bv32]\n {ops}\n write_reg[0, bv32] %arg\n call 0:bv32, 8192:bv32, done\n done:\n ret\n}}"
+        ))?;
+        let a = analyze(
+            &BTreeMap::from([(at(4096), caller), (at(8192), load()?)]),
+            &AAPCS,
+        )?;
+        assert_eq!(offsets(input(&a, 4096, 0)), expect);
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_identity_rotations_preserve_type_evidence() -> Result<(), String> {
+    // 2^72 is divisible by 128, but 2^72 is *not* divisible by 129. Looking only at
+    // low_u64 would misclassify the second rotation.
+    for (width, identity) in [(128, true), (129, false)] {
+        let f = parse(&format!(
+            "fn @rotate(%p: bv8) -> bv{width} {{\n entry:\n %v: bv{width} = sext[bv{width}] %p\n %r: bv{width} = ror %v, 0x1000000000000000000:bv{width}\n ret %r\n}}"
+        ))?;
+        let a = analyze(&BTreeMap::from([(at(4096), f)]), &AAPCS)?;
+        let ret = a.signatures[&at(4096)].returns[0];
+        assert_eq!(a.types[ret.0].tags.contains(&Tag::Signed), identity);
+    }
+    Ok(())
+}
