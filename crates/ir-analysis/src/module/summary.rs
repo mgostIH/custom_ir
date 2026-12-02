@@ -1,8 +1,8 @@
 use super::components;
 use crate::{
     Signature,
-    model::{AffineKind, Field, Graph, Node, Tag},
-    solve::Saturation,
+    model::{AffineKind, Claim, Field, Graph, Node, Tag, Witnesses},
+    solve::{Disjoint, Saturation},
 };
 use ir_core::ast::Width;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ pub(super) struct Summary {
 /// conflate opposing variance, and replaying widened fields could unwind a cycle again.
 pub(super) fn project(
     g: &Graph,
-    solved: &Saturation,
+    solved: &Saturation<'_>,
     interface: &Signature,
     limit: usize,
 ) -> Result<Summary, String> {
@@ -80,24 +80,30 @@ pub(super) fn project(
         live[a.base.0] = true;
         live[a.result.0] = true;
     }
+    let extensions = project_extensions(g, solved, &live);
+    for &(narrow, wide, _) in &extensions {
+        live[narrow.0] = true;
+        live[wide.0] = true;
+    }
     let mut ports = vec![None; g.count];
     for (n, &keep) in live.iter().enumerate() {
         if keep {
             ports[n] = Some(out.fresh());
         }
     }
-    for &(base, field, target) in &g.fields {
+    for observation @ &(base, field, target) in &g.fields {
         if let (Some(base), Some(target)) = (ports[base.0], ports[target.0]) {
-            out.fields.insert((base, field, target));
+            let projected = (base, field, target);
+            out.fields.insert(projected);
+            if let Some(origins) = g.field_origins.get(observation) {
+                out.field_origins.insert(projected, origins.clone());
+            }
         }
     }
-    for (before, after) in [
-        (&solved.requires, &mut out.requires),
-        (&solved.produces, &mut out.produces),
-    ] {
-        for &(node, tag) in before {
-            if let Some(node) = ports[node.0] {
-                after.insert((node, tag));
+    for (node, port) in ports.iter().copied().enumerate() {
+        if let Some(port) = port {
+            for (&claim, origins) in &solved.types[node].evidence {
+                out.observe(port, claim, origins);
             }
         }
     }
@@ -105,6 +111,11 @@ pub(super) fn project(
         if let (Some(base), Some(result)) = (ports[a.base.0], ports[a.result.0]) {
             out.affines
                 .insert(crate::model::Affine { base, result, ..a });
+        }
+    }
+    for (narrow, wide, tag) in extensions {
+        if let (Some(narrow), Some(wide)) = (ports[narrow.0], ports[wide.0]) {
+            out.extensions.insert((narrow, wide, tag));
         }
     }
     project_subtypes(g, &ports, &mut out, limit)?;
@@ -148,6 +159,40 @@ fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Ve
         }
     }
     seen
+}
+
+// An external use can traverse an extension only on a same-tag demand path
+// between live ports. Uses terminating in the body are already solved evidence.
+fn project_extensions(g: &Graph, solved: &Saturation<'_>, live: &[bool]) -> Vec<(Node, Node, Tag)> {
+    let mut out = Vec::new();
+    for tag in [Tag::Signed, Tag::Unsigned] {
+        let extensions = || g.extensions.iter().copied().filter(|&(_, _, t)| t == tag);
+        if extensions().next().is_none() {
+            continue;
+        }
+        let mut forward = vec![vec![]; g.count];
+        let mut reverse = vec![vec![]; g.count];
+        for (narrow, wide) in solved
+            .subtypes
+            .iter()
+            .copied()
+            .chain(extensions().map(|(narrow, wide, _)| (narrow, wide)))
+        {
+            forward[narrow.0].push(wide.0);
+            reverse[wide.0].push(narrow.0);
+        }
+        let live_ports = || {
+            live.iter()
+                .enumerate()
+                .filter_map(|(n, &set)| set.then_some(n))
+        };
+        let from_port = reachable(&forward, live_ports());
+        let to_port = reachable(&reverse, live_ports());
+        out.extend(
+            extensions().filter(|&(narrow, wide, _)| from_port[narrow.0] && to_port[wide.0]),
+        );
+    }
+    out
 }
 
 /// Preserve directed transit, common subtypes for store/load interaction, and
@@ -251,44 +296,12 @@ impl Walk<'_> {
     }
 }
 
-struct Disjoint {
-    parent: Vec<usize>,
-    size: Vec<usize>,
-}
-
-impl Disjoint {
-    fn new(count: usize) -> Self {
-        Self {
-            parent: (0..count).collect(),
-            size: vec![1; count],
-        }
-    }
-
-    fn find(&mut self, mut n: usize) -> usize {
-        while self.parent[n] != n {
-            self.parent[n] = self.parent[self.parent[n]];
-            n = self.parent[n];
-        }
-        n
-    }
-
-    fn join(&mut self, a: usize, b: usize) {
-        let (mut a, mut b) = (self.find(a), self.find(b));
-        if a != b {
-            if self.size[a] < self.size[b] {
-                std::mem::swap(&mut a, &mut b);
-            }
-            self.parent[b] = a;
-            self.size[a] += self.size[b];
-        }
-    }
-}
-
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Link {
+enum Link<'a> {
     Sub(bool),
-    Field(bool, Field),
+    Field(bool, Field, Option<&'a Witnesses>),
     Affine(bool, i64, Width, AffineKind),
+    Extension(bool, Tag),
 }
 
 /// Equivalent anonymous witnesses may be shared inside a scheme. Both directions of
@@ -305,12 +318,16 @@ fn share_witnesses(g: &Graph, roots: &[Node]) -> Vec<Node> {
         add_edge(a, b, Link::Sub(true), Link::Sub(false));
         values[a.0].push(b.0);
     }
-    for &(base, field, target) in &g.fields {
+    for observation @ &(base, field, target) in &g.fields {
+        let origins = g
+            .field_origins
+            .get(observation)
+            .filter(|set| !set.is_empty());
         add_edge(
             base,
             target,
-            Link::Field(true, field),
-            Link::Field(false, field),
+            Link::Field(true, field, origins),
+            Link::Field(false, field, origins),
         );
     }
     for a in &g.affines {
@@ -321,6 +338,14 @@ fn share_witnesses(g: &Graph, roots: &[Node]) -> Vec<Node> {
             Link::Affine(false, a.delta, a.width, a.kind),
         );
         values[a.base.0].push(a.result.0);
+    }
+    for &(narrow, wide, tag) in &g.extensions {
+        add_edge(
+            narrow,
+            wide,
+            Link::Extension(true, tag),
+            Link::Extension(false, tag),
+        );
     }
     let mut pins = vec![None; g.count];
     for &n in roots {
@@ -337,11 +362,9 @@ fn share_witnesses(g: &Graph, roots: &[Node]) -> Vec<Node> {
             }
         }
     }
-    let mut evidence = vec![Vec::<(bool, Tag)>::new(); g.count];
-    for (direction, facts) in [(true, &g.requires), (false, &g.produces)] {
-        for &(node, tag) in facts {
-            evidence[node.0].push((direction, tag));
-        }
+    let mut evidence = vec![Vec::<(Claim, &Witnesses)>::new(); g.count];
+    for (&(node, claim), origins) in &g.tag_origins {
+        evidence[node.0].push((claim, origins));
     }
     let mut initial = BTreeMap::new();
     let mut colors: Vec<_> = pins
@@ -396,6 +419,27 @@ fn remap(g: Graph, v: &[Node]) -> Graph {
             result: v[a.result.0],
             ..a
         }));
+    out.extensions.extend(
+        g.extensions
+            .into_iter()
+            .map(|(narrow, wide, tag)| (v[narrow.0], v[wide.0], tag)),
+    );
+    for ((node, claim), origins) in g.tag_origins {
+        out.tag_origins
+            .entry((v[node.0], claim))
+            .and_modify(|existing| {
+                existing.merge(&origins);
+            })
+            .or_insert(origins);
+    }
+    for ((base, field, target), origins) in g.field_origins {
+        out.field_origins
+            .entry((v[base.0], field, v[target.0]))
+            .and_modify(|existing| {
+                existing.merge(&origins);
+            })
+            .or_insert(origins);
+    }
     out
 }
 

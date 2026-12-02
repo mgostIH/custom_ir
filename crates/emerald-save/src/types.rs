@@ -1,6 +1,6 @@
 use crate::image::{Image, Pipeline};
 use arch_gba::{AAPCS, THUMB};
-use ir_analysis::{AccessKind, Analysis, Field, Inferred, Node, analyze};
+use ir_analysis::{AccessKind, Analysis, Field, Inferred, Node, Tag, analyze, layout::Layout};
 use ir_core::{
     ast::{BlockId, Function, Op, RegId, Width},
     provenance::{Address, Site},
@@ -27,6 +27,14 @@ struct Witness {
     cell: Load,
     field: Field,
     payload: Node,
+}
+
+impl Witness {
+    fn is_signature(&self) -> bool {
+        self.load.phase == Phase::Before
+            && self.field.offset == 0xff8
+            && self.field.width == Width::B32
+    }
 }
 
 const CELL_LOAD: Field = Field {
@@ -175,8 +183,34 @@ fn show_frame(a: &Analysis, entry: Address, label: &str) {
     }
 }
 
+fn show_evidence(layout: &Layout<'_>, node: Node, indent: &str) {
+    let evidence = layout.render_evidence(node);
+    if !evidence.is_empty() {
+        println!("{indent}{evidence}");
+    }
+}
+
+fn show_signature_comparison(image: &Image) {
+    // Both image builders supply this checked machine prefix. Its PCs are
+    // independent of the instruction indices in the optimized validator.
+    let [load, literal_load, compare, branch] = [6, 8, 10, 12].map(|off| image.validator + off);
+    let literal = image.literals[2];
+    let offset = (literal - crate::ROM) as usize;
+    let compared = u32::from_le_bytes(
+        image.rom[offset..][..4]
+            .try_into()
+            .expect("checked signature literal"),
+    );
+    println!(
+        "  Signature machine check: LDR r1 at {load:#010x}, LDR r0 at {literal_load:#010x} \
+         reads {compared:#010x} from {literal:#010x}, CMP at {compare:#010x}, BNE at {branch:#010x}."
+    );
+    println!("    The literal is the comparison operand, not an inferred load value or type.");
+}
+
 pub fn report(image: &Image, p: &Pipeline) -> Result<(), String> {
     let (a, witnesses) = inspect(image, p)?;
+    let layout = Layout::build(&a)?;
     let checksum = thumb(image.checksum);
     let validator = thumb(image.validator);
     println!(
@@ -185,12 +219,20 @@ pub fn report(image: &Image, p: &Pipeline) -> Result<(), String> {
     );
     for (&reg, &node) in &a.signatures[&checksum].inputs {
         let ty = &a.types[node.0];
-        println!("  checksum input r{}: {:?}{}", reg.0, ty.tags, no_tags(ty));
+        println!(
+            "  checksum input r{}: {}; raw tags {:?}{}",
+            reg.0,
+            layout.render_node(node),
+            ty.tags,
+            no_tags(ty)
+        );
+        show_evidence(&layout, node, "    ");
     }
-    println!(
-        "  Sector loads via r7 -> [r7] -> sector; sites are optimized validator IR, not machine PCs."
-    );
+    println!("  Sector loads via r7 -> [r7] -> sector; sites are optimized IR, not machine PCs.");
     println!("  Loaded tags are evidence, not C types; layout labels are not inferred names.");
+    if witnesses.iter().any(|w| w.is_signature()) {
+        show_signature_comparison(image);
+    }
     for (phase, label) in [
         (Phase::Before, "before checksum call"),
         (Phase::After, "after checksum call"),
@@ -214,16 +256,24 @@ pub fn report(image: &Image, p: &Pipeline) -> Result<(), String> {
             let ty = &a.types[w.payload.0];
             let offset = w.field.offset;
             println!(
-                "    sector{}{:#x}, {} bits: {:?}{}; layout label {}; cell {:?}, load {:?}",
+                "    sector{}{:#x}, {} bits: {}; raw tags {:?}{}; layout label {}; cell {:?}, load {:?}",
                 if offset < 0 { '-' } else { '+' },
                 offset.unsigned_abs(),
                 w.field.width.bits(),
+                layout.render_node(w.payload),
                 ty.tags,
                 no_tags(ty),
                 layout_label(w.field),
                 w.cell.site,
                 w.load.site,
             );
+            show_evidence(&layout, w.payload, "      ");
+            if w.is_signature() {
+                println!(
+                    "      negative control (expect no Pointer): raw Pointer tag present = {}",
+                    ty.tags.contains(&Tag::Pointer)
+                );
+            }
         }
     }
     show_frame(&a, checksum, "checksum");
@@ -234,6 +284,7 @@ pub fn report(image: &Image, p: &Pipeline) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ir_analysis::{Claim, Direction, Strength};
 
     #[test]
     fn fixture_recovers_both_sector_load_paths() -> Result<(), String> {
@@ -263,6 +314,37 @@ mod tests {
                 "expected zero-extended halfword evidence at {witness:?}",
             );
         }
+        let signature = witnesses
+            .iter()
+            .find(|w| w.is_signature())
+            .expect("pre-call signature load");
+        let ty = &a.types[signature.payload.0];
+        // The two rejects leave a signature and a sector pointer in r1,
+        // respectively. A shared exit register is not a dereference of the signature.
+        assert!(!ty.tags.contains(&Tag::Pointer), "{ty:?}");
+        assert!(!ty.evidence.keys().any(|claim| claim.tag == Tag::Pointer));
+        let layout = Layout::build(&a)?;
+        assert!(layout.shape(signature.payload).is_none());
+        assert_eq!(layout.render_node(signature.payload), "bits32");
+
+        // The word loaded from [r7], unlike the signature payload, really
+        // supplies the address used by the signature load.
+        let Site::Inst(block, index) = signature.cell.site else {
+            unreachable!("cell load is an instruction")
+        };
+        let value = p.analysis_validator.blocks[block.0 as usize].insts[index].results[0].id;
+        let validator = thumb(image.validator);
+        let pointer = a.values[&(validator, value)];
+        let claim = Claim {
+            direction: Direction::Requires,
+            strength: Strength::Strong,
+            tag: Tag::Pointer,
+        };
+        assert!(
+            a.types[pointer.0].evidence[&claim].iter().any(|origin| {
+                origin.function == validator && origin.site == signature.load.site
+            })
+        );
         Ok(())
     }
 }

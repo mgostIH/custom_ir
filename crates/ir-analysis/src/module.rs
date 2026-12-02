@@ -40,6 +40,20 @@ fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> 
         .extend(source.requires.iter().map(|&(a, t)| (v(a), t)));
     g.produces
         .extend(source.produces.iter().map(|&(a, t)| (v(a), t)));
+    g.tag_origins.extend(
+        source
+            .tag_origins
+            .iter()
+            .map(|(&(n, c), w)| ((v(n), c), w.clone())),
+    );
+    g.field_origins.extend(
+        source
+            .field_origins
+            .iter()
+            .map(|(&(a, f, b), w)| ((v(a), f, v(b)), w.clone())),
+    );
+    g.extensions
+        .extend(source.extensions.iter().map(|&(a, b, t)| (v(a), v(b), t)));
     g.affines.extend(source.affines.iter().map(|a| Affine {
         base: v(a.base),
         result: v(a.result),
@@ -67,6 +81,7 @@ pub(super) fn analyze(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
     limit: usize,
+    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
 ) -> Result<Analysis, String> {
     for (a, f) in fs {
         verify(f).map_err(|e| format!("{a:?}: {e}"))?;
@@ -108,6 +123,8 @@ pub(super) fn analyze(
     let mut result = Analysis {
         types: Vec::new(),
         values: BTreeMap::new(),
+        widths: BTreeMap::new(),
+        facts: BTreeMap::new(),
         signatures: BTreeMap::new(),
         frames: BTreeMap::new(),
         scoped_nodes: BTreeMap::new(),
@@ -132,7 +149,11 @@ pub(super) fn analyze(
             let ranges = crate::value::analyze_verified(f)?;
             let (ivs, indexed) = crate::stride::recover_verified(f, &ranges);
             result.inductions.insert(addr, ivs);
-            let local = extract(addr, f, abi, &known, &frame, indexed, &ranges);
+            let context = crate::extract::ExtractContext {
+                indexed,
+                ranges: &ranges,
+            };
+            let local = extract(addr, f, abi, &known, &frame, context, provenance.get(&addr));
             result.ranges.insert(addr, ranges);
             let offset = if region.count == 0 {
                 if local.graph.count > remaining {
@@ -146,6 +167,18 @@ pub(super) fn analyze(
             local_offsets[i] = offset;
             local_positions[i] = locals.len();
             result.frames.insert(addr, frame);
+            result.widths.extend(
+                local
+                    .widths
+                    .into_iter()
+                    .map(|(n, w)| (rebase(n, base + offset), w)),
+            );
+            result.facts.extend(
+                local
+                    .facts
+                    .into_iter()
+                    .map(|(n, v)| (rebase(n, base + offset), v)),
+            );
             result
                 .strided
                 .extend(local.strided.into_iter().map(|(site, mut a)| {
@@ -222,6 +255,10 @@ pub(super) fn analyze(
         };
         if base != 0 {
             for ty in &mut types {
+                ty.field_origins = std::mem::take(&mut ty.field_origins)
+                    .into_iter()
+                    .map(|((f, n), w)| ((f, rebase(n, base)), w))
+                    .collect();
                 for witnesses in ty.fields.values_mut() {
                     *witnesses = std::mem::take(witnesses)
                         .into_iter()

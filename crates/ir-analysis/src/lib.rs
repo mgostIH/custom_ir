@@ -7,18 +7,22 @@
 use arch_common::Abi;
 use ir_core::{
     ast::*,
-    provenance::{Address, Site},
+    provenance::{Address, Provenance, Site},
 };
 use std::collections::BTreeMap;
 mod extract;
 pub mod frame;
+pub mod layout;
 pub mod model;
 mod module;
 pub mod solve;
 pub mod stride;
 pub mod value;
 pub mod view;
-pub use model::{AccessKind, ConstantAccess, Field, Graph, Inferred, Node, StridedAccess, Tag};
+pub use model::{
+    AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
+    StridedAccess, Tag, Witnesses,
+};
 #[derive(Clone, Debug, Default)]
 pub struct Signature {
     /// ABI registers actually observed as live-ins; outputs are possible returned registers,
@@ -47,6 +51,9 @@ pub struct Analysis {
     pub ranges: BTreeMap<Address, value::ValueAnalysis>,
     pub inductions: BTreeMap<Address, Vec<stride::Induction>>,
     pub strided: BTreeMap<(Address, Site), StridedAccess>,
+    pub widths: BTreeMap<Node, Width>,
+    /// Constants and non-top ranges at definitions, never path-only facts at an arbitrary use.
+    pub facts: BTreeMap<Node, value::AbsVal>,
     pub constraints: Graph,
 }
 /// Analyze direct calls from callees to callers. Mutually recursive functions share a
@@ -64,5 +71,15 @@ pub fn analyze_bounded(
     abi: &Abi<'_>,
     max_nodes: usize,
 ) -> Result<Analysis, String> {
-    module::analyze(functions, abi, max_nodes)
+    module::analyze(functions, abi, max_nodes, &BTreeMap::new())
+}
+
+/// Resolve evidence to guest addresses only when the caller provides provenance for
+/// these exact functions and instruction sites. Never reuse an L0 map for optimized L1.
+pub fn analyze_with_provenance(
+    functions: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    provenance: &BTreeMap<Address, Provenance>,
+) -> Result<Analysis, String> {
+    module::analyze(functions, abi, 100_000, provenance)
 }

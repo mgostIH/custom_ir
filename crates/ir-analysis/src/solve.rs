@@ -1,9 +1,15 @@
 //! Finite Retypd-style closure over the observed nodes and field labels.
 use egglog::{Core, EGraph, Error, FullState, Read, Value, Write};
-use ir_core::ast::Width;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+};
 
-use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag};
+use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
+
+mod evidence;
+mod shape;
+pub(crate) use shape::Disjoint;
 
 // A projection is keyed by (base, access, offset, width), with access 0 = load, 1 = store.
 // Sub holds generating edges, not all reachable pairs. Carry observed projections through
@@ -11,13 +17,8 @@ use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node,
 const RULES: &str = r#"
 (relation Sub (i64 i64))
 (relation Variance (i64 i64))
-(relation AffineBase (i64 i64))
 (relation FieldEdge (i64 i64 i64 i64 i64))
 (relation SuperField (i64 i64 i64 i64 i64))
-(relation Requires (i64 i64))
-(relation Produces (i64 i64))
-(relation Evidence (i64 i64))
-(relation SketchEdge (i64 i64 i64 i64 i64))
 
 (rule ((FieldEdge a k o w x)) ((SuperField a k o w x)))
 (rule ((Sub a b) (SuperField b k o w x)) ((SuperField a k o w x)))
@@ -31,226 +32,86 @@ const RULES: &str = r#"
 ; a.store <: p.store <: p.load <: b.load. Neither missing projection needs a fresh node.
 (rule ((SuperField p 1 o w x) (SuperField p 0 o w y) (!= x y)) ((Variance x y)))
 (rule ((Variance a b)) ((Sub a b)))
-
-(rule ((Sub a b) (Requires b t)) ((Requires a t)))
-; Pointer demand crosses exact address arithmetic; scalar evidence does not.
-(rule ((AffineBase base result) (Requires result 3)) ((Requires base 3)))
-(rule ((Sub a b) (Produces a t)) ((Produces b t)))
-(rule ((Requires a t)) ((Evidence a t)))
-(rule ((Produces a t)) ((Evidence a t)))
-
-; Retypd's shape inheritance runs in both directions. Keep this independent of Sub.
-(rule ((FieldEdge a k o w x)) ((SketchEdge a k o w x)))
-(rule ((Sub a b) (SketchEdge a k o w x)) ((SketchEdge b k o w x)))
-(rule ((Sub a b) (SketchEdge b k o w x)) ((SketchEdge a k o w x)))
 "#;
-
-const TAGS: [Tag; 7] = [
-    Tag::Integer,
-    Tag::Signed,
-    Tag::Unsigned,
-    Tag::Pointer,
-    Tag::Float32,
-    Tag::Float64,
-    Tag::Boolean,
-];
-
-const fn tag_code(tag: Tag) -> i64 {
-    match tag {
-        Tag::Integer => 0,
-        Tag::Signed => 1,
-        Tag::Unsigned => 2,
-        Tag::Pointer => 3,
-        Tag::Float32 => 4,
-        Tag::Float64 => 5,
-        Tag::Boolean => 6,
-    }
-}
 
 type Observation = (Node, Field, Node);
 type Subtypes = BTreeSet<(Node, Node)>;
 
-pub(crate) struct Saturation {
+pub(crate) struct Saturation<'a> {
     pub types: Vec<Inferred>,
-    pub subtypes: Subtypes,
-    pub fields: BTreeSet<Observation>,
-    pub requires: BTreeSet<(Node, Tag)>,
-    pub produces: BTreeSet<(Node, Tag)>,
+    pub subtypes: Cow<'a, Subtypes>,
 }
 
 /// Saturate the graph, returning one sketch per input node. Edges refer to those same
 /// nodes, so recursive shapes remain finite. Scalar evidence is not checked for consistency.
 pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
-    Ok(solve_inner(g, false)?.types)
+    Ok(saturate(g)?.types)
 }
 
-pub(crate) fn saturate(g: &Graph) -> Result<Saturation, String> {
-    solve_inner(g, true)
-}
-
-fn solve_inner(g: &Graph, collect: bool) -> Result<Saturation, String> {
-    let count = validate(g)?;
+pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
+    validate(g)?;
     let mut types = Vec::new();
     types
         .try_reserve_exact(g.count)
         .map_err(|error| format!("allocating sketches for {} nodes: {error}", g.count))?;
     types.resize_with(g.count, Inferred::default);
-    let mut result = Saturation {
-        types,
-        subtypes: if collect || !g.affines.is_empty() {
-            g.subtypes.clone()
-        } else {
-            BTreeSet::new()
-        },
-        fields: if collect {
-            g.fields.clone()
-        } else {
-            BTreeSet::new()
-        },
-        requires: BTreeSet::new(),
-        produces: BTreeSet::new(),
-    };
-    add_affine_identities(&g.affines, &mut result.subtypes);
-    if count == 0 || (g.fields.is_empty() && g.requires.is_empty() && g.produces.is_empty()) {
-        return Ok(result);
+    let mut subtypes = Cow::Borrowed(&g.subtypes);
+    add_affine_identities(&g.affines, &mut subtypes);
+    if !g.fields.is_empty() {
+        let projected = saturate_fields(g, &mut subtypes)?;
+        shape::record(g, &subtypes, &projected, &mut types);
     }
+    evidence::propagate(g, &subtypes, &mut types);
+    Ok(Saturation { types, subtypes })
+}
 
+fn saturate_fields(g: &Graph, subtypes: &mut Cow<'_, Subtypes>) -> Result<Projected, String> {
+    // One observed target cannot generate variance, even after address projection.
+    if g.fields.len() == 1 {
+        return if g.affines.is_empty() {
+            Ok(Projected::default())
+        } else {
+            AddressGraph::new(g.count, subtypes, &g.affines).project(g)
+        };
+    }
     let mut db = EGraph::default().with_num_threads(1);
     db.parse_and_run_program(Some("subtyping.egg".into()), RULES)
         .map_err(egg_error)?;
     db.update(|mut state| {
-        for &(sub, sup) in &g.subtypes {
+        for &(sub, sup) in subtypes.iter() {
             state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
-        }
-        for &(sub, sup) in &result.subtypes {
-            if !g.subtypes.contains(&(sub, sup)) {
-                state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
-            }
-        }
-        for &a in &g.affines {
-            if a.kind == AffineKind::Exact && a.base != a.result {
-                state.add("AffineBase", (a.base.0 as i64, a.result.0 as i64))?;
-            }
         }
         add_chain_shortcuts(&mut state, g)?;
         for &observation in &g.fields {
             add_field(&mut state, "FieldEdge", observation)?;
-        }
-        for &(node, tag) in &g.requires {
-            state.add("Requires", (node.0 as i64, tag_code(tag)))?;
-        }
-        for &(node, tag) in &g.produces {
-            state.add("Produces", (node.0 as i64, tag_code(tag)))?;
         }
         Ok(())
     })
     .map_err(egg_error)?;
     let mut projected = Projected::default();
     loop {
-        if !g.affines.is_empty() && !g.fields.is_empty() {
-            let incoming = AddressGraph::new(g.count, &result.subtypes, &g.affines);
-            let next = incoming.project(&g.fields)?;
-            db.update(|mut state| {
-                for &field in next.direct.difference(&projected.direct) {
-                    add_field(&mut state, "FieldEdge", field)?;
-                }
-                for &field in next.inherited.difference(&projected.inherited) {
-                    add_field(&mut state, "SuperField", field)?;
-                    add_field(&mut state, "SketchEdge", field)?;
-                }
-                for &field in next.aligned.difference(&projected.aligned) {
-                    add_field(&mut state, "SketchEdge", field)?;
-                }
-                Ok(())
-            })
-            .map_err(egg_error)?;
-            projected.direct.extend(next.direct);
-            projected.inherited.extend(next.inherited);
-            projected.aligned.extend(next.aligned);
+        if !g.affines.is_empty() {
+            let incoming = AddressGraph::new(g.count, subtypes, &g.affines);
+            let next = incoming.project(g)?;
+            db.update(|mut state| projected.merge(next, &mut state))
+                .map_err(egg_error)?;
         }
         db.parse_and_run_program(None, "(run-schedule (saturate (run)))")
             .map_err(egg_error)?;
-        if !collect && (g.affines.is_empty() || g.fields.is_empty()) {
-            break;
-        }
-        let before = result.subtypes.len();
+        let before = subtypes.len();
         db.update(|state| {
             read_relation(&state, "Variance", |[a, b]| {
-                result.subtypes.insert((node_id(a)?, node_id(b)?));
+                insert_subtype(subtypes, (node_id(a)?, node_id(b)?));
                 Ok(())
             })
         })
         .map_err(egg_error)?;
-        if result.subtypes.len() == before || g.affines.is_empty() {
+        if subtypes.len() == before || g.affines.is_empty() {
             break;
         }
     }
 
-    if collect {
-        result.fields.extend(projected.direct.iter().copied());
-    }
-    let types = &mut result.types;
-    for &(base, field, target) in g.fields.iter().chain(&projected.direct) {
-        record_field(types, base, field, target)?;
-    }
-    db.update(|state| {
-        read_relation(&state, "Evidence", |[n, tag]| {
-            sketch(types, node_id(n)?)?.tags.insert(inferred_tag(tag)?);
-            Ok(())
-        })?;
-        if collect {
-            for (relation, evidence) in [
-                ("Requires", &mut result.requires),
-                ("Produces", &mut result.produces),
-            ] {
-                read_relation(&state, relation, |[n, tag]| {
-                    evidence.insert((node_id(n)?, inferred_tag(tag)?));
-                    Ok(())
-                })?;
-            }
-        }
-        read_relation(
-            &state,
-            "SketchEdge",
-            |[n, access, offset, width, target]| {
-                let base = node_id(n)?;
-                let target = node_id(target)?;
-                let width = u16::try_from(width)
-                    .ok()
-                    .and_then(Width::new)
-                    .ok_or_else(|| format!("invalid inferred width {width}"))?;
-                let access = match access {
-                    0 => AccessKind::Load,
-                    1 => AccessKind::Store,
-                    _ => return Err(format!("invalid inferred access kind {access}")),
-                };
-                let field = Field {
-                    offset,
-                    width,
-                    access,
-                };
-                // Prefer a base's own projection when it was observed. For absent labels,
-                // use the existing witness nodes instead of inventing or unifying projections.
-                let key = (base, field, Node(0))..=(base, field, Node(usize::MAX));
-                if g.fields.range(key.clone()).next().is_none()
-                    && projected.direct.range(key).next().is_none()
-                {
-                    record_field(types, base, field, target)?;
-                }
-                Ok(())
-            },
-        )
-    })
-    .map_err(egg_error)?;
-    Ok(result)
-}
-
-fn inferred_tag(tag: i64) -> Result<Tag, String> {
-    usize::try_from(tag)
-        .ok()
-        .and_then(|i| TAGS.get(i))
-        .copied()
-        .ok_or_else(|| format!("invalid inferred tag {tag}"))
+    Ok(projected)
 }
 
 fn add_field(
@@ -271,11 +132,17 @@ fn add_field(
     Ok(())
 }
 
-fn add_affine_identities(affines: &BTreeSet<Affine>, subtypes: &mut Subtypes) {
+fn insert_subtype(subtypes: &mut Cow<'_, Subtypes>, edge: (Node, Node)) {
+    if !subtypes.contains(&edge) {
+        subtypes.to_mut().insert(edge);
+    }
+}
+
+fn add_affine_identities(affines: &BTreeSet<Affine>, subtypes: &mut Cow<'_, Subtypes>) {
     let mut incoming = BTreeMap::new();
     for &a in affines.iter().filter(|a| a.kind == AffineKind::Exact) {
         if a.identity() && a.base != a.result {
-            subtypes.insert((a.base, a.result));
+            insert_subtype(subtypes, (a.base, a.result));
         }
         incoming
             .entry((a.width, a.result))
@@ -308,7 +175,7 @@ fn add_affine_identities(affines: &BTreeSet<Affine>, subtypes: &mut Subtypes) {
                 if let Some(base) = previous
                     && base != a.result
                 {
-                    subtypes.insert((base, a.result));
+                    insert_subtype(subtypes, (base, a.result));
                 }
                 if let Some(next) = children.get(&(width, a.result)) {
                     stack.push((offset, previous, next.iter()));
@@ -331,9 +198,34 @@ fn add_affine_identities(affines: &BTreeSet<Affine>, subtypes: &mut Subtypes) {
 
 #[derive(Default)]
 struct Projected {
-    direct: BTreeSet<Observation>,
-    inherited: BTreeSet<Observation>,
-    aligned: BTreeSet<Observation>,
+    direct: BTreeMap<Observation, Witnesses>,
+    inherited: BTreeMap<Observation, Witnesses>,
+    aligned: BTreeMap<Observation, Witnesses>,
+}
+
+impl Projected {
+    fn merge(&mut self, next: Self, state: &mut FullState<'_, '_>) -> Result<(), Error> {
+        for (old, new, relation) in [
+            (&mut self.direct, next.direct, Some("FieldEdge")),
+            (&mut self.inherited, next.inherited, Some("SuperField")),
+            (&mut self.aligned, next.aligned, None),
+        ] {
+            for (observation, origins) in new {
+                match old.entry(observation) {
+                    Entry::Vacant(slot) => {
+                        if let Some(relation) = relation {
+                            add_field(state, relation, observation)?;
+                        }
+                        slot.insert(origins);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        slot.get_mut().merge(&origins);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -498,7 +390,7 @@ impl<'a> AddressGraph<'a> {
         }
     }
 
-    fn project(&self, observations: &BTreeSet<Observation>) -> Result<Projected, String> {
+    fn project(&self, g: &Graph) -> Result<Projected, String> {
         // Acyclic joins can also have exponentially many candidate offsets. Fail
         // explicitly on such inputs rather than conflating independent paths.
         const MAX_DEMANDS: usize = 1_000_000;
@@ -511,10 +403,11 @@ impl<'a> AddressGraph<'a> {
         // such ancestor leaves the stack (all shallower ancestors stay with it).
         let mut memo = BTreeMap::new();
         let mut on_path = vec![None; self.component.len()];
-        for &(at, field, target) in observations {
+        for observation @ &(at, field, target) in &g.fields {
             if self.component[at.0] == usize::MAX {
                 continue;
             }
+            let origins = g.field_origins.get(observation);
             memo.clear();
             debug_assert!(pending.is_empty());
             let seed = Demand {
@@ -550,7 +443,12 @@ impl<'a> AddressGraph<'a> {
                             ProjectionKind::Inherited => &mut out.inherited,
                             ProjectionKind::Aligned => &mut out.aligned,
                         };
-                        dest.insert((step.to, Field { offset, ..field }, target));
+                        let witness = dest
+                            .entry((step.to, Field { offset, ..field }, target))
+                            .or_default();
+                        if let Some(origins) = origins {
+                            witness.merge(origins);
+                        }
                     }
                     if there == usize::MAX {
                         continue;
@@ -618,7 +516,7 @@ impl<'a> AddressGraph<'a> {
     }
 }
 
-// Egglog propagates witnesses one edge per round. Along an unbranched path, add a link
+// Egglog propagates supertype projections one edge per round. Along an unbranched path, add a link
 // for each aligned interval of length 2, 4, 8, ... . These are existing subtype paths,
 // not new variance constraints. A path of n edges needs fewer than n shortcuts, and any
 // segment within it decomposes into O(log n) intervals (including single edges).
@@ -678,7 +576,7 @@ fn add_chain_shortcuts(state: &mut FullState<'_, '_>, g: &Graph) -> Result<(), E
     Ok(())
 }
 
-fn validate(g: &Graph) -> Result<i64, String> {
+fn validate(g: &Graph) -> Result<(), String> {
     let check = |Node(id)| {
         if id < g.count {
             Ok(())
@@ -704,7 +602,23 @@ fn validate(g: &Graph) -> Result<i64, String> {
     for &(node, _) in g.requires.iter().chain(&g.produces) {
         check(node)?;
     }
-    i64::try_from(g.count).map_err(|_| format!("too many graph nodes: {}", g.count))
+    for &(node, _) in g.tag_origins.keys() {
+        check(node)?;
+    }
+    for &(base, _, target) in g.field_origins.keys() {
+        check(base)?;
+        check(target)?;
+    }
+    for &(narrow, wide, tag) in &g.extensions {
+        check(narrow)?;
+        check(wide)?;
+        if !matches!(tag, Tag::Signed | Tag::Unsigned) {
+            return Err(format!("invalid extension tag: {tag:?}"));
+        }
+    }
+    i64::try_from(g.count)
+        .map(|_| ())
+        .map_err(|_| format!("too many graph nodes: {}", g.count))
 }
 
 fn egg_error(error: Error) -> String {
@@ -715,24 +629,6 @@ fn node_id(id: i64) -> Result<Node, String> {
     usize::try_from(id)
         .map(Node)
         .map_err(|_| format!("invalid inferred node {id}"))
-}
-
-fn sketch(types: &mut [Inferred], node: Node) -> Result<&mut Inferred, String> {
-    types
-        .get_mut(node.0)
-        .ok_or_else(|| format!("invalid inferred node {}", node.0))
-}
-
-fn record_field(
-    types: &mut [Inferred],
-    base: Node,
-    field: Field,
-    target: Node,
-) -> Result<(), String> {
-    let ty = sketch(types, base)?;
-    ty.tags.insert(Tag::Pointer);
-    ty.fields.entry(field).or_default().insert(target);
-    Ok(())
 }
 
 fn read_relation<const N: usize>(

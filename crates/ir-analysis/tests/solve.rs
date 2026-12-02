@@ -285,9 +285,11 @@ fn unrelated_values_with_a_shared_supertype_do_not_unify() -> Result<(), String>
         types[right.0].tags,
         BTreeSet::from([Tag::Pointer, Tag::Boolean])
     );
+    // Both branches were dereferenced, but neither produces a Pointer and their
+    // common supertype was not dereferenced. Inheritance only supplies shape.
     assert_eq!(
         types[joined.0].tags,
-        BTreeSet::from([Tag::Pointer, Tag::Integer, Tag::Boolean])
+        BTreeSet::from([Tag::Integer, Tag::Boolean])
     );
     assert_eq!(types[joined.0].fields[&read], BTreeSet::from([rvalue]));
     assert_eq!(types[joined.0].fields[&write], BTreeSet::from([lvalue]));

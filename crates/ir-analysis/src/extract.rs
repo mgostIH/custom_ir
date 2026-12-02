@@ -1,21 +1,39 @@
-use crate::{CallInfo, Signature, frame::Frame, model::*};
+use crate::{
+    CallInfo, Signature,
+    frame::Frame,
+    model::{
+        Direction::{Produces, Requires},
+        Strength::{Strong, Weak},
+        *,
+    },
+    stride::IndexedAccess,
+    value::{AbsVal, ValueAnalysis},
+};
 use arch_common::Abi;
 use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
-    provenance::{Address, Site},
+    provenance::{Address, Provenance, Site},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) struct Local {
     pub graph: Graph,
     pub values: BTreeMap<ValueId, Node>,
+    pub widths: BTreeMap<Node, Width>,
+    pub facts: BTreeMap<Node, AbsVal>,
     pub scoped_nodes: Vec<Node>,
     pub signature: Signature,
     pub calls: BTreeMap<BlockId, CallInfo>,
     pub constant_accesses: Vec<(Site, ConstantAccess)>,
     pub strided: BTreeMap<Site, StridedAccess>,
 }
+
+pub(crate) struct ExtractContext<'a> {
+    pub indexed: Vec<IndexedAccess>,
+    pub ranges: &'a ValueAnalysis,
+}
+
 type Regs = BTreeSet<RegId>;
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct Interface {
@@ -185,15 +203,94 @@ struct Extract<'a> {
     g: Graph,
     ids: BTreeMap<ValueId, Node>,
     defs: BTreeMap<ValueId, &'a Inst>,
+    register_widths: BTreeMap<RegId, Width>,
+    widths: BTreeMap<Node, Width>,
+    facts: BTreeMap<Node, AbsVal>,
+    function: Address,
+    provenance: Option<&'a Provenance>,
     pointer_width: Width,
     mem: Vec<(Site, Node, Field, Node)>,
     constant_accesses: Vec<(Site, ConstantAccess)>,
 }
 impl Extract<'_> {
+    fn typed(&mut self, width: Width) -> Node {
+        let node = self.g.fresh();
+        self.widths.insert(node, width);
+        node
+    }
+
+    fn register(&mut self, reg: RegId) -> Node {
+        if let Some(&width) = self.register_widths.get(&reg) {
+            self.typed(width)
+        } else {
+            self.g.fresh()
+        }
+    }
+
+    fn record_fact(&mut self, node: Node, fact: AbsVal) {
+        if fact != AbsVal::top(fact.width()) {
+            self.facts.insert(node, fact);
+        }
+    }
+
+    fn bit_constant(&mut self, node: Node, bits: &Bits) {
+        self.record_fact(node, AbsVal::constant(bits.width(), bits.low_u64()));
+    }
+
+    fn definition_fact(&mut self, id: ValueId, block: BlockId, ranges: &ValueAnalysis) {
+        // The defining block's exit covers every execution of this definition.
+        // A successor's exit can refine that same value for only one path.
+        if let Some(fact) = ranges.operand(block, &Operand::Value(id)) {
+            self.record_fact(self.ids[&id], fact);
+        }
+    }
+
+    fn origins(&self, site: Site) -> Witnesses {
+        Witnesses::at(self.function, site, self.provenance)
+    }
+
+    fn require(&mut self, node: Node, tag: Tag, strength: Strength, origins: &Witnesses) {
+        self.g.observe(
+            node,
+            Claim {
+                direction: Requires,
+                strength,
+                tag,
+            },
+            origins,
+        );
+    }
+
+    fn produce(&mut self, node: Node, tag: Tag, strength: Strength, origins: &Witnesses) {
+        self.g.observe(
+            node,
+            Claim {
+                direction: Produces,
+                strength,
+                tag,
+            },
+            origins,
+        );
+    }
+
+    fn field(&mut self, base: Node, field: Field, value: Node, origins: &Witnesses) {
+        self.g.field(base, field, value);
+        self.g
+            .field_origins
+            .entry((base, field, value))
+            .or_default()
+            .merge(origins);
+        self.require(base, Tag::Pointer, Strong, origins);
+    }
+
     fn arg(&mut self, v: &Operand) -> Node {
         match v {
             Operand::Value(id) => self.ids[id],
-            Operand::Imm(_) => self.g.fresh(),
+            Operand::Imm(bits) => {
+                let node = self.typed(bits.width());
+                self.bit_constant(node, bits);
+                node
+            }
         }
     }
 
@@ -273,6 +370,9 @@ impl Extract<'_> {
     }
 
     fn ordinary(&mut self, i: &Inst, site: Site) {
+        let witnesses = std::cell::OnceCell::new();
+        let (function, provenance) = (self.function, self.provenance);
+        let origins = || witnesses.get_or_init(|| Witnesses::at(function, site, provenance));
         let mut args = i.args.iter().map(|x| self.arg(x));
         let a = args.next();
         let b = args.next();
@@ -280,15 +380,14 @@ impl Extract<'_> {
         let d = args.next();
         let result = i.results.first().map(|p| self.ids[&p.id]);
         let ab = || (a.expect("verified lhs"), b.expect("verified rhs"));
-        if let Some(n) = result
-            && i.results[0].width == Width::B1
-        {
-            self.g.produce(n, Tag::Boolean);
+        for p in &i.results {
+            if p.width == Width::B1 {
+                self.produce(self.ids[&p.id], Tag::Boolean, Strong, origins());
+            }
         }
         match &i.op {
             Op::ReadMem(m) | Op::WriteMem(m) => {
                 let addr = a.expect("verified address");
-                self.g.require(addr, Tag::Pointer);
                 let (access, value) = if let Some(v) = result {
                     (AccessKind::Load, v)
                 } else {
@@ -312,10 +411,10 @@ impl Extract<'_> {
                 }
                 self.mem.push((site, addr, field, value));
             }
-            Op::Const(_) => {}
+            Op::Const(bits) => self.bit_constant(result.expect("constant result"), bits),
             Op::Select => {
                 let n = result.expect("select result");
-                self.g.require(a.expect("condition"), Tag::Boolean);
+                self.require(a.expect("condition"), Tag::Boolean, Strong, origins());
                 self.g.flow(b.expect("true"), n);
                 self.g.flow(c.expect("false"), n);
             }
@@ -324,6 +423,7 @@ impl Extract<'_> {
                 let n = result.expect("binary result");
                 match op {
                     Binary::Add | Binary::Sub => {
+                        self.numeric(Some(n), &[x, y], origins());
                         self.arithmetic(i, x, y, n, *op == Binary::Sub);
                     }
                     Binary::And => {
@@ -341,18 +441,24 @@ impl Extract<'_> {
                                 kind: AffineKind::Alignment,
                             });
                         } else {
-                            self.numeric(n, &[x, y], None);
+                            self.numeric(Some(n), &[x, y], origins());
                         }
                     }
-                    Binary::SDiv | Binary::SRem | Binary::SLt | Binary::SLe => {
-                        self.numeric(n, &[x, y], Some(Tag::Signed))
+                    Binary::SDiv | Binary::SRem => {
+                        self.typed_numeric(Some(n), &[x, y], Tag::Signed, origins());
                     }
-                    Binary::UDiv | Binary::URem | Binary::ULt | Binary::ULe => {
-                        self.numeric(n, &[x, y], Some(Tag::Unsigned))
+                    Binary::UDiv | Binary::URem => {
+                        self.typed_numeric(Some(n), &[x, y], Tag::Unsigned, origins());
+                    }
+                    Binary::SLt | Binary::SLe => {
+                        self.typed_numeric(None, &[x, y], Tag::Signed, origins());
+                    }
+                    Binary::ULt | Binary::ULe => {
+                        self.typed_numeric(None, &[x, y], Tag::Unsigned, origins());
                     }
                     Binary::AShr => {
-                        self.numeric(n, &[x], Some(Tag::Signed));
-                        self.g.require(y, Tag::Integer);
+                        self.typed_numeric(Some(n), &[x], Tag::Signed, origins());
+                        self.require(y, Tag::Integer, Weak, origins());
                     }
                     Binary::Rol | Binary::Ror => {
                         let identity = self.constant(&i.args[1]).is_some_and(|k| {
@@ -370,49 +476,53 @@ impl Extract<'_> {
                         if identity || (*op == Binary::Ror && self.word_load_rotate(i)) {
                             self.g.flow(x, n);
                         }
-                        self.g.require(y, Tag::Integer);
+                        self.require(y, Tag::Integer, Weak, origins());
                     }
                     Binary::Eq | Binary::Ne => {}
                     Binary::Xor | Binary::Or | Binary::Shl | Binary::LShr | Binary::Mul => {
-                        self.numeric(n, &[x, y], None)
+                        self.numeric(Some(n), &[x, y], origins());
                     }
                 }
             }
             Op::Adc | Op::Sbb => {
                 let (x, y) = ab();
                 let n = result.expect("arithmetic result");
+                self.numeric(Some(n), &[x, y], origins());
                 if self
                     .constant(&i.args[2])
                     .is_some_and(|flag| flag.low_u64() == 0)
                 {
                     self.arithmetic(i, x, y, n, i.op == Op::Sbb);
                 }
-                self.g.require(c.expect("flag"), Tag::Boolean);
-                for p in &i.results[1..] {
-                    self.g.produce(self.ids[&p.id], Tag::Boolean);
-                }
+                self.require(c.expect("flag"), Tag::Boolean, Strong, origins());
             }
             Op::SExt(_) | Op::ZExt(_) => {
                 let n = result.expect("extension result");
                 let x = a.expect("extension input");
+                if self.widths[&x] == self.widths[&n] {
+                    self.g.flow(x, n);
+                    return;
+                }
                 let tag = if matches!(i.op, Op::SExt(_)) {
                     Tag::Signed
                 } else {
                     Tag::Unsigned
                 };
-                self.numeric(n, &[x], Some(tag));
-                self.g.produce(n, tag);
+                // Register normalization alone is not a scalar interpretation of
+                // a narrow load. Only matching strong demands on the extended
+                // value can travel back along this relation.
+                self.numeric(Some(n), &[x], origins());
+                self.require(x, tag, Weak, origins());
+                self.produce(n, tag, Weak, origins());
+                self.g.extensions.insert((x, n, tag));
             }
             Op::Trunc(_) | Op::Extract { .. } => {
-                let x = a.expect("slice input");
-                self.g.require(x, Tag::Integer);
-                self.g.produce(result.expect("slice result"), Tag::Integer);
+                self.numeric(result, &[a.expect("slice input")], origins());
             }
-            Op::Unary(_) | Op::Concat | Op::LaneMap { .. } | Op::ByteSelect => {
-                for v in [a, b].into_iter().flatten() {
-                    self.g.require(v, Tag::Integer);
-                }
-                self.g.produce(result.expect("result"), Tag::Integer);
+            Op::Unary(_) => self.numeric(result, &[a.expect("unary input")], origins()),
+            Op::Concat | Op::LaneMap { .. } | Op::ByteSelect => {
+                let (x, y) = ab();
+                self.numeric(result, &[x, y], origins());
             }
             Op::Fp(i) => {
                 let float = |f| {
@@ -431,7 +541,7 @@ impl Extract<'_> {
                     tag
                 };
                 for x in args[..count - 1].iter().flatten() {
-                    self.g.require(*x, input_tag);
+                    self.require(*x, input_tag, Strong, origins());
                 }
                 let output_tag = match i.kind {
                     FpKind::Convert(dst) => float(dst),
@@ -451,7 +561,9 @@ impl Extract<'_> {
                     | FpKind::Fma
                     | FpKind::Sqrt => tag,
                 };
-                self.g.produce(result.expect("FP result"), output_tag);
+                if output_tag != Tag::Boolean {
+                    self.produce(result.expect("FP result"), output_tag, Strong, origins());
+                }
             }
             Op::ReadReg(..) | Op::WriteReg(..) => unreachable!("versioned register handling"),
             Op::Barrier(_)
@@ -461,13 +573,28 @@ impl Extract<'_> {
             | Op::ReadInput(..) => {}
         }
     }
-    fn numeric(&mut self, result: Node, args: &[Node], tag: Option<Tag>) {
-        self.g.produce(result, Tag::Integer);
-        for &x in args {
-            self.g.require(x, Tag::Integer);
-            if let Some(t) = tag {
-                self.g.require(x, t);
-            }
+    fn numeric(&mut self, result: Option<Node>, args: &[Node], origins: &Witnesses) {
+        if let Some(result) = result {
+            self.produce(result, Tag::Integer, Weak, origins);
+        }
+        for &arg in args {
+            self.require(arg, Tag::Integer, Weak, origins);
+        }
+    }
+
+    fn typed_numeric(
+        &mut self,
+        result: Option<Node>,
+        args: &[Node],
+        tag: Tag,
+        origins: &Witnesses,
+    ) {
+        self.numeric(result, args, origins);
+        if let Some(result) = result {
+            self.produce(result, tag, Strong, origins);
+        }
+        for &arg in args {
+            self.require(arg, tag, Strong, origins);
         }
     }
 }
@@ -478,38 +605,55 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    indexed: Vec<crate::stride::IndexedAccess>,
-    ranges: &crate::value::ValueAnalysis,
+    ExtractContext { indexed, ranges }: ExtractContext<'_>,
+    provenance: Option<&Provenance>,
 ) -> Local {
-    let mut g = Graph::default();
-    let ids = f
-        .params
-        .iter()
-        .chain(f.blocks.iter().flat_map(|b| {
-            b.params
-                .iter()
-                .chain(b.insts.iter().flat_map(|i| &i.results))
-        }))
-        .map(|p| (p.id, g.fresh()))
-        .collect();
     let mut x = Extract {
-        g,
-        ids,
-        defs: f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .flat_map(|i| i.results.iter().map(move |p| (p.id, i)))
-            .collect(),
+        g: Graph::default(),
+        ids: BTreeMap::new(),
+        defs: BTreeMap::new(),
+        register_widths: BTreeMap::new(),
+        widths: BTreeMap::new(),
+        facts: BTreeMap::new(),
+        function: key,
+        provenance,
         pointer_width: abi.pointer_width,
         mem: vec![],
         constant_accesses: vec![],
     };
+    for p in &f.params {
+        let node = x.typed(p.width);
+        x.ids.insert(p.id, node);
+    }
+    for (n, bb) in f.blocks.iter().enumerate() {
+        let block = BlockId(n as u32);
+        for p in &bb.params {
+            let node = x.typed(p.width);
+            x.ids.insert(p.id, node);
+            x.definition_fact(p.id, block, ranges);
+        }
+        for i in &bb.insts {
+            if let Op::ReadReg(r, w) | Op::WriteReg(r, w) = i.op {
+                x.register_widths.insert(r, w);
+            }
+            for p in &i.results {
+                let node = x.typed(p.width);
+                x.ids.insert(p.id, node);
+                x.defs.insert(p.id, i);
+                if !matches!(i.op, Op::Const(_)) {
+                    x.definition_fact(p.id, block, ranges);
+                }
+            }
+        }
+    }
+    x.register_widths
+        .entry(abi.stack_pointer)
+        .or_insert(abi.pointer_width);
     let interface = &known[&key];
     let live = liveness(f, &interface.outputs, known, abi);
     let entries: Vec<BTreeMap<_, _>> = live
         .iter()
-        .map(|rs| rs.iter().map(|&r| (r, x.g.fresh())).collect())
+        .map(|rs| rs.iter().map(|&r| (r, x.register(r))).collect())
         .collect();
     let mut initial = entries[0].clone();
     if f.blocks
@@ -517,20 +661,20 @@ pub(crate) fn extract(
         .any(|b| b.term.edges().any(|e| e.block == BlockId(0)))
     {
         // The external entry is an additional predecessor, not the loop backedge.
-        for value in initial.values_mut() {
-            let external = x.g.fresh();
+        for (&r, value) in &mut initial {
+            let external = x.register(r);
             x.g.flow(external, *value);
             *value = external;
         }
     }
     let signature = Signature {
         params: f.params.iter().map(|p| x.ids[&p.id]).collect(),
-        returns: f.returns.iter().map(|_| x.g.fresh()).collect(),
+        returns: f.returns.iter().map(|&w| x.typed(w)).collect(),
         inputs: interface.inputs.iter().map(|r| (*r, initial[r])).collect(),
         outputs: interface
             .outputs
             .iter()
-            .map(|&r| (r, x.g.fresh()))
+            .map(|&r| (r, x.register(r)))
             .collect(),
     };
     let mut calls = BTreeMap::new();
@@ -538,18 +682,27 @@ pub(crate) fn extract(
         let mut regs = entries[n].clone();
         let block = BlockId(n as u32);
         for (index, i) in bb.insts.iter().enumerate() {
+            let site = Site::Inst(block, index);
             if let Op::ReadReg(r, _) = i.op {
-                let val = *regs.entry(r).or_insert_with(|| x.g.fresh());
+                let val = *regs.entry(r).or_insert_with(|| x.register(r));
                 // This SSA read and the current register version are the *same* value, not
                 // independent subtype witnesses. A later write creates a different version.
                 let result = x.ids[&i.results[0].id];
                 x.g.flow(val, result);
                 x.g.flow(result, val);
+                if r == abi.stack_pointer {
+                    let origins = x.origins(site);
+                    x.produce(result, Tag::Pointer, Weak, &origins);
+                }
             } else if let Op::WriteReg(r, _) = i.op {
                 let val = x.arg(&i.args[0]);
+                if r == abi.stack_pointer {
+                    let origins = x.origins(site);
+                    x.require(val, Tag::Pointer, Weak, &origins);
+                }
                 regs.insert(r, val);
             } else {
-                x.ordinary(i, Site::Inst(block, index));
+                x.ordinary(i, site);
                 if opaque(&i.op) {
                     regs.clear();
                 }
@@ -560,13 +713,13 @@ pub(crate) fn extract(
             let mut sig = Signature::default();
             for r in footprint.inputs {
                 sig.inputs
-                    .insert(r, *regs.entry(r).or_insert_with(|| x.g.fresh()));
+                    .insert(r, *regs.entry(r).or_insert_with(|| x.register(r)));
             }
             regs.retain(|r, _| preserved(abi, *r));
             if abi.call_return_stack_adjust != 0
                 && let Some(sp) = regs.get_mut(&abi.stack_pointer)
             {
-                let result = x.g.fresh();
+                let result = x.typed(abi.pointer_width);
                 x.g.affine(Affine {
                     base: *sp,
                     result,
@@ -577,7 +730,7 @@ pub(crate) fn extract(
                 *sp = result;
             }
             for r in footprint.outputs {
-                let val = x.g.fresh();
+                let val = x.register(r);
                 sig.outputs.insert(r, val);
                 regs.insert(r, val);
             }
@@ -604,12 +757,13 @@ pub(crate) fn extract(
         }
         if let Term::BranchIf { cond, .. } = &bb.term {
             let v = x.arg(cond);
-            x.g.require(v, Tag::Boolean);
+            let origins = x.origins(Site::Term(block));
+            x.require(v, Tag::Boolean, Strong, &origins);
         }
         for edge in bb.term.edges() {
             let idx = edge.block.0 as usize;
             for (&r, &dst) in &entries[idx] {
-                let src = *regs.entry(r).or_insert_with(|| x.g.fresh());
+                let src = *regs.entry(r).or_insert_with(|| x.register(r));
                 x.g.flow(src, dst);
             }
             for (p, o) in f.blocks[idx].params.iter().zip(&edge.args) {
@@ -627,7 +781,7 @@ pub(crate) fn extract(
         .scoped
         .iter()
         .map(|web| {
-            let n = x.g.fresh();
+            let n = x.typed(web.width);
             slots.extend(
                 web.reads
                     .iter()
@@ -647,29 +801,25 @@ pub(crate) fn extract(
             slots.insert(site, Content::Stack(offset));
         }
     }
-    let indexed: BTreeMap<_, _> = indexed
-        .into_iter()
-        .map(|a| {
-            let Site::Inst(block, _) = a.site else {
+    let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.site, a)).collect();
+    let mut strided = BTreeMap::new();
+    for (site, addr, mut field, val) in std::mem::take(&mut x.mem) {
+        let origins = x.origins(site);
+        if let Some(a) = indexed.get(&site) {
+            let Site::Inst(block, _) = site else {
                 unreachable!("strided memory instruction")
             };
             let base = x.arg(&a.base);
-            x.g.require(base, Tag::Pointer);
-            let constant = ranges
+            x.require(base, Tag::Pointer, Strong, &origins);
+            let constant_base = ranges
                 .operand(block, &a.base)
-                .and_then(|v| v.unsigned())
+                .and_then(AbsVal::unsigned)
                 .and_then(|(lo, hi)| (lo == hi).then_some(lo));
-            (a.site, (a, base, constant))
-        })
-        .collect();
-    let mut strided = BTreeMap::new();
-    for (site, addr, mut field, val) in x.mem {
-        if let Some((a, base, constant_base)) = indexed.get(&site) {
             strided.insert(
                 site,
                 StridedAccess {
-                    base: *base,
-                    constant_base: *constant_base,
+                    base,
+                    constant_base,
                     offset: a.offset,
                     stride: a.stride,
                     index: a.index,
@@ -684,21 +834,27 @@ pub(crate) fn extract(
             );
         }
         match slots.get(&site) {
-            Some(Content::Web(web)) => match field.access {
-                AccessKind::Load => x.g.flow(*web, val),
-                AccessKind::Store => x.g.flow(val, *web),
-            },
-            Some(Content::Stack(off)) => {
-                field.offset = *off;
-                let base = *stack.get_or_insert_with(|| x.g.fresh());
-                x.g.field(base, field, val);
+            Some(Content::Web(web)) => {
+                x.require(addr, Tag::Pointer, Strong, &origins);
+                match field.access {
+                    AccessKind::Load => x.g.flow(*web, val),
+                    AccessKind::Store => x.g.flow(val, *web),
+                }
             }
-            None => x.g.field(addr, field, val),
+            Some(Content::Stack(off)) => {
+                x.require(addr, Tag::Pointer, Strong, &origins);
+                field.offset = *off;
+                let base = *stack.get_or_insert_with(|| x.typed(abi.pointer_width));
+                x.field(base, field, val, &origins);
+            }
+            None => x.field(addr, field, val, &origins),
         }
     }
     Local {
         graph: x.g,
         values: x.ids,
+        widths: x.widths,
+        facts: x.facts,
         scoped_nodes,
         signature,
         calls,

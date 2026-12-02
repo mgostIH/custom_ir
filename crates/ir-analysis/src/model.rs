@@ -1,6 +1,9 @@
 //! A finite graph of observed capabilities, not source-language declarations. Evidence can
 //! conflict: a value may be both dereferenced and used as a signed integer by optimized code.
-use ir_core::ast::Width;
+use ir_core::{
+    ast::Width,
+    provenance::{Address, Provenance, Site},
+};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct Node(pub usize);
@@ -14,6 +17,95 @@ pub enum Tag {
     Float64,
     Boolean,
 }
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub enum Direction {
+    Requires,
+    Produces,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub enum Strength {
+    Weak,
+    Strong,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct Claim {
+    pub direction: Direction,
+    pub strength: Strength,
+    pub tag: Tag,
+}
+
+/// A site in the *originating* function, even on an instantiated callee summary.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct Origin {
+    pub function: Address,
+    pub site: Site,
+    /// Only populated from caller-supplied provenance matching the analyzed IR.
+    pub address: Option<Address>,
+}
+
+/// Keep the four lexicographically smallest distinct origins. Union is deterministic,
+/// associative and idempotent, including when a call-graph cycle reaches the cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Witnesses(Vec<Origin>);
+
+impl Witnesses {
+    pub const LIMIT: usize = 4;
+
+    pub fn at(function: Address, site: Site, provenance: Option<&Provenance>) -> Self {
+        let mut set = Self::default();
+        if let Some(bundle) = provenance.and_then(|p| p.get(&site)) {
+            for source in bundle.iter() {
+                set.insert(Origin {
+                    function,
+                    site,
+                    address: Some(source.address),
+                });
+            }
+        }
+        if set.is_empty() {
+            set.insert(Origin {
+                function,
+                site,
+                address: None,
+            });
+        }
+        set
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Origin> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn insert(&mut self, origin: Origin) -> bool {
+        let Err(index) = self.0.binary_search(&origin) else {
+            return false;
+        };
+        if index == Self::LIMIT {
+            return false;
+        }
+        if self.0.len() == Self::LIMIT {
+            self.0.pop();
+        }
+        self.0.insert(index, origin);
+        true
+    }
+
+    pub fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for &origin in &other.0 {
+            changed |= self.insert(origin);
+        }
+        changed
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub enum AccessKind {
     Load,
@@ -100,6 +192,10 @@ pub struct Graph {
     pub affines: BTreeSet<Affine>,
     pub requires: BTreeSet<(Node, Tag)>,
     pub produces: BTreeSet<(Node, Tag)>,
+    pub tag_origins: BTreeMap<(Node, Claim), Witnesses>,
+    pub field_origins: BTreeMap<(Node, Field, Node), Witnesses>,
+    /// Extension of a narrow operand to a wide result. Not a subtype/copy edge.
+    pub extensions: BTreeSet<(Node, Node, Tag)>,
 }
 impl Graph {
     pub fn fresh(&mut self) -> Node {
@@ -116,10 +212,36 @@ impl Graph {
         self.affines.insert(affine);
     }
     pub fn require(&mut self, node: Node, tag: Tag) {
-        self.requires.insert((node, tag));
+        self.observe(
+            node,
+            Claim {
+                direction: Direction::Requires,
+                strength: Strength::Strong,
+                tag,
+            },
+            &Witnesses::default(),
+        );
     }
     pub fn produce(&mut self, node: Node, tag: Tag) {
-        self.produces.insert((node, tag));
+        self.observe(
+            node,
+            Claim {
+                direction: Direction::Produces,
+                strength: Strength::Strong,
+                tag,
+            },
+            &Witnesses::default(),
+        );
+    }
+    pub fn observe(&mut self, node: Node, claim: Claim, origins: &Witnesses) {
+        match claim.direction {
+            Direction::Requires => self.requires.insert((node, claim.tag)),
+            Direction::Produces => self.produces.insert((node, claim.tag)),
+        };
+        self.tag_origins
+            .entry((node, claim))
+            .or_default()
+            .merge(origins);
     }
     pub fn field(&mut self, base: Node, field: Field, value: Node) {
         self.require(base, Tag::Pointer);
@@ -130,4 +252,6 @@ impl Graph {
 pub struct Inferred {
     pub tags: BTreeSet<Tag>,
     pub fields: BTreeMap<Field, BTreeSet<Node>>,
+    pub evidence: BTreeMap<Claim, Witnesses>,
+    pub field_origins: BTreeMap<(Field, Node), Witnesses>,
 }
