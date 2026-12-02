@@ -1,0 +1,12 @@
+[package]
+name = "ir-eval"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+ir-core = { path = "../ir-core" }
+num-bigint = "0.4"
+num-traits = "0.2"
+
+[lints]
+workspace = true

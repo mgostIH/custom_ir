@@ -1,0 +1,164 @@
+//! Algebraic IR. Block identifiers index `Function::blocks`; value identifiers are function-local.
+pub use crate::bits::{Bits, Width};
+
+macro_rules! id {
+    ($name:ident, $ty:ty) => {
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(pub $ty);
+    };
+}
+id!(ValueId, u32);
+id!(BlockId, u32);
+id!(RegId, u16);
+id!(ContextId, u32);
+pub type Pc = u64;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Binding {
+    pub id: ValueId,
+    pub width: Width,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Operand {
+    Value(ValueId),
+    Imm(Bits),
+}
+
+macro_rules! mnemonics {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+    }
+}
+mnemonics!(Unary { Not=>"not", Neg=>"neg", Clz=>"clz", Ctz=>"ctz", Popcnt=>"popcnt" });
+mnemonics!(Binary {
+    Add=>"add", Sub=>"sub", Mul=>"mul", UDiv=>"udiv", SDiv=>"sdiv", URem=>"urem", SRem=>"srem",
+    And=>"and", Or=>"or", Xor=>"xor", Shl=>"shl", LShr=>"lshr", AShr=>"ashr", Rol=>"rol", Ror=>"ror",
+    Eq=>"eq", Ne=>"ne", ULt=>"ult", ULe=>"ule", SLt=>"slt", SLe=>"sle",
+});
+impl Binary {
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::ULt | Self::ULe | Self::SLt | Self::SLe
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Endian {
+    Little,
+    Big,
+}
+
+/// Minimum required alignment in bytes. Width is the accessed data width, not the address width.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Access {
+    pub width: Width,
+    pub endian: Endian,
+    pub align: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Op {
+    Const(Bits),
+    Unary(Unary),
+    Binary(Binary),
+    Adc,
+    Sbb,
+    Select,
+    Extract { lo: u16, width: Width },
+    Concat,
+    ZExt(Width),
+    SExt(Width),
+    Trunc(Width),
+    LaneMap { lane: Width, op: Binary },
+    ByteSelect,
+    ReadReg(RegId, Width),
+    WriteReg(RegId, Width),
+    ReadMem(Access),
+    WriteMem(Access),
+    Trap(u32),
+    Barrier(u32),
+    DeviceRead(u32, Width),
+    DeviceWrite(u32, Width),
+}
+impl Op {
+    pub fn is_pure(&self) -> bool {
+        match self {
+            Self::Const(_)
+            | Self::Unary(_)
+            | Self::Binary(_)
+            | Self::Adc
+            | Self::Sbb
+            | Self::Select
+            | Self::Extract { .. }
+            | Self::Concat
+            | Self::ZExt(_)
+            | Self::SExt(_)
+            | Self::Trunc(_)
+            | Self::LaneMap { .. }
+            | Self::ByteSelect => true,
+            Self::ReadReg(..)
+            | Self::WriteReg(..)
+            | Self::ReadMem(_)
+            | Self::WriteMem(_)
+            | Self::Trap(_)
+            | Self::Barrier(_)
+            | Self::DeviceRead(..)
+            | Self::DeviceWrite(..) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Inst {
+    pub results: Vec<Binding>,
+    pub op: Op,
+    pub args: Vec<Operand>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Edge {
+    pub block: BlockId,
+    pub args: Vec<Operand>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Term {
+    Jump(Edge),
+    BranchIf {
+        cond: Operand,
+        yes: Edge,
+        no: Edge,
+    },
+    IndirectJump {
+        context: Operand,
+        target: Operand,
+    },
+    Call {
+        context: Operand,
+        target: Operand,
+        continuation: Edge,
+    },
+    Return(Vec<Operand>),
+    TrapExit(u32),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Block {
+    pub params: Vec<Binding>,
+    pub insts: Vec<Inst>,
+    pub term: Term,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Binding>,
+    pub returns: Vec<Width>,
+    pub blocks: Vec<Block>,
+}
