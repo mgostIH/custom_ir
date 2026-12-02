@@ -944,6 +944,7 @@ dependencies = [
  "arch-x86",
  "egglog",
  "ir-core",
+ "ir-eval",
  "ir-passes",
 ]
 

@@ -113,6 +113,9 @@ pub(super) fn analyze(
         scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),
         constant_accesses: BTreeMap::new(),
+        ranges: BTreeMap::new(),
+        inductions: BTreeMap::new(),
+        strided: BTreeMap::new(),
         constraints: Graph::default(),
     };
     let mut local_offsets = vec![0; addresses.len()];
@@ -124,8 +127,13 @@ pub(super) fn analyze(
         let remaining = limit - base;
         for &i in &members {
             let addr = addresses[i];
-            let frame = frame::recover(&fs[&addr], abi)?;
-            let local = extract(addr, &fs[&addr], abi, &known, &frame);
+            let f = &fs[&addr];
+            let frame = frame::recover_verified(f, abi)?;
+            let ranges = crate::value::analyze_verified(f)?;
+            let (ivs, indexed) = crate::stride::recover_verified(f, &ranges);
+            result.inductions.insert(addr, ivs);
+            let local = extract(addr, f, abi, &known, &frame, indexed, &ranges);
+            result.ranges.insert(addr, ranges);
             let offset = if region.count == 0 {
                 if local.graph.count > remaining {
                     return Err("type constraints exceed analysis node budget".into());
@@ -138,6 +146,13 @@ pub(super) fn analyze(
             local_offsets[i] = offset;
             local_positions[i] = locals.len();
             result.frames.insert(addr, frame);
+            result
+                .strided
+                .extend(local.strided.into_iter().map(|(site, mut a)| {
+                    a.base = rebase(a.base, base + offset);
+                    a.payload = rebase(a.payload, base + offset);
+                    ((addr, site), a)
+                }));
             result.scoped_nodes.extend(
                 local
                     .scoped_nodes

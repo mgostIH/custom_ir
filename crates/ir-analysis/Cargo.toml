@@ -12,6 +12,7 @@ ir-passes = { path = "../ir-passes" }
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }
 arch-x86 = { path = "../lifters/arch-x86" }
+ir-eval = { path = "../ir-eval" }
 
 [lints]
 workspace = true

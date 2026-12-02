@@ -14,6 +14,7 @@ pub(crate) struct Local {
     pub signature: Signature,
     pub calls: BTreeMap<BlockId, CallInfo>,
     pub constant_accesses: Vec<(Site, ConstantAccess)>,
+    pub strided: BTreeMap<Site, StridedAccess>,
 }
 type Regs = BTreeSet<RegId>;
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -477,6 +478,8 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
+    indexed: Vec<crate::stride::IndexedAccess>,
+    ranges: &crate::value::ValueAnalysis,
 ) -> Local {
     let mut g = Graph::default();
     let ids = f
@@ -644,7 +647,42 @@ pub(crate) fn extract(
             slots.insert(site, Content::Stack(offset));
         }
     }
+    let indexed: BTreeMap<_, _> = indexed
+        .into_iter()
+        .map(|a| {
+            let Site::Inst(block, _) = a.site else {
+                unreachable!("strided memory instruction")
+            };
+            let base = x.arg(&a.base);
+            x.g.require(base, Tag::Pointer);
+            let constant = ranges
+                .operand(block, &a.base)
+                .and_then(|v| v.unsigned())
+                .and_then(|(lo, hi)| (lo == hi).then_some(lo));
+            (a.site, (a, base, constant))
+        })
+        .collect();
+    let mut strided = BTreeMap::new();
     for (site, addr, mut field, val) in x.mem {
+        if let Some((a, base, constant_base)) = indexed.get(&site) {
+            strided.insert(
+                site,
+                StridedAccess {
+                    base: *base,
+                    constant_base: *constant_base,
+                    offset: a.offset,
+                    stride: a.stride,
+                    index: a.index,
+                    index_kind: a.index_kind,
+                    count_bound: a.count_bound,
+                    field: Field {
+                        offset: a.offset,
+                        ..field
+                    },
+                    payload: val,
+                },
+            );
+        }
         match slots.get(&site) {
             Some(Content::Web(web)) => match field.access {
                 AccessKind::Load => x.g.flow(*web, val),
@@ -664,6 +702,7 @@ pub(crate) fn extract(
         scoped_nodes,
         signature,
         calls,
+        strided,
         constant_accesses: x.constant_accesses,
     }
 }

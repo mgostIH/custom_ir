@@ -15,8 +15,10 @@ pub mod frame;
 pub mod model;
 mod module;
 pub mod solve;
+pub mod stride;
+pub mod value;
 pub mod view;
-pub use model::{AccessKind, ConstantAccess, Field, Graph, Inferred, Node, Tag};
+pub use model::{AccessKind, ConstantAccess, Field, Graph, Inferred, Node, StridedAccess, Tag};
 #[derive(Clone, Debug, Default)]
 pub struct Signature {
     /// ABI registers actually observed as live-ins; outputs are possible returned registers,
@@ -42,6 +44,9 @@ pub struct Analysis {
     /// Constant effective addresses in the analyzed IR, keyed by function and IR site.
     /// Sites are not source-machine provenance and are not stable across IR transforms.
     pub constant_accesses: BTreeMap<(Address, Site), ConstantAccess>,
+    pub ranges: BTreeMap<Address, value::ValueAnalysis>,
+    pub inductions: BTreeMap<Address, Vec<stride::Induction>>,
+    pub strided: BTreeMap<(Address, Site), StridedAccess>,
     pub constraints: Graph,
 }
 /// Analyze direct calls from callees to callers. Mutually recursive functions share a

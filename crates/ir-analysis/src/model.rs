@@ -39,6 +39,22 @@ pub struct ConstantAccess {
     pub payload: Node,
 }
 
+/// Observed `base + stride * index + offset` address, modulo its address width.
+/// For a pointer induction variable the index denotes its iteration, not its raw address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StridedAccess {
+    pub base: Node,
+    pub constant_base: Option<u64>,
+    pub offset: i64,
+    pub stride: i64,
+    pub index: ir_core::ast::ValueId,
+    pub index_kind: crate::stride::IndexKind,
+    /// Inclusive index range at this access, not an asserted loop trip count.
+    pub count_bound: Option<(u64, u64)>,
+    pub field: Field,
+    pub payload: Node,
+}
+
 /// A directional address preimage, from a derived address back to its base.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct Affine {

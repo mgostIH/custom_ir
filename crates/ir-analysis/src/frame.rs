@@ -408,6 +408,10 @@ fn exposes_stack(body: &Block, values: &Values, input: &Inputs, abi: &Abi<'_>) -
 /// Escaping and potentially aliased slots retain their coarse reads and writes but have no webs.
 pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
     verify(f)?;
+    recover_verified(f, abi)
+}
+
+pub(crate) fn recover_verified(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());
     }
