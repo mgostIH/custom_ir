@@ -55,6 +55,32 @@ fn switch_guard_bounds_the_actual_table_load() -> Result<(), String> {
 }
 
 #[test]
+fn variable_table_limit_is_a_site_bound_not_an_array_length() -> Result<(), String> {
+    let f = parse(
+        "fn @lookup(%i: bv32, %n: bv32, %base: bv32) -> (bv32) {
+            entry:
+                %ok: bv1 = ult %i, %n
+                br_if %ok, lookup, fallback
+            lookup:
+                %scaled: bv32 = shl %i, 2:bv32
+                %addr: bv32 = add %base, %scaled
+                %v: bv32 = read_mem[bv32, le, align=4] %addr
+                ret %v
+            fallback:
+                ret 0:bv32
+        }")?;
+    let n = f.params[1].id;
+    let a = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+    let layout = ir_analysis::layout::Layout::build(&a)?;
+    let region = &layout.regions()[0];
+    let guard = region.accesses[0].symbolic_bound.expect("guarded table index");
+    assert_eq!(guard.rhs, n);
+    assert_eq!(guard.relation, ir_analysis::value::Relation::Ult);
+    assert!(layout.render_region(region).contains(&format!("index <u %{}", n.0)));
+    Ok(())
+}
+
+#[test]
 fn loop_elements_keep_scale_field_offset_and_induction_kind() -> Result<(), String> {
     let f = parse(
         "fn @arrays(%base: bv32) -> () {

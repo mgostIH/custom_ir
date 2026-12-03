@@ -1,10 +1,13 @@
+use arch_common::Abi;
 use arch_gba::{AAPCS, ARM};
+use arch_mips::{MIPS, O32};
 use ir_analysis::{
     analyze,
     effects::{Effects, MemoryRegion, RegionBase, Stride, summarize},
+    stride::AddressArithmetic,
 };
 use ir_core::{
-    ast::{RegId, Width},
+    ast::{ContextId, RegId, Width},
     provenance::Address,
     text::parse,
 };
@@ -15,17 +18,26 @@ fn at(pc: u64) -> Address {
 }
 
 fn run<const N: usize>(functions: [(u64, &str); N]) -> Result<BTreeMap<Address, Effects>, String> {
+    run_for(ARM, &AAPCS, functions)
+}
+
+fn run_for<const N: usize>(
+    context: ContextId,
+    abi: &Abi<'_>,
+    functions: [(u64, &str); N],
+) -> Result<BTreeMap<Address, Effects>, String> {
     let functions = functions
         .into_iter()
-        .map(|(pc, body)| Ok((at(pc), parse(body)?)))
+        .map(|(pc, body)| Ok((Address { context, pc }, parse(body)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
-    summarize(&functions, &analyze(&functions, &AAPCS)?, &AAPCS)
+    summarize(&functions, &analyze(&functions, abi)?, abi)
 }
 
 fn region(base: RegionBase, offset: i64, width: Width) -> MemoryRegion {
     MemoryRegion {
         base,
         offset,
+        arithmetic: AddressArithmetic::Native,
         address_width: Width::B32,
         width,
         stride: None,
@@ -348,5 +360,187 @@ fn recursive_displacement_keeps_known_offsets_and_widens() -> Result<(), String>
         );
     }
     assert!(!step.unknown_call);
+    Ok(())
+}
+
+fn word_region(base: RegionBase, offset: i64, outer_offset: i64) -> MemoryRegion {
+    MemoryRegion {
+        address_width: Width::B64,
+        arithmetic: AddressArithmetic::SignExtended {
+            word: Width::B32,
+            outer_offset,
+        },
+        ..region(base, offset, Width::B8)
+    }
+}
+
+#[test]
+fn word_call_rebases_constants_without_collapsing_native_addresses() -> Result<(), String> {
+    let effects = run_for(
+        MIPS,
+        &O32,
+        [
+            (
+                4096,
+                "fn @caller() -> () {
+            entry:
+                write_reg[4, bv64] 0x7ffffffc:bv64
+                call 0:bv32, 8192:bv64, tagged
+            tagged:
+                write_reg[4, bv64] 0x123456787ffffffc:bv64
+                call 0:bv32, 8192:bv64, wrap
+            wrap:
+                write_reg[4, bv64] 0xfffffffffffffffc:bv64
+                call 0:bv32, 8192:bv64, done
+            done:
+                ret
+            }",
+            ),
+            (
+                8192,
+                "fn @callee() -> () {
+            entry:
+                %base: bv64 = read_reg[4, bv64]
+                %native: bv64 = add %base, 4:bv64
+                %low: bv32 = trunc[bv32] %base
+                %word: bv32 = add %low, 4:bv32
+                %extended: bv64 = sext[bv64] %word
+                %outer: bv64 = add %extended, 8:bv64
+                %n: bv8 = read_mem[bv8, be, align=1] %native
+                %w: bv8 = read_mem[bv8, be, align=1] %extended
+                %o: bv8 = read_mem[bv8, be, align=1] %outer
+                ret
+            }",
+            ),
+        ],
+    )?;
+    let caller = &effects[&Address { context: MIPS, pc: 4096 }];
+    let callee = &effects[&Address { context: MIPS, pc: 8192 }];
+    let native = |base, offset| MemoryRegion {
+        address_width: Width::B64,
+        ..region(base, offset, Width::B8)
+    };
+    assert_eq!(
+        callee.memory_reads,
+        BTreeSet::from([
+            native(reg(4), 4),
+            word_region(reg(4), 4, 0),
+            word_region(reg(4), 4, 8),
+        ])
+    );
+    assert_eq!(
+        caller.memory_reads,
+        BTreeSet::from(
+            [
+                0x0000_0000_8000_0000,
+                0x1234_5678_8000_0000,
+                0xffff_ffff_8000_0000,
+                0xffff_ffff_8000_0008,
+                0,
+                8,
+            ]
+            .map(|address| native(RegionBase::Global(address), 0))
+        )
+    );
+    assert!(!caller.unknown_memory_read && !callee.unknown_memory_read);
+    Ok(())
+}
+
+#[test]
+fn word_call_projects_offsets_without_moving_native_stride_inside_sext() -> Result<(), String> {
+    let effects = run_for(
+        MIPS,
+        &O32,
+        [
+            (
+                4096,
+                "fn @caller() -> () {
+            entry:
+                %root: bv64 = read_reg[6, bv64]
+                %native: bv64 = add %root, 0x17ffffff0:bv64
+                %low: bv32 = trunc[bv32] %native
+                %word: bv32 = add %low, 8:bv32
+                %extended: bv64 = sext[bv64] %word
+                %outer: bv64 = add %extended, 4:bv64
+                write_reg[4, bv64] %outer
+                call 0:bv32, 8192:bv64, tagged
+            tagged:
+                write_reg[4, bv64] 0x123456787ffffff0:bv64
+                call 0:bv32, 8192:bv64, done
+            done:
+                ret
+            }",
+            ),
+            (
+                8192,
+                "fn @callee() -> () {
+            entry:
+                %base: bv64 = read_reg[4, bv64]
+                %index: bv64 = read_reg[5, bv64]
+                %base_low: bv32 = trunc[bv32] %base
+                %index_low: bv32 = trunc[bv32] %index
+                %scale: bv32 = shl %index_low, 2:bv32
+                %sum: bv32 = add %base_low, %scale
+                %inner: bv32 = add %sum, 12:bv32
+                %ext: bv64 = sext[bv64] %inner
+                %elem: bv64 = add %ext, 4:bv64
+                %v: bv8 = read_mem[bv8, be, align=1] %elem
+                %off: bv64 = add %base, 20:bv64
+                write_mem[bv8, be, align=1] %off, %v
+                %wide: bv64 = shl %index, 3:bv64
+                %array: bv64 = add %base, %wide
+                write_mem[bv8, be, align=1] %array, %v
+                ret
+            }",
+            ),
+        ],
+    )?;
+    let caller = &effects[&Address { context: MIPS, pc: 4096 }];
+    let callee = &effects[&Address { context: MIPS, pc: 8192 }];
+    let stride = Some(Stride {
+        step: 4,
+        index_bounds: None,
+    });
+    assert_eq!(
+        callee.memory_reads,
+        BTreeSet::from([MemoryRegion {
+            stride,
+            ..word_region(reg(4), 12, 4)
+        }])
+    );
+    assert_eq!(
+        caller.memory_reads,
+        BTreeSet::from([
+            MemoryRegion {
+                stride,
+                ..word_region(reg(6), -0x7fff_fff8, 4)
+            },
+            MemoryRegion {
+                stride,
+                ..word_region(RegionBase::Global(0x7fff_fffc), 0, 4)
+            },
+        ])
+    );
+    assert_eq!(
+        caller.memory_writes,
+        BTreeSet::from([
+            word_region(reg(6), 0x7fff_fff8, 24),
+            MemoryRegion {
+                address_width: Width::B64,
+                ..region(RegionBase::Global(0x1234_5678_8000_0004), 0, Width::B8)
+            },
+            MemoryRegion {
+                address_width: Width::B64,
+                stride: Some(Stride {
+                    step: 8,
+                    index_bounds: None,
+                }),
+                ..region(RegionBase::Global(0x1234_5678_7fff_fff0), 0, Width::B8)
+            },
+        ])
+    );
+    assert!(!caller.unknown_memory_read);
+    assert!(!callee.unknown_memory_write);
+    assert!(caller.unknown_memory_write);
     Ok(())
 }

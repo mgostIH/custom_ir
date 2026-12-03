@@ -1,5 +1,8 @@
 //! A presentation of observed L2 capabilities, not source declarations or alias classes.
-use crate::{Analysis, frame::ScopedSlot, model::*, stride::IndexKind, value::AbsVal};
+use crate::{
+    Analysis, frame::ScopedSlot, model::*, module::components::callee_first, stride::IndexKind,
+    value::AbsVal,
+};
 use ir_core::{
     ast::{ValueId, Width},
     provenance::{Address, Site},
@@ -107,6 +110,8 @@ pub enum FieldGroup {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Shape {
     pub id: ShapeId,
+    /// The displayed fields or regions lead back to this shape through one or more shape references.
+    pub recursive: bool,
     pub fields: Vec<FieldGroup>,
     /// Indices in `Layout::regions()`, still distinguished by their originating base and index.
     pub regions: Vec<usize>,
@@ -131,6 +136,7 @@ pub struct RegionAccess {
     pub arithmetic: crate::stride::AddressArithmetic,
     /// Inclusive index bounds for this access only, not a region extent or a trip count.
     pub index_bound: Option<(u64, u64)>,
+    pub symbolic_bound: Option<crate::stride::SymbolicBound>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -283,6 +289,7 @@ impl<'a> Layout<'a> {
                     field: access.field,
                     payload: access.payload,
                     index_bound: access.count_bound,
+                    symbolic_bound: access.symbolic_bound,
                     arithmetic: access.arithmetic,
                 });
             edges[access.base.0]
@@ -420,10 +427,13 @@ impl<'a> Layout<'a> {
             .enumerate()
             .map(|(id, fields)| Shape {
                 id: ShapeId(id),
+                recursive: false,
                 fields: fields.group(),
                 regions: Vec::new(),
             })
             .collect();
+        mark_recursive(&mut shapes, edges, &node_shapes, &node_views);
+
         let regions = regions
             .into_iter()
             .enumerate()
@@ -563,7 +573,8 @@ impl<'a> Layout<'a> {
         let Some(shape) = self.shape_by_id(id) else {
             return format!("unknown {id}");
         };
-        let mut text = format!("{id} {{\n");
+        let recursive = if shape.recursive { " (recursive)" } else { "" };
+        let mut text = format!("{id}{recursive} {{\n");
         self.write_groups(&mut text, &shape.fields, "  ");
         for &region in &shape.regions {
             self.write_region(&mut text, &self.regions[region], "  ");
@@ -610,6 +621,9 @@ impl<'a> Layout<'a> {
             );
             if let Some((lo, hi)) = access.index_bound {
                 let _ = write!(text, ", index [{lo}..{hi}]");
+            }
+            if let Some(bound) = access.symbolic_bound {
+                let _ = write!(text, ", {bound}");
             }
             if let crate::stride::AddressArithmetic::SignExtended { word, outer_offset } =
                 access.arithmetic
@@ -692,6 +706,36 @@ impl<'a> Layout<'a> {
             }
         }
         text.push('\n');
+    }
+}
+
+fn mark_recursive(
+    shapes: &mut [Shape],
+    edges: Vec<Vec<(Label, Node)>>,
+    node_shapes: &[Option<ShapeId>],
+    node_views: &[Option<InteriorView>],
+) {
+    // Use the displayed graph: a reference to an interior view names its root,
+    // and every payload alternative can contribute a return path.
+    let shape_id =
+        |node: Node| node_shapes[node.0].or_else(|| node_views[node.0].map(|view| view.root));
+    let mut dependencies = vec![Vec::new(); shapes.len()];
+    for (i, successors) in edges.into_iter().enumerate() {
+        if let Some(source) = shape_id(Node(i)) {
+            dependencies[source.0].extend(
+                successors
+                    .into_iter()
+                    .filter_map(|(_, target)| shape_id(target).map(|id| id.0)),
+            );
+        }
+    }
+    for component in callee_first(&dependencies) {
+        let first = component[0];
+        if component.len() > 1 || dependencies[first].contains(&first) {
+            for id in component {
+                shapes[id].recursive = true;
+            }
+        }
     }
 }
 

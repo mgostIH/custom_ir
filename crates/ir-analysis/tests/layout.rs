@@ -108,13 +108,88 @@ fn recursive_lists_share_a_shape_only_when_payloads_are_equivalent() -> Result<(
     assert_ne!(shape(single), shape(mixed_a));
     assert_ne!(shape(mixed_a), shape(mixed_b));
     assert_ne!(shape(wrapper_a), shape(wrapper_b));
+    for node in [single, ring_a, ring_b, mixed_a, mixed_b] {
+        assert!(layout.shape(node).expect("structured node").recursive);
+    }
+    for node in [wrapper_a, wrapper_b] {
+        assert!(!layout.shape(node).expect("wrapper").recursive);
+    }
     assert!(layout.shape(opaque_a).is_none());
     assert!(layout.shape(signed_a).is_none());
     assert_eq!(
         layout.render_shape(ShapeId(0)),
-        "Shape#0 {\n  +0 bv32 R: ptr -> Shape#0\n  +4 bv32 R: s32\n}"
+        "Shape#0 (recursive) {\n  +0 bv32 R: ptr -> Shape#0\n  +4 bv32 R: s32\n}"
     );
     assert_eq!(Layout::build(&analysis)?, layout);
+    Ok(())
+}
+
+#[test]
+fn recursive_shapes_require_a_return_path_through_any_alternative() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [tail, left, right, a, b, entry, scalar] = std::array::from_fn(|_| g.fresh());
+    let next = field(0, Width::B32, AccessKind::Load);
+    let back = field(4, Width::B32, AccessKind::Load);
+    for (base, field, target) in [
+        (tail, next, scalar),
+        (left, next, tail),
+        (right, back, tail),
+        (a, next, b),
+        (b, back, a),
+        (entry, next, b),
+    ] {
+        g.field(base, field, target);
+    }
+    let mut analysis = from_graph(g)?;
+    // Keep the terminal and cyclic payloads distinct so layout sees both alternatives.
+    analysis.types[a.0]
+        .fields
+        .get_mut(&next)
+        .expect("next field")
+        .insert(tail);
+    let layout = Layout::build(&analysis)?;
+    let shape = |node| layout.shape(node).expect("structured node");
+    assert_ne!(shape(a).id, shape(b).id);
+    assert!(shape(a).recursive);
+    assert!(shape(b).recursive);
+    for node in [entry, left, right, tail] {
+        let shape = shape(node);
+        assert!(!shape.recursive);
+        assert!(!layout.render_shape(shape.id).contains("(recursive)"));
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_list_traversal_recovers_a_recursive_layout() -> Result<(), String> {
+    let f = parse(
+        "fn @list(%head: bv32) -> () {
+        entry:
+            jump loop(%head)
+        loop(%current: bv32):
+            %done: bv1 = eq %current, 0:bv32
+            br_if %done, exit, step
+        step:
+            %next: bv32 = read_mem[bv32, le, align=4] %current
+            jump loop(%next)
+        exit:
+            ret
+        }",
+    )?;
+    let current = f.blocks[1].params[0].id;
+    let next = f.blocks[2].insts[0].results[0].id;
+    let analysis = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+    let layout = Layout::build(&analysis)?;
+    let shape = layout
+        .shape(analysis.signatures[&ENTRY].params[0])
+        .expect("list head has a shape");
+    assert!(shape.recursive);
+    for value in [current, next] {
+        assert_eq!(
+            layout.shape(analysis.values[&(ENTRY, value)]).map(|s| s.id),
+            Some(shape.id),
+        );
+    }
     Ok(())
 }
 
@@ -482,6 +557,7 @@ fn shifted_views_keep_independent_shapes_and_field_witnesses() -> Result<(), Str
     let raw = analysis.types.clone();
     let layout = Layout::build(&analysis)?;
     let whole = layout.shape(root).expect("the root stays named");
+    assert!(!whole.recursive);
     let standalone = layout.shape(independent).expect("still used independently");
     assert_eq!(layout.shapes().len(), 2);
     assert_ne!(whole.id, standalone.id);
@@ -520,6 +596,28 @@ fn shifted_views_keep_independent_shapes_and_field_witnesses() -> Result<(), Str
         BTreeMap::from([(other_value, other_origin)])
     );
     assert_eq!(analysis.types, raw);
+    Ok(())
+}
+
+#[test]
+fn references_to_compacted_interior_views_can_close_a_cycle() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [root, view, scalar] = std::array::from_fn(|_| g.fresh());
+    let load = field(0, Width::B32, AccessKind::Load);
+    g.affine(exact(root, view, 4, Width::B32));
+    g.field(root, load, view);
+    g.field(view, load, scalar);
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    let shape = layout.shape(root).expect("layout root");
+    assert_eq!(
+        layout.interior_view(view),
+        Some(InteriorView {
+            root: shape.id,
+            offset: 4,
+        }),
+    );
+    assert!(shape.recursive);
     Ok(())
 }
 
@@ -685,6 +783,7 @@ fn an_indexed_region_at_a_shifted_base_keeps_its_own_shape() -> Result<(), Strin
             index: ValueId(0),
             index_kind: IndexKind::Value,
             count_bound: Some((0, 13)),
+            symbolic_bound: None,
             field: access,
             payload,
         },

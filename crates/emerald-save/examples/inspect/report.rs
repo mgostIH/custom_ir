@@ -403,8 +403,9 @@ impl Report<'_> {
                     AccessKind::Load => "R",
                     AccessKind::Store => "W",
                 };
+                let symbolic = a.symbolic_bound.map_or_else(String::new, |b| format!(", {b}"));
                 format!(
-                    "{mode} {} {} ({}) {} at {}",
+                    "{mode} {} {} ({}) {}{symbolic} at {}",
                     off(a.field.offset),
                     a.field.width,
                     self.layout.render_node(a.payload),
@@ -490,8 +491,9 @@ impl Report<'_> {
                 )
             });
             println!(
-                "  {} ({} field groups; strided: {regions})",
+                "  {}{} ({} field groups; strided: {regions})",
                 shape.id,
+                if shape.recursive { " (recursive)" } else { "" },
                 shape.fields.len()
             );
             rows(&shape.fields, ROWS, "    ", |group| match group {
@@ -755,6 +757,9 @@ impl Report<'_> {
 }
 
 fn memory_effects(direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
+    use ir_analysis::stride::AddressArithmetic;
+    use std::fmt::Write as _;
+
     println!(
         "    Memory {direction}: {} known regions; unknown additional regions: {}",
         regions.len(),
@@ -781,15 +786,22 @@ fn memory_effects(direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bo
                     RegionBase::Parameter(i) => format!("param#{i}"),
                     RegionBase::Stack => "entry SP".into(),
                 };
-                let index = r.stride.map_or_else(String::new, |s| {
-                    format!("{:+}*i ({})", s.step, bounds(s.index_bounds))
-                });
-                format!(
-                    "{base}{}{index} {} @{}",
-                    off(r.offset),
-                    r.width,
-                    r.address_width
-                )
+                let mut expression = String::new();
+                if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {
+                    write!(expression, "sext[{word}](").expect("String write");
+                }
+                write!(expression, "{base}{}", off(r.offset)).expect("String write");
+                if let Some(stride) = r.stride {
+                    write!(expression, "{:+}*i", stride.step).expect("String write");
+                }
+                if let AddressArithmetic::SignExtended { outer_offset, .. } = r.arithmetic {
+                    write!(expression, "){}", off(outer_offset)).expect("String write");
+                }
+                write!(expression, " {} @{}", r.width, r.address_width).expect("String write");
+                if let Some(stride) = r.stride {
+                    write!(expression, " ({})", bounds(stride.index_bounds)).expect("String write");
+                }
+                expression
             })
         );
     }

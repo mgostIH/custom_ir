@@ -1,11 +1,15 @@
 //! Sparse abstract values at block terminators of a verified SSA CFG.
 mod domain;
 mod facts;
+mod relations;
 pub use facts::{SaturationCounts, compare_saturation, optimize_with_facts};
 
 pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
+pub use relations::Relation;
+
 use ir_core::{ast::*, verify::verify};
+use relations::{Comparison, Relations, Work as RelationWork};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -17,6 +21,18 @@ const WIDEN_AFTER: u8 = 2;
 const NARROW_PASSES: usize = 2;
 type Env = HashMap<ValueId, AbsVal>;
 type Refinements = [Option<(ValueId, AbsVal)>; 4];
+
+#[derive(Clone, Debug, Default)]
+struct State {
+    values: Env,
+    relations: Relations,
+}
+
+#[derive(Default)]
+struct Guard {
+    values: Refinements,
+    relation: Option<Comparison>,
+}
 
 struct Budget(usize);
 
@@ -51,7 +67,7 @@ pub struct ValueAnalysis {
     definitions: HashMap<ValueId, (Width, Site)>,
     dominance: Vec<Range<usize>>,
     order: Vec<usize>,
-    exits: Vec<Option<Env>>,
+    exits: Vec<Option<State>>,
 }
 
 impl ValueAnalysis {
@@ -60,11 +76,55 @@ impl ValueAnalysis {
         self.exits.get(block.0 as usize).is_some_and(Option::is_some)
     }
 
+    /// True if this ordering is guaranteed at a reachable block terminator.
+    /// Unreachable blocks and out-of-scope operands never report guarantees.
+    pub fn relation(&self, block: BlockId, lhs: ValueId, rhs: ValueId, rel: Relation) -> bool {
+        let block = block.0 as usize;
+        let Some(state) = self.exits.get(block).and_then(Option::as_ref) else {
+            return false;
+        };
+        if lhs == rhs
+            && !self.definitions.get(&lhs).is_some_and(|&(_, site)| {
+                site.block().is_none_or(|from| self.dominates(from, block))
+            })
+        {
+            return false;
+        }
+        state.relations.contains((lhs, rhs, rel))
+    }
+
+    /// The strongest known upper bound per ordering and target, with strict
+    /// bounds first, then targets ordered by SSA ID within each relation.
+    pub fn upper_bounds(
+        &self,
+        block: BlockId,
+        id: ValueId,
+    ) -> impl Iterator<Item = (Relation, ValueId)> + '_ {
+        self.exits
+            .get(block.0 as usize)
+            .and_then(Option::as_ref)
+            .into_iter()
+            .flat_map(move |state| state.relations.upper_bounds(id))
+    }
+
+    /// Nontrivial guaranteed comparisons as `(lhs, rhs, relation)`. Weaker
+    /// implications of each comparison are available via [`Self::relation`].
+    pub fn relations(
+        &self,
+        block: BlockId,
+    ) -> impl Iterator<Item = (ValueId, ValueId, Relation)> + '_ {
+        self.exits
+            .get(block.0 as usize)
+            .and_then(Option::as_ref)
+            .into_iter()
+            .flat_map(|state| state.relations.iter())
+    }
+
     /// Abstract value at the block terminator. Unreachable blocks and operands that
     /// are not in scope have no value; unconstrained in-scope operands yield top.
     pub fn operand(&self, block: BlockId, arg: &Operand) -> Option<AbsVal> {
         let block = block.0 as usize;
-        let env = self.exits.get(block)?.as_ref()?;
+        let env = &self.exits.get(block)?.as_ref()?.values;
         match arg {
             Operand::Imm(bits) => Some(immediate(bits)),
             Operand::Value(id) => {
@@ -135,7 +195,8 @@ impl ValueAnalysis {
             | [Operand::Imm(bits), widened @ Operand::Value(_)] => (widened, bits),
             _ => return None,
         };
-        if bits.width().bits() > 64 || bits.low_u64() > 1 {
+        let literal = bits.low_u64();
+        if literal > 1 || bits.as_biguint().is_some_and(|wide| wide.bits() > 1) {
             return None;
         }
         let ext = self.instruction(f, widened)?;
@@ -146,21 +207,25 @@ impl ValueAnalysis {
             return None;
         }
         let equal = (op == Binary::Eq) == truth;
-        Some((widened, flag, equal == (bits.low_u64() == 1)))
+        Some((widened, flag, equal == (literal == 1)))
     }
 
-    fn branch(&self, f: &Function, env: &Env, cond: &Operand, truth: bool) -> Option<Refinements> {
+    fn branch(&self, f: &Function, env: &State, cond: &Operand, truth: bool) -> Option<Guard> {
+        let State { values, relations } = env;
         let bit = u64::from(truth);
-        let prior = self.value(env, cond);
+        let prior = self.value(values, cond);
         let value = prior.restrict_unsigned(bit, bit)?;
-        let mut facts = [fact(cond, prior, value), None, None, None];
+        let mut guard = Guard {
+            values: [fact(cond, prior, value), None, None, None],
+            relation: None,
+        };
         let Some(test) = self.instruction(f, cond) else {
-            return Some(facts);
+            return Some(guard);
         };
         let (test, truth) = if let Some((widened, flag, set)) = self.widened_test(f, test, truth) {
-            let prior = self.value(env, widened);
+            let prior = self.value(values, widened);
             let bit = u64::from(set);
-            facts[3] = fact(widened, prior, prior.restrict_unsigned(bit, bit)?);
+            guard.values[3] = fact(widened, prior, prior.restrict_unsigned(bit, bit)?);
             (self.instruction(f, flag), set)
         } else {
             (Some(test), truth)
@@ -174,13 +239,20 @@ impl ValueAnalysis {
             };
             if lhs == rhs {
                 let equal = matches!(op, Binary::Eq | Binary::ULe | Binary::SLe);
-                return (equal == truth).then_some(facts);
+                return (equal == truth).then_some(guard);
             }
-            let (left, right) = (self.value(env, lhs), self.value(env, rhs));
+            guard.relation = relations::guard(op, lhs, rhs, truth);
+            if guard
+                .relation
+                .is_some_and(|fact| relations.contains(relations::negate(fact)))
+            {
+                return None;
+            }
+            let (left, right) = (self.value(values, lhs), self.value(values, rhs));
             let (new_left, new_right) = if matches!(op, Binary::Eq | Binary::Ne) {
                 let equal = (op == Binary::Eq) == truth;
                 if let (Operand::Imm(a), Operand::Imm(b)) = (lhs, rhs) {
-                    return ((a == b) == equal).then_some(facts);
+                    return ((a == b) == equal).then_some(guard);
                 }
                 equality(left, right, equal)?
             } else {
@@ -193,23 +265,23 @@ impl ValueAnalysis {
                     (left, right)
                 }
             };
-            facts[1] = fact(lhs, left, new_left);
-            facts[2] = fact(rhs, right, new_right);
+            guard.values[1] = fact(lhs, left, new_left);
+            guard.values[2] = fact(rhs, right, new_right);
         }
-        Some(facts)
+        Some(guard)
     }
 
     fn outgoing<'a>(
         &'a self,
         f: &'a Function,
         body: &'a Block,
-        env: &'a Env,
-    ) -> impl Iterator<Item = (&'a Edge, Option<Refinements>)> {
+        env: &'a State,
+    ) -> impl Iterator<Item = (&'a Edge, Option<Guard>)> {
         body.term.edges().enumerate().map(move |(index, edge)| {
             let facts = if let Term::BranchIf { cond, .. } = &body.term {
                 self.branch(f, env, cond, index == 0)
             } else {
-                Some(Refinements::default())
+                Some(Guard::default())
             };
             (edge, facts)
         })
@@ -218,23 +290,38 @@ impl ValueAnalysis {
     fn evaluate(
         &self,
         body: &Block,
-        env: &mut Env,
+        state: &mut State,
         scratch: &mut Scratch,
         budget: &mut Budget,
     ) -> Result<(), String> {
         budget.spend(1)?;
+        let State { values, relations } = state;
+        let mut track = !scratch.relations.exhausted();
+        let mut dirty = false;
         for inst in &body.insts {
             budget.spend(1 + inst.args.len() + inst.results.len())?;
             scratch.args.clear();
             scratch
                 .args
-                .extend(inst.args.iter().map(|arg| self.value(env, arg)));
+                .extend(inst.args.iter().map(|arg| self.value(values, arg)));
+            if track {
+                if let Some(added) = relations.arithmetic(inst, &scratch.args) {
+                    dirty |= added;
+                } else {
+                    track = false;
+                }
+            }
             transfer_into(&inst.op, &scratch.args, &inst.results, &mut scratch.results);
             for (result, &value) in inst.results.iter().zip(&scratch.results) {
                 if !is_top(value) {
-                    env.insert(result.id, value);
+                    values.insert(result.id, value);
                 }
             }
+        }
+        if !track {
+            relations.clear();
+        } else if dirty {
+            relations.close(&mut scratch.relations);
         }
         Ok(())
     }
@@ -242,22 +329,28 @@ impl ValueAnalysis {
     fn merge(
         &self,
         to: usize,
-        entry: &mut Option<Env>,
+        entry: &mut Option<State>,
         incoming: Incoming<'_>,
+        work: &mut RelationWork,
         budget: &mut Budget,
-    ) -> Result<bool, String> {
+    ) -> Result<Changed, String> {
         let Incoming {
-            env,
-            facts,
+            state,
+            guard,
             args,
             params,
             widen,
         } = incoming;
+        let State { values: env, relations } = state;
+        let facts = &guard.values;
+        let next_relations = |work: &mut RelationWork| {
+            relations.on_edge(guard.relation, args, params, |id| self.live_in(id, to), work)
+        };
         if let Some(old) = entry {
             // Top is absorbing for join, so only existing non-top facts can change.
-            budget.spend(old.capacity())?;
-            let mut changed = false;
-            old.retain(|&id, previous| {
+            budget.spend(old.values.capacity())?;
+            let mut values_changed = false;
+            old.values.retain(|&id, previous| {
                 let (width, site) = self.definitions[&id];
                 let next = if let Site::Parameter(block, index) = site
                     && block == to
@@ -275,11 +368,22 @@ impl ValueAnalysis {
                 } else {
                     joined
                 };
-                changed = true;
+                values_changed = true;
                 *previous = joined;
                 !is_top(joined)
             });
-            Ok(changed)
+            let relations_changed = if (widen && values_changed) || work.exhausted() {
+                old.relations.clear()
+            } else if old.relations.is_empty() {
+                false
+            } else {
+                let next = next_relations(work);
+                old.relations.join(&next, work)
+            };
+            Ok(Changed {
+                values: values_changed,
+                relations: relations_changed,
+            })
         } else {
             budget.spend(env.capacity() + params.len())?;
             let mut first = Env::new();
@@ -301,8 +405,14 @@ impl ValueAnalysis {
                     first.insert(param.id, value);
                 }
             }
-            *entry = Some(first);
-            Ok(true)
+            *entry = Some(State {
+                values: first,
+                relations: next_relations(work),
+            });
+            Ok(Changed {
+                values: true,
+                relations: true,
+            })
         }
     }
 }
@@ -311,11 +421,17 @@ impl ValueAnalysis {
 struct Scratch {
     args: Vec<AbsVal>,
     results: Vec<AbsVal>,
+    relations: RelationWork,
+}
+
+struct Changed {
+    values: bool,
+    relations: bool,
 }
 
 struct Incoming<'a> {
-    env: &'a Env,
-    facts: &'a Refinements,
+    state: &'a State,
+    guard: &'a Guard,
     args: &'a [Operand],
     params: &'a [Binding],
     widen: bool,
@@ -576,7 +692,7 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
         exits: vec![None; n],
     };
     let mut entries = vec![None; n];
-    entries[0] = Some(Env::new());
+    entries[0] = Some(State::default());
     let mut pending = BinaryHeap::from([Reverse(0)]);
     let mut queued = vec![false; n];
     let mut backedge_updates = vec![0; n];
@@ -588,14 +704,14 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
         let entry = entries[block]
             .as_ref()
             .expect("only reached blocks are queued");
-        budget.spend(entry.capacity())?;
+        budget.spend(entry.values.capacity())?;
         let mut env = entry.clone();
         let body = &f.blocks[block];
         analysis.evaluate(body, &mut env, &mut scratch, &mut budget)?;
 
-        for (edge, facts) in analysis.outgoing(f, body, &env) {
+        for (edge, guard) in analysis.outgoing(f, body, &env) {
             budget.spend(1)?;
-            let Some(facts) = facts else { continue };
+            let Some(guard) = guard else { continue };
             let to = edge.block.0 as usize;
             // Removing edges backwards in DFS reverse postorder leaves an
             // acyclic graph. Give each target a few changing backedge joins
@@ -604,15 +720,22 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
             let updates = &mut backedge_updates[to];
             let widen = backedge && *updates == WIDEN_AFTER;
             let incoming = Incoming {
-                env: &env,
-                facts: &facts,
+                state: &env,
+                guard: &guard,
                 args: &edge.args,
                 params: &f.blocks[to].params,
                 widen,
             };
-            if analysis.merge(to, &mut entries[to], incoming, &mut budget)? {
-                widened |= widen;
-                if backedge && *updates < WIDEN_AFTER {
+            let changed = analysis.merge(
+                to,
+                &mut entries[to],
+                incoming,
+                &mut scratch.relations,
+                &mut budget,
+            )?;
+            if changed.values || changed.relations {
+                widened |= widen && changed.values;
+                if backedge && changed.values && *updates < WIDEN_AFTER {
                     *updates += 1;
                 }
                 if !queued[to] {
@@ -635,6 +758,13 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
             )?;
         }
     }
+    // Exhausting the relation budget never publishes partial relational
+    // results, and it does not discard the independently sound scalar facts.
+    if scratch.relations.exhausted() {
+        for state in analysis.exits.iter_mut().flatten() {
+            state.relations.clear();
+        }
+    }
     analysis.order = order;
     Ok(analysis)
 }
@@ -643,7 +773,7 @@ fn narrow(
     f: &Function,
     analysis: &mut ValueAnalysis,
     order: &[usize],
-    entries: &mut [Option<Env>],
+    entries: &mut [Option<State>],
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<(), String> {
@@ -651,25 +781,26 @@ fn narrow(
     // backedge must not be missing when we replace a loop header's old facts.
     budget.spend(entries.len() + order.len())?;
     entries.fill_with(|| None);
-    entries[0] = Some(Env::new());
+    entries[0] = Some(State::default());
     for &block in order {
         let Some(env) = &analysis.exits[block] else {
             continue;
         };
-        for (edge, facts) in analysis.outgoing(f, &f.blocks[block], env) {
+        for (edge, guard) in analysis.outgoing(f, &f.blocks[block], env) {
             budget.spend(1)?;
-            let Some(facts) = facts else { continue };
+            let Some(guard) = guard else { continue };
             let to = edge.block.0 as usize;
             analysis.merge(
                 to,
                 &mut entries[to],
                 Incoming {
-                    env,
-                    facts: &facts,
+                    state: env,
+                    guard: &guard,
                     args: &edge.args,
                     params: &f.blocks[to].params,
                     widen: false,
                 },
+                &mut scratch.relations,
                 budget,
             )?;
         }
@@ -689,15 +820,15 @@ fn narrow(
             continue;
         };
         analysis.evaluate(&f.blocks[block], &mut env, scratch, budget)?;
-        budget.spend(old.capacity())?;
-        analysis.exits[block] = meet_exit(env, old);
+        budget.spend(old.values.capacity())?;
+        analysis.exits[block] = meet_exit(env, old, &mut scratch.relations);
     }
     Ok(())
 }
 
-fn meet_exit(mut env: Env, old: &Env) -> Option<Env> {
-    for (&id, &value) in old {
-        match env.entry(id) {
+fn meet_exit(mut env: State, old: &State, work: &mut RelationWork) -> Option<State> {
+    for (&id, &value) in &old.values {
+        match env.values.entry(id) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 *entry.get_mut() = value.intersect(*entry.get())?;
             }
@@ -706,6 +837,7 @@ fn meet_exit(mut env: Env, old: &Env) -> Option<Env> {
             }
         }
     }
+    env.relations.meet(&old.relations, work);
     Some(env)
 }
 
@@ -842,6 +974,7 @@ mod tests {
             !values.exits[3]
                 .as_ref()
                 .expect("reachable join")
+                .values
                 .contains_key(&small)
         );
         Ok(())
@@ -878,6 +1011,7 @@ mod tests {
             !values.exits[1]
                 .as_ref()
                 .expect("reachable header")
+                .values
                 .contains_key(&next)
         );
         Ok(())

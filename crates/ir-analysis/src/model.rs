@@ -148,6 +148,7 @@ pub struct StridedAccess {
     pub index_kind: crate::stride::IndexKind,
     /// Inclusive index range at this access, not an asserted loop trip count.
     pub count_bound: Option<(u64, u64)>,
+    pub symbolic_bound: Option<crate::stride::SymbolicBound>,
     pub field: Field,
     pub payload: Node,
 }

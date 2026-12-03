@@ -11,7 +11,7 @@ impl ValueAnalysis {
     pub fn definition_known_bits(&self) -> HashMap<ValueId, KnownBits> {
         self.definitions.iter().filter_map(|(&id, &(_, site))| {
             let env = self.exits[site.block()?].as_ref()?;
-            let (zero, one) = env.get(&id)?.known_bits()?;
+            let (zero, one) = env.values.get(&id)?.known_bits()?;
             ((zero | one) != 0).then_some((id, KnownBits { zero, one }))
         }).collect()
     }

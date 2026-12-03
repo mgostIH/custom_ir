@@ -32,14 +32,49 @@ pub struct Stride {
     pub index_bounds: Option<(u64, u64)>,
 }
 
-/// The access starts at `base + offset + step * index` modulo `address_width`.
+/// An access starting at the address given by `arithmetic`, modulo `address_width`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MemoryRegion {
     pub base: RegionBase,
     pub offset: i64,
+    pub arithmetic: AddressArithmetic,
     pub address_width: Width,
     pub width: Width,
     pub stride: Option<Stride>,
+}
+
+impl MemoryRegion {
+    fn at(self, base: Location) -> Option<Self> {
+        let location = match self.arithmetic {
+            AddressArithmetic::Native => {
+                let base = base.truncate(self.address_width)?;
+                // A native index added to a sign-extended value is outside the
+                // extension; moving it inside would change wrap at the sign boundary.
+                if self.stride.is_some() && base.arithmetic != AddressArithmetic::Native {
+                    return None;
+                }
+                base.shift(self.offset)
+            }
+            AddressArithmetic::SignExtended { word, outer_offset } => {
+                let base = base.truncate(word)?.shift(self.offset);
+                if self.stride.is_some() {
+                    if base.arithmetic != AddressArithmetic::Native {
+                        return None;
+                    }
+                    return Some(Self {
+                        base: match base.base {
+                            RegionBase::Global(_) => base.sign_extend(self.address_width)?.base,
+                            root @ (RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Register(_)) => root,
+                        },
+                        offset: base.offset,
+                        ..self
+                    });
+                }
+                base.sign_extend(self.address_width)?.shift(outer_offset)
+            }
+        };
+        Some(location.region(self.width, self.stride))
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -119,7 +154,17 @@ impl Work {
 struct Location {
     base: RegionBase,
     offset: i64,
+    arithmetic: AddressArithmetic,
     width: Width,
+}
+
+fn mask(width: Width) -> u64 {
+    u64::MAX >> (64 - width.bits())
+}
+
+fn signed(width: Width, value: u64) -> i64 {
+    let shift = 64 - width.bits();
+    ((value << shift) as i64) >> shift
 }
 
 impl Location {
@@ -127,6 +172,7 @@ impl Location {
         Self {
             base,
             offset: 0,
+            arithmetic: AddressArithmetic::Native,
             width,
         }
     }
@@ -140,20 +186,93 @@ impl Location {
     }
 
     fn shift(self, amount: i64) -> Self {
-        let extension = 64 - self.width.bits();
         if let RegionBase::Global(address) = self.base {
-            let address = address.wrapping_add(amount as u64) & (u64::MAX >> extension);
-            Self::new(RegionBase::Global(address), self.width)
-        } else {
-            let offset = (self.offset.wrapping_add(amount) << extension) >> extension;
-            Self { offset, ..self }
+            return Self::new(
+                RegionBase::Global(address.wrapping_add(amount as u64) & mask(self.width)),
+                self.width,
+            );
         }
+        let add = |offset: i64| signed(self.width, offset.wrapping_add(amount) as u64);
+        match self.arithmetic {
+            AddressArithmetic::Native => Self {
+                offset: add(self.offset),
+                ..self
+            },
+            AddressArithmetic::SignExtended { word, outer_offset } => Self {
+                arithmetic: AddressArithmetic::SignExtended {
+                    word,
+                    outer_offset: add(outer_offset),
+                },
+                ..self
+            },
+        }
+    }
+
+    fn truncate(self, width: Width) -> Option<Self> {
+        if width == self.width {
+            return Some(self);
+        }
+        if width > self.width {
+            return None;
+        }
+        if let RegionBase::Global(address) = self.base {
+            return Some(Self::new(RegionBase::Global(address & mask(width)), width));
+        }
+        let (offset, arithmetic) = match self.arithmetic {
+            AddressArithmetic::Native => (signed(width, self.offset as u64), self.arithmetic),
+            AddressArithmetic::SignExtended { word, outer_offset } if width <= word => (
+                signed(width, self.offset.wrapping_add(outer_offset) as u64),
+                AddressArithmetic::Native,
+            ),
+            AddressArithmetic::SignExtended { word, outer_offset } => (
+                self.offset,
+                AddressArithmetic::SignExtended {
+                    word,
+                    outer_offset: signed(width, outer_offset as u64),
+                },
+            ),
+        };
+        Some(Self {
+            width,
+            offset,
+            arithmetic,
+            ..self
+        })
+    }
+
+    fn sign_extend(self, width: Width) -> Option<Self> {
+        if width == self.width {
+            return Some(self);
+        }
+        if width < self.width || width.bits() > 64 {
+            return None;
+        }
+        if let RegionBase::Global(address) = self.base {
+            return Some(Self::new(
+                RegionBase::Global(signed(self.width, address) as u64 & mask(width)),
+                width,
+            ));
+        }
+        let arithmetic = match self.arithmetic {
+            AddressArithmetic::Native => AddressArithmetic::SignExtended {
+                word: self.width,
+                outer_offset: 0,
+            },
+            AddressArithmetic::SignExtended { outer_offset: 0, .. } => self.arithmetic,
+            AddressArithmetic::SignExtended { .. } => return None,
+        };
+        Some(Self {
+            width,
+            arithmetic,
+            ..self
+        })
     }
 
     fn region(self, width: Width, stride: Option<Stride>) -> MemoryRegion {
         MemoryRegion {
             base: self.base,
             offset: self.offset,
+            arithmetic: self.arithmetic,
             address_width: self.width,
             width,
             stride,
@@ -320,11 +439,17 @@ fn result(
             let (yes, no) = (arg(1)?, arg(2)?);
             (yes == no).then_some(yes)
         }
-    } else if matches!(
-        inst.op,
-        Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Extract { lo: 0, .. }
-    ) {
-        arg(0).filter(|loc| loc.width == width)
+    } else if matches!(inst.op, Op::Trunc(_) | Op::Extract { lo: 0, .. }) {
+        arg(0)?.truncate(width)
+    } else if matches!(inst.op, Op::SExt(_)) {
+        arg(0)?.sign_extend(width)
+    } else if matches!(inst.op, Op::ZExt(_)) {
+        let loc = arg(0)?;
+        if loc.width == width {
+            Some(loc)
+        } else {
+            Some(Location::new(RegionBase::Global(loc.constant()?), width))
+        }
     } else {
         None
     }
@@ -488,9 +613,7 @@ impl Call {
             // A Term::Call carries a destination and continuation, not SSA arguments.
             RegionBase::Parameter(_) => return None,
         };
-        let loc = *self.state.regs.get(&reg)?;
-        (loc.width == effect.address_width)
-            .then(|| loc.shift(effect.offset).region(effect.width, effect.stride))
+        effect.at(*self.state.regs.get(&reg)?)
     }
 }
 
@@ -531,7 +654,7 @@ fn local(
         .strided
         .range((key, Site::Inst(BlockId(0), 0))..=(key, Site::Term(BlockId(u32::MAX))));
     let bases: BTreeSet<_> = stride_sites
-        .filter(|(_, a)| a.constant_base.is_none() && a.arithmetic == AddressArithmetic::Native)
+        .filter(|(_, a)| a.constant_base.is_none())
         .map(|(_, a)| a.base)
         .collect();
     let by_node: HashMap<_, _> = if bases.is_empty() {
@@ -577,23 +700,23 @@ fn local(
                         });
                     let region = addr.map(|loc| loc.region(access.width, None)).or_else(|| {
                         let a = analysis.strided.get(&(key, site))?;
-                        if a.arithmetic != AddressArithmetic::Native {
-                            return None;
-                        }
                         let base = if let Some(pc) = a.constant_base {
                             Location::new(RegionBase::Global(pc), input.width())
                         } else {
                             *by_node.get(&a.base)?
                         };
-                        (base.width == input.width()).then(|| {
-                            base.shift(a.offset).region(
-                                access.width,
-                                Some(Stride {
-                                    step: a.stride,
-                                    index_bounds: a.count_bound,
-                                }),
-                            )
-                        })
+                        MemoryRegion {
+                            base: base.base,
+                            offset: a.offset,
+                            arithmetic: a.arithmetic,
+                            address_width: input.width(),
+                            width: access.width,
+                            stride: Some(Stride {
+                                step: a.stride,
+                                index_bounds: a.count_bound,
+                            }),
+                        }
+                        .at(base)
                     });
                     if matches!(inst.op, Op::ReadMem(_)) {
                         insert_region(

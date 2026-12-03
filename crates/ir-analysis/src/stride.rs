@@ -47,6 +47,24 @@ impl AddressArithmetic {
     }
 }
 
+/// An ordering proved for the SSA index at this memory site, not a length.
+/// Other (simultaneously valid) inequalities remain available on `ValueAnalysis`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SymbolicBound {
+    pub relation: crate::value::Relation,
+    pub rhs: ValueId,
+}
+
+impl std::fmt::Display for SymbolicBound {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::value::Relation::*;
+        let op = match self.relation {
+            Ult => "<u", Ule => "<=u", Slt => "<s", Sle => "<=s", Eq => "=", Ne => "!=",
+        };
+        write!(out, "index {op} %{}", self.rhs.0)
+    }
+}
+
 /// Indexed memory address evidence with its explicit arithmetic form.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexedAccess {
@@ -60,6 +78,13 @@ pub struct IndexedAccess {
     pub index_kind: IndexKind,
     /// Inclusive unsigned bounds on a value index, not a length or trip-count claim.
     pub count_bound: Option<(u64, u64)>,
+    pub symbolic_bound: Option<SymbolicBound>,
+}
+
+pub(crate) struct IndexedObservation {
+    pub access: IndexedAccess,
+    /// Result whose additive preimage uses the scaled index, not an object pointer.
+    pub projection_barrier: Option<ValueId>,
 }
 
 /// A header parameter equal to `initial + offset + step * k` modulo its width,
@@ -89,6 +114,10 @@ struct Affine {
     // Retain a literal encountered at an additive split as a possible constant base.
     // Later literal additions stay as field offsets rather than re-keying the base.
     anchor: Option<u64>,
+    // Literal split where an index contribution first acquires its constant base,
+    // provided the ordinary pointer-projection chain still reaches that split.
+    projection_barrier: Option<ValueId>,
+    literal: bool,
 }
 
 fn mask(width: Width) -> u64 {
@@ -107,6 +136,8 @@ impl Affine {
             terms: [None, None],
             constant: bits.low_u64(),
             anchor: None,
+            projection_barrier: None,
+            literal: true,
         })
     }
 
@@ -116,6 +147,8 @@ impl Affine {
             terms: [Some(TermValue { id, coeff: 1 }), None],
             constant: 0,
             anchor: None,
+            projection_barrier: None,
+            literal: false,
         }
     }
 
@@ -128,6 +161,8 @@ impl Affine {
         let scale = |x: u64| x.wrapping_mul(factor) & mask;
         self.constant = scale(self.constant);
         self.anchor = self.anchor.map(scale);
+        self.projection_barrier = None;
+        self.literal = false;
         for term in &mut self.terms {
             *term = term.and_then(|mut t| {
                 t.coeff = scale(t.coeff);
@@ -140,7 +175,7 @@ impl Affine {
         self
     }
 
-    fn add(mut self, mut other: Self) -> Option<Self> {
+    fn add(mut self, mut other: Self, projection_barrier: Option<ValueId>) -> Option<Self> {
         let mask = mask(self.width);
         let anchor = match (self.as_constant(), other.as_constant()) {
             (Some(_), Some(_)) => None,
@@ -150,6 +185,8 @@ impl Affine {
         };
         self.constant = self.constant.wrapping_add(other.constant) & mask;
         self.anchor = anchor;
+        self.projection_barrier = projection_barrier;
+        self.literal = false;
         // Cancel/combine common terms before claiming space for new ones.
         for left in &mut self.terms {
             if let Some(l) = left
@@ -255,7 +292,9 @@ impl Values {
         // An identical dominating value may be forwarded on some edges and carried
         // unchanged on others. Do not look through general phis or cyclic aliases.
         if self.invariant(ranges, block, arg) && args.all(|a| a == arg) {
-            self.affine(arg)
+            let mut forwarded = self.affine(arg)?;
+            forwarded.literal = false;
+            Some(forwarded)
         } else {
             None
         }
@@ -290,10 +329,27 @@ impl Values {
             };
             Some(a.scale(factor))
         };
-        if op == Binary::Add {
-            lhs.add(rhs)
-        } else if op == Binary::Sub {
-            lhs.add(rhs.scale(u64::MAX))
+        if matches!(op, Binary::Add | Binary::Sub) {
+            // Match the exact literal preimages that extraction can emit. A
+            // scale or a sum of two non-literals cuts that projection chain.
+            let source = match (lhs.literal, rhs.literal) {
+                (false, true) => Some((lhs, rhs.constant)),
+                (true, false) if op == Binary::Add => Some((rhs, lhs.constant)),
+                _ => None,
+            };
+            let barrier = source.and_then(|(a, displacement)| {
+                a.projection_barrier.or_else(|| {
+                    // A zero addition is an identity, not a pointer boundary.
+                    (displacement != 0 && a.anchor.is_none_or(|anchor| anchor == 0))
+                        .then_some(inst.results[0].id)
+                })
+            });
+            let rhs = if op == Binary::Sub {
+                rhs.scale(u64::MAX)
+            } else {
+                rhs
+            };
+            lhs.add(rhs, barrier)
         } else if op == Binary::Mul {
             if let Some(factor) = rhs.as_constant() {
                 scale(lhs, &inst.args[0], factor)
@@ -449,7 +505,10 @@ impl<'a> Recovery<'a> {
                             {
                                 // Only an explicit sign extension round trips through
                                 // truncation. For other values keep the narrow SSA atom.
-                                affine = sign_extensions.get(&id).copied();
+                                affine = sign_extensions.get(&id).map(|&src| Affine {
+                                    literal: false,
+                                    ..src
+                                });
                                 if affine.is_none() {
                                     narrow_bases.insert(r.id, id);
                                 }
@@ -509,7 +568,7 @@ impl<'a> Recovery<'a> {
         })
     }
 
-    fn access(&self, address: &Operand, block: BlockId, inst: usize) -> Option<IndexedAccess> {
+    fn access(&self, address: &Operand, block: BlockId, inst: usize) -> Option<IndexedObservation> {
         let site = Site::Inst(block, inst);
         let affine = self.values.affine(address)?;
         if let [Some(TermValue { id, coeff: 1 }), None] = affine.terms
@@ -520,8 +579,8 @@ impl<'a> Recovery<'a> {
                 outer_offset: signed(affine.width, affine.constant),
             };
             let mut access = self.decompose(word_affine, site, block, arithmetic)?;
-            arithmetic.object_offset(access.offset)?;
-            if let Operand::Value(id) = access.base
+            arithmetic.object_offset(access.access.offset)?;
+            if let Operand::Value(id) = access.access.base
                 && let Some(&base) = self.narrow_bases.get(&id)
             {
                 let base = Operand::Value(base);
@@ -530,7 +589,7 @@ impl<'a> Recovery<'a> {
                     .operand(block, &base)
                     .is_none_or(|fact| fact.may_be_sign_extended(word_affine.width))
                 {
-                    access.base = base;
+                    access.access.base = base;
                 }
             }
             return Some(access);
@@ -544,9 +603,9 @@ impl<'a> Recovery<'a> {
         site: Site,
         block: BlockId,
         arithmetic: AddressArithmetic,
-    ) -> Option<IndexedAccess> {
+    ) -> Option<IndexedObservation> {
         let width = affine.width;
-        let (base, offset, stride, index) = match affine.terms {
+        let (base, offset, stride, index, projection_barrier) = match affine.terms {
             [Some(a), Some(b)] => {
                 let a_base = a.coeff == 1 && (b.coeff != 1 || self.unit_index(a.id, b.id));
                 let b_base = b.coeff == 1 && (a.coeff != 1 || self.unit_index(b.id, a.id));
@@ -563,20 +622,25 @@ impl<'a> Recovery<'a> {
                 } else {
                     (Operand::Value(base.id), affine.constant)
                 };
-                (base, offset, index.coeff, index.id)
+                (base, offset, index.coeff, index.id, None)
             }
             [Some(term), None] => {
                 if term.coeff == 1 {
                     let iv = self.recurrences.get(&term.id).filter(|iv| iv.step != 0)?;
-                    return Some(IndexedAccess {
-                        site,
-                        base: iv.initial.base.clone(),
-                        offset: signed(width, affine.constant.wrapping_add(iv.initial.offset)),
-                        arithmetic,
-                        stride: signed(width, iv.step),
-                        index: term.id,
-                        index_kind: IndexKind::Iteration,
-                        count_bound: None,
+                    return Some(IndexedObservation {
+                        access: IndexedAccess {
+                            site,
+                            base: iv.initial.base.clone(),
+                            offset: signed(width, affine.constant.wrapping_add(iv.initial.offset)),
+                            arithmetic,
+                            stride: signed(width, iv.step),
+                            index: term.id,
+                            index_kind: IndexKind::Iteration,
+                            count_bound: None,
+                            // The induction variable here is a pointer, not the iteration counter.
+                            symbolic_bound: None,
+                        },
+                        projection_barrier: None,
                     });
                 }
                 let base = affine.anchor?;
@@ -585,6 +649,7 @@ impl<'a> Recovery<'a> {
                     affine.constant.wrapping_sub(base),
                     term.coeff,
                     term.id,
+                    affine.projection_barrier,
                 )
             }
             [None, Some(_)] | [None, None] => return None,
@@ -594,15 +659,20 @@ impl<'a> Recovery<'a> {
             .operand(block, &Operand::Value(index))
             .and_then(|v| v.unsigned())
             .filter(|&bound| bound != (0, mask(width)));
-        Some(IndexedAccess {
-            site,
-            base,
-            offset: signed(width, offset),
-            arithmetic,
-            stride: signed(width, stride),
-            index,
-            index_kind: IndexKind::Value,
-            count_bound,
+        Some(IndexedObservation {
+            access: IndexedAccess {
+                site,
+                base,
+                offset: signed(width, offset),
+                arithmetic,
+                stride: signed(width, stride),
+                index,
+                index_kind: IndexKind::Value,
+                count_bound,
+                symbolic_bound: self.ranges.upper_bounds(block, index).next()
+                    .map(|(relation, rhs)| SymbolicBound { relation, rhs }),
+            },
+            projection_barrier,
         })
     }
 
@@ -626,10 +696,8 @@ impl<'a> Recovery<'a> {
     fn accesses<'b>(
         &self,
         sites: impl Iterator<Item = (BlockId, usize, &'b Operand)>,
-    ) -> Vec<IndexedAccess> {
-        sites
-            .filter_map(|(block, index, address)| self.access(address, block, index))
-            .collect()
+    ) -> impl Iterator<Item = IndexedObservation> {
+        sites.filter_map(move |(block, index, address)| self.access(address, block, index))
     }
 }
 
@@ -654,7 +722,10 @@ pub fn recover(f: &Function, values: &ValueAnalysis) -> Result<Vec<IndexedAccess
     if operands.peek().is_none() {
         return Ok(Vec::new());
     }
-    Ok(Recovery::new(f, values, None).accesses(operands))
+    Ok(Recovery::new(f, values, None)
+        .accesses(operands)
+        .map(|observation| observation.access)
+        .collect())
 }
 
 /// Recover loop inductions even if their values never feed a memory access.
@@ -671,12 +742,12 @@ pub(crate) fn recover_verified(
     f: &Function,
     values: &ValueAnalysis,
     abi: &Abi<'_>,
-) -> (Vec<Induction>, Vec<IndexedAccess>) {
+) -> (Vec<Induction>, Vec<IndexedObservation>) {
     let mut operands = memory_operands(f).peekable();
     if operands.peek().is_none() && f.blocks.iter().all(|block| block.params.is_empty()) {
         return (Vec::new(), Vec::new());
     }
     let recovery = Recovery::new(f, values, Some(abi));
-    let accesses = recovery.accesses(operands);
+    let accesses = recovery.accesses(operands).collect();
     (recovery.into_inductions(), accesses)
 }

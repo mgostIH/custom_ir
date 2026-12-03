@@ -4,7 +4,7 @@ use arch_common::{Lifter, Window};
 use arch_mips::{MIPS, O32, Vr4300};
 use ir_analysis::{
     AccessKind, Field, Tag, analyze,
-    effects::{RegionBase, summarize},
+    effects::{MemoryRegion, RegionBase, Stride, summarize},
     frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract},
     model::AffineKind,
     stride::AddressArithmetic,
@@ -40,6 +40,20 @@ fn lift(words: &[u32]) -> Result<Function, String> {
     link_calls(ENTRY, units, &O32)
 }
 
+fn word_region(base: RegionBase, offset: i64, outer_offset: i64) -> MemoryRegion {
+    MemoryRegion {
+        base,
+        offset,
+        arithmetic: AddressArithmetic::SignExtended {
+            word: Width::B32,
+            outer_offset,
+        },
+        address_width: Width::B64,
+        width: Width::B32,
+        stride: None,
+    }
+}
+
 #[test]
 fn lifted_addiu_recovers_frame_pointer_and_argument_field() -> Result<(), String> {
     let f = lift(&[
@@ -56,7 +70,8 @@ fn lifted_addiu_recovers_frame_pointer_and_argument_field() -> Result<(), String
     let strict = recover_with_contract(&f, &O32, FrameContract::StrictFlatMemory)?;
     assert!(strict.slots.is_empty());
 
-    let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+    let functions = BTreeMap::from([(ENTRY, f)]);
+    let a = analyze(&functions, &O32)?;
     let frame = &a.frames[&ENTRY];
     let slot = &frame.slots[&(-8, Width::B32)];
     assert_eq!(frame.slots.len(), 1);
@@ -78,6 +93,16 @@ fn lifted_addiu_recovers_frame_pointer_and_argument_field() -> Result<(), String
             .iter()
             .any(|a| { a.kind == AffineKind::AbiWord && a.delta == 12 && a.width == Width::B32 })
     );
+
+    let effects = summarize(&functions, &a, &O32)?;
+    let summary = &effects[&ENTRY];
+    let stack = word_region(RegionBase::Stack, -32, 24);
+    assert_eq!(
+        summary.memory_reads,
+        BTreeSet::from([stack, word_region(RegionBase::Register(RegId(4)), 12, 4)])
+    );
+    assert_eq!(summary.memory_writes, BTreeSet::from([stack]));
+    assert!(!summary.unknown_memory_read && !summary.unknown_memory_write);
     Ok(())
 }
 
@@ -146,8 +171,17 @@ fn lifted_scaled_index_preserves_the_outer_memory_displacement() -> Result<(), S
     assert!(a.types[access.base.0].tags.contains(&Tag::Pointer));
 
     let effects = summarize(&functions, &a, &O32)?;
-    assert!(effects[&ENTRY].unknown_memory_read);
-    assert!(effects[&ENTRY].memory_reads.is_empty());
+    assert!(!effects[&ENTRY].unknown_memory_read);
+    assert_eq!(
+        effects[&ENTRY].memory_reads,
+        BTreeSet::from([MemoryRegion {
+            stride: Some(Stride {
+                step: 4,
+                index_bounds: None,
+            }),
+            ..word_region(RegionBase::Register(RegId(4)), 0, 12)
+        }])
+    );
     Ok(())
 }
 
@@ -223,6 +257,10 @@ fn zero_extended_sp_is_not_a_canonical_stack_address() -> Result<(), String> {
         }",
     )?;
     assert!(recover(&f, &O32)?.slots.is_empty());
+    let functions = BTreeMap::from([(ENTRY, f)]);
+    let effects = summarize(&functions, &analyze(&functions, &O32)?, &O32)?;
+    assert!(effects[&ENTRY].unknown_memory_read);
+    assert!(effects[&ENTRY].memory_reads.is_empty());
     Ok(())
 }
 
@@ -247,6 +285,17 @@ fn wider_native_offset_does_not_wrap_to_a_private_word_slot() -> Result<(), Stri
     assert_eq!(local.writes.len(), 1);
     assert_eq!(local.lifetime, SlotLifetime::Escaping);
     assert!(frame.scoped.is_empty());
+
+    let functions = BTreeMap::from([(ENTRY, f)]);
+    let effects = summarize(&functions, &analyze(&functions, &O32)?, &O32)?;
+    assert!(!effects[&ENTRY].unknown_memory_write);
+    assert_eq!(
+        effects[&ENTRY].memory_writes,
+        BTreeSet::from([
+            word_region(RegionBase::Stack, -8, 0),
+            word_region(RegionBase::Stack, -8, 0x1_0000_0000),
+        ])
+    );
     Ok(())
 }
 

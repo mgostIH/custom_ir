@@ -6,7 +6,7 @@ use crate::{
         Strength::{Strong, Weak},
         *,
     },
-    stride::IndexedAccess,
+    stride::IndexedObservation,
     value::{AbsVal, ValueAnalysis},
 };
 use arch_common::{Abi, PointerDisplacement};
@@ -30,7 +30,7 @@ pub(crate) struct Local {
 }
 
 pub(crate) struct ExtractContext<'a> {
-    pub indexed: Vec<IndexedAccess>,
+    pub indexed: Vec<IndexedObservation>,
     pub ranges: &'a ValueAnalysis,
 }
 
@@ -203,6 +203,7 @@ struct Extract<'a> {
     g: Graph,
     ids: BTreeMap<ValueId, Node>,
     defs: BTreeMap<ValueId, &'a Inst>,
+    projection_barriers: BTreeSet<ValueId>,
     register_widths: BTreeMap<RegId, Width>,
     widths: BTreeMap<Node, Width>,
     facts: BTreeMap<Node, AbsVal>,
@@ -342,6 +343,9 @@ impl Extract<'_> {
         }
         let (base, delta) = self
             .defining_inst(operand)
+            // Still project to the address word itself, but do not fold an
+            // absolute table base into an object displacement from its index.
+            .filter(|i| !self.projection_barriers.contains(&i.results[0].id))
             .and_then(|i| {
                 let Op::Binary(op @ (Binary::Add | Binary::Sub)) = i.op else {
                     return None;
@@ -380,7 +384,7 @@ impl Extract<'_> {
 
     fn arithmetic(&mut self, i: &Inst, x: Node, y: Node, result: Node, sub: bool) {
         let width = i.results[0].width;
-        if width.bits() > 64 {
+        if width.bits() > 64 || self.projection_barriers.contains(&i.results[0].id) {
             return;
         }
         let Some((base, delta)) = self.constant_displacement(i, sub) else {
@@ -679,6 +683,7 @@ pub(crate) fn extract(
         g: Graph::default(),
         ids: BTreeMap::new(),
         defs: BTreeMap::new(),
+        projection_barriers: indexed.iter().filter_map(|a| a.projection_barrier).collect(),
         register_widths: BTreeMap::new(),
         widths: BTreeMap::new(),
         facts: BTreeMap::new(),
@@ -869,7 +874,7 @@ pub(crate) fn extract(
             slots.insert(site, Content::Stack(offset));
         }
     }
-    let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.site, a)).collect();
+    let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.access.site, a.access)).collect();
     let mut strided = BTreeMap::new();
     for (site, addr, mut field, val) in std::mem::take(&mut x.mem) {
         let origins = x.origins(site);
@@ -903,6 +908,7 @@ pub(crate) fn extract(
                     index: a.index,
                     index_kind: a.index_kind,
                     count_bound: a.count_bound,
+                    symbolic_bound: a.symbolic_bound,
                     field: Field { offset, ..field },
                     payload: val,
                 },

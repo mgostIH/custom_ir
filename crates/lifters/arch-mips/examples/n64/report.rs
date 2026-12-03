@@ -29,6 +29,8 @@ fn interface(layout: &Layout<'_>, ports: &BTreeMap<RegId, Node>) -> String {
         .join(", ")
 }
 fn regions(label: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
+    use ir_analysis::stride::AddressArithmetic;
+
     println!(
         "  {label}: {} known regions{}",
         regions.len(),
@@ -41,12 +43,20 @@ fn regions(label: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
             RegionBase::Register(r) => format!("entry ${}", reg(r)),
             RegionBase::Parameter(i) => format!("param[{i}]"),
         };
-        print!("    {root}{:+} {}", r.offset, r.width);
+        print!("    ");
+        if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {
+            print!("sext[{word}](");
+        }
+        print!("{root}{:+}", r.offset);
         if let Some(stride) = r.stride {
-            print!(" stride {:+}", stride.step);
-            if let Some((lo, hi)) = stride.index_bounds {
-                print!(" index [{lo}..{hi}]");
-            }
+            print!("{:+}*i", stride.step);
+        }
+        if let AddressArithmetic::SignExtended { outer_offset, .. } = r.arithmetic {
+            print!("){outer_offset:+}");
+        }
+        print!(" {} @{}", r.width, r.address_width);
+        if let Some((lo, hi)) = r.stride.and_then(|stride| stride.index_bounds) {
+            print!(" index [{lo}..{hi}]");
         }
         println!();
     }
@@ -73,6 +83,15 @@ pub(super) fn show(d: &Discovery, a: &Analysis) -> Result<(), String> {
                 .join(", ")
         );
         println!("  {}", ir_analysis::value::compare_saturation(f)?);
+        let instructions = f.blocks.iter().flat_map(|b| &b.insts);
+        let fp = instructions.clone().filter(|i| matches!(i.op, Op::Fp(_))).count();
+        let cop1 = instructions.filter(|i| {
+            matches!(i.op, Op::ReadReg(r, _) | Op::WriteReg(r, _)
+                if (arch_mips::FPR0.0..=arch_mips::FCSR.0).contains(&r.0))
+        }).count();
+        if fp != 0 || cop1 != 0 {
+            println!("  Local COP1: {fp} floating operations; {cop1} FPR/FCSR accesses");
+        }
         let sig = &a.signatures[&entry];
         println!(
             "  Signature evidence: [{}] -> [{}]",

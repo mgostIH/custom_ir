@@ -13,6 +13,7 @@ use ir_analysis::{
     globals::{StrideKey, aggregate},
     layout::Layout,
     slice::{MemoryPolicy, Seed, SliceGraph},
+    stride::AddressArithmetic,
 };
 use ir_core::{
     ast::{Access, Endian, Op, RegId, Term, Width},
@@ -356,6 +357,17 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
             result.functions[&ENTRY]
         );
     }
+    for (node, ty) in a.types.iter().enumerate() {
+        for (&(field, _), witnesses) in &ty.field_origins {
+            assert!(
+                field.offset == 0
+                    || !witnesses
+                        .iter()
+                        .any(|origin| origin.function == ENTRY && origin.site == table),
+                "switch table leaked into node {node} as a fixed field {field:?}"
+            );
+        }
+    }
 
     let effects = summarize(&result.functions, &a, &O32)?;
     let e = &effects[&ENTRY];
@@ -366,6 +378,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
     let arg = |offset, width, stride| MemoryRegion {
         base: RegionBase::Register(A0),
         offset,
+        arithmetic: AddressArithmetic::Native,
         width,
         address_width: Width::B64,
         stride,
@@ -391,6 +404,18 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
         })
     )));
     assert!(e.memory_writes.contains(&arg(8, Width::B32, None)));
+    for outer_offset in [24, 32, 36] {
+        let stack = MemoryRegion {
+            base: RegionBase::Stack,
+            arithmetic: AddressArithmetic::SignExtended {
+                word: Width::B32,
+                outer_offset,
+            },
+            ..arg(-40, Width::B32, None)
+        };
+        assert!(e.memory_reads.contains(&stack), "{:?}", e.memory_reads);
+        assert!(e.memory_writes.contains(&stack), "{:?}", e.memory_writes);
+    }
 
     let globals = aggregate(&a, &result.functions, &effects);
     let key = StrideKey {

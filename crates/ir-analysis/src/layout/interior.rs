@@ -165,7 +165,9 @@ pub(super) fn accounted_for(
     // Indexed regions have their own base and observations (including bounds).
     // They are not represented by the root's fixed byte offsets.
     if edges[node].is_empty()
-        || matches!(edges[node].first(), Some((Label::Indexed(..), _)))
+        || edges[node]
+            .iter()
+            .any(|(label, _)| matches!(label, Label::Indexed(..)))
         || edges[view.root.0].is_empty()
     {
         return false;
