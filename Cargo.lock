@@ -978,7 +978,6 @@ dependencies = [
  "arch-gba",
  "arch-mips",
  "arch-x86",
- "egglog",
  "flate2",
  "ir-core",
  "ir-eval",

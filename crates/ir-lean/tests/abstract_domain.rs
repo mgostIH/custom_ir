@@ -256,3 +256,32 @@ fn lean_proves_abstract_domain_soundness() {
         foundational_axioms,
     );
 }
+
+/// Opt-in: `cargo test -p ir-lean --test abstract_domain lean_proves_retypd_closure -- --ignored`.
+#[test]
+#[ignore = "requires Lean 4"]
+fn lean_proves_retypd_closure() {
+    check_audited(
+        include_str!("../src/retypd_closure.lean"),
+        "\n",
+        "RetypdHorn",
+        &[
+            "horn_closed",
+            "horn_least",
+            "mutual_observations",
+            "base_invariance",
+            "scc_quotient_invariance",
+            "key_locality",
+            "super_iff_keywise",
+            "variance_iff_keywise",
+            "solved_super_key_locality",
+            "one_way_merge_counterexample",
+        ],
+        |theorem, axioms| match theorem {
+            "scc_quotient_invariance" | "one_way_merge_counterexample" => {
+                axioms.iter().all(|axiom| *axiom == "propext")
+            }
+            _ => axioms.is_empty(),
+        },
+    );
+}

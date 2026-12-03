@@ -1,40 +1,19 @@
 //! Finite Retypd-style closure over the observed nodes and field labels.
-use egglog::{CommandOutput, EGraph, Error, FullState, Read, Value, Write, prelude::run_ruleset};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
-use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
+use crate::model::{Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
 
 use crate::timing::{KernelPhases, Timer};
 
+mod closure;
+#[cfg(test)]
+mod closure_oracle;
 mod evidence;
 mod shape;
 pub(crate) use shape::Disjoint;
-
-// A projection is keyed by (base, access, offset, width), with access 0 = load, 1 = store.
-// Sub holds generating edges, not all reachable pairs. Carry observed projections through
-// those edges so that only paths relevant to variance are explored.
-const RULES: &str = r#"
-(relation Sub (i64 i64))
-(relation Variance (i64 i64))
-(relation FieldEdge (i64 i64 i64 i64 i64))
-(relation SuperField (i64 i64 i64 i64 i64))
-
-(rule ((FieldEdge a k o w x)) ((SuperField a k o w x)))
-(rule ((Sub a b) (SuperField b k o w x)) ((SuperField a k o w x)))
-
-; Meet inherited supertype witnesses only at an observed projection of the same access.
-; Two inherited loads (or two inherited stores) have no variance relation to each other.
-(rule ((FieldEdge a 0 o w x) (SuperField a 0 o w y) (!= x y)) ((Variance x y)))
-(rule ((FieldEdge a 1 o w x) (SuperField a 1 o w y) (!= x y)) ((Variance y x)))
-
-; A common subtype p can accept a store through a and supply a load through b:
-; a.store <: p.store <: p.load <: b.load. Neither missing projection needs a fresh node.
-(rule ((SuperField p 1 o w x) (SuperField p 0 o w y) (!= x y)) ((Variance x y)))
-(rule ((Variance a b)) ((Sub a b)))
-"#;
 
 // Logical storage/work units, not allocator byte or wall-clock limits. A solve either
 // reaches the original fixpoint and builds all sketches or returns a budget diagnostic.
@@ -70,7 +49,7 @@ impl FieldWork {
 fn relation_space(rows: usize, limit: usize) -> Result<(), String> {
     if rows > limit {
         return Err(format!(
-            "egglog field closure exceeds analysis relation budget ({limit} live rows and candidate inserts)"
+            "field closure exceeds analysis relation budget ({limit} live rows)"
         ));
     }
     Ok(())
@@ -151,47 +130,24 @@ fn saturate_fields(
         };
     }
     let setup = Timer::new(phases.as_deref_mut().map(|p| &mut p.rule_setup));
-    let mut seed_rows = subtypes.len().saturating_add(g.fields.len());
-    relation_space(seed_rows, limits.relation_rows)?;
-    let mut db = EGraph::default().with_num_threads(1);
-    db.parse_and_run_program(Some("subtyping.egg".into()), RULES)
-        .map_err(egg_error)?;
-    db.update(|mut state| {
-        for &(sub, sup) in subtypes.iter() {
-            state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
-        }
-        add_chain_shortcuts(g, |sub, sup| {
-            seed_rows += 1;
-            relation_space(seed_rows, limits.relation_rows).map_err(Error::BackendError)?;
-            state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
-            Ok(())
-        })?;
-        for &observation in &g.fields {
-            add_field(&mut state, "FieldEdge", observation)?;
-        }
-        Ok(())
-    })
-    .map_err(egg_error)?;
+    let mut db = closure::Closure::new(g.count, subtypes, limits, &mut work)?;
+    for &observation in &g.fields {
+        db.field(observation, true, &mut work)?;
+    }
     drop(setup);
     let mut projected = Projected::default();
     loop {
         if !g.affines.is_empty() {
             let _affine = Timer::new(phases.as_deref_mut().map(|p| &mut p.affine_projection));
             let next = project_fields(g, subtypes, limits, &mut work)?;
-            let relation_rows = db.num_tuples();
-            db.update(|mut state| projected.merge(next, &mut state, limits, relation_rows))
-                .map_err(egg_error)?;
+            projected.merge(next, &mut db, limits, &mut work)?;
         }
         let _variance = Timer::new(phases.as_deref_mut().map(|p| &mut p.variance_closure));
-        run_field_closure(&mut db, limits.relation_rows, &mut work)?;
+        let fresh = db.run(&mut work)?;
         let before = subtypes.len();
-        db.read(|state| {
-            read_relation(&state, "Variance", |[a, b]| {
-                insert_subtype(subtypes, (node_id(a)?, node_id(b)?));
-                Ok(())
-            })
-        })
-        .map_err(egg_error)?;
+        for edge in fresh {
+            insert_subtype(subtypes, edge);
+        }
         if subtypes.len() == before || g.affines.is_empty() {
             break;
         }
@@ -214,96 +170,6 @@ fn project_fields(
         "affine field projection",
     )?;
     AddressGraph::new(g.count, subtypes, &g.affines).project(g, limits.projection_rows, work)
-}
-
-fn run_field_closure(db: &mut EGraph, limit: usize, work: &mut FieldWork) -> Result<(), String> {
-    loop {
-        let sub = db.get_size("Sub");
-        let fields = db.get_size("FieldEdge");
-        let supers = db.get_size("SuperField");
-        let variance = db.get_size("Variance");
-        let rows = sub + fields + supers + variance;
-        relation_space(rows, limit)?;
-        work.charge(rows, "egglog field closure")?;
-
-        // Each rule emits one row per match, from the tables at the start of this
-        // round. Semi-naive timestamp partitions only reduce this bound. A check
-        // after running would be too late: the backend can stage the whole join.
-        let unary = fields + variance;
-        let coarse = unary
-            .saturating_add(sub.saturating_add(fields).saturating_mul(supers))
-            .saturating_add((supers / 2).saturating_mul(supers - supers / 2));
-        let matches = if coarse <= (limit - rows).min(work.remaining) {
-            coarse
-        } else {
-            // Tighten by the actual join keys, not weak components or all nodes.
-            // Disjoint labels/bases therefore do not pay for each other's products.
-            db.read(|state| field_join_bound(&state, unary)).map_err(egg_error)?
-        };
-        relation_space(rows.saturating_add(matches), limit)?;
-        work.charge(matches, "egglog field closure")?;
-
-        let output = run_ruleset(db, "").map_err(egg_error)?;
-        let [CommandOutput::RunSchedule(report)] = output.as_slice() else {
-            return Err("egglog subtyping: expected one field-round report".into());
-        };
-        // The preflight reserves the upper bound. Carry only the reported
-        // matches (plus the row scan charged above) into the cumulative budget.
-        let executed: usize = report.num_matches_per_rule.values().sum();
-        work.remaining += matches
-            .checked_sub(executed)
-            .ok_or("egglog field closure exceeded its preflight match bound")?;
-        if !report.updated {
-            return Ok(());
-        }
-    }
-}
-
-// Mirrors RULES without materializing matches. Counting self-pairs and matches
-// that would reinsert an existing row keeps this an upper bound on staged work.
-fn field_join_bound<'a, 'db: 'a>(
-    state: &impl Read<'a, 'db>,
-    mut matches: usize,
-) -> Result<usize, Error> {
-    let mut bases = HashMap::<_, usize>::new();
-    let mut labels = HashMap::<_, [usize; 2]>::new();
-    read_relation(state, "SuperField", |[base, access, offset, width, _]| {
-        *bases.entry(base).or_default() += 1;
-        labels.entry([base, offset, width]).or_default()[access as usize] += 1;
-        Ok(())
-    })?;
-    for &[loads, stores] in labels.values() {
-        matches = matches.saturating_add(loads.saturating_mul(stores));
-    }
-    read_relation(state, "Sub", |[_, sup]| {
-        matches = matches.saturating_add(bases.get(&sup).copied().unwrap_or_default());
-        Ok(())
-    })?;
-    read_relation(state, "FieldEdge", |[base, access, offset, width, _]| {
-        if let Some(counts) = labels.get(&[base, offset, width]) {
-            matches = matches.saturating_add(counts[access as usize]);
-        }
-        Ok(())
-    })?;
-    Ok(matches)
-}
-
-fn add_field(
-    state: &mut FullState<'_, '_>,
-    relation: &str,
-    (base, field, target): Observation,
-) -> Result<(), Error> {
-    state.add(
-        relation,
-        (
-            base.0 as i64,
-            i64::from(field.access == AccessKind::Store),
-            field.offset,
-            i64::from(field.width.bits()),
-            target.0 as i64,
-        ),
-    )?;
-    Ok(())
 }
 
 fn insert_subtype(subtypes: &mut Cow<'_, Subtypes>, edge: (Node, Node)) {
@@ -381,26 +247,23 @@ impl Projected {
     fn merge(
         &mut self,
         next: Self,
-        state: &mut FullState<'_, '_>,
+        db: &mut closure::Closure,
         limits: FieldLimits,
-        mut relation_rows: usize,
-    ) -> Result<(), Error> {
+        work: &mut FieldWork,
+    ) -> Result<(), String> {
         let mut rows = self.direct.len() + self.inherited.len() + self.sketches.len();
         for (old, new, relation) in [
-            (&mut self.direct, next.direct, Some("FieldEdge")),
-            (&mut self.inherited, next.inherited, Some("SuperField")),
+            (&mut self.direct, next.direct, Some(true)),
+            (&mut self.inherited, next.inherited, Some(false)),
             (&mut self.sketches, next.sketches, None),
         ] {
             for (observation, origins) in new {
                 match old.entry(observation) {
                     Entry::Vacant(slot) => {
                         rows += 1;
-                        projection_space(rows, limits.projection_rows).map_err(Error::BackendError)?;
-                        if let Some(relation) = relation {
-                            relation_rows += 1;
-                            relation_space(relation_rows, limits.relation_rows)
-                                .map_err(Error::BackendError)?;
-                            add_field(state, relation, observation)?;
+                        projection_space(rows, limits.projection_rows)?;
+                        if let Some(direct) = relation {
+                            db.field(observation, direct, work)?;
                         }
                         slot.insert(origins);
                     }
@@ -723,69 +586,6 @@ impl<'a> AddressGraph<'a> {
     }
 }
 
-// Egglog propagates supertype projections one edge per round. Along an unbranched path, add a link
-// for each aligned interval of length 2, 4, 8, ... . These are existing subtype paths,
-// not new variance constraints. A path of n edges needs fewer than n shortcuts, and any
-// segment within it decomposes into O(log n) intervals (including single edges).
-fn add_chain_shortcuts(
-    g: &Graph,
-    mut insert: impl FnMut(Node, Node) -> Result<(), Error>,
-) -> Result<(), Error> {
-    if g.subtypes.len() < 2 {
-        return Ok(());
-    }
-
-    #[derive(Clone, Copy, Default)]
-    enum Successor {
-        #[default]
-        None,
-        One(Node),
-        Multiple,
-    }
-
-    let mut next = vec![Successor::None; g.count];
-    for &(sub, sup) in &g.subtypes {
-        if sub != sup {
-            next[sub.0] = match next[sub.0] {
-                Successor::None => Successor::One(sup),
-                Successor::One(_) | Successor::Multiple => Successor::Multiple,
-            };
-        }
-    }
-    let mut incoming = vec![0u8; g.count];
-    for link in &next {
-        if let Successor::One(sup) = *link {
-            incoming[sup.0] = incoming[sup.0].saturating_add(1);
-        }
-    }
-
-    // Visit paths from their heads or merge points, then any remaining isolated cycles.
-    // Taking each link once also ensures that a cycle terminates at the starting node.
-    for start in (0..g.count).filter(|&n| incoming[n] != 1).chain(0..g.count) {
-        if !matches!(next[start], Successor::One(_)) {
-            continue;
-        }
-        let mut at = Node(start);
-        // Entry k holds the last endpoint aligned to an interval of length 2^(k+1).
-        let mut ends = [at; usize::BITS as usize - 1];
-        let mut len = 0usize;
-        while let Successor::One(to) = std::mem::take(&mut next[at.0]) {
-            len += 1;
-            for end in &mut ends[..len.trailing_zeros() as usize] {
-                if *end != to {
-                    insert(*end, to)?;
-                }
-                *end = to;
-            }
-            if incoming[to.0] != 1 {
-                break;
-            }
-            at = to;
-        }
-    }
-    Ok(())
-}
-
 fn validate(g: &Graph) -> Result<(), String> {
     let check = |Node(id)| {
         if id < g.count {
@@ -831,35 +631,10 @@ fn validate(g: &Graph) -> Result<(), String> {
         .map_err(|_| format!("too many graph nodes: {}", g.count))
 }
 
-fn egg_error(error: Error) -> String {
-    format!("egglog subtyping: {error}")
-}
-
-fn node_id(id: i64) -> Result<Node, String> {
-    usize::try_from(id)
-        .map(Node)
-        .map_err(|_| format!("invalid inferred node {id}"))
-}
-
-fn read_relation<'a, 'db: 'a, const N: usize>(
-    state: &impl Read<'a, 'db>,
-    name: &str,
-    mut visit: impl FnMut([i64; N]) -> Result<(), String>,
-) -> Result<(), Error> {
-    let mut result = Ok(());
-    state.constructor_enodes_while(name, |row| {
-        result = <&[Value; N]>::try_from(row.children)
-            .map_err(|_| format!("unexpected arity for {name}"))
-            .and_then(|columns| visit(columns.map(|column| state.value_to_base(column))));
-        result.is_ok()
-    })?;
-    result.map_err(Error::BackendError)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Origin;
+    use crate::model::{AccessKind, Origin};
     use arch_gba::ARM;
     use ir_core::{
         ast::{BlockId, Width},
@@ -918,7 +693,7 @@ mod tests {
             g.flow(shared, read);
             g.flow(shared, write);
         }
-        check_budget(&g, limits, "egglog field closure exceeds analysis relation budget");
+        check_budget(&g, limits, "field closure exceeds analysis relation budget");
         Ok(())
     }
 
@@ -937,7 +712,7 @@ mod tests {
                 relation_rows: 128,
                 ..FIELD_LIMITS
             },
-            "egglog field closure exceeds analysis relation budget",
+            "field closure exceeds analysis relation budget",
         );
     }
 
@@ -954,7 +729,7 @@ mod tests {
                 work: 10,
                 ..FIELD_LIMITS
             },
-            "egglog field closure exceeds analysis field work budget",
+            "field closure exceeds analysis field work budget",
         );
     }
 
