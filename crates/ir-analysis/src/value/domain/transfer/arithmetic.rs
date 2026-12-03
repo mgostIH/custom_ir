@@ -1,6 +1,6 @@
-use ir_core::ast::{Binary, Width};
+use ir_core::ast::Width;
 
-use super::{AbsVal, Bounds, flag, join_into, low_mask, shift_at, signed_limits, u_range};
+use super::{AbsVal, Bounds, Shift, flag, join_into, low_mask, shift_at, signed_limits, u_range};
 
 type Range = (i128, i128);
 
@@ -88,7 +88,7 @@ pub(super) fn multiply(a: AbsVal, b: AbsVal) -> AbsVal {
     }
     for (factor, other) in [(a, b), (b, a)] {
         if factor.u.0 == factor.u.1 && factor.u.0.is_power_of_two() {
-            return shift_at(Binary::Shl, other, factor.u.0.trailing_zeros() as u16);
+            return shift_at(Shift::Shl, other, factor.u.0.trailing_zeros() as u16);
         }
     }
     let (slo, shi) = corners(a.s, b.s, |x, y| x * y);
@@ -125,7 +125,7 @@ pub(super) fn unsigned_div_rem(a: AbsVal, b: AbsVal, division: bool) -> AbsVal {
     let (lo, hi) = positive.u;
     let value = if division {
         if lo == hi && lo.is_power_of_two() {
-            shift_at(Binary::LShr, a, lo.trailing_zeros() as u16)
+            shift_at(Shift::LShr, a, lo.trailing_zeros() as u16)
         } else {
             u_range(width, a.u.0 / hi, a.u.1 / lo)
         }

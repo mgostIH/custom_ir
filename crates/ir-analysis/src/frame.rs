@@ -383,6 +383,11 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
         return None;
     }
     let arg = |i: usize| operand(values, &inst.args[i]).exact();
+    let carry = || match arg(2)? {
+        Const(bits) => Some(bits),
+        Stack(_) | Fact::Unknown | Fact::StackUnknown => None,
+    };
+    let mask = u64::MAX >> (64 - width.bits());
     let arith = |op, carry| {
         binary(
             op,
@@ -393,59 +398,67 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
             u64::from(abi.stack_alignment),
         )
     };
+    let slice = |lo| match arg(0)? {
+        Const(bits) => Some(Const(bits.checked_shr(u32::from(lo))? & mask)),
+        Stack(address) if lo == 0 && address.width(abi) == width => Some(Stack(address)),
+        Stack(address) if lo == 0 => match abi.pointer_displacement {
+            PointerDisplacement::SignExtended(word)
+                if address.width(abi) == abi.pointer_width && width == word =>
+            {
+                Some(Stack(address.low_word(word)))
+            }
+            PointerDisplacement::Native | PointerDisplacement::SignExtended(_) => None,
+        },
+        Stack(_) | Fact::Unknown | Fact::StackUnknown => None,
+    };
     match &inst.op {
         Op::Const(bits) => immediate(bits),
-        Op::Binary(op @ (Binary::Add | Binary::Sub | Binary::And)) => arith(*op, 0),
-        Op::Binary(op @ (Binary::Eq | Binary::Ne)) => {
-            let (Const(lhs), Const(rhs)) = (arg(0)?, arg(1)?) else {
-                return None;
-            };
-            Some(Const(u64::from((lhs == rhs) == (*op == Binary::Eq))))
-        }
-        Op::Adc | Op::Sbb => {
-            let Const(carry) = arg(2)? else { return None };
-            let op = if inst.op == Op::Adc {
-                Binary::Add
-            } else {
-                Binary::Sub
-            };
-            arith(op, carry)
-        }
-        Op::Unary(op @ (Unary::Neg | Unary::Not)) => {
+        Op::Binary(op) => match op {
+            Binary::Add | Binary::Sub | Binary::And => arith(*op, 0),
+            Binary::Eq | Binary::Ne => {
+                let (Const(lhs), Const(rhs)) = (arg(0)?, arg(1)?) else {
+                    return None;
+                };
+                Some(Const(u64::from((lhs == rhs) == (*op == Binary::Eq))))
+            }
+            Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem
+            | Binary::Or | Binary::Xor | Binary::Shl | Binary::LShr | Binary::AShr
+            | Binary::Rol | Binary::Ror | Binary::ULt | Binary::ULe | Binary::SLt
+            | Binary::SLe => None,
+        },
+        Op::Adc => arith(Binary::Add, carry()?),
+        Op::Sbb => arith(Binary::Sub, carry()?),
+        Op::Unary(op) => {
             let Const(bits) = arg(0)? else { return None };
-            let folded = if *op == Unary::Neg {
-                bits.wrapping_neg()
-            } else {
-                !bits
+            let folded = match op {
+                Unary::Neg => bits.wrapping_neg(),
+                Unary::Not => !bits,
+                Unary::Clz | Unary::Ctz | Unary::Popcnt => return None,
             };
-            Some(Const(folded & (u64::MAX >> (64 - width.bits()))))
+            Some(Const(folded & mask))
         }
-        Op::Extract { lo: 0, .. } | Op::Trunc(_) | Op::ZExt(_) | Op::SExt(_) => {
+        Op::Extract { lo, .. } => slice(*lo),
+        Op::Trunc(_) => slice(0),
+        Op::ZExt(_) => match arg(0)? {
+            Const(bits) => Some(Const(bits)),
+            Stack(address) if address.width(abi) == width => Some(Stack(address)),
+            Stack(_) | Fact::Unknown | Fact::StackUnknown => None,
+        },
+        Op::SExt(_) => {
             let Stack(address) = arg(0)? else { return None };
             if address.width(abi) == width {
                 return Some(Stack(address));
             }
-            let PointerDisplacement::SignExtended(word) = abi.pointer_displacement else {
-                return None;
-            };
-            if matches!(inst.op, Op::Extract { lo: 0, .. } | Op::Trunc(_))
-                && address.width(abi) == abi.pointer_width
-                && width == word
-            {
-                Some(Stack(address.low_word(word)))
-            } else if matches!(inst.op, Op::SExt(_))
-                && address.form == StackForm::Word
-                && width == abi.pointer_width
-            {
-                Some(Stack(address.sign_extend()))
-            } else {
-                None
+            match abi.pointer_displacement {
+                PointerDisplacement::SignExtended(_)
+                    if address.form == StackForm::Word && width == abi.pointer_width =>
+                {
+                    Some(Stack(address.sign_extend()))
+                }
+                PointerDisplacement::Native | PointerDisplacement::SignExtended(_) => None,
             }
         }
-        Op::Unary(_)
-        | Op::Binary(_)
-        | Op::Select
-        | Op::Extract { .. }
+        Op::Select
         | Op::Concat
         | Op::LaneMap { .. }
         | Op::ByteSelect
@@ -727,12 +740,13 @@ pub(crate) fn recover_verified(
         }
         // If a fact is lost, the other edge becomes reachable as well. Unknown never deletes an
         // earlier contribution. Edge arguments read the source SSA values in parallel.
-        let taken = if let Term::BranchIf { cond, .. } = &body.term
-            && let Fact::Const(bits) = operand(&values, cond)
-        {
-            Some(usize::from(bits == 0))
-        } else {
-            None
+        let taken = match &body.term {
+            Term::BranchIf { cond, .. } => match operand(&values, cond) {
+                Fact::Const(bits) => Some(usize::from(bits == 0)),
+                Fact::Unknown | Fact::Stack(_) | Fact::StackUnknown => None,
+            },
+            Term::Jump(_) | Term::IndirectJump { .. } | Term::Call { .. } | Term::Return(_)
+            | Term::TrapExit(_) => None,
         };
         for (edge_index, edge) in body.term.edges().enumerate() {
             if taken.is_some_and(|taken| taken != edge_index) {
@@ -778,16 +792,14 @@ pub(crate) fn recover_verified(
         regs.extend(input.regs.iter().map(|(&id, &fact)| (id, fact)));
         for (index, inst) in body.insts.iter().enumerate() {
             let site = Site::Inst(BlockId(block as u32), index);
-            let (access, write) = if let Op::ReadMem(a) = inst.op {
-                (a, false)
-            } else if let Op::WriteMem(a) = inst.op {
-                (a, true)
-            } else {
-                if let Op::WriteReg(reg, width) = inst.op {
+            let (access, write) = match inst.op {
+                Op::ReadMem(access) => (access, false),
+                Op::WriteMem(access) => (access, true),
+                Op::WriteReg(reg, width) => {
                     write_reg(&mut regs, reg, width, operand(&values, &inst.args[0]), abi);
-                } else if MemoryContract::Normal.register_effect(&inst.op)
-                    == RegisterEffect::Clobber
-                {
+                    continue;
+                }
+                Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                     // The callback still observes machine state (e.g. in a slice
                     // rooted at this event). If it accepts the trap, TrapExit ends
                     // execution before any other instruction can see its writes.
@@ -796,7 +808,22 @@ pub(crate) fn recover_verified(
                         && matches!(body.term, Term::TrapExit(_));
                     exposure.all |= !terminal_trap;
                     regs.clear();
-                } else if inst.op.is_pure() {
+                    continue;
+                }
+                Op::Const(_)
+                | Op::Unary(_)
+                | Op::Binary(_)
+                | Op::Adc
+                | Op::Sbb
+                | Op::Select
+                | Op::Extract { .. }
+                | Op::Concat
+                | Op::ZExt(_)
+                | Op::SExt(_)
+                | Op::Trunc(_)
+                | Op::LaneMap { .. }
+                | Op::ByteSelect
+                | Op::Fp(_) => {
                     exposure.all |= inst
                         .results
                         .first()
@@ -804,8 +831,9 @@ pub(crate) fn recover_verified(
                         || inst.op == Op::Select
                             && abi.pointer_width == Width::B1
                             && publishes(&inst.args[0]);
+                    continue;
                 }
-                continue;
+                Op::ReadReg(..) | Op::ReadInput(..) => continue,
             };
             let address = operand(&values, &inst.args[0]);
             // There are no recovered object bounds, so a published or unbounded stack

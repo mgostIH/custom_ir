@@ -8,8 +8,7 @@ use ir_analysis::{
     value::AbsVal,
 };
 use ir_core::{
-    ast::{Access, BlockId, Endian, Inst, Op, Operand, Width},
-    memory::{MemoryContract, RegisterEffect},
+    ast::{Access, BlockId, Endian, Operand, Width},
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
@@ -148,30 +147,30 @@ impl<'a, 'i> Memory<'a, 'i> {
         self.table_load(aig, access, address, fact)
     }
 
-    /// Apply a memory effect in instruction order. On normal completion, an
-    /// arbitrary ordinary store does not affect the immutable image but kills
-    /// the spill overlay unless the same frame certifies it disjoint. An opaque
-    /// event both kills the overlay and has unmodeled behavior (`None`).
-    pub(super) fn effect(
+    /// Apply a store in instruction order. On normal completion, an arbitrary
+    /// store does not affect the immutable image but kills the spill overlay
+    /// unless the frame certifies the store disjoint.
+    pub(super) fn store(
         &self,
         aig: &mut Aig,
         state: &mut State,
         site: (BlockId, usize),
-        inst: &Inst,
-        mut operand: impl FnMut(&mut Aig, &Operand) -> Option<Word>,
+        access: Access,
+        args: &[Operand],
+        mut operand: impl FnMut(&Operand) -> Option<Word>,
     ) -> Option<Lit> {
-        if let Op::WriteMem(access) = inst.op {
-            let site = Site::Inst(site.0, site.1);
-            if let Some(&FrameSite::Private(cell)) = self.sites.get(&site) {
+        let site = Site::Inst(site.0, site.1);
+        match self.sites.get(&site) {
+            Some(&FrameSite::Private(cell)) => {
                 // A store replaces the previous definition even if its value
                 // was not included in the slice or couldn't be modeled.
                 state.0.remove(&cell);
                 if access.width != cell.1 {
                     return None;
                 }
-                let address = operand(aig, inst.args.first()?)?;
+                let address = operand(args.first()?)?;
                 let valid = valid_stack_access(aig, &address, access)?;
-                if let Some(mut word) = inst.args.get(1).and_then(|arg| operand(aig, arg))
+                if let Some(mut word) = args.get(1).and_then(operand)
                     && word.len() == usize::from(access.width.bits())
                 {
                     to_address_order(&mut word, access.endian);
@@ -179,14 +178,12 @@ impl<'a, 'i> Memory<'a, 'i> {
                 }
                 return Some(valid);
             }
-            if !matches!(self.sites.get(&site), Some(FrameSite::DisjointWrite))
-                && !self.frame.is_some_and(|frame| frame.is_disjoint_write(site))
-            {
-                state.clear();
+            Some(FrameSite::DisjointWrite) => {}
+            None => {
+                if !self.frame.is_some_and(|frame| frame.is_disjoint_write(site)) {
+                    state.clear();
+                }
             }
-        } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
-            state.clear();
-            return None;
         }
         Some(Lit::TRUE)
     }
@@ -347,7 +344,7 @@ fn to_address_order(word: &mut [Lit], endian: Endian) {
 mod tests {
     use super::*;
     use ir_analysis::frame::Slot;
-    use ir_core::ast::{BarrierReason, Bits};
+    use ir_core::ast::Bits;
 
     const LITTLE: Access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
     const BIG: Access = Access { endian: Endian::Big, ..LITTLE };
@@ -368,18 +365,14 @@ mod tests {
         Ok((model.get(load.covered), model.bits(&load.word).low_u64()))
     }
 
-    fn store(access: Access, value: u64) -> Inst {
-        Inst {
-            results: vec![],
-            op: Op::WriteMem(access),
-            args: vec![
-                Operand::Imm(Bits::from_u64(Width::B32, 0x100)),
-                Operand::Imm(Bits::from_u64(access.width, value)),
-            ],
-        }
+    fn store_args(access: Access, value: u64) -> [Operand; 2] {
+        [
+            Operand::Imm(Bits::from_u64(Width::B32, 0x100)),
+            Operand::Imm(Bits::from_u64(access.width, value)),
+        ]
     }
 
-    fn literal(_: &mut Aig, operand: &Operand) -> Option<Word> {
+    fn literal(operand: &Operand) -> Option<Word> {
         match operand {
             Operand::Imm(bits) => Some(Aig::constant(bits)),
             Operand::Value(_) => None,
@@ -484,14 +477,14 @@ mod tests {
         let which = aig.input();
         let mut left = State::default();
         let mut right = State::default();
-        assert_eq!(memory.effect(&mut aig, &mut left, A, &store(LITTLE, 0x12345678), literal), Some(Lit::TRUE));
-        assert_eq!(memory.effect(&mut aig, &mut right, B, &store(BIG, 0x11223344), literal), Some(Lit::TRUE));
+        assert_eq!(memory.store(&mut aig, &mut left, A, LITTLE, &store_args(LITTLE, 0x12345678), literal), Some(Lit::TRUE));
+        assert_eq!(memory.store(&mut aig, &mut right, B, BIG, &store_args(BIG, 0x11223344), literal), Some(Lit::TRUE));
         let mut merged = memory.merge(&mut aig, &[(which, &left), (!which, &right)])
             .ok_or("spill join exhausted")?;
         let load = memory.load(&mut aig, &merged, READ, BIG, &addr, None).ok_or("missing joined spill")?;
         assert_eq!(load_value(&aig, &load, &[true])?, (true, 0x78563412));
         assert_eq!(load_value(&aig, &load, &[false])?, (true, 0x11223344));
-        assert_eq!(memory.effect(&mut aig, &mut merged, B, &store(LITTLE, 0xAABBCCDD), literal), Some(Lit::TRUE));
+        assert_eq!(memory.store(&mut aig, &mut merged, B, LITTLE, &store_args(LITTLE, 0xAABBCCDD), literal), Some(Lit::TRUE));
         let next = memory.load(&mut aig, &merged, READ_AGAIN, BIG, &addr, None).ok_or("missing overwritten spill")?;
         assert_eq!(load_value(&aig, &next, &[true])?, (true, 0xDDCCBBAA));
         assert_eq!(load_value(&aig, &load, &[true])?, (true, 0x78563412));
@@ -499,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn spills_require_a_contract_and_are_killed_by_missing_arms_aliases_and_clobbers() -> Result<(), String> {
+    fn spills_require_a_contract_and_are_killed_by_missing_arms_or_aliases() -> Result<(), String> {
         let frame = frame();
         let image = ReadOnlyImage::new(&[])?;
         let mut memory = Memory::new(&image, Some(&frame), Limits::default());
@@ -513,11 +506,11 @@ mod tests {
         let addr = word(Width::B32, 0x100);
         let unknown_addr = word(Width::B32, 0x101);
         let mut state = State::default();
-        let write = store(LITTLE, 123);
-        assert_eq!(generic.effect(&mut aig, &mut state, A, &write, literal), Some(Lit::TRUE));
+        let write = store_args(LITTLE, 123);
+        assert_eq!(generic.store(&mut aig, &mut state, A, LITTLE, &write, literal), Some(Lit::TRUE));
         assert!(generic.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
         assert!(!generic.exhausted());
-        assert_eq!(memory.effect(&mut aig, &mut state, A, &write, literal), Some(Lit::TRUE));
+        assert_eq!(memory.store(&mut aig, &mut state, A, LITTLE, &write, literal), Some(Lit::TRUE));
         let misaligned = memory.load(&mut aig, &state, READ, LITTLE, &unknown_addr, None)
             .ok_or("expected a checked spill")?;
         assert_eq!(misaligned.covered, Lit::FALSE);
@@ -529,23 +522,19 @@ mod tests {
         let present = memory.merge(&mut aig, &[(which, &state), (Lit::FALSE, &empty)])
             .ok_or("spill join exhausted")?;
         assert!(memory.load(&mut aig, &present, READ, LITTLE, &addr, None).is_some());
-        assert_eq!(memory.effect(&mut aig, &mut state, UNKNOWN, &write, literal), Some(Lit::TRUE));
+        assert_eq!(memory.store(&mut aig, &mut state, UNKNOWN, LITTLE, &write, literal), Some(Lit::TRUE));
         assert!(memory.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
-        assert_eq!(memory.effect(&mut aig, &mut state, B, &write, literal), Some(Lit::TRUE));
-        let mut unrelated = store(LITTLE, 456);
-        unrelated.args[0] = Operand::Imm(Bits::from_u64(Width::B32, 0x104));
-        assert_eq!(memory.effect(&mut aig, &mut state, DISJOINT, &unrelated, literal), Some(Lit::TRUE));
+        assert_eq!(memory.store(&mut aig, &mut state, B, LITTLE, &write, literal), Some(Lit::TRUE));
+        let mut unrelated = store_args(LITTLE, 456);
+        unrelated[0] = Operand::Imm(Bits::from_u64(Width::B32, 0x104));
+        assert_eq!(memory.store(&mut aig, &mut state, DISJOINT, LITTLE, &unrelated, literal), Some(Lit::TRUE));
         let retained = memory.load(&mut aig, &state, READ, LITTLE, &addr, None)
             .ok_or("classified disjoint store killed private slot")?;
         assert_eq!(load_value(&aig, &retained, &[true])?, (true, 123));
 
-        let mut unavailable = store(LITTLE, 0);
-        unavailable.args[1] = Operand::Value(ir_core::ast::ValueId(0));
-        assert_eq!(memory.effect(&mut aig, &mut state, B, &unavailable, literal), Some(Lit::TRUE));
-        assert!(memory.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
-        assert_eq!(memory.effect(&mut aig, &mut state, B, &write, literal), Some(Lit::TRUE));
-        let barrier = Inst { results: vec![], op: Op::Barrier(BarrierReason::Fence), args: vec![] };
-        assert!(memory.effect(&mut aig, &mut state, UNKNOWN, &barrier, literal).is_none());
+        let mut unavailable = store_args(LITTLE, 0);
+        unavailable[1] = Operand::Value(ir_core::ast::ValueId(0));
+        assert_eq!(memory.store(&mut aig, &mut state, B, LITTLE, &unavailable, literal), Some(Lit::TRUE));
         assert!(memory.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
         Ok(())
     }

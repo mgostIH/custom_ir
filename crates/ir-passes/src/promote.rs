@@ -6,22 +6,64 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 // Only available cells are present. A true bit means at least one path has an uncommitted write.
 type Facts = BTreeMap<RegId, bool>;
+
+enum RegisterOp {
+    Read(RegId, Width),
+    Write(RegId, Width),
+    Other(RegisterEffect),
+}
+
+fn register_op(op: &Op, contract: MemoryContract) -> RegisterOp {
+    match *op {
+        Op::ReadReg(r, w) => RegisterOp::Read(r, w),
+        Op::WriteReg(r, w) => RegisterOp::Write(r, w),
+        Op::Const(_)
+        | Op::Unary(_)
+        | Op::Binary(_)
+        | Op::Adc
+        | Op::Sbb
+        | Op::Select
+        | Op::Extract { .. }
+        | Op::Concat
+        | Op::ZExt(_)
+        | Op::SExt(_)
+        | Op::Trunc(_)
+        | Op::LaneMap { .. }
+        | Op::ByteSelect
+        | Op::Fp(_)
+        | Op::ReadMem(_)
+        | Op::WriteMem(_)
+        | Op::ReadInput(..)
+        | Op::Trap(_)
+        | Op::Barrier(_)
+        | Op::DeviceRead(..)
+        | Op::DeviceWrite(..) => RegisterOp::Other(contract.register_effect(op)),
+    }
+}
+
 fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
     for i in &b.insts {
-        if let Op::ReadReg(r, _) = i.op {
-            known.entry(r).or_insert(false);
-        } else if let Op::WriteReg(r, _) = i.op {
-            known.insert(r, true);
-        } else {
-            match contract.register_effect(&i.op) {
-                RegisterEffect::Preserve => (),
-                RegisterEffect::Observe => known.values_mut().for_each(|dirty| *dirty = false),
-                RegisterEffect::Clobber => known.clear(),
+        match register_op(&i.op, contract) {
+            RegisterOp::Read(r, _) => {
+                known.entry(r).or_insert(false);
             }
+            RegisterOp::Write(r, _) => {
+                known.insert(r, true);
+            }
+            RegisterOp::Other(RegisterEffect::Preserve) => {}
+            RegisterOp::Other(RegisterEffect::Observe) => {
+                known.values_mut().for_each(|dirty| *dirty = false);
+            }
+            RegisterOp::Other(RegisterEffect::Clobber) => known.clear(),
         }
     }
-    if matches!(b.term, Term::Call { .. }) {
-        known.clear();
+    match b.term {
+        Term::Call { .. } => known.clear(),
+        Term::Jump(_)
+        | Term::BranchIf { .. }
+        | Term::IndirectJump { .. }
+        | Term::Return(_)
+        | Term::TrapExit(_) => {}
     }
 }
 /// A missing predecessor has not been visited yet (not bottom). Meet known cells by intersection,
@@ -140,50 +182,59 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         }
         let mut insts = Vec::with_capacity(b.insts.len());
         for mut i in std::mem::take(&mut b.insts) {
-            if let Op::ReadReg(r, width) = i.op {
-                let id = i.results[0].id;
-                if let Some(cell) = cache.get(&r) {
-                    aliases.insert(id, cell.value.clone());
-                } else {
+            match register_op(&i.op, contract) {
+                RegisterOp::Read(r, width) => {
+                    let id = i.results[0].id;
+                    if let Some(cell) = cache.get(&r) {
+                        aliases.insert(id, cell.value.clone());
+                    } else {
+                        cache.insert(
+                            r,
+                            Cell {
+                                value: Operand::Value(id),
+                                dirty: false,
+                                width,
+                            },
+                        );
+                        insts.push(i);
+                    }
+                }
+                RegisterOp::Write(r, width) => {
                     cache.insert(
                         r,
                         Cell {
-                            value: Operand::Value(id),
-                            dirty: false,
+                            value: i.args.pop().expect("verified register write"),
+                            dirty: true,
                             width,
                         },
                     );
-                    insts.push(i);
                 }
-            } else if let Op::WriteReg(r, width) = i.op {
-                cache.insert(
-                    r,
-                    Cell {
-                        value: i.args.pop().expect("verified register write"),
-                        dirty: true,
-                        width,
-                    },
-                );
-            } else {
-                match contract.register_effect(&i.op) {
-                    RegisterEffect::Preserve => (),
-                    RegisterEffect::Observe => {
-                        flush(&cache, &mut insts, |_| true);
-                        for cell in cache.values_mut() {
-                            cell.dirty = false;
+                RegisterOp::Other(effect) => {
+                    match effect {
+                        RegisterEffect::Preserve => {}
+                        RegisterEffect::Observe => {
+                            flush(&cache, &mut insts, |_| true);
+                            for cell in cache.values_mut() {
+                                cell.dirty = false;
+                            }
+                        }
+                        RegisterEffect::Clobber => {
+                            flush(&cache, &mut insts, |_| true);
+                            cache.clear();
                         }
                     }
-                    RegisterEffect::Clobber => {
-                        flush(&cache, &mut insts, |_| true);
-                        cache.clear();
-                    }
+                    insts.push(i);
                 }
-                insts.push(i);
             }
         }
         // If a successor cannot carry a register (a join with an uninitialized path), spill it
         // on this predecessor. No read is speculated on the other incoming path.
-        let escapes = !matches!(b.term, Term::Jump(_) | Term::BranchIf { .. });
+        let escapes = match b.term {
+            Term::Jump(_) | Term::BranchIf { .. } => false,
+            Term::IndirectJump { .. } | Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => {
+                true
+            }
+        };
         flush(&cache, &mut insts, |r| {
             escapes
                 || b.term

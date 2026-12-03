@@ -174,12 +174,15 @@ impl Aig {
         let variables = self.nodes.len() as u32;
         let mut solver = make(variables)?;
         for (i, node) in self.nodes.iter().enumerate() {
-            if let Node::And(a, b) = *node {
-                let z = Lit::node(i).dimacs();
-                let (a, b) = (a.dimacs(), b.dimacs());
-                solver.add_clause(&[-z, a])?;
-                solver.add_clause(&[-z, b])?;
-                solver.add_clause(&[z, -a, -b])?;
+            match *node {
+                Node::Input => {}
+                Node::And(a, b) => {
+                    let z = Lit::node(i).dimacs();
+                    let (a, b) = (a.dimacs(), b.dimacs());
+                    solver.add_clause(&[-z, a])?;
+                    solver.add_clause(&[-z, b])?;
+                    solver.add_clause(&[z, -a, -b])?;
+                }
             }
         }
         Ok(Encoded {

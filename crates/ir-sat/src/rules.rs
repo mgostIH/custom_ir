@@ -741,7 +741,13 @@ impl<'a> Scope<'a> {
             return Err(format!("incorrect argument count for {op:?}"));
         };
         let term = Term::Binary(op, Box::new([self.arg(a, w)?, self.arg(b, w)?]));
-        Ok((term, if op.is_comparison() { ONE } else { w }))
+        let output = match op {
+            Binary::Eq | Binary::Ne | Binary::ULt | Binary::ULe | Binary::SLt | Binary::SLe => ONE,
+            Binary::Add | Binary::Sub | Binary::Mul | Binary::UDiv | Binary::SDiv
+            | Binary::URem | Binary::SRem | Binary::And | Binary::Or | Binary::Xor
+            | Binary::Shl | Binary::LShr | Binary::AShr | Binary::Rol | Binary::Ror => w,
+        };
+        Ok((term, output))
     }
 
     fn convert(&mut self, args: &[Form<'a>], out: Index, kind: Conversion) -> Result<Term, String> {

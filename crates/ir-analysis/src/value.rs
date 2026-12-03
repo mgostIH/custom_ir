@@ -232,16 +232,25 @@ impl ValueAnalysis {
         };
         if let Some(test) = test
             && let Op::Binary(op) = test.op
-            && op.is_comparison()
+            && let Some(rel) = relations::comparison(op)
         {
             let [lhs, rhs] = test.args.as_slice() else {
                 unreachable!("verified binary comparison");
             };
+            let (lhs, rhs, rel) = if truth {
+                (lhs, rhs, rel)
+            } else {
+                relations::negate((lhs, rhs, rel))
+            };
             if lhs == rhs {
-                let equal = matches!(op, Binary::Eq | Binary::ULe | Binary::SLe);
-                return (equal == truth).then_some(guard);
+                return match rel {
+                    Relation::Eq | Relation::Ule | Relation::Sle => Some(guard),
+                    Relation::Ne | Relation::Ult | Relation::Slt => None,
+                };
             }
-            guard.relation = relations::guard(op, lhs, rhs, truth);
+            if let (Operand::Value(a), Operand::Value(b)) = (lhs, rhs) {
+                guard.relation = Some((*a, *b, rel));
+            }
             if guard
                 .relation
                 .is_some_and(|fact| relations.contains(relations::negate(fact)))
@@ -249,21 +258,18 @@ impl ValueAnalysis {
                 return None;
             }
             let (left, right) = (self.value(values, lhs), self.value(values, rhs));
-            let (new_left, new_right) = if matches!(op, Binary::Eq | Binary::Ne) {
-                let equal = (op == Binary::Eq) == truth;
-                if let (Operand::Imm(a), Operand::Imm(b)) = (lhs, rhs) {
-                    return ((a == b) == equal).then_some(guard);
+            let (new_left, new_right) = match rel {
+                Relation::Eq | Relation::Ne => {
+                    let equal = rel == Relation::Eq;
+                    if let (Operand::Imm(a), Operand::Imm(b)) = (lhs, rhs) {
+                        return ((a == b) == equal).then_some(guard);
+                    }
+                    equality(left, right, equal)?
                 }
-                equality(left, right, equal)?
-            } else {
-                let strict = matches!(op, Binary::ULt | Binary::SLt) == truth;
-                let signed = matches!(op, Binary::SLt | Binary::SLe);
-                if truth {
-                    ordered(left, right, signed, strict)?
-                } else {
-                    let (right, left) = ordered(right, left, signed, strict)?;
-                    (left, right)
-                }
+                Relation::Ult => ordered(left, right, false, true)?,
+                Relation::Ule => ordered(left, right, false, false)?,
+                Relation::Slt => ordered(left, right, true, true)?,
+                Relation::Sle => ordered(left, right, true, false)?,
             };
             guard.values[1] = fact(lhs, left, new_left);
             guard.values[2] = fact(rhs, right, new_right);
@@ -278,10 +284,12 @@ impl ValueAnalysis {
         env: &'a State,
     ) -> impl Iterator<Item = (&'a Edge, Option<Guard>)> {
         body.term.edges().enumerate().map(move |(index, edge)| {
-            let facts = if let Term::BranchIf { cond, .. } = &body.term {
-                self.branch(f, env, cond, index == 0)
-            } else {
-                Some(Guard::default())
+            let facts = match &body.term {
+                Term::BranchIf { cond, .. } => self.branch(f, env, cond, index == 0),
+                Term::Jump(_) | Term::Call { .. } => Some(Guard::default()),
+                Term::Return(_) | Term::IndirectJump { .. } | Term::TrapExit(_) => {
+                    unreachable!("terminal exit has no CFG successors")
+                }
             };
             (edge, facts)
         })

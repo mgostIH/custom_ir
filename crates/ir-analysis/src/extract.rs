@@ -437,6 +437,34 @@ impl Extract<'_> {
                 || (mask.args[1] == load.args[0] && is_three(&mask.args[0])))
     }
 
+    fn memory(&mut self, i: &Inst, site: Site, addr: Node, value: Node, field: Field) {
+        if let Some(address) = self.constant(&i.args[0]).map(Bits::low_u64) {
+            self.constant_accesses.push((
+                site,
+                ConstantAccess {
+                    address,
+                    address_node: addr,
+                    field,
+                    payload: value,
+                },
+            ));
+        }
+        self.mem.push((site, addr, field, value));
+    }
+
+    fn extend(&mut self, i: &Inst, x: Node, n: Node, tag: Tag, origins: &Witnesses) {
+        // Register normalization alone is not a scalar interpretation of
+        // a narrow load. Only matching strong demands on the extended
+        // value can travel back along this relation.
+        self.numeric(Some(n), &[x], origins);
+        self.require(x, tag, Weak, origins);
+        self.produce(n, tag, Weak, origins);
+        self.g.extensions.insert((x, n, tag));
+        if tag == Tag::Signed {
+            self.word_projection(&i.args[0], x, n);
+        }
+    }
+
     fn ordinary(&mut self, i: &Inst, site: Site) {
         let witnesses = std::cell::OnceCell::new();
         let (function, provenance) = (self.function, self.provenance);
@@ -448,37 +476,56 @@ impl Extract<'_> {
         let d = args.next();
         let result = i.results.first().map(|p| self.ids[&p.id]);
         let ab = || (a.expect("verified lhs"), b.expect("verified rhs"));
+        let carry_arithmetic = |this: &mut Self, sub| {
+            let (x, y) = ab();
+            let n = result.expect("arithmetic result");
+            this.numeric(Some(n), &[x, y], origins());
+            if this
+                .constant(&i.args[2])
+                .is_some_and(|flag| flag.low_u64() == 0)
+            {
+                this.arithmetic(i, x, y, n, sub);
+            }
+            this.require(c.expect("flag"), Tag::Boolean, Strong, origins());
+        };
+        let addr = || a.expect("verified address");
+        let extension = |this: &mut Self, tag| {
+            let x = a.expect("extension input");
+            let n = result.expect("extension result");
+            if this.widths[&x] == this.widths[&n] {
+                this.g.flow(x, n);
+            } else {
+                this.extend(i, x, n, tag, origins());
+            }
+        };
         for p in &i.results {
             if p.width == Width::B1 {
                 self.produce(self.ids[&p.id], Tag::Boolean, Strong, origins());
             }
         }
         match &i.op {
-            Op::ReadMem(m) | Op::WriteMem(m) => {
-                let addr = a.expect("verified address");
-                let (access, value) = if let Some(v) = result {
-                    (AccessKind::Load, v)
-                } else {
-                    (AccessKind::Store, b.expect("verified store"))
-                };
-                let field = Field {
+            Op::ReadMem(m) => self.memory(
+                i,
+                site,
+                addr(),
+                result.expect("load result"),
+                Field {
                     offset: 0,
                     width: m.width,
-                    access,
-                };
-                if let Some(address) = self.constant(&i.args[0]).map(Bits::low_u64) {
-                    self.constant_accesses.push((
-                        site,
-                        ConstantAccess {
-                            address,
-                            address_node: addr,
-                            field,
-                            payload: value,
-                        },
-                    ));
-                }
-                self.mem.push((site, addr, field, value));
-            }
+                    access: AccessKind::Load,
+                },
+            ),
+            Op::WriteMem(m) => self.memory(
+                i,
+                site,
+                addr(),
+                b.expect("verified store"),
+                Field {
+                    offset: 0,
+                    width: m.width,
+                    access: AccessKind::Store,
+                },
+            ),
             Op::Const(bits) => self.bit_constant(result.expect("constant result"), bits),
             Op::Select => {
                 let n = result.expect("select result");
@@ -552,41 +599,10 @@ impl Extract<'_> {
                     }
                 }
             }
-            Op::Adc | Op::Sbb => {
-                let (x, y) = ab();
-                let n = result.expect("arithmetic result");
-                self.numeric(Some(n), &[x, y], origins());
-                if self
-                    .constant(&i.args[2])
-                    .is_some_and(|flag| flag.low_u64() == 0)
-                {
-                    self.arithmetic(i, x, y, n, i.op == Op::Sbb);
-                }
-                self.require(c.expect("flag"), Tag::Boolean, Strong, origins());
-            }
-            Op::SExt(_) | Op::ZExt(_) => {
-                let n = result.expect("extension result");
-                let x = a.expect("extension input");
-                if self.widths[&x] == self.widths[&n] {
-                    self.g.flow(x, n);
-                    return;
-                }
-                let tag = if matches!(i.op, Op::SExt(_)) {
-                    Tag::Signed
-                } else {
-                    Tag::Unsigned
-                };
-                // Register normalization alone is not a scalar interpretation of
-                // a narrow load. Only matching strong demands on the extended
-                // value can travel back along this relation.
-                self.numeric(Some(n), &[x], origins());
-                self.require(x, tag, Weak, origins());
-                self.produce(n, tag, Weak, origins());
-                self.g.extensions.insert((x, n, tag));
-                if matches!(i.op, Op::SExt(_)) {
-                    self.word_projection(&i.args[0], x, n);
-                }
-            }
+            Op::Adc => carry_arithmetic(self, false),
+            Op::Sbb => carry_arithmetic(self, true),
+            Op::SExt(_) => extension(self, Tag::Signed),
+            Op::ZExt(_) => extension(self, Tag::Unsigned),
             Op::Trunc(_) | Op::Extract { .. } => {
                 self.numeric(result, &[a.expect("slice input")], origins());
             }
@@ -596,42 +612,25 @@ impl Extract<'_> {
                 self.numeric(result, &[x, y], origins());
             }
             Op::Fp(i) => {
-                let float = |f| {
-                    if f == FpFormat::F32 {
-                        Tag::Float32
-                    } else {
-                        Tag::Float64
-                    }
+                let float = |f| match f {
+                    FpFormat::F32 => Tag::Float32,
+                    FpFormat::F64 => Tag::Float64,
                 };
                 let tag = float(i.format);
                 let args = [a, b, c, d];
                 let count = args.iter().flatten().count();
-                let input_tag = if let FpKind::FromInt { signed, .. } = i.kind {
-                    if signed { Tag::Signed } else { Tag::Unsigned }
-                } else {
-                    tag
+                let integer = |signed| if signed { Tag::Signed } else { Tag::Unsigned };
+                let (input_tag, output_tag) = match i.kind {
+                    FpKind::Convert(dst) => (tag, float(dst)),
+                    FpKind::ToInt { signed, .. } => (tag, integer(signed)),
+                    FpKind::FromInt { signed, .. } => (integer(signed), tag),
+                    FpKind::Eq | FpKind::Lt | FpKind::Le | FpKind::Unordered => (tag, Tag::Boolean),
+                    FpKind::Add | FpKind::Sub | FpKind::Mul | FpKind::Div | FpKind::Fma
+                    | FpKind::Sqrt => (tag, tag),
                 };
                 for x in args[..count - 1].iter().flatten() {
                     self.require(*x, input_tag, Strong, origins());
                 }
-                let output_tag = match i.kind {
-                    FpKind::Convert(dst) => float(dst),
-                    FpKind::ToInt { signed, .. } => {
-                        if signed {
-                            Tag::Signed
-                        } else {
-                            Tag::Unsigned
-                        }
-                    }
-                    FpKind::Eq | FpKind::Lt | FpKind::Le | FpKind::Unordered => Tag::Boolean,
-                    FpKind::FromInt { .. }
-                    | FpKind::Add
-                    | FpKind::Sub
-                    | FpKind::Mul
-                    | FpKind::Div
-                    | FpKind::Fma
-                    | FpKind::Sqrt => tag,
-                };
                 if output_tag != Tag::Boolean {
                     self.produce(result.expect("FP result"), output_tag, Strong, origins());
                 }
@@ -781,39 +780,53 @@ pub(crate) fn extract(
                 }
             }
         }
-        if let Term::Call { .. } = bb.term {
-            let footprint = call_regs(&bb.term, known, abi);
-            let mut sig = Signature::default();
-            for r in footprint.inputs {
-                sig.inputs
-                    .insert(r, *regs.entry(r).or_insert_with(|| x.register(r)));
+        match &bb.term {
+            Term::Call { .. } => {
+                let footprint = call_regs(&bb.term, known, abi);
+                let mut sig = Signature::default();
+                for r in footprint.inputs {
+                    sig.inputs
+                        .insert(r, *regs.entry(r).or_insert_with(|| x.register(r)));
+                }
+                regs.retain(|r, _| preserved(abi, *r));
+                if abi.call_return_stack_adjust != 0
+                    && let Some(sp) = regs.get_mut(&abi.stack_pointer)
+                {
+                    let result = x.typed(abi.pointer_width);
+                    x.g.affine(Affine {
+                        base: *sp,
+                        result,
+                        delta: i64::from(abi.call_return_stack_adjust),
+                        width: abi.pointer_width,
+                        kind: AffineKind::Exact,
+                    });
+                    *sp = result;
+                }
+                for r in footprint.outputs {
+                    let val = x.register(r);
+                    sig.outputs.insert(r, val);
+                    regs.insert(r, val);
+                }
+                calls.insert(
+                    block,
+                    CallInfo {
+                        target: destination(&bb.term),
+                        signature: sig,
+                    },
+                );
             }
-            regs.retain(|r, _| preserved(abi, *r));
-            if abi.call_return_stack_adjust != 0
-                && let Some(sp) = regs.get_mut(&abi.stack_pointer)
-            {
-                let result = x.typed(abi.pointer_width);
-                x.g.affine(Affine {
-                    base: *sp,
-                    result,
-                    delta: i64::from(abi.call_return_stack_adjust),
-                    width: abi.pointer_width,
-                    kind: AffineKind::Exact,
-                });
-                *sp = result;
+            Term::Return(values) => {
+                for (o, &ret) in values.iter().zip(&signature.returns) {
+                    let arg = x.arg(o);
+                    x.g.flow(arg, ret);
+                }
             }
-            for r in footprint.outputs {
-                let val = x.register(r);
-                sig.outputs.insert(r, val);
-                regs.insert(r, val);
+            Term::BranchIf { cond, .. } => {
+                let v = x.arg(cond);
+                let origins = x.origins(Site::Term(block));
+                x.require(v, Tag::Boolean, Strong, &origins);
             }
-            calls.insert(
-                block,
-                CallInfo {
-                    target: destination(&bb.term),
-                    signature: sig,
-                },
-            );
+            Term::IndirectJump { .. } | Term::Jump(_) | Term::TrapExit(_) => {}
         }
         if ordinary_exit(&bb.term) {
             for (&r, &v) in &signature.outputs {
@@ -821,17 +834,6 @@ pub(crate) fn extract(
                     x.g.flow(src, v);
                 }
             }
-        }
-        if let Term::Return(values) = &bb.term {
-            for (o, &ret) in values.iter().zip(&signature.returns) {
-                let arg = x.arg(o);
-                x.g.flow(arg, ret);
-            }
-        }
-        if let Term::BranchIf { cond, .. } = &bb.term {
-            let v = x.arg(cond);
-            let origins = x.origins(Site::Term(block));
-            x.require(v, Tag::Boolean, Strong, &origins);
         }
         for edge in bb.term.edges() {
             let idx = edge.block.0 as usize;

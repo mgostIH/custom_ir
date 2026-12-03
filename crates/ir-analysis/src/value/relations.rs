@@ -38,11 +38,10 @@ const MAX_WORK: usize = 2_000_000;
 
 pub(super) type Comparison = (ValueId, ValueId, Relation);
 
-pub(super) fn guard(op: Binary, lhs: &Operand, rhs: &Operand, truth: bool) -> Option<Comparison> {
-    let (Operand::Value(lhs), Operand::Value(rhs)) = (lhs, rhs) else {
-        return None;
-    };
-    let rel = match op {
+/// Classify the producer, not its result width: any bitwise operation on
+/// `bv1` also makes a perfectly valid branch condition.
+pub(super) fn comparison(op: Binary) -> Option<Relation> {
+    Some(match op {
         Binary::ULt => Relation::Ult,
         Binary::ULe => Relation::Ule,
         Binary::SLt => Relation::Slt,
@@ -52,12 +51,10 @@ pub(super) fn guard(op: Binary, lhs: &Operand, rhs: &Operand, truth: bool) -> Op
         Binary::Add | Binary::Sub | Binary::Mul | Binary::UDiv | Binary::SDiv
         | Binary::URem | Binary::SRem | Binary::And | Binary::Or | Binary::Xor
         | Binary::Shl | Binary::LShr | Binary::AShr | Binary::Rol | Binary::Ror => return None,
-    };
-    let fact = (*lhs, *rhs, rel);
-    Some(if truth { fact } else { negate(fact) })
+    })
 }
 
-pub(super) fn negate((lhs, rhs, rel): Comparison) -> Comparison {
+pub(super) fn negate<T>((lhs, rhs, rel): (T, T, Relation)) -> (T, T, Relation) {
     match rel {
         Relation::Ult => (rhs, lhs, Relation::Ule),
         Relation::Ule => (rhs, lhs, Relation::Ult),

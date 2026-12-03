@@ -124,6 +124,29 @@ fn opaque_path_loss_is_guarded() -> Result<(), String> {
 }
 
 #[test]
+fn ordinary_stores_are_not_opaque_events() -> Result<(), String> {
+    let b8 = Width::B8;
+    for (op, args, opaque) in [
+        (Op::WriteMem(Access { width: b8, endian: Endian::Little, align: 1 }),
+            vec![imm(Width::B32, 0), value(0)], false),
+        (Op::DeviceWrite(1, b8), vec![value(0)], true),
+        (Op::Barrier(ir_core::ast::BarrierReason::Fence), vec![], true),
+        (Op::Trap(ir_core::ast::TrapReason::Arch(7)), vec![], true),
+    ] {
+        let effect = Inst { results: vec![], op, args };
+        let entry = Block {
+            insts: vec![effect],
+            ..block(Term::Return(vec![value(0)]))
+        };
+        let f = function(vec![binding(0, b8)], vec![b8], vec![entry]);
+        let p = projected(&f, 0, &[&value(0)])?;
+        assert_eq!(p.exact, !opaque, "{:?}", f.blocks[0].insts[0].op);
+        assert_eq!(p.aig.solve(&[p.imprecise])?.is_some(), opaque);
+    }
+    Ok(())
+}
+
+#[test]
 fn rom_holes_are_kept_in_the_imprecise_guard() -> Result<(), String> {
     let b2 = Width::new(2).ok_or("invalid test width")?;
     let address = Inst {

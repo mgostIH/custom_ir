@@ -204,64 +204,52 @@ fn collect<'a>(
                     Some(origin(arg).map_or(value, |n| AbsVal::constant(value.width(), n)))
                 };
                 let exact = |arg| constant(fact(arg)?);
-                if let Op::ReadMem(access) | Op::WriteMem(access) = &inst.op {
+                let mut observe = |anchors: &HashMap<ValueId, u64>, width, kind| {
                     let arg = &inst.args[0];
                     let Some(fact) = fact(arg) else {
-                        continue;
+                        return;
                     };
                     let indexed = analysis.strided.get(&site);
-                    let literal = analysis.constant_accesses.get(&site);
-                    let (kind, payload) = if let Op::ReadMem(_) = inst.op {
-                        (AccessKind::Load, Ok(node(inst.results[0].id)))
-                    } else {
-                        let payload = match &inst.args[1] {
+                    let payload = match kind {
+                        AccessKind::Load => Ok(node(inst.results[0].id)),
+                        AccessKind::Store => match &inst.args[1] {
                             Operand::Value(id) => Ok(node(*id)),
-                            Operand::Imm(bits) => literal
+                            Operand::Imm(bits) => analysis
+                                .constant_accesses
+                                .get(&site)
                                 .map(|a| a.payload)
                                 .or_else(|| indexed.map(|a| a.payload))
                                 .ok_or(bits),
-                        };
-                        (AccessKind::Store, payload)
+                        },
                     };
                     let address = constant(fact);
                     memory.push(Memory {
                         site,
-                        width: access.width,
+                        width,
                         address_width: fact.width(),
                         address_node: match arg {
                             Operand::Value(id) => Some(node(*id)),
                             Operand::Imm(_) => None,
                         },
                         address,
-                        anchor: anchor(&anchors, arg).filter(|&base| Some(base) != address),
+                        anchor: anchor(anchors, arg).filter(|&base| Some(base) != address),
                         kind,
                         payload,
                         indexed,
                     });
-                } else if let Op::Const(bits) = &inst.op
-                    && bits.width().bits() <= 64
-                {
-                    anchors.insert(inst.results[0].id, bits.low_u64());
-                } else if matches!(
-                    inst.op,
-                    Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb
-                ) {
-                    let result = inst.results[0];
-                    let [lhs, rhs, rest @ ..] = inst.args.as_slice() else {
-                        unreachable!("verified arithmetic operands")
-                    };
-                    if let [carry] = rest
-                        && exact(carry) != Some(0)
-                    {
-                        continue;
+                };
+                let mut additive = |anchors: &mut HashMap<ValueId, u64>, sub: bool, carry: bool| {
+                    if carry && exact(&inst.args[2]) != Some(0) {
+                        return;
                     }
-                    let sub = matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb);
+                    let result = inst.results[0];
+                    let (lhs, rhs) = (&inst.args[0], &inst.args[1]);
                     let (left, right) = (exact(lhs), exact(rhs));
                     let (base, offset) = match (left, right, lhs, rhs) {
                         (Some(k), None, _, Operand::Value(id)) if !sub => (Some(*id), k),
                         (None, Some(k), Operand::Value(id), _) => (Some(*id), k),
                         (Some(_), Some(k), _, _) => (None, k),
-                        _ => continue,
+                        _ => return,
                     };
                     let offset = i128::from(displacement(result.width, offset));
                     let delta = if sub { -offset } else { offset };
@@ -279,34 +267,52 @@ fn collect<'a>(
                     } else if let Some(base) = left
                         && (sub
                             || (matches!(lhs, Operand::Value(_))
-                                && anchor(&anchors, rhs).is_none()))
+                                && anchor(anchors, rhs).is_none()))
                         && (0..(1i128 << result.width.bits())).contains(&(i128::from(base) + delta))
                     {
-                        anchors.insert(result.id, anchor(&anchors, lhs).unwrap_or(base));
+                        anchors.insert(result.id, anchor(anchors, lhs).unwrap_or(base));
                     }
-                } else if matches!(inst.op, Op::Binary(Binary::Rol | Binary::Ror)) {
-                    // Shape extraction recognizes ARM word-load rotations even if the
-                    // value changes. Such rotations are not exact pointer flows.
-                    let result = inst.results[0];
-                    let to = node(result.id);
-                    if fact(&inst.args[1])
-                        .is_some_and(|amount| identity_rotation(amount, result.width))
-                    {
-                        if let Operand::Value(id) = inst.args[0] {
-                            let from = node(id);
-                            if !analysis.constraints.subtypes.contains(&(from, to)) {
-                                additional.push(Affine {
-                                    base: from,
-                                    result: to,
-                                    delta: 0,
-                                    width: result.width,
-                                    kind: AffineKind::Exact,
-                                });
-                            }
+                };
+                match &inst.op {
+                    Op::ReadMem(access) => observe(&anchors, access.width, AccessKind::Load),
+                    Op::WriteMem(access) => observe(&anchors, access.width, AccessKind::Store),
+                    Op::Const(bits) => {
+                        if bits.width().bits() <= 64 {
+                            anchors.insert(inst.results[0].id, bits.low_u64());
                         }
-                    } else {
-                        nonidentity.insert(to);
                     }
+                    Op::Binary(Binary::Add) => additive(&mut anchors, false, false),
+                    Op::Binary(Binary::Sub) => additive(&mut anchors, true, false),
+                    Op::Adc => additive(&mut anchors, false, true),
+                    Op::Sbb => additive(&mut anchors, true, true),
+                    Op::Binary(Binary::Rol | Binary::Ror) => {
+                        // Shape extraction recognizes ARM word-load rotations even if the
+                        // value changes. Such rotations are not exact pointer flows.
+                        let result = inst.results[0];
+                        let to = node(result.id);
+                        if fact(&inst.args[1])
+                            .is_some_and(|amount| identity_rotation(amount, result.width))
+                        {
+                            if let Operand::Value(id) = inst.args[0] {
+                                let from = node(id);
+                                if !analysis.constraints.subtypes.contains(&(from, to)) {
+                                    additional.push(Affine {
+                                        base: from,
+                                        result: to,
+                                        delta: 0,
+                                        width: result.width,
+                                        kind: AffineKind::Exact,
+                                    });
+                                }
+                            }
+                        } else {
+                            nonidentity.insert(to);
+                        }
+                    }
+                    Op::Unary(_) | Op::Binary(_) | Op::Select | Op::Extract { .. } | Op::Concat
+                    | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
+                    | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadInput(..)
+                    | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
             }
         }

@@ -301,18 +301,7 @@ impl Values {
     }
 
     fn inst(&self, inst: &Inst) -> Option<Affine> {
-        if let Op::Const(bits) = &inst.op {
-            return Affine::literal(bits);
-        }
-        if inst.op == Op::Unary(Unary::Neg) {
-            return Some(self.affine(&inst.args[0])?.scale(u64::MAX));
-        }
-        let Op::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Shl)) = inst.op
-        else {
-            return None;
-        };
-        let lhs = self.affine(&inst.args[0])?;
-        let rhs = self.affine(&inst.args[1])?;
+        let pair = || Some((self.affine(&inst.args[0])?, self.affine(&inst.args[1])?));
         let scale = |a: Affine, operand: &Operand, factor| {
             // An explicitly scaled sum is one index. Also keep the actual SSA
             // operand for a forwarded identity: it can carry a branch bound
@@ -329,13 +318,14 @@ impl Values {
             };
             Some(a.scale(factor))
         };
-        if matches!(op, Binary::Add | Binary::Sub) {
+        let sum = |sub: bool| {
+            let (lhs, rhs) = pair()?;
             // Match the exact literal preimages that extraction can emit. A
             // scale or a sum of two non-literals cuts that projection chain.
             let source = match (lhs.literal, rhs.literal) {
                 (false, true) => Some((lhs, rhs.constant)),
-                (true, false) if op == Binary::Add => Some((rhs, lhs.constant)),
-                _ => None,
+                (true, false) if !sub => Some((rhs, lhs.constant)),
+                (true, false) | (true, true) | (false, false) => None,
             };
             let barrier = source.and_then(|(a, displacement)| {
                 a.projection_barrier.or_else(|| {
@@ -344,27 +334,45 @@ impl Values {
                         .then_some(inst.results[0].id)
                 })
             });
-            let rhs = if op == Binary::Sub {
-                rhs.scale(u64::MAX)
-            } else {
-                rhs
-            };
+            let rhs = if sub { rhs.scale(u64::MAX) } else { rhs };
             lhs.add(rhs, barrier)
-        } else if op == Binary::Mul {
-            if let Some(factor) = rhs.as_constant() {
-                scale(lhs, &inst.args[0], factor)
-            } else {
-                scale(rhs, &inst.args[1], lhs.as_constant()?)
+        };
+        match &inst.op {
+            Op::Const(bits) => Affine::literal(bits),
+            Op::Unary(Unary::Neg) => Some(self.affine(&inst.args[0])?.scale(u64::MAX)),
+            Op::Binary(Binary::Add) => sum(false),
+            Op::Binary(Binary::Sub) => sum(true),
+            Op::Binary(Binary::Mul) => {
+                let (lhs, rhs) = pair()?;
+                if let Some(factor) = rhs.as_constant() {
+                    scale(lhs, &inst.args[0], factor)
+                } else {
+                    scale(rhs, &inst.args[1], lhs.as_constant()?)
+                }
             }
-        } else {
-            // L1 shifts yield zero at counts >= the width, not a masked count.
-            let count = rhs.as_constant()?;
-            let factor = if count < u64::from(lhs.width.bits()) {
-                1 << count
-            } else {
-                0
-            };
-            scale(lhs, &inst.args[0], factor)
+            Op::Binary(Binary::Shl) => {
+                let (lhs, rhs) = pair()?;
+                // L1 shifts yield zero at counts >= the width, not a masked count.
+                let count = rhs.as_constant()?;
+                let factor = if count < u64::from(lhs.width.bits()) {
+                    1 << count
+                } else {
+                    0
+                };
+                scale(lhs, &inst.args[0], factor)
+            }
+            Op::Unary(Unary::Not | Unary::Clz | Unary::Ctz | Unary::Popcnt)
+            | Op::Binary(
+                Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem | Binary::And
+                | Binary::Or | Binary::Xor | Binary::LShr | Binary::AShr | Binary::Rol
+                | Binary::Ror | Binary::Eq | Binary::Ne | Binary::ULt | Binary::ULe
+                | Binary::SLt | Binary::SLe,
+            )
+            | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat
+            | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
+            | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_)
+            | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+            | Op::DeviceWrite(..) => None,
         }
     }
 }

@@ -197,7 +197,11 @@ fn binary(op: Binary, a: AbsVal, b: AbsVal) -> AbsVal {
             (a.one & b.one) | (a.zero & b.zero),
             (a.one & b.zero) | (a.zero & b.one),
         ),
-        Shl | LShr | AShr | Rol | Ror => shift(op, a, b),
+        Shl => shift(Shift::Shl, a, b),
+        LShr => shift(Shift::LShr, a, b),
+        AShr => shift(Shift::AShr, a, b),
+        Rol => shift(Shift::Rol, a, b),
+        Ror => shift(Shift::Ror, a, b),
         Eq | Ne => {
             if a.u.0 == a.u.1 && a.u == b.u {
                 flag(op == Eq)
@@ -225,10 +229,17 @@ fn order<T: Ord>((alo, ahi): (T, T), (blo, bhi): (T, T), equal: bool) -> AbsVal 
     }
 }
 
-fn shift(op: Binary, a: AbsVal, mut b: AbsVal) -> AbsVal {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shift { Shl, LShr, AShr, Rol, Ror }
+
+fn shift(op: Shift, a: AbsVal, mut b: AbsVal) -> AbsVal {
     let bits = u64::from(a.width.bits());
-    let rotates = matches!(op, Binary::Rol | Binary::Ror);
-    if bits == 1 && (rotates || op == Binary::AShr) {
+    let (rotates, limit) = match op {
+        Shift::Rol | Shift::Ror => (true, bits),
+        Shift::AShr => (false, bits - 1),
+        Shift::Shl | Shift::LShr => (false, bits),
+    };
+    if bits == 1 && (rotates || op == Shift::AShr) {
         return a;
     }
     if b.u.0 == b.u.1 {
@@ -244,7 +255,6 @@ fn shift(op: Binary, a: AbsVal, mut b: AbsVal) -> AbsVal {
     }
     // Only the effective counts are bounded and visited, never the data
     // operands. Out-of-range counts are one class under the IR semantics.
-    let limit = if op == Binary::AShr { bits - 1 } else { bits };
     let mut result = None;
     if !rotates && b.u.1 >= limit {
         join_into(&mut result, shift_at(op, a, limit as u16));
@@ -257,8 +267,8 @@ fn shift(op: Binary, a: AbsVal, mut b: AbsVal) -> AbsVal {
     result.expect("the shift count has a witness")
 }
 
-fn shift_at(op: Binary, a: AbsVal, amount: u16) -> AbsVal {
-    use Binary::*;
+fn shift_at(op: Shift, a: AbsVal, amount: u16) -> AbsVal {
+    use Shift::*;
 
     let width = a.width;
     let bits = width.bits();
@@ -311,10 +321,6 @@ fn shift_at(op: Binary, a: AbsVal, amount: u16) -> AbsVal {
                 Width::new(bits - cut).expect("nonzero rotate split"),
             );
             concat(low, high, width)
-        }
-        Add | Sub | Mul | UDiv | SDiv | URem | SRem | And | Or | Xor | Eq | Ne | ULt | ULe
-        | SLt | SLe => {
-            unreachable!("not a shift or rotate")
         }
     }
 }

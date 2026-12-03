@@ -318,6 +318,31 @@ fn dead_flags_do_not_force_multi_result_arithmetic() -> Result<(), String> {
     )
 }
 
+#[test]
+fn narrowing_mixed_extensions_keeps_the_retained_sign() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @narrow(%x: bv8) -> (bv16, bv16) {
+        entry:
+            %sx: bv32 = sext[bv32] %x
+            %sz: bv64 = zext[bv64] %sx
+            %s: bv16 = trunc[bv16] %sz
+            %zx: bv32 = zext[bv32] %x
+            %zs: bv64 = sext[bv64] %zx
+            %z: bv16 = extract[0, bv16] %zs
+            ret %s, %z
+    }",
+    )?;
+    let [signed, zero] = after.blocks[0].insts.as_slice() else {
+        panic!("expected only the two narrow extensions");
+    };
+    let source = Operand::Value(after.params[0].id);
+    assert_eq!(signed.op, Op::SExt(Width::B16));
+    assert_eq!(signed.args, std::slice::from_ref(&source));
+    assert_eq!(zero.op, Op::ZExt(Width::B16));
+    assert_eq!(zero.args, [source]);
+    pure_parity(&before, &after, (0..256).map(|x| [bits(Width::B8, x)]))
+}
+
 #[derive(Default)]
 struct Host {
     ram: Ram,

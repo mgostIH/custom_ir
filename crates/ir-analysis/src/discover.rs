@@ -446,11 +446,19 @@ impl Local {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
                 let source = view::source_address(&linked.provenance, Site::Term(id), site.0);
-                let Term::IndirectJump { context, target } = &block.term else {
-                    if matches!(block.term, Term::TrapExit(TrapReason::Unimplemented)) {
+                let (context, target) = match &block.term {
+                    Term::IndirectJump { context, target } => (context, target),
+                    Term::TrapExit(TrapReason::Unimplemented) => {
                         round.issues.push((source, None, DiagnosticKind::UnsupportedInstruction));
+                        continue;
                     }
-                    continue;
+                    Term::Jump(_)
+                    | Term::BranchIf { .. }
+                    | Term::Call { .. }
+                    | Term::Return(_)
+                    | Term::TrapExit(
+                        TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::Arch(_),
+                    ) => continue,
                 };
                 if let Some((target, kind)) = self.blocked_static.get(&site) {
                     round.issues.push((source, Some(*target), kind.clone()));

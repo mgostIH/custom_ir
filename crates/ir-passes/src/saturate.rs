@@ -424,11 +424,34 @@ impl Facts<'_> {
     ) -> Result<(), Error> {
         // Seed only pairs that can be consumed; the Cartesian product of region
         // values could exhaust the tuple budget before the first rewrite round.
+        let is_and = match op {
+            Binary::And => true,
+            Binary::Or => false,
+            Binary::Add
+            | Binary::Sub
+            | Binary::Mul
+            | Binary::UDiv
+            | Binary::SDiv
+            | Binary::URem
+            | Binary::SRem
+            | Binary::Xor
+            | Binary::Shl
+            | Binary::LShr
+            | Binary::AShr
+            | Binary::Rol
+            | Binary::Ror
+            | Binary::Eq
+            | Binary::Ne
+            | Binary::ULt
+            | Binary::ULe
+            | Binary::SLt
+            | Binary::SLe => return Ok(()),
+        };
         let mask = low_mask(width);
         let a = self.operand(a, mask);
         let b = self.operand(b, mask);
         let w = i64::from(width);
-        if op == Binary::And {
+        if is_and {
             if a.zero | b.one == mask {
                 state.add("FactAndIdentity", (w, ea, eb))?;
             }
@@ -569,23 +592,19 @@ impl<'a> Inputs<'a> {
         let w = i64::from(out.width.bits());
         let value = match (&inst.op, inst.args.as_slice()) {
             (Op::Const(bits), []) => self.constants.insert(state, bits)?,
-            (Op::Unary(Unary::Not | Unary::Neg), [a]) => {
-                let head = if inst.op == Op::Unary(Unary::Not) {
-                    "Not"
-                } else {
-                    "Neg"
-                };
+            (Op::Unary(Unary::Not), [a]) => {
                 let a = self.arg(state, a)?;
-                state.add(head, (w, a))?
+                state.add("Not", (w, a))?
+            }
+            (Op::Unary(Unary::Neg), [a]) => {
+                let a = self.arg(state, a)?;
+                state.add("Neg", (w, a))?
             }
             (Op::Binary(op), [a, b]) => {
                 let width = operand_width(a, self.widths).bits();
                 let ea = self.arg(state, a)?;
                 let eb = self.arg(state, b)?;
-                if !self.facts.values.is_empty()
-                    && width <= 64
-                    && matches!(op, Binary::And | Binary::Or)
-                {
+                if !self.facts.values.is_empty() && width <= 64 {
                     self.facts.seed_mask(state, *op, width, (a, ea), (b, eb))?;
                 }
                 state.add(
@@ -599,51 +618,50 @@ impl<'a> Inputs<'a> {
                 let b = self.arg(state, b)?;
                 state.add("Select", (w, cond, a, b))?
             }
-            (Op::Extract { .. } | Op::Trunc(_), [a]) => {
+            (Op::Extract { lo: 0, .. } | Op::Trunc(_), [a]) => {
                 let input = i64::from(operand_width(a, self.widths).bits());
                 let ea = self.arg(state, a)?;
-                if let Op::Extract { lo, .. } = inst.op
-                    && lo != 0
-                {
-                    if w == 1 && i64::from(lo) + 1 == input {
-                        state.add("Sign", (input, ea))?
-                    } else {
-                        state.add("Slice", (w, input, i64::from(lo), ea))?
-                    }
-                } else {
-                    if !self.facts.values.is_empty() && input <= 64 && w < input {
-                        self.lows.insert(out.id, (a, ea));
-                    }
-                    state.add("Low", (w, input, ea))?
+                if !self.facts.values.is_empty() && input <= 64 && w < input {
+                    self.lows.insert(out.id, (a, ea));
                 }
+                state.add("Low", (w, input, ea))?
             }
-            (Op::ZExt(_) | Op::SExt(_), [a]) => {
-                let head = if inst.op == Op::ZExt(out.width) {
-                    "Zext"
-                } else {
-                    "Sext"
-                };
+            (Op::Extract { lo, .. }, [a]) => {
                 let input = i64::from(operand_width(a, self.widths).bits());
-                if let Some(low) = value_id(a).and_then(|id| self.lows.get(&id).copied())
-                    && i64::from(operand_width(low.0, self.widths).bits()) == w
-                {
-                    self.facts.seed_extension(
-                        state,
-                        head == "Sext",
-                        out.width.bits(),
-                        operand_width(a, self.widths).bits(),
-                        low,
-                    )?;
+                let ea = self.arg(state, a)?;
+                if w == 1 && i64::from(*lo) + 1 == input {
+                    state.add("Sign", (input, ea))?
+                } else {
+                    state.add("Slice", (w, input, i64::from(*lo), ea))?
                 }
-                let a = self.arg(state, a)?;
-                state.add(head, (w, input, a))?
             }
+            (Op::ZExt(_), [a]) => self.extension(state, out.width, a, false)?,
+            (Op::SExt(_), [a]) => self.extension(state, out.width, a, true)?,
             // Input must be verified SSA, and the region contains only supported ops.
             _ => unreachable!("invalid saturation input: {inst:?}"),
         };
         self.facts.seed_value(state, out.id, out.width, value)?;
         self.values.insert(out.id, value);
         Ok(())
+    }
+
+    fn extension(
+        &mut self,
+        state: &mut FullState<'_, '_>,
+        out: Width,
+        a: &'a Operand,
+        signed: bool,
+    ) -> Result<Value, Error> {
+        let w = out.bits();
+        let input = operand_width(a, self.widths).bits();
+        if let Some(low) = value_id(a).and_then(|id| self.lows.get(&id).copied())
+            && operand_width(low.0, self.widths) == out
+        {
+            self.facts.seed_extension(state, signed, w, input, low)?;
+        }
+        let a = self.arg(state, a)?;
+        let head = if signed { "Sext" } else { "Zext" };
+        state.add(head, (i64::from(w), i64::from(input), a))
     }
 }
 

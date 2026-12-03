@@ -37,16 +37,8 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
             binary(aig, *op, args[0], args[1], &mut result);
             result
         }
-        Op::Adc | Op::Sbb => {
-            let (a, b, input) = (args[0], args[1], args[2][0]);
-            let mut result = Vec::with_capacity(a.len());
-            let (carry, overflow) = if matches!(op, Op::Sbb) {
-                sum::<true, true>(aig, a, b, input, &mut result)
-            } else {
-                sum::<false, true>(aig, a, b, input, &mut result)
-            };
-            return Ok(vec![result, vec![carry], vec![overflow]]);
-        }
+        Op::Adc => return Ok(flagged_sum::<false>(aig, args)),
+        Op::Sbb => return Ok(flagged_sum::<true>(aig, args)),
         Op::Select => args[1]
             .iter()
             .zip(args[2])
@@ -57,18 +49,8 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
             args[0][lo..lo + usize::from(width.bits())].to_vec()
         }
         Op::Concat => args[1].iter().chain(args[0]).copied().collect(),
-        Op::ZExt(width) | Op::SExt(width) => {
-            let input = args[0];
-            let fill = if matches!(op, Op::SExt(_)) {
-                input[input.len() - 1]
-            } else {
-                Lit::FALSE
-            };
-            let mut result = Vec::with_capacity(usize::from(width.bits()));
-            result.extend_from_slice(input);
-            result.resize(usize::from(width.bits()), fill);
-            result
-        }
+        Op::ZExt(width) => extend(args[0], *width, Lit::FALSE),
+        Op::SExt(width) => extend(args[0], *width, args[0][args[0].len() - 1]),
         Op::Trunc(width) => args[0][..usize::from(width.bits())].to_vec(),
         Op::LaneMap { lane, op } => {
             let lane = usize::from(lane.bits());
@@ -116,6 +98,21 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
     Ok(vec![result])
 }
 
+fn flagged_sum<const SUBTRACT: bool>(aig: &mut Aig, args: &[&[Lit]]) -> Vec<Word> {
+    let (a, b, input) = (args[0], args[1], args[2][0]);
+    let mut result = Vec::with_capacity(a.len());
+    let (carry, overflow) = sum::<SUBTRACT, true>(aig, a, b, input, &mut result);
+    vec![result, vec![carry], vec![overflow]]
+}
+
+fn extend(input: &[Lit], width: Width, fill: Lit) -> Word {
+    let width = usize::from(width.bits());
+    let mut result = Vec::with_capacity(width);
+    result.extend_from_slice(input);
+    result.resize(width, fill);
+    result
+}
+
 // Append directly to the result word: each lane uses one slice of the same allocation.
 fn binary(aig: &mut Aig, op: Binary, a: &[Lit], b: &[Lit], result: &mut Word) {
     use Binary::*;
@@ -133,51 +130,58 @@ fn binary(aig: &mut Aig, op: Binary, a: &[Lit], b: &[Lit], result: &mut Word) {
             result.resize(start + a.len(), Lit::FALSE);
             multiply(aig, a, b, &mut result[start..]);
         }
-        UDiv | URem | SDiv | SRem => divide(
-            aig,
-            a,
-            b,
-            matches!(op, SDiv | SRem),
-            matches!(op, UDiv | SDiv),
-            result,
-        ),
+        UDiv => divide(aig, a, b, false, true, result),
+        URem => divide(aig, a, b, false, false, result),
+        SDiv => divide(aig, a, b, true, true, result),
+        SRem => divide(aig, a, b, true, false, result),
         And => zip_bits(aig, a, b, result, Aig::and),
         Or => zip_bits(aig, a, b, result, Aig::or),
         Xor => zip_bits(aig, a, b, result, Aig::xor),
-        Shl | LShr | AShr => {
+        Shl => {
             result.extend_from_slice(a);
-            let fill = if op == AShr {
-                a[a.len() - 1]
-            } else {
-                Lit::FALSE
-            };
-            shift(aig, &mut result[start..], b, op == Shl, fill);
+            shift(aig, &mut result[start..], b, true, Lit::FALSE);
         }
-        Rol | Ror => {
+        LShr => {
             result.extend_from_slice(a);
-            rotate(aig, &mut result[start..], b, op == Rol);
+            shift(aig, &mut result[start..], b, false, Lit::FALSE);
         }
-        Eq | Ne => {
-            let mut different = Lit::FALSE;
-            for (&a, &b) in a.iter().zip(b) {
-                let bit = aig.xor(a, b);
-                different = aig.or(different, bit);
-            }
-            result.push(if op == Eq { !different } else { different });
+        AShr => {
+            result.extend_from_slice(a);
+            shift(aig, &mut result[start..], b, false, a[a.len() - 1]);
         }
-        ULt | ULe | SLt | SLe => {
-            let sign_bit = a.len() - 1;
-            let signed = matches!(op, SLt | SLe);
-            let mut less = Lit::constant(matches!(op, ULe | SLe));
-            for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
-                let different = aig.xor(a, b);
-                // Signed ordering differs only when the sign bits differ.
-                let b = if signed && i == sign_bit { !b } else { b };
-                less = aig.mux(different, b, less);
-            }
-            result.push(less);
+        Rol => {
+            result.extend_from_slice(a);
+            rotate(aig, &mut result[start..], b, true);
         }
+        Ror => {
+            result.extend_from_slice(a);
+            rotate(aig, &mut result[start..], b, false);
+        }
+        Eq => result.push(!not_equal(aig, a, b)),
+        Ne => result.push(not_equal(aig, a, b)),
+        ULt => result.push(ordered(aig, a, b, false, false)),
+        ULe => result.push(ordered(aig, a, b, false, true)),
+        SLt => result.push(ordered(aig, a, b, true, false)),
+        SLe => result.push(ordered(aig, a, b, true, true)),
     }
+}
+
+pub(crate) fn not_equal(aig: &mut Aig, a: &[Lit], b: &[Lit]) -> Lit {
+    a.iter().zip(b).fold(Lit::FALSE, |different, (&a, &b)| {
+        let bit = aig.xor(a, b);
+        aig.or(different, bit)
+    })
+}
+
+pub(crate) fn ordered(aig: &mut Aig, a: &[Lit], b: &[Lit], signed: bool, inclusive: bool) -> Lit {
+    let mut less = Lit::constant(inclusive);
+    for (i, (&a_bit, &b_bit)) in a.iter().zip(b).enumerate() {
+        let different = aig.xor(a_bit, b_bit);
+        // Signed ordering differs only when the sign bits differ.
+        let b_bit = if signed && i + 1 == a.len() { !b_bit } else { b_bit };
+        less = aig.mux(different, b_bit, less);
+    }
+    less
 }
 
 fn zip_bits(
@@ -198,21 +202,24 @@ fn unary(aig: &mut Aig, op: Unary, value: &[Lit]) -> Word {
             negate_if(aig, &mut result, Lit::TRUE);
             result
         }
-        Unary::Clz | Unary::Ctz => {
-            let mut result = vec![Lit::FALSE; value.len()];
-            let index_bits = stage_count(value.len());
-            let found = first_one(aig, value, op == Unary::Clz, &mut result[..index_bits]);
-            for (i, out) in result[..count_bits(value.len())].iter_mut().enumerate() {
-                *out = aig.mux(found, *out, Lit::constant(value.len() & (1 << i) != 0));
-            }
-            result
-        }
+        Unary::Clz => count_end_zeros(aig, value, true),
+        Unary::Ctz => count_end_zeros(aig, value, false),
         Unary::Popcnt => {
             let mut result = vec![Lit::FALSE; value.len()];
             popcount(aig, value, &mut result[..count_bits(value.len())]);
             result
         }
     }
+}
+
+fn count_end_zeros(aig: &mut Aig, value: &[Lit], leading: bool) -> Word {
+    let mut result = vec![Lit::FALSE; value.len()];
+    let index_bits = stage_count(value.len());
+    let found = first_one(aig, value, leading, &mut result[..index_bits]);
+    for (i, out) in result[..count_bits(value.len())].iter_mut().enumerate() {
+        *out = aig.mux(found, *out, Lit::constant(value.len() & (1 << i) != 0));
+    }
+    result
 }
 
 fn carry_bit<const SUBTRACT: bool>(

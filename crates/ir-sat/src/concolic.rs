@@ -389,8 +389,11 @@ impl<'a> Concolic<'a> {
             match site {
                 Site::Inst(block, index) => {
                     let inst = &self.function.blocks[block.0 as usize].insts[index];
-                    if let Step::Exit(exit) = step {
-                        return Err(format!("concolic instruction exited at {site:?}: {exit:?}"));
+                    match step {
+                        Step::Advanced(_) => {}
+                        Step::Exit(exit) => {
+                            return Err(format!("concolic instruction exited at {site:?}: {exit:?}"));
+                        }
                     }
                     shadow
                         .inst(&machine, inst)
@@ -1112,8 +1115,9 @@ impl<'a> Shadow<'a> {
     }
 
     fn finish(self, step: Step, site: Option<Site>, returns: &[Operand]) -> Result<Run, String> {
-        let Step::Exit(exit) = step else {
-            return Err("concolic terminator did not exit".into());
+        let exit = match step {
+            Step::Advanced(_) => return Err("concolic terminator did not exit".into()),
+            Step::Exit(exit) => exit,
         };
         let indirect = if let (Some(site), Exit::IndirectJump(address)) = (site, &exit) {
             Some(Indirect {

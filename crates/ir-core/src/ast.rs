@@ -46,10 +46,12 @@ mnemonics!(Binary {
 });
 impl Binary {
     pub const fn is_comparison(self) -> bool {
-        matches!(
-            self,
-            Self::Eq | Self::Ne | Self::ULt | Self::ULe | Self::SLt | Self::SLe
-        )
+        match self {
+            Self::Eq | Self::Ne | Self::ULt | Self::ULe | Self::SLt | Self::SLe => true,
+            Self::Add | Self::Sub | Self::Mul | Self::UDiv | Self::SDiv | Self::URem
+            | Self::SRem | Self::And | Self::Or | Self::Xor | Self::Shl | Self::LShr
+            | Self::AShr | Self::Rol | Self::Ror => false,
+        }
     }
 }
 

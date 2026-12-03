@@ -568,20 +568,18 @@ impl Encoder<'_, '_> {
                     self.lose(*reach);
                 }
             }
-            Op::WriteMem(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
-                if matches!(inst.op, Op::WriteMem(_)) {
-                    let offset = self.memory.stack_offset(site);
-                    if self.uses_stack(&inst.args[1])
-                        || (offset.is_none() && self.uses_stack(&inst.args[0]))
-                    {
-                        self.lose(*reach);
-                    }
-                    if let Some(offset) = offset {
-                        self.guard_stack(offset, &inst.args[0], reach)?;
-                    }
+            Op::WriteMem(access) => {
+                let offset = self.memory.stack_offset(site);
+                if self.uses_stack(&inst.args[1])
+                    || (offset.is_none() && self.uses_stack(&inst.args[0]))
+                {
+                    self.lose(*reach);
+                }
+                if let Some(offset) = offset {
+                    self.guard_stack(offset, &inst.args[0], reach)?;
                 }
                 let mut exhausted = false;
-                let effect = self.memory.effect(&mut self.aig, &mut state.memory, site, inst, |_, arg| {
+                let effect = self.memory.store(&mut self.aig, &mut state.memory, site, *access, &inst.args, |arg| {
                     let word = match bits(&self.words, &self.values, &mut self.work, arg) {
                         Ok(word) => word,
                         Err(Stop::Limit) => {
@@ -604,10 +602,12 @@ impl Encoder<'_, '_> {
                 } else {
                     self.lose(*reach);
                 }
-                if !matches!(inst.op, Op::WriteMem(_)) {
-                    self.clobber_regs(state, false)?;
-                    if selected { self.opaque_results(inst)?; }
-                }
+            }
+            Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
+                state.memory.clear();
+                self.lose(*reach);
+                self.clobber_regs(state, false)?;
+                if selected { self.opaque_results(inst)?; }
             }
             // FP results have no bit-blaster; even an unused FP op may trap.
             Op::Fp(_) => {

@@ -184,11 +184,14 @@ fn link_impl(
                     args: Vec::new(),
                 })
             } else {
-                let mut term = match (&block.term, action) {
-                    (Term::BranchIf { yes, no, .. }, Action::Branch(taken)) => {
+                let mut term = match action {
+                    Action::Branch(taken) => {
+                        let Term::BranchIf { yes, no, .. } = &block.term else {
+                            unreachable!("branch action requires a conditional terminator");
+                        };
                         Term::Jump(if taken { yes } else { no }.clone())
                     }
-                    (term, _) => term.clone(),
+                    Action::Keep | Action::Indirect(_) => block.term.clone(),
                 };
                 for edge in term.edges_mut() {
                     edge.block = blocks[edge.block.0 as usize];
@@ -283,21 +286,26 @@ impl<'a> PlannedWindow<'a> {
         let blocks = ids()
             .filter(|&(_, id)| executable[id])
             .map(|(local, id)| {
-                let action = if let Term::BranchIf { cond, .. } = &function.blocks[id].term {
-                    match read(&facts, cond) {
+                let action = match &function.blocks[id].term {
+                    Term::BranchIf { cond, .. } => match read(&facts, cond) {
                         Fact::Constant(bits) => Action::Branch(bits.low_u64() != 0),
                         Fact::Pending | Fact::Varying => Action::Keep,
+                    },
+                    Term::IndirectJump { context, target } => {
+                        if let (Fact::Constant(context), Fact::Constant(target)) =
+                            (read(&facts, context), read(&facts, target))
+                        {
+                            Action::Indirect(Address {
+                                context: ContextId(context.low_u64() as u32),
+                                pc: target.low_u64(),
+                            })
+                        } else {
+                            Action::Keep
+                        }
                     }
-                } else if let Term::IndirectJump { context, target } = &function.blocks[id].term
-                    && let (Fact::Constant(context), Fact::Constant(target)) =
-                        (read(&facts, context), read(&facts, target))
-                {
-                    Action::Indirect(Address {
-                        context: ContextId(context.low_u64() as u32),
-                        pc: target.low_u64(),
-                    })
-                } else {
-                    Action::Keep
+                    Term::Jump(_) | Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => {
+                        Action::Keep
+                    }
                 };
                 (local, action)
             })

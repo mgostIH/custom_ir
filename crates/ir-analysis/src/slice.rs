@@ -12,7 +12,6 @@
 use crate::frame::{Frame, FrameContract, SlotLifetime};
 use ir_core::{
     ast::{BlockId, Function, Op, Operand, RegId, Term, ValueId},
-    memory::{MemoryContract, RegisterEffect},
     provenance::Site,
 };
 use std::{
@@ -410,6 +409,33 @@ enum Cell {
 }
 
 #[derive(Clone, Copy)]
+enum InstructionEffect {
+    ReadReg(RegId),
+    WriteReg(RegId),
+    ReadMem,
+    WriteMem,
+    ReadInput,
+    Opaque,
+    Plain,
+}
+
+impl InstructionEffect {
+    fn of(op: &Op) -> Self {
+        match *op {
+            Op::ReadReg(reg, _) => Self::ReadReg(reg),
+            Op::WriteReg(reg, _) => Self::WriteReg(reg),
+            Op::ReadMem(_) => Self::ReadMem,
+            Op::WriteMem(_) => Self::WriteMem,
+            Op::ReadInput(..) => Self::ReadInput,
+            Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => Self::Opaque,
+            Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+            | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+            | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) => Self::Plain,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Definition {
     point: usize,
     node: NodeId,
@@ -441,10 +467,10 @@ impl Builder {
         }
         let cfg = Cfg::new(f, &mut budget)?;
         let (postdom, reaches_exit) = cfg.postdom(f, &mut budget)?;
-        let generic = matches!(policy, MemoryPolicy::Generic);
-        let (slots, host_cells, private_slots): (_, &[Cell], _) = match policy {
-            MemoryPolicy::Generic => (HashMap::new(), &[Cell::Bus], false),
+        let (generic, slots, host_cells, private_slots): (_, _, &[Cell], _) = match policy {
+            MemoryPolicy::Generic => (true, HashMap::new(), &[Cell::Bus], false),
             MemoryPolicy::PlainRam { frame } => (
+                false,
                 exact_slots(f, frame, &mut budget)?,
                 &[Cell::Memory, Cell::Host],
                 frame.is_some_and(|frame| frame.contract == FrameContract::AbiPrivateLocals),
@@ -471,25 +497,25 @@ impl Builder {
             let first = b.graph.nodes.len();
             for (point, inst) in body.insts.iter().enumerate() {
                 let site = Site::Inst(block, point);
-                let kind = if clobbers(&inst.op) {
-                    SiteKind::Opaque
-                } else if matches!(inst.op, Op::ReadMem(_)) {
-                    SiteKind::MemoryRead
-                } else if matches!(inst.op, Op::ReadInput(..)) {
-                    SiteKind::InputRead
-                } else {
-                    SiteKind::Plain
+                use InstructionEffect::*;
+                let kind = match InstructionEffect::of(&inst.op) {
+                    Opaque => SiteKind::Opaque,
+                    ReadMem => SiteKind::MemoryRead,
+                    ReadInput => SiteKind::InputRead,
+                    ReadReg(reg) | WriteReg(reg) => {
+                        regs.insert(reg);
+                        SiteKind::Plain
+                    }
+                    WriteMem | Plain => SiteKind::Plain,
                 };
                 b.node(Label::Site(site, kind))?;
-                if let Op::ReadReg(reg, _) | Op::WriteReg(reg, _) = inst.op {
-                    regs.insert(reg);
-                }
             }
-            let call = matches!(body.term, Term::Call { .. });
-            let kind = if call {
-                SiteKind::Opaque
-            } else {
-                SiteKind::Plain
+            let (kind, branch, call) = match body.term {
+                Term::Call { .. } => (SiteKind::Opaque, false, true),
+                Term::BranchIf { .. } => (SiteKind::Plain, true, false),
+                Term::Jump(_) | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {
+                    (SiteKind::Plain, false, false)
+                }
             };
             let term = b.node(Label::Site(Site::Term(block), kind))?;
             let control = b.node(Label::Block(block))?;
@@ -497,7 +523,7 @@ impl Builder {
                 first,
                 term,
                 control,
-                branch: matches!(body.term, Term::BranchIf { .. }),
+                branch,
                 call,
             });
         }
@@ -527,23 +553,25 @@ impl Builder {
                     b.graph.values.insert(result.id, value);
                     b.edge(value, node)?;
                 }
-                if let Op::WriteReg(reg, _) = inst.op {
-                    b.define(block, point, Cell::Reg(reg), node)?;
-                } else if clobbers(&inst.op) {
-                    b.clobbers[block].push(Definition { point, node });
-                } else if generic && bus_event(&inst.op) {
-                    b.define(block, point, Cell::Bus, node)?;
-                } else if matches!(inst.op, Op::WriteMem(_)) {
-                    // The state after a weak store also depends on the state before it;
-                    // the store action itself depends only on its operands and control.
-                    let state = b.node(Label::Internal)?;
-                    b.edge(state, node)?;
-                    b.define(block, point, Cell::Memory, state)?;
-                    if let Some(&slot) = slots.get(&Site::Inst(id, point)) {
-                        b.define(block, point, Cell::Slot(slot), node)?;
+                use InstructionEffect::*;
+                match InstructionEffect::of(&inst.op) {
+                    WriteReg(reg) => b.define(block, point, Cell::Reg(reg), node)?,
+                    Opaque => b.clobbers[block].push(Definition { point, node }),
+                    ReadMem | WriteMem | ReadInput if generic => {
+                        b.define(block, point, Cell::Bus, node)?;
                     }
-                } else if matches!(inst.op, Op::ReadInput(..)) {
-                    b.define(block, point, Cell::Host, node)?;
+                    WriteMem => {
+                        // The state after a weak store also depends on the state before it;
+                        // the store action itself depends only on its operands and control.
+                        let state = b.node(Label::Internal)?;
+                        b.edge(state, node)?;
+                        b.define(block, point, Cell::Memory, state)?;
+                        if let Some(&slot) = slots.get(&Site::Inst(id, point)) {
+                            b.define(block, point, Cell::Slot(slot), node)?;
+                        }
+                    }
+                    ReadInput => b.define(block, point, Cell::Host, node)?,
+                    ReadReg(_) | ReadMem | Plain => {}
                 }
             }
             b.edge(term, control)?;
@@ -556,23 +584,26 @@ impl Builder {
                 for arg in &inst.args {
                     b.operand(node, arg)?;
                 }
-                if let Op::ReadReg(reg, _) = inst.op {
-                    b.observe(node, block, point, Cell::Reg(reg))?;
-                } else if generic && bus_event(&inst.op) {
-                    b.observe(node, block, point, Cell::Bus)?;
-                } else if let Op::ReadMem(_) = inst.op {
-                    let cell = slots
-                        .get(&Site::Inst(BlockId(block as u32), point))
-                        .map_or(Cell::Memory, |&slot| Cell::Slot(slot));
-                    b.observe(node, block, point, cell)?;
-                } else if matches!(inst.op, Op::WriteMem(_)) {
-                    let state = b.writes[&(block, Cell::Memory)][store_index].node;
-                    store_index += 1;
-                    b.observe(state, block, point, Cell::Memory)?;
-                } else if matches!(inst.op, Op::ReadInput(..)) {
-                    b.observe(node, block, point, Cell::Host)?;
-                } else if clobbers(&inst.op) {
-                    b.opaque(node, block, point, &regs, host_cells)?;
+                use InstructionEffect::*;
+                match InstructionEffect::of(&inst.op) {
+                    ReadReg(reg) => b.observe(node, block, point, Cell::Reg(reg))?,
+                    ReadMem | WriteMem | ReadInput if generic => {
+                        b.observe(node, block, point, Cell::Bus)?;
+                    }
+                    ReadMem => {
+                        let cell = slots
+                            .get(&Site::Inst(BlockId(block as u32), point))
+                            .map_or(Cell::Memory, |&slot| Cell::Slot(slot));
+                        b.observe(node, block, point, cell)?;
+                    }
+                    WriteMem => {
+                        let state = b.writes[&(block, Cell::Memory)][store_index].node;
+                        store_index += 1;
+                        b.observe(state, block, point, Cell::Memory)?;
+                    }
+                    ReadInput => b.observe(node, block, point, Cell::Host)?,
+                    Opaque => b.opaque(node, block, point, &regs, host_cells)?,
+                    WriteReg(_) | Plain => {}
                 }
             }
             match &body.term {
@@ -670,11 +701,12 @@ impl Builder {
     }
 
     fn operand(&mut self, user: NodeId, arg: &Operand) -> Result<(), String> {
-        if let Operand::Value(id) = arg {
-            let dep = *self.graph.values.get(id).ok_or("undefined L1 operand")?;
-            self.edge(user, dep)?;
-        } else {
-            self.budget.spend(1)?;
+        match arg {
+            Operand::Value(id) => {
+                let dep = *self.graph.values.get(id).ok_or("undefined L1 operand")?;
+                self.edge(user, dep)?;
+            }
+            Operand::Imm(_) => self.budget.spend(1)?,
         }
         Ok(())
     }
@@ -788,14 +820,6 @@ impl Builder {
         }
         Ok(())
     }
-}
-
-fn clobbers(op: &Op) -> bool {
-    MemoryContract::Normal.register_effect(op) == RegisterEffect::Clobber
-}
-
-fn bus_event(op: &Op) -> bool {
-    matches!(op, Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..))
 }
 
 fn exact_slots(

@@ -392,25 +392,8 @@ fn result(
         return None;
     }
     let arg = |i: usize| operand(values, &inst.args[i]);
-    if let Op::Const(bits) = &inst.op {
-        literal(bits)
-    } else if let Op::ReadReg(reg, _) = inst.op {
-        state
-            .regs
-            .get(&reg)
-            .copied()
-            .filter(|loc| loc.width == width)
-    } else if matches!(
-        inst.op,
-        Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb
-    ) {
+    let arithmetic = |subtract, carry: i64| {
         let (lhs, rhs) = (arg(0)?, arg(1)?);
-        let carry = if matches!(inst.op, Op::Adc | Op::Sbb) {
-            arg(2)?.constant()? as i64
-        } else {
-            0
-        };
-        let subtract = matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb);
         if let Some(delta) = rhs.constant() {
             let amount = (delta as i64).wrapping_add(carry);
             Some(lhs.shift(if subtract {
@@ -423,35 +406,45 @@ fn result(
         } else {
             None
         }
-    } else if matches!(inst.op, Op::Binary(_)) {
-        let fact = |i| {
-            let loc = arg(i)?;
-            Some(AbsVal::constant(loc.width, loc.constant()?))
-        };
-        // Reuse the numeric transfer for constants newly grounded through registers,
-        // including the mask and shift that compute a lifted word-load rotation.
-        transfer_into(&inst.op, &[fact(0)?, fact(1)?], &inst.results, scratch);
-        singleton(scratch[0])
-    } else if inst.op == Op::Select {
-        if let Some(cond) = arg(0).and_then(Location::constant) {
-            arg(if cond == 0 { 2 } else { 1 })
-        } else {
-            let (yes, no) = (arg(1)?, arg(2)?);
-            (yes == no).then_some(yes)
+    };
+    match &inst.op {
+        Op::Const(bits) => literal(bits),
+        Op::ReadReg(reg, _) => state.regs.get(reg).copied().filter(|loc| loc.width == width),
+        Op::Binary(Binary::Add) => arithmetic(false, 0),
+        Op::Binary(Binary::Sub) => arithmetic(true, 0),
+        Op::Adc => arithmetic(false, arg(2)?.constant()? as i64),
+        Op::Sbb => arithmetic(true, arg(2)?.constant()? as i64),
+        Op::Binary(_) => {
+            let fact = |i| {
+                let loc = arg(i)?;
+                Some(AbsVal::constant(loc.width, loc.constant()?))
+            };
+            // Reuse the numeric transfer for constants newly grounded through registers,
+            // including the mask and shift that compute a lifted word-load rotation.
+            transfer_into(&inst.op, &[fact(0)?, fact(1)?], &inst.results, scratch);
+            singleton(scratch[0])
         }
-    } else if matches!(inst.op, Op::Trunc(_) | Op::Extract { lo: 0, .. }) {
-        arg(0)?.truncate(width)
-    } else if matches!(inst.op, Op::SExt(_)) {
-        arg(0)?.sign_extend(width)
-    } else if matches!(inst.op, Op::ZExt(_)) {
-        let loc = arg(0)?;
-        if loc.width == width {
-            Some(loc)
-        } else {
-            Some(Location::new(RegionBase::Global(loc.constant()?), width))
+        Op::Select => {
+            if let Some(cond) = arg(0).and_then(Location::constant) {
+                arg(if cond == 0 { 2 } else { 1 })
+            } else {
+                let (yes, no) = (arg(1)?, arg(2)?);
+                (yes == no).then_some(yes)
+            }
         }
-    } else {
-        None
+        Op::Trunc(_) | Op::Extract { lo: 0, .. } => arg(0)?.truncate(width),
+        Op::SExt(_) => arg(0)?.sign_extend(width),
+        Op::ZExt(_) => {
+            let loc = arg(0)?;
+            if loc.width == width {
+                Some(loc)
+            } else {
+                Some(Location::new(RegionBase::Global(loc.constant()?), width))
+            }
+        }
+        Op::Unary(_) | Op::Extract { .. } | Op::Concat | Op::LaneMap { .. } | Op::ByteSelect
+        | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+        | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => None,
     }
 }
 
@@ -563,15 +556,15 @@ fn origins(
             }
             state.apply(inst, &values);
         }
-        if matches!(body.term, Term::Call { .. }) {
-            state.after_call(abi);
-        }
-        let taken = if let Term::BranchIf { cond, .. } = &body.term {
-            at_block(ranges, BlockId(block as u32), cond)
+        let taken = match &body.term {
+            Term::Call { .. } => {
+                state.after_call(abi);
+                None
+            }
+            Term::BranchIf { cond, .. } => at_block(ranges, BlockId(block as u32), cond)
                 .and_then(Location::constant)
-                .map(|bit| usize::from(bit == 0))
-        } else {
-            None
+                .map(|bit| usize::from(bit == 0)),
+            Term::Jump(_) | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => None,
         };
         for (which, edge) in body.term.edges().enumerate() {
             let dest = edge.block.0 as usize;
@@ -675,86 +668,86 @@ fn local(
         };
         let block = BlockId(n as u32);
         for (i, inst) in body.insts.iter().enumerate() {
-            match inst.op {
+            state.apply(inst, &values);
+            let (access, regions, unknown) = match inst.op {
                 Op::ReadReg(reg, _) => {
                     if !state.overwritten.contains(&reg) {
                         effects.register_inputs.insert(reg);
                     }
+                    continue;
                 }
                 Op::WriteReg(reg, _) => {
                     effects.register_outputs.insert(reg);
+                    continue;
                 }
-                Op::ReadMem(access) | Op::WriteMem(access) => {
-                    let arg = &inst.args[0];
-                    let site = Site::Inst(block, i);
-                    let input = ranges
-                        .operand(block, arg)
-                        .ok_or("missing operand in effect value analysis")?;
-                    let addr = singleton(input)
-                        .or_else(|| operand(&values, arg))
-                        .or_else(|| {
-                            let offset = *stack.get(&site)?;
-                            (input.width() == abi.pointer_width).then(|| {
-                                Location::new(RegionBase::Stack, input.width()).shift(offset)
-                            })
-                        });
-                    let region = addr.map(|loc| loc.region(access.width, None)).or_else(|| {
-                        let a = analysis.strided.get(&(key, site))?;
-                        let base = if let Some(pc) = a.constant_base {
-                            Location::new(RegionBase::Global(pc), input.width())
-                        } else {
-                            *by_node.get(&a.base)?
-                        };
-                        MemoryRegion {
-                            base: base.base,
-                            offset: a.offset,
-                            arithmetic: a.arithmetic,
-                            address_width: input.width(),
-                            width: access.width,
-                            stride: Some(Stride {
-                                step: a.stride,
-                                index_bounds: a.count_bound,
-                            }),
-                        }
-                        .at(base)
-                    });
-                    if matches!(inst.op, Op::ReadMem(_)) {
-                        insert_region(
-                            &mut effects.memory_reads,
-                            &mut effects.unknown_memory_read,
-                            region,
-                            usize::MAX,
-                        );
-                    } else {
-                        insert_region(
-                            &mut effects.memory_writes,
-                            &mut effects.unknown_memory_write,
-                            region,
-                            usize::MAX,
-                        );
-                    }
+                Op::ReadMem(access) => (
+                    access,
+                    &mut effects.memory_reads,
+                    &mut effects.unknown_memory_read,
+                ),
+                Op::WriteMem(access) => (
+                    access,
+                    &mut effects.memory_writes,
+                    &mut effects.unknown_memory_write,
+                ),
+                Op::ReadInput(..) => {
+                    effects.read_input = true;
+                    continue;
                 }
-                Op::ReadInput(..) => effects.read_input = true,
-                Op::Trap(_) => effects.trap = true,
-                Op::Barrier(_) => effects.barrier = true,
-                Op::DeviceRead(..) => effects.device_read = true,
-                Op::DeviceWrite(..) => effects.device_write = true,
-                Op::Const(_)
-                | Op::Unary(_)
-                | Op::Binary(_)
-                | Op::Adc
-                | Op::Sbb
-                | Op::Select
-                | Op::Extract { .. }
-                | Op::Concat
-                | Op::ZExt(_)
-                | Op::SExt(_)
-                | Op::Trunc(_)
-                | Op::LaneMap { .. }
-                | Op::ByteSelect
-                | Op::Fp(_) => {}
-            }
-            state.apply(inst, &values);
+                Op::Trap(_) => {
+                    effects.trap = true;
+                    continue;
+                }
+                Op::Barrier(_) => {
+                    effects.barrier = true;
+                    continue;
+                }
+                Op::DeviceRead(..) => {
+                    effects.device_read = true;
+                    continue;
+                }
+                Op::DeviceWrite(..) => {
+                    effects.device_write = true;
+                    continue;
+                }
+                Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+                | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) => continue,
+            };
+            let arg = &inst.args[0];
+            let site = Site::Inst(block, i);
+            let input = ranges
+                .operand(block, arg)
+                .ok_or("missing operand in effect value analysis")?;
+            let addr = singleton(input)
+                .or_else(|| operand(&values, arg))
+                .or_else(|| {
+                    let offset = *stack.get(&site)?;
+                    (input.width() == abi.pointer_width).then(|| {
+                        Location::new(RegionBase::Stack, input.width()).shift(offset)
+                    })
+                });
+            let region = addr.map(|loc| loc.region(access.width, None)).or_else(|| {
+                let a = analysis.strided.get(&(key, site))?;
+                let base = if let Some(pc) = a.constant_base {
+                    Location::new(RegionBase::Global(pc), input.width())
+                } else {
+                    *by_node.get(&a.base)?
+                };
+                MemoryRegion {
+                    base: base.base,
+                    offset: a.offset,
+                    arithmetic: a.arithmetic,
+                    address_width: input.width(),
+                    width: access.width,
+                    stride: Some(Stride {
+                        step: a.stride,
+                        index_bounds: a.count_bound,
+                    }),
+                }
+                .at(base)
+            });
+            insert_region(regions, unknown, region, usize::MAX);
         }
         let constant = |arg| {
             at_block(ranges, block, arg)

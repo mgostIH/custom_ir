@@ -1,6 +1,6 @@
 use ir_analysis::value::{AbsVal, Relation};
 
-use crate::{Aig, Lit};
+use crate::{Aig, Lit, blast::{not_equal, ordered}};
 
 pub(super) fn scalar(aig: &mut Aig, word: &[Lit], fact: AbsVal) -> Lit {
     let (Some((zero, one)), Some((lo, hi)), Some((slo, shi))) =
@@ -82,23 +82,11 @@ pub(super) fn offset_eq(aig: &mut Aig, base: &[Lit], address: &[Lit], offset: i6
 pub(super) fn relation(aig: &mut Aig, a: &[Lit], b: &[Lit], rel: Relation) -> Lit {
     debug_assert_eq!(a.len(), b.len());
     match rel {
-        Relation::Eq | Relation::Ne => {
-            let mut different = Lit::FALSE;
-            for (&a, &b) in a.iter().zip(b) {
-                let xor = aig.xor(a, b);
-                different = aig.or(different, xor);
-            }
-            if rel == Relation::Eq { !different } else { different }
-        }
-        Relation::Ult | Relation::Ule | Relation::Slt | Relation::Sle => {
-            let signed = matches!(rel, Relation::Slt | Relation::Sle);
-            let mut less = Lit::constant(matches!(rel, Relation::Ule | Relation::Sle));
-            for (i, (&a_bit, &b_bit)) in a.iter().zip(b).enumerate() {
-                let different = aig.xor(a_bit, b_bit);
-                let b_bit = if signed && i + 1 == a.len() { !b_bit } else { b_bit };
-                less = aig.mux(different, b_bit, less);
-            }
-            less
-        }
+        Relation::Eq => !not_equal(aig, a, b),
+        Relation::Ne => not_equal(aig, a, b),
+        Relation::Ult => ordered(aig, a, b, false, false),
+        Relation::Ule => ordered(aig, a, b, false, true),
+        Relation::Slt => ordered(aig, a, b, true, false),
+        Relation::Sle => ordered(aig, a, b, true, true),
     }
 }

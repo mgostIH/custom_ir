@@ -205,16 +205,34 @@ fn narrow_source(f: &Function, defs: &Defs, inst: &Inst) -> Option<(Op, Operand)
     let mut arg = &inst.args[0];
     let mut op = None;
     while let Some((producer, _)) = defining_inst(f, defs, arg) {
-        if !matches!(producer.op, Op::ZExt(_) | Op::SExt(_)) {
-            break;
-        }
+        let signed = match producer.op {
+            Op::ZExt(_) => false,
+            Op::SExt(_) => true,
+            Op::Const(_)
+            | Op::Unary(_)
+            | Op::Binary(_)
+            | Op::Adc
+            | Op::Sbb
+            | Op::Select
+            | Op::Extract { .. }
+            | Op::Concat
+            | Op::Trunc(_)
+            | Op::LaneMap { .. }
+            | Op::ByteSelect
+            | Op::Fp(_)
+            | Op::ReadReg(..)
+            | Op::WriteReg(..)
+            | Op::ReadMem(_)
+            | Op::WriteMem(_)
+            | Op::ReadInput(..)
+            | Op::Trap(_)
+            | Op::Barrier(_)
+            | Op::DeviceRead(..)
+            | Op::DeviceWrite(..) => break,
+        };
         arg = &producer.args[0];
         if width(arg, defs) < w {
-            op = Some(if matches!(producer.op, Op::ZExt(_)) {
-                Op::ZExt(w)
-            } else {
-                Op::SExt(w)
-            });
+            op = Some(if signed { Op::SExt(w) } else { Op::ZExt(w) });
             break;
         }
         op = Some(Op::Trunc(w));
@@ -390,33 +408,35 @@ fn boolean_mask(op: Binary, a: u8, b: u8) -> Option<u8> {
 
 /// ADC(a, b, c) is SBB(a, !b, !c), with the same result and signed overflow
 /// but complemented carry/borrow. Use the same relation for both idioms.
-fn subtraction<'a>(f: &'a Function, defs: &Defs, i: &'a Inst) -> Option<(Comparison<'a>, bool)> {
-    let adc = i.op == Op::Adc;
-    if !adc && i.op != Op::Sbb {
-        return None;
-    }
+fn subtraction<'a>(
+    f: &'a Function,
+    defs: &Defs,
+    i: &'a Inst,
+) -> Option<(Comparison<'a>, bool, CarryOp)> {
+    let op = CarryOp::from_op(&i.op)?;
     let [a, b, carry] = i.args.as_slice() else {
         return None;
     };
     let carry = bit(carry)?;
-    let (lhs, rhs, borrow) = if adc {
-        let unnot = |o| {
-            let (def, _) = defining_inst(f, defs, o)?;
-            if def.op == Op::Unary(Unary::Not) {
-                def.args.first()
+    let (lhs, rhs, borrow) = match op {
+        CarryOp::Adc => {
+            let unnot = |o| {
+                let (def, _) = defining_inst(f, defs, o)?;
+                if def.op == Op::Unary(Unary::Not) {
+                    def.args.first()
+                } else {
+                    None
+                }
+            };
+            if let Some(b) = unnot(b) {
+                (a, Rhs::Plain(b), !carry)
+            } else if let Some(a) = unnot(a) {
+                (b, Rhs::Plain(a), !carry)
             } else {
-                None
+                (a, Rhs::Not(b), !carry)
             }
-        };
-        if let Some(b) = unnot(b) {
-            (a, Rhs::Plain(b), !carry)
-        } else if let Some(a) = unnot(a) {
-            (b, Rhs::Plain(a), !carry)
-        } else {
-            (a, Rhs::Not(b), !carry)
         }
-    } else {
-        (a, Rhs::Plain(b), carry)
+        CarryOp::Sbb => (a, Rhs::Plain(b), carry),
     };
     Some((
         Comparison {
@@ -426,6 +446,7 @@ fn subtraction<'a>(f: &'a Function, defs: &Defs, i: &'a Inst) -> Option<(Compari
             accepts: 0,
         },
         borrow,
+        op,
     ))
 }
 
@@ -454,7 +475,7 @@ fn equal_from_zero<'a>(
             accepts: EQUAL,
         });
     }
-    let (cmp, borrow) = subtraction(f, defs, def)?;
+    let (cmp, borrow, _) = subtraction(f, defs, def)?;
     (!borrow).then_some(Comparison {
         accepts: EQUAL,
         ..cmp
@@ -488,7 +509,7 @@ fn signed_from_flags<'a>(
     {
         return None;
     }
-    let (cmp, borrow) = subtraction(f, defs, arith)?;
+    let (cmp, borrow, _) = subtraction(f, defs, arith)?;
     // N xor V is a signed less-than (less-or-equal when subtracting a borrow-in).
     Some(Comparison {
         order: Order::Signed,
@@ -505,7 +526,7 @@ fn branch_tests<'a>(f: &'a Function, cfg: &Cfg, defs: &Defs) -> HashMap<ValueId,
     };
     for &block in &cfg.order {
         for i in &f.blocks[block].insts {
-            if let Some((cmp, borrow)) = subtraction(f, defs, i) {
+            if let Some((cmp, borrow, op)) = subtraction(f, defs, i) {
                 let cmp = Comparison {
                     order: Order::Unsigned,
                     accepts: LESS | if borrow { EQUAL } else { 0 },
@@ -513,7 +534,10 @@ fn branch_tests<'a>(f: &'a Function, cfg: &Cfg, defs: &Defs) -> HashMap<ValueId,
                 };
                 tests.insert(
                     i.results[1].id,
-                    if i.op == Op::Adc { cmp.negate() } else { cmp },
+                    match op {
+                        CarryOp::Adc => cmp.negate(),
+                        CarryOp::Sbb => cmp,
+                    },
                 );
                 continue;
             }
@@ -524,16 +548,31 @@ fn branch_tests<'a>(f: &'a Function, cfg: &Cfg, defs: &Defs) -> HashMap<ValueId,
                         signed_from_flags(f, defs, a, b)
                             .or_else(|| signed_from_flags(f, defs, b, a))
                     };
-                    let flags = if *op == Binary::Eq {
-                        signed()
+                    let flags = match op {
+                        Binary::Eq => signed()
                             .map(Comparison::negate)
-                            .or_else(|| equal_from_zero(f, defs, a, b))
-                    } else if *op == Binary::Ne {
-                        signed().or_else(|| equal_from_zero(f, defs, a, b).map(Comparison::negate))
-                    } else if *op == Binary::Xor {
-                        signed()
-                    } else {
-                        None
+                            .or_else(|| equal_from_zero(f, defs, a, b)),
+                        Binary::Ne => signed()
+                            .or_else(|| equal_from_zero(f, defs, a, b).map(Comparison::negate)),
+                        Binary::Xor => signed(),
+                        Binary::Add
+                        | Binary::Sub
+                        | Binary::Mul
+                        | Binary::UDiv
+                        | Binary::SDiv
+                        | Binary::URem
+                        | Binary::SRem
+                        | Binary::And
+                        | Binary::Or
+                        | Binary::Shl
+                        | Binary::LShr
+                        | Binary::AShr
+                        | Binary::Rol
+                        | Binary::Ror
+                        | Binary::ULt
+                        | Binary::ULe
+                        | Binary::SLt
+                        | Binary::SLe => None,
                     };
                     flags.or_else(|| match (lookup(&tests, a), lookup(&tests, b)) {
                         (Some(a), Some(b)) => a.combine(b, *op),
@@ -830,15 +869,15 @@ fn eliminate_dead(
         // The arithmetic operation has fixed result arity. If just the data result is
         // live, replace the whole instruction rather than leaving dummy flag bindings.
         let data_only = |i: &Inst| {
-            matches!(i.op, Op::Adc | Op::Sbb)
-                && i.results[1..].iter().all(|p| !live.contains(&p.id))
+            CarryOp::from_op(&i.op)
+                .filter(|_| i.results[1..].iter().all(|p| !live.contains(&p.id)))
         };
         let mut expand = false;
         for i in &mut b.insts {
-            if data_only(i) {
+            if let Some(op) = data_only(i) {
                 changed = true;
                 if bit(&i.args[2]) == Some(false) {
-                    i.op = Op::Binary(arithmetic_kind(&i.op));
+                    i.op = Op::Binary(op.binary());
                     i.results.truncate(1);
                     i.args.truncate(2);
                 } else {
@@ -850,10 +889,10 @@ fn eliminate_dead(
             let old = std::mem::take(&mut b.insts);
             b.insts.reserve(old.len());
             for mut i in old {
-                if data_only(&i) {
+                if let Some(op) = data_only(&i) {
                     let carry = i.args.pop().expect("verified carry input");
                     let width = i.results[0].width;
-                    let op = Op::Binary(arithmetic_kind(&i.op));
+                    let op = Op::Binary(op.binary());
                     let partial = fresh_id(defs, fresh)?;
                     b.insts.push(Inst {
                         op: op.clone(),
@@ -884,11 +923,46 @@ fn eliminate_dead(
     Ok(changed)
 }
 
-fn arithmetic_kind(op: &Op) -> Binary {
-    if *op == Op::Sbb {
-        Binary::Sub
-    } else {
-        Binary::Add
+#[derive(Clone, Copy)]
+enum CarryOp {
+    Adc,
+    Sbb,
+}
+
+impl CarryOp {
+    fn from_op(op: &Op) -> Option<Self> {
+        match op {
+            Op::Adc => Some(Self::Adc),
+            Op::Sbb => Some(Self::Sbb),
+            Op::Const(_)
+            | Op::Unary(_)
+            | Op::Binary(_)
+            | Op::Select
+            | Op::Extract { .. }
+            | Op::Concat
+            | Op::ZExt(_)
+            | Op::SExt(_)
+            | Op::Trunc(_)
+            | Op::LaneMap { .. }
+            | Op::ByteSelect
+            | Op::Fp(_)
+            | Op::ReadReg(..)
+            | Op::WriteReg(..)
+            | Op::ReadMem(_)
+            | Op::WriteMem(_)
+            | Op::ReadInput(..)
+            | Op::Trap(_)
+            | Op::Barrier(_)
+            | Op::DeviceRead(..)
+            | Op::DeviceWrite(..) => None,
+        }
+    }
+
+    fn binary(self) -> Binary {
+        match self {
+            Self::Adc => Binary::Add,
+            Self::Sbb => Binary::Sub,
+        }
     }
 }
 
@@ -976,10 +1050,13 @@ fn sink_trap_only(f: &mut Function, cfg: &Cfg, defs: &Defs, merged: bool) {
     let mut moves = Vec::new();
     for &block in order.iter().rev() {
         let b = &f.blocks[block];
-        let here = if matches!(b.term, Term::TrapExit(_)) {
-            SinkUse::Trap(block)
-        } else {
-            SinkUse::Pinned
+        let here = match b.term {
+            Term::TrapExit(_) => SinkUse::Trap(block),
+            Term::Jump(_)
+            | Term::BranchIf { .. }
+            | Term::IndirectJump { .. }
+            | Term::Call { .. }
+            | Term::Return(_) => SinkUse::Pinned,
         };
         // Edge arguments are evaluated in the source, not at the destination.
         b.term
