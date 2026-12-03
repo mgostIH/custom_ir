@@ -8,6 +8,7 @@ arch-common = { path = "../lifters/arch-common" }
 ir-core = { path = "../ir-core" }
 egglog = { version = "=3.0.0", default-features = false }
 ir-passes = { path = "../ir-passes" }
+serde_json = "1.0"
 
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }

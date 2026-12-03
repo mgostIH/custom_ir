@@ -14,20 +14,22 @@ use ir_core::{
 
 #[path = "../examples/inspect/fixture.rs"]
 mod fixture;
+#[path = "../examples/inspect/target.rs"]
+mod target;
 
 #[test]
 fn arm() -> Result<(), String> {
-    fixture::run(Some("arm"))
+    fixture::run(Some("arm"), false)
 }
 
 #[test]
 fn thumb() -> Result<(), String> {
-    fixture::run(Some("thumb"))
+    fixture::run(Some("thumb"), false)
 }
 
 #[test]
 fn x86() -> Result<(), String> {
-    fixture::run(Some("x86"))
+    fixture::run(Some("x86"), false)
 }
 
 fn inspect(
@@ -36,6 +38,7 @@ fn inspect(
     names: &BTreeMap<Address, String>,
     roots: &[Address],
     readonly: &[(u64, &[u8])],
+    _dossier: Option<(target::Target, ir_analysis::dossier::Image<'_>)>,
     mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
 ) -> Result<(), String> {
     let symbol = |name| {

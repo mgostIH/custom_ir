@@ -14,24 +14,30 @@ use arch_gba::{
 };
 use emerald_save::trace_replay::{Stats, verify};
 use ir_analysis::{
-    AccessKind, Analysis, analyze_with_provenance,
+    AccessKind, Analysis, analyze_with_options,
     discover::{
         DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind, ObservedTargets,
         discover_with_observed,
     },
+    frame::FrameContract,
     slice::{Seed, Slice, SliceGraph},
     value::optimize_with_fact_sources,
 };
 use ir_core::{
-    ast::{BlockId, Function, Inst, Op, Term},
+    ast::{BlockId, Function, Inst, Op, Operand, Term, ValueId},
     provenance::{Address, Site},
 };
 use ir_sat::resolve::PathSatResolver;
 
 use super::{
+    dossier::hardware,
+    target::{Target, hex_digest},
     real::{self, Program, ROM, ROM_END},
     report::{self, Module, ir_site, operand, pc, preview, rows},
 };
+
+#[path = "hybrid_dossier.rs"]
+mod structured;
 
 const ROWS: usize = 16;
 const WITNESSES: usize = 5;
@@ -41,15 +47,7 @@ struct Capture {
     trace: Trace,
     rom_steps: usize,
     replay: Stats,
-}
-
-fn hex_digest(digest: [u8; 20]) -> String {
-    use std::fmt::Write;
-    let mut repr = String::with_capacity(40);
-    for byte in digest {
-        let _ = write!(repr, "{byte:02x}");
-    }
-    repr
+    root: Option<Address>,
 }
 
 fn check_opcode(rom: &[u8], address: Address, opcode: u32) -> Result<bool, String> {
@@ -115,7 +113,7 @@ impl Capture {
             Ok((trace, rom_steps, replay))
         };
         let (trace, rom_steps, replay) = checked().map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { path, trace, rom_steps, replay })
+        Ok(Self { path, trace, rom_steps, replay, root: None })
     }
 }
 
@@ -149,53 +147,67 @@ impl TransferWitness {
 }
 
 type Transfers = BTreeMap<(Address, Address), Vec<TransferWitness>>;
+type UnusedTransfers = BTreeMap<(Address, Address, &'static str), Vec<Occurrence>>;
 
-fn thunk(program: &Program<'_>, step: &Step) -> bool {
+#[derive(Default)]
+struct Observations {
+    targets: ObservedTargets,
+    transfers: Transfers,
+    unused: UnusedTransfers,
+}
+
+fn thunk(names: &BTreeMap<Address, String>, mapped_entry: Option<Address>, step: &Step) -> bool {
     // A trace logs other BX instructions too, including returns that pop a
     // dynamically chosen register. Only named register-call thunks seed entries.
-    let Some((_, register)) = program.names.get(&step.address)
+    let Some((_, register)) = names.get(&step.address)
         .and_then(|name| name.rsplit_once("_call_via_r")) else { return false; };
     let Ok(register) = register.parse::<u32>() else { return false; };
     step.address.context == THUMB
         && register <= 12
         && step.opcode == (0x4700 | register << 3)
-        && program.entry_containing(step.address) == Some(step.address)
+        && mapped_entry == Some(step.address)
 }
 
-fn observations(captures: &[Capture], program: &Program<'_>) -> (ObservedTargets, Transfers) {
-    let mut targets = ObservedTargets::default();
-    let mut transfers = Transfers::new();
-    let mut observation_only = BTreeMap::<_, Vec<Occurrence>>::new();
+fn observations(
+    captures: &[Capture],
+    names: &BTreeMap<Address, String>,
+    entry_containing: impl Fn(Address) -> Option<Address>,
+) -> Observations {
+    let mut report = Observations::default();
     for (capture, data) in captures.iter().enumerate() {
         for (index, step) in data.trace.steps.iter().enumerate() {
             let Some(target) = step.indirect else { continue; };
             let hit = Occurrence { capture, step: index };
-            let reason = if !thunk(program, step) {
+            let reason = if !thunk(names, entry_containing(step.address), step) {
                 Some("not a recognized register-call thunk")
-            } else if target == step.address || program.entry_containing(target) != Some(target) {
+            } else if target == step.address || entry_containing(target) != Some(target) {
                 Some("no independent executable destination entry")
             } else {
                 None
             };
             if let Some(reason) = reason {
-                observation_only.entry((step.address, target, reason)).or_default().push(hit);
+                report.unused.entry((step.address, target, reason)).or_default().push(hit);
                 continue;
             }
-            targets.insert(step.address, target, ObservedTargetKind::ExternalEntry);
+            report.targets.insert(step.address, target, ObservedTargetKind::ExternalEntry);
             let previous = index.checked_sub(1)
                 .map(|before| &data.trace.steps[before])
                 .filter(|before| before.state.address() == step.address)
-                .and_then(|before| program.entry_containing(before.address)
+                .and_then(|before| entry_containing(before.address)
                     .map(|entry| (before.address, entry)));
-            transfers.entry((step.address, target)).or_default().push(TransferWitness {
+            report.transfers.entry((step.address, target)).or_default().push(TransferWitness {
                 hit,
                 previous,
             });
         }
     }
-    let not_used = observation_only.values().map(Vec::len).sum::<usize>();
-    println!("Thunk hints: {} distinct transfers; {not_used} observations not used as hints", transfers.len());
-    rows(observation_only, ROWS, "  ", |((source, target, reason), hits)| {
+    report
+}
+
+fn show_observation_hints(report: &Observations, program: &Program<'_>) {
+    let not_used = report.unused.values().map(Vec::len).sum::<usize>();
+    println!("Thunk hints: {} distinct transfers; {not_used} observations not used as hints", report.transfers.len());
+    rows(&report.unused, ROWS, "  ", |(&(source, target, reason), hits)| {
         let destination = match program.entry_containing(target) {
             Some(entry) if entry == target => named(&program.names, target),
             Some(entry) => format!("{} inside {}", pc(target), named(&program.names, entry)),
@@ -206,7 +218,6 @@ fn observations(captures: &[Capture], program: &Program<'_>) -> (ObservedTargets
             named(&program.names, source), preview(hits, WITNESSES, |hit| hit.label()),
         );
     });
-    (targets, transfers)
 }
 
 fn named(names: &BTreeMap<Address, String>, address: Address) -> String {
@@ -329,9 +340,6 @@ fn rw(kind: AccessKind) -> &'static str {
     }
 }
 
-fn hardware(address: u32) -> bool {
-    matches!(region(address), Region::Io | Region::Palette | Region::Vram | Region::Oam | Region::GamePakSave)
-}
 
 fn correlate(index: &MemorySites, step: &Step, bus: &Bus) -> Result<LocatedSite, &'static str> {
     if region(bus.address) == Region::GamePakSave {
@@ -372,111 +380,171 @@ fn branch_sites<'a>(body: &'a Function, slice: &'a Slice) -> impl Iterator<Item 
     })
 }
 
-fn show_slice(module: &Module<'_>, location: LocatedSite, graph: &SliceGraph, bus: &Bus) -> Result<(), String> {
-    let LocatedSite { function, site } = location;
-    let body = &module.functions[&function];
+struct HardwareSlice<'a> {
+    read_result: Option<ValueId>,
+    primary: Slice,
+    operands: Option<[(&'static str, &'a Operand, Slice); 2]>,
+}
+
+fn hardware_slice<'a>(body: &'a Function, site: Site, graph: &SliceGraph) -> Result<HardwareSlice<'a>, String> {
     let inst = instruction(body, site).ok_or("expected matching memory instruction")?;
-    let label = Label(bus.address, u16::from(bus.bytes));
     let (kind, _) = memory_kind(inst).ok_or("slice seed is not a CPU memory instruction")?;
     match kind {
         AccessKind::Load => {
             let result = inst.results.first().ok_or("expected result on ReadMem")?;
             // Value rather than Site avoids seeding the read's outbound bus state.
-            let slice = graph.forward(Seed::Value(result.id))?;
-            let writes = slice.sites.iter().copied().filter(|&s| {
-                instruction(body, s).is_some_and(|inst| matches!(inst.op, Op::WriteMem(_)))
-            });
-            println!("  {label} forward from read result at {}: {} may-dependence sites", location.label(module), slice.sites.len());
-            println!("    branch conditions reached: {}", slice_sites(module, function, branch_sites(body, &slice)));
-            println!("    downstream memory writes (may include control/host dependencies): {}", slice_sites(module, function, writes));
+            Ok(HardwareSlice {
+                read_result: Some(result.id),
+                primary: graph.forward(Seed::Value(result.id))?,
+                operands: None,
+            })
         }
         AccessKind::Store => {
             let [address, value] = inst.args.as_slice() else { return Err("expected WriteMem address and payload".into()); };
-            let operands = [("address", address), ("payload", value)];
-            let slice = graph.backward(Seed::Site(site))?;
-            println!("  {label} backward from store at {}: {} may-dependence sites", location.label(module), slice.sites.len());
-            for (kind, arg) in operands {
-                let data = graph.backward(Seed::Operand(arg))?;
-                println!("    {kind} operand {}, entry registers {:?}; memory reads: {}", operand(arg), data.input_regs,
-                    slice_sites(module, function, data.memory_reads));
-            }
-            println!("    branch decisions in store slice: {}", slice_sites(module, function, branch_sites(body, &slice)));
-            println!("    generic entry memory={}, host state={}; neither the trace nor a label implies plain RAM", slice.entry_memory, slice.entry_host_state);
+            Ok(HardwareSlice {
+                read_result: None,
+                primary: graph.backward(Seed::Site(site))?,
+                operands: Some([
+                    ("address", address, graph.backward(Seed::Operand(address))?),
+                    ("payload", value, graph.backward(Seed::Operand(value))?),
+                ]),
+            })
         }
+    }
+}
+
+fn show_slice(module: &Module<'_>, location: LocatedSite, graph: &SliceGraph, bus: &Bus) -> Result<(), String> {
+    let LocatedSite { function, site } = location;
+    let body = &module.functions[&function];
+    let label = Label(bus.address, u16::from(bus.bytes));
+    let HardwareSlice { primary: slice, operands, .. } = hardware_slice(body, site, graph)?;
+    if let Some(operands) = operands {
+        println!("  {label} backward from store at {}: {} may-dependence sites", location.label(module), slice.sites.len());
+        for (kind, arg, data) in operands {
+            println!("    {kind} operand {}, entry registers {:?}; memory reads: {}", operand(arg), data.input_regs,
+                slice_sites(module, function, data.memory_reads));
+        }
+        println!("    branch decisions in store slice: {}", slice_sites(module, function, branch_sites(body, &slice)));
+        println!("    generic entry memory={}, host state={}; neither the trace nor a label implies plain RAM", slice.entry_memory, slice.entry_host_state);
+    } else {
+        let writes = slice.sites.iter().copied().filter(|&s| {
+            instruction(body, s).is_some_and(|inst| matches!(inst.op, Op::WriteMem(_)))
+        });
+        println!("  {label} forward from read result at {}: {} may-dependence sites", location.label(module), slice.sites.len());
+        println!("    branch conditions reached: {}", slice_sites(module, function, branch_sites(body, &slice)));
+        println!("    downstream memory writes (may include control/host dependencies): {}", slice_sites(module, function, writes));
     }
     Ok(())
 }
 
-fn report_memory(captures: &[Capture], program: &Program<'_>, module: &Module<'_>) {
-    let index = memory_index(module);
-    let mut samples = BTreeMap::new();
-    let mut tally = BTreeMap::<_, usize>::new();
-    let mut counts = (0, 0);
-    let mut printed = 0;
-    let mut dma = BTreeMap::new();
-    let mut irq = (0, 0);
-    println!("\nObserved CPU hardware bus events (physical addresses, not static facts):");
-    for (capture, data) in captures.iter().enumerate() {
-        let mut boundary = |event: &Boundary, step: Option<(Occurrence, Address)>| match event {
-            Boundary::Dma { channel, event } => {
-                let (count, _, _, _) = dma.entry((*channel, event.write, event.bytes))
-                    .or_insert((0usize, capture, step, *event));
-                *count += 1;
-            }
-            Boundary::Irq { entered: true, .. } => irq.0 += 1,
-            Boundary::Irq { entered: false, .. } => irq.1 += 1,
-        };
-        for event in &data.trace.initial_events {
-            boundary(event, None);
-        }
-        for (i, step) in data.trace.steps.iter().enumerate() {
-            let hit = Occurrence { capture, step: i };
-            for bus in step.bus.iter().filter(|bus| hardware(bus.address)) {
-                counts.0 += 1;
-                let located = if program.entry_containing(step.address).is_none() {
-                    Err("step outside admitted executable ROM")
-                } else {
-                    correlate(&index, step, bus)
-                };
-                match located {
-                    Ok(site) => {
-                        counts.1 += 1;
-                        let key_read = !bus.write && registers_at(bus.address, u16::from(bus.bytes))
-                            .iter().any(|reg| reg.name == "KEYINPUT");
-                        if bus.write || key_read {
-                            samples.entry((!key_read, site, bus.address)).or_insert((*bus, hit));
+#[derive(Clone, Copy)]
+struct CpuEvent {
+    hit: Occurrence,
+    address: Address,
+    bus_index: usize,
+    bus: Bus,
+    location: Result<LocatedSite, &'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct DmaEvent {
+    capture: usize,
+    after: Option<(Occurrence, Address)>,
+    boundary_index: usize,
+    bus: Bus,
+}
+
+#[derive(Default)]
+struct MemoryReport {
+    cpu_total: usize,
+    correlated: usize,
+    correlation_reasons: BTreeMap<&'static str, usize>,
+    cpu_rows: Vec<CpuEvent>,
+    slices: BTreeMap<(bool, LocatedSite, u32, u8), CpuEvent>,
+    dma: BTreeMap<(u8, bool, u8), (usize, DmaEvent)>,
+    irq_enter: usize,
+    irq_return: usize,
+}
+
+impl MemoryReport {
+    fn collect(captures: &[Capture], module: &Module<'_>, contains: impl Fn(Address) -> bool) -> Self {
+        let index = memory_index(module);
+        let mut report = Self::default();
+        for (capture, data) in captures.iter().enumerate() {
+            report.boundaries(capture, None, &data.trace.initial_events);
+            for (i, step) in data.trace.steps.iter().enumerate() {
+                let hit = Occurrence { capture, step: i };
+                for (bus_index, bus) in step.bus.iter().enumerate().filter(|(_, bus)| hardware(bus.address)) {
+                    report.cpu_total += 1;
+                    let location = if contains(step.address) {
+                        correlate(&index, step, bus)
+                    } else {
+                        Err("step outside admitted executable ROM")
+                    };
+                    let event = CpuEvent { hit, address: step.address, bus_index, bus: *bus, location };
+                    match location {
+                        Ok(site) => {
+                            report.correlated += 1;
+                            let key_read = !bus.write && registers_at(bus.address, u16::from(bus.bytes))
+                                .iter().any(|reg| reg.name == "KEYINPUT");
+                            if bus.write || key_read {
+                                report.slices.entry((!key_read, site, bus.address, bus.bytes)).or_insert(event);
+                            }
                         }
+                        Err(reason) => *report.correlation_reasons.entry(reason).or_default() += 1,
                     }
-                    Err(reason) => *tally.entry(reason).or_default() += 1,
+                    if report.cpu_rows.len() < ROWS {
+                        report.cpu_rows.push(event);
+                    }
                 }
-                if printed < ROWS {
-                    let bytes = u16::from(bus.bytes);
-                    let evidence = located.map_or_else(|reason| format!("uncertain: {reason}"), |site| site.label(module));
-                    println!("  {} {} {}{} {} [{:#010x}] = {:#x}; {evidence}", hit.label(), pc(step.address),
-                        rw(bus_kind(bus)), bytes * 8, Label(bus.address, bytes), bus.address, bus.value);
-                    printed += 1;
-                }
+                report.boundaries(capture, Some((hit, step.address)), &step.after);
             }
-            for event in &step.after {
-                boundary(event, Some((hit, step.address)));
+        }
+        report
+    }
+
+    fn boundaries(&mut self, capture: usize, after: Option<(Occurrence, Address)>, events: &[Boundary]) {
+        for (boundary_index, event) in events.iter().enumerate() {
+            match event {
+                Boundary::Dma { channel, event } => {
+                    let (count, _) = self.dma.entry((*channel, event.write, event.bytes))
+                        .or_insert((0, DmaEvent { capture, after, boundary_index, bus: *event }));
+                    *count += 1;
+                }
+                Boundary::Irq { entered: true, .. } => self.irq_enter += 1,
+                Boundary::Irq { entered: false, .. } => self.irq_return += 1,
             }
         }
     }
-    println!("  {} events; {} correlated, {} without a site, {} display rows omitted", counts.0, counts.1, counts.0 - counts.1, counts.0 - printed);
-    for (reason, count) in tally {
+}
+
+fn report_memory(memory: MemoryReport, module: &Module<'_>) {
+    println!("\nObserved CPU hardware bus events (physical addresses, not static facts):");
+    for event in &memory.cpu_rows {
+        let CpuEvent { hit, address, bus, location, .. } = *event;
+        let bytes = u16::from(bus.bytes);
+        let evidence = location.map_or_else(|reason| format!("uncertain: {reason}"), |site| site.label(module));
+        println!("  {} {} {}{} {} [{:#010x}] = {:#x}; {evidence}", hit.label(), pc(address),
+            rw(bus_kind(&bus)), bytes * 8, Label(bus.address, bytes), bus.address, bus.value);
+    }
+    println!("  {} events; {} correlated, {} without a site, {} display rows omitted",
+        memory.cpu_total, memory.correlated, memory.cpu_total - memory.correlated, memory.cpu_total - memory.cpu_rows.len());
+    for (reason, count) in memory.correlation_reasons {
         println!("    {count}: {reason}");
     }
     println!("External boundaries (no CPU memory site): DMA transactions {}, IRQ enter/return {}/{}",
-        dma.values().map(|entry| entry.0).sum::<usize>(), irq.0, irq.1);
-    for ((channel, _, _), (count, capture, step, bus)) in dma {
-        let point = step.map_or_else(|| format!("T{} initial boundary", capture + 1), |(hit, at)| format!("{} boundary after {}", hit.label(), pc(at)));
+        memory.dma.values().map(|entry| entry.0).sum::<usize>(), memory.irq_enter, memory.irq_return);
+    for ((channel, _, _), (count, event)) in memory.dma {
+        let DmaEvent { capture, after, bus, .. } = event;
+        let point = after.map_or_else(|| format!("T{} initial boundary", capture + 1), |(hit, at)| format!("{} boundary after {}", hit.label(), pc(at)));
         let bytes = u16::from(bus.bytes);
         println!("  DMA{channel} {}{} x{count}: first {} [{:#010x}] at {point} (external device transaction)",
             rw(bus_kind(&bus)), bytes * 8, Label(bus.address, bytes), bus.address);
     }
     println!("\nSlices seeded by correlated hardware observations (generic bus; may-dependence on seed success):");
     let mut graphs = BTreeMap::new();
-    rows(samples, ROWS, "  ", |((_, location, _), (bus, hit))| {
+    rows(memory.slices, ROWS, "  ", |((_, location, _, _), event)| {
+        let CpuEvent { bus, hit, .. } = event;
         let graph = graphs.entry(location.function).or_insert_with(|| SliceGraph::new(&module.functions[&location.function]));
         println!("  {} {} [{:#010x}] = {:#x}", hit.label(), Label(bus.address, u16::from(bus.bytes)), bus.address, bus.value);
         match graph {
@@ -490,7 +558,7 @@ fn report_memory(captures: &[Capture], program: &Program<'_>, module: &Module<'_
     });
 }
 
-pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
+pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>, dossier: bool) -> Result<(), String> {
     let mut paths = paths.into_iter().peekable();
     if paths.peek().is_none() {
         return Err(super::USAGE.into());
@@ -500,44 +568,83 @@ pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Resul
     let elf = real::parse_elf(&elf_bytes)?;
     let readonly = real::verified_rom(&elf, &rom)?;
     let digest = image_sha1(&rom);
-    let captures = paths.map(|path| Capture::load(path, &rom, digest, &readonly))
+    let mut captures = paths.map(|path| Capture::load(path, &rom, digest, &readonly))
         .collect::<Result<Vec<_>, _>>()?;
-    println!("=== Emerald hardware inspection — validated ROM SHA-1 {} ===", hex_digest(digest));
-    for (i, data) in captures.iter().enumerate() {
-        println!("T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified {}",
-            i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
-            data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay);
+    let digest = hex_digest(digest);
+    if !dossier {
+        println!("=== Emerald hardware inspection — validated ROM SHA-1 {digest} ===");
+        for (i, data) in captures.iter().enumerate() {
+            println!("T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified {}",
+                i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
+                data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay);
+        }
     }
     let addresses: BTreeSet<_> = captures.iter().flat_map(|data| &data.trace.steps)
         .flat_map(|step| std::iter::once(step.address).chain(step.indirect)).collect();
     let program = Program::for_hardware(&elf, &rom, &addresses)?;
-    let mut no_root = 0;
-    let roots: BTreeSet<_> = captures.iter().filter_map(|data| {
-        let root = data.trace.steps.first().and_then(|step| program.entry_containing(step.address));
-        no_root += usize::from(root.is_none());
-        root
-    }).collect();
-    println!("{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len());
-    let (observed, transfers) = observations(&captures, &program);
+    for data in &mut captures {
+        data.root = data.trace.steps.first().and_then(|step| program.entry_containing(step.address));
+    }
+    let roots: BTreeSet<_> = captures.iter().filter_map(|data| data.root).collect();
+    let observations = observations(&captures, &program.names, |addr| program.entry_containing(addr));
+    if !dossier {
+        let no_root = captures.iter().filter(|data| data.root.is_none()).count();
+        println!("{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len());
+        show_observation_hints(&observations, &program);
+    }
     let mut discovered = discover_with_observed(
         &roots.into_iter().collect::<Vec<_>>(), &AAPCS, &readonly, Limits::default(),
-        |address| program.decode(address), Some(&mut PathSatResolver::default()), &observed,
+        |address| program.decode(address), Some(&mut PathSatResolver::default()), &observations.targets,
     )?;
-    report_edges(&discovered, &program.names, &transfers);
-    // Edge sites above belong to their original windows/canonical discovery.
-    // Move the functions out before optimization; final L1 has its own site map.
-    let mut functions = std::mem::take(&mut discovered.functions);
-    let mut source = std::mem::take(&mut discovered.provenance);
+    if !dossier {
+        report_edges(&discovered, &program.names, &observations.transfers);
+    }
+    // Preserve the canonical artifact for dossier edge sites and saturation
+    // counts. The final L1 copy gets its own surviving-site map.
+    let mut functions = if dossier {
+        discovered.functions.clone()
+    } else {
+        std::mem::take(&mut discovered.functions)
+    };
     let mut provenance = BTreeMap::new();
     for (&address, body) in &mut functions {
-        let original = source.remove(&address).unwrap_or_default();
-        provenance.insert(address, optimize_with_fact_sources(body, &original)
+        provenance.insert(address, optimize_with_fact_sources(body, &discovered.provenance[&address])
             .map_err(|err| format!("optimize {}: {err}", named(&program.names, address)))?);
     }
-    let analysis = analyze_with_provenance(&functions, &AAPCS, &provenance)?;
+    let frame = if dossier { FrameContract::StrictFlatMemory } else { FrameContract::default() };
+    let analysis = analyze_with_options(&functions, &AAPCS, 100_000, &provenance, frame)?;
     let module = Module { names: &program.names, functions: &functions, provenance: &provenance, diagnostics: &discovered.diagnostics };
+    let memory = MemoryReport::collect(&captures, &module, |address| program.entry_containing(address).is_some());
+    if dossier {
+        use ir_analysis::dossier::{Image, Input, IrView, Supplements};
+        use super::dossier;
+
+        let out = &mut std::io::stdout().lock();
+        dossier::write(out, Target::Gba, Input {
+            module: "Emerald hardware",
+            abi_name: Target::Gba.abi_name(),
+            abi: &AAPCS,
+            image: Image {
+                origin: "pokeemerald.gba matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+                digest: Some(&digest),
+                mappings: &program.mappings(),
+                readonly: &readonly,
+            },
+            discovery: &discovered,
+            view: IrView::FactGuided,
+            functions: &functions,
+            provenance: &provenance,
+            analysis: &analysis,
+            memory: ir_passes::MemoryContract::Normal,
+            frame,
+            limits: Limits::default(),
+            supplements: Supplements { names: Some(&program.names), ..Default::default() },
+        })?;
+        return structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
+            .map_err(|error| error.to_string());
+    }
     show_constants(&module, &analysis);
-    report_memory(&captures, &program, &module);
+    report_memory(memory, &module);
     report::show_module("Emerald hardware, fact-guided L1", &AAPCS, module, &analysis, false)
 }
 
@@ -588,6 +695,129 @@ mod tests {
         let candidates = index.get_mut(&(step.address, AccessKind::Store, 2)).ok_or("missing candidate")?;
         candidates.insert(LocatedSite { function: step.address, ..location }, true);
         assert_eq!(correlate(&index, &step, &bus), Err("ambiguous memory sites or composite source bundle"));
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_thumb_dossier_attaches_edge_slice_and_dma_to_their_occurrences() -> Result<(), String> {
+        use arch_gba::trace::Cpu;
+        use ir_analysis::dossier::{Image, Input, IrView, Supplements};
+        use super::super::dossier::{self, rows};
+
+        // The thunk jumps into a separately mapped function:
+        // bx r4; ldrh r1,[r0]; strh r1,[r2]; bx lr.
+        let code = [0x20, 0x47, 0x01, 0x88, 0x11, 0x80, 0x70, 0x47];
+        let base = Address { context: THUMB, pc: ROM };
+        let entry = Address { pc: ROM + 2, ..base };
+        let digest = image_sha1(&code);
+        let keys = Bus { write: false, bytes: 2, address: 0x0400_0130, value: 0x03fe };
+        let write = Bus { write: true, address: 0x0400_0016, ..keys };
+        let dma = Bus { value: 0x20, ..write };
+        let mut initial = Cpu { cpsr: 0x3f, regs: [0; 16] };
+        initial.regs[0] = keys.address;
+        initial.regs[2] = write.address;
+        initial.regs[4] = ROM as u32 + 3;
+        initial.regs[14] = ROM as u32 + 9;
+        initial.regs[15] = ROM as u32;
+        let mut cpu = initial;
+        let mut steps = Vec::new();
+        for (i, (op, bus)) in [0x4720, 0x8801, 0x8011, 0x4770].into_iter()
+            .zip([None, Some(keys), Some(write), None]).enumerate()
+        {
+            let address = cpu.address();
+            if bus == Some(keys) {
+                cpu.regs[1] = keys.value;
+            }
+            cpu.regs[15] += 2;
+            let indirect = (i == 0 || i == 3).then(|| cpu.address());
+            assert!(check_opcode(&code, address, op)?);
+            steps.push(Step {
+                address, opcode: op, bus: bus.into_iter().collect(), state: cpu, indirect,
+                after: if i == 2 { vec![Boundary::Dma { channel: 3, event: dma }] } else { Vec::new() },
+            });
+        }
+        let trace = Trace {
+            version: "offline-thumb".into(), rom_sha1: digest, frame: 23, keys: 1, initial,
+            final_state: cpu, initial_ram: BTreeMap::new(), final_ram: BTreeMap::new(),
+            initial_events: Vec::new(), steps,
+        };
+        let replay = verify(&trace)?;
+        let captures = [Capture {
+            path: "offline-thumb.trace".into(), trace, rom_steps: 4, replay, root: Some(base),
+        }];
+        let names = BTreeMap::from([(base, "_call_via_r4".into()), (entry, "replayed_body".into())]);
+        let entry_containing = |address: Address| {
+            if address.context != THUMB || !address.pc.is_multiple_of(2) { return None; }
+            match address.pc.checked_sub(ROM) {
+                Some(0) => Some(base),
+                Some(2 | 4 | 6) => Some(entry),
+                _ => None,
+            }
+        };
+        let observations = observations(&captures, &names, entry_containing);
+        let limits = Limits::default();
+        let discovery = discover_with_observed(&[base], &AAPCS, &[], limits, |address| {
+            if entry_containing(address).is_none() {
+                return Ok(None);
+            }
+            Gba.lift(Window { address, bytes: &code[(address.pc - ROM) as usize..] }).map(Some)
+        }, None, &observations.targets)?;
+        let mut functions = discovery.functions.clone();
+        let mut provenance = BTreeMap::new();
+        for (&function, body) in &mut functions {
+            provenance.insert(function, optimize_with_fact_sources(body, &discovery.provenance[&function])?);
+        }
+        let frame = FrameContract::StrictFlatMemory;
+        let analysis = analyze_with_options(&functions, &AAPCS, 100_000, &provenance, frame)?;
+        assert!(analysis.constant_accesses.is_empty(), "capture addresses must not become static facts");
+        let module = Module { names: &names, functions: &functions, provenance: &provenance, diagnostics: &discovery.diagnostics };
+        let memory = MemoryReport::collect(&captures, &module, |addr| entry_containing(addr).is_some());
+        let digest = hex_digest(digest);
+        let generate = || -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            dossier::write(&mut out, Target::Gba, Input {
+                module: "replayed Thumb", abi_name: Target::Gba.abi_name(), abi: &AAPCS,
+                image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[] },
+                discovery: &discovery, view: IrView::FactGuided, functions: &functions, provenance: &provenance,
+                analysis: &analysis, memory: ir_passes::MemoryContract::Normal, frame, limits,
+                supplements: Supplements { names: Some(&names), ..Default::default() },
+            })?;
+            structured::write(&mut out, &captures, &digest, &discovery, &observations, &module, &memory)
+                .map_err(|error| error.to_string())?;
+            Ok(out)
+        };
+        let first = generate()?;
+        assert_eq!(first, generate()?);
+        let records = rows(&first);
+        let find = |kind: &str| records.iter().find(|r| r["kind"] == kind).expect("dossier row");
+        assert_eq!(find("header")["contracts"]["frame"], "strict_flat_memory");
+        let edge = find("edge");
+        assert_eq!(edge["transfer"], "observed_function_entry");
+        assert_eq!(edge["certainty"], "observed");
+        assert_eq!(edge["window_site"]["kind"], "term");
+        assert!(records.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "residual_indirect" && r["certainty"] == "unknown"));
+        let admitted = find("gba_observed_transfer");
+        let at = &admitted["witnesses"]["items"][0]["occurrence"];
+        assert_eq!(at, &serde_json::json!({"capture": 1, "frame": 23, "rom_sha1": digest, "step": 1}));
+        assert_eq!(admitted["source"], edge["source"]);
+        assert_eq!(admitted["target"], edge["target"]);
+        assert_eq!(admitted["asserts_call"], false);
+        assert!(records.iter().any(|r| r["kind"] == "gba_observed_transfer"
+            && r["admission"] == "observation_only" && r["source"]["pc"] == "0x8000006"));
+        let read = find("gba_cpu_bus");
+        assert_eq!(read["event"]["bus"]["label"], "KEYINPUT");
+        assert_eq!(read["cpu_memory_site"]["pcs"][0]["pc"], "0x8000002");
+        let slice = find("gba_hardware_slice");
+        assert_eq!(slice["direction"], "forward");
+        assert_eq!(slice["observed_seed_event"], read["event"]);
+        assert_eq!(slice["seed_location"], read["cpu_memory_site"]);
+        assert_eq!(slice["slice"]["seed"]["kind"], "read_result");
+        assert_eq!(slice["slice"]["memory_writes"]["items"][0]["pcs"][0]["pc"], "0x8000004");
+        let dma = find("gba_external_dma");
+        assert!(dma["cpu_memory_site"].is_null());
+        assert_eq!(dma["first"]["occurrence"]["step"], 3);
+        assert_eq!(dma["first"]["after_instruction_pc"]["pc"], "0x8000004");
+        assert_eq!(dma["first"]["bus"]["physical_address"], "0x4000016");
         Ok(())
     }
 }

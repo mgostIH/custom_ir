@@ -1,0 +1,91 @@
+//! Optional SAT evidence for the neutral, read-only analysis dossier. Rendering a
+//! saved dossier does not run this sampler. No ABI-private memory is assumed here.
+use ir_analysis::{Analysis, dossier::{SatSample, SatStatus}, stride::IndexKind};
+use ir_core::{ast::{BlockId, Function, Operand, Term}, provenance::{Address, Site}};
+use ir_passes::ReadOnlyImage;
+use crate::{path::Limits, symabs::{self, Status}};
+
+/// Up to three non-singleton scalar observations per function: value indices at
+/// strided accesses first, then branch/return/indirect operands in block order.
+/// Skip Top-only wide values. Record limits and lack of progress as such; this is
+/// a reproducible sample, not a claim that the rest of the IR cannot be tightened.
+pub fn sample_facts(
+    function: Address, body: &Function, analysis: &Analysis, image: &ReadOnlyImage<'_>,
+) -> Result<Vec<SatSample>, String> {
+    const SAMPLE: usize = 3;
+    let limits = Limits { max_blocks: 24, max_ops: 128, max_gates: 8192, max_calls: 32,
+        max_conflicts: 500, max_table_cells: 32 };
+    let facts = analysis.ranges.get(&function).ok_or("missing function value analysis")?;
+    let mut samples = Vec::new();
+    let mut consider = |at, arg: &Operand| -> Result<bool, String> {
+        if samples.len() == SAMPLE { return Ok(false); }
+        if matches!(arg, Operand::Value(_)) && let Some(base) = facts.operand(at, arg)
+            && base.unsigned().is_some_and(|(lo, hi)| lo != hi)
+            && !samples.iter().any(|s: &SatSample| s.block == at && s.operand == *arg)
+        {
+            let report = symabs::tighten(body, facts, at, arg, image, None, limits)?;
+            samples.push(SatSample {
+                function, block: at, operand: arg.clone(), baseline: Some(base), outer: report.outer,
+                status: match report.status {
+                    Status::Unreachable => SatStatus::Unreachable,
+                    Status::NotProjected => SatStatus::NotProjected,
+                    Status::Partial => SatStatus::Partial,
+                    Status::Complete => SatStatus::Complete,
+                },
+                calls: report.calls, projection_exact: report.projection_exact, witnesses: report.witnesses,
+            });
+        }
+        Ok(samples.len() < SAMPLE)
+    };
+    let start = (function, Site::Inst(BlockId(0), 0));
+    for (&(entry, site), access) in analysis.strided.range(start..) {
+        if entry != function { break; }
+        if access.index_kind == IndexKind::Value && let Site::Inst(b, _) = site
+            && !consider(b, &Operand::Value(access.index))? { return Ok(samples); }
+    }
+    'blocks: for (n, block) in body.blocks.iter().enumerate() {
+        let b = BlockId(n as u32);
+        let args = match &block.term {
+            Term::BranchIf { cond, .. } => std::slice::from_ref(cond),
+            Term::IndirectJump { target, .. } => std::slice::from_ref(target),
+            Term::Return(args) => args,
+            Term::Jump(_) | Term::TrapExit(_) | Term::Call { .. } => continue,
+        };
+        for arg in args {
+            if !consider(b, arg)? { break 'blocks; }
+        }
+    }
+    Ok(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arch_common::{Abi, PointerDisplacement};
+    use ir_core::{ast::{ContextId, RegId, Width}, text::parse};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn sampled_correlated_return_has_proved_outer_and_concrete_inner() -> Result<(), String> {
+        let f = parse("fn @correlation(%x: bv8, %y: bv8) -> bv8 {
+            entry:
+              %mix: bv8 = xor %x, %y
+              %x2: bv8 = xor %mix, %y
+              %out: bv8 = xor %x2, %x
+              ret %out
+        }")?;
+        let pc = Address { context: ContextId(0), pc: 0x1000 };
+        let functions = BTreeMap::from([(pc, f)]);
+        let abi = Abi { stack_pointer: RegId(13), stack_alignment: 4, call_return_stack_adjust: 0,
+            call_stack_home: 0, pointer_width: Width::B32, pointer_displacement: PointerDisplacement::Native,
+            args: &[], results: &[], callee_saved: &[] };
+        let a = ir_analysis::analyze(&functions, &abi)?;
+        let s = sample_facts(pc, &functions[&pc], &a, &ReadOnlyImage::new(&[])?)?;
+        let [row] = s.as_slice() else { panic!("expected one correlated return sample") };
+        assert_eq!(row.baseline.and_then(|v| v.unsigned()), Some((0, 255)));
+        assert_eq!(row.outer.and_then(|v| v.unsigned()), Some((0, 0)));
+        assert_eq!(row.witnesses, [0]);
+        assert!(row.projection_exact);
+        Ok(())
+    }
+}

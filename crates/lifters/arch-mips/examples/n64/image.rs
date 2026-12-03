@@ -4,7 +4,7 @@ use ir_core::provenance::Address;
 use std::{fmt, ops::Range};
 
 const HEADER_LEN: usize = 0x40;
-const BOOT_START: usize = 0x1000;
+pub const BOOT_START: usize = 0x1000;
 const BOOT_LIMIT: usize = BOOT_START + 0x10_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,13 +14,19 @@ pub enum ByteOrder {
     N64,
 }
 
-impl fmt::Display for ByteOrder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl ByteOrder {
+    pub const fn name(self) -> &'static str {
+        match self {
             Self::Z64 => "z64",
             Self::V64 => "v64",
             Self::N64 => "n64",
-        })
+        }
+    }
+}
+
+impl fmt::Display for ByteOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 

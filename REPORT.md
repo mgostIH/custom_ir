@@ -16,6 +16,101 @@ The executable pipeline is L0 lift/replay → L1 canonicalization and equality s
 
 Later fixes address post-commit review findings; the hashes above identify the feature introductions, not isolated versions to use instead of HEAD.
 
+## Witness-grounded simplification, discovery and hardware replay
+
+**Keep the evidence classes separate.** A mask exported at an SSA definition holds for every execution of that definition. An inequality at a successor is local to that path. An O32 stack recovery is conditional on the declared ABI. A transfer seen 100 times in mGBA is still only an observation; it cannot close a residual jump.
+
+### Static deductions
+
+The guarded registry has **94 rewrites**. Ten consume facts for zero shift/rotate counts, AND/OR masks and narrowing/extension round trips. The engine imports actual known-zero/known-one masks; disjoint and out-of-width mask checks are distinct from the caller's obligation that the bits are true. `ValueAnalysis` supplies only definition-block masks, not guesses about pointers or SP alignment. A `bv1` AND used as a branch condition is not an ordering comparison: treating it as one used to discard a reachable arm.
+
+| Linked function | Canonical L1 ops | Unconditional egglog + cleanup | Definition-fact egglog + cleanup |
+|---|---:|---:|---:|
+| GetSaveValidStatus | 379 | 366 | 366 |
+| CalculateChecksum | 47 | 42 | 42 |
+| GetCameraCoords | 29 | 29 | 29 |
+| mask-mips | 12 | 11 | 11 |
+| O32 switch fixture, entry | 184 | 182 | 171 |
+
+These are instructions, not terminators or speedups. The three Emerald functions had **no incremental reduction** from masks under these assumptions. Two separately lifted ARM and Thumb aligned-load cases did lose their ARM7 rotate; the unaligned bus behavior was not changed. The O32 fixture no longer attributes a `−2147479040` field to the scaled selector. The literal is the table base; the selector is not a struct pointer. Genuine negative fields and the three-entry, stride-4 ROM table survive.
+
+Lean 4.35.0 checked all guarded identities and generic mask transfers (including carry propagation), interval/guard restrictions and descending meets. The axiom audit rejects `sorryAx` and non-foundational axioms. The reduction lemmas assume matching extrema; this is **not** a kernel verification of Rust's endpoint search, CFG worklist, egglog engine or extraction. `tools/verify_rules.py` independently checks the executable registry and rejects counterexample and vacuity controls.
+
+The relational analysis tracks ordered/equality facts, intersects at joins and forgets relations on widening or exhausted work. A unit increment transports a strict bound to a non-strict bound only in an ordering in which wrap was ruled out. A displayed bound is at the access, **not an array length**. The Emerald validator still has nine scoped stack webs, and its sector ID can still be `0xff0000ff` on an odd halfword load. The guard on the separate loop counter is not evidence that the ID is below 14.
+
+`ir-sat` consumes the scalar and relational facts, not vice versa. Acyclic entry-to-site projections include predecessor guards, parallel phi bindings and checked immutable table cells. Mutable memory is not implicitly a table; private spill forwarding requires the explicit plain-stack contract. SAT models contribute concrete witnesses only for exact projections under the stated contract. An interrupted query retains its sound outer bound; it is **never** UNSAT. The indirect resolver blocks context and PC together and requires a final UNSAT query before publishing a complete result. On the two three-function Emerald static clusters, returns remained unresolved (four save diagnostics including the external flash routine; three camera/field diagnostics).
+
+For SM64's normalized image `9bef1128717f958171a4afac3ed78ee2bb4e86ce`, the 16-function cap reached 16 functions, 31 top-level shapes, 12 global clusters and 33 diagnostics. With a cap of 32: 25 functions, 85 shapes, 12 clusters and 29 diagnostics. Function `0xffffffff80328730` had three local FPR/FCSR accesses and **zero** floating arithmetic ops. The boot mapping supplies instruction bytes, not a proof of immutable RDRAM or coverage of DMA overlays. O32 effect expressions distinguish wrapping word addition before sign extension from 64-bit addition afterward.
+
+### Live GBA evidence
+
+Standalone C linkage only, using the existing `libmgba.so` (`0.11-9210-134f58970`) and the flags of its actual CMake target. **No mGBA patch**. Capture opened the ROM read-only, with no user save. The Rust importer requires neither the emulator nor the ROM. It checks ordered physical data transactions, instruction states, external DMA/IRQ boundaries and independent final memory snapshots. The claim is parity with this emulator on the captured windows, not a cycle proof against physical silicon.
+
+On Emerald SHA-1 `f3ae088181bf583e55daf962a92bb46f4f1d07b7`, A was pressed on frame numbers `1 mod 30`, released otherwise. The twelve-window hybrid run checked 162 instructions, 81 CPU bus actions, 1,076 DMA actions, two IRQ entries and 53 audited inline RAM hits. Sampled execution reached `Task_NewGameBirchSpeech_Init` at `0x080307b0`, frame 502. L0, canonical PreciseFaults, guarded egglog L1 and the instrumented native run agreed on ordered accesses and exit/CPU/RAM. A **separate, uninstrumented** fast JIT agreed on exit/CPU/RAM and ordered cold fallbacks; its inline accesses do not emit host callbacks.
+
+| Observed hardware action | Guest instruction | Grounded slice (generic-bus may-dependence) |
+|---|---|---|
+| KEYINPUT, read16 `0x03fe` on menu frame 421 | `ReadKeys`, `0x080005e8` | Forward, 97 sites |
+| BG1VOFS, write16 `0` | `CopyBufferedValueToGpuReg`, `0x08001074` | Backward, 18 sites |
+| DMA3SAD, write32 `0x02037b14` | `TransferPlttBuffer`, `0x080a19dc` | Backward, 21 sites |
+| SOUNDCNT_H, write16 `0xa90e` | `SoundInit`, `0x082e0520` | Backward, 37 sites |
+
+The DMA3 register writes are CPU instructions; the 512 subsequent palette writes are **external DMA**, not 512 invented `WriteMem` sites. Eleven of eleven selected CPU hardware events correlated to a unique surviving memory site. The same `_call_via_r0` transferred to title `0x080aab2c` and menu `0x0802f6b0`; `_call_via_r1` transferred to `Task_HandleMainMenuInput` at `0x0803024c`. These are three independently witnessed function entries, not proved calls or an exhaustive dispatch table. The return into the interior of `RunTasks` (`0x080a9172 → 0x080a9112`) stayed observation-only.
+
+**Live concolic control.** Only the low ten bits of one ordered KEYINPUT reply were symbolic. At Thumb BEQ `0x08000604`, active-low `0x03fe` (A) fell through to `0x08000606`. SAT produced active-high `override-keys=000` (release all; KEYINPUT `0x03ff`), predicting `0x08000630`. An independent boot, identical frame schedule, trigger, starting CPU and RAM, but with that exact keypad override, took `0x08000630` in mGBA. Both captures passed strict replay. This flips the sampled `ReadKeys` branch; it is not a proof about all menu states.
+
+Capture rejects unobservable BIOS HLE operations (e.g. SWI CpuSet), unsupported EEPROM/latch cases and unsupported memory semantics rather than filling gaps. The BIOS `SUBS pc,lr,#4` at `0x00000198` was observable as a synchronous IRQ return; replay of that privileged opcode is outside the present lifter. There is no claim of an OAM CPU-store slice through HLE CpuSet.
+
+### Reading the dossier
+
+`--dossier` emits newline-delimited JSON (`custom-ir.dossier.v1`), with a new header for each address space/module. The header carries the image, decode limits, ABI, memory/frame contracts and analyzed IR layer. Window sites, canonical discovery sites and optimized witness sites are not interchangeable. Fields can have an IR witness but no guest PC. Structural shapes are not alias identities. Rows with bounded displays report omissions; `not_projected`, `partial`, and `complete` SAT samples are different results.
+
+The eight hardware inputs in the command below produced **13 functions, 31 edges, 35 shapes and 37 diagnostics**. Of 29 scalar samples, 13 completed, two used their query budget and 14 were not projected. None tightened the pre-existing scalar bounds in that sample. The offline correlated-return test does tighten `bv8 [0,255]` to `[0,0]` with witness `0`. No caller needs a solver to read the generated records.
+
+Selected JSON projections from the hardware and O32 fixture dossiers, respectively:
+
+```jsonl
+{"source":{"context":1,"pc":"0x82e70d4"},"target":{"context":1,"pc":"0x803024c"},"transfer":"observed_function_entry","certainty":"observed","residual_exhaustive":null}
+{"kind":"stack_web","function":{"context":0,"pc":"0xffffffff80001000"},"web_id":1,"offset":-16,"width_bits":32,"live_blocks":[10,12,13,14,15,17],"write":{"pcs":[{"context":0,"pc":"0xffffffff80001020"}],"site":{"block":10,"inst":2,"kind":"inst"}}}
+```
+
+In the O32 dossier, the other web at the same offset has its store at `0xffffffff80001010`. `Shape#1` has read-only fields at `+0:bv32`, `+4:bv16`, `+6:bv8` and a write-only `+8:bv32`. The switch dispatch is reported as an immutable-ROM/interval projection, not as SAT or trace evidence. In the 32-cap SM64 dossier the boot entry has 98 canonical and unconditional ops versus 86 guided ops.
+
+**Verification from `aaf27191a8`.** The six offline workspace runs passed **487, 506, 535, 553, 564 and 583** tests, respectively (seven opt-in tests ignored in each). `cargo clippy --locked --all-targets -- -D warnings` passed at every stage. All three opt-in Lean kernel tests passed; the independent Z3 oracle accepted 94 rules and rejected the negative controls. The final fact-guided GBA sweep matched **10,240 randomized sequences and 29 real fixture runs** (seed `0xa7d1`); MIPS64 big-endian matched **167** (seed `0x5eed4300`). The native oracle matched 12 loops and four unmapped-read controls across ARM, Thumb, x86 and MIPS; both AOT C invocations passed. The Thumb and O32 fixture CLI dossiers compared byte-for-byte equal across separate executions. The only Rust `allow(unsafe_code)` remains the existing Cranelift invocation boundary.
+
+### Reproduce the measurements
+
+```sh
+export CARGO_NET_OFFLINE=true
+cargo test --locked --workspace
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -p ir-lean -- --ignored
+uv run tools/verify_rules.py
+uv run tools/diff_gba.py --egglog --require-real-fixtures
+uv run tools/diff_mips.py
+uv run tools/diff_native.py --aot
+cargo test --locked -p ir-analysis --test compiled mask_mips -- --nocapture
+
+# Independent boots and strict replay. Use a fresh directory; nothing is overwritten.
+traces=$(mktemp -d)
+uv run tools/diff_mgba.py --real --output-dir "$traces"
+cargo run --release --locked -p emerald-save --example solve_mgba -- \
+  "$traces/menu-keys.trace" "$traces/menu-keys-counterfactual.trace"
+
+# Compact machine-readable dossiers; no guest bytes distributed.
+cargo run --release --locked -p emerald-save --example inspect_module -- --dossier --fixture thumb
+cargo run --release --locked -p emerald-save --example inspect_module -- --dossier --real
+cargo run --release --locked -p emerald-save --example inspect_module -- --dossier --hardware \
+  ../Github/pokeemerald "$traces"/{sound-init,title-keys,title-callback,title-ppu,palette-dma,menu-keys,menu-callback,menu-task}.trace
+cargo run --release --locked -p arch-mips --example inspect_n64 -- --dossier --fixture
+for n in 16 32; do
+  cargo run --release --locked -p arch-mips --example inspect_n64 -- \
+    --dossier --rom '/home/dennis/Desktop/Super Mario 64 (USA).n64' --max-functions "$n"
+done
+```
+
+For a different capture, `python3 tools/capture_mgba.py --help` describes the ROM, CMake build directory, frame/PC/step bounds, key ranges and at-trigger override. Only capture needs `libmgba`; capture and the opt-in AOT C harness need a host C compiler. The offline workspace uses Cargo's cached Rust dependencies and the supplied `../sat_solver` source, but no guest compiler, ROM, dynamic emulator library, Python, Unicorn, Lean or Z3.
+
 ## Handoff: choosing the right boundary
 
 - **Memory.** `canonicalize` and `optimize` use `MemoryContract::Normal`: the address, width, value and order of each ordinary memory access are observable, but CPU registers are not inspected or replaced by RAM. Choose `canonicalize_with_contract` / `optimize_with_contract` with `PreciseFaults` when a fault handler inspects the register bank. It commits dirty registers before each access without discarding still-valid reads. Devices, explicit traps, barriers, and calls remain observation/clobber boundaries under both contracts. Use `ir_core::smt::equivalence_with_contract` with the same contract; a proof under Normal is not a precise-fault proof.
@@ -178,7 +273,7 @@ Workspace tests at the five milestones: **318, 343, 354, 386, 392 passed**; five
 
 **Reading the results.** Type demands propagate toward inputs and productions toward outputs. A plain zero-extension is weak evidence, not proof of unsigned use. Each claim retains up to four original sites. Guest addresses come from mapped sites only; promoted register writes and rewritten arithmetic can legitimately have only an IR location. Slices report may-dependence on a *successful occurrence* of the selected operation, not trace-equivalence or termination.
 
-The bounded value analysis handles bitvectors through 64 bits; wider values are unknown. Array bounds describe the index at a load, **not** an array declaration or a proven number of iterations. The optional SAT resolver lives in the showcase crate, not `ir-analysis`. It enumerates joint context/PC possibilities in a bounded exit-block expression; missing path facts can add possibilities. Oversized projections stay unresolved.
+The bounded value analysis handles bitvectors through 64 bits; wider values are unknown. Array bounds describe the index at a load, **not** an array declaration or a proven number of iterations. The original exit-block-only SAT resolver used for these historical measurements has been replaced by the path-sensitive resolver in `ir-sat`; `ir-analysis` itself has no SAT dependency.
 
 ### ABI-private frames, narrowing and interior views
 
@@ -247,7 +342,7 @@ Global observations: 12 clusters, 0 pointer cells
 Discovery diagnostics: 33 (returns remain indirect)
 ```
 
-The real run hit the 16-function bound. It reported unsupported instructions, indirect returns and unknown callee effects. Its 31 top-level shapes are observations, not identified game structs. Even the small fixture has a spurious-looking large negative shape offset from absolute table-address arithmetic; the independently grounded global observation is a three-word table. The ROM driver does not assume runtime RDRAM is immutable or discover DMA-loaded overlays, compressed segments, RSP code or OS exception handlers. O32 private-stack results are conditional on the ABI isolation contract, not evidence that every external function was analyzed.
+The real run hit the 16-function bound. It reported unsupported instructions, indirect returns and unknown callee effects. Its 31 top-level shapes are observations, not identified game structs. At `aaf27191a8` the fixture also projected an absolute table address as a negative field on the index; `5779774a46` removed that projection without discarding the three-word table or legitimate negative displacements. The ROM driver does not assume runtime RDRAM is immutable or discover DMA-loaded overlays, compressed segments, RSP code or OS exception handlers. O32 private-stack results are conditional on the ABI isolation contract, not evidence that every external function was analyzed.
 
 Workspace verification after each of these four commits: **411, 442, 463, 475** tests passed, respectively, and Clippy passed with warnings denied. The optional MIPS Z3 control ran separately; the ordinary workspace tests require neither Z3 nor Unicorn, an assembler, nor a ROM.
 

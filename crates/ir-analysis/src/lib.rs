@@ -11,6 +11,7 @@ use ir_core::{
 };
 use std::collections::BTreeMap;
 pub mod discover;
+pub mod dossier;
 pub mod effects;
 mod extract;
 pub mod frame;

@@ -18,6 +18,7 @@ object = { version = "0.41", default-features = false, features = ["elf", "read_
 [dev-dependencies]
 arch-mips = { path = "../lifters/arch-mips" }
 arch-x86 = { path = "../lifters/arch-x86" }
+serde_json = "1.0"
 
 [lints]
 workspace = true

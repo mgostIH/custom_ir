@@ -1,3 +1,5 @@
+#[path = "../examples/n64/dossier.rs"]
+mod dossier;
 #[path = "../examples/n64/fixture.rs"]
 mod fixture;
 
@@ -8,6 +10,7 @@ use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};
 use ir_analysis::{
     AccessKind, Analysis, Field, Tag, analyze_with_provenance,
     discover::{DiagnosticKind, Discovery, Limits, discover},
+    dossier::ImageMapping,
     effects::{MemoryRegion, RegionBase, Stride, summarize},
     frame::{SlotKind, SlotLifetime},
     globals::{StrideKey, aggregate},
@@ -21,6 +24,7 @@ use ir_core::{
     verify::verify,
 };
 use ir_passes::ReadOnlyImage;
+use serde_json::{Value, json};
 
 const JAL: Address = at(0x14);
 const DISPATCH: Address = at(0x6c);
@@ -456,4 +460,190 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
     );
     assert!(graph.backward(Seed::Site(read))?.sites.contains(&write));
     Ok(())
+}
+
+#[test]
+fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<(), String> {
+    let bytes = image();
+    let ro = [(CODE, bytes.as_slice())];
+    let mappings = [ImageMapping {
+        guest: ENTRY,
+        file_offset: 0,
+        len: bytes.len() as u64,
+    }];
+    let hash = dossier::sha1_hex(arch_common::image_sha1(&bytes));
+    let emit = || {
+        let (discovery, _) = inspect(&bytes, &ro)?;
+        let analysis = analyze_with_provenance(&discovery.functions, &O32, &discovery.provenance)?;
+        let mut output = Vec::new();
+        dossier::write(
+            &mut output,
+            &discovery,
+            &analysis,
+            ENTRY,
+            Limits::default(),
+            dossier::Source {
+                image: dossier::fixture_image(&mappings, &ro, &hash),
+                rom_order: None,
+            },
+        )?;
+        String::from_utf8(output)
+            .map(|output| (output, discovery))
+            .map_err(|error| error.to_string())
+    };
+    let (output, discovery) = emit()?;
+    assert_eq!(output, emit()?.0);
+    let rows = output
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    assert!(rows.iter().all(Value::is_object));
+    assert_eq!(rows[0]["format"], "custom-ir.dossier.v1");
+    let kind = |name| rows.iter().filter(move |r| r["kind"] == name);
+    let pc = |addr: Address| json!({"context": addr.context.0, "pc": format!("{:#x}", addr.pc)});
+    let header = &rows[0];
+    assert_eq!(header["kind"], "header");
+    assert_eq!(header["abi"]["name"], "vr4300_o32");
+    assert_eq!(header["image"]["digest"], hash);
+    assert_eq!(header["image"]["mappings"][0]["guest_start"], pc(ENTRY));
+    assert_eq!(header["image"]["mappings"][0]["file_offset"], "0x0");
+    assert_eq!(
+        header["image"]["readonly_ranges"][0]["end_exclusive"],
+        format!("{:#x}", TABLE + 12)
+    );
+    assert_eq!(header["limits"]["functions"], Limits::default().max_functions);
+    let source = kind("n64_boot").next().expect("boot contract");
+    assert_eq!(source["root"], pc(ENTRY));
+    assert_eq!(source["readonly_contract"], "linked_image_only");
+
+    let function = kind("function")
+        .find(|r| r["function"] == pc(ENTRY))
+        .expect("canonical root L1 statistics");
+    let counts = &function["l1_ops"];
+    let canonical = discovery.functions[&ENTRY]
+        .blocks
+        .iter()
+        .map(|b| b.insts.len())
+        .sum::<usize>();
+    assert_eq!(counts["canonical"], canonical);
+    assert!(counts["unconditional"].is_u64() && counts["guided"].is_u64());
+    assert_eq!(source["sat_selection"]["omitted_functions"], 1);
+    assert_eq!(source["sat_selection"]["samples"], kind("sat_sample").count());
+    assert!(kind("sat_sample").any(|r| {
+        r["function"] == pc(ENTRY)
+            && r["projection_exact"] == true
+            && r["status"] == "complete"
+            && r["queries"].as_u64().is_some_and(|count| count > 0)
+            && r["witnesses"].as_array().is_some_and(|witnesses| !witnesses.is_empty())
+    }));
+
+    assert!(kind("edge").any(|r| {
+        r["source"] == pc(JAL)
+            && r["target"] == pc(HELPER)
+            && r["transfer"] == "call"
+            && r["certainty"] == "static_target"
+    }));
+    for case in CASES {
+        assert!(kind("edge").any(|r| {
+            r["source"] == pc(DISPATCH)
+                && r["target"] == pc(case)
+                && r["transfer"] == "local_indirect_jump"
+                && r["scope"] == "resolver_round_residual"
+                && r["evidence"] == "rom_static"
+                && r["witness"].is_null()
+        }));
+    }
+    for ret in [at(0x9c), at(0x110)] {
+        assert!(kind("diagnostic").any(|r| {
+            r["source"] == pc(ret) && r["code"] == "residual_indirect" && r["certainty"] == "unknown"
+        }));
+    }
+
+    let spills = kind("stack_web")
+        .filter(|r| r["function"] == pc(ENTRY) && r["offset"] == -16)
+        .collect::<Vec<_>>();
+    assert_eq!(spills.len(), 2);
+    assert_ne!(spills[0]["web_id"], spills[1]["web_id"]);
+    let word = Access {
+        width: Width::B32,
+        endian: Endian::Big,
+        align: 4,
+    };
+    let inst = |site| {
+        let Site::Inst(block, inst) = site else {
+            panic!("expected instruction site");
+        };
+        json!({ "kind": "inst", "block": block.0, "inst": inst })
+    };
+    for (read, write) in [(at(0x1c), at(0x10)), (at(0x4c), at(0x20))] {
+        let read_site = inst(mem_site(&discovery, ENTRY, read, Op::ReadMem(word)));
+        let write_site = inst(mem_site(&discovery, ENTRY, write, Op::WriteMem(word)));
+        assert!(spills.iter().any(|r| {
+            r["reads"][0]["site"] == read_site
+                && r["reads"][0]["pcs"] == json!([pc(read)])
+                && r["writes"][0]["site"] == write_site
+                && r["writes"][0]["pcs"] == json!([pc(write)])
+                && r["live_blocks"].as_array().is_some_and(|blocks| !blocks.is_empty())
+        }));
+    }
+
+    let focus = kind("focus_slice").next().expect("generic bus backward slice");
+    assert_eq!(focus["direction"], "backward");
+    assert_eq!(focus["policy"], "generic_shared_bus");
+    assert_eq!(focus["status"], "may_dependence");
+    let array_read = inst(mem_site(&discovery, ENTRY, at(0x3c), Op::ReadMem(word)));
+    assert_eq!(focus["seed"]["site"], array_read);
+    assert_eq!(focus["seed"]["pcs"], json!([pc(at(0x3c))]));
+    assert!(focus["dependence"]["sites"].as_array().is_some_and(|sites| {
+        sites.iter().any(|site| site["witness_site"] == focus["seed"] && site["memory_read"] == true)
+    }));
+
+    let fields = kind("shape")
+        .flat_map(|shape| items(&shape["field_groups"]))
+        .flat_map(|group| {
+            if group["kind"] == "overlap" {
+                items(&group["fields"])
+            } else {
+                std::slice::from_ref(&group["field"])
+            }
+        })
+        .collect::<Vec<_>>();
+    let half = Access {
+        width: Width::B16,
+        endian: Endian::Big,
+        align: 2,
+    };
+    let half_site = inst(mem_site(&discovery, HELPER, at(0x104), Op::ReadMem(half)));
+    assert!(fields.iter().any(|f| {
+        f["offset_bytes"] == 4 && f["width_bits"] == 16 && field_witnesses(f).any(|w| {
+            w["function"] == pc(HELPER) && w["pc"] == pc(at(0x104)) && w["site"] == half_site
+        })
+    }));
+    assert!(
+        fields.iter().all(|f| {
+            f["offset_bytes"] == 0 || field_witnesses(f).all(|w| w["pc"] != pc(at(0x68)))
+        }),
+        "switch table guest address must not be a fixed field offset"
+    );
+    let table = kind("strided_region")
+        .find(|r| r["constant_base"] == format!("{TABLE:#x}"))
+        .expect("strided switch table");
+    assert_eq!(table["stride_bytes"], 4);
+    assert!(items(&table["accesses"]).iter().any(|access| {
+        access["field_offset_bytes"] == 0
+            && access["location"]["pcs"] == json!([pc(at(0x68))])
+    }));
+    Ok(())
+}
+
+fn field_witnesses(field: &Value) -> impl Iterator<Item = &Value> {
+    ["reads", "writes"]
+        .into_iter()
+        .flat_map(move |direction| items(&field[direction]))
+        .flat_map(|payload| items(&payload["witnesses"]))
+}
+
+fn items(value: &Value) -> &[Value] {
+    value["items"].as_array().expect("counted dossier records")
 }

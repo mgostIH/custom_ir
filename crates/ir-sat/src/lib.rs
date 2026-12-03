@@ -2,6 +2,7 @@
 mod aig;
 mod blast;
 pub mod concolic;
+pub mod dossier;
 pub mod equiv;
 pub mod path;
 pub mod resolve;

@@ -5,8 +5,9 @@ use std::{
     path::Path,
 };
 
-use arch_common::{Lifted, Lifter, Window};
+use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use ir_analysis::dossier::{FORMAT, Image, ImageMapping, write_row};
 use ir_core::{ast::ContextId, provenance::Address};
 use object::{
     Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionFlags,
@@ -14,6 +15,8 @@ use object::{
     elf::{SHF_ALLOC, STT_FUNC, STT_NOTYPE},
     read::elf::ElfFile32,
 };
+
+use super::target::{Target, hex_digest};
 
 pub(super) const ROM: u64 = 0x0800_0000;
 pub(super) const ROM_END: u64 = 0x0a00_0000;
@@ -64,12 +67,18 @@ pub(super) fn parse_elf(bytes: &[u8]) -> Result<Elf<'_>, String> {
     Ok(elf)
 }
 
-pub(super) fn run(dir: &Path) -> Result<(), String> {
+pub(super) fn run(dir: &Path, dossier: bool) -> Result<(), String> {
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
-        println!(
-            "SKIP: missing pokeemerald.elf or pokeemerald.gba in {}",
-            dir.display()
-        );
+        let message = format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display());
+        if dossier {
+            write_row(&mut std::io::stdout().lock(), &serde_json::json!({
+                "format": FORMAT,
+                "kind": "input_unavailable",
+                "message": message,
+            })).map_err(|error| error.to_string())?;
+        } else {
+            println!("SKIP: {message}");
+        }
         return Ok(());
     };
     let elf = parse_elf(&elf_bytes)?;
@@ -84,8 +93,9 @@ pub(super) fn run(dir: &Path) -> Result<(), String> {
         &[SAVE_EXTERNAL],
     )?;
     let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
-    save.inspect("Emerald save", &readonly)?;
-    field.inspect("Emerald camera/field", &readonly)
+    let digest = dossier.then(|| hex_digest(image_sha1(&rom)));
+    save.inspect("Emerald save", &readonly, digest.as_deref())?;
+    field.inspect("Emerald camera/field", &readonly, digest.as_deref())
 }
 
 fn allocated(flags: SectionFlags) -> bool {
@@ -419,8 +429,23 @@ impl<'a> Program<'a> {
         .map(Some)
     }
 
-    fn inspect(&self, label: &str, readonly: &[(u64, &[u8])]) -> Result<(), String> {
-        super::inspect(label, &AAPCS, &self.names, &self.roots, readonly, |addr| {
+    pub(super) fn mappings(&self) -> Vec<ImageMapping> {
+        self.code.iter().map(|range| ImageMapping {
+            guest: range.start,
+            file_offset: range.start.pc - ROM,
+            len: range.bytes.len() as u64,
+        }).collect()
+    }
+
+    fn inspect(&self, label: &str, readonly: &[(u64, &[u8])], digest: Option<&str>) -> Result<(), String> {
+        let mappings = digest.map(|_| self.mappings());
+        let dossier = mappings.as_deref().map(|mappings| (Target::Gba, Image {
+            origin: "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+            digest,
+            mappings,
+            readonly,
+        }));
+        super::inspect(label, &AAPCS, &self.names, &self.roots, readonly, dossier, |addr| {
             self.decode(addr)
         })
     }

@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
-use arch_common::{Abi, Lifter, Window};
+use arch_common::{Abi, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::ContextId, provenance::Address};
+use ir_analysis::dossier::{Image, ImageMapping};
+
+use super::target::{Target, hex_digest};
 
 macro_rules! corpus {
     ($mode:literal) => {
@@ -22,16 +25,16 @@ macro_rules! corpus {
     };
 }
 
-pub(super) fn run(mode: Option<&str>) -> Result<(), String> {
+pub(super) fn run(mode: Option<&str>, dossier: bool) -> Result<(), String> {
     match mode {
         None => {
             for mode in ["arm", "thumb", "x86"] {
-                run(Some(mode))?;
+                run(Some(mode), dossier)?;
             }
             Ok(())
         }
-        Some("arm") => run_one("arm", ARM, &AAPCS, 4, Gba, corpus!("arm")),
-        Some("thumb") => run_one("thumb", THUMB, &AAPCS, 2, Gba, corpus!("thumb")),
+        Some("arm") => run_one("arm", ARM, &AAPCS, 4, Gba, corpus!("arm"), dossier),
+        Some("thumb") => run_one("thumb", THUMB, &AAPCS, 2, Gba, corpus!("thumb"), dossier),
         // In this fixture, valid input objects and the stack occupy canonical
         // ranges, and calls/returns and the immutable jump table target canonical code.
         Some("x86") => run_one(
@@ -41,6 +44,7 @@ pub(super) fn run(mode: Option<&str>) -> Result<(), String> {
             1,
             assume_canonical_memory_and_control_targets(),
             corpus!("x86"),
+            dossier,
         ),
         Some(mode) => Err(format!(
             "unknown fixture architecture {mode:?}; expected arm, thumb or x86"
@@ -55,6 +59,7 @@ fn run_one(
     instruction_alignment: u64,
     lifter: impl Lifter,
     (hex, manifest): (&str, &str),
+    dossier: bool,
 ) -> Result<(), String> {
     let image = hex
         .split_ascii_whitespace()
@@ -102,12 +107,29 @@ fn run_one(
     if roots.is_empty() {
         return Err(format!("missing {mode} fixture root"));
     }
+    let target = if mode == "x86" { Target::X86 } else { Target::Gba };
+    let digest = dossier.then(|| hex_digest(image_sha1(&image)));
+    let mappings = if dossier {
+        code.iter().chain(&readonly).map(|&(pc, bytes)| ImageMapping {
+            guest: Address { context, pc },
+            file_offset: pc - base,
+            len: bytes.len() as u64,
+        }).collect()
+    } else {
+        Vec::new()
+    };
     super::inspect(
         &format!("fixture {mode}"),
         abi,
         &names,
         &roots,
         &readonly,
+        dossier.then_some((target, Image {
+            origin: target.fixture_origin(),
+            digest: digest.as_deref(),
+            mappings: &mappings,
+            readonly: &readonly,
+        })),
         |address| {
             if address.context != context || !address.pc.is_multiple_of(instruction_alignment) {
                 return Ok(None);

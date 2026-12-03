@@ -109,6 +109,7 @@ dependencies = [
  "ir-eval",
  "ir-passes",
  "ir-sat",
+ "serde_json",
 ]
 
 [[package]]
@@ -762,6 +763,7 @@ dependencies = [
  "ir-passes",
  "ir-sat",
  "object 0.41.0",
+ "serde_json",
 ]
 
 [[package]]
@@ -963,6 +965,7 @@ dependencies = [
  "ir-core",
  "ir-eval",
  "ir-passes",
+ "serde_json",
 ]
 
 [[package]]
