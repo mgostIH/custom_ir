@@ -14,7 +14,7 @@ const MAX_WORK: usize = 2_000_000;
 const WIDEN_AFTER: u8 = 2;
 const NARROW_PASSES: usize = 2;
 type Env = HashMap<ValueId, AbsVal>;
-type Refinements = [Option<(ValueId, AbsVal)>; 3];
+type Refinements = [Option<(ValueId, AbsVal)>; 4];
 
 struct Budget(usize);
 
@@ -108,17 +108,65 @@ impl ValueAnalysis {
         self.value(env, arg)
     }
 
+    fn instruction<'a>(&self, f: &'a Function, arg: &Operand) -> Option<&'a Inst> {
+        let Operand::Value(id) = arg else {
+            return None;
+        };
+        let Site::Instruction(block, inst) = self.definitions[id].1 else {
+            return None;
+        };
+        Some(&f.blocks[block].insts[inst])
+    }
+
+    /// An exact machine-flag idiom: `eq/ne (zext bv1), 0/1`.
+    fn widened_test<'a>(
+        &self,
+        f: &'a Function,
+        test: &'a Inst,
+        truth: bool,
+    ) -> Option<(&'a Operand, &'a Operand, bool)> {
+        let Op::Binary(op @ (Binary::Eq | Binary::Ne)) = test.op else {
+            return None;
+        };
+        let (widened, bits) = match test.args.as_slice() {
+            [widened @ Operand::Value(_), Operand::Imm(bits)]
+            | [Operand::Imm(bits), widened @ Operand::Value(_)] => (widened, bits),
+            _ => return None,
+        };
+        if bits.width().bits() > 64 || bits.low_u64() > 1 {
+            return None;
+        }
+        let ext = self.instruction(f, widened)?;
+        let [flag @ Operand::Value(id)] = ext.args.as_slice() else {
+            return None;
+        };
+        if !matches!(ext.op, Op::ZExt(_)) || self.definitions[id].0 != Width::B1 {
+            return None;
+        }
+        let equal = (op == Binary::Eq) == truth;
+        Some((widened, flag, equal == (bits.low_u64() == 1)))
+    }
+
     fn branch(&self, f: &Function, env: &Env, cond: &Operand, truth: bool) -> Option<Refinements> {
         let bit = u64::from(truth);
         let prior = self.value(env, cond);
         let value = prior.restrict_unsigned(bit, bit)?;
-        let mut facts = [fact(cond, prior, value), None, None];
-        if let Operand::Value(id) = cond
-            && let Site::Instruction(block, inst) = self.definitions[id].1
-            && let Op::Binary(op) = f.blocks[block].insts[inst].op
-            && op.is_comparison()
+        let mut facts = [fact(cond, prior, value), None, None, None];
+        let Some(test) = self.instruction(f, cond) else {
+            return Some(facts);
+        };
+        let (test, truth) = if let Some((widened, flag, set)) = self.widened_test(f, test, truth) {
+            let prior = self.value(env, widened);
+            let bit = u64::from(set);
+            facts[3] = fact(widened, prior, prior.restrict_unsigned(bit, bit)?);
+            (self.instruction(f, flag), set)
+        } else {
+            (Some(test), truth)
+        };
+        if let Some(test) = test
+            && let Op::Binary(op) = test.op
         {
-            let [lhs, rhs] = f.blocks[block].insts[inst].args.as_slice() else {
+            let [lhs, rhs] = test.args.as_slice() else {
                 unreachable!("verified binary comparison");
             };
             if lhs == rhs {
@@ -158,7 +206,7 @@ impl ValueAnalysis {
             let facts = if let Term::BranchIf { cond, .. } = &body.term {
                 self.branch(f, env, cond, index == 0)
             } else {
-                Some([None; 3])
+                Some(Refinements::default())
             };
             (edge, facts)
         })
@@ -711,6 +759,53 @@ mod tests {
                 assert_eq!(at(&values, block, cond).unsigned(), Some((truth, truth)));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_extended_flags_refine_the_original_comparison() -> Result<(), String> {
+        for (test, yes, no) in [
+            ("eq %word, 0:bv64", (3, 255), (0, 2)),
+            ("ne 0:bv64, %word", (0, 2), (3, 255)),
+            ("eq %word, 1:bv64", (0, 2), (3, 255)),
+            ("ne 1:bv64, %word", (3, 255), (0, 2)),
+        ] {
+            let f = parse(&format!(
+                "fn @guard(%x: bv8) -> () {{
+                entry:
+                    %flag: bv1 = ult %x, 3:bv8
+                    %word: bv64 = zext[bv64] %flag
+                    %cond: bv1 = {test}
+                    br_if %cond, yes, no
+                yes:
+                    ret
+                no:
+                    ret
+                }}"
+            ))?;
+            let values = analyze(&f)?;
+            assert_eq!(at(&values, 1, f.params[0].id).unsigned(), Some(yes), "{test}");
+            assert_eq!(at(&values, 2, f.params[0].id).unsigned(), Some(no), "{test}");
+        }
+
+        // The inverse of `zext arbitrary-byte != 0` is not that the byte is 1.
+        let f = parse(
+            "fn @not_a_flag(%x: bv8) -> () {
+            entry:
+                %word: bv64 = zext[bv64] %x
+                %cond: bv1 = ne %word, 0:bv64
+                br_if %cond, yes, no
+            yes:
+                ret
+            no:
+                ret
+            }",
+        )?;
+        let values = analyze(&f)?;
+        assert_eq!(
+            at(&values, 1, f.params[0].id).unsigned(),
+            Some((0, 255))
+        );
         Ok(())
     }
 

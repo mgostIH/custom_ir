@@ -85,7 +85,7 @@ impl<'a> Definitions<'a> {
             facts, block, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
             results: Vec::new(),
         };
-        let context = query.eval(context, 0);
+        let context = query.eval(context, 0, Projection::Target);
         if context.values.is_empty() || context.values.len() > MAX_CONTEXTS {
             return TargetSet {
                 missing_memory: context.missing_memory,
@@ -93,7 +93,7 @@ impl<'a> Definitions<'a> {
                 ..TargetSet::default()
             };
         }
-        let target = query.eval(target, 0);
+        let target = query.eval(target, 0, Projection::Target);
         let mut out = TargetSet {
             exhaustive: context.exhaustive && target.exhaustive,
             missing_memory: context.missing_memory || target.missing_memory,
@@ -116,50 +116,68 @@ impl<'a> Definitions<'a> {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Projection {
+    Target,
+    LoadAddress,
+}
+
 struct Query<'a, 'f, 'i> {
     facts: &'a ValueAnalysis,
     block: BlockId,
     image: &'a ReadOnlyImage<'i>,
     defs: &'a Definitions<'f>,
-    memo: HashMap<ValueId, Rc<Values>>,
+    memo: HashMap<(ValueId, Projection), Rc<Values>>,
     budget: usize,
     results: Vec<AbsVal>,
 }
 
 impl Query<'_, '_, '_> {
-    fn eval(&mut self, operand: &Operand, depth: usize) -> Rc<Values> {
+    fn eval(&mut self, operand: &Operand, depth: usize, projection: Projection) -> Rc<Values> {
         match operand {
             Operand::Imm(bits) if bits.width().bits() <= 64 => {
                 Rc::new(Values::singleton(bits.low_u64()))
             }
             Operand::Imm(_) => Rc::new(Values::default()),
             Operand::Value(id) => {
-                if let Some(value) = self.memo.get(id) {
+                if let Some(value) = self.memo.get(&(*id, projection)) {
                     return Rc::clone(value);
                 }
                 if depth == MAX_DEPTH || self.budget == 0 {
                     return Rc::new(Values::limited());
                 }
                 self.budget -= 1;
-                let values = self.project(operand, *id, depth);
+                let values = self.project(operand, *id, depth, projection);
                 let values = Rc::new(values);
-                self.memo.insert(*id, Rc::clone(&values));
+                self.memo.insert((*id, projection), Rc::clone(&values));
                 values
             }
         }
     }
 
-    fn project(&mut self, operand: &Operand, id: ValueId, depth: usize) -> Values {
+    fn project(&mut self, operand: &Operand, id: ValueId, depth: usize, projection: Projection) -> Values {
         let fact = self.facts.operand(self.block, operand);
         if let Some((lo, hi)) = fact.and_then(AbsVal::unsigned) && lo == hi {
             return Values::singleton(lo);
         }
         let mut computed = self.defs.0[&id].producer
-            .map_or_else(Values::default, |(inst, result)| self.produce(inst, result, depth + 1));
+            .map_or_else(Values::default, |(inst, result)| self.produce(inst, result, depth + 1, projection));
         if computed.exhaustive || computed.depends_on_memory || computed.truncated {
             // A narrow interval alone is not evidence that every value occurs in
             // a table. Prefer the actual checked projection, intersected with the
             // use-site constraint. A missing table cell never supplies a value.
+            // A guarded selector can come from mutable memory. A finite address
+            // superset is still sufficient: every possible cell must then be
+            // supplied by the immutable image. Do not invent missing target words.
+            if projection == Projection::LoadAddress
+                && !computed.exhaustive
+                && let Some(fact) = fact
+            {
+                let bounded = enumerate(fact, &mut self.budget);
+                if bounded.exhaustive {
+                    return bounded;
+                }
+            }
             if let Some(fact) = fact {
                 computed.values.retain(|&v| fact.contains(v));
             }
@@ -168,10 +186,10 @@ impl Query<'_, '_, '_> {
         fact.map_or_else(Values::default, |fact| enumerate(fact, &mut self.budget))
     }
 
-    fn produce(&mut self, inst: &Inst, result: usize, depth: usize) -> Values {
+    fn produce(&mut self, inst: &Inst, result: usize, depth: usize, projection: Projection) -> Values {
         match inst.op {
             Op::ReadMem(access) if access.width.bits() <= 64 => {
-                let addresses = self.eval(&inst.args[0], depth);
+                let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress);
                 let mut out = Values {
                     exhaustive: true,
                     depends_on_memory: true,
@@ -201,7 +219,7 @@ impl Query<'_, '_, '_> {
                 let mut inputs = [None, None, None];
                 let mut out = Values { exhaustive: true, ..Values::default() };
                 for (slot, arg) in inputs.iter_mut().zip(&inst.args) {
-                    let candidates = self.eval(arg, depth);
+                    let candidates = self.eval(arg, depth, projection);
                     out.merge_status(&candidates);
                     *slot = Some(candidates);
                 }

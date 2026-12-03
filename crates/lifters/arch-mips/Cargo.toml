@@ -12,6 +12,7 @@ ir-eval = { path = "../../ir-eval" }
 ir-passes = { path = "../../ir-passes" }
 ir-sat = { path = "../../ir-sat" }
 ir-analysis = { path = "../../ir-analysis" }
+ir-cranelift = { path = "../../ir-cranelift" }
 
 [lints]
 workspace = true

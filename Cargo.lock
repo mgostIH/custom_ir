@@ -104,6 +104,7 @@ dependencies = [
  "arch-common",
  "ir-analysis",
  "ir-core",
+ "ir-cranelift",
  "ir-eval",
  "ir-passes",
  "ir-sat",

@@ -1,0 +1,434 @@
+#[path = "../examples/n64/fixture.rs"]
+mod fixture;
+
+use std::collections::BTreeSet;
+
+use arch_mips::{MIPS_FR1, O32};
+use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};
+use ir_analysis::{
+    AccessKind, Analysis, Field, Tag, analyze_with_provenance,
+    discover::{DiagnosticKind, Discovery, Limits, discover},
+    effects::{MemoryRegion, RegionBase, Stride, summarize},
+    frame::{SlotKind, SlotLifetime},
+    globals::{StrideKey, aggregate},
+    layout::Layout,
+    slice::{MemoryPolicy, Seed, SliceGraph},
+};
+use ir_core::{
+    ast::{Access, Endian, Op, RegId, Term, Width},
+    provenance::{Address, Provenance, Site},
+    verify::verify,
+};
+use ir_passes::ReadOnlyImage;
+
+const JAL: Address = at(0x14);
+const DISPATCH: Address = at(0x6c);
+const CASES: [Address; 3] = [at(0x74), at(0x7c), at(0x84)];
+const DEFAULT: Address = at(0x8c);
+const A0: RegId = RegId(4);
+const V0: RegId = RegId(2);
+
+const fn at(offset: u64) -> Address {
+    Address {
+        pc: CODE + offset,
+        ..ENTRY
+    }
+}
+
+fn inspect(
+    bytes: &[u8],
+    readonly: &[(u64, &[u8])],
+) -> Result<(Discovery, BTreeSet<Address>), String> {
+    let mut decoded = BTreeSet::new();
+    let result = discover(
+        &[ENTRY],
+        &O32,
+        readonly,
+        Limits::default(),
+        |address| {
+            assert!(address.pc < TABLE, "non-executable table passed to decoder");
+            assert!(decoded.insert(address), "repeated decode at {address:?}");
+            decode(bytes, address)
+        },
+        None,
+    )?;
+    for function in result.functions.values() {
+        verify(function)?;
+    }
+    Ok((result, decoded))
+}
+
+fn analyzed_fixture() -> Result<(Discovery, Analysis), String> {
+    let bytes = image();
+    let (result, _) = inspect(&bytes, &[(CODE, &bytes)])?;
+    let analysis = analyze_with_provenance(&result.functions, &O32, &result.provenance)?;
+    Ok((result, analysis))
+}
+
+fn sources(provenance: &Provenance, sites: &[Site]) -> BTreeSet<Address> {
+    sites
+        .iter()
+        .flat_map(|site| provenance[site].iter().map(|inst| inst.address))
+        .collect()
+}
+
+fn mem_site(result: &Discovery, entry: Address, address: Address, op: Op) -> Site {
+    let function = &result.functions[&entry];
+    result.provenance[&entry]
+        .iter()
+        .find_map(|(&site, bundle)| {
+            let Site::Inst(block, i) = site else {
+                return None;
+            };
+            (bundle.iter().any(|inst| inst.address == address)
+                && function.blocks[block.0 as usize].insts[i].op == op)
+                .then_some(site)
+        })
+        .unwrap_or_else(|| panic!("missing memory operation {:?} at {:#x}", op, address.pc))
+}
+
+#[test]
+fn fixture_bounds_code_and_preserves_jal_slot() -> Result<(), String> {
+    let bytes = image();
+    for address in [
+        at(1),
+        at(0xa4),
+        at(0xfc),
+        at(0x118),
+        at(0x200),
+        at(0x208),
+        Address { pc: RAM, ..ENTRY },
+        Address { pc: STOP, ..ENTRY },
+        Address {
+            context: MIPS_FR1,
+            ..ENTRY
+        },
+    ] {
+        assert!(decode(&bytes, address)?.is_none(), "decoded {address:?}");
+    }
+    assert!(decode(&bytes[..0x18], JAL).is_err());
+
+    let lifted = decode(&bytes, JAL)?.expect("JAL is in text");
+    let call = lifted.direct_call.expect("direct call");
+    assert_eq!(
+        (lifted.len, call.target, call.resume),
+        (8, HELPER, at(0x1c))
+    );
+    let a0_write = lifted.function.blocks[call.block.0 as usize]
+        .insts
+        .iter()
+        .position(|inst| inst.op == Op::WriteReg(A0, Width::B64))
+        .expect("the JAL slot writes its argument");
+    let slot = &lifted.provenance[&Site::Inst(call.block, a0_write)][0];
+    assert_eq!(slot.address, at(0x18));
+    assert_eq!(&*slot.bytes, &[0x66, 0x04, 0x00, 0x04]);
+    Ok(())
+}
+
+#[test]
+fn readonly_bytes_bound_discovered_switch_cases() -> Result<(), String> {
+    let bytes = image();
+    let readonly = [(CODE, bytes.as_slice())];
+    let ro = ReadOnlyImage::new(&readonly)?;
+    let word = Access {
+        width: Width::B32,
+        endian: Endian::Big,
+        align: 4,
+    };
+    for (i, address) in CASES.into_iter().enumerate() {
+        let bits = ro
+            .read(TABLE + 4 * i as u64, word)
+            .expect("aligned table entry");
+        assert_eq!(bits.low_u64() as i32 as i64 as u64, address.pc);
+    }
+    assert!(ro.read(TABLE + 12, word).is_none());
+
+    let (full, decoded) = inspect(&bytes, &readonly)?;
+    assert_eq!(
+        full.functions.keys().copied().collect::<Vec<_>>(),
+        [ENTRY, HELPER]
+    );
+    for address in CASES.into_iter().chain([DEFAULT]) {
+        assert!(
+            decoded.contains(&address),
+            "undiscovered case {address:?}: {:?}\n{}",
+            full.diagnostics,
+            full.functions[&ENTRY]
+        );
+    }
+    let p = &full.provenance[&ENTRY];
+    let terms = full.functions[&ENTRY]
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            p.get(&Site::Term(ir_core::ast::BlockId(i as u32)))
+                .filter(|sources| sources.iter().any(|inst| inst.address == DISPATCH))
+                .map(|_| &b.term)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        terms
+            .iter()
+            .any(|term| matches!(term, Term::BranchIf { .. }))
+    );
+    assert!(
+        !terms
+            .iter()
+            .any(|term| matches!(term, Term::IndirectJump { .. }))
+    );
+    assert!(
+        !full.diagnostics.iter().any(|diag| diag.source == DISPATCH),
+        "{:?}",
+        full.diagnostics
+    );
+    for (function, source) in [(ENTRY, at(0x9c)), (HELPER, at(0x110))] {
+        assert!(
+            full.diagnostics.iter().any(|d| {
+                (d.function, d.source, &d.kind)
+                    == (function, source, &DiagnosticKind::ResidualIndirect)
+            }),
+            "{:?}",
+            full.diagnostics
+        );
+    }
+
+    let start = (TABLE - CODE) as usize;
+    for available in [0, 2] {
+        let partial = [(TABLE, &bytes[start..start + 4 * available])];
+        let (result, decoded) = inspect(&bytes, &partial)?;
+        for (i, address) in CASES.into_iter().enumerate() {
+            assert_eq!(decoded.contains(&address), i < available);
+        }
+        assert!(decoded.contains(&DEFAULT));
+        for kind in [
+            DiagnosticKind::ReadOnlyBytesUnavailable,
+            DiagnosticKind::ResidualIndirect,
+        ] {
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.source == DISPATCH && d.kind == kind),
+                "{:?}",
+                result.diagnostics
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixture_analysis_recovers_calls_fields_and_private_webs() -> Result<(), String> {
+    let (result, a) = analyzed_fixture()?;
+    assert_eq!(a.calls.len(), 1);
+    let (&(caller, block), call) = a.calls.first_key_value().expect("direct call");
+    assert_eq!((caller, call.target), (ENTRY, Some(HELPER)));
+    let p = &result.provenance[&ENTRY];
+    assert_eq!(sources(p, &[Site::Term(block)]), BTreeSet::from([JAL]));
+    assert!(
+        a.types[call.signature.inputs[&A0].0]
+            .tags
+            .contains(&Tag::Pointer)
+    );
+    assert!(
+        a.types[call.signature.outputs[&V0].0]
+            .tags
+            .contains(&Tag::Integer)
+    );
+
+    for (function, fields) in [
+        (
+            ENTRY,
+            [
+                (0, Width::B32, at(0x100)),
+                (4, Width::B16, at(0x104)),
+                (6, Width::B8, at(0x108)),
+            ],
+        ),
+        (
+            HELPER,
+            [
+                (-4, Width::B32, at(0x100)),
+                (0, Width::B16, at(0x104)),
+                (2, Width::B8, at(0x108)),
+            ],
+        ),
+    ] {
+        let ty = &a.types[a.signatures[&function].inputs[&A0].0];
+        assert!(ty.tags.contains(&Tag::Pointer));
+        for (offset, width, address) in fields {
+            let field = Field {
+                offset,
+                width,
+                access: AccessKind::Load,
+            };
+            assert!(
+                ty.fields[&field].iter().any(|&node| {
+                    ty.field_origins[&(field, node)]
+                        .iter()
+                        .any(|origin| origin.function == HELPER && origin.address == Some(address))
+                }),
+                "missing provenance for {function:?} {field:?}"
+            );
+        }
+    }
+    let object = &a.types[a.signatures[&ENTRY].inputs[&A0].0];
+    assert!(object.fields.contains_key(&Field {
+        offset: 8,
+        width: Width::B32,
+        access: AccessKind::Store
+    }));
+
+    let frame = &a.frames[&ENTRY];
+    assert_eq!(frame.slots.len(), 3);
+    assert_eq!(frame.scoped.len(), 4);
+    assert!(a.frames[&HELPER].slots.is_empty());
+    for (offset, read, write) in [(-8, at(0x98), at(0x08)), (-4, at(0x94), at(0x04))] {
+        let slot = &frame.slots[&(offset, Width::B32)];
+        assert_eq!(
+            (slot.kind, slot.lifetime),
+            (SlotKind::Local, SlotLifetime::NonEscaping)
+        );
+        assert_eq!(sources(p, &slot.reads), BTreeSet::from([read]));
+        assert_eq!(sources(p, &slot.writes), BTreeSet::from([write]));
+    }
+    let layout = Layout::build(&a)?;
+    let reused: Vec<_> = layout
+        .locals(ENTRY)
+        .iter()
+        .filter(|local| local.slot.offset == -16)
+        .collect();
+    assert_eq!(reused.len(), 2);
+    assert_ne!(reused[0].node, reused[1].node);
+    for (read, write) in [(at(0x1c), at(0x10)), (at(0x4c), at(0x20))] {
+        let local = reused
+            .iter()
+            .find(|local| sources(p, &local.slot.reads) == BTreeSet::from([read]))
+            .expect("private spill/reload pair");
+        assert_eq!(sources(p, &local.slot.writes), BTreeSet::from([write]));
+        let scalar = layout.scalar(local.node).expect("typed web");
+        assert_eq!(scalar.width, Some(Width::B32));
+        assert!(scalar.tags.contains(&Tag::Integer));
+    }
+    Ok(())
+}
+
+#[test]
+fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), String> {
+    let (result, a) = analyzed_fixture()?;
+    let word = Access {
+        width: Width::B32,
+        endian: Endian::Big,
+        align: 4,
+    };
+    let table = mem_site(&result, ENTRY, at(0x68), Op::ReadMem(word));
+    let array = mem_site(&result, ENTRY, at(0x3c), Op::ReadMem(word));
+    let output = mem_site(&result, ENTRY, at(0x90), Op::WriteMem(word));
+    let layout = Layout::build(&a)?;
+    for (site, stride, offset, base) in [(array, 8, 20, None), (table, 4, 0, Some(TABLE))] {
+        let region = layout
+            .regions()
+            .iter()
+            .find(|region| {
+                region.key.function == ENTRY && region.accesses.iter().any(|acc| acc.site == site)
+            })
+            .expect("indexed layout region");
+        assert_eq!(
+            (region.key.stride, region.key.constant_base),
+            (stride, base)
+        );
+        let [access] = region.accesses.as_slice() else {
+            panic!("one observed field per index")
+        };
+        assert_eq!(
+            access.field,
+            Field {
+                access: AccessKind::Load,
+                offset,
+                width: Width::B32
+            }
+        );
+        assert_eq!(
+            access.index_bound,
+            Some((0, 2)),
+            "{region:?}\n{}",
+            result.functions[&ENTRY]
+        );
+    }
+
+    let effects = summarize(&result.functions, &a, &O32)?;
+    let e = &effects[&ENTRY];
+    assert_eq!(e.direct_callees, BTreeSet::from([HELPER]));
+    assert_eq!(e.transitive_callees, BTreeSet::from([HELPER]));
+    assert!(!e.unknown_call);
+    assert!(e.unresolved_indirect); // Both functions return through machine $ra.
+    let arg = |offset, width, stride| MemoryRegion {
+        base: RegionBase::Register(A0),
+        offset,
+        width,
+        address_width: Width::B64,
+        stride,
+    };
+    for (offset, width) in [(0, Width::B32), (4, Width::B16), (6, Width::B8)] {
+        assert!(
+            e.memory_reads.contains(&arg(offset, width, None)),
+            "{:?}",
+            e.memory_reads
+        );
+        assert!(
+            effects[&HELPER]
+                .memory_reads
+                .contains(&arg(offset - 4, width, None))
+        );
+    }
+    assert!(e.memory_reads.contains(&arg(
+        20,
+        Width::B32,
+        Some(Stride {
+            step: 8,
+            index_bounds: Some((0, 2))
+        })
+    )));
+    assert!(e.memory_writes.contains(&arg(8, Width::B32, None)));
+
+    let globals = aggregate(&a, &result.functions, &effects);
+    let key = StrideKey {
+        base: TABLE,
+        stride: 4,
+    };
+    let global = globals
+        .clusters
+        .iter()
+        .find_map(|cluster| cluster.strided.get(&key))
+        .expect("switch table global");
+    let cells = &global[&(0, Width::B32)];
+    assert!(cells.writes.is_empty());
+    assert_eq!(cells.reads.len(), 1);
+    assert_eq!(
+        cells.reads[&(ENTRY, table)].byte_envelope,
+        Some(u128::from(TABLE)..u128::from(TABLE + 12))
+    );
+
+    let f = &result.functions[&ENTRY];
+    let graph = SliceGraph::with_policy(
+        f,
+        MemoryPolicy::PlainRam {
+            frame: Some(&a.frames[&ENTRY]),
+        },
+    )?;
+    let backward = graph.backward(Seed::Site(output))?;
+    assert!(backward.memory_reads.contains(&array));
+    assert!(backward.memory_reads.contains(&table));
+    assert!(backward.input_regs.contains(&A0));
+    let write = mem_site(&result, ENTRY, at(0x20), Op::WriteMem(word));
+    let read = mem_site(&result, ENTRY, at(0x4c), Op::ReadMem(word));
+    assert!(
+        graph
+            .forward(Seed::Site(write))?
+            .memory_reads
+            .contains(&read)
+    );
+    assert!(graph.backward(Seed::Site(read))?.sites.contains(&write));
+    Ok(())
+}

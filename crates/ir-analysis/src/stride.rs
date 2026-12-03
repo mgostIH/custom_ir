@@ -275,8 +275,12 @@ impl Values {
         let lhs = self.affine(&inst.args[0])?;
         let rhs = self.affine(&inst.args[1])?;
         let scale = |a: Affine, operand: &Operand, factor| {
-            // Treat a sum of independent variables as one index if it was explicitly scaled.
-            let a = if factor != 1 && a.terms[1].is_some() {
+            // An explicitly scaled sum is one index. Also keep the actual SSA
+            // operand for a forwarded identity: it can carry a branch bound
+            // that is not present on its equivalent, dominating source.
+            let identity = a.constant == 0
+                && matches!(a.terms, [Some(TermValue { coeff: 1, .. }), None]);
+            let a = if factor != 1 && (a.terms[1].is_some() || identity) {
                 let Operand::Value(id) = operand else {
                     return None;
                 };

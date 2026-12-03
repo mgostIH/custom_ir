@@ -206,6 +206,51 @@ Word-result instructions sign-extend into 64-bit registers. Exceptional division
 
 `cargo test --locked -p ir-cranelift --test mips_fp --test mips_ram` exercises FP values, flags and fault boundaries, plus a big-endian loop with dirty fast-window data read by cold callbacks and vice versa. `uv run tools/diff_native.py --aot` matched MIPS loops of 1, 3 and 7 iterations and the unmapped-load PC/state; both linked C ABI harnesses passed. `cargo run --locked -p ir-passes --example rewrite_corpus -- --case mask-mips` measured **28 → 12 → 11** ops (L0 → canonical → egglog); peak pure DAG depth **3 → 4 → 3**. The existing `narrow-shift-mask` rule matched once. No rewrite rules changed.
 
+### MIPS module and N64 ROM inspection
+
+```sh
+cargo run --offline --locked -p arch-mips --example inspect_n64 -- --fixture
+cargo test --offline --locked -p arch-mips --test inspection_exec --test inspection --test rom_image
+cargo run --offline --locked -p arch-mips --example inspect_n64 -- --rom "$ROM" --max-functions 16
+```
+
+The offline fixture makes a real JAL, passes `&record->half` in its delay slot, calls a helper that reads a word, halfword and byte, then loops and dispatches through three big-endian table entries using `JR`. Slots for `$s0` and `$ra` are separate from the selector and helper result which reuse `SP−16`. The switch was not resolved by assuming every word is code: a branch on a widened Boolean refines the selector, bounded address projection enumerates the cells, and all target bytes must be available. Removing a cell leaves a residual indirect transfer.
+
+Selected fixture output:
+
+```text
+0xffffffff80001000: 34 L1 blocks; callees [0xffffffff80001100]
+    0xffffffff80001200+0 bv32 stride +4 index [0..2]
+    entry $a0+20 bv32 stride +8 index [0..2]
+  Stack: 4 scoped webs, 0 coarse slots
+    SP-16 bv32 web#0: bits32; W1 R1 in 3 blocks
+    SP-16 bv32 web#1: bits32; W1 R1 in 6 blocks
+Shape#1 {
+  +0 bv32 R: bits32
+  +4 bv16 R: bits16
+  +6 bv8 R: bits8
+  +8 bv32 W: bits32
+}
+```
+
+Only the two returns remain unresolved. The fixture's five selectors (`0, 1, 2, 3, −1`) produce `117, 127, −107, 97, 97`. L0, whole-function canonical and egglog L1, callback Cranelift and fast-RAM Cranelift agree on return, register state and final RAM. The zero-window JIT matches the evaluator's ordered callbacks; the fast JIT bypasses precisely the RAM callbacks. SAT proved the acyclic switch guard equivalent after optimization and produced selector `2` for a deliberately broken bound. This is not a SAT proof of the whole loop.
+
+**Real ROM (local input, not distributed).** The file named `Super Mario 64 (USA).n64` has **v64** byte order by its header. After normalization: SHA-1 `9bef1128717f958171a4afac3ed78ee2bb4e86ce`, cart ID `SM`, region `0x45`, CRC1/CRC2 `635a2bff`/`8b022326` (header values, not recomputed). The first MiB starting at ROM offset `0x1000` was mapped for instruction fetch at the sign-extended header entry. `--entry` changes the analysis root, not that mapping.
+
+```text
+Call graph: 16 discovered functions
+0xffffffff80246000: 22 L1 blocks; callees [0xffffffff802461cc, 0xffffffff80246338, 0xffffffff80322df0, 0xffffffff803237d0]
+0xffffffff80322df0: 77 L1 blocks; callees [0xffffffff803274d0, 0xffffffff803274f0, 0xffffffff80327c80, 0xffffffff80327d10, 0xffffffff80327d58, 0xffffffff80327d68]
+  Stack: 3 scoped webs, 1 coarse slots
+    SP-20 bv32 web#0: bits32; W1 R1 in 46 blocks
+Global observations: 12 clusters, 0 pointer cells
+Discovery diagnostics: 33 (returns remain indirect)
+```
+
+The real run hit the 16-function bound. It reported unsupported instructions, indirect returns and unknown callee effects. Its 31 top-level shapes are observations, not identified game structs. Even the small fixture has a spurious-looking large negative shape offset from absolute table-address arithmetic; the independently grounded global observation is a three-word table. The ROM driver does not assume runtime RDRAM is immutable or discover DMA-loaded overlays, compressed segments, RSP code or OS exception handlers. O32 private-stack results are conditional on the ABI isolation contract, not evidence that every external function was analyzed.
+
+Workspace verification after each of these four commits: **411, 442, 463, 475** tests passed, respectively, and Clippy passed with warnings denied. The optional MIPS Z3 control ran separately; the ordinary workspace tests require neither Z3 nor Unicorn, an assembler, nor a ROM.
+
 ## Phase 7: interfaces and limits
 
 - **Lean 4.** `ir_lean::export` verifies an IR function and emits its algebraic syntax as Lean data, with exact-width `BitVec` constants. Function names are data, not generated identifiers. Source spans and provenance remain side tables. `ir_lean::rules::proved_registry` emits proofs of every executable egglog rewrite. `IRRewrite.all_valid` contains one theorem per registry entry, quantified over all legal widths and inputs and subject to the actual match guards; it also proves any additional RHS width requirements. The opt-in kernel check audits its axioms. No Python, Z3, mathlib, or external SAT solver is required. This proves the translated word identities, not the Rust-to-Lean translator, e-graph implementation, extraction, or whole-pass soundness.

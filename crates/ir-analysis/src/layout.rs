@@ -127,6 +127,8 @@ pub struct RegionAccess {
     pub site: Site,
     pub field: Field,
     pub payload: Node,
+    /// Word arithmetic and any subsequent full-width displacement at this access.
+    pub arithmetic: crate::stride::AddressArithmetic,
     /// Inclusive index bounds for this access only, not a region extent or a trip count.
     pub index_bound: Option<(u64, u64)>,
 }
@@ -281,6 +283,7 @@ impl<'a> Layout<'a> {
                     field: access.field,
                     payload: access.payload,
                     index_bound: access.count_bound,
+                    arithmetic: access.arithmetic,
                 });
             edges[access.base.0]
                 .push((Label::Indexed(access.stride, access.field), access.payload));
@@ -607,6 +610,14 @@ impl<'a> Layout<'a> {
             );
             if let Some((lo, hi)) = access.index_bound {
                 let _ = write!(text, ", index [{lo}..{hi}]");
+            }
+            if let crate::stride::AddressArithmetic::SignExtended { word, outer_offset } =
+                access.arithmetic
+            {
+                let _ = write!(
+                    text,
+                    ", sign-extended {word} address, post-extension offset {outer_offset:+}"
+                );
             }
             text.push('\n');
         }
