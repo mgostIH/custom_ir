@@ -1,0 +1,18 @@
+[package]
+name = "ir-fuzz"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+ir-core = { path = "../ir-core" }
+
+[dev-dependencies]
+ir-cranelift = { path = "../ir-cranelift" }
+ir-eval = { path = "../ir-eval" }
+ir-lean = { path = "../ir-lean" }
+ir-passes = { path = "../ir-passes" }
+ir-sat = { path = "../ir-sat" }
+
+[lints]
+workspace = true

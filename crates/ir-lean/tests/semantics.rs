@@ -182,7 +182,7 @@ set_option maxRecDepth 4096
             term: Term::Return(vec![]),
         }],
     };
-    let source = ir_lean::export(&function).unwrap() + include_str!("../src/semantics.lean");
+    let source = ir_lean::export(&function).unwrap() + ir_lean::SEMANTICS;
     assertions.push_str(
         r#"
 -- Malformed syntax and operations outside the integer model are not evaluated.

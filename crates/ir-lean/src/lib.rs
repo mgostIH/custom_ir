@@ -13,13 +13,32 @@ use ir_core::verify::verify;
 pub mod certify;
 pub mod rules;
 
+/// Lean syntax types (`CustomIR.Function` and friends). Leaves `namespace CustomIR` open.
+pub const PRELUDE: &str = include_str!("data.lean");
+/// Pure-operation and function-level operational semantics (`CustomIR.runFunction`).
+/// Opens and closes its own `namespace CustomIR`; place it after the prelude is closed.
+pub const SEMANTICS: &str = include_str!("semantics.lean");
+
 /// Verify `function`, then emit Lean source defining `CustomIR.exportedFunction`.
 /// The function name is stored as data, never used as a Lean identifier.
 /// Errors are the IR verifier's diagnostics.
 pub fn export(function: &Function) -> Result<String, String> {
+    Ok(format!("{PRELUDE}{}\nend CustomIR\n", definition(function, "exportedFunction")?))
+}
+
+/// Verify `function`, then emit only `def <ident> : Function := …`, to be placed
+/// inside `namespace CustomIR` after [`PRELUDE`]. Several definitions can share
+/// one Lean file. `ident` must be an ASCII Lean identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn definition(function: &Function, ident: &str) -> Result<String, String> {
+    let mut chars = ident.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(format!("invalid Lean identifier {ident:?}"));
+    }
     verify(function)?;
-    let mut lean = Emit(String::from(include_str!("data.lean")));
-    lean.function(function);
+    let mut lean = Emit(String::new());
+    lean.function(function, ident);
     Ok(lean.0)
 }
 
@@ -354,8 +373,9 @@ impl Emit {
             returns,
             blocks,
         }: &Function,
+        ident: &str,
     ) {
-        self.text("\ndef exportedFunction : Function := {\n  name := ");
+        self.write(format_args!("\ndef {ident} : Function := {{\n  name := "));
         self.name(name);
         self.text("\n  params := ");
         self.list(params, Self::binding);
@@ -365,7 +385,7 @@ impl Emit {
         });
         self.text("\n  blocks := [\n    ");
         self.items(blocks, ",\n    ", Self::block);
-        self.text("\n  ]\n}\n\nend CustomIR\n");
+        self.text("\n  ]\n}\n");
     }
 }
 

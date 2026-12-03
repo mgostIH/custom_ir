@@ -1026,6 +1026,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-fuzz"
+version = "0.1.0"
+dependencies = [
+ "ir-core",
+ "ir-cranelift",
+ "ir-eval",
+ "ir-lean",
+ "ir-passes",
+ "ir-sat",
+]
+
+[[package]]
 name = "ir-lean"
 version = "0.1.0"
 dependencies = [

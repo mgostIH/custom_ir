@@ -35,7 +35,7 @@ pub fn export(f: &Function, analysis: &ValueAnalysis) -> Result<String, String> 
         return Err("certificate and function have different block counts".into());
     }
     let mut lean = crate::export(f)?;
-    lean.push_str(include_str!("semantics.lean"));
+    lean.push_str(crate::SEMANTICS);
     lean.push('\n');
     lean.push_str(include_str!("certify.lean"));
     lean.push_str("\nnamespace CustomIR\n\ndef exportedCertificate : Certificate := [\n");

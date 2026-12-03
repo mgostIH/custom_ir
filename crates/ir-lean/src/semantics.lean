@@ -131,4 +131,152 @@ def evalPure (op : Op) (args : List Word) : Option (List Word) :=
   | .fp _, _ | .event _, _ => none
   | _, _ => none
 
+/-! ## Function-level operational semantics
+
+A fuel-bounded concrete interpreter for verified functions over the integer
+operations above, block parameters, branches, register cells and byte memory.
+It is the Lean oracle of the differential IR fuzzer. Registers and memory are
+association lists: every accessed register and byte must already exist, as in
+the bounded replay host. `none` means a fault, an operation outside this model
+(floating point, input, device, trap and barrier events, trap exits), or
+exhausted fuel; it is never a successful run. Fuel counts entered blocks. A
+`call` stops the run at its target, like a suspension without a resume. -/
+
+/-- Disjoint memory regions: a base address and its byte values. -/
+abbrev Memory := List (Nat × List Nat)
+/-- Register or SSA cells by numeric ID. -/
+abbrev Cells := List (Nat × Word)
+
+inductive Exit where
+  | ret (values : List Word)
+  | indirectJump (context target : Nat)
+  | call (context target : Nat)
+  deriving DecidableEq, Repr
+
+structure Final where
+  exit : Exit
+  regs : Cells
+  memory : Memory
+  deriving DecidableEq, Repr
+
+structure State where
+  values : Cells
+  regs : Cells
+  memory : Memory
+
+private def lookup (cells : Cells) (key : Nat) : Option Word :=
+  (cells.find? (·.1 == key)).map (·.2)
+
+private def operand (values : Cells) : Operand → Option Word
+  | .value id => lookup values id
+  | .imm (width := w) bits => some ⟨w, bits⟩
+
+/-- Bind results or block parameters newest first, so loop-carried rebinding shadows. -/
+private def bindAll (values : Cells) (bindings : List Binding) (words : List Word) :
+    Option Cells :=
+  if bindings.length = words.length ∧ (bindings.zip words).all (fun p => p.1.width == p.2.width)
+  then some ((bindings.zip words).map (fun p => (p.1.id, p.2)) ++ values)
+  else none
+
+/-- Whole-byte width and the IR alignment precondition, checked before mapping. -/
+private def accessSize (a : Access) (address : Nat) : Option Nat :=
+  if a.width % 8 = 0 ∧ 0 < a.width ∧ 0 < a.align ∧ address % a.align = 0
+  then some (a.width / 8) else none
+
+/-- The region containing every accessed byte, and the offset of the first. -/
+private def locate (memory : Memory) (address size : Nat) : Option (Nat × List Nat × Nat) :=
+  memory.findSome? fun r =>
+    if r.1 ≤ address ∧ address + size ≤ r.1 + r.2.length
+    then some (r.1, r.2, address - r.1) else none
+
+private def loadBytes (endian : Endian) (bytes : List Nat) : Nat :=
+  match endian with
+  | .little => bytes.foldr (fun b acc => b + 256 * acc) 0
+  | .big => bytes.foldl (fun acc b => 256 * acc + b) 0
+
+private def storeBytes (endian : Endian) (value size : Nat) : List Nat :=
+  let little := (List.range size).map fun i => value / 256 ^ i % 256
+  match endian with
+  | .little => little
+  | .big => little.reverse
+
+private def readMem (memory : Memory) (a : Access) (address : Nat) : Option Word := do
+  let size ← accessSize a address
+  let (_, bytes, offset) ← locate memory address size
+  pure (Word.ofNat a.width (loadBytes a.endian ((bytes.drop offset).take size)))
+
+private def writeMem (memory : Memory) (a : Access) (address : Nat) (value : Word) :
+    Option Memory := do
+  let size ← accessSize a address
+  guard (value.width = a.width)
+  let (base, bytes, offset) ← locate memory address size
+  let updated := bytes.take offset ++ storeBytes a.endian value.bits.toNat size
+    ++ bytes.drop (offset + size)
+  pure (memory.map fun r => if r.1 = base then (base, updated) else r)
+
+/-- Host addresses and control targets are the low 64 bits of their operand. -/
+private def low64 (word : Word) : Nat := word.bits.toNat % 2 ^ 64
+
+private def event (st : State) : Event → List Word → Option (List Word × Cells × Memory)
+  | .readReg reg w, [] => do
+    let v ← lookup st.regs reg
+    guard (v.width = w)
+    pure ([v], st.regs, st.memory)
+  | .writeReg reg w, [v] => do
+    guard (v.width = w ∧ st.regs.any (·.1 == reg) = true)
+    pure ([], st.regs.map (fun p => if p.1 = reg then (reg, v) else p), st.memory)
+  | .readMem a, [address] => do
+    let v ← readMem st.memory a (low64 address)
+    pure ([v], st.regs, st.memory)
+  | .writeMem a, [address, v] => do
+    let memory ← writeMem st.memory a (low64 address) v
+    pure ([], st.regs, memory)
+  | _, _ => none
+
+private def stepInst (st : State) (inst : Inst) : Option State := do
+  let args ← inst.args.mapM (operand st.values)
+  let (results, regs, memory) ← match inst.op with
+    | .event e => event st e args
+    | op => (evalPure op args).map fun words => (words, st.regs, st.memory)
+  let values ← bindAll st.values inst.results results
+  pure { values, regs, memory }
+
+/-- Assign an edge's arguments in the source environment, then bind the target's parameters. -/
+private def enter (f : Function) (st : State) (edge : Edge) : Option State := do
+  let words ← edge.args.mapM (operand st.values)
+  let target ← f.blocks[edge.block]?
+  let values ← bindAll st.values target.params words
+  pure { st with values }
+
+private def address (st : State) (context target : Operand) : Option (Nat × Nat) := do
+  let c ← operand st.values context
+  let t ← operand st.values target
+  pure (c.bits.toNat % 2 ^ 32, low64 t)
+
+def runBlocks (f : Function) : Nat → State → Nat → Option Final
+  | 0, _, _ => none
+  | fuel + 1, st, index => do
+    let block ← f.blocks[index]?
+    let st ← block.insts.foldlM stepInst st
+    match block.term with
+    | .jump edge => runBlocks f fuel (← enter f st edge) edge.block
+    | .branchIf cond yes no =>
+      let c ← operand st.values cond
+      let edge := if c.bits.toNat = 0 then no else yes
+      runBlocks f fuel (← enter f st edge) edge.block
+    | .ret values => pure ⟨.ret (← values.mapM (operand st.values)), st.regs, st.memory⟩
+    | .indirectJump context target =>
+      let (c, t) ← address st context target
+      pure ⟨.indirectJump c t, st.regs, st.memory⟩
+    | .call context target _ =>
+      let (c, t) ← address st context target
+      pure ⟨.call c t, st.regs, st.memory⟩
+    | .trapExit _ => none
+
+/-- Run `f` from its entry block on `args` with initial register cells and memory. -/
+def runFunction (f : Function) (fuel : Nat) (args : List Word) (regs : Cells) (memory : Memory) :
+    Option Final := do
+  let values ← bindAll [] f.params args
+  runBlocks f fuel { values, regs, memory } 0
+
 end CustomIR
