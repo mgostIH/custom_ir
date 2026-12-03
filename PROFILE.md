@@ -1,6 +1,8 @@
 # Whole-ROM profile: Pokémon Emerald and SM64
 
-## 1. Measurements
+## 1. Baseline measurements (`9df15a6754`)
+
+For the newer coverage, timing, memory and precision measurements, see [the re-profile](#3-re-profile-shared-sketches-guarded-summaries-and-bounded-witnesses).
 
 **Full Emerald: 94.162 seconds, 472.13 MiB peak RSS, 1,750,448 bytes on disk.** The index includes all 15,856 distinct executable ELF function entries. A successful record is an analysis result under the declared contracts, not proof that all paths or all callers were found. There are 337 explicit analysis failures; none is silently replaced by an empty summary.
 
@@ -157,3 +159,112 @@ The index marks 2,491 output-register cases caller-dead among **known callers on
 4. **For interactive use, reuse one loaded index and one global census.** A cold CLI call already answers in 0.12–0.18 s; printing a megabyte of witnesses is less useful to an LLM than a field summary and one representative PC per claim. Offer paged evidence, with the exhaustive list still available. A new on-disk database, faster compression, broad SCC parallelism and JIT tuning are not the first remedies: encoding costs 0.2 s, and concurrent heavy solves would trade unmeasured speed for higher peak memory.
 
 **Capability priorities.** Distinguish shared epilogues and interworking callback thunks from real source-level calls using byte provenance; add must-overwrite-on-normal-return summaries independently of may-effects. Make IRQ/BIOS and MIPS system-control/cache effects explicit before claiming more coverage. For larger N64 programs, require a segment/overlay map or witnessed load epoch before treating a PC as mapped executable code. Keep `image, context, PC, width, contracts, origin` on each query result across ISAs; a declared label, observed field, dynamically seen callback, bounded-fuzz receipt and exhaustive proof answer different questions. [REPORT.md](REPORT.md) records the opt-in rule-pack, Mem2Reg and L3 comparisons; they are not optimizations secretly included in this canonical sweep.
+
+## 3. Re-profile: shared sketches, guarded summaries and bounded witnesses
+
+Baseline: `9df15a6754` (sections 1–2). After: `ef1811b4e6`, the same release configuration, ROM digests and fresh-process methodology. One serial observation per command, not a median. The after index explicitly opts in to **aligned value-preserving private stack byte RAM for guarded interfaces only**; generic effects and executable canonical L1 do not acquire that assumption. SM64 still uses the default contract. The two schemas differ: rebuild the v2 snapshot instead of reading an absent v1 liveness fact as an empty set.
+
+```sh
+CARGO_NET_OFFLINE=true cargo build --locked --release -p emerald-save --example inspect_module --example verify_spec
+CARGO_NET_OFFLINE=true cargo build --locked --release -p arch-mips --example inspect_n64
+python3 tools/profile_index.py --out target/retypd-scaling/final --private-stack-values \
+  --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
+I=target/release/examples/inspect_module; DB=target/retypd-scaling/final/emerald-all.index
+"$I" --query-index "$DB" --callers ReadKeys
+"$I" --query-index "$DB" --global-struct gSaveBlock1Ptr --offset +0x490 --reads-only
+"$I" --real --symbol CalculateBaseDamage --max-functions 1 --index "$DB" --format brief \
+  --view clean --mem2reg --use-summaries --project project
+```
+
+| Full Emerald, same ROM | Before | After |
+|---|---|---|
+| Indexed function records | 15913 | 15913 |
+| Analyzed | 15576 | 15871 |
+| Failed | 337 | 42 |
+| Wall (s) | 94.161931 | 126.819 |
+| Peak RSS (KiB) | 483460 | 580796 |
+| Compressed index (bytes) | 1750448 | 1821802 |
+
+15,858 ELF rows → 15,856 distinct entries plus 57 discoveries in both runs. Coverage improved by **295 net functions**, not by skipping work: 315 previous failures now succeed, 22 still fail, and 20 formerly successful entries now hit bounds (19 closure, 1 affine state). The 1,000,000-slot field-sketch cap remains enforced against distinct stored slots. Failures *at that cap*: **326 → 0**. Remaining: 35 relation-budget, 5 affine-state, 2 affine-work. A record with unsupported instructions, unknown effects or indirect callers can succeed without being exhaustive. SM64 boot still reports 11 unsupported sites in 25 successful records.
+
+| Cluster (canonical discovery) | Before: analyzed/failed · wall · RSS | After: analyzed/failed · wall · RSS |
+|---|---|---|
+| emerald-cb2-overworld | 355 / 3 · 1.1578 s · 167,856 KiB | 358 / 0 · 1.0959 s · 111,252 KiB |
+| emerald-agb-main | 296 / 0 · 0.6072 s · 106,068 KiB | 296 / 0 · 0.6543 s · 105,848 KiB |
+| emerald-summary-getter | — | 22 / 0 · 0.8695 s · 207,936 KiB |
+| emerald-calculate-base-damage | 1 / 0 · 0.1768 s · 112,424 KiB | 1 / 0 · 0.2058 s · 109,772 KiB |
+| sm64-boot | 25 / 0 · 0.0476 s · 23,276 KiB | 25 / 0 · 0.0539 s · 23,328 KiB |
+
+| Disjoint full-ROM phase | Before s | After s |
+|---|---|---|
+| image/symbols | 0.050 | 0.050 |
+| decode | 1.203 | 0.523 |
+| canonical | 9.849 | 4.693 |
+| value/frame/stride | 2.402 | 10.893 |
+| Retypd | 62.553 | 98.705 |
+| SCC aggregation | 7.357 | 4.677 |
+| cross-module globals | 0.022 | 0.025 |
+| encode | 0.200 | 0.221 |
+| RSS sampling | 0.408 | 0.397 |
+| other discovery | 5.102 | 3.821 |
+| remainder | 5.015 | 2.815 |
+
+**Retypd breakdown** (nested in 98.705 s above; never added again):
+
+| Sub-stage | After s | % of Retypd |
+|---|---|---|
+| rule_setup | 6.209 | 6.29 |
+| variance_closure | 51.185 | 51.86 |
+| affine_projection | 22.247 | 22.54 |
+| sketch_record | 2.702 | 2.74 |
+| scalar_evidence | 5.846 | 5.92 |
+| scheme_projection | 2.618 | 2.65 |
+| other interface / instrumentation | 7.898 | 8.00 |
+
+The closure kernel totals 91.245 s. The specialization kernel subset is 1.447 s, **not** the entire cost of specialization: guard analysis, restricted CFG preparation and interfaces also cost time. 2,042 variants built, 7,861 applications, 28,173 fallbacks to generic interfaces; 371,494 aggregate guarded-solve nodes, 23,965 peak held under a 24,000-node cap. Generic conservative effects remain in force. In the 22-function getter closure, 21/34 canonical `GetMonData2` calls in `ExtractMonDataToSummaryStruct` used an exact guarded interface; nonmatching sites kept the generic one. In the separate `SetDisplayMonData` closure all 16 getter sites matched, including `0x080cec30` → `GetMonData2(r1=65)` and `0x080ced40` → `GetBoxMonData2(r1=1)`. These are exact call-site witnesses, not a closed world of field IDs.
+
+The bounded canonical body cache served 1,391 RAM + 14,522 spool hits, **zero re-lifts**, 8,388,575 RAM bytes and 86,507,909 spool bytes. Its enabled/disabled controls compare index bytes and provenance; v1 and v2 indices as a whole are intentionally different.
+
+### Precision at real sites
+
+Each row uses `--symbol NAME --max-functions 1 --format brief`. `stack` = `--view clean --mem2reg`; `l3` adds `--use-summaries --project project`; `aligned` additionally opts into `--assume-aligned-loads`. The first three keep ARM7 load rotation semantics; Mem2Reg/ABI-private L3 are conditional analysis views, not lossless executable IR.
+
+| Function | L1 view | Before blocks/ops/shapes | After blocks/ops/shapes |
+|---|---|---|---|
+| CB2_Overworld | canonical | 8 / 67 / 1 | 8 / 67 / 1 |
+| CB2_Overworld | stack | 8 / 61 / 1 | 8 / 61 / 1 |
+| CB2_Overworld | l3 | 8 / 61 / 1 | 7 / 30 / 1 |
+| CB2_Overworld | aligned | 8 / 61 / 1 | 7 / 30 / 1 |
+| AgbMain | canonical | 43 / 257 / 5 | 43 / 257 / 5 |
+| AgbMain | stack | 43 / 256 / 5 | 43 / 256 / 5 |
+| AgbMain | l3 | 43 / 256 / 5 | 43 / 139 / 5 |
+| AgbMain | aligned | 43 / 253 / 5 | 43 / 136 / 5 |
+| ExtractMonDataToSummaryStruct | canonical | 62 / 736 / 7 | 62 / 736 / 7 |
+| ExtractMonDataToSummaryStruct | stack | 62 / 702 / 7 | 62 / 702 / 7 |
+| ExtractMonDataToSummaryStruct | l3 | 62 / 702 / 7 | 62 / 442 / 7 |
+| ExtractMonDataToSummaryStruct | aligned | 59 / 693 / 7 | 59 / 433 / 7 |
+| CalculateBaseDamage | canonical | 281 / 2751 / 17 | 281 / 2751 / 17 |
+| CalculateBaseDamage | stack | 281 / 2450 / 21 | 281 / 2254 / 17 |
+| CalculateBaseDamage | l3 | 217 / 2042 / 21 | 196 / 971 / 14 |
+| CalculateBaseDamage | aligned | 215 / 1756 / 17 | 196 / 881 / 14 |
+
+`CalculateBaseDamage`, without assuming all dynamic loads are aligned: promoted-spill rotations **37 → 0** (stack), **31 → 0** (L3). L3 still has 30 nonstack rotates; deleting them would be wrong. PC/NZCV writes went from 55/172 to **0/0**. LR writes went from 53 to **18**, one for each remaining call under the link-register interface. The ABI-private L3 brief without assumed load alignment shrank from 159,885 to 91,117 bytes. Defender fields at +4, +10, +46 and +76 now share the input pointer, with guest witnesses before and after the held-item calls. `GetMonData2` now reports `0x806a538+0+4*%24, index 0..33` at `0x0806a52e`; `0x0806a45c` was a bias-distribution artifact.
+
+### Query size, liveness and remaining uncertainty
+
+| Query, fresh process | Before ms / stdout bytes | After ms / stdout bytes |
+|---|---|---|
+| who-touches-03005d90 | 151.167 / 498,289 | 161.022 / 79,503 |
+| global-struct-03005d8c | 150.830 / 544,516 | 158.808 / 152,426 |
+| global-struct-02024084 | 152.781 / 1,028,303 | 160.818 / 35,948 |
+| callers-ReadKeys | 124.197 / 274 | 138.001 / 327 |
+
+The smaller outputs are not faster cold starts: these processes still open and decode the entire, now larger, index. Samples are capped per field; counts are not sampled. Narrow a large layout with `--offset` or use `--all-witnesses` for the underlying sites. Querying `KEYINPUT --reads-only` gives two exact bv16 witnesses (`ReadKeys` at `0x080005e8`, `GetKeyInput` at `0x081d4174`), plus four withheld possible strided overlaps, **not** six proved reads. `gSaveBlock1Ptr +0x490 --reads-only` has no matching observed layout in this index; that is not proof no code reads it.
+
+`ReadKeys` now shows `AgbMain … at 0x800042c/ctx1 continuation-reads=[]` and `caller-dead outputs (among known callers only): [1]`. There are 2,987 caller-dead output cases **among known callers**; every function still allows unknown callers. `UpdateLinkAndCallCallbacks` has two local direct edges and separately reports transitive unresolved transfers. The full-ROM `ExtractMonDataToSummaryStruct` still exceeds the **relation** budget: its 34 original direct getter sites say `continuation-reads=unknown`, not `[]`. The smaller getter closure succeeds; it is not evidence that the full-ROM environment passed.
+
+### Updated engineering assessment
+
+**Prioritize variance closure and imported interface size**, not the field-sketch cap or another decoder rewrite. Variance closure alone takes 51.185 s (40.4% of wall) and relation capacity accounts for 35/42 failures. Affine projection is second at 22.247 s. Profile candidate-row generation per imported field before changing either bound. `InitDomeTrainers` spent 0.759 of 0.935 s in Retypd (15,948 nodes), `SwapHpBarsWithHpText` 0.708 of 0.746 s (19,967 nodes). `InitWindows` instead spent 0.654 of 0.874 s in abstract analysis: cap and measure repeated guard work separately. The optional JSON keeps every per-function row and separately attributes shared SCC work.
+
+**This is a coverage improvement, not a whole-ROM speed or memory win.** Total wall rose 34.7% and peak RSS rose 20.1%, despite halving canonicalization and lowering isolated CB2 peak RSS by 56,604 KiB. The highest full-ROM process watermark was observed at `ExtractMonDataToSummaryStruct` (`0x081c00f0`), 580,796 KiB peak vs 497,020 KiB resident at sampling. Phase-boundary RSS is cumulative and allocator-sensitive, not a measurement of one function's private allocations. This experiment changes both reachable imported evidence and guarded analysis; it does not assign the whole increase to either. Measure generic-vs-specialized closure rows and live allocation sizes before recommending broader specialization or parallel heavy SCCs.

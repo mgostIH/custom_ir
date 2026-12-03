@@ -35,10 +35,11 @@ def query_run(out, binary, source, args):
 
 
 def matrix(args, out, emerald_cli, n64_cli):
+    guarded = ["--index-private-stack-values"] if args.private_stack_values else []
     if args.smoke:
         return {
             "smoke-emerald-thumb": index_run(out, "smoke-emerald-thumb", emerald_cli,
-                                             ["--fixture", "thumb"]),
+                                             ["--fixture", "thumb", *guarded]),
             "smoke-sm64-fixture": index_run(out, "smoke-sm64-fixture", n64_cli,
                                           ["--fixture", "--max-functions", "1"]),
             "query-smoke-emerald": query_run(out, emerald_cli, "smoke-emerald-thumb",
@@ -53,12 +54,13 @@ def matrix(args, out, emerald_cli, n64_cli):
     for path in (*inputs, rom):
         if not path.is_file():
             raise ValueError(f"missing benchmark input: {path}")
-    real = ["--real", str(emerald)]
+    real = ["--real", str(emerald), *guarded]
     runs = {"emerald-all": index_run(out, "emerald-all", emerald_cli, real, inputs)}
     for name, symbol, cap in (
         ("emerald-cb2-overworld", "CB2_Overworld", "358"),
         ("emerald-agb-main", "AgbMain", "358"),
         ("emerald-calculate-base-damage", "CalculateBaseDamage", "1"),
+        ("emerald-summary-getter", "ExtractMonDataToSummaryStruct", "64"),
     ):
         runs[name] = index_run(out, name, emerald_cli,
                                [*real, "--symbol", symbol, "--max-functions", cap], inputs)
@@ -183,6 +185,8 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release/examples"),
                         help="directory of prebuilt release examples (default: %(default)s)")
     parser.add_argument("--smoke", action="store_true", help="run small embedded fixtures without ROMs")
+    parser.add_argument("--private-stack-values", action="store_true",
+                        help="assume aligned private stack byte RAM for Emerald guarded interfaces")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Linux is required (wait4 ru_maxrss in KiB)")

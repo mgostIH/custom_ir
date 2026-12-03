@@ -2,6 +2,64 @@
 
 The executable pipeline is L0 lift/replay → L1 canonicalization and equality saturation → additive L2 analysis. `cargo test` does not invoke Python, an assembler, a compiler for a guest ISA, or an emulator. No ROM or third-party test executable is bundled.
 
+## Retypd scaling and analyst inspection (from `9df15a6754`)
+
+| Commit | Change | Offline tests passed / ignored |
+|---|---|---:|
+| `9b6d65d116` | Share inherited component sketches and bounded witnesses; keep own observations authoritative. Eager-materialization oracle and 35-call × 60-field budget control. | 743 / 17 |
+| `64f12acded` | ABI-only post-call SP alignment and dead writes; biased switch normalization; distinguish unknown continuation reads from empty and local from transitive unresolved edges. | 754 / 20 |
+| `806b6d5d49` | Normal-return must-overwrite transfer, bounded constant-argument schemes, disjoint phase timing and bounded canonical body spool. | 771 / 21 |
+| `ef1811b4e6` | Group/filter direct, pointee and possible strided witnesses, matched-index live enrichment, hardware/symbol names, slice membership and closed-pipe handling. | 786 / 21 |
+
+**Full Emerald: 337 → 42 failures, but 94.162 → 126.819 s and 483,460 → 580,796 KiB peak RSS.** None of the 42 hits the field-sketch cap. Variance closure (51.185 s) is now the largest measured sub-stage. The canonical `CalculateBaseDamage` remains 2,751 ops; in the explicit ABI-private Mem2Reg + L3 view without assumed aligned loads it fell from 2,042 to 971 ops, with zero dead PC/NZCV writes or promoted-spill rotates. [PROFILE.md](PROFILE.md#3-re-profile-shared-sketches-guarded-summaries-and-bounded-witnesses) gives the per-view counts, cold-query times, retained limits, failed sites and reproduction commands.
+
+Two real distinctions worth preserving in a briefing:
+
+```text
+GetMonData2 @0x0806a52e: table origin=0x806a538 stride=+4B; index 0..33
+AgbMain@0x80003a4/ctx1 via direct (proved) at 0x800042c/ctx1 continuation-reads=[]
+caller-dead outputs (among known callers only): [1]
+```
+
+The first is a bound on the biased index, not a struct offset relative to an integer. The second is about `ReadKeys.r1` among known callers; a failed caller instead prints `continuation-reads=unknown`. An index loaded via `--index FILE` supplies evidence only, not executable summaries or proof of closed discovery. Neither the clean view nor guarded interface specialization weakens lossless L0/L1.
+
+### Verified on the profiled tree
+
+Both locked offline workspace gates passed at every stage; final Rust result **786 passed, 21 ignored**, strict Clippy exit 0. Cargo emits existing lint-inheritance *manifest* warnings from the sibling SAT workspace. The sole workspace `#[allow(unsafe_code)]` is still the Cranelift invocation boundary. No ROM, emulator or prover is needed for the non-ignored tests.
+
+| Opt-in check | Observed result |
+|---|---|
+| Lean kernel | 15 passed, including axiom audit and negative controls for SP alignment/rotation, dead writes, normal-return overwrite and guarded specialization. These prove transfer principles; not a machine-checked proof of the entire Rust analyzer. |
+| Z3 registry | 140 named rules checked; invalid guards and inequivalent controls detected. |
+| Unicorn | GBA: 10,240 sequences + 29 real fixture runs (egglog); MIPS64 BE: 167; x86-64: 916. |
+| Native / live mGBA | 12 native/eval/Unicorn loops, 4 unmapped controls, both linked AOT ABIs. Eight mGBA windows: 137 steps; branch `0x08000604` replayed with destinations `0x08000606` and `0x08000630`. Not a claim about all hardware paths. |
+| Inspectors | N64 example: 10 passed. Real `CalculateBaseDamage` spill/defender check: 1 passed using the matched ELF + ROM, not a skip. Both release inspectors exited successfully through `head`. |
+| `verify_spec` | Exact SAT: two camera routines and the aligned, bounded search. Both 1-bit camera mutants, the checksum off-by-one and the lossless odd-address search produced counterexamples. Six helpers × 10,000 seeded differential cases passed and regenerated the checked-in receipt manifest byte-for-byte; differential passes are not UNSAT proofs. |
+
+```sh
+export CARGO_NET_OFFLINE=true UV_OFFLINE=1
+cargo test --locked --workspace
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -p ir-lean -- --ignored
+cargo test --locked -p arch-mips --example inspect_n64
+POKEEMERALD_DIR="$(realpath ../Github/pokeemerald)" cargo test --locked -p emerald-save --test damage_alignment -- --ignored
+uv run tools/verify_rules.py
+uv run tools/diff_gba.py --egglog --require-real-fixtures
+uv run tools/diff_mips.py
+uv run tools/diff_x86.py
+uv run tools/diff_native.py --aot
+uv run tools/diff_mgba.py --real --output-dir target/retypd-scaling/verification/mgba-traces
+V=target/release/examples/verify_spec
+for f in GetCameraCoords SetCameraCoords; do "$V" --demo "$f" --real --sat --proof-dir "target/proof-$f"; done
+"$V" --demo GetBackgroundEventAtPosition --real --assume-aligned-loads --sat --proof-dir target/proof-search
+for f in CalculateChecksum __divsi3 __udivsi3 __modsi3 GetItemHoldEffect SanitizeItemId; do
+  "$V" --demo "$f" --real --fuzz --cases 10000 --seed 0x5eedcafe --export-summary target/reproduced/project
+done
+cmp project/facts/summaries.jsonl target/reproduced/project/facts/summaries.jsonl
+```
+
+Negative controls: add `--mutant --counterexample FILE` to the camera or checksum demo (omit `--export-summary`), or remove `--assume-aligned-loads` from the exact search and add `--counterexample FILE`; expect exit 1.
+
 ## What landed
 
 | Commit | Scope |
