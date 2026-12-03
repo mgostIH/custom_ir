@@ -79,6 +79,8 @@ pub struct Supplements<'a> {
     pub names: Option<&'a BTreeMap<Address, String>>,
     /// Validated image-bound human overlay; does not change analysis results.
     pub project: Option<&'a crate::project::Project>,
+    /// Explicit L3 analysis projection. Receipt evidence is not an implicit runtime replacement.
+    pub summary: Option<&'a crate::view::SummaryLog<'a>>,
     pub saturation: Option<&'a BTreeMap<Address, SaturationCounts>>,
     pub sat: &'a [SatSample],
     pub focus: &'a [Focus<'a>],
@@ -174,6 +176,7 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         .map_err(io::Error::other)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     write_header(out, input)?;
+    if let Some(log) = input.supplements.summary { write_summary_sites(out,input,log)?; }
     function::write(out, input, &layout, &effects)?;
     if input.supplements.emit_ir {
         let mut bytes = Vec::new();
@@ -200,6 +203,31 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     Ok(())
 }
 
+fn analyzed_ir(input:&Input<'_>) -> &'static str {
+    if input.supplements.summary.is_some() { "l3_conditional_projection" } else { input.view.name() }
+}
+
+fn write_summary_sites(out:&mut impl Write, input:&Input<'_>, log:&crate::view::SummaryLog<'_>) -> io::Result<()> {
+    for (caller,a) in &log.applied {
+        write_row(out,&json!({"kind":"summary_inline","caller":address(*caller),"callee":address(a.callee),
+            "base_view_site":site(a.site),"witness":a.pc.map(address),"guarded_original_fallback":a.guarded,
+            "evidence":a.mode.to_string(),"projection":a.projection.contract(),"justification":a.reason}))?;
+    }
+    for (caller,r) in &log.retained {
+        write_row(out,&json!({"kind":"retained_call","caller":address(*caller),"callee":r.callee.map(address),
+            "base_view_site":site(r.site),"witness":r.pc.map(address),"reason":r.reason}))?;
+    }
+    for (&(caller,block),call) in input.analysis.stateful_calls() {
+        use crate::l3::StatefulDisposition;
+        let (mode,reason)=match &call.disposition {StatefulDisposition::Applied=>("conditional_interface",None),
+            StatefulDisposition::Retained {reason}=>("unknown_boundary",Some(reason))};
+        write_row(out,&json!({"kind":"summary_stateful","caller":address(caller),"callee":address(call.callee),
+            "site":analyzed_site(input,caller,Site::Term(block)),"status":mode,"reason":reason,
+            "verification":call.verification(),"contract":call.contract()}))?;
+    }
+    Ok(())
+}
+
 fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let abi = input.abi;
     let mut mappings: Vec<_> = input.image.mappings.iter().collect();
@@ -210,7 +238,19 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "kind": "header",
         "format": FORMAT,
         "module": input.module,
-        "analyzed_ir": input.view.name(),
+        "analyzed_ir": analyzed_ir(input),
+        "base_ir": input.view.name(),
+        "l3_auxiliary_inputs": input.supplements.summary.map(|log|json!({
+            "scope":"static incoming ABI argument reads only; not an exhaustive callee/body or substitution proof",
+            "max_functions":64,"max_blocks_per_function":512,"max_indirect_targets":16,
+            "scanned":log.support.scanned,"diagnostic":log.support.diagnostic,
+            "read_sets":log.support.direct.iter().map(|(at,regs)|json!({"target":address(*at),"regs":regs})).collect::<Vec<_>>(),
+        })),
+        "l3_projection_contract": input.supplements.summary.map(|log| log.contract()),
+        "l3_callees": input.supplements.summary.map(|log| log.counts(input.analysis).iter().map(|(at,(inlined,modeled,retained))| {
+            let record=log.bound.get(at).map(|s|&s.record);
+            json!({"callee":address(*at),"receipt":record,"scalar_inlines":inlined,"modeled_stateful_interfaces":modeled,"retained_sites":retained})
+        }).collect::<Vec<_>>()),
         "rule_packs": match input.view {
             IrView::Canonical => Vec::new(),
             IrView::FactGuided | IrView::Unconditional => vec!["core"],

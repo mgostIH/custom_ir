@@ -1,6 +1,7 @@
 use crate::{
-    CallInfo, ImmutableLiteral, Signature,
+    ImmutableLiteral, Signature,
     frame::Frame,
+    l3::{StatefulCall, state::Sites},
     model::{
         Direction::{Produces, Requires},
         Strength::{Strong, Weak},
@@ -24,22 +25,28 @@ pub(crate) struct Local {
     pub facts: BTreeMap<Node, AbsVal>,
     pub scoped_nodes: Vec<Node>,
     pub signature: Signature,
-    pub calls: BTreeMap<BlockId, CallInfo>,
+    pub calls: BTreeMap<BlockId, LocalCall>,
     pub constant_accesses: Vec<(Site, ConstantAccess)>,
     pub strided: BTreeMap<Site, StridedAccess>,
+}
+
+pub(crate) struct LocalCall {
+    pub target: Option<Address>,
+    pub signature: Signature,
 }
 
 pub(crate) struct ExtractContext<'a> {
     pub indexed: Vec<IndexedObservation>,
     pub ranges: &'a ValueAnalysis,
     pub immutable_literals: &'a BTreeMap<Site, ImmutableLiteral>,
+    pub stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
 }
 
 type Regs = BTreeSet<RegId>;
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Interface {
-    inputs: Regs,
-    outputs: Regs,
+    pub inputs: Regs,
+    pub outputs: Regs,
 }
 pub(crate) fn destination(term: &Term) -> Option<Address> {
     if let Term::Call {
@@ -65,19 +72,31 @@ fn opaque(op: &Op) -> bool {
 fn preserved(abi: &Abi<'_>, r: RegId) -> bool {
     r == abi.stack_pointer || abi.callee_saved.contains(&r)
 }
-fn call_regs(term: &Term, known: &BTreeMap<Address, Interface>, abi: &Abi<'_>) -> Interface {
-    destination(term)
-        .and_then(|a| known.get(&a))
-        .cloned()
-        .unwrap_or_else(|| Interface {
-            inputs: abi.args.iter().copied().collect(),
-            outputs: abi.results.iter().copied().collect(),
-        })
+fn fallback_interface(abi: &Abi<'_>) -> Interface {
+    Interface {
+        inputs: abi.args.iter().copied().collect(),
+        outputs: abi.results.iter().copied().collect(),
+    }
+}
+
+struct Calls<'a> {
+    known: &'a BTreeMap<Address, Interface>,
+    stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
+    fallback: &'a Interface,
+}
+
+impl Calls<'_> {
+    fn interface(&self, block: BlockId, term: &Term) -> &Interface {
+        destination(term)
+            .and_then(|a| self.known.get(&a))
+            .or_else(|| self.stateful?.get(&block)?.interface())
+            .unwrap_or(self.fallback)
+    }
 }
 fn liveness(
     f: &Function,
     outputs: &Regs,
-    known: &BTreeMap<Address, Interface>,
+    calls: &Calls<'_>,
     abi: &Abi<'_>,
     frame: &Frame,
 ) -> Vec<Regs> {
@@ -91,7 +110,7 @@ fn liveness(
             }
             if matches!(b.term, Term::Call { .. }) {
                 live.retain(|r| preserved(abi, *r));
-                live.extend(call_regs(&b.term, known, abi).inputs);
+                live.extend(&calls.interface(BlockId(n as u32), &b.term).inputs);
             }
             if ordinary_exit(&b.term) {
                 let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
@@ -120,7 +139,7 @@ fn liveness(
 /// May-definitions of ABI result registers, restricted to paths reaching a normal exit.
 /// A callee can produce a new return or clobber a caller-saved value; neither a dead-end
 /// trap branch nor a pre-call value killed on every path contributes a return register.
-fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>, frame: &Frame) -> Regs {
+fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Regs {
     let mut before = vec![None; f.blocks.len()];
     before[0] = Some(Regs::new());
     let mut work = VecDeque::from([0]);
@@ -141,7 +160,7 @@ fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>, f
         }
         if matches!(b.term, Term::Call { .. }) {
             state.retain(|r| preserved(abi, *r));
-            state.extend(call_regs(&b.term, known, abi).outputs);
+            state.extend(&calls.interface(BlockId(n as u32), &b.term).outputs);
         }
         if ordinary_exit(&b.term) {
             let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
@@ -172,16 +191,19 @@ pub(crate) fn interfaces(
     abi: &Abi<'_>,
     components: impl IntoIterator<Item = impl IntoIterator<Item = Address>>,
     mut known: BTreeMap<Address, Interface>,
+    stateful: &Sites,
 ) -> BTreeMap<Address, Interface> {
     known.extend(fs.keys().map(|&a| (a, Interface::default())));
+    let fallback = fallback_interface(abi);
     for members in components {
         let members: Vec<_> = members.into_iter().collect();
         loop {
             let mut changed = false;
             for &a in &members {
                 let f = &fs[&a];
-                let outputs = returned(f, abi, &known, &frames[&a]);
-                let live = liveness(f, &outputs, &known, abi, &frames[&a]);
+                let calls = Calls { known: &known, stateful: stateful.get(&a), fallback: &fallback };
+                let outputs = returned(f, abi, &calls, &frames[&a]);
+                let live = liveness(f, &outputs, &calls, abi, &frames[&a]);
                 let inputs = abi
                     .args
                     .iter()
@@ -682,7 +704,7 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    ExtractContext { indexed, ranges, immutable_literals }: ExtractContext<'_>,
+    ExtractContext { indexed, ranges, immutable_literals, stateful }: ExtractContext<'_>,
     provenance: Option<&Provenance>,
 ) -> Local {
     let mut x = Extract {
@@ -729,7 +751,9 @@ pub(crate) fn extract(
         .entry(abi.stack_pointer)
         .or_insert(abi.pointer_width);
     let interface = &known[&key];
-    let live = liveness(f, &interface.outputs, known, abi, frame);
+    let fallback = fallback_interface(abi);
+    let call_interfaces = Calls { known, stateful, fallback: &fallback };
+    let live = liveness(f, &interface.outputs, &call_interfaces, abi, frame);
     let entries: Vec<BTreeMap<_, _>> = live
         .iter()
         .map(|rs| rs.iter().map(|&r| (r, x.register(r))).collect())
@@ -789,9 +813,9 @@ pub(crate) fn extract(
         }
         match &bb.term {
             Term::Call { .. } => {
-                let footprint = call_regs(&bb.term, known, abi);
+                let footprint = call_interfaces.interface(block, &bb.term);
                 let mut sig = Signature::default();
-                for r in footprint.inputs {
+                for &r in &footprint.inputs {
                     sig.inputs
                         .insert(r, *regs.entry(r).or_insert_with(|| x.register(r)));
                 }
@@ -809,14 +833,14 @@ pub(crate) fn extract(
                     });
                     *sp = result;
                 }
-                for r in footprint.outputs {
+                for &r in &footprint.outputs {
                     let val = x.register(r);
                     sig.outputs.insert(r, val);
                     regs.insert(r, val);
                 }
                 calls.insert(
                     block,
-                    CallInfo {
+                    LocalCall {
                         target: destination(&bb.term),
                         signature: sig,
                     },

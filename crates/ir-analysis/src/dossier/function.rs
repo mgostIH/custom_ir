@@ -37,7 +37,7 @@ pub(super) fn write(
             "kind": "function",
             "function": address(function),
             "name": project_name.or_else(|| input.supplements.names.and_then(|names| names.get(&function)).map(String::as_str)),
-            "analyzed_ir": input.view.name(),
+            "analyzed_ir": super::analyzed_ir(input),
             "blocks": body.blocks.len(),
             "signature": signature.map(|signature| present_signature(layout, signature)),
             "l1_ops": {

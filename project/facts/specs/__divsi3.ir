@@ -1,0 +1,9 @@
+// Wrapping signed 32-bit division, truncated toward zero. This build's
+// divide-by-zero path calls __div0 and returns zero.
+fn @signed_quotient(%dividend: bv32, %divisor: bv32) -> bv32 {
+entry:
+    %zero: bv1 = eq %divisor, 0:bv32
+    %quotient: bv32 = sdiv %dividend, %divisor
+    %result: bv32 = select %zero, 0:bv32, %quotient
+    ret %result
+}

@@ -15,6 +15,7 @@ pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb
   --assume-aligned-loads         Separate GBA L1 view; dynamic load alignment is a precondition
   --view canonical|guided|clean L1 for analysis; canonical by default (not available with --hardware)
   --mem2reg                     Promote proved private stack locals; implies clean (not available with --hardware)
+  --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --emit-ir                     Include annotated L1 (always included by brief)
   --slice return|reg:r0|mmio|site:bN:I   Focus a slice in the reported L1 (repeatable)";
 
@@ -47,6 +48,8 @@ pub(super) struct Options {
     pub slices: Vec<String>,
     pub index: ir_analysis::index::driver::IndexOptions,
     pub project: Option<ir_analysis::project::Project>,
+    pub use_summaries: bool,
+    pub bound: Option<ir_analysis::project::BoundSummaries>,
 }
 
 impl Options {
@@ -128,6 +131,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                     .ok_or_else(|| format!("invalid --max-functions {raw:?}; expected a positive integer"))?;
             }
             "--assume-aligned-loads" => options.assume_aligned_loads = true,
+            "--use-summaries" => options.use_summaries = true,
             "--emit-ir" => options.emit_ir = true,
             "--slice" => options.slices.push(value()?),
             "--" if source.is_some() => {
@@ -138,6 +142,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             _ if source.is_some() => positional.push(arg),
             _ => return Err(format!("unexpected argument {arg:?}\n{USAGE}")),
         }
+    }
+    if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some() || source.as_deref() == Some("--hardware")) {
+        return Err("--use-summaries requires --project and a separate inspection, not canonical indexing or hardware replay".into());
     }
     if source.as_deref() == Some("--hardware") && (view.is_some() || mem2reg) {
         return Err("--hardware does not support --view or --mem2reg; capture replay and its correlation view are fixed. Use --real for opt-in analysis views".into());

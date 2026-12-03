@@ -1,0 +1,13 @@
+// gItems is resolved independently from its paired ELF data symbol.
+fn @get_item_hold_effect(%item: bv32) -> bv32 {
+entry:
+    %id: bv32 = and %item, 0xffff:bv32
+    %valid: bv1 = ule %id, 376:bv32
+    %index: bv32 = select %valid, %id, 0:bv32
+    %offset: bv32 = mul %index, 44:bv32
+    %row: bv32 = add %offset, 0x085839a0:bv32
+    %address: bv32 = add %row, 18:bv32
+    %byte: bv8 = read_mem[bv8, le, align=1] %address
+    %result: bv32 = zext[bv32] %byte
+    ret %result
+}

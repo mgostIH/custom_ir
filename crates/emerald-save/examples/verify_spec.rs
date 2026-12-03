@@ -1,7 +1,7 @@
 //! Prove or test an explicit interface between a lifted guest and a mnemonic IR specification.
 use std::{error::Error, fs, io::{self, Write}, path::Path, process::ExitCode};
 
-use ir_sat::spec::{Counterexample, Verdict, differential, exact, replay};
+use ir_sat::spec::{Counterexample, Verdict, differential_with_register_cases, exact, replay};
 
 #[path = "verify/cli.rs"]
 mod cli;
@@ -9,6 +9,8 @@ mod cli;
 mod contract;
 #[path = "verify/demo.rs"]
 mod demo;
+#[path = "verify/export.rs"]
+mod export;
 #[path = "verify/load.rs"]
 mod load;
 
@@ -42,7 +44,7 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
         "lossless GBA lift"
     };
     let aligned = options.aligned;
-    let (binary, spec, contract) = match options.input {
+    let (binary, spec, contract, samples, summary) = match options.input {
         Input::Files { guest, spec, contract } => {
             let view = if matches!(guest, Guest::Ir(_)) { "supplied mnemonic guest IR" } else { view };
             let layer = if matches!(guest, Guest::Ir(_)) { "" } else { "L0 of " };
@@ -50,7 +52,7 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
             let spec = load::ir(spec)?;
             let contract = contract::read(contract)?;
             writeln!(out, "View: {layer}{view}")?;
-            (binary, spec, contract)
+            (binary, spec, contract, demo::SamplePlan::Default, None)
         }
         Input::Demo { name, real, mutant } => {
             let (domain, layer) = demo::domain(name, aligned)?;
@@ -61,6 +63,9 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
                     let path = Path::new(cli::DEFAULT_REAL);
                     for image in ["pokeemerald.elf", "pokeemerald.gba"] {
                         if !path.join(image).try_exists()? {
+                            if options.export_summary.is_some() {
+                                return Err(format!("cannot export {name}: missing {image} in {}", path.display()).into());
+                            }
                             writeln!(out, "SKIPPED {name}: missing {image} in {}; no fixture substituted", path.display())?;
                             return Ok(Outcome::Skipped);
                         }
@@ -68,10 +73,12 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
                     Some(path)
                 }
             };
-            let loaded = demo::load(name, checkout, mutant, aligned, options.lift_budget)?;
+            let demo::Loaded { binary, spec, contract, samples, export } = demo::load(
+                name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(),
+            )?;
             let origin = if checkout.is_some() { "real paired ELF/ROM" } else { "embedded offline fixture" };
             writeln!(out, "Demo: {name} ({origin}{})\nView: {layer} of {view}\nDomain: {domain}", if mutant { ", mutant spec" } else { "" })?;
-            loaded
+            (binary, spec, contract, samples, export)
         }
     };
     writeln!(out, "Data buses: binary={:?}, spec={:?}", contract.binary_bus, contract.spec_bus)?;
@@ -79,7 +86,7 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
         Check::Exact { limits, proof_dir } => (exact(&binary, &spec, &contract, limits), proof_dir, None),
         Check::Differential(test) => {
             writeln!(out, "Testing {} cases (seed {:#x}, block budget {} per run)", test.cases, test.seed, test.block_budget)?;
-            (differential(&binary, &spec, &contract, test), None, Some(test.seed))
+            (differential_with_register_cases(&binary, &spec, &contract, test, |case| samples.overrides(case)), None, Some(test.seed))
         }
         Check::Replay { file, block_budget } => {
             let inputs = contract::replay_case(file, &contract, aligned)?;
@@ -108,6 +115,12 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
         }
         Verdict::DifferentialPassed { cases, elapsed_ms } => {
             writeln!(out, "DIFFERENTIAL PASSED: {cases} cases in {elapsed_ms} ms (not a proof)")?;
+            if let Some((source, dir)) = summary.zip(options.export_summary) {
+                let receipt = source.write(dir, cases, seed.expect("differential test seed"))?;
+                writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={}\nSpec artifact: {}/facts/{} sha1={}",
+                    dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
+                writeln!(out, "Projection: {}\nTest domain: {}", receipt.contract.domain, receipt.contract.test_domain)?;
+            }
             Ok(Outcome::Success)
         }
         Verdict::Counterexample(item) => {
@@ -297,6 +310,82 @@ entry:
     }
 
     #[test]
+    fn nested_machine_resume_requires_both_address_and_context() -> Result<()> {
+        let tmp = Temp::new()?;
+        let spec = tmp.file("spec.ir", MACHINE_SPEC)?;
+        let mut interface: serde_json::Value = serde_json::from_str(MACHINE_CONTRACT)?;
+        interface["registers"].as_array_mut().expect("registers").push(serde_json::json!({
+            "id": 13, "init": {"fixed": "0x03007ef0:bv32"}
+        }));
+        interface["regions"] = serde_json::json!([
+            {"base":"0x03007eec", "kind":"ram", "bytes":[{"hex":"00000000"}]}
+        ]);
+        interface["preserved"] = serde_json::json!([13]);
+        let contract = tmp.file("contract.json", serde_json::to_vec(&interface)?)?;
+        let base = [0xb500u16, 0x3000, 0xf000, 0xf804, 0x3001, 0xbc02, 0x4708, 0x3000];
+        for (tail, expected) in [
+            (&[0x4770u16][..], None),                               // bx lr
+            (&[0x4671, 0x2201, 0x4391, 0x4708][..], Some("ContextId(0)")), // ARM, same aligned PC
+            (&[0x4671, 0x3102, 0x4708][..], Some("134217930")),     // Thumb, decoded PC + 2
+        ] {
+            let mut rom = vec![0; (load::FIXTURE_ENTRY - emerald_save::cartridge::ROM) as usize];
+            rom.extend(base.iter().chain(tail).flat_map(|op| op.to_le_bytes()));
+            let path = tmp.file("nested.gba", rom)?;
+            let result = run(&["--rom", &path, "--entry", "0x080000c0", "--mode", "thumb", "--spec", &spec,
+                "--contract", &contract, "--fuzz", "--cases", "8"]);
+            if let Some(expected) = expected {
+                let error = result.expect_err("bad nested exit may not resume or pass").to_string();
+                assert!(error.contains("wrong exit") && error.contains(expected), "{error}");
+            } else {
+                assert_eq!(result?.0, Outcome::Success);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paired_verdict_export_is_idempotent_and_rejects_conflicts() -> Result<()> {
+        use emerald_save::cartridge::parse_elf;
+        use ir_analysis::project::{Project, Verification};
+
+        let tmp = Temp::new()?;
+        let elf = include_bytes!("verify/data/thumb.elf");
+        tmp.file("pokeemerald.elf", elf)?;
+        let mut rom = demo::fixture_rom(&parse_elf(elf)?)?;
+        let rom_path = tmp.file("pokeemerald.gba", &rom)?;
+        let dir = tmp.path("receipt-project");
+        let failed = tmp.path("failed-project");
+        let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
+        let args = ["--demo", "SanitizeItemId", "--real", checkout, "--fuzz"];
+        let bad = [&args[..], &["--block-budget", "1", "--export-summary", &failed]].concat();
+        assert!(run(&bad).expect_err("verification must fail when out of fuel").to_string().contains("INCONCLUSIVE"));
+        assert!(!Path::new(&failed).exists());
+
+        let good = [&args[..], &["--export-summary", &dir]].concat();
+        let (status, out) = run(&good)?;
+        assert_eq!(status, Outcome::Success);
+        assert!(out.contains("DIFFERENTIAL PASSED: 10000 cases") && out.contains("Summary receipt:"));
+        let project_dir = Path::new(&dir);
+        let project = Project::load(project_dir)?;
+        assert_eq!(project.summaries.len(), 1);
+        assert_eq!(project.summaries[0].verification, Verification::CraneliftDifferential { cases: 10_000, seed: 0x5eed_cafe });
+        let index = project_dir.join("facts/summaries.jsonl");
+        let original = fs::read(&index)?;
+        assert_eq!(run(&good)?.0, Outcome::Success);
+        assert_eq!(fs::read(&index)?, original);
+
+        let conflict = [&good[..], &["--seed", "42"]].concat();
+        assert!(run(&conflict).expect_err("different evidence cannot replace a receipt").to_string().contains("already exists"));
+        assert_eq!(fs::read(&index)?, original);
+
+        rom.push(0); // Outside the paired ELF's sections, but still part of the image identity.
+        fs::write(rom_path, rom)?;
+        assert!(run(&good).expect_err("different image cannot append").to_string().contains("project SHA-1 mismatch"));
+        assert_eq!(fs::read(index)?, original);
+        Ok(())
+    }
+
+    #[test]
     fn cli_rejects_missing_contract_and_ambiguous_or_irrelevant_options() {
         for args in [
             &["--fixture", "--spec", "spec.ir"][..],
@@ -306,6 +395,12 @@ entry:
             &["--demo", "f", "--fuzz", "--proof-dir", "proof"],
             &["--demo", "f", "--sat", "--seed", "1"],
             &["--demo", "f", "--sat", "--fuzz"],
+            &["--demo", "__divsi3", "--fuzz", "--export-summary", "project"],
+            &["--demo", "__divsi3", "--real", "--fuzz", "--mutant", "--export-summary", "project"],
+            &["--demo", "__divsi3", "--real", "--fuzz", "--cases", "9999", "--export-summary", "project"],
+            &["--demo", "__divsi3", "--real", "--replay", "witness", "--export-summary", "project"],
+            &["--demo", "__divsi3", "--real", "--fuzz", "--assume-aligned-loads", "--export-summary", "project"],
+            &["--demo", "GetCameraCoords", "--real", "--fuzz", "--export-summary", "project"],
         ] {
             assert!(cli::parse(args).is_err(), "accepted {args:?}");
         }

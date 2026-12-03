@@ -5,7 +5,7 @@ use ir_analysis::{
     discover::{DiagnosticKind, EdgeEvidence, Limits},
     dossier::{self, Image, Input, IrView, Supplements},
     frame::FrameContract,
-    project::{CodeRange, ObjectKind, Project, SummaryMode, TargetKind, TargetOrigin},
+    project::{CodeRange, ObjectKind, Project, RegisterBinding, TargetKind, TargetOrigin, ValueConstraint, ValuePrecondition, Verification, VerifiedSummary},
 };
 use ir_core::{ast::Term, memory::MemoryContract, provenance::Address};
 use serde_json::{Value, json};
@@ -16,6 +16,8 @@ const ENTRY: Address = Address { context: THUMB, pc: ROM + 0x100 };
 const IMAGE: &[u8] = include_bytes!("fixtures/project/image.gba");
 const MANIFEST: &str = include_str!("fixtures/project/manifest.json");
 const SUMMARY: &str = include_str!("fixtures/project/facts/summaries.jsonl");
+const SPEC: &str = include_str!("fixtures/project/facts/specs/fixture.ir");
+const TARGET: Address = Address { context: THUMB, pc: ROM + 0x108 };
 
 fn fixture() -> Result<Project, String> {
     Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project"))
@@ -35,7 +37,7 @@ fn loader_ties_code_and_readonly_to_independent_admission() -> Result<(), String
     assert_eq!(project.manifest.frame_contract(), Some(FrameContract::AbiPrivateLocals));
     assert_eq!(project.manifest.memory_contract(), Some(MemoryContract::Normal));
     assert_eq!(project.manifest.selected_rule_packs().expect("declared fixture rule packs").names().collect::<Vec<_>>(), ["core", "idioms", "arch_arm"]);
-    assert_eq!(project.summaries[0].mode, SummaryMode::Bounded);
+    assert_eq!(project.summaries[0].verification, Verification::CraneliftDifferential { cases: 1, seed: 0 });
     assert!(project.specs["specs/fixture.ir"].contains("@fixture_return"));
 
     let allowed = CodeRange { context: THUMB.0, start: ENTRY.pc + 2, end: ENTRY.pc + 4 };
@@ -184,7 +186,7 @@ fn rejects_bad_summary_paths_types_and_symbolic_links() {
     dir.write("manifest.json", MANIFEST);
     dir.write("facts/summaries.jsonl", SUMMARY.replace("specs/fixture.ir", "specs/../outside.ir"));
     dir.load_error("specs/*.ir");
-    dir.write("facts/summaries.jsonl", SUMMARY.replace("bounded", "verified"));
+    dir.write("facts/summaries.jsonl", SUMMARY.replace("cranelift_differential", "verified"));
     dir.load_error("unknown variant");
     dir.write("facts/summaries.jsonl", SUMMARY);
     dir.load_error("specs");
@@ -193,4 +195,129 @@ fn rejects_bad_summary_paths_types_and_symbolic_links() {
         std::os::unix::fs::symlink(dir.0.join("outside"), dir.0.join("facts/specs")).expect("valid test fixture");
         dir.load_error("symbolic link");
     }
+}
+
+#[test]
+fn binds_a_self_contained_receipt_and_checks_actual_image_and_target_bytes() -> Result<(), String> {
+    let project = fixture()?;
+    let fetch = |address, len| {
+        assert_eq!((address, len), (TARGET, 2));
+        Ok(&IMAGE[0x108..0x10a])
+    };
+    let bound = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, fetch)?;
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound.get(&TARGET).expect("bound target").record, project.summaries[0]);
+    drop(project);
+    assert_eq!(bound.get(&TARGET).expect("owned spec").spec.name, "fixture_return");
+    assert!(bound.get(&ENTRY).is_none());
+
+    let project = fixture()?;
+    let mut different_image = IMAGE.to_vec();
+    different_image[0] ^= 1;
+    let wrong_image = project.bind_summaries(&different_image, "gba", "aapcs", &AAPCS, |_, _| {
+        panic!("no target lookup on wrong image");
+    }).expect_err("invalid summary must be rejected");
+    assert!(wrong_image.contains("project SHA-1 mismatch"));
+    let wrong_abi = project.bind_summaries(IMAGE, "mips", "o32", &AAPCS, |_, _| {
+        panic!("no target lookup on wrong ISA/ABI");
+    }).expect_err("invalid summary must be rejected");
+    assert!(wrong_abi.contains("project ISA/ABI mismatch"));
+    let wrong_bytes = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, |_, _| Ok(&IMAGE[0x100..0x102])).expect_err("invalid summary must be rejected");
+    assert!(wrong_bytes.contains("target SHA-1 mismatch"));
+    let truncated = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, |_, _| Ok(&IMAGE[0x108..0x109])).expect_err("invalid summary must be rejected");
+    assert!(truncated.contains("target length mismatch"));
+    let extended = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, |_, _| Ok(&IMAGE[0x108..0x10c])).expect_err("invalid summary must be rejected");
+    assert!(extended.contains("target length mismatch"));
+    let copy = IMAGE[0x108..0x10a].to_vec();
+    let detached = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, |_, _| Ok(&copy)).expect_err("invalid summary must be rejected");
+    assert!(detached.contains("not a slice of the bound image"));
+    Ok(())
+}
+
+#[test]
+fn rejects_stale_receipt_metadata_and_specs_before_target_lookup() -> Result<(), String> {
+    let dir = Scratch::new();
+    dir.write("manifest.json", MANIFEST);
+    dir.write("facts/summaries.jsonl", SUMMARY);
+    dir.write("facts/specs/fixture.ir", format!("{SPEC}\n// same signature, different bytes\n"));
+    dir.load_error("spec SHA-1 mismatch");
+    dir.write("facts/specs/fixture.ir", SPEC);
+
+    let mut value: Value = serde_json::from_str(SUMMARY).expect("valid fixture receipt");
+    value["contract"]["domain"] = json!("Edited projection");
+    dir.write("facts/summaries.jsonl", value.to_string());
+    dir.load_error("receipt SHA-1 mismatch");
+    for (field, changed) in [("body_len", json!(4)), ("verification", json!({"kind":"cranelift_differential","cases":2,"seed":0}))] {
+        let mut value: Value = serde_json::from_str(SUMMARY).expect("valid fixture receipt");
+        value[field] = changed;
+        dir.write("facts/summaries.jsonl", value.to_string());
+        dir.load_error("receipt SHA-1 mismatch");
+    }
+
+    dir.write("facts/summaries.jsonl", SUMMARY);
+    let mut manifest: Value = serde_json::from_str(MANIFEST).expect("valid fixture manifest");
+    manifest["sha1"] = json!("0".repeat(40));
+    dir.write("manifest.json", manifest.to_string());
+    dir.load_error("summary image SHA-1 mismatch");
+
+    let mut project = fixture()?;
+    project.summaries[0].contract.test_domain.push_str("; stale");
+    let error = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, |_, _| {
+        panic!("no target lookup after contract edits");
+    }).expect_err("invalid summary must be rejected");
+    assert!(error.contains("receipt SHA-1 mismatch"));
+    Ok(())
+}
+
+#[test]
+fn sealing_checks_the_interface_and_exact_artifact_digests_are_checked_on_load() -> Result<(), String> {
+    let project = fixture()?;
+    let fixture = &project.summaries[0];
+    let seal = |contract, verification, footprint, spec_text| VerifiedSummary::seal(
+        TARGET.into(), IMAGE, &IMAGE[0x108..0x10a], fixture.spec.clone(), spec_text,
+        contract, verification, footprint, &AAPCS,
+    );
+    assert_eq!(seal(fixture.contract.clone(), fixture.verification.clone(), fixture.footprint.clone(), SPEC)?, *fixture);
+
+    let mut contract = fixture.contract.clone();
+    contract.clobbers.push(13);
+    let error = seal(contract, fixture.verification.clone(), fixture.footprint.clone(), SPEC).expect_err("invalid summary must be rejected");
+    assert!(error.contains("also declared as a result, write or clobber"));
+    let mut contract = fixture.contract.clone();
+    contract.parameters.push(RegisterBinding { register: 0, width: 32 });
+    contract.preconditions.push(ValuePrecondition {
+        register: 0, width: 32, constraint: ValueConstraint::UnsignedRange { min: 0, max: 1 << 32 },
+    });
+    let mut footprint = fixture.footprint.clone();
+    footprint.register_reads.push(0);
+    let error = seal(contract.clone(), fixture.verification.clone(), footprint.clone(), SPEC).expect_err("invalid summary must be rejected");
+    assert!(error.contains("invalid summary precondition range"));
+    contract.preconditions.clear();
+    let error = seal(contract, fixture.verification.clone(), footprint, SPEC).expect_err("invalid summary must be rejected");
+    assert!(error.contains("spec signature does not match"));
+
+    // Test only artifact binding; even genuine artifact digests cannot prove
+    // that the CNF represents this machine program or its projection.
+    let cnf = b"p cnf 1 2\n1 0\n-1 0\n";
+    let drat = b"0\n";
+    let digest = |bytes: &[u8]| image_sha1(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let cnf_sha1 = digest(cnf);
+    let drat_sha1 = digest(drat);
+    let receipt = seal(fixture.contract.clone(), Verification::ExactSatDrat {
+        cnf_sha1: cnf_sha1.clone(), drat_sha1: drat_sha1.clone(),
+    }, fixture.footprint.clone(), SPEC)?;
+    let dir = Scratch::new();
+    dir.write("manifest.json", MANIFEST);
+    dir.write("facts/specs/fixture.ir", SPEC);
+    dir.write("facts/summaries.jsonl", serde_json::to_string(&receipt).expect("valid fixture receipt"));
+    let cnf_path = format!("facts/proofs/{cnf_sha1}.cnf");
+    dir.load_error(&cnf_path);
+    dir.write(&cnf_path, b"wrong artifact");
+    dir.load_error("proof SHA-1 mismatch");
+    dir.write(&cnf_path, cnf);
+    dir.write(&format!("facts/proofs/{drat_sha1}.drat"), drat);
+    let project = Project::load(&dir.0)?;
+    let bound = project.bind_summaries(IMAGE, "gba", "aapcs", &AAPCS, |_, _| Ok(&IMAGE[0x108..0x10a]))?;
+    assert_eq!(bound.get(&TARGET).expect("bound exact receipt").record, receipt);
+    Ok(())
 }

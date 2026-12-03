@@ -29,7 +29,7 @@ const FIELD_ROOTS: &[&str] = &[
     "GetBackgroundEventAtPosition",
 ];
 
-pub(super) fn run(dir: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
         let message = format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display());
@@ -41,10 +41,22 @@ pub(super) fn run(dir: &Path, options: &Options, out: &mut impl Write) -> Result
         }.map_err(|error| error.to_string());
     };
     let elf = parse_elf(&elf_bytes)?;
-    let digest = hex_digest(image_sha1(&rom));
-    if options.index.index_out.is_some() || options.queries_elf()
-        || options.project.as_ref().is_some_and(|p| !p.entries.is_empty()) {
-        let cartridge = ExecutableRom::new(&elf, &rom)?;
+    let query = options.index.index_out.is_some() || options.queries_elf()
+        || options.project.as_ref().is_some_and(|p| !p.entries.is_empty());
+    let cartridge = (query || options.use_summaries).then(||ExecutableRom::new(&elf,&rom)).transpose()?;
+    let digest = if options.use_summaries {
+        let project=options.project.as_ref().ok_or("--use-summaries requires --project")?;
+        let catalog=cartridge.as_ref().expect("requested matched image").function_catalog();
+        options.bound=Some(project.bind_summaries(&rom,"gba","aapcs",&AAPCS,|entry,len| {
+            if catalog.get(&entry).is_none_or(|(_,size)|*size!=len || len==0) {
+                return Err(format!("summary extent does not match executable ELF function {entry:?}"));
+            }
+            emerald_save::cartridge::rom_bytes(&rom,entry.pc,usize::try_from(len).map_err(|e|e.to_string())?)
+        })?);
+        project.manifest.sha1.clone()
+    } else { hex_digest(image_sha1(&rom)) };
+    if query {
+        let cartridge = cartridge.as_ref().expect("queried matched image");
         let project_entries = options.project.as_ref().map(|p| &p.entries);
         let mut queried = options.entries.clone();
         if let Some(extra) = project_entries {
@@ -90,13 +102,14 @@ pub(super) fn run(dir: &Path, options: &Options, out: &mut impl Write) -> Result
             frame: FrameContract::AbiPrivateLocals,
         }, |address| cartridge.decode(address, lifter), true);
     }
-    let readonly = verified_rom(&elf, &rom)?;
+    let validated;
+    let readonly=if let Some(cart)=&cartridge { cart.readonly() } else { validated=verified_rom(&elf,&rom)?; &validated };
     let symbols = Symbols::read(&elf, None)?;
     let save = Program::new(&elf, &rom, &symbols, SAVE_ROOTS, SAVE_HELPERS, &[SAVE_EXTERNAL])?;
     let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
     let origin = "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
-    save.inspect(out, options, "Emerald save", &readonly, &digest, origin)?;
-    field.inspect(out, options, "Emerald camera/field", &readonly, &digest, origin)
+    save.inspect(out, options, "Emerald save", readonly, &digest, origin)?;
+    field.inspect(out, options, "Emerald camera/field", readonly, &digest, origin)
 }
 
 #[derive(Clone, Copy)]

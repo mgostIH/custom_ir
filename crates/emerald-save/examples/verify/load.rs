@@ -3,7 +3,10 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, fs, path::Path};
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, checked_assume_aligned_loads};
 use emerald_save::cartridge::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address, parse_elf};
-use ir_core::{ast::{ContextId, Function}, provenance::Address};
+use ir_core::{
+    ast::{Binary, Binding, Bits, Block, BlockId, ContextId, Edge, Function, Inst, Op, Operand, Term, ValueId, Width},
+    provenance::Address,
+};
 use ir_passes::cfg::{link, window_exits};
 
 use super::cli::Guest;
@@ -101,6 +104,8 @@ fn lift(
     let mut seen = BTreeSet::from([entry]);
     let mut pending = VecDeque::from([entry]);
     let mut units = BTreeMap::new();
+    let mut resumes = BTreeSet::new();
+    let mut dynamic = Vec::new();
     while let Some(address) = pending.pop_front() {
         let Some(unit) = decode(address, lifter).map_err(|error| format!("lift at {address:?}: {error}"))? else {
             continue;
@@ -109,10 +114,81 @@ fn lift(
             return Err(format!("lift window budget exhausted at {address:?} (limit {budget})"));
         }
         let (_, exits) = window_exits(address, &unit)?;
-        for (_, target) in exits {
+        if let Some(call) = unit.direct_call {
+            resumes.insert((call.target, call.resume));
+            for destination in [call.target, call.resume] {
+                if seen.insert(destination) { pending.push_back(destination); }
+            }
+        }
+        for &(_, target) in &exits {
             if seen.insert(target) { pending.push_back(target); }
         }
+        dynamic.extend(unit.function.blocks.iter().enumerate().filter_map(|(i, block)| {
+            let id = BlockId(i as u32);
+            (matches!(block.term, Term::IndirectJump { .. }) && !exits.iter().any(|&(b, _)| b == id))
+                .then_some((address, i))
+        }));
         units.insert(address, unit);
     }
+    let resumes: BTreeSet<_> = resumes.into_iter()
+        .filter_map(|(target, resume)| (units.contains_key(&target) && units.contains_key(&resume)).then_some(resume))
+        .collect();
+    for (address, block) in dynamic {
+        let direct = units[&address].direct_call.filter(|call| call.block.0 as usize == block);
+        // Thumb BL's suffix reads the architectural LR written by the prefix.
+        // Pure SSA alone cannot see through that read; use the decoded call's
+        // direct destination only as a guard against the computed transfer.
+        if let Some(call) = direct {
+            if units.contains_key(&call.target) {
+                guard_targets(&mut units.get_mut(&address).expect("decoded call window").function, block, [call.target]);
+            }
+        } else if !resumes.is_empty() {
+            guard_targets(&mut units.get_mut(&address).expect("decoded exit window").function, block, resumes.iter().copied());
+        }
+    }
     link(entry, &units)
+}
+
+// These are machine destinations, not ABI return guesses: a taken direct BL has
+// already updated the architectural LR and transferred to decoded callee code.
+// Route an indirect transfer to a decoded continuation only when both actual
+// operands equal the recorded address. The CPU has no separate call stack, and
+// every other indirect target (including the outer exit) remains an actual exit.
+fn guard_targets(f: &mut Function, block: usize, destinations: impl IntoIterator<Item = Address>) {
+    let fallback = f.blocks[block].term.clone();
+    let Term::IndirectJump { context, target } = &fallback else { unreachable!() };
+    let mut next = f.params.iter().chain(f.blocks.iter().flat_map(|b| {
+        b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
+    })).map(|b| b.id.0).max().map_or(0, |id| id + 1);
+    let mut here = block;
+    for destination in destinations {
+        let context_value = Operand::Imm(Bits::from_u64(Width::B32, u64::from(destination.context.0)));
+        let target_value = Operand::Imm(Bits::from_u64(Width::B32, destination.pc));
+        let bb = &mut f.blocks[here];
+        let mut emit = |op, a, b| {
+            let id = ValueId(next);
+            next += 1;
+            bb.insts.push(Inst {
+                results: vec![Binding { id, width: Width::B1 }],
+                op: Op::Binary(op),
+                args: vec![a, b],
+            });
+            Operand::Value(id)
+        };
+        let same_context = emit(Binary::Eq, context.clone(), context_value.clone());
+        let same_target = emit(Binary::Eq, target.clone(), target_value.clone());
+        let cond = emit(Binary::And, same_context, same_target);
+        let yes = f.blocks.len();
+        let no = yes + 1;
+        f.blocks[here].term = Term::BranchIf {
+            cond,
+            yes: Edge { block: BlockId(yes as u32), args: Vec::new() },
+            no: Edge { block: BlockId(no as u32), args: Vec::new() },
+        };
+        f.blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::IndirectJump {
+            context: context_value, target: target_value,
+        } });
+        f.blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: fallback.clone() });
+        here = no;
+    }
 }

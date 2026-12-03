@@ -19,6 +19,7 @@ mod extract;
 pub mod frame;
 pub mod globals;
 pub mod index;
+pub mod l3;
 pub mod layout;
 mod literal;
 pub mod mem2reg;
@@ -49,6 +50,8 @@ pub struct Signature {
 pub struct CallInfo {
     pub target: Option<Address>,
     pub signature: Signature,
+    /// Matched stateful L3 contract, or the reason this site kept the unknown-callee boundary.
+    pub stateful: Option<l3::StatefulCall>,
 }
 pub struct Analysis {
     pub types: Vec<Inferred>,

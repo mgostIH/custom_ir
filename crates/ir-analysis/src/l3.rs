@@ -1,0 +1,327 @@
+//! Opt-in L3 presentation of image-bound machine summaries. This never changes the
+//! discovery artifact or upgrades empirical differential evidence to a theorem.
+mod guards;
+mod inline;
+mod inputs;
+mod liveness;
+pub(crate) mod state;
+pub use inputs::CalleeInputs;
+pub use state::{analyze, StatefulCall, StatefulDisposition};
+
+use std::{collections::{BTreeMap, BTreeSet, HashSet, VecDeque}, fmt};
+
+use arch_common::Abi;
+use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
+
+use crate::{extract::destination, project::{
+    BoundSummaries, BoundSummary, SummaryContract, SummaryStack, ValuePrecondition, Verification,
+}};
+
+pub const ABI_REGISTER_PROJECTION_CONTRACT: &str = "normal memory (no fault register snapshots); normal returns expose ABI result and preserved registers, not the full register bank; live continuation register uses and opaque observations are preserved";
+pub const ABI_PRIVATE_PROJECTION_CONTRACT: &str = "normal memory; ABI result and preserved registers are observable, not other registers after return; uncovered calls and their external events only consume declared ABI arguments, link, SP and preserved inputs (no undeclared scratch/flags); projected callee stack bytes below call SP are mapped nonfaulting plain RAM, do not alias any nonprivate observation, and are not observed by bus tracing, callbacks, interrupts or after return";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Projection {
+    /// ABI return observation, with no stack-effect forgiveness. Uncovered calls are opaque.
+    NoPrivateStack,
+    /// Additionally assume ABI-only inputs at residual calls and ordinary unobserved callee stack.
+    AbiPrivate,
+}
+
+impl Projection {
+    pub const fn contract(self) -> &'static str {
+        match self {
+            Self::NoPrivateStack => ABI_REGISTER_PROJECTION_CONTRACT,
+            Self::AbiPrivate => ABI_PRIVATE_PROJECTION_CONTRACT,
+        }
+    }
+}
+
+impl fmt::Display for Projection {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::NoPrivateStack => "ABI registers, no private stack",
+            Self::AbiPrivate => "ABI-private projection",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplicationMode {
+    /// Bound to an exact SAT/DRAT receipt. This crate does not replay the proof.
+    Exact,
+    /// Bound to differential evidence only; not an all-input proof.
+    Empirical,
+}
+
+impl From<&Verification> for ApplicationMode {
+    fn from(verification: &Verification) -> Self {
+        match verification {
+            Verification::ExactSatDrat { .. } => Self::Exact,
+            Verification::CraneliftDifferential { .. } => Self::Empirical,
+        }
+    }
+}
+
+impl fmt::Display for ApplicationMode {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Exact => "exact SAT/DRAT receipt (not independently rechecked)",
+            Self::Empirical => "empirical Cranelift differential receipt (not a proof)",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Application {
+    pub callee: Address,
+    /// Site in the input prepared artifact, not in the rewritten CFG.
+    pub site: Site,
+    pub pc: Option<Address>,
+    pub mode: ApplicationMode,
+    pub projection: Projection,
+    /// True if the false edge still executes the original machine call.
+    pub guarded: bool,
+    pub contract: SummaryContract,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct RetainedCall {
+    pub callee: Option<Address>,
+    pub site: Site,
+    pub pc: Option<Address>,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct Substitution {
+    pub provenance: Provenance,
+    pub applied: Vec<Application>,
+    pub retained: Vec<RetainedCall>,
+}
+
+struct Plan<'a> {
+    callee: Address,
+    summary: &'a BoundSummary,
+    unresolved: Vec<&'a ValuePrecondition>,
+    reason: String,
+}
+
+/// Rebind a verified scalar spec at each eligible call under ABI result observation,
+/// without discarding private-stack effects. Use `substitute_with_projection` to
+/// explicitly opt into the additional private-callee-frame contract.
+pub fn substitute(f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries) -> Result<Substitution, String> {
+    substitute_with_projection(f, source, abi, summaries, Projection::NoPrivateStack)
+}
+
+/// Build the independent projected artifact. On an error the input function is unchanged.
+pub fn substitute_with_projection(
+    f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries, projection: Projection,
+) -> Result<Substitution, String> {
+    substitute_with_inputs(f, source, abi, summaries, projection, &CalleeInputs::default())
+}
+
+/// As [`substitute_with_projection`], with optional argument-use evidence from
+/// independently discovered support bodies in the same machine image.
+pub fn substitute_with_inputs(
+    f: &mut Function, source: &Provenance, abi: &Abi<'_>, summaries: &BoundSummaries,
+    projection: Projection, inputs: &CalleeInputs,
+) -> Result<Substitution, String> {
+    verify(f)?;
+    let mut plans: Vec<Option<Plan<'_>>> = (0..f.blocks.len()).map(|_| None).collect();
+    let mut retained = BTreeMap::new();
+    let mut register_widths: BTreeMap<_, _> = f.blocks.iter().flat_map(|b| &b.insts)
+        .filter_map(|inst| register_width(&inst.op)).collect();
+    let mut validated = BTreeMap::new();
+    let mut guard_analysis = None;
+    let mut guard_error = None;
+    let pc = |site| source.get(&site).and_then(|b| b.last()).map(|i| i.address);
+    for (n, block) in f.blocks.iter().enumerate() {
+        if !matches!(block.term, Term::Call { .. }) { continue; }
+        let id = BlockId(n as u32);
+        let site = Site::Term(id);
+        let callee = destination(&block.term);
+        let result = (|| {
+            let callee = callee.ok_or("call target or execution context is not direct")?;
+            let summary = summaries.get(&callee).ok_or("no bound summary for this target and execution context")?;
+            validated.entry(callee).or_insert_with(|| validate(summary, abi, projection)).as_ref().map_err(Clone::clone)?;
+            let contract = &summary.record.contract;
+            for binding in contract.parameters.iter().chain(&contract.results) {
+                if register_widths.get(&RegId(binding.register)).is_some_and(|w: &Width| w.bits() != binding.width) {
+                    return Err(format!("register r{} has a different width in the caller", binding.register));
+                }
+            }
+            let mut unresolved = Vec::new();
+            let mut evidence = Vec::new();
+            if !contract.preconditions.is_empty() {
+                if guard_analysis.is_none() && guard_error.is_none() {
+                    match guards::GuardAnalysis::new(f, abi) {
+                        Ok(analysis) => guard_analysis = Some(analysis),
+                        Err(error) => guard_error = Some(error),
+                    }
+                }
+                for guard in &contract.preconditions {
+                    let status = guard_analysis.as_ref().map_or(Ok(guards::Status::Unknown), |a| a.status(id, guard))?;
+                    let description = guards::describe(guard);
+                    match status {
+                        guards::Status::Impossible => return Err(format!("{description}: {}", guards::message(status))),
+                        guards::Status::Unknown => unresolved.push(guard),
+                        guards::Status::Holds => {}
+                    }
+                    evidence.push(format!("{description}: {}", guards::message(status)));
+                }
+                if let Some(error) = &guard_error { evidence.push(format!("static guard analysis unavailable ({error})")); }
+            }
+            let reason = if evidence.is_empty() { "typed summary has no value precondition".into() } else { evidence.join("; ") };
+            for binding in contract.parameters.iter().chain(&contract.results) {
+                register_widths.insert(RegId(binding.register), Width::new(binding.width).ok_or("invalid receipt register width")?);
+            }
+            Ok(Plan { callee, summary, unresolved, reason })
+        })();
+        match result {
+            Ok(plan) => plans[n] = Some(plan),
+            Err(reason) => { retained.insert(id, RetainedCall { callee, site, pc: pc(site), reason }); }
+        }
+    }
+    drop(guard_analysis);
+    if plans.iter().any(Option::is_some) {
+        for (n, reason) in liveness::reject(f, abi, summaries, projection, inputs, &mut plans)? {
+            let id = BlockId(n as u32);
+            let site = Site::Term(id);
+            retained.insert(id, RetainedCall { callee: destination(&f.blocks[n].term), site, pc: pc(site), reason });
+        }
+    }
+    let mut provenance = source.clone();
+    let mut applied = Vec::new();
+    if plans.iter().any(Option::is_some) {
+        let mut view = f.clone();
+        let mut fresh = Fresh::new(&view);
+        let mut fallbacks = Vec::new();
+        for (n, plan) in plans.into_iter().enumerate().filter_map(|(n, plan)| Some((n, plan?))) {
+            let site = Site::Term(BlockId(n as u32));
+            let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan)?;
+            let record = &plan.summary.record;
+            let mode = ApplicationMode::from(&record.verification);
+            if let Some(fallback) = fallback { fallbacks.push((applied.len(), fallback)); }
+            applied.push(Application {
+                callee: plan.callee, site, pc: pc(site), mode, projection, guarded: false,
+                contract: record.contract.clone(), reason: plan.reason,
+            });
+        }
+        let no_readonly = ir_passes::ReadOnlyImage::new(&[])?;
+        let cleaned = ir_passes::canonicalize_with_sources(&mut view, &provenance, &no_readonly)?;
+        provenance = cleaned.provenance;
+        let calls: HashSet<_> = cleaned.terminators.into_iter().zip(&view.blocks).filter_map(|(origin, b)| {
+            matches!(b.term, Term::Call { .. }).then_some(origin)
+        }).collect();
+        retained.retain(|site, _| calls.contains(site));
+        for (i, fallback) in fallbacks {
+            let record = &mut applied[i];
+            if calls.contains(&fallback) {
+                record.guarded = true;
+                record.reason.push_str("; guard failure executes the original call");
+                let Site::Term(original) = record.site else { unreachable!("application is a call terminator"); };
+                retained.insert(original, RetainedCall {
+                    callee: Some(record.callee), site: record.site, pc: record.pc,
+                    reason: "original call remains on guard failure".into(),
+                });
+            } else {
+                record.reason.push_str("; regenerated SSA eliminated the fallback");
+            }
+        }
+        *f = view;
+    }
+    Ok(Substitution { provenance, applied, retained: retained.into_values().collect() })
+}
+
+fn register_width(op: &Op) -> Option<(RegId, Width)> {
+    if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = *op { Some((reg, width)) } else { None }
+}
+
+fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Result<(), String> {
+    let record = &summary.record;
+    let c = &record.contract;
+    let s = &summary.spec;
+    let footprint = &record.footprint;
+    if abi.call_return_stack_adjust != 0 {
+        return Err("ABI return has an implicit stack effect not modeled by scalar substitution".into());
+    }
+    if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
+        return Err("callee needs the ABI-private stack projection".into());
+    }
+    if !footprint.memory_reads.is_empty() || !footprint.memory_writes.is_empty()
+        || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
+        || footprint.unknown_memory_read || footprint.unknown_memory_write || footprint.may_trap
+    {
+        return Err("summary has nonprivate memory or observable effects; keep executable call for L2".into());
+    }
+    let bindings_match = |widths: &mut dyn Iterator<Item = Width>, b: &[crate::project::RegisterBinding], regs: &[RegId]| {
+        b.iter().map(|p| p.width).eq(widths.map(Width::bits))
+            && b.iter().all(|p| regs.contains(&RegId(p.register)))
+            && b.iter().map(|p| p.register).collect::<BTreeSet<_>>().len() == b.len()
+    };
+    if !bindings_match(&mut s.params.iter().map(|p| p.width), &c.parameters, abi.args)
+        || !bindings_match(&mut s.returns.iter().copied(), &c.results, abi.results)
+    {
+        return Err("spec and typed ABI register bindings disagree".into());
+    }
+    if abi.callee_saved.iter().copied().chain([abi.stack_pointer]).any(|r| !c.preserved.contains(&r.0)) {
+        return Err("receipt does not preserve all ABI callee-saved registers and SP".into());
+    }
+    if c.preconditions.iter().any(|g| !c.parameters.iter().any(|p| p.register == g.register && p.width == g.width)) {
+        return Err("guard does not bind a typed spec parameter".into());
+    }
+    verify(s)?;
+    let mut indegree = vec![0usize; s.blocks.len()];
+    for block in &s.blocks {
+        if !matches!(block.term, Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_))
+            || block.insts.iter().any(|i| !i.op.is_total_pure())
+        {
+            return Err("spec is not total pure scalar IR; keep executable call for L2".into());
+        }
+        for edge in block.term.edges() { indegree[edge.block.0 as usize] += 1; }
+    }
+    let mut next = VecDeque::from([0]);
+    let mut seen = 0;
+    if indegree[0] == 0 {
+        while let Some(n) = next.pop_front() {
+            seen += 1;
+            for edge in s.blocks[n].term.edges() {
+                let i = edge.block.0 as usize;
+                indegree[i] -= 1;
+                if indegree[i] == 0 { next.push_back(i); }
+            }
+        }
+    }
+    if seen != s.blocks.len() { return Err("spec has a cycle; total return was not established".into()); }
+    Ok(())
+}
+
+struct Fresh { used: HashSet<ValueId>, next: u64 }
+
+impl Fresh {
+    fn new(f: &Function) -> Self {
+        let used = f.params.iter().chain(f.blocks.iter().flat_map(|b| {
+            b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
+        })).map(|binding| binding.id).collect();
+        Self { used, next: 0 }
+    }
+
+    fn binding(&mut self, width: Width) -> Result<Binding, String> {
+        loop {
+            let id = ValueId(u32::try_from(self.next).map_err(|_| "SSA identifier space exhausted")?);
+            self.next += 1;
+            if !self.used.contains(&id) { return Ok(Binding { id, width }); }
+        }
+    }
+
+    fn emit(&mut self, insts: &mut Vec<Inst>, width: Width, op: Op, args: Vec<Operand>) -> Result<Operand, String> {
+        let binding = self.binding(width)?;
+        insts.push(Inst { results: vec![binding], op, args });
+        Ok(Operand::Value(binding.id))
+    }
+}
+
+#[cfg(test)]
+mod tests;

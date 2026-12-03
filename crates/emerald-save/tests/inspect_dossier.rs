@@ -316,6 +316,35 @@ fn elf_index_still_answers_calls_without_the_rom_or_elf() -> Result<(),String> {
 }
 
 #[test]
+fn offline_project_receipt_replays_its_thumb_machine_return() -> Result<(),String> {
+    use arch_common::{Lifter, Window};
+    use arch_gba::{AAPCS,Gba,THUMB,LR,SP};
+    use ir_analysis::project::{Project,Verification};
+    use ir_core::{ast::{Bits,Width},provenance::Address};
+    use ir_sat::spec::{BinaryExit, Contract, DifferentialOptions, Verdict, WordInit, differential};
+    let path=Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/../ir-analysis/tests/fixtures/project"));
+    let bytes=fs::read(path.join("image.gba")).map_err(|e|e.to_string())?;
+    let project=Project::load(path)?;
+    let summaries=project.bind_summaries(&bytes,"gba","aapcs",&AAPCS,|at,len| {
+        if !project.admits_code(at,len) {return Err("not admitted".into());}
+        emerald_save::cartridge::rom_bytes(&bytes,at.pc,len as usize)
+    })?;
+    let (&at,bound)=summaries.iter().next().ok_or("missing fixture summary")?;
+    let code=emerald_save::cartridge::rom_bytes(&bytes,at.pc,bound.record.body_len as usize)?;
+    let binary=Gba.lift(Window {address:at,bytes:code})?.function;
+    let ret=Address {context:THUMB,pc:0x0800_ff00};
+    let c=Contract {
+        registers:[(LR,WordInit::Fixed(Bits::from_u64(Width::B32,ret.pc|1))),
+            (SP,WordInit::Fixed(Bits::from_u64(Width::B32,0x0300_7f00)))].into(),
+        preserved:vec![SP],binary_exit:BinaryExit::Indirect(ret),..Contract::default()
+    };
+    let Verification::CraneliftDifferential {cases,seed}=bound.record.verification else {return Err("expected differential fixture evidence".into());};
+    assert!(matches!(differential(&binary,&bound.spec,&c,DifferentialOptions {cases,seed,block_budget:8})?,
+        Verdict::DifferentialPassed {cases:n,..} if n==cases));
+    Ok(())
+}
+
+#[test]
 fn raw_project_exposes_annotations_not_invented_accesses() -> Result<(),String> {
     let project = concat!(env!("CARGO_MANIFEST_DIR"),"/../ir-analysis/tests/fixtures/project");
     let image = format!("{project}/image.gba");
@@ -325,6 +354,9 @@ fn raw_project_exposes_annotations_not_invented_accesses() -> Result<(),String> 
     run(&["--rom",&image,"--project",project,"--index-all","--index-out",path])?;
     let layout=String::from_utf8(run(&["--query-index",path,"--global-struct","02000000"])?)
         .map_err(|e| e.to_string())?;
+    let l3 = rows(&run(&["--rom",&image,"--project",project,"--use-summaries","--format","dossier"])?);
+    assert_eq!(l3[0]["analyzed_ir"], "l3_conditional_projection");
+    assert_eq!(l3[0]["base_ir"], "canonical_discovery_l1");
     for label in ["fixture_state","counter"] {assert!(layout.contains(label),"{layout}");}
     let span=String::from_utf8(run(&["--query-index",path,"--who-touches","02000001..02000004"])?)
         .map_err(|e|e.to_string())?;

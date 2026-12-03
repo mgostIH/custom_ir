@@ -1,0 +1,9 @@
+// Truncating signed 32-bit remainder. The nonzero remainder has the
+// dividend's sign; the __div0 path returns zero in this build.
+fn @signed_remainder(%dividend: bv32, %divisor: bv32) -> bv32 {
+entry:
+    %zero: bv1 = eq %divisor, 0:bv32
+    %remainder: bv32 = srem %dividend, %divisor
+    %result: bv32 = select %zero, 0:bv32, %remainder
+    ret %result
+}

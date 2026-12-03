@@ -94,14 +94,17 @@ pub struct Effects {
     pub direct_callees: BTreeSet<Address>,
     /// All statically identified destinations reachable through calls, including direct ones.
     pub transitive_callees: BTreeSet<Address>,
+    /// External callees whose effects were included under a bound summary
+    /// projection; these are not resident-body observations.
+    pub stateful_callees: BTreeSet<Address>,
     pub unresolved_indirect: bool,
     pub device_read: bool,
     pub device_write: bool,
     pub trap: bool,
     pub barrier: bool,
     pub read_input: bool,
-    /// A reachable call has no body in this module or no proven target. Its other
-    /// effects are unknown, even when a flag or register is not reported above.
+    /// A reachable call has neither a modeled body nor an admitted summary.
+    /// Its other effects are unknown, even when not reported above.
     pub unknown_call: bool,
     /// There may be memory reads in addition to the reported regions.
     pub unknown_memory_read: bool,
@@ -126,7 +129,7 @@ impl Effects {
         let Self {
             register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
             device_read, device_write, trap, barrier, read_input, unknown_call,
-            unknown_memory_read, unknown_memory_write, register_observer, ..
+            unknown_memory_read, unknown_memory_write, register_observer, stateful_callees, ..
         } = self;
         let bounded = |regions: BTreeSet<_>, unknown| {
             if regions.len() > PROPAGATED_REGIONS {
@@ -140,7 +143,8 @@ impl Effects {
         Self {
             register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
             device_read, device_write, trap, barrier, read_input, unknown_call,
-            unknown_memory_read, unknown_memory_write, register_observer, ..Self::default()
+            unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            ..Self::default()
         }
     }
 }
@@ -625,17 +629,18 @@ fn origins(
     Ok((values, entries))
 }
 
-enum Callee {
+enum Callee<'a> {
     Resident(usize),
     Imported(Address),
+    Stateful(&'a Effects),
 }
 
-struct Call {
-    callee: Callee,
+struct Call<'a> {
+    callee: Callee<'a>,
     state: State,
 }
 
-impl Call {
+impl Call<'_> {
     fn rebase(&self, effect: MemoryRegion, stack: RegId) -> Option<MemoryRegion> {
         let reg = match effect.base {
             RegionBase::Global(_) => return Some(effect),
@@ -648,15 +653,15 @@ impl Call {
     }
 }
 
-fn local(
+fn local<'a>(
     key: Address,
     f: &Function,
-    analysis: &Analysis,
+    analysis: &'a Analysis,
     abi: &Abi<'_>,
     indices: &BTreeMap<Address, usize>,
     imports: Option<&BTreeMap<Address, Effects>>,
     budget: &mut Budget,
-) -> Result<(Effects, Vec<Call>), String> {
+) -> Result<(Effects, Vec<Call<'a>>), String> {
     let ranges = analysis
         .ranges
         .get(&key)
@@ -826,7 +831,8 @@ fn local(
                     } else if imports.is_some_and(|imports| imports.contains_key(&target)) {
                         Some(Callee::Imported(target))
                     } else {
-                        None
+                        let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
+                        (record.callee == target).then_some(Callee::Stateful(record.effects()?))
                     }
                 });
                 if let Some(callee) = callee {
@@ -887,7 +893,7 @@ fn add_flag(current: &mut bool, incoming: bool) -> bool {
 fn transfer(
     into: &mut Effects,
     from: &Effects,
-    call: &Call,
+    call: &Call<'_>,
     stack: RegId,
     limits: (usize, usize),
     keep_origins: bool,
@@ -898,6 +904,7 @@ fn transfer(
             + from.register_outputs.len()
             + from.memory_reads.len()
             + from.memory_writes.len()
+            + from.stateful_callees.len()
             + if keep_origins {
                 from.transitive_callees.len() + from.immutable_reads.len()
             } else {
@@ -909,6 +916,7 @@ fn transfer(
         into.register_outputs.len(),
         into.transitive_callees.len(),
         into.immutable_reads.len(),
+        into.stateful_callees.len(),
     );
     into.register_inputs.extend(
         from.register_inputs
@@ -916,6 +924,7 @@ fn transfer(
             .filter(|&r| !call.state.overwritten.contains(r)),
     );
     into.register_outputs.extend(&from.register_outputs);
+    into.stateful_callees.extend(&from.stateful_callees);
     if keep_origins {
         into.transitive_callees.extend(&from.transitive_callees);
         into.immutable_reads.extend(&from.immutable_reads);
@@ -926,6 +935,7 @@ fn transfer(
             into.register_outputs.len(),
             into.transitive_callees.len(),
             into.immutable_reads.len(),
+            into.stateful_callees.len(),
         );
     changed |= add_flag(&mut into.unresolved_indirect, from.unresolved_indirect);
     changed |= add_flag(&mut into.device_read, from.device_read);
@@ -958,7 +968,7 @@ fn transfer(
 
 fn transfer_self(
     into: &mut Effects,
-    call: &Call,
+    call: &Call<'_>,
     stack: RegId,
     limits: (usize, usize),
     scratch: &mut Vec<Option<MemoryRegion>>,
@@ -990,6 +1000,8 @@ fn transfer_self(
 
 /// Summarize the exact verified functions and ABI used for `analysis`. Unmodeled
 /// addresses, missing callees, and widened regions are explicitly unknown.
+/// An admitted bound footprint contributes conditional byte envelopes and
+/// register may-effects; a rejected call stays unknown.
 /// Register values across calls follow the ABI's callee-saved and stack-return conventions.
 pub fn summarize(
     functions: &BTreeMap<Address, Function>,
@@ -1041,7 +1053,7 @@ fn summarize_impl(
         .iter()
         .map(|sites| sites.iter().filter_map(|site| match site.callee {
             Callee::Resident(i) => Some(i),
-            Callee::Imported(_) => None,
+            Callee::Imported(_) | Callee::Stateful(_) => None,
         }).collect())
         .collect();
     let components = callee_first(&edges);
@@ -1071,6 +1083,12 @@ fn summarize_impl(
                 match call.callee {
                     Callee::Imported(addr) => {
                         let from = imports.and_then(|m| m.get(&addr)).ok_or("missing callee effects")?;
+                        changed |= transfer(
+                            &mut effects[caller], from, call, abi.stack_pointer,
+                            limits[caller], keep_origins, &mut budget,
+                        )?;
+                    }
+                    Callee::Stateful(from) => {
                         changed |= transfer(
                             &mut effects[caller], from, call, abi.stack_pointer,
                             limits[caller], keep_origins, &mut budget,

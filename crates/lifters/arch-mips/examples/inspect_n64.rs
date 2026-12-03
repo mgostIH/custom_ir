@@ -3,14 +3,13 @@
 use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_analysis::{
-    analyze_with_readonly,
     brief,
     dossier::{Image, ImageMapping, Input, IrView},
     discover::{Discovery, Limits, discover},
     frame::FrameContract,
     index::{Header, Index, driver::{self, DriverTiming, IndexOptions}},
     project::{CodeRange, Project},
-    view::prepare,
+    view::prepare_module,
     whole,
 };
 use ir_core::{memory::MemoryContract, provenance::Address};
@@ -31,7 +30,7 @@ mod image;
 mod report;
 
 const USAGE: &str = "inspect_n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
-                     [--view canonical|guided|clean] [--mem2reg] \
+                     [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
@@ -50,6 +49,7 @@ struct Scan<'a> {
     project: Option<&'a Project>,
     rom: Option<&'a image::Image>,
     frame: FrameContract,
+    bound: Option<&'a ir_analysis::project::BoundSummaries>,
 }
 
 impl Scan<'_> {
@@ -111,7 +111,7 @@ fn inspect(
     limits: Limits,
     output: Output,
     scan: Scan<'_>,
-    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
 ) -> Result<(), Box<dyn Error>> {
     let entry = roots[0];
     if output.format == Format::Text {
@@ -123,26 +123,19 @@ fn inspect(
     } else if output.format == Format::Brief {
         writeln!(out, "Root {:#018x}", entry.pc)?;
     }
-    let d = scan.discover(roots, limits, decode)?;
+    let d = scan.discover(roots, limits, &mut decode)?;
     let frame = scan.frame;
     let view = output.view;
-    let prepared: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = (view != IrView::Canonical).then(|| {
-        d.functions.iter().map(|(&entry, body)| {
-            let (body, source) = prepare(body, &d.provenance[&entry], &O32, frame, view)
-                .map_err(|error| format!("prepare {view:?} at {entry:?}: {error}"))?;
-            Ok::<_, String>(((entry, body), (entry, source)))
-        }).collect::<Result<_, _>>()
-    }).transpose()?;
-    let (functions, provenance) = prepared.as_ref()
-        .map_or((&d.functions, &d.provenance), |(bodies, sources)| (bodies, sources));
-    let analysis = analyze_with_readonly(
-        functions, &O32, 100_000, provenance, frame, scan.image.readonly,
-    )?;
+    let support=ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
+        |entries,limits|discover(entries,&O32,scan.image.readonly,limits,&mut decode,None));
+    let prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
+    let analysis=prepared.analyze(&O32,100_000,frame,scan.image.readonly)?;
     let mut input = Input {
-        functions, provenance, view, frame, ..dossier::input(&d, &analysis, limits, scan.image)
+        functions:&prepared.functions, provenance:&prepared.provenance, view, frame, ..dossier::input(&d, &analysis, limits, scan.image)
     };
     input.supplements.emit_ir = output.emit_ir;
     input.supplements.project = scan.project;
+    input.supplements.summary = prepared.summary.as_ref();
     input.supplements.names = scan.project.map(|project| &project.entries);
     match output.format {
         Format::Text => {
@@ -199,6 +192,7 @@ fn run(
     let mut emit_ir = false;
     let mut view = None;
     let mut mem2reg = false;
+    let mut use_summaries=false;
     let mut entry = None;
     let mut max_functions = None;
     while let Some(a) = args.next() {
@@ -227,6 +221,7 @@ fn run(
             }
             Some("--view") => return Err("specify --view only once".into()),
             Some("--mem2reg") => mem2reg = true,
+            Some("--use-summaries") if !use_summaries => use_summaries=true,
             Some("--entry") if entry.is_none() => {
                 entry = Some(address(
                     args.next()
@@ -278,6 +273,9 @@ fn run(
     };
     if index.index_out.is_some() && (format.is_some() || emit_ir || output.view != IrView::Canonical) {
         return Err("--index-all uses the canonical L1 view and cannot emit inspection formats or IR".into());
+    }
+    if use_summaries && (index.project.is_none() || index.index_out.is_some()) {
+        return Err("--use-summaries requires --project and an inspection, not canonical indexing".into());
     }
     let load_started = index.profile_out.as_ref().map(|_| Instant::now());
     let boot = if fixture {
@@ -362,7 +360,18 @@ fn run(
         mappings: std::slice::from_ref(&mapping),
         readonly: readonly.as_deref().unwrap_or(base_readonly),
     };
-    let scan = Scan { image, project, rom, frame };
+    let bound = if use_summaries {
+        let project=project.ok_or("summary projection requires a project")?;
+        let bytes=match &boot {Boot::Fixture(bytes)=>bytes.as_slice(),Boot::Rom(rom)=>rom.normalized.as_slice()};
+        Some(project.bind_summaries(bytes,"mips","o32",&O32,|addr,len| {
+            let end=code_end(code,addr).ok_or("summary entry is not in mapped executable N64 code")?;
+            if len>end-addr.pc || !len.is_multiple_of(4) {return Err("N64 summary exceeds mapped code span".into());}
+            let offset=addr.pc.checked_sub(mapping.guest.pc).and_then(|n|mapping.file_offset.checked_add(n))
+                .and_then(|n|usize::try_from(n).ok()).ok_or("N64 summary mapping overflow")?;
+            bytes.get(offset..).and_then(|b|b.get(..usize::try_from(len).ok()?)).ok_or_else(||"N64 summary bytes unavailable".into())
+        })?)
+    } else {None};
+    let scan = Scan { image, project, rom, frame, bound:bound.as_ref() };
     let mut roots = vec![root];
     if let Some(project) = project {
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));

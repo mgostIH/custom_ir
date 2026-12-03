@@ -16,7 +16,7 @@ use self::{
 };
 use super::{
     BinaryExit, Bus, Case, Contract, Counterexample, DifferentialOptions, Observations, Output,
-    RegionKind, Source, Verdict,
+    RegionKind, Source, Verdict, WordInit,
 };
 
 /// Test the contracted observations with repeatable edge cases and random inputs.
@@ -26,6 +26,18 @@ pub fn differential(
     spec: &Function,
     c: &Contract,
     options: DifferentialOptions,
+) -> Result<Verdict, String> {
+    differential_with_register_cases(binary, spec, c, options, |_| std::iter::empty())
+}
+
+/// Override selected entry registers by case index, leaving all other sampling
+/// (and the native comparison) unchanged. Overrides must lie in the contract.
+pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    options: DifferentialOptions,
+    mut overrides: impl FnMut(usize) -> I,
 ) -> Result<Verdict, String> {
     c.validate(binary, spec)?;
     if options.cases == 0 {
@@ -49,6 +61,14 @@ pub fn differential(
     let mut expected = empty_observations(c);
     for i in 0..options.cases {
         cases.fill(i);
+        for (reg, value) in overrides(i) {
+            match c.registers.get(&reg) {
+                Some(WordInit::Range { width, lo, hi }) if (*lo..=*hi).contains(&value) => {
+                    cases.input.registers.insert(reg, Bits::from_u64(*width, value));
+                }
+                _ => return Err(format!("case {i}: differential override for register {} is outside its declared range", reg.0)),
+            }
+        }
         state
             .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
                 run_native(&binary, args, host, binary_windows, options.block_budget)

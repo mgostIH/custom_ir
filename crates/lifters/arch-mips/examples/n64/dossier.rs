@@ -99,7 +99,8 @@ pub(super) fn write(
     root: Address,
     rom_header: Option<(&str, Value)>,
 ) -> Result<(), String> {
-    let saturation = match input.view {
+    let projected=input.supplements.summary.is_some();
+    let saturation = if projected { None } else { match input.view {
         IrView::Canonical => Some(input.functions.iter()
             .map(|(&entry, body)| Ok((entry, compare_saturation(body)?)))
             .collect::<Result<BTreeMap<_, _>, String>>()?),
@@ -115,9 +116,9 @@ pub(super) fn write(
             }))
         }).collect::<Result<BTreeMap<_, _>, String>>()?),
         IrView::Clean { .. } | IrView::Unconditional => None,
-    };
+    }};
     let focus = root_focus(&input, root);
-    let body = input.functions.get(&root);
+    let body = input.functions.get(&root).filter(|_| !projected);
     let sat = if let Some(body) = body {
         ir_sat::dossier::sample_facts(
             root, body, input.analysis, &ReadOnlyImage::new(input.image.readonly)?,
@@ -159,7 +160,7 @@ pub(super) fn write(
             "dma_overlays_modeled": false,
             "tlb_aliases_modeled": false,
             "sat_selection": {
-                "scope": "selected_root_only",
+                "scope": if projected { "not_run_on_conditional_projection" } else { "selected_root_only" },
                 "operand_limit": 3,
                 "operands": "non-singleton strided indices, then branch/return/indirect operands",
                 "omitted_functions": input.functions.len() - usize::from(body.is_some()),

@@ -9,7 +9,7 @@ mod exact;
 mod native;
 mod proof;
 pub use exact::exact;
-pub use native::{differential, replay};
+pub use native::{differential, differential_with_register_cases, replay};
 
 #[derive(Clone, Debug)]
 pub enum WordInit {

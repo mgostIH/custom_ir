@@ -5,6 +5,13 @@
 //! validate the project, check the exact image identity, then clip independent
 //! image admission before using the facts.
 pub(crate) mod render;
+mod receipts;
+
+pub use receipts::{
+    BoundSummaries, BoundSummary, ByteRange, RegisterBinding, RelativeRange, SummaryBus,
+    SummaryContract, SummaryFootprint, SummaryStack, ValueConstraint, ValuePrecondition,
+    Verification, VerifiedSummary,
+};
 
 use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, index::Pc};
 use arch_common::{Abi, Lifted};
@@ -196,38 +203,6 @@ impl Annotations {
     }
 }
 
-/// Descriptive replacement metadata only. M3 checks its schema and referenced spec
-/// paths; no body size, proof, digest, or replacement effect is trusted yet.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerifiedSummary {
-    pub entry: Pc,
-    pub spec: String,
-    pub spec_sha1: String,
-    pub body_sha1: String,
-    pub mode: SummaryMode,
-    pub footprint: SummaryFootprint,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SummaryMode { Full, Bounded }
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SummaryFootprint {
-    pub register_reads: Vec<u16>,
-    pub register_writes: Vec<u16>,
-    pub memory_reads: Vec<ByteRange>,
-    pub memory_writes: Vec<ByteRange>,
-    pub unknown_memory_read: bool,
-    pub unknown_memory_write: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ByteRange { pub start: u64, pub end: u64 }
-
 #[derive(Clone, Debug)]
 pub struct Project {
     pub manifest: Manifest,
@@ -237,6 +212,7 @@ pub struct Project {
     pub summaries: Vec<VerifiedSummary>,
     /// Source text snapshots indexed by their facts-relative `specs/*.ir` path.
     pub specs: BTreeMap<String, String>,
+    proof_artifacts: BTreeSet<String>,
 }
 
 impl Project {
@@ -304,28 +280,32 @@ impl Project {
         let mut summaries = Vec::new();
         let mut specs = BTreeMap::new();
         let mut summary_entries = BTreeSet::new();
-        jsonl(&root, "facts/summaries.jsonl", |mut summary: VerifiedSummary| {
-            manifest.address(summary.entry)?;
+        let mut proof_artifacts = BTreeSet::new();
+        jsonl(&root, "facts/summaries.jsonl", |summary: VerifiedSummary| {
+            summary.validate_for(&manifest)?;
             if !summary_entries.insert(summary.entry) { return Err("duplicate summary entry".into()); }
-            digest(&mut summary.spec_sha1)?;
-            digest(&mut summary.body_sha1)?;
-            summary.footprint.validate(&manifest)?;
             if !specs.contains_key(&summary.spec) {
-                let spec = &summary.spec;
-                let basename = spec.strip_prefix("specs/").filter(|name| !name.contains('/'));
-                if basename.and_then(|name| Path::new(name).extension()).and_then(|ext| ext.to_str()) != Some("ir") {
-                    return Err(format!("expected a facts-relative specs/*.ir reference, got {spec:?}"));
-                }
-                let path = project_file(&root, &format!("facts/{spec}"), false)?.expect("required spec file");
+                let path = project_file(&root, &format!("facts/{}", summary.spec), false)?.expect("required spec file");
                 let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                if text.trim().is_empty() { return Err(format!("empty spec {spec:?}")); }
-                specs.insert(spec.clone(), text);
+                specs.insert(summary.spec.clone(), text);
+            }
+            summary.parse_spec(&specs[&summary.spec])?;
+            if let Some(artifacts) = summary.proof_artifacts() {
+                for (digest, extension) in artifacts {
+                    let name = proof_path(digest, extension);
+                    if !proof_artifacts.contains(&name) {
+                        let path = project_file(&root, &name, false)?.expect("required proof artifact");
+                        let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                        if receipts::sha1(&bytes) != digest { return Err(format!("summary proof SHA-1 mismatch: {name}")); }
+                        proof_artifacts.insert(name);
+                    }
+                }
             }
             summaries.push(summary);
             Ok(())
         })?;
         summaries.sort_unstable_by_key(|summary| summary.entry);
-        Ok(Self { manifest, entries, targets, annotations, summaries, specs })
+        Ok(Self { manifest, entries, targets, annotations, summaries, specs, proof_artifacts })
     }
 
     /// Function annotations override names on declared roots; neither establishes a proof.
@@ -341,6 +321,41 @@ impl Project {
             return Err(format!("project ISA/ABI mismatch: expected {}/{}, got {isa}/{abi}", self.manifest.isa, self.manifest.abi));
         }
         Ok(())
+    }
+
+    /// Check every receipt against the actual canonical image and resolve it
+    /// into a read-only, owned spec. The trusted caller must independently map
+    /// the exact entry/context and body extent, returning a slice of `image`
+    /// (not copied, reconstructed, or inferred from discovered instructions).
+    /// This does not admit new code, apply a summary, or replay verification.
+    pub fn bind_summaries<'a>(
+        &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
+        mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+    ) -> Result<BoundSummaries, String> {
+        self.check_image(&receipts::sha1(image), isa, abi_name)?;
+        let mut bound = BoundSummaries::default();
+        for summary in &self.summaries {
+            let result = (|| {
+                let address = summary.validate_for(&self.manifest)?;
+                summary.validate_abi(abi)?;
+                if let Some(artifacts) = summary.proof_artifacts() {
+                    for (digest, extension) in artifacts {
+                        if !self.proof_artifacts.contains(&proof_path(digest, extension)) {
+                            return Err("summary proof artifact was not validated on load".into());
+                        }
+                    }
+                }
+                let text = self.specs.get(&summary.spec).ok_or("missing loaded summary spec")?;
+                let spec = summary.parse_spec(text)?;
+                let bytes = fetch(address, summary.body_len)?;
+                summary.check_body(image, bytes)?;
+                let entry = BoundSummary { spec, record: summary.clone() };
+                if bound.0.insert(address, entry).is_some() { return Err("duplicate summary entry".into()); }
+                Ok(())
+            })();
+            result.map_err(|error: String| format!("summary {}: {error}", summary.entry))?;
+        }
+        Ok(bound)
     }
 
     /// Check for explicit range approval, including the complete decode window.
@@ -523,19 +538,6 @@ impl Manifest {
     }
 }
 
-impl SummaryFootprint {
-    fn validate(&mut self, manifest: &Manifest) -> Result<(), String> {
-        for regs in [&mut self.register_reads, &mut self.register_writes] {
-            regs.sort_unstable();
-            if regs.windows(2).any(|w| w[0] == w[1]) { return Err("duplicate summary footprint register".into()); }
-        }
-        for memory in [&mut self.memory_reads, &mut self.memory_writes] {
-            memory.sort_unstable_by_key(|r| (r.start, r.end));
-            manifest.validate_memory(memory.iter().map(|r| (r.start, r.end)))?;
-        }
-        Ok(())
-    }
-}
 
 fn unique<'a, K: Ord>(pairs: impl IntoIterator<Item = (K, &'a str)>, description: &str) -> Result<(), String> {
     let mut keys = BTreeSet::new();
@@ -552,6 +554,10 @@ fn digest(text: &mut str) -> Result<(), String> {
     }
     text.make_ascii_lowercase();
     Ok(())
+}
+
+fn proof_path(digest: &str, extension: &str) -> String {
+    format!("facts/proofs/{digest}.{extension}")
 }
 
 fn label(text: &str) -> Result<(), String> {
@@ -574,7 +580,7 @@ fn project_file(root: &Path, relative: &str, optional: bool) -> Result<Option<Pa
         match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(format!("project path contains a symbolic link: {relative:?}")),
             Err(error) if optional && error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+            Err(error) => return Err(format!("{}: checking {}: {error}", path.display(), candidate.display())),
             Ok(_) => {}
         }
     }

@@ -30,6 +30,7 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     header(out, input)?;
+    if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     discovery(out, input)?;
     objects::write(out, input, &layout, &globals)?;
     if let Some(project) = input.supplements.project {
@@ -155,7 +156,8 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         FrameContract::AbiPrivateLocals => "conforming calls/unrelated stores cannot clobber proved private allocated bytes outside call home; no unmodeled call-accessible stack storage",
         FrameContract::StrictFlatMemory => "no private frame isolation; native-width affine recovery only",
     };
-    writeln!(out, "Brief {:?} — {view}; {} analyzed / {} discovered functions", input.module,
+    let prefix=if input.supplements.summary.is_some() { "L3 projected from " } else { "" };
+    writeln!(out, "Brief {:?} — {prefix}{view}; {} analyzed / {} discovered functions", input.module,
         input.functions.len(), input.discovery.functions.len())?;
     writeln!(out, "Contracts: memory={memory}; assume-aligned-loads={}; frame={} ({frame_scope})",
         input.supplements.assume_aligned_loads, frame_name(input.frame))?;

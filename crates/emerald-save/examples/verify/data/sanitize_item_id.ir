@@ -1,0 +1,7 @@
+fn @sanitize_item_id(%item: bv32) -> bv32 {
+entry:
+    %id: bv32 = and %item, 0xffff:bv32
+    %valid: bv1 = ule %id, 376:bv32
+    %result: bv32 = select %valid, %id, 0:bv32
+    ret %result
+}

@@ -43,6 +43,8 @@ fn fact_guided_counts(canonical: &Function, guided: &Function) -> Result<Saturat
 }
 
 pub(super) fn write(out: &mut impl Write, input: Input<'_>) -> Result<(), String> {
+    // A SAT sample of an empirical projection is not a proved fact about the original guest.
+    if input.supplements.summary.is_some() { return dossier::write(out,&input).map_err(|e|e.to_string()); }
     let mut saturation = BTreeMap::new();
     let mut sat = Vec::new();
     let image = ReadOnlyImage::new(input.image.readonly)?;

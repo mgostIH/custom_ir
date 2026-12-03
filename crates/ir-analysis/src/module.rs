@@ -2,8 +2,10 @@ use crate::{
     Analysis, CallInfo, Signature,
     extract::{Interface, destination, extract, interfaces},
     frame,
+    l3::{StatefulDisposition, state},
     literal,
     model::{Affine, Graph, Node},
+    project::{BoundSummaries, BoundSummary},
     solve,
 };
 use arch_common::Abi;
@@ -119,6 +121,7 @@ impl Drop for Timer<'_> {
 #[derive(Default)]
 struct Context<'a> {
     imports: Option<&'a BTreeMap<Address, Scheme>>,
+    bound: Option<&'a BoundSummaries>,
     exports: Option<(&'a BTreeSet<Address>, &'a mut BTreeMap<Address, Scheme>)>,
     times: Option<&'a mut AnalysisTimes>,
 }
@@ -132,6 +135,55 @@ pub(super) fn analyze(
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, String> {
     analyze_impl(fs, abi, limit, provenance, frame_contract, image, Context::default())
+}
+
+pub(crate) fn analyze_stateful(
+    fs: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    limit: usize,
+    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    frame_contract: frame::FrameContract,
+    image: Option<&ReadOnlyImage<'_>>,
+    bound: &BoundSummaries,
+) -> Result<Analysis, String> {
+    let context = Context { bound: Some(bound), ..Context::default() };
+    analyze_impl(fs, abi, limit, provenance, frame_contract, image, context)
+}
+
+fn stateful_scheme(
+    target: Address,
+    bound: &BoundSummary,
+    abi: &Abi<'_>,
+    limit: usize,
+) -> Result<summary::Summary, String> {
+    let contract = &bound.record.contract;
+    let spec = &bound.spec;
+    let ranges = crate::value::analyze_verified_with_image(spec, None)?;
+    let (_, indexed) = crate::stride::recover_verified(spec, &ranges, abi);
+    let context = crate::extract::ExtractContext {
+        indexed,
+        ranges: &ranges,
+        immutable_literals: &BTreeMap::new(),
+        stateful: None,
+    };
+    let known = BTreeMap::from([(target, Interface::default())]);
+    let mut local = extract(target, spec, abi, &known, &frame::Frame::default(), context, None);
+    if local.graph.count > limit {
+        return Err("stateful spec exceeds analysis node budget".into());
+    }
+    // The specification's SSA sites are not evidence of guest instruction sites.
+    for evidence in local.graph.tag_origins.values_mut().chain(local.graph.field_origins.values_mut()) {
+        *evidence = Default::default();
+    }
+    let interface = Signature {
+        inputs: contract.parameters.iter().zip(local.signature.params)
+            .map(|(binding, node)| (ir_core::ast::RegId(binding.register), node)).collect(),
+        outputs: contract.results.iter().zip(local.signature.returns)
+            .map(|(binding, node)| (ir_core::ast::RegId(binding.register), node)).collect(),
+        ..Signature::default()
+    };
+    let solved = solve::saturate(&local.graph)?;
+    summary::project(&local.graph, &solved, &interface, |n| local.widths.get(&n).copied(), limit)
 }
 
 pub(crate) struct Region<'a> {
@@ -153,6 +205,7 @@ pub(crate) fn analyze_region(
     let context = Context {
         imports: Some(region.imports),
         exports: Some((region.wanted, region.exports)),
+        bound: None,
         times: Some(region.times),
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
@@ -165,12 +218,17 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, mut exports, mut times }: Context<'_>,
+    Context { imports, bound, mut exports, mut times }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
         verify(f).map_err(|e| format!("{a:?}: {e}"))?;
     }
+    let mut stateful = match bound {
+        Some(bound) => state::prepare(fs, abi, frame_contract, bound),
+        None => state::Sites::new(),
+    };
+    let mut stateful_schemes = BTreeMap::new();
     let addresses: Vec<_> = fs.keys().copied().collect();
     let index: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
     let edges: Vec<Vec<_>> = fs
@@ -207,6 +265,7 @@ fn analyze_impl(
             .iter()
             .map(|members| members.iter().map(|&i| addresses[i])),
         imported_interfaces,
+        &stateful,
     );
     let mut component = vec![0; addresses.len()];
     for (id, members) in components.iter().enumerate() {
@@ -265,6 +324,7 @@ fn analyze_impl(
                 indexed,
                 ranges: &ranges,
                 immutable_literals: &literals,
+                stateful: stateful.get(&addr),
             };
             drop(value_timer);
             let _type_timer = Timer::new(times.as_mut().map(|t| {
@@ -336,6 +396,7 @@ fn analyze_impl(
             let offset = local_offsets[i];
             for (&block, call) in calls {
                 let site = remap_signature(&call.signature, |n| rebase(n, offset));
+                let stateful_call = stateful.get_mut(&addr).and_then(|sites| sites.remove(&block));
                 if let Some(&j) = call.target.as_ref().and_then(|a| index.get(a)) {
                     if component[j] == id {
                         connect(
@@ -361,12 +422,39 @@ fn analyze_impl(
                     connect(&mut region, &site, &scheme.signature, fresh);
                     result.widths.extend(scheme.widths.iter()
                         .map(|(&n, &w)| (rebase(n, base + fresh), w)));
+                } else if let Some(record) = stateful_call.as_ref()
+                    .filter(|record| matches!(record.disposition, StatefulDisposition::Applied))
+                {
+                    use std::collections::btree_map::Entry;
+                    let scheme = match stateful_schemes.entry(record.callee) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let callee = bound.and_then(|m| m.get(&record.callee))
+                                .ok_or("missing bound stateful spec")?;
+                            entry.insert(stateful_scheme(record.callee, callee, abi, limit)?)
+                        }
+                    };
+                    let fresh = append(&mut region, &scheme.graph, remaining)?;
+                    connect(&mut region, &site, &scheme.signature, fresh);
+                    result.widths.extend(scheme.widths.iter()
+                        .map(|(&n, &w)| (rebase(n, base + fresh), w)));
+                    for (actuals, formals) in [
+                        (&site.inputs, &scheme.signature.inputs),
+                        (&site.outputs, &scheme.signature.outputs),
+                    ] {
+                        for (&reg, &formal) in formals {
+                            if let Some((&actual, &width)) = actuals.get(&reg).zip(scheme.widths.get(&formal)) {
+                                result.widths.entry(rebase(actual, base)).or_insert(width);
+                            }
+                        }
+                    }
                 }
                 result.calls.insert(
                     (addr, block),
                     CallInfo {
                         target: call.target,
                         signature: remap_signature(&site, |n| rebase(n, base)),
+                        stateful: stateful_call,
                     },
                 );
             }

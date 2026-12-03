@@ -1,0 +1,8 @@
+// Unsigned 32-bit division, returning zero for this build's __div0 path.
+fn @unsigned_quotient(%dividend: bv32, %divisor: bv32) -> bv32 {
+entry:
+    %zero: bv1 = eq %divisor, 0:bv32
+    %quotient: bv32 = udiv %dividend, %divisor
+    %result: bv32 = select %zero, 0:bv32, %quotient
+    ret %result
+}

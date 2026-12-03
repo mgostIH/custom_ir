@@ -26,7 +26,7 @@ macro_rules! corpus {
 }
 
 pub(super) fn visit(
-    mode: Option<&str>, mut inspect: impl FnMut(Fixture<'_>) -> Result<(), String>,
+    mode: Option<&str>, mut inspect: impl FnMut(Fixture<'_>, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let modes = ["arm", "thumb", "x86"];
     let x86 = assume_canonical_memory_and_control_targets();
@@ -67,14 +67,14 @@ impl Fixture<'_> {
         }
     }
 
-    pub fn decode(&self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+    pub fn code_window(&self, address: Address) -> Option<&[u8]> {
         let alignment = match self.target {
             Target::X86 => 1,
             Target::Gba if self.context == THUMB => 2,
             Target::Gba => 4,
         };
         if address.context != self.context || !address.pc.is_multiple_of(alignment) {
-            return Ok(None);
+            return None;
         }
         for &(start, bytes) in &self.code {
             if let Some(window) = address.pc.checked_sub(start)
@@ -82,10 +82,14 @@ impl Fixture<'_> {
                 .and_then(|offset| bytes.get(offset..))
                 .filter(|window| !window.is_empty())
             {
-                return lifter.lift(Window { address, bytes: window }).map(Some);
+                return Some(window);
             }
         }
-        Ok(None)
+        None
+    }
+
+    pub fn decode(&self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        self.code_window(address).map(|bytes| lifter.lift(Window { address, bytes })).transpose()
     }
 }
 
@@ -96,7 +100,7 @@ fn load(
     lifter: &dyn Lifter,
     hex: &str,
     manifest: &str,
-    inspect: &mut impl FnMut(Fixture<'_>) -> Result<(), String>,
+    inspect: &mut impl FnMut(Fixture<'_>, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let image = hex
         .split_ascii_whitespace()
@@ -153,7 +157,7 @@ fn load(
     inspect(Fixture {
         mode, target, context, lifter, names, roots, code, readonly, mappings, digest,
         abi: match target { Target::Gba => &AAPCS, Target::X86 => &SYSV },
-    })
+    }, &image)
 }
 
 fn parse_pc(text: &str) -> Option<u64> {

@@ -50,13 +50,21 @@ impl Decoder<'_> {
     }
 }
 
-pub(super) fn run(path: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started=std::time::Instant::now();
     let mode=options.mode;
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() as u64 > ROM_END - ROM {
         return Err("ROM exceeds the primary Game Pak window".into());
     }
+    let digest=if options.use_summaries {
+        let project = options.project.as_ref().ok_or("--use-summaries requires --project")?;
+        options.bound = Some(project.bind_summaries(&bytes,"gba","aapcs",&AAPCS,|entry,len| {
+            if entry.pc < HEADER_END || !project.admits_code(entry,len) {return Err(format!("summary lacks a mapped raw ROM code range: {entry:?}"));}
+            emerald_save::cartridge::rom_bytes(&bytes,entry.pc,usize::try_from(len).map_err(|e|e.to_string())?)
+        })?);
+        project.manifest.sha1.clone()
+    } else {hex_digest(image_sha1(&bytes))};
     let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();
@@ -90,7 +98,6 @@ pub(super) fn run(path: &Path, options: &Options, out: &mut impl Write) -> Resul
     }
     let mappings:Vec<_>=[ARM,THUMB].into_iter().filter(|&ctx|mode.is_none_or(|m|m==ctx)).map(|context|
         ImageMapping { guest: Address { context, pc: ROM }, file_offset: 0, len: bytes.len() as u64 }).collect();
-    let digest = hex_digest(image_sha1(&bytes));
     let aligned = assume_aligned_loads();
     let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &Gba };
     let image=Image {

@@ -3,11 +3,10 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 use arch_common::{Abi, Lifted};
 use ir_analysis::{
-    analyze_with_readonly,
     discover::discover,
     dossier::{Image, Input, IrView, Supplements},
     frame::FrameContract,
-    view::prepare,
+    view::prepare_module,
 };
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
@@ -56,7 +55,7 @@ fn inspect(
     out: &mut impl Write,
     options: &Options,
     module: Inspection<'_>,
-    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolve_indirect: bool,
 ) -> Result<(), String> {
     let Inspection { label, target, abi, names, roots, image, frame } = module;
@@ -73,9 +72,9 @@ fn inspect(
     let mut resolver = PathSatResolver::default();
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let discovered = if let Some(project) = &options.project {
-        project.discover(roots, abi, image.readonly, options.limits, decode, resolver)?
+        project.discover(roots, abi, image.readonly, options.limits, &mut decode, resolver)?
     } else {
-        discover(roots, abi, image.readonly, options.limits, decode, resolver)?
+        discover(roots, abi, image.readonly, options.limits, &mut decode, resolver)?
     };
     let view = match options.view {
         View::Canonical => IrView::Canonical,
@@ -83,16 +82,16 @@ fn inspect(
         View::Clean { private_stack } => IrView::Clean { private_stack,
             packs: options.project.as_ref().and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
     };
-    let prepared: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = (view != IrView::Canonical).then(|| {
-        discovered.functions.iter().map(|(&entry, body)| {
-            let (body, source) = prepare(body, &discovered.provenance[&entry], abi, frame, view)
-                .map_err(|error| format!("prepare {view:?} at {entry:?}: {error}"))?;
-            Ok::<_, String>(((entry, body), (entry, source)))
-        }).collect::<Result<_, _>>()
-    }).transpose()?;
-    let (functions, provenance) = prepared.as_ref()
-        .map_or((&discovered.functions, &discovered.provenance), |(bodies, sources)| (bodies, sources));
-    let analysis = analyze_with_readonly(functions, abi, 100_000, provenance, frame, image.readonly)?;
+    let bound=options.bound.as_ref();
+    let support=ir_analysis::view::support_inputs(&discovered,abi,frame,bound,|entries,limits| {
+        let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
+        discover(entries,abi,image.readonly,limits,|at| {
+            if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
+            Ok(decode(at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
+        },None)
+    });
+    let prepared = prepare_module(&discovered,abi,frame,view,bound,support)?;
+    let analysis = prepared.analyze(abi,100_000,frame,image.readonly)?;
     emit(out, options, target, roots, Input {
         module: label,
         abi_name: target.abi_name(),
@@ -100,13 +99,14 @@ fn inspect(
         image,
         discovery: &discovered,
         view,
-        functions,
-        provenance,
+        functions:&prepared.functions,
+        provenance:&prepared.provenance,
         analysis: &analysis,
         memory: MemoryContract::Normal,
         frame,
         limits: options.limits,
-        supplements: Supplements { names: Some(names), project: options.project.as_ref(), ..Default::default() },
+        supplements: Supplements { names: Some(names), project: options.project.as_ref(),
+            summary:prepared.summary.as_ref(), ..Default::default() },
     })
 }
 
@@ -167,7 +167,7 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
     let (index, rest) = IndexOptions::peel(args)?;
     if index.run_query(out)? { return Ok(()); }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
-    let (source, options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
+    let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
     if matches!(source, Source::Hardware { .. }) && (options.project.is_some() || options.index.index_out.is_some()) {
         return Err("hardware replay is image/trace-bound; use --real or --rom for project and index views".into());
     }
@@ -177,7 +177,7 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
     }
     match source {
         Source::Help => writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
-        Source::Fixture(mode) => fixture::visit(mode.as_deref(), |fixture| {
+        Source::Fixture(mode) => fixture::visit(mode.as_deref(), |fixture, bytes| {
             if options.index.index_out.is_some() && mode.is_none() {
                 return Err("select one fixture architecture per index (--fixture thumb|arm|x86)".into());
             }
@@ -187,6 +187,14 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
             } else {
                 fixture.lifter
             };
+            if options.use_summaries {
+                let p=options.project.as_ref().ok_or("--use-summaries requires --project")?;
+                let (isa,name)=index::identity(fixture.target);
+                options.bound=Some(p.bind_summaries(bytes,isa,name,fixture.abi,|at,len| {
+                    fixture.code_window(at).and_then(|b|b.get(..usize::try_from(len).ok()?))
+                        .ok_or_else(|| format!("summary outside admitted fixture code at {at:?}"))
+                })?);
+            }
             let image = fixture.image();
             if options.index.index_out.is_some() {
                 let roots = fixture.roots.iter().map(|&pc| (pc,fixture.names[&pc].clone())).collect();
@@ -211,10 +219,10 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
         }),
         Source::Real(dir) => real::run(
             dir.as_deref().unwrap_or_else(|| Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Github/pokeemerald"))),
-            &options,
+            &mut options,
             out,
         ),
-        Source::Rom(path) => rom::run(&path, &options, out),
+        Source::Rom(path) => rom::run(&path, &mut options, out),
         Source::Hardware { checkout, traces } => hybrid::run(&checkout, traces, &options, out),
     }
 }

@@ -40,7 +40,7 @@ pub struct Image {
     pub crc1: u32,
     pub crc2: u32,
     pub entry: Address,
-    normalized: Vec<u8>,
+    pub(super) normalized: Vec<u8>,
     kernel: Range<u64>,
 }
 

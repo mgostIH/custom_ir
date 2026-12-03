@@ -19,7 +19,8 @@ Choose one source:\n\
                                            raw GBA ROM, absolute Game Pak address\n\
   --fixture                                built-in Thumb adds r0,#1; bx lr\n\
   --demo NAME                              GetCameraCoords, SetCameraCoords,\n\
-                                           CalculateChecksum, GetBackgroundEventAtPosition\n\
+                                           CalculateChecksum, GetBackgroundEventAtPosition,\n\
+                                           __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect\n\
 \n\
 Options:\n\
   --sat (default)                          exact proof under the explicit interface\n\
@@ -27,6 +28,7 @@ Options:\n\
   --proof-dir DIR                          write miter.cnf and proof.drat on proof\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
+  --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
   --counterexample FILE                    save a mismatch as replayable JSON\n\
   --replay FILE                            run that concrete case, not a proof\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
@@ -62,6 +64,7 @@ pub(super) struct Options<'a> {
     pub aligned: bool,
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
+    pub export_summary: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +77,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
     let (mut entry, mut symbol, mut mode, mut demo, mut real) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
+    let mut export_summary = None;
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
@@ -109,6 +113,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
             "--counterexample" => counterexample = Some(Path::new(value()?)),
+            "--export-summary" => export_summary = Some(Path::new(value()?)),
             "--replay" => replay = Some(Path::new(value()?)),
             "--seed" => diff.seed = integer(value()?, flag)?,
             "--cases" => diff.cases = size(value()?, flag)?,
@@ -175,7 +180,17 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             }
         }
     };
-    Ok(Some(Options { input, check, aligned, lift_budget, counterexample }))
+    if export_summary.is_some() {
+        let Input::Demo { name, real: Some(_), mutant: false } = input else {
+            return Err("--export-summary requires a real, non-mutated --demo".into());
+        };
+        if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
+        if !matches!(check, Check::Differential(test) if test.cases >= 10_000) {
+            return Err("--export-summary requires --fuzz with at least 10000 cases".into());
+        }
+        super::demo::check_export(name)?;
+    }
+    Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary }))
 }
 
 pub(super) fn gba_mode(text: &str) -> Result<ContextId, String> {

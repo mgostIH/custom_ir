@@ -121,6 +121,54 @@ outside the cap. `ReadKeys` alone reported three observed global layouts and
 one pointer cell, not 24,636 inferred objects: the latter number is the ELF
 data-label count. Full-image measurements are reported separately.
 
+## Compositional helper contracts
+
+The checked-in [`project/`](project/) contains six actual Emerald verifier
+receipts, their specs and the image identity; no ROM bytes. Inspection checks
+the image, address/mode, target extent and bytes, spec, and sealed typed
+contract. These hashes detect stale inputs, **not** deliberate forgery. An
+exact receipt records CNF/DRAT identities; inspection does not rerun SAT or
+check the proof. The six Emerald receipts are **differential**, not exact.
+
+Each helper passed 10,000 native comparisons (`seed=0x5eedcafe`), including
+the actual nested Thumb transfers. On this matched ROM, zero divisors execute
+`__div0` and return zero. `INT_MIN / -1` returns `INT_MIN`; its remainder is
+zero. The first 144 divide cases cross the numerator and divisor edge values
+independently. The item tests include every valid item ID, and the checksum
+tests every byte length 0 through 4096. Receipts spell out test-only anchors
+(including LR, SP and buffer address) separately from ABI projection assumptions.
+
+| CalculateBaseDamage, one reported function | Canonical | Clean + private stack | L3 on clean + private stack |
+|---|---:|---:|---:|
+| Division-helper calls | 37 | 37 | 0 |
+| Total executable calls | 55 | 55 | 18 |
+| Blocks | 281 | 281 | 217 |
+| Instructions | 2751 | 2450 | 2042 |
+| Ordinary memory operations | 250 | 161 | 161 |
+| Top-level shapes | 17 | 21 | 21 |
+| Annotated brief bytes | 192606 | 169705 | 159885 |
+
+This image has **33 signed and four unsigned calls**, not 31. The projected
+body now contains e.g. `%7: bv32 = sdiv %108, 100:bv32`. Removing a call is
+not permission to preserve scratch registers. A separate bounded canonical
+scan (26 bodies here) established which incoming ABI arguments the remaining
+callees can consume before overwrite: `CountAliveMonsInBattle` uses `r0`;
+`ShouldGetStatBadgeBoost` uses `r0,r1`. Unknown calls and opaque observations
+remain conservative. Two `GetItemHoldEffect` sites retain executable `Call`
+and use the bound stateful interface in L2, including ROM reads. The other
+16 residual sites have no bound contract. If a necessary register result is
+unmodeled or a guard can fail, the original boundary remains. None of this is
+a whole-function proof of `CalculateBaseDamage`, nor a trace-equivalent
+replacement for a callee touching private stack.
+
+```sh
+cargo build --locked --release -p emerald-save --example verify_spec --example inspect_module
+for f in __divsi3 __udivsi3 __modsi3 SanitizeItemId GetItemHoldEffect CalculateChecksum; do
+  target/release/examples/verify_spec --demo "$f" --real --fuzz --cases 10000 --seed 0x5eedcafe --export-summary /tmp/emerald-verified
+done
+target/release/examples/inspect_module --real --symbol CalculateBaseDamage --max-functions 1 --view clean --mem2reg --project project --use-summaries --format brief
+```
+
 ## Checked analysis, queryable machine code and spec verification
 
 **What is certified.** `c737117108` checks the actual Rust analyzer at each concrete terminator, not just individual transfer formulas: all `Binary`/`Unary` operations at bv1–bv4, widened Boolean guards, self-operands, parallel phis, and 288 seeded CFGs (216 with loops). Independent SAT miters compare fact-guided and canonical branching DAGs at bv1–bv8. Executable register, arithmetic, and comparison dispatch now makes the operation class explicit. The audit also fixed lost constant stack displacements through extract/trunc/zero-extension.

@@ -888,6 +888,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
             None => writeln!(out),
         })
         .map_err(|error| error.to_string())?;
+    if let Some(log)=input.supplements.summary {log.write_text(out,input.analysis).map_err(|e|e.to_string())?;}
     if let Some(contract) = match input.view {
         IrView::FactGuided => Some("core rules and definition facts from unconstrained entry"),
         IrView::Clean { .. } => Some("core, compiler-idiom and ISA rules with definition facts"),
@@ -921,7 +922,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
         },
         input.analysis,
         target,
-        input.view == IrView::Canonical,
+        input.view == IrView::Canonical && input.supplements.summary.is_none(),
     )
 }
 

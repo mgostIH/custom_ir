@@ -19,17 +19,17 @@ mod target;
 
 #[test]
 fn arm() -> Result<(), String> {
-    fixture::visit(Some("arm"), inspect)
+    fixture::visit(Some("arm"), |f, _| inspect(f))
 }
 
 #[test]
 fn thumb() -> Result<(), String> {
-    fixture::visit(Some("thumb"), inspect)
+    fixture::visit(Some("thumb"), |f, _| inspect(f))
 }
 
 #[test]
 fn x86() -> Result<(), String> {
-    fixture::visit(Some("x86"), inspect)
+    fixture::visit(Some("x86"), |f, _| inspect(f))
 }
 
 fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
