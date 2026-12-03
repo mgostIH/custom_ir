@@ -33,6 +33,7 @@ pub enum IrView {
     Canonical,
     Unconditional,
     FactGuided,
+    Clean { packs: ir_passes::saturate::RulePacks, private_stack: bool },
 }
 
 impl IrView {
@@ -41,6 +42,8 @@ impl IrView {
             Self::Canonical => "canonical_discovery_l1",
             Self::Unconditional => "unconditional_l1",
             Self::FactGuided => "fact_guided_l1",
+            Self::Clean { private_stack: false, .. } => "clean_l1",
+            Self::Clean { private_stack: true, .. } => "clean_private_stack_l1",
         }
     }
 }
@@ -203,6 +206,11 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "format": FORMAT,
         "module": input.module,
         "analyzed_ir": input.view.name(),
+        "rule_packs": match input.view {
+            IrView::Canonical => Vec::new(),
+            IrView::FactGuided | IrView::Unconditional => vec!["core"],
+            IrView::Clean { packs, .. } => packs.names().collect(),
+        },
         "reg_names": query::register_names(input),
         "abi": {
             "name": input.abi_name,
@@ -221,6 +229,10 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         },
         "contracts": {
             "aligned_dynamic_loads_assumed": input.supplements.assume_aligned_loads,
+            "abi_entry_sp_alignment_seeded": matches!(input.view, IrView::Clean { .. })
+                && input.frame == FrameContract::AbiPrivateLocals,
+            "private_stack_mem2reg": matches!(input.view, IrView::Clean { private_stack: true, .. })
+                .then_some(crate::view::PRIVATE_STACK_CONTRACT),
             "frame": frame_contract(input.frame),
             "frame_isolation": match input.frame {
                 FrameContract::AbiPrivateLocals => "ABI-conforming calls and unrelated ordinary stores cannot alias proved private allocated locals outside the call home area; no unmodeled call-accessible stack storage",

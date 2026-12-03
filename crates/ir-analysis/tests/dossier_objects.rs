@@ -227,6 +227,79 @@ fn absolute_clusters_and_loaded_pointer_offsets_keep_distinct_site_bounds() -> T
 }
 
 #[test]
+fn folded_table_fields_share_one_element_without_chaining_across_it() -> TestResult {
+    let third = Address { pc: 0x1200, ..ENTRY };
+    let mut discovery = Discovery::default();
+    discovery.functions = BTreeMap::from([
+        (ENTRY, parse("fn @load_record(%i: bv32) -> () {
+            entry:
+                %ok: bv1 = ult %i, 4:bv32
+                br_if %ok, lookup, fail
+            lookup:
+                %step: bv32 = shl %i, 3:bv32
+                %addr: bv32 = add 8194:bv32, %step
+                %record: bv32 = sub %addr, 2:bv32
+                %word: bv32 = read_mem[bv32, le, align=1] %record
+                ret
+            fail:
+                ret
+        }")?),
+        (OTHER, parse("fn @store_field(%j: bv32) -> () {
+            entry:
+                %ok: bv1 = ult %j, 2:bv32
+                br_if %ok, lookup, fail
+            lookup:
+                %step: bv32 = shl %j, 3:bv32
+                %addr: bv32 = add %step, 8195:bv32
+                write_mem[bv16, le, align=1] %addr, 5:bv16
+                ret
+            fail:
+                ret
+        }")?),
+        (third, parse("fn @another_table(%k: bv32) -> () {
+            entry:
+                %step: bv32 = shl %k, 3:bv32
+                %addr: bv32 = add 8200:bv32, %step
+                %byte: bv8 = read_mem[bv8, le, align=1] %addr
+                ret
+        }")?),
+    ]);
+    discovery.provenance.insert(OTHER, [(
+        Site::Inst(BlockId(1), 2),
+        vec![SourceInst { address: Address { pc: 0x1128, ..OTHER }, bytes: Box::new([]) }].into(),
+    )].into());
+
+    let rows = parse_lines(emit(&discovery, &[], None)?)?;
+    let tables: Vec<_> = self::rows(&rows, "global_cluster")
+        .flat_map(|cluster| items(&cluster["strided"])).collect();
+    let [first, second] = tables.as_slice() else { panic!("distinct table windows: {tables:?}") };
+    assert_eq!(first["base"], "0x2000");
+    assert_eq!(first["stride_bytes"], 8);
+    assert_eq!(second["base"], "0x2008");
+    assert_eq!(items(&second["fields"]).len(), 1);
+    assert_eq!(items(&first["coordinate_overlaps_half_open"]), [json!(["0", "5"])]);
+    let [word, halfword] = items(&first["fields"]) else { panic!("two distinct widths and sites") };
+    assert_eq!(word["coordinate"]["offset_bytes"], 0);
+    assert_eq!(word["width_bits"], 32);
+    assert_eq!(halfword["coordinate"]["offset_bytes"], 3);
+    assert_eq!(halfword["width_bits"], 16);
+    let read = &items(&word["reads"])[0];
+    let write = &items(&halfword["writes"])[0];
+    assert_eq!(read["at"]["function"]["pc"], "0x1000");
+    assert_eq!(write["at"]["function"]["pc"], "0x1100");
+    assert_eq!(write["at"]["location"]["pcs"][0]["pc"], "0x1128");
+    assert_eq!(read["evidence"]["constant_base"], "0x2002");
+    assert_eq!(read["evidence"]["arithmetic_offset_bytes"], -2);
+    assert_eq!(read["evidence"]["index_bound_inclusive"], json!([0, 3]));
+    assert_eq!(read["evidence"]["byte_envelope_half_open"], json!(["0x2000", "0x201c"]));
+    assert_eq!(write["evidence"]["constant_base"], "0x2003");
+    assert_eq!(write["evidence"]["arithmetic_offset_bytes"], 0);
+    assert_eq!(write["evidence"]["index_bound_inclusive"], json!([0, 1]));
+    assert_eq!(write["evidence"]["byte_envelope_half_open"], json!(["0x2003", "0x200d"]));
+    Ok(())
+}
+
+#[test]
 fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> TestResult {
     let mut discovery = Discovery::default();
     discovery.functions.insert(Address { context: MIPS, ..ENTRY }, parse(
@@ -255,6 +328,14 @@ fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> T
     assert_eq!(access["arithmetic"], json!({
         "kind":"sign_extended_word_modulo", "outer_offset_bytes":4, "word_bits":32,
     }));
+    let table = self::rows(&rows, "global_cluster").flat_map(|c| items(&c["strided"]))
+        .next().expect("signed-word global table");
+    assert_eq!(table["base"], "0xffffffff80001238");
+    let read = &items(&items(&table["fields"])[0]["reads"])[0]["evidence"];
+    assert_eq!(read["constant_base"], "0xffffffff80001234");
+    assert_eq!(read["arithmetic"], access["arithmetic"]);
+    assert_eq!(read["address_width_bits"], 64);
+    assert!(read["byte_envelope_half_open"].is_null());
     Ok(())
 }
 

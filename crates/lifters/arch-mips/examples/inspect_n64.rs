@@ -5,13 +5,15 @@ use arch_mips::{MIPS, O32};
 use ir_analysis::{
     analyze_with_readonly,
     brief,
-    dossier::{Image, ImageMapping},
+    dossier::{Image, ImageMapping, Input, IrView},
     discover::{Limits, discover},
     frame::FrameContract,
+    view::prepare,
 };
 use ir_core::provenance::Address;
+use ir_passes::saturate::RulePacks;
 use std::{
-    env, error::Error, ffi::OsString, fs,
+    collections::BTreeMap, env, error::Error, ffi::OsString, fs,
     io::{self, Write},
     path::PathBuf,
 };
@@ -25,7 +27,9 @@ mod image;
 mod report;
 
 const USAGE: &str = "inspect_n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
-                     [--rom PATH | --fixture] [--entry HEX] [--max-functions N]";
+                     [--view canonical|guided|clean] [--mem2reg] \
+                     [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
+                     --mem2reg implies clean; the default L1 view is canonical.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -37,6 +41,7 @@ enum Format {
 #[derive(Clone, Copy)]
 struct Output {
     format: Format,
+    view: IrView,
     emit_ir: bool,
 }
 
@@ -79,19 +84,25 @@ fn inspect(
         writeln!(out, "Root {:#018x}", entry.pc)?;
     }
     let d = discover(&[entry], &O32, image.readonly, limits, decode, None)?;
-    let analysis = analyze_with_readonly(
-        &d.functions,
-        &O32,
-        100_000,
-        &d.provenance,
-        FrameContract::AbiPrivateLocals,
-        image.readonly,
-    )?;
-    let mut input = dossier::input(&d, &analysis, limits, image);
+    let frame = FrameContract::AbiPrivateLocals;
+    let view = output.view;
+    let prepared: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = (view != IrView::Canonical).then(|| {
+        d.functions.iter().map(|(&entry, body)| {
+            let (body, source) = prepare(body, &d.provenance[&entry], &O32, frame, view)
+                .map_err(|error| format!("prepare {view:?} at {entry:?}: {error}"))?;
+            Ok::<_, String>(((entry, body), (entry, source)))
+        }).collect::<Result<_, _>>()
+    }).transpose()?;
+    let (functions, provenance) = prepared.as_ref()
+        .map_or((&d.functions, &d.provenance), |(bodies, sources)| (bodies, sources));
+    let analysis = analyze_with_readonly(functions, &O32, 100_000, provenance, frame, image.readonly)?;
+    let mut input = Input {
+        functions, provenance, view, frame, ..dossier::input(&d, &analysis, limits, image)
+    };
     input.supplements.emit_ir = output.emit_ir;
     match output.format {
         Format::Text => {
-            report::show(out, &d, &analysis)?;
+            report::show(out, &input)?;
             if output.emit_ir {
                 brief::write_all_ir(out, &input)?;
             }
@@ -137,6 +148,8 @@ fn run(
     let mut fixture = false;
     let mut format = None;
     let mut emit_ir = false;
+    let mut view = None;
+    let mut mem2reg = false;
     let mut entry = None;
     let mut max_functions = None;
     while let Some(a) = args.next() {
@@ -155,6 +168,16 @@ fn run(
                 });
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
+            Some("--view") if view.is_none() => {
+                view = Some(match args.next().as_deref().and_then(|value| value.to_str()) {
+                    Some("canonical") => IrView::Canonical,
+                    Some("guided") => IrView::FactGuided,
+                    Some("clean") => IrView::Clean { private_stack: false, packs: RulePacks::for_mips() },
+                    _ => return Err("--view needs canonical, guided or clean".into()),
+                });
+            }
+            Some("--view") => return Err("specify --view only once".into()),
+            Some("--mem2reg") => mem2reg = true,
             Some("--entry") if entry.is_none() => {
                 entry = Some(address(
                     args.next()
@@ -195,6 +218,13 @@ fn run(
     let limit = max_functions.unwrap_or(16);
     let output = Output {
         format: format.unwrap_or(Format::Text),
+        view: match (view, mem2reg) {
+            (Some(IrView::Canonical | IrView::FactGuided), true) => {
+                return Err("--mem2reg requires --view clean (or omit --view)".into());
+            }
+            (_, true) => IrView::Clean { private_stack: true, packs: RulePacks::for_mips() },
+            (selected, false) => selected.unwrap_or(IrView::Canonical),
+        },
         emit_ir,
     };
     if fixture {
@@ -234,7 +264,7 @@ fn run(
         );
     }
     let Some(path) = rom else {
-        if entry.is_some() || max_functions.is_some() || format.is_some() || emit_ir {
+        if entry.is_some() || max_functions.is_some() || format.is_some() || emit_ir || view.is_some() || mem2reg {
             return Err(USAGE.into());
         }
         writeln!(out, "SKIP: pass --rom PATH or --fixture")?;
@@ -275,10 +305,17 @@ fn run(
         ).into());
     }
     if output.format != Format::Dossier {
-        writeln!(
-            out,
-            "Analyzing startup bytes, not assuming immutable RDRAM, initial registers, DMA overlays or TLB aliases."
-        )?;
+        if matches!(output.view, IrView::Clean { .. }) {
+            writeln!(
+                out,
+                "Analyzing startup bytes; ABI entry SP alignment is an analysis precondition, not boot evidence. No immutable RDRAM, initial register values, DMA overlays or TLB aliases."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Analyzing startup bytes, not assuming immutable RDRAM, initial registers, DMA overlays or TLB aliases."
+            )?;
+        }
     }
     let metadata = Image {
         origin: "n64_rom_normalized_z64_boot_decode_only",
@@ -370,5 +407,66 @@ mod tests {
             (String::new(), format!("{USAGE}\n")),
         );
         Ok(())
+    }
+
+    #[test]
+    fn fixture_analysis_views_keep_discovery_and_source_pcs() -> Result<(), Box<dyn Error>> {
+        let args = ["--fixture", "--max-functions", "2", "--dossier", "--emit-ir"];
+        let run = |selection: &[&str]| cli(&[args.as_slice(), selection].concat());
+        let render = |selection: &[&str]| -> Result<Vec<Value>, Box<dyn Error>> {
+            let (out, err) = run(selection)?;
+            assert!(err.is_empty());
+            Ok(out.lines().map(serde_json::from_str).collect::<Result<_, _>>()?)
+        };
+        assert_eq!(run(&[])?, run(&["--view", "canonical"])?);
+        assert_eq!(run(&["--mem2reg"])?, run(&["--mem2reg", "--view", "clean"])?);
+        let canonical = render(&[])?;
+        let discovery = |items: &[Value]| {
+            items.iter().filter(|row| row["kind"] == "edge" || row["kind"] == "diagnostic")
+                .cloned().collect::<Vec<_>>()
+        };
+        assert!(discovery(&canonical).iter().any(|row| row["kind"] == "edge"));
+        for (flags, name, seeded, promoted) in [
+            (&["--view", "guided"][..], "fact_guided_l1", false, false),
+            (&["--view", "clean"], "clean_l1", true, false),
+            (&["--mem2reg"], "clean_private_stack_l1", true, true),
+        ] {
+            let rows = render(flags)?;
+            assert_eq!(rows[0]["analyzed_ir"], name);
+            assert_eq!(rows[0]["contracts"]["abi_entry_sp_alignment_seeded"], seeded);
+            assert_eq!(rows[0]["contracts"]["private_stack_mem2reg"].is_string(), promoted);
+            assert_eq!(discovery(&rows), discovery(&canonical));
+            let function = rows.iter().find(|row| row["kind"] == "function").ok_or("missing function")?;
+            let count = &function["l1_ops"];
+            if seeded {
+                assert!(count["analyzed"].is_u64() && count["guided"].is_null());
+            } else {
+                assert!(count["guided"].is_u64());
+            }
+            let helper = rows.iter().find(|row| {
+                row["kind"] == "annotated_l1" && row["function"]["pc"] == "0xffffffff80001100"
+            }).ok_or("missing helper IR")?;
+            let ir = helper["ir"].as_str().ok_or("missing IR text")?;
+            assert!(ir.lines().any(|line| line.contains("read_mem[") && line.contains("@0xffffffff80001104")));
+        }
+        let text = cli(&["--fixture", "--max-functions", "1", "--mem2reg"])?.0;
+        assert!(text.contains("ABI entry SP alignment seeded: true"));
+        assert!(text.contains("Private-stack mem2reg: private stack bytes are mapped, nonfaulting, plain RAM"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_analysis_views() {
+        for (flags, message) in [
+            (&["--view", "fast"][..], "--view needs canonical, guided or clean"),
+            (&["--view", "clean", "--view", "clean"], "specify --view only once"),
+            (&["--mem2reg", "--view", "canonical"], "requires --view clean"),
+            (&["--view", "guided", "--mem2reg"], "requires --view clean"),
+        ] {
+            let args = [&["--fixture"][..], flags].concat();
+            assert!(cli(&args).unwrap_err().to_string().contains(message));
+        }
+        assert!(cli(&["--view", "clean"]).is_err());
+        assert!(cli(&["--mem2reg"]).is_err());
     }
 }

@@ -1,8 +1,9 @@
 use arch_common::{Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use ir_analysis::{
-    Analysis, analyze,
+    Analysis, Tag, analyze, analyze_with_readonly,
     effects::summarize,
+    frame::FrameContract,
     globals::{CellKey, Globals, Payload, StrideKey, aggregate},
 };
 use ir_core::{
@@ -175,6 +176,53 @@ fn constant_strides_preserve_site_bounds_without_joining_the_envelope() -> Resul
 }
 
 #[test]
+fn unit_stride_requires_an_absolute_base_and_leaves_pointer_offsets_intact() -> Result<(), String> {
+    let a = arm(0x1000);
+    let f = parse("fn @battler_and_container() -> () {
+        entry:
+            %battler: bv8 = read_mem[bv8, le, align=1] 0x02000000:bv32
+            %index: bv32 = zext[bv32] %battler
+            %cursor: bv32 = add 0x02000101:bv32, %index
+            %adjust: bv32 = sub %cursor, 1:bv32
+            %selected: bv8 = read_mem[bv8, le, align=1] %adjust
+            %p: bv32 = read_mem[bv32, le, align=4] 0x03000000:bv32
+            %shifted: bv32 = add %p, 0x2000000:bv32
+            %other: bv8 = read_mem[bv8, le, align=1] %shifted
+            %low: bv1 = ult %p, 4:bv32
+            br_if %low, inside, outside
+        inside:
+            %container: bv32 = sub %p, 8:bv32
+            %field: bv16 = read_mem[bv16, le, align=2] %container
+            ret
+        outside:
+            ret
+    }")?;
+    let index = f.blocks[0].insts[1].results[0].id;
+    let functions = BTreeMap::from([(a, f)]);
+    let analysis = analyze(&functions, &AAPCS)?;
+    let indexed = analysis.strided[&site(a, 4)];
+    assert_eq!(indexed.index, index);
+    assert_eq!((indexed.constant_base, indexed.offset, indexed.stride), (Some(0x02000101), -1, 1));
+    assert_eq!(indexed.count_bound, Some((0, 255)));
+    assert_eq!(analysis.strided.len(), 1);
+    let scalar = analysis.values[&(a, index)];
+    assert!(!analysis.types[scalar.0].tags.contains(&Tag::Pointer));
+    assert!(!analysis.constraints.affines.iter().any(|edge| edge.base == scalar));
+
+    let globals = aggregate_aapcs(&analysis, &functions)?;
+    let key = StrideKey { base: 0x02000100, stride: 1 };
+    let table = globals.clusters.iter().find_map(|cluster| cluster.strided.get(&key)).expect("byte table");
+    let read = &table[&(0, Width::B8)].reads[&site(a, 4)];
+    assert_eq!(read.observation, indexed);
+    assert_eq!(read.byte_envelope, Some(0x02000100..0x02000200));
+    let cell = &globals.pointer_cells[&CellKey { address: 0x03000000, width: Width::B32 }];
+    assert!(cell.fields[&(-8, Width::B16)].reads.contains_key(&(a, Site::Inst(BlockId(1), 1))));
+    assert!(cell.fields[&(0x02000000, Width::B8)].reads.contains_key(&site(a, 7)));
+    assert!(cell.strided.is_empty());
+    Ok(())
+}
+
+#[test]
 fn pointer_cells_do_not_inherit_ambiguous_shape_evidence_or_cap_sites() -> Result<(), String> {
     let a = arm(0x1000);
     let functions = BTreeMap::from([(
@@ -322,6 +370,36 @@ fn thumb_function(entry: Address, words: &[u16]) -> Result<Function, String> {
         );
     }
     canonicalize(&link(entry, &units)?)
+}
+
+#[test]
+fn thumb_byte_index_can_use_a_readonly_base_without_rewriting_the_read() -> Result<(), String> {
+    let entry = Address { context: THUMB, pc: 0x0800_1000 };
+    let f = thumb_function(entry, &[
+        0x7808, // ldrb r0, [r1]
+        0x4a02, // ldr r2, [pc, #8] at 0x08001002, literal at 0x0800100c
+        0x1810, // adds r0, r2, r0
+        0x7800, // ldrb r0, [r0]
+        0x4770, // bx lr
+    ])?;
+    let functions = BTreeMap::from([(entry, f)]);
+    let base = 0x0200_4100u32;
+    let bytes = base.to_le_bytes();
+    let readonly: &[(u64, &[u8])] = &[(entry.pc + 12, &bytes)];
+    let plain = analyze(&functions, &AAPCS)?;
+    assert!(plain.strided.is_empty(), "the literal read must actually supply an exact value");
+    let analysis = analyze_with_readonly(
+        &functions, &AAPCS, 100_000, &BTreeMap::new(), FrameContract::AbiPrivateLocals, readonly,
+    )?;
+    assert_eq!(analysis.immutable_literals.len(), 1);
+    let globals = aggregate_aapcs(&analysis, &functions)?;
+    let key = StrideKey { base: u64::from(base), stride: 1 };
+    let table = globals.clusters.iter().find_map(|cluster| cluster.strided.get(&key)).expect("absolute byte table");
+    let (location, read) = table[&(0, Width::B8)].reads.first_key_value().expect("byte lookup");
+    assert_eq!(read.observation, analysis.strided[location]);
+    assert_eq!(read.observation.count_bound, Some((0, 255)));
+    assert_eq!(read.byte_envelope, Some(u128::from(base)..u128::from(base) + 256));
+    Ok(())
 }
 
 #[test]

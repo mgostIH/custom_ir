@@ -607,7 +607,7 @@ pub(super) fn run(
         println!("{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len());
         show_observation_hints(&observations, &program);
     }
-    let mut discovered = discover_with_observed(
+    let discovered = discover_with_observed(
         &roots, &AAPCS, &readonly, options.limits,
         |address| program.decode(address, &Gba), Some(&mut PathSatResolver::default()), &observations.targets,
     )?;
@@ -616,11 +616,7 @@ pub(super) fn run(
     }
     // Preserve the canonical artifact for dossier edge sites and saturation
     // counts. The final L1 copy gets its own surviving-site map.
-    let mut functions = if options.format != Format::Text {
-        discovered.functions.clone()
-    } else {
-        std::mem::take(&mut discovered.functions)
-    };
+    let mut functions = discovered.functions.clone();
     let mut provenance = BTreeMap::new();
     for (&address, body) in &mut functions {
         provenance.insert(address, optimize_with_fact_sources(body, &discovered.provenance[&address])

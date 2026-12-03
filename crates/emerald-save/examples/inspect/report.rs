@@ -6,11 +6,11 @@ use ir_analysis::{
     discover::{Diagnostic, DiagnosticKind},
     dossier::{Input, IrView},
     effects::{self, Effects, MemoryRegion, RegionBase},
-    frame::{SlotKind, SlotLifetime},
+    frame::{FrameContract, SlotKind, SlotLifetime},
     globals::{self, Accesses, Payload, Sites},
     layout::{FieldGroup, Layout, LayoutField, Region},
     slice::{MemoryPolicy, Seed, SliceGraph},
-    stride::IndexKind,
+    stride::{AddressArithmetic, IndexKind},
     value::AbsVal,
 };
 use ir_core::{
@@ -534,12 +534,14 @@ impl Report<'_> {
     }
 
     fn strided_payload(&self, access: &StridedAccess) -> String {
-        format!(
-            "{}; {} {}",
-            self.layout.render_node(access.payload),
-            index_name(access.index_kind, access.index),
-            bounds(access.count_bound)
-        )
+        let index = index_name(access.index_kind, access.index);
+        let base = access.constant_base.map_or_else(|| format!("node#{}", access.base.0), |base| format!("{base:#x}"));
+        let inner = format!("{base}{:+}{:+}*{index}", access.offset, access.stride);
+        let expression = match access.arithmetic {
+            AddressArithmetic::Native => inner,
+            AddressArithmetic::SignExtended { word, outer_offset } => format!("sext({word}: {inner}){outer_offset:+}"),
+        };
+        format!("{}; {expression}; {}", self.layout.render_node(access.payload), bounds(access.count_bound))
     }
 
     fn global_access<P>(&self, field: &str, access: &Accesses<P>, payload: impl Fn(&P) -> String) {
@@ -583,7 +585,7 @@ impl Report<'_> {
             "  ",
             |(i, cluster)| {
                 println!(
-                    "  cluster #{i}: direct bytes {}; {} indexed bases",
+                    "  cluster #{i}: direct bytes {}; {} indexed coordinate groups",
                     preview(&cluster.direct_bytes, ITEMS, |r| format!(
                         "[{:#x}..{:#x})",
                         r.start, r.end
@@ -601,14 +603,14 @@ impl Report<'_> {
                     });
                 });
                 rows(&cluster.strided, ITEMS, "    ", |(key, fields)| {
-                    println!("    base {:#x} stride {:+}", key.base, key.stride);
+                    println!("    table origin {:#x} stride {:+} (zero-index coordinates)", key.base, key.stride);
                     rows(fields, ITEMS, "    ", |(&(offset, width), access)| {
                         self.global_access(&format!("{} {width}", off(offset)), access, |p| {
                             let value = self.strided_payload(&p.observation);
                             if let Some(r) = &p.byte_envelope {
-                                format!("{value}; envelope [{:#x}..{:#x})", r.start, r.end)
+                                format!("{value}; address {}; envelope [{:#x}..{:#x})", p.address_width, r.start, r.end)
                             } else {
-                                value
+                                format!("{value}; address {}", p.address_width)
                             }
                         });
                     });
@@ -886,6 +888,27 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
             None => writeln!(out),
         })
         .map_err(|error| error.to_string())?;
+    if let Some(contract) = match input.view {
+        IrView::FactGuided => Some("core rules and definition facts from unconstrained entry"),
+        IrView::Clean { .. } => Some("core, compiler-idiom and ISA rules with definition facts"),
+        IrView::Canonical | IrView::Unconditional => None,
+    } {
+        writeln!(out, "  Analysis view: {contract}; discovery sites are canonical L1")
+            .map_err(|error| error.to_string())?;
+        if let IrView::Clean { private_stack, .. } = input.view {
+            writeln!(out, "  ABI entry SP alignment seeded: {}",
+                input.frame == FrameContract::AbiPrivateLocals).map_err(|error| error.to_string())?;
+            if private_stack {
+                writeln!(out, "  Private-stack mem2reg: {}", ir_analysis::view::PRIVATE_STACK_CONTRACT)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let count = |body: &Function| body.blocks.iter().map(|block| block.insts.len()).sum::<usize>();
+        for (&entry, body) in input.functions {
+            writeln!(out, "  {} L1 ops: canonical {}, reported {}", pc(entry),
+                count(&input.discovery.functions[&entry]), count(body)).map_err(|error| error.to_string())?;
+        }
+    }
     let empty_names = BTreeMap::new();
     show_module(
         input.module,
@@ -927,9 +950,7 @@ pub(super) fn show_module(
         );
         if compare_saturation {
             println!("  {}", ir_analysis::value::compare_saturation(body)?);
-            use ir_passes::saturate::RulePacks;
-            let packs = match target { Target::Gba => RulePacks::for_gba(), Target::X86 => RulePacks::for_x86() };
-            let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), packs)?;
+            let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), target.rule_packs())?;
             println!("  ISA + compiler-idiom packs, definition facts only: {} ops",
                 packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>());
         }

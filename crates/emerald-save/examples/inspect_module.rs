@@ -7,6 +7,7 @@ use ir_analysis::{
     discover::discover,
     dossier::{Image, Input, IrView, Supplements},
     frame::FrameContract,
+    view::prepare,
 };
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
@@ -29,8 +30,15 @@ mod rom;
 #[path = "inspect/target.rs"]
 mod target;
 
-use options::{Format, Options, Source, USAGE};
+use options::{Format, Options, Source, USAGE, View};
 use target::Target;
+
+impl Target {
+    const fn rule_packs(self) -> ir_passes::saturate::RulePacks {
+        use ir_passes::saturate::RulePacks;
+        match self { Self::Gba => RulePacks::for_gba(), Self::X86 => RulePacks::for_x86() }
+    }
+}
 
 struct Inspection<'a> {
     label: &'a str,
@@ -55,18 +63,30 @@ fn inspect(
         roots, abi, image.readonly, options.limits, decode,
         resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver),
     )?;
-    let analysis = analyze_with_readonly(
-        &discovered.functions, abi, 100_000, &discovered.provenance, frame, image.readonly,
-    )?;
+    let view = match options.view {
+        View::Canonical => IrView::Canonical,
+        View::Guided => IrView::FactGuided,
+        View::Clean { private_stack } => IrView::Clean { private_stack, packs: target.rule_packs() },
+    };
+    let prepared: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = (view != IrView::Canonical).then(|| {
+        discovered.functions.iter().map(|(&entry, body)| {
+            let (body, source) = prepare(body, &discovered.provenance[&entry], abi, frame, view)
+                .map_err(|error| format!("prepare {view:?} at {entry:?}: {error}"))?;
+            Ok::<_, String>(((entry, body), (entry, source)))
+        }).collect::<Result<_, _>>()
+    }).transpose()?;
+    let (functions, provenance) = prepared.as_ref()
+        .map_or((&discovered.functions, &discovered.provenance), |(bodies, sources)| (bodies, sources));
+    let analysis = analyze_with_readonly(functions, abi, 100_000, provenance, frame, image.readonly)?;
     emit(out, options, target, roots, Input {
         module: label,
         abi_name: target.abi_name(),
         abi,
         image,
         discovery: &discovered,
-        view: IrView::Canonical,
-        functions: &discovered.functions,
-        provenance: &discovered.provenance,
+        view,
+        functions,
+        provenance,
         analysis: &analysis,
         memory: MemoryContract::Normal,
         frame,

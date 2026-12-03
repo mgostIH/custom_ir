@@ -56,6 +56,10 @@ fn option_diagnostics_are_specific() {
     for (args, reason) in [
         (&["--format", "yaml"][..], "unknown output format"),
         (&["--format", "text", "--dossier"], "conflicting"),
+        (&["--view", "fast"], "unknown L1 view"),
+        (&["--view", "guided", "--view", "clean"], "specify --view only once"),
+        (&["--view", "canonical", "--mem2reg"], "requires --view clean"),
+        (&["--mem2reg", "--view", "guided"], "requires --view clean"),
         (&["--real", "--entry", "0x100000000"], "32-bit hexadecimal"),
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
@@ -63,6 +67,9 @@ fn option_diagnostics_are_specific() {
         (&["--fixture", "thumb", "--max-functions", "0"], "positive integer"),
         (&["--fixture", "thumb", "--symbol", "entry"], "select roots only"),
         (&["--hardware", "checkout", "trace", "--entry", "8000100"], "trace entry roots"),
+        (&["--hardware", "checkout", "trace", "--view", "canonical"], "correlation view are fixed"),
+        (&["--hardware", "checkout", "trace", "--view", "clean"], "correlation view are fixed"),
+        (&["--hardware", "checkout", "trace", "--mem2reg"], "correlation view are fixed"),
         (&["--rom", "missing.gba", "--entry", "8000100"], "explicit"),
         (&["--rom", "missing.gba", "--symbol", "entry"], "no symbol table"),
     ] {
@@ -100,6 +107,76 @@ fn embedded_fixture_uses_selected_output_contract_and_focus() -> Result<(), Stri
     assert!(brief.contains("inspect_fixture"));
     let text = String::from_utf8(run(&["--fixture", "thumb", "--format", "text", "--max-functions", "1", "--emit-ir"])?).map_err(|e| e.to_string())?;
     assert!(text.contains("inspect_fixture"));
+    Ok(())
+}
+
+#[test]
+fn selected_views_keep_discovery_and_label_their_contracts() -> Result<(), String> {
+    let args = ["--fixture", "thumb", "--max-functions", "1", "--dossier", "--emit-ir"];
+    let render = |selection: &[&str]| run(&[args.as_slice(), selection].concat());
+    let default = render(&[])?;
+    assert_eq!(default, render(&["--view", "canonical"])?);
+    let canonical = rows(&default);
+    let discovery = |items: &[Value]| {
+        items.iter().filter(|row| row["kind"] == "edge" || row["kind"] == "diagnostic")
+            .cloned().collect::<Vec<_>>()
+    };
+    assert!(!discovery(&canonical).is_empty());
+    assert_eq!(render(&["--mem2reg"])?, render(&["--view", "clean", "--mem2reg"])?);
+    for (flags, name, seeded, promoted) in [
+        (&["--view", "guided"][..], "fact_guided_l1", false, false),
+        (&["--view", "clean"], "clean_l1", true, false),
+        (&["--mem2reg"], "clean_private_stack_l1", true, true),
+    ] {
+        let output = rows(&render(flags)?);
+        assert_eq!(output[0]["analyzed_ir"], name);
+        assert_eq!(output[0]["contracts"]["abi_entry_sp_alignment_seeded"], seeded);
+        assert_eq!(output[0]["contracts"]["private_stack_mem2reg"].is_string(), promoted);
+        assert_eq!(discovery(&output), discovery(&canonical));
+        let count = &row(&output, "function")["l1_ops"];
+        assert_eq!(count["canonical"], row(&canonical, "function")["l1_ops"]["canonical"]);
+        if seeded {
+            assert!(count["analyzed"].is_u64() && count["guided"].is_null());
+        } else {
+            assert!(count["guided"].is_u64());
+        }
+        assert_ne!(row(&output, "annotated_l1")["ir"], row(&canonical, "annotated_l1")["ir"]);
+    }
+    let text = run(&["--fixture", "thumb", "--max-functions", "1", "--mem2reg"])?;
+    let text = std::str::from_utf8(&text).map_err(|error| error.to_string())?;
+    assert!(text.contains("ABI entry SP alignment seeded: true"));
+    assert!(text.contains("Private-stack mem2reg: private stack bytes are mapped, nonfaulting, plain RAM"));
+    Ok(())
+}
+
+#[test]
+fn mem2reg_promotes_a_real_thumb_stack_spill_without_relabeling_it() -> Result<(), String> {
+    let dir = TestDir::new();
+    let path = dir.0.join("spill.gba");
+    let mut rom = vec![0; 0x100];
+    rom.extend_from_slice(&[
+        0x81, 0xb0, // sub sp, #4
+        0x00, 0x90, // str r0, [sp]
+        0x00, 0x20, // movs r0, #0
+        0x00, 0x98, // ldr r0, [sp]
+        0x01, 0xb0, // add sp, #4
+        0x70, 0x47, // bx lr
+    ]);
+    fs::write(&path, rom).map_err(|error| error.to_string())?;
+    let args = ["--rom", path.to_str().ok_or("non-UTF-8 path")?, "--entry", "8000101",
+        "--thumb", "--dossier", "--emit-ir", "--view", "clean"];
+    let clean = rows(&run(&args)?);
+    let promoted = rows(&run(&[args.as_slice(), &["--mem2reg"]].concat())?);
+    let access_at = |items: &[Value], operation: &str, pc: &str| {
+        row(items, "annotated_l1")["ir"].as_str().expect("L1 text").lines()
+            .any(|line| line.contains(operation) && line.contains(pc))
+    };
+    for (operation, pc) in [("write_mem[", "@0x8000102"), ("read_mem[", "@0x8000106")] {
+        assert!(access_at(&clean, operation, pc));
+        assert!(!access_at(&promoted, operation, pc));
+    }
+    let ops = |items: &[Value]| row(items, "function")["l1_ops"]["analyzed"].as_u64().expect("L1 count");
+    assert!(ops(&promoted) < ops(&clean));
     Ok(())
 }
 
@@ -239,6 +316,15 @@ fn rom_does_not_authorize_an_inferred_indirect_target() -> Result<(), String> {
     let seed = mmio.iter().find(|r| r["kind"] == "focus_slice" && r["label"] == "hardware read").ok_or("missing hardware slice")?;
     assert_eq!(seed["direction"], "forward");
     assert_eq!(seed["seed"]["pcs"][0]["pc"], "0x800010e");
+    for view in ["guided", "clean"] {
+        let selected = rows(&run(&[
+            "--rom", path, "--thumb", "--entry", "800010c", "--dossier", "--slice", "mmio",
+            "--view", view,
+        ])?);
+        let seed = selected.iter().find(|r| r["kind"] == "focus_slice" && r["label"] == "hardware read")
+            .ok_or("missing transformed-view hardware slice")?;
+        assert_eq!(seed["seed"]["pcs"][0]["pc"], "0x800010e");
+    }
     Ok(())
 }
 

@@ -141,6 +141,8 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         IrView::Canonical => "canonical discovery L1",
         IrView::Unconditional => "unconditional L1",
         IrView::FactGuided => "fact-guided L1",
+        IrView::Clean { private_stack: false, .. } => "clean L1",
+        IrView::Clean { private_stack: true, .. } => "clean private-stack mem2reg L1",
     };
     let memory = match input.memory {
         MemoryContract::Normal => "normal (no fault register snapshots)",
@@ -154,6 +156,13 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         input.functions.len(), input.discovery.functions.len())?;
     writeln!(out, "Contracts: memory={memory}; assume-aligned-loads={}; frame={} ({frame_scope})",
         input.supplements.assume_aligned_loads, frame_name(input.frame))?;
+    if let IrView::Clean { packs, private_stack } = input.view {
+        write!(out, "Presentation only: rule-packs=")?;
+        list(out, packs.names(), "+", |out, pack| write!(out, "{pack}"))?;
+        write!(out, "; entry-SP alignment seeded={}", input.frame == FrameContract::AbiPrivateLocals)?;
+        if private_stack { write!(out, "; {}", crate::view::PRIVATE_STACK_CONTRACT)?; }
+        writeln!(out, "; lossless lift and canonical discovery unchanged")?;
+    }
     write!(out, "ABI {:?}: SP={} align={}B home={}B return-adjust={}B pointer={}",
         input.abi_name, Reg(input.supplements.reg_names, abi.stack_pointer), abi.stack_alignment,
         abi.call_stack_home, abi.call_return_stack_adjust, abi.pointer_width)?;

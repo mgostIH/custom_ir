@@ -20,6 +20,7 @@ pub mod frame;
 pub mod globals;
 pub mod layout;
 mod literal;
+pub mod mem2reg;
 pub mod model;
 mod module;
 pub mod slice;

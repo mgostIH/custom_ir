@@ -63,7 +63,7 @@ fn from_graph(graph: Graph) -> Result<Analysis, String> {
 }
 
 #[test]
-fn recursive_lists_share_a_shape_only_when_payloads_are_equivalent() -> Result<(), String> {
+fn recursive_lists_share_a_shape_across_scalar_interpretations() -> Result<(), String> {
     let mut g = Graph::default();
     let [single, ring_a, ring_b, mixed_a, mixed_b] = std::array::from_fn(|_| g.fresh());
     let [signed_self, signed_a, signed_b, signed_mixed, unsigned] =
@@ -105,9 +105,8 @@ fn recursive_lists_share_a_shape_only_when_payloads_are_equivalent() -> Result<(
     assert_eq!(shape(single), ShapeId(0));
     assert_eq!(shape(single), shape(ring_a));
     assert_eq!(shape(single), shape(ring_b));
-    // mixed_a has a signed *immediate* field; the difference is one edge farther away.
-    assert_ne!(shape(single), shape(mixed_a));
-    assert_ne!(shape(mixed_a), shape(mixed_b));
+    assert_eq!(shape(single), shape(mixed_a));
+    assert_eq!(shape(single), shape(mixed_b));
     assert_ne!(shape(wrapper_a), shape(wrapper_b));
     for node in [single, ring_a, ring_b, mixed_a, mixed_b] {
         assert!(layout.shape(node).expect("structured node").recursive);
@@ -119,7 +118,7 @@ fn recursive_lists_share_a_shape_only_when_payloads_are_equivalent() -> Result<(
     assert!(layout.shape(signed_a).is_none());
     assert_eq!(
         layout.render_shape(ShapeId(0)),
-        "Shape#0 (recursive) {\n  +0 bv32 R: ptr -> Shape#0\n  +4 bv32 R: s32\n}"
+        "Shape#0 (recursive) {\n  +0 bv32 R: ptr -> Shape#0\n  +4 bv32 R: s32 | u32\n}"
     );
     assert_eq!(Layout::build(&analysis)?, layout);
     Ok(())
@@ -226,6 +225,169 @@ fn width_known_bit_leaves_share_layouts_without_aliasing_payloads() -> Result<()
     );
     assert_eq!(layout.render_node(a), "bits16");
     assert_eq!(layout.render_node(b), "bits16 const 0x002a");
+    Ok(())
+}
+
+#[test]
+fn battle_pokemon_layout_shares_signed_and_unsigned_hp_reads() -> Result<(), String> {
+    // Independent readers of a BattlePokemon-like record use the same halfword
+    // at +0x28 as either signed or unsigned. Species and level stay separate fields.
+    let signed = ENTRY;
+    let unsigned = Address { pc: 0x2000, ..ENTRY };
+    let mut funcs = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    let mut payloads = Vec::new();
+    for (entry, op, kind, tag) in [
+        (signed, "slt", ScalarKind::Signed, Tag::Signed),
+        (unsigned, "ult", ScalarKind::Unsigned, Tag::Unsigned),
+    ] {
+        let f = parse(&format!(
+            "fn @battle_stats(%mon: bv32) -> (bv1, bv16, bv8) {{
+            entry:
+                %species: bv16 = read_mem[bv16, le, align=2] %mon
+                %hp_addr: bv32 = add %mon, 40:bv32
+                %hp: bv16 = read_mem[bv16, le, align=2] %hp_addr
+                %level_addr: bv32 = add %mon, 42:bv32
+                %level: bv8 = read_mem[bv8, le, align=1] %level_addr
+                %low_hp: bv1 = {op} %hp, 10:bv16
+                ret %low_hp, %species, %level
+            }}"
+        ))?;
+        payloads.push((entry, f.blocks[0].insts[2].results[0].id, kind, tag));
+        funcs.insert(entry, f);
+        provenance.insert(
+            entry,
+            Provenance::from(std::array::from_fn::<_, 6, _>(|i| {
+                let address = Address {
+                    pc: entry.pc + 4 * i as u64,
+                    ..entry
+                };
+                let source = SourceInst {
+                    address,
+                    bytes: vec![0; 4].into_boxed_slice(),
+                };
+                (inst(0, i), [source].into())
+            })),
+        );
+    }
+
+    let analysis = analyze_with_provenance(&funcs, &AAPCS, &provenance)?;
+    let layout = Layout::build(&analysis)?;
+    let node = |entry| analysis.signatures[&entry].params[0];
+    let shape = layout.shape(node(signed)).expect("BattlePokemon shape");
+    assert_eq!(Some(shape), layout.shape(node(unsigned)));
+    let [
+        FieldGroup::Field(species),
+        FieldGroup::Field(hp),
+        FieldGroup::Field(level),
+    ] = &shape.fields[..]
+    else {
+        panic!("one species, HP, and level field");
+    };
+    assert_eq!((species.offset, hp.offset, level.offset), (0, 0x28, 0x2a));
+    assert_eq!(hp.reads.len(), 2);
+    for (entry, value, kind, tag) in payloads {
+        let node = analysis.values[&(entry, value)];
+        let scalar = layout.scalar(node).expect("HP scalar");
+        assert_eq!(scalar.kind, kind);
+        assert_eq!(
+            scalar.evidence[&Claim {
+                direction: Direction::Requires,
+                strength: Strength::Strong,
+                tag,
+            }],
+            Witnesses::at(entry, inst(0, 5), provenance.get(&entry))
+        );
+        assert_eq!(
+            hp.reads[&node],
+            Witnesses::at(entry, inst(0, 2), provenance.get(&entry))
+        );
+    }
+    assert!(layout.render_shape(shape.id).contains("+40 bv16 R: s16 | u16"));
+    Ok(())
+}
+
+#[test]
+fn nested_payloads_preserve_pointer_and_field_structure() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [a, b, scalar, opposite, wider, shifted] = std::array::from_fn(|_| g.fresh());
+    for (base, nested_field, tag) in [
+        (a, Some(field(4, Width::B16, AccessKind::Load)), Tag::Signed),
+        (b, Some(field(4, Width::B16, AccessKind::Load)), Tag::Unsigned),
+        (scalar, None, Tag::Unsigned),
+        (opposite, Some(field(4, Width::B16, AccessKind::Store)), Tag::Unsigned),
+        (wider, Some(field(4, Width::B32, AccessKind::Load)), Tag::Unsigned),
+        (shifted, Some(field(8, Width::B16, AccessKind::Load)), Tag::Unsigned),
+    ] {
+        let payload = g.fresh();
+        g.field(base, field(0, Width::B32, AccessKind::Load), payload);
+        let scalar = if let Some(nested_field) = nested_field {
+            let leaf = g.fresh();
+            g.field(payload, nested_field, leaf);
+            leaf
+        } else {
+            payload
+        };
+        g.require(scalar, tag);
+    }
+
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    let shape = |node| layout.shape(node).expect("root shape").id;
+    assert_eq!(shape(a), shape(b));
+    for different in [scalar, opposite, wider, shifted] {
+        assert_ne!(shape(a), shape(different));
+    }
+    Ok(())
+}
+
+#[test]
+fn merging_shapes_keeps_both_directions_and_each_payloads_bounded_witnesses() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [left, right, lr, lw, rr, rw] = std::array::from_fn(|_| g.fresh());
+    let read = field(4, Width::B32, AccessKind::Load);
+    let write = field(4, Width::B32, AccessKind::Store);
+    let mut expected = BTreeMap::new();
+    for (base, field, payload, direction, tag, first) in [
+        (left, read, lr, Direction::Requires, Tag::Signed, 0),
+        (left, write, lw, Direction::Produces, Tag::Signed, 10),
+        (right, read, rr, Direction::Requires, Tag::Unsigned, 20),
+        (right, write, rw, Direction::Produces, Tag::Unsigned, 30),
+    ] {
+        let mut origins = Witnesses::default();
+        for i in first..first + Witnesses::LIMIT {
+            origins.merge(&Witnesses::at(ENTRY, inst(0, i), None));
+        }
+        let claim = Claim { direction, strength: Strength::Strong, tag };
+        g.observe(payload, claim, &origins);
+        g.field(base, field, payload);
+        g.field_origins.insert((base, field, payload), origins.clone());
+        expected.insert(payload, (claim, origins));
+    }
+
+    let analysis = from_graph(g)?;
+    let layout = Layout::build(&analysis)?;
+    let shape = layout.shape(left).expect("read/write shape");
+    assert_eq!(Some(shape), layout.shape(right));
+    let [FieldGroup::Field(field)] = &shape.fields[..] else {
+        panic!("one read/write field");
+    };
+    assert_eq!(field.access(), FieldAccess::ReadWrite);
+    for (payload, evidence) in [
+        (lr, &field.reads),
+        (lw, &field.writes),
+        (rr, &field.reads),
+        (rw, &field.writes),
+    ] {
+        let (claim, origins) = &expected[&payload];
+        assert_eq!(&evidence[&payload], origins);
+        assert_eq!(
+            &layout.scalar(payload).expect("scalar").evidence[claim],
+            origins
+        );
+    }
+    assert_eq!((field.reads.len(), field.writes.len()), (2, 2));
+    assert!(layout.render_shape(shape.id).contains("R/W: s32 | u32"));
     Ok(())
 }
 
@@ -383,6 +545,73 @@ fn indexed_fields_keep_per_access_bounds_and_attach_to_the_base() -> Result<(), 
     assert_eq!(region.accesses[1].index_bound, None);
     assert!(layout.render_shape(shape.id).contains("strided +4"));
     assert!(layout.render_region(region).contains("b1.i2, index [0..7]"));
+    Ok(())
+}
+
+#[test]
+fn indexed_shapes_share_scalar_variants_but_keep_their_own_accesses() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [left, right, opposite, wider, different_stride, shifted, a, b] =
+        std::array::from_fn(|_| g.fresh());
+    g.require(a, Tag::Signed);
+    g.require(b, Tag::Unsigned);
+    let mut analysis = from_graph(g)?;
+    for node in [a, b] {
+        analysis.widths.insert(node, Width::B16);
+    }
+    for (i, (base, payload, offset, width, access, stride)) in [
+        (left, a, 40, Width::B16, AccessKind::Load, 88),
+        (right, b, 40, Width::B16, AccessKind::Load, 88),
+        (opposite, b, 40, Width::B16, AccessKind::Store, 88),
+        (wider, b, 40, Width::B32, AccessKind::Load, 88),
+        (different_stride, b, 40, Width::B16, AccessKind::Load, 92),
+        (shifted, b, 42, Width::B16, AccessKind::Load, 88),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        analysis.strided.insert(
+            (ENTRY, inst(0, i)),
+            StridedAccess {
+                base,
+                constant_base: None,
+                offset,
+                arithmetic: Default::default(),
+                stride,
+                index: ValueId(i as u32),
+                index_kind: IndexKind::Value,
+                count_bound: Some((0, i as u64 + 4)),
+                symbolic_bound: None,
+                field: field(offset, width, access),
+                payload,
+            },
+        );
+    }
+
+    let layout = Layout::build(&analysis)?;
+    let shape = layout.shape(left).expect("indexed shape");
+    assert_eq!(Some(shape), layout.shape(right));
+    for different in [opposite, wider, different_stride, shifted] {
+        assert_ne!(Some(shape), layout.shape(different));
+    }
+    let &[left_id, right_id] = &shape.regions[..] else {
+        panic!("two separately witnessed indexed regions");
+    };
+    for (i, (id, base, payload)) in [(left_id, left, a), (right_id, right, b)]
+        .into_iter()
+        .enumerate()
+    {
+        let region = &layout.regions()[id];
+        assert_eq!((region.key.base, region.key.index), (base, ValueId(i as u32)));
+        let [access] = &region.accesses[..] else {
+            panic!("one access");
+        };
+        assert_eq!((access.payload, access.site), (payload, inst(0, i)));
+        assert_eq!(access.index_bound, Some((0, i as u64 + 4)));
+    }
+    let text = layout.render_shape(shape.id);
+    assert!(text.contains("+40 bv16 R: s16"));
+    assert!(text.contains("+40 bv16 R: u16"));
     Ok(())
 }
 

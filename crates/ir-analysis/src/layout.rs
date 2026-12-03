@@ -253,8 +253,9 @@ impl FieldWidth {
 }
 
 impl<'a> Layout<'a> {
-    /// Build deterministic shapes without changing the solved graph. Equivalent shapes share
-    /// a name, not alias identity: payload nodes, directional evidence, and bounds stay separate.
+    /// Build deterministic shapes without changing the solved graph. Structural equivalence
+    /// shares a name, not alias identity or scalar claims: payload nodes, directional evidence,
+    /// and bounds stay separate.
     pub fn build(analysis: &'a Analysis) -> Result<Self, String> {
         let count = analysis.types.len();
         let check = |node: Node| {
@@ -348,20 +349,17 @@ impl<'a> Layout<'a> {
         // the arithmetic width of an address from which it was loaded.
         let mut projections = interior::candidates(analysis, &scalars, check)?;
 
-        // A shape describes a pointee, not every scalar use of its address. Leaf
-        // widths and strong interpretations still describe *field payloads*;
-        // opaque leaves carry no evidence of structural equivalence.
+        // Byte coordinates, access direction and field widths are edge labels.
+        // Scalar interpretations describe individual payloads, not the shape;
+        // concrete pointer targets are distinguished by their outgoing edges.
+        // An opaque pointer or a widthless scalar leaf has too little structure
+        // to show that it matches a different node.
         let keys = scalars.iter_mut().zip(payload_widths).enumerate().map(
             |(i, (scalar, payload_width))| {
                 scalar.width = scalar.width.or_else(|| payload_width.width());
-                let opaque = edges[i].is_empty()
-                    && (scalar.strong.contains(Tag::Pointer)
-                        || (scalar.kind == ScalarKind::Unknown && scalar.width.is_none()));
-                (
-                    scalar.width,
-                    edges[i].is_empty().then(|| scalar.strong.interpretations()),
-                    opaque.then_some(Node(i)),
-                )
+                let leaf = edges[i].is_empty();
+                let opaque = leaf && (scalar.strong.contains(Tag::Pointer) || scalar.width.is_none());
+                (scalar.width, leaf, opaque.then_some(Node(i)))
             },
         );
         let colors = bisimulation(&edges, keys);
@@ -441,7 +439,9 @@ impl<'a> Layout<'a> {
                 shapes[id.0].regions.push(index);
                 let mut fields = Fields::default();
                 for access in &accesses {
-                    fields.insert(access.field, access.payload, None);
+                    fields.insert(access.field, access.payload, None).insert(Origin {
+                        function: key.function, site: access.site, address: None,
+                    });
                 }
                 Region {
                     key,
@@ -827,7 +827,7 @@ fn tag_name(tag: Tag) -> &'static str {
 struct Fields(BTreeMap<(i64, Width), LayoutField>);
 
 impl Fields {
-    fn insert(&mut self, field: Field, payload: Node, evidence: Option<&Witnesses>) {
+    fn insert(&mut self, field: Field, payload: Node, evidence: Option<&Witnesses>) -> &mut Witnesses {
         let Field {
             offset,
             width,
@@ -850,6 +850,7 @@ impl Fields {
         if let Some(evidence) = evidence {
             witnesses.merge(evidence);
         }
+        witnesses
     }
 
     fn group(self) -> Vec<FieldGroup> {

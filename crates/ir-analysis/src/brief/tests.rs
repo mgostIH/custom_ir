@@ -95,9 +95,12 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let full = String::from_utf8(full)?;
     for evidence in ["fact-guided L1", "assume-aligned-loads=true", "preserved at normal exits [r4]",
         "local#0 entry-SP-4:bv32", "Non-literal globals", "0x3000:bv32 W=1", "generic shared bus",
-        "backward \"indexed read\"", "bb1.2 @0x800006a/", "SAT %"] {
+        "backward \"indexed read\"", "bb1.2 @0x800006a/", "SAT %",
+        "table origin=0x1000 stride=+4B (zero-index coordinates)", "address:bv32 = 0x1000+0+4*"] {
         assert!(full.contains(evidence), "missing {evidence:?}:\n{full}");
     }
+    let region = full.lines().find(|line| line.contains("stride=+4B index")).ok_or("missing strided region")?;
+    assert!(region.contains("+0:bv32 R=") && region.contains(" at "), "{region}");
     let mut ir = Vec::new();
     let mut all = Vec::new();
     write_ir(&mut ir, &input, ENTRY)?;

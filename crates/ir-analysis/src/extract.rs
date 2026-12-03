@@ -348,8 +348,8 @@ impl Extract<'_> {
         }
         let (base, delta) = self
             .defining_inst(operand)
-            // Still project to the address word itself, but do not fold an
-            // absolute table base into an object displacement from its index.
+            // Still project to the address word itself. A recovered absolute base
+            // is not a displacement from its scalar index, including at stride one.
             .filter(|i| !self.projection_barriers.contains(&i.results[0].id))
             .and_then(|i| {
                 let Op::Binary(op @ (Binary::Add | Binary::Sub)) = i.op else {

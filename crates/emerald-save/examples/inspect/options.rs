@@ -13,6 +13,8 @@ pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb
                                 Raw ROM requires --entry and an explicit mode, at base 0x08000000
   --max-functions N             Positive discovery function limit (default: 256)
   --assume-aligned-loads         Separate GBA L1 view; dynamic load alignment is a precondition
+  --view canonical|guided|clean L1 for analysis; canonical by default (not available with --hardware)
+  --mem2reg                     Promote proved private stack locals; implies clean (not available with --hardware)
   --emit-ir                     Include annotated L1 (always included by brief)
   --slice return|reg:r0|mmio|site:bN:I   Focus a slice in the reported L1 (repeatable)";
 
@@ -24,9 +26,18 @@ pub(super) enum Format {
     Dossier,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum View {
+    #[default]
+    Canonical,
+    Guided,
+    Clean { private_stack: bool },
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub format: Format,
+    pub view: View,
     pub symbols: Vec<String>,
     pub entries: Vec<u64>,
     pub mode: Option<ContextId>,
@@ -55,6 +66,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<(Source, Optio
     let mut source = None;
     let mut positional = Vec::new();
     let mut format = None;
+    let mut view = None;
+    let mut mem2reg = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -83,6 +96,18 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<(Source, Optio
                 }
                 options.format = selected;
             }
+            "--view" => {
+                let selected = match value()?.as_str() {
+                    "canonical" => View::Canonical,
+                    "guided" => View::Guided,
+                    "clean" => View::Clean { private_stack: false },
+                    other => return Err(format!("unknown L1 view {other:?}; expected canonical, guided or clean")),
+                };
+                if view.replace(selected).is_some() {
+                    return Err("specify --view only once".into());
+                }
+            }
+            "--mem2reg" => mem2reg = true,
             "--symbol" => options.symbols.push(value()?),
             "--entry" => {
                 let raw = value()?;
@@ -113,6 +138,16 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<(Source, Optio
             _ => return Err(format!("unexpected argument {arg:?}\n{USAGE}")),
         }
     }
+    if source.as_deref() == Some("--hardware") && (view.is_some() || mem2reg) {
+        return Err("--hardware does not support --view or --mem2reg; capture replay and its correlation view are fixed. Use --real for opt-in analysis views".into());
+    }
+    options.view = match (view, mem2reg) {
+        (Some(View::Canonical | View::Guided), true) => {
+            return Err("--mem2reg requires --view clean (or omit --view)".into());
+        }
+        (_, true) => View::Clean { private_stack: true },
+        (selected, false) => selected.unwrap_or_default(),
+    };
     let has_queries = !options.symbols.is_empty() || !options.entries.is_empty();
     let mut values = positional.into_iter();
     let source = match source.as_deref() {

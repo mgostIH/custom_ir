@@ -30,6 +30,13 @@ impl RulePacks {
     pub(super) const fn includes_idioms(self) -> bool { self.0 & Self::IDIOMS.0 != 0 }
     pub(super) const fn includes_x86(self) -> bool { self.0 & Self::ARCH_X86.0 != 0 }
 
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        std::iter::once("core").chain(
+            ["idioms", "arch_arm", "arch_mips", "arch_x86"].into_iter().enumerate()
+                .filter_map(move |(i, name)| (self.0 & (1 << i) != 0).then_some(name))
+        )
+    }
+
     /// Registry text for this selection. Cache only the source string; a run's facts,
     /// instantiated terms and matches must never leak to a subsequent run.
     pub fn source(self) -> &'static str {

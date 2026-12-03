@@ -2,9 +2,9 @@ use super::{Addr, At, list, provenance};
 use crate::{
     Direction, Node, Origin, Strength, Tag, Witnesses,
     dossier::Input,
-    globals::{Accesses, Fields, Globals, Sites},
-    layout::{FieldAccess, FieldGroup, Layout, LayoutField, ScalarKind, ShapeId},
-    stride::IndexKind,
+    globals::{Accesses, Fields, Globals, Sites, overlapping_fields},
+    layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId},
+    stride::{AddressArithmetic, IndexKind},
 };
 use ir_core::{ast::Width, provenance::Address};
 use std::{collections::BTreeMap, fmt, io::{self, Write}};
@@ -124,8 +124,15 @@ fn field_group(out: &mut impl Write, group: &FieldGroup,
     }
 }
 
-fn field_tag(access: FieldAccess) -> &'static str {
-    match access { FieldAccess::ReadOnly => "R", FieldAccess::WriteOnly => "W", FieldAccess::ReadWrite => "RW" }
+fn field_evidence(out: &mut dyn Write, layout: &Layout<'_>, field: &LayoutField) -> io::Result<()> {
+    write!(out, "{:+}:{}", field.offset, field.width)?;
+    for (tag, payloads) in [("R", &field.reads), ("W", &field.writes)] {
+        if !payloads.is_empty() {
+            write!(out, " {tag}=")?;
+            payload_types(out, layout, payloads)?;
+        }
+    }
+    Ok(())
 }
 
 fn payload_types(out: &mut dyn Write, layout: &Layout<'_>, payloads: &BTreeMap<Node, Witnesses>) -> io::Result<()> {
@@ -158,16 +165,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             write!(out, "  {}{}", shape.id, if shape.recursive { " recursive" } else { "" })?;
             for group in &shape.fields {
                 write!(out, "; ")?;
-                field_group(out, group, |out, field| {
-                    write!(out, "{:+}:{}", field.offset, field.width)?;
-                    for (tag, payloads) in [("R", &field.reads), ("W", &field.writes)] {
-                        if !payloads.is_empty() {
-                            write!(out, " {tag}=")?;
-                            payload_types(out, layout, payloads)?;
-                        }
-                    }
-                    Ok(())
-                })?;
+                field_group(out, group, |out, field| field_evidence(out, layout, field))?;
             }
             if !shape.regions.is_empty() {
                 write!(out, "; indexed region(s) ")?;
@@ -187,7 +185,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             write!(out, " stride={:+}B {index} %{}", key.stride, key.index.0)?;
             for group in &region.fields {
                 write!(out, "; ")?;
-                field_group(out, group, |out, field| write!(out, "{:+}:{} {}", field.offset, field.width, field_tag(field.access())))?;
+                field_group(out, group, |out, field| field_evidence(out, layout, field))?;
             }
             writeln!(out)?;
         }
@@ -198,44 +196,85 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             write!(out, "  global#{id}")?;
             for bytes in &cluster.direct_bytes { write!(out, " [{:#x},{:#x})", bytes.start, bytes.end)?; }
             writeln!(out)?;
-            memory_fields(out, input, &cluster.direct, |out, addr| write!(out, "{addr:#x}"))?;
+            memory_fields(out, input, &cluster.direct, |out, addr| write!(out, "{addr:#x}"), |_, _| Ok(()))?;
             for (key, fields) in &cluster.strided {
-                writeln!(out, "    base={:#x} stride={:+}B", key.base, key.stride)?;
-                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"))?;
+                writeln!(out, "    table origin={:#x} stride={:+}B (zero-index coordinates)", key.base, key.stride)?;
+                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"), |out, access| {
+                    indexed_expression(out, &access.observation, access.address_width)
+                })?;
             }
         }
         for (key, cell) in &globals.pointer_cells {
             write!(out, "  pointer-cell {:#x}:{} (loaded pointer use)", key.address, key.width)?;
-            accesses(out, input, "R", &cell.loads)?;
+            accesses(out, input, "R", &cell.loads, |_, _| Ok(()))?;
             writeln!(out)?;
-            memory_fields(out, input, &cell.fields, |out, offset| write!(out, "{offset:+}"))?;
+            memory_fields(out, input, &cell.fields, |out, offset| write!(out, "{offset:+}"), |_, _| Ok(()))?;
             for (stride, fields) in &cell.strided {
                 writeln!(out, "    referent stride={stride:+}B")?;
-                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"))?;
+                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"), |out, access| {
+                    indexed_expression(out, access, key.width)
+                })?;
             }
         }
     }
     Ok(())
 }
 
-fn memory_fields<W: Write, O: Copy, P>(out: &mut W, input: &Input<'_>, fields: &Fields<O, P>,
+fn indexed_expression(out: &mut impl Write, access: &crate::StridedAccess, address_width: Width) -> io::Result<()> {
+    write!(out, ", address:{address_width} = ")?;
+    if let AddressArithmetic::SignExtended { word, .. } = access.arithmetic {
+        write!(out, "sext({word}: ")?;
+    }
+    if let Some(base) = access.constant_base {
+        write!(out, "{base:#x}")?;
+    } else {
+        write!(out, "node#{}", access.base.0)?;
+    }
+    write!(out, "{:+}{:+}*", access.offset, access.stride)?;
+    match access.index_kind {
+        IndexKind::Value => write!(out, "%{}", access.index.0)?,
+        IndexKind::Iteration => write!(out, "iteration(%{})", access.index.0)?,
+    }
+    if let AddressArithmetic::SignExtended { outer_offset, .. } = access.arithmetic {
+        write!(out, "){outer_offset:+}")?;
+    }
+    if let Some((lo, hi)) = access.count_bound {
+        write!(out, ", index {lo}..{hi}")?;
+    }
+    if let Some(bound) = access.symbolic_bound {
+        write!(out, ", {bound}")?;
+    }
+    Ok(())
+}
+
+fn memory_fields<W: Write, O: Copy + Into<i128>, P>(out: &mut W, input: &Input<'_>, fields: &Fields<O, P>,
     coord: impl Fn(&mut W, O) -> io::Result<()>,
+    evidence: impl Fn(&mut W, &P) -> io::Result<()>,
 ) -> io::Result<()> {
     for (&(offset, width), Accesses { reads, writes }) in fields {
         write!(out, "    ")?;
         coord(out, offset)?;
         write!(out, ":{width}")?;
-        accesses(out, input, "R", reads)?;
-        accesses(out, input, "W", writes)?;
+        accesses(out, input, "R", reads, &evidence)?;
+        accesses(out, input, "W", writes, &evidence)?;
         writeln!(out)?;
+    }
+    for bytes in overlapping_fields(fields) {
+        writeln!(out, "    coordinate overlap [{}, {})", bytes.start, bytes.end)?;
     }
     Ok(())
 }
 
-fn accesses<P>(out: &mut impl Write, input: &Input<'_>, direction: &str, sites: &Sites<P>) -> io::Result<()> {
-    if let Some((&(function, site), _)) = sites.first_key_value() {
+fn accesses<W: Write, P>(out: &mut W, input: &Input<'_>, direction: &str, sites: &Sites<P>,
+    evidence: impl Fn(&mut W, &P) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some((&(function, site), payload)) = sites.first_key_value() {
         write!(out, " {direction}={} ({}:{}", sites.len(), Addr(function), At(site))?;
+        if let Some(name) = input.supplements.names.and_then(|names| names.get(&function)) {
+            write!(out, " {name:?}")?;
+        }
         provenance(out, input.provenance.get(&function), site)?;
+        evidence(out, payload)?;
         write!(out, ")")?;
     }
     Ok(())

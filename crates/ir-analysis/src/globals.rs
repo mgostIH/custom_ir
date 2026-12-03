@@ -4,6 +4,7 @@ use crate::{
     effects::Effects,
     model::{Affine, AffineKind},
     solve::Disjoint,
+    stride::AddressArithmetic,
     value::AbsVal,
 };
 use ir_core::{
@@ -63,6 +64,8 @@ pub struct DirectAccess {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct StrideKey {
+    /// Lowest observed zero-index address in this table's grouping window.
+    /// This is a display coordinate, not an allocation or an observed access at index zero.
     pub base: u64,
     pub stride: i64,
 }
@@ -70,19 +73,21 @@ pub struct StrideKey {
 #[derive(Debug, Eq, PartialEq)]
 pub struct IndexedAccess {
     pub observation: StridedAccess,
+    pub address_width: Width,
     /// An envelope for this site's index bound, if nonwrapping. This does not imply
     /// that every index, or every byte between elements, is accessed.
     pub byte_envelope: Option<Range<u128>>,
 }
 
-/// Connected observations, either by adjacent/overlapping direct bytes or by a known base.
+/// Connected observations by direct bytes, arithmetic anchors, or indexed coordinate windows.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Cluster {
     /// Separate direct byte intervals, in address order. Anchored gaps remain gaps.
     pub direct_bytes: Vec<Range<u128>>,
     /// Keys are (absolute byte address, access width).
     pub direct: Fields<u64, DirectAccess>,
-    /// Inner keys are (offset from base, access width); indices and bounds remain site-local.
+    /// Inner keys are (offset from the grouping origin, access width). Each
+    /// original address expression and bound remains on its individual site.
     pub strided: BTreeMap<StrideKey, Fields<i64, IndexedAccess>>,
 }
 
@@ -174,6 +179,28 @@ fn bytes(start: u64, width: Width) -> Range<u128> {
     start..start + u128::from(width.bits().div_ceil(8))
 }
 
+/// Connected overlaps of distinct field coordinates/widths, not unions or storage types.
+pub(crate) fn overlapping_fields<O: Copy + Into<i128>, P>(fields: &Fields<O, P>) -> Vec<Range<i128>> {
+    let mut result = Vec::new();
+    let mut active: Option<(Range<i128>, bool)> = None;
+    for &(offset, width) in fields.keys() {
+        let start = offset.into();
+        let end = start + i128::from(width.bits().div_ceil(8));
+        if let Some((span, overlaps)) = &mut active
+            && start < span.end
+        {
+            span.end = span.end.max(end);
+            *overlaps = true;
+        } else if let Some((span, true)) = active.replace((start..end, false)) {
+            result.push(span);
+        }
+    }
+    if let Some((span, true)) = active {
+        result.push(span);
+    }
+    result
+}
+
 fn collect<'a>(
     analysis: &'a Analysis,
     functions: &'a BTreeMap<Address, Function>,
@@ -190,10 +217,16 @@ fn collect<'a>(
             Operand::Imm(_) => None,
         };
         let node = |v| analysis.values[&(function, v)];
-        let mut anchors = HashMap::<ValueId, u64>::new();
-        let anchor = |anchors: &HashMap<ValueId, u64>, arg: &Operand| match arg {
-            Operand::Value(id) => anchors.get(id).copied(),
+        // The flag distinguishes a literal from a derived anchor. Only the
+        // latter needs a supplemental exact preimage when extraction omits one.
+        let mut anchors = HashMap::<ValueId, (u64, bool)>::new();
+        let anchor = |anchors: &HashMap<ValueId, (u64, bool)>, arg: &Operand| match arg {
+            Operand::Value(id) => anchors.get(id).map(|&(base, _)| base),
             Operand::Imm(_) => None,
+        };
+        let literal = |anchors: &HashMap<ValueId, (u64, bool)>, operand: &Operand| match operand {
+            Operand::Imm(_) => true,
+            Operand::Value(id) => anchors.get(id).is_some_and(|&(_, literal)| literal),
         };
         for &b in values.rpo() {
             let block = BlockId(b as u32);
@@ -204,7 +237,7 @@ fn collect<'a>(
                     Some(origin(arg).map_or(value, |n| AbsVal::constant(value.width(), n)))
                 };
                 let exact = |arg| constant(fact(arg)?);
-                let mut observe = |anchors: &HashMap<ValueId, u64>, width, kind| {
+                let mut observe = |anchors: &HashMap<ValueId, (u64, bool)>, width, kind| {
                     let arg = &inst.args[0];
                     let Some(fact) = fact(arg) else {
                         return;
@@ -238,7 +271,7 @@ fn collect<'a>(
                         indexed,
                     });
                 };
-                let mut additive = |anchors: &mut HashMap<ValueId, u64>, sub: bool, carry: bool| {
+                let mut additive = |anchors: &mut HashMap<ValueId, (u64, bool)>, sub: bool, carry: bool| {
                     if carry && exact(&inst.args[2]) != Some(0) {
                         return;
                     }
@@ -254,6 +287,13 @@ fn collect<'a>(
                     let offset = i128::from(displacement(result.width, offset));
                     let delta = if sub { -offset } else { offset };
                     if let Some(base) = base {
+                        // Extraction owns literal offsets and deliberately omits the
+                        // affine preimage at an indexed absolute-base boundary.
+                        // Do not reintroduce it from the same literal here.
+                        let displacement = if left.is_some() { lhs } else { rhs };
+                        if literal(anchors, displacement) && (!carry || literal(anchors, &inst.args[2])) {
+                            return;
+                        }
                         let relation = Affine {
                             base: node(base),
                             result: node(result.id),
@@ -270,7 +310,7 @@ fn collect<'a>(
                                 && anchor(anchors, rhs).is_none()))
                         && (0..(1i128 << result.width.bits())).contains(&(i128::from(base) + delta))
                     {
-                        anchors.insert(result.id, anchor(anchors, lhs).unwrap_or(base));
+                        anchors.insert(result.id, (anchor(anchors, lhs).unwrap_or(base), false));
                     }
                 };
                 match &inst.op {
@@ -279,7 +319,7 @@ fn collect<'a>(
                     Op::WriteMem(access) => observe(&anchors, access.width, AccessKind::Store),
                     Op::Const(bits) => {
                         if bits.width().bits() <= 64 {
-                            anchors.insert(inst.results[0].id, bits.low_u64());
+                            anchors.insert(inst.results[0].id, (bits.low_u64(), true));
                         }
                     }
                     Op::Binary(Binary::Add) => additive(&mut anchors, false, false),
@@ -455,7 +495,7 @@ fn pointer_cells(
         }
         if let Some(&observation) = m.indexed
             && observation.constant_base.is_none()
-            && observation.arithmetic == crate::stride::AddressArithmetic::Native
+            && observation.arithmetic == AddressArithmetic::Native
             && let Some(Ground::Cell(cell, offset)) = at(observation.base)
             && cell.width == m.address_width
         {
@@ -484,7 +524,7 @@ fn pointer_cells(
 fn envelope(m: Memory<'_>, base: u64, access: StridedAccess) -> Option<Range<u128>> {
     // A word wrap or sign transition can split the address range. The native
     // unsigned linear envelope below does not model either transition.
-    if m.address_width.bits() > 64 || access.arithmetic != crate::stride::AddressArithmetic::Native {
+    if m.address_width.bits() > 64 || access.arithmetic != AddressArithmetic::Native {
         return None;
     }
     let (lo, hi) = access.count_bound?;
@@ -498,10 +538,22 @@ fn envelope(m: Memory<'_>, base: u64, access: StridedAccess) -> Option<Range<u12
     (end <= 1u128 << m.address_width.bits()).then_some(u128::from(start)..end)
 }
 
+fn zero_index_address(m: Memory<'_>, base: u64, access: StridedAccess) -> u64 {
+    let inner = base.wrapping_add_signed(access.offset);
+    let address = match access.arithmetic {
+        AddressArithmetic::Native => inner,
+        AddressArithmetic::SignExtended { word, outer_offset } => {
+            (displacement(word, inner) as u64).wrapping_add_signed(outer_offset)
+        }
+    };
+    address & (u64::MAX >> (64 - m.address_width.bits()))
+}
+
 fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
     let mut groups = Disjoint::new(memory.len());
     let mut bases = BTreeMap::new();
     let mut direct = Vec::new();
+    let mut indexed = Vec::new();
     for (i, m) in memory.iter().enumerate() {
         let mut join = |base| {
             if let Some(other) = bases.insert(base, i) {
@@ -515,9 +567,35 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
             }
             direct.push((addr, i));
         }
-        if let Some(base) = m.indexed.and_then(|a| a.constant_base) {
+        if let Some(&observation) = m.indexed
+            && let Some(base) = observation.constant_base
+        {
+            let origin = zero_index_address(*m, base, observation);
             join(base);
+            join(origin);
+            indexed.push((StrideKey { base: origin, stride: observation.stride }, i, 0));
         }
+    }
+    indexed.sort_unstable_by_key(|&(key, i, _)| (key.stride, key.base, i));
+    let mut table = None;
+    for (key, i, offset) in &mut indexed {
+        let origin = key.base;
+        let stride = key.stride;
+        // Anchor at the first (lowest) coordinate, not the previous member:
+        // chaining nearby starts could otherwise merge arbitrarily distant tables.
+        // Widths are retained even when a load straddles the display window.
+        let base = match table {
+            Some((s, first, owner)) if stride == s && origin - first < stride.unsigned_abs() => {
+                groups.join(owner, *i);
+                first
+            }
+            _ => {
+                table = Some((stride, origin, *i));
+                origin
+            }
+        };
+        key.base = base;
+        *offset = (origin - base) as i64;
     }
     // Only the actual direct intervals take part in the adjacency sweep. A shared
     // base or a strided envelope must not turn a gap into an observed interval.
@@ -556,30 +634,27 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
             },
         );
     }
-    for (i, &m) in memory.iter().enumerate() {
-        if let Some(&observation) = m.indexed
-            && let Some(base) = observation.constant_base
-        {
-            result
-                .entry(groups.find(i))
-                .or_default()
-                .strided
-                .entry(StrideKey {
-                    base,
-                    stride: observation.stride,
-                })
-                .or_default()
-                .entry((observation.field.offset, m.width))
-                .or_default()
-                .record(
-                    m.kind,
-                    m.site,
-                    IndexedAccess {
-                        observation,
-                        byte_envelope: envelope(m, base, observation),
-                    },
-                );
-        }
+    for (key, i, offset) in indexed {
+        let m = memory[i];
+        let observation = *m.indexed.expect("indexed observation");
+        let base = observation.constant_base.expect("absolute indexed observation");
+        result
+            .entry(groups.find(i))
+            .or_default()
+            .strided
+            .entry(key)
+            .or_default()
+            .entry((offset, m.width))
+            .or_default()
+            .record(
+                m.kind,
+                m.site,
+                IndexedAccess {
+                    observation,
+                    address_width: m.address_width,
+                    byte_envelope: envelope(m, base, observation),
+                },
+            );
     }
     let mut clusters: Vec<_> = result.into_values().collect();
     clusters.sort_unstable_by_key(|c| {

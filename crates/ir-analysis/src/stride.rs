@@ -365,7 +365,10 @@ impl Values<'_> {
         }
     }
 
-    fn inst(&self, inst: &Inst) -> Option<Affine> {
+    fn inst(&self, inst: &Inst, result: usize) -> Option<Affine> {
+        if result != 0 {
+            return None;
+        }
         let pair = || Some((self.affine(&inst.args[0])?, self.affine(&inst.args[1])?));
         let scale = |a: Affine, operand: &Operand, factor| {
             // An explicitly scaled sum is one index. Also keep the actual SSA
@@ -407,6 +410,11 @@ impl Values<'_> {
             Op::Unary(Unary::Neg) => Some(self.affine(&inst.args[0])?.scale(u64::MAX)),
             Op::Binary(Binary::Add) => sum(false),
             Op::Binary(Binary::Sub) => sum(true),
+            // Flag-setting add/sub has the same modular first result when
+            // the incoming carry/borrow is exactly zero.
+            Op::Adc | Op::Sbb if self.affine(&inst.args[2])?.as_constant()? == 0 => {
+                sum(inst.op == Op::Sbb)
+            }
             Op::Binary(Binary::Mul) => {
                 let (lhs, rhs) = pair()?;
                 if let Some(factor) = rhs.as_constant() {
@@ -583,9 +591,9 @@ impl<'a> Recovery<'a> {
                 }
             }
             for (position, inst) in body.insts.iter().enumerate() {
-                for &r in &inst.results {
+                for (result, &r) in inst.results.iter().enumerate() {
                     if r.width.bits() <= 64 {
-                        let mut affine = values.inst(inst);
+                        let mut affine = values.inst(inst, result);
                         if let Some((word, pointer)) = word_pointer {
                             if inst.op == Op::SExt(pointer) && r.width == pointer
                                 && let Some(src) = values.affine(&inst.args[0])
@@ -663,6 +671,35 @@ impl<'a> Recovery<'a> {
                         .carried_base(base)
                         .is_some_and(|r| r.header == iv.header))
         })
+    }
+
+    fn numeric_bound(&self, block: BlockId, index: ValueId, width: Width) -> Option<(u64, u64)> {
+        self.ranges
+            .operand(block, &Operand::Value(index))?
+            .unsigned()
+            .filter(|&bound| bound != (0, mask(width)))
+    }
+
+    fn constant_at(&self, block: BlockId, value: ValueId) -> Option<u64> {
+        let (lo, hi) = self.ranges.operand(block, &Operand::Value(value))?.unsigned()?;
+        (lo == hi).then_some(lo)
+    }
+
+    fn absolute_unit_bound(
+        &self,
+        block: BlockId,
+        index: ValueId,
+        width: Width,
+        base: u64,
+        offset: u64,
+    ) -> Option<(u64, u64)> {
+        let (lo, hi) = self.numeric_bound(block, index, width)?;
+        let start = base.checked_add_signed(signed(width, offset))?;
+        // Distinguish a known address plus a bounded scalar from an arbitrary
+        // pointer plus a displacement. This also covers zero-extended byte loads
+        // without requiring a loop or claiming any number of table elements.
+        (lo < hi && hi < base && hi < start && start.checked_add(hi)? <= mask(width))
+            .then_some((lo, hi))
     }
 
     fn invariant_limit(&self, header: usize, rhs: ValueId) -> bool {
@@ -778,16 +815,33 @@ impl<'a> Recovery<'a> {
     ) -> Option<IndexedObservation> {
         let width = affine.width;
         let mut inferred_ordinal = false;
+        let mut unit_bound = None;
         let (base, offset, stride, index, index_kind, projection_barrier) = match affine.terms {
             [Some(a), Some(b)] => {
-                let a_base = a.coeff == 1 && (b.coeff != 1 || self.unit_index(a.id, b.id));
-                let b_base = b.coeff == 1 && (a.coeff != 1 || self.unit_index(b.id, a.id));
+                // A proven constant in an SSA operand (e.g. a readonly literal
+                // load) is also a base. Retain the original SSA operand.
+                let bounded = |base: TermValue, index: TermValue| {
+                    let base = self.constant_at(block, base.id)?;
+                    self.absolute_unit_bound(block, index.id, width, base, affine.constant)
+                };
+                let (absolute_a, absolute_b) = if a.coeff == 1 && b.coeff == 1 {
+                    (bounded(a, b), bounded(b, a))
+                } else {
+                    (None, None)
+                };
+                let a_base = a.coeff == 1
+                    && (b.coeff != 1 || absolute_a.is_some() || self.unit_index(a.id, b.id));
+                let b_base = b.coeff == 1
+                    && (a.coeff != 1 || absolute_b.is_some() || self.unit_index(b.id, a.id));
                 let (base, index) = match (a_base, b_base) {
                     (true, false) => (a, b),
                     (false, true) => (b, a),
                     (false, false) | (true, true) => return None,
                 };
-                let (base, offset) = if let Some(carried) = self.carried_base(base.id) {
+                unit_bound = if base.id == a.id { absolute_a } else { absolute_b };
+                let (base, offset) = if unit_bound.is_none()
+                    && let Some(carried) = self.carried_base(base.id)
+                {
                     (
                         carried.initial.base.clone(),
                         affine.constant.wrapping_add(carried.initial.offset),
@@ -798,8 +852,9 @@ impl<'a> Recovery<'a> {
                 (base, offset, index.coeff, index.id, IndexKind::Value, None)
             }
             [Some(term), None] => {
-                if term.coeff == 1 {
-                    let iv = self.recurrences.get(&term.id).filter(|iv| iv.step != 0)?;
+                if term.coeff == 1
+                    && let Some(iv) = self.recurrences.get(&term.id).filter(|iv| iv.step != 0)
+                {
                     let (index, kind) = self.ordinal(iv, term.id)
                         .map_or((term.id, IndexKind::Iteration), |id| (id, IndexKind::Value));
                     inferred_ordinal = kind == IndexKind::Value;
@@ -813,6 +868,16 @@ impl<'a> Recovery<'a> {
                     )
                 } else {
                     let base = affine.anchor?;
+                    if term.coeff == 1 {
+                        // A negative literal is a subtraction, not an absolute
+                        // address witness (notably for container-of projections).
+                        if signed(width, base) <= 0 {
+                            return None;
+                        }
+                        unit_bound = Some(self.absolute_unit_bound(
+                            block, term.id, width, base, affine.constant.wrapping_sub(base),
+                        )?);
+                    }
                     (
                         Operand::Imm(Bits::from_u64(width, base)),
                         affine.constant.wrapping_sub(base),
@@ -826,11 +891,7 @@ impl<'a> Recovery<'a> {
             [None, Some(_)] | [None, None] => return None,
         };
         let (count_bound, symbolic_bound) = if index_kind == IndexKind::Value {
-            let numeric = self
-                .ranges
-                .operand(block, &Operand::Value(index))
-                .and_then(|v| v.unsigned())
-                .filter(|&bound| bound != (0, mask(width)));
+            let numeric = unit_bound.or_else(|| self.numeric_bound(block, index, width));
             let symbolic = self.symbolic_bound(block, inst, index, inferred_ordinal);
             (numeric, symbolic)
         } else {

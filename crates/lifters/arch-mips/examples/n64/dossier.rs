@@ -6,14 +6,16 @@ use ir_analysis::{
     dossier::{self, Focus, Image, ImageMapping, Input, IrView, SliceDirection, Supplements},
     frame::FrameContract,
     slice::MemoryPolicy,
-    value::compare_saturation,
+    value::{SaturationCounts, compare_saturation},
 };
 use ir_core::{
-    ast::{BlockId, RegId, Term},
+    ast::{BlockId, Function, RegId, Term},
     memory::MemoryContract,
     provenance::{Address, Site},
 };
+use ir_core::verify::verify;
 use ir_passes::ReadOnlyImage;
+use ir_passes::{saturate::saturate, simplify::simplify};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write};
 
@@ -75,19 +77,24 @@ pub(super) fn root_focus(input: &Input<'_>, root: Address) -> Option<Focus<'stat
     // terminator (which may be an instruction guard rather than a guest branch).
     let body = input.functions.get(&root)?;
     let provenance = &input.provenance[&root];
+    let canonical = input.view == IrView::Canonical;
     let indexed = input.analysis.strided
         .range((root, Site::Inst(BlockId(0), 0))..)
         .take_while(|&(&(function, _), _)| function == root)
         .find_map(|(&(_, site), _)| {
             provenance
                 .contains_key(&site)
-                .then_some((site, "first witnessed indexed access in canonical root site order"))
+                .then_some((site, if canonical { "first witnessed indexed access in canonical root site order" } else {
+                    "first witnessed indexed access in reported root site order"
+                }))
         });
     let (seed, label) = indexed.or_else(|| {
         body.blocks.iter().enumerate().find_map(|(i, block)| {
             let site = Site::Term(BlockId(i as u32));
             (matches!(block.term, Term::BranchIf { .. }) && provenance.contains_key(&site))
-                .then_some((site, "first witnessed conditional IR terminator in canonical root block order"))
+                .then_some((site, if canonical { "first witnessed conditional IR terminator in canonical root block order" } else {
+                    "first witnessed conditional IR terminator in reported root block order"
+                }))
         })
     })?;
     Some(Focus {
@@ -105,11 +112,23 @@ pub(super) fn write(
     root: Address,
     rom_header: Option<(&str, Value)>,
 ) -> Result<(), String> {
-    let saturation = input
-        .functions
-        .iter()
-        .map(|(&entry, body)| Ok((entry, compare_saturation(body)?)))
-        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let saturation = match input.view {
+        IrView::Canonical => Some(input.functions.iter()
+            .map(|(&entry, body)| Ok((entry, compare_saturation(body)?)))
+            .collect::<Result<BTreeMap<_, _>, String>>()?),
+        IrView::FactGuided => Some(input.functions.iter().map(|(&entry, body)| {
+            let canonical = &input.discovery.functions[&entry];
+            let mut unconditional = canonical.clone();
+            saturate(&mut unconditional)?;
+            simplify(&mut unconditional)?;
+            verify(&unconditional)?;
+            let count = |body: &Function| body.blocks.iter().map(|block| block.insts.len()).sum();
+            Ok((entry, SaturationCounts {
+                canonical: count(canonical), unconditional: count(&unconditional), guided: count(body),
+            }))
+        }).collect::<Result<BTreeMap<_, _>, String>>()?),
+        IrView::Clean { .. } | IrView::Unconditional => None,
+    };
     let focus = root_focus(&input, root);
     let body = input.functions.get(&root);
     let sat = if let Some(body) = body {
@@ -123,7 +142,7 @@ pub(super) fn write(
         out,
         &Input {
             supplements: Supplements {
-                saturation: Some(&saturation),
+                saturation: saturation.as_ref(),
                 focus: focus.as_slice(),
                 sat: &sat,
                 ..input.supplements

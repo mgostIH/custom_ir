@@ -4,10 +4,11 @@
 pub use ir_core::MemoryContract;
 use ir_core::{ast::Function, verify::verify};
 pub mod cfg;
+mod cse;
 pub mod promote;
 mod readonly;
 pub use readonly::{
-    ReadOnlyImage, ViewSources, canonicalize_with_sources, fold_readonly_memory,
+    ReadOnlyImage, ViewSources, canonicalize_with_sources, clean_with_pack_sources, cleanup_with_sources, fold_readonly_memory,
     fold_readonly_memory_with_sites, saturate_with_fact_sources, saturate_with_pack_sources,
 };
 pub mod saturate;

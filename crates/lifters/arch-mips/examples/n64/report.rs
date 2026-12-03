@@ -1,16 +1,16 @@
 use arch_common::Lifter;
 use arch_mips::{O32, Vr4300};
 use ir_analysis::{
-    Analysis, Node,
-    discover::Discovery,
+    Node,
+    dossier::{Input, IrView},
     effects::{self, MemoryRegion, RegionBase},
-    frame::SlotLifetime,
+    frame::{FrameContract, SlotLifetime},
     globals,
     layout::Layout,
     slice::{Seed, SliceGraph},
 };
 use ir_core::{
-    ast::{BlockId, Op, RegId},
+    ast::{BlockId, Function, Op, RegId},
     provenance::{Address, Site},
 };
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
@@ -66,12 +66,27 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
     Ok(())
 }
 
-pub(super) fn show(out: &mut impl Write, d: &Discovery, a: &Analysis) -> io::Result<()> {
+pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    let d = input.discovery;
+    let a = input.analysis;
+    match input.view {
+        IrView::FactGuided => {
+            writeln!(out, "Fact-guided L1: core rules and definition facts from unconstrained entry; discovery sites are canonical L1")?;
+        }
+        IrView::Clean { private_stack, .. } => {
+            writeln!(out, "Clean L1: core, compiler-idiom and VR4300 rules with definition facts; discovery sites are canonical L1")?;
+            writeln!(out, "  ABI entry SP alignment seeded: {}", input.frame == FrameContract::AbiPrivateLocals)?;
+            if private_stack {
+                writeln!(out, "  Private-stack mem2reg: {}", ir_analysis::view::PRIVATE_STACK_CONTRACT)?;
+            }
+        }
+        IrView::Canonical | IrView::Unconditional => {}
+    }
     let layout = Layout::build(a).map_err(io::Error::other)?;
-    let effects = effects::summarize(&d.functions, a, &O32).map_err(io::Error::other)?;
-    let globals = globals::aggregate(a, &d.functions, &effects);
+    let effects = effects::summarize(input.functions, a, &O32).map_err(io::Error::other)?;
+    let globals = globals::aggregate(a, input.functions, &effects);
     writeln!(out, "Call graph: {} discovered functions", d.functions.len())?;
-    for (&entry, f) in &d.functions {
+    for (&entry, f) in input.functions {
         let e = &effects[&entry];
         writeln!(out,
             "{:#018x}: {} L1 blocks; callees [{}]",
@@ -83,11 +98,16 @@ pub(super) fn show(out: &mut impl Write, d: &Discovery, a: &Analysis) -> io::Res
                 .collect::<Vec<_>>()
                 .join(", ")
         )?;
-        writeln!(out, "  {}", ir_analysis::value::compare_saturation(f).map_err(io::Error::other)?)?;
-        let packed = ir_analysis::value::optimize_with_rule_packs(f.clone(),
-            ir_passes::saturate::RulePacks::for_mips()).map_err(io::Error::other)?;
-        writeln!(out, "  ISA + compiler-idiom packs, definition facts only: {} ops",
-            packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>())?;
+        if input.view == IrView::Canonical {
+            writeln!(out, "  {}", ir_analysis::value::compare_saturation(f).map_err(io::Error::other)?)?;
+            let packed = ir_analysis::value::optimize_with_rule_packs(f.clone(),
+                ir_passes::saturate::RulePacks::for_mips()).map_err(io::Error::other)?;
+            writeln!(out, "  ISA + compiler-idiom packs, definition facts only: {} ops",
+                packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>())?;
+        } else {
+            let count = |body: &Function| body.blocks.iter().map(|block| block.insts.len()).sum::<usize>();
+            writeln!(out, "  L1 ops: canonical {}, reported {}", count(&d.functions[&entry]), count(f))?;
+        }
         let instructions = f.blocks.iter().flat_map(|b| &b.insts);
         let fp = instructions.clone().filter(|i| matches!(i.op, Op::Fp(_))).count();
         let cop1 = instructions.filter(|i| {

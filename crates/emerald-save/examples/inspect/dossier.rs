@@ -28,8 +28,8 @@ pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'st
 }
 
 fn fact_guided_counts(canonical: &Function, guided: &Function) -> Result<SaturationCounts, String> {
-    // The hardware driver has already produced the fact-guided body, with its own
-    // exact source map. Only produce the missing unconditional alternative here.
+    // The reported body already has exact sources; derive only the missing
+    // unconditional alternative from the canonical artifact.
     let count = |body: &Function| body.blocks.iter().map(|b| b.insts.len()).sum();
     let mut unconditional = canonical.clone();
     saturate::saturate(&mut unconditional)?;
@@ -47,17 +47,18 @@ pub(super) fn write(out: &mut impl Write, input: Input<'_>) -> Result<(), String
     let mut sat = Vec::new();
     let image = ReadOnlyImage::new(input.image.readonly)?;
     for (&function, body) in input.functions {
-        let canonical = &input.discovery.functions[&function];
-        let counts = if matches!(input.view, IrView::FactGuided) {
-            fact_guided_counts(canonical, body)?
-        } else {
-            compare_saturation(canonical)?
+        let counts = match input.view {
+            IrView::Canonical => Some(compare_saturation(body)?),
+            IrView::FactGuided => Some(fact_guided_counts(&input.discovery.functions[&function], body)?),
+            IrView::Clean { .. } | IrView::Unconditional => None,
         };
-        saturation.insert(function, counts);
+        if let Some(counts) = counts {
+            saturation.insert(function, counts);
+        }
         sat.extend(sample_facts(function, body, input.analysis, &image)?);
     }
     let supplements = Supplements {
-        saturation: Some(&saturation),
+        saturation: matches!(input.view, IrView::Canonical | IrView::FactGuided).then_some(&saturation),
         sat: &sat,
         ..input.supplements
     };

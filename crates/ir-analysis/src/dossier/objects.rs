@@ -1,9 +1,9 @@
 use super::{Input, address, analyzed_site, hex, site, write_row};
 use crate::{
-    AccessKind, Direction, Node, Origin, Strength, Tag, Witnesses,
-    globals::{Accesses, Cluster, Fields, Globals, Payload, PointerCell, Sites},
+    AccessKind, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses,
+    globals::{Accesses, Cluster, Fields, Globals, Payload, PointerCell, Sites, overlapping_fields},
     layout::{FieldAccess, FieldGroup, Layout, LayoutField, Scalar, ScalarKind},
-    stride::{AddressArithmetic, IndexKind},
+    stride::{AddressArithmetic, IndexKind, SymbolicBound},
     value::Relation,
 };
 use ir_core::{
@@ -188,7 +188,11 @@ fn shape_field(layout: &Layout<'_>, field: &LayoutField) -> Value {
 }
 
 fn at(input: &Input<'_>, (function, site): (Address, Site)) -> Value {
-    json!({"function": address(function), "location": analyzed_site(input, function, site)})
+    json!({
+        "function": address(function),
+        "function_label": input.supplements.names.and_then(|names| names.get(&function)),
+        "location": analyzed_site(input, function, site),
+    })
 }
 
 fn sites<P>(
@@ -220,6 +224,59 @@ fn span(bytes: &Range<u128>) -> Value {
     json!([format!("{:#x}", bytes.start), format!("{:#x}", bytes.end)])
 }
 
+fn overlaps<O: Copy + Into<i128>, P>(fields: &Fields<O, P>) -> Value {
+    sample(overlapping_fields(fields), FIELD_LIMIT, |bytes| {
+        json!([bytes.start.to_string(), bytes.end.to_string()])
+    })
+}
+
+fn arithmetic(form: AddressArithmetic) -> Value {
+    match form {
+        AddressArithmetic::Native => json!({"kind": "native_modulo"}),
+        AddressArithmetic::SignExtended { word, outer_offset } => json!({
+            "kind": "sign_extended_word_modulo",
+            "word_bits": word.bits(),
+            "outer_offset_bytes": outer_offset,
+        }),
+    }
+}
+
+fn index_kind(kind: IndexKind) -> &'static str {
+    match kind {
+        IndexKind::Value => "ssa_value",
+        IndexKind::Iteration => "iteration_ordinal",
+    }
+}
+
+fn symbolic_bound(bound: SymbolicBound) -> Value {
+    json!({
+        "relation": match bound.relation {
+            Relation::Ult => "ult", Relation::Ule => "ule", Relation::Slt => "slt",
+            Relation::Sle => "sle", Relation::Eq => "eq", Relation::Ne => "ne",
+        },
+        "rhs_value": bound.rhs.0,
+    })
+}
+
+fn indexed_evidence(layout: &Layout<'_>, observation: &StridedAccess, address_width: Width,
+    envelope: Option<&Range<u128>>,
+) -> Value {
+    json!({
+        "base_node": observation.base.0,
+        "constant_base": observation.constant_base.map(hex),
+        "index_value": observation.index.0,
+        "index_kind": index_kind(observation.index_kind),
+        "index_bound_inclusive": observation.count_bound.map(|(lo, hi)| [lo, hi]),
+        "symbolic_bound": observation.symbolic_bound.map(symbolic_bound),
+        "field_offset_bytes": observation.field.offset,
+        "arithmetic_offset_bytes": observation.offset,
+        "arithmetic": arithmetic(observation.arithmetic),
+        "address_width_bits": address_width.bits(),
+        "byte_envelope_half_open": envelope.map(span),
+        "payload": node_payload(layout, observation.payload),
+    })
+}
+
 fn cluster(input: &Input<'_>, layout: &Layout<'_>, id: usize, cluster: &Cluster) -> Value {
     json!({
         "kind": "global_cluster",
@@ -231,14 +288,15 @@ fn cluster(input: &Input<'_>, layout: &Layout<'_>, id: usize, cluster: &Cluster)
             "arithmetic_base": access.anchor.map(hex),
             "payload": payload(layout, &access.payload),
         })),
+        "direct_coordinate_overlaps_half_open": overlaps(&cluster.direct),
         "strided": sample(&cluster.strided, FIELD_LIMIT, |(key, fields)| json!({
+            "scope": "same_stride_zero_index_coordinates_within_one_element_not_allocation",
             "base": hex(key.base),
             "stride_bytes": key.stride,
-            // Details of each indexed expression can also be found by function/site in the regions.
-            "fields": memory_fields(input, fields, |offset| json!({"offset_bytes": offset}), |a| json!({
-                "index_value": a.observation.index.0,
-                "byte_envelope_half_open": a.byte_envelope.as_ref().map(span),
-            })),
+            "coordinate_overlaps_half_open": overlaps(fields),
+            "fields": memory_fields(input, fields, |offset| json!({"offset_bytes": offset}), |a| {
+                indexed_evidence(layout, &a.observation, a.address_width, a.byte_envelope.as_ref())
+            }),
         })),
     })
 }
@@ -258,13 +316,13 @@ fn pointer_cell(
         "width_bits": width.bits(),
         "loads": sites(input, &cell.loads, |&node| node_payload(layout, node)),
         "referent_fields": memory_fields(input, &cell.fields, |offset| json!({"offset_bytes": offset}), |p| payload(layout, p)),
+        "referent_coordinate_overlaps_half_open": overlaps(&cell.fields),
         "referent_strided": sample(&cell.strided, FIELD_LIMIT, |(stride, fields)| json!({
             "stride_bytes": stride,
-            "fields": memory_fields(input, fields, |offset| json!({"offset_bytes": offset}), |access| json!({
-                "base_node": access.base.0,
-                "index_value": access.index.0,
-                "arithmetic_offset_bytes": access.offset,
-            })),
+            "coordinate_overlaps_half_open": overlaps(fields),
+            "fields": memory_fields(input, fields, |offset| json!({"offset_bytes": offset}), |access| {
+                indexed_evidence(layout, access, width, None)
+            }),
         })),
     })
 }
@@ -283,10 +341,7 @@ fn region(input: &Input<'_>, layout: &Layout<'_>, id: usize, region: &crate::lay
         "constant_base": key.constant_base.map(hex),
         "stride_bytes": key.stride,
         "index_value": key.index.0,
-        "index_kind": match key.index_kind {
-            IndexKind::Value => "ssa_value",
-            IndexKind::Iteration => "iteration_ordinal",
-        },
+        "index_kind": index_kind(key.index_kind),
         "field_groups": groups(&region.fields, |field| json!({
             "offset_bytes": field.offset,
             "width_bits": field.width.bits(),
@@ -308,23 +363,10 @@ fn region(input: &Input<'_>, layout: &Layout<'_>, id: usize, region: &crate::lay
                 "width_bits": access.field.width.bits(),
                 "field_offset_bytes": access.field.offset,
                 "arithmetic_offset_bytes": observed.offset,
-                "arithmetic": match access.arithmetic {
-                    AddressArithmetic::Native => json!({"kind": "native_modulo"}),
-                    AddressArithmetic::SignExtended { word, outer_offset } => json!({
-                        "kind": "sign_extended_word_modulo",
-                        "word_bits": word.bits(),
-                        "outer_offset_bytes": outer_offset,
-                    }),
-                },
+                "arithmetic": arithmetic(access.arithmetic),
                 "address_width_bits": address_width,
                 "index_bound_inclusive": access.index_bound.map(|(lo, hi)| [lo, hi]),
-                "symbolic_bound": access.symbolic_bound.map(|bound| json!({
-                    "relation": match bound.relation {
-                        Relation::Ult => "ult", Relation::Ule => "ule", Relation::Slt => "slt",
-                        Relation::Sle => "sle", Relation::Eq => "eq", Relation::Ne => "ne",
-                    },
-                    "rhs_value": bound.rhs.0,
-                })),
+                "symbolic_bound": access.symbolic_bound.map(symbolic_bound),
                 "payload": node_payload(layout, access.payload),
             })
         }),

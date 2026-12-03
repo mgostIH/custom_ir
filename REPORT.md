@@ -40,6 +40,45 @@ or `inspect_n64 --rom "$SM64_ROM" --max-functions 16 --format text`.
 No additional op-count reduction was observed on the checksum, keypad, or SM64
 boot sample. A match count by itself does not demonstrate a smaller extracted DAG.
 
+## Private stack and indexed layouts
+
+`--view canonical` retains discovery L1; `--view guided` uses definition facts
+only. `--view clean` adds the selected ISA/idiom packs, local CSE of total
+expressions, and (in ABI-private mode) the ABI's entry SP alignment. `--mem2reg`
+also requires mapped, nonfaulting, **unobserved** private stack RAM: this is
+not an event-trace or final-stack-image equivalence. Store-to-load webs use
+parallel SSA edge arguments; ambiguous, overlapping, incoming, mixed-endian,
+or potentially faulting slots are not promoted. Surviving events retain their
+own source bundles, not those of the instructions removed before them.
+
+| Emerald, one-function inspection | Canonical ops / memory ops / brief bytes | Clean ops / memory ops / brief bytes | Clean + private stack ops / memory ops / brief bytes |
+|---|---:|---:|---:|
+| CalculateBaseDamage | 2751 / 250 / 192606 | 2573 / 250 / 179946 | 2450 / 161 / 169705 |
+| ReadKeys | 95 / 30 / 10703 | 86 / 30 / 10435 | 84 / 28 / 10370 |
+
+`CalculateBaseDamage` loses 62 reads and 27 writes under the private-stack
+contract. `ReadKeys` loses a single spill pair, not a dramatic size reduction:
+its MMIO and other nonprivate memory accesses remain. Top-level damage layouts
+on the same canonical L1 fell from 25 to 17, including the formerly repeated
+signed-byte variants of the two argument structures. The promoted dataflow
+has 21 shapes; number of capability shapes need not decrease with instruction
+count. Promotion can erase the *load witness* identifying a return-address
+scratch register; possible outputs on the promoted view are conservative.
+
+Actual grouped field starts: `0x831c898 + 12*i { +0:u8, +1:u8, +2:u8, +6:u8 }`
+and `0x8329d2e + 2*i { +0:u8, +1:u8 }` (byte widths, not a signedness proof).
+The old `+33702923` shape at `0x8069626` was **not a stride-one access** in
+this ROM: its recovered address is `0x2024404 + 7 + 28*i`, and `0x806962a`
+uses the same base with displacement 26. The confirmed coordinate group starts
+at `0x202440b`; byte-indexed fixtures separately exercise true stride one.
+Groups are access descriptions, not inferred object extents.
+
+```sh
+cargo run --release --locked -p emerald-save --example inspect_module -- --real --symbol CalculateBaseDamage --max-functions 1 --format brief --view clean --mem2reg
+cargo run --release --locked -p arch-mips --example inspect_n64 -- --fixture --format brief --view clean --mem2reg
+cargo test --locked -p emerald-save --test damage_spill -- --ignored --nocapture
+```
+
 ## Checked analysis, queryable machine code and spec verification
 
 **What is certified.** `c737117108` checks the actual Rust analyzer at each concrete terminator, not just individual transfer formulas: all `Binary`/`Unary` operations at bv1–bv4, widened Boolean guards, self-operands, parallel phis, and 288 seeded CFGs (216 with loops). Independent SAT miters compare fact-guided and canonical branching DAGs at bv1–bv8. Executable register, arithmetic, and comparison dispatch now makes the operation class explicit. The audit also fixed lost constant stack displacements through extract/trunc/zero-extension.

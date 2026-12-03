@@ -7,6 +7,40 @@ use ir_core::{
 };
 use std::collections::BTreeMap;
 
+use crate::{dossier::IrView, frame::FrameContract};
+
+/// In addition to the ABI frame contract, required by any client observing the promoted IR.
+pub const PRIVATE_STACK_CONTRACT: &str = "private stack bytes are mapped, nonfaulting, plain RAM; only their exact slot accesses observe them (no bus trace, aliases, host/interrupt inspection, or post-exit observations of these bytes)";
+
+/// Build an independent presentation IR and its site map. Neither changes the discovery
+/// graph. Simplify guards first (including ABI-aligned stack-address guards) before
+/// classifying webs in the resulting CFG. Never feed an edge-local refinement
+/// back into a definition. All surviving event source PCs refer to the supplied image.
+pub fn prepare(
+    canonical: &Function, source: &Provenance, abi: &Abi<'_>, frame: FrameContract, view: IrView,
+) -> Result<(Function, Provenance), String> {
+    let mut f = canonical.clone();
+    let sources = match view {
+        IrView::Canonical => source.clone(),
+        IrView::Unconditional => ir_passes::saturate_with_fact_sources(&mut f, source, &Default::default())?.provenance,
+        IrView::FactGuided => crate::value::optimize_with_fact_sources(&mut f, source)?,
+        IrView::Clean { packs, private_stack } => {
+            if private_stack && frame != FrameContract::AbiPrivateLocals {
+                return Err("private-stack mem2reg requires AbiPrivateLocals".into());
+            }
+            let analysis = match frame {
+                FrameContract::AbiPrivateLocals => crate::value::analyze_with_entry_stack_alignment(&f, abi)?,
+                FrameContract::StrictFlatMemory => crate::value::analyze(&f)?,
+            };
+            let facts = analysis.definition_known_bits();
+            drop(analysis);
+            let clean = ir_passes::clean_with_pack_sources(&mut f, source, &facts, packs)?.provenance;
+            if private_stack { crate::mem2reg::promote(&mut f, &clean, abi)? } else { clean }
+        }
+    };
+    Ok((f, sources))
+}
+
 pub(crate) type Location = (Address, BlockId);
 
 pub(crate) struct Linked {

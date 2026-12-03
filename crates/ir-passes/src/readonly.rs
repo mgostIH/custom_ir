@@ -144,7 +144,7 @@ pub fn canonicalize_with_sources(
     image: &ReadOnlyImage<'_>,
 ) -> Result<ViewSources, String> {
     transform_with_sources(
-        f, source,
+        f, source, tracked_event,
         |f| super::promote::registers(f, MemoryContract::Normal),
         |addr, access| image.read(addr, access),
     )
@@ -168,12 +168,36 @@ pub fn saturate_with_pack_sources(
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |f| super::saturate::saturate_with_packs(f, facts, packs), |_, _| None)
+    transform_with_sources(f, source, |op| !op.is_total_pure(),
+        |f| super::saturate::saturate_with_packs(f, facts, packs), |_, _| None)
+}
+
+/// Opt-in compiler/ISA presentation pass. Local value numbering after extraction
+/// also shares identical total expressions separated by an event or region limit.
+pub fn clean_with_pack_sources(
+    f: &mut Function,
+    source: &Provenance,
+    facts: &std::collections::HashMap<ValueId, super::KnownBits>,
+    packs: super::saturate::RulePacks,
+) -> Result<ViewSources, String> {
+    transform_with_sources(f, source, |op| !op.is_total_pure(), |f| {
+        super::saturate::saturate_with_packs(f, facts, packs)?;
+        super::cse::local(f);
+        Ok(())
+    }, |_, _| None)
+}
+
+/// Clean up dead address computations and unused phis after a promotion whose
+/// caller already remapped the surviving events. No further axioms or rewrites.
+pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<ViewSources, String> {
+    transform_with_sources(f, source, |op| !op.is_total_pure(),
+        |f| { super::cse::local(f); Ok(()) }, |_, _| None)
 }
 
 fn transform_with_sources(
     f: &mut Function,
     source: &Provenance,
+    keep: impl Fn(&Op) -> bool,
     transform: impl FnOnce(&mut Function) -> Result<(), String>,
     read: impl Fn(u64, Access) -> Option<Bits>,
 ) -> Result<ViewSources, String> {
@@ -181,7 +205,7 @@ fn transform_with_sources(
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
         let term = BlockId(index as u32);
         let events = block.insts.iter().enumerate()
-            .filter(|(_, inst)| tracked_event(&inst.op))
+            .filter(|(_, inst)| keep(&inst.op))
             .map(|(index, _)| source.get(&Site::Inst(term, index)).cloned())
             .collect();
         BlockOrigin { term, events }
@@ -204,7 +228,7 @@ fn transform_with_sources(
         let id = BlockId(index as u32);
         let mut events = origin.events.into_iter();
         for (index, inst) in block.insts.iter().enumerate() {
-            if tracked_event(&inst.op)
+            if keep(&inst.op)
                 && let Some(bundle) = events.next().ok_or("analysis view lost an event origin")?
             {
                 provenance.insert(Site::Inst(id, index), bundle);

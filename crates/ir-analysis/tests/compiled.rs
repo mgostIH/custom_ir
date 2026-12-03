@@ -240,6 +240,62 @@ fn thumb_recovers_compiled_list_and_spill() -> Result<(), String> {
 }
 
 #[test]
+fn compiled_arm_and_thumb_promote_private_spill_without_touching_list_reads() -> Result<(), String> {
+    use ir_core::ast::Bits;
+    use ir_eval::{Executable, Exit, memory::Ram};
+    use ir_passes::{ReadOnlyImage, canonicalize_with_sources};
+    use std::sync::Arc;
+
+    for (mode, hex) in [
+        (ARM, include_str!("fixtures/recover-arm.hex")),
+        (THUMB, include_str!("fixtures/recover-thumb.hex")),
+    ] {
+        let (entry, units) = lift_fixture(Gba, mode, hex)?;
+        let (mut original, source) = link_with_provenance(entry, &units)?;
+        let source = canonicalize_with_sources(&mut original, &source, &ReadOnlyImage::new(&[])?)?.provenance;
+        let frame = recover(&original, &AAPCS)?;
+        let spill = &frame.slots[&(-4, Width::B32)];
+        let kept: Vec<_> = memory_sites(&original)
+            .filter(|(site, _)| !spill.reads.contains(site) && !spill.writes.contains(site))
+            .map(|(site, _)| &source[&site])
+            .collect();
+        let mut promoted = original.clone();
+        let promoted_source = ir_analysis::mem2reg::promote(&mut promoted, &source, &AAPCS)?;
+        let remaining: Vec<_> = memory_sites(&promoted).map(|(site, _)| &promoted_source[&site]).collect();
+        assert_eq!(remaining.len(), 4);
+        assert_eq!(memory_sites(&original).count(), remaining.len() + 2);
+        assert!(remaining.iter().zip(kept).all(|(after, before)| Arc::ptr_eq(after, before)));
+
+        let word = |n| Bits::from_u64(Width::B32, n);
+        let expected = Address { context: mode, pc: 0x0800_0100 };
+        let return_pc = expected.pc | u64::from(mode == THUMB);
+        for bias in [0, 1, 0x7fff_ffff] {
+            let mut env = Ram { base: 0x1000, bytes: vec![0; 0x200], regs: BTreeMap::new() };
+            for reg in 0..=15 {
+                env.regs.insert(RegId(reg), word(0));
+            }
+            for reg in 16..=20 {
+                env.regs.insert(RegId(reg), Bits::from_u64(Width::B1, 0));
+            }
+            env.regs.extend([(RegId(0), word(0x1000)), (RegId(1), word(bias)),
+                (RegId(13), word(0x1100)), (RegId(14), word(return_pc))]);
+            env.bytes[..4].copy_from_slice(&0x1010u32.to_le_bytes());
+            env.bytes[4] = (-5i8) as u8;
+            env.bytes[5] = 31;
+            env.bytes[0x14] = (-9i8) as u8;
+            let mut other = env.clone();
+            assert_eq!(Executable::new(&original)?.start(&[])?.run(&mut env, 256)?, Exit::IndirectJump(expected));
+            assert_eq!(Executable::new(&promoted)?.start(&[])?.run(&mut other, 256)?, Exit::IndirectJump(expected));
+            assert_eq!(other.regs[&RegId(0)], word(17 ^ bias));
+            assert_eq!(env.regs, other.regs);
+            assert_eq!(&env.bytes[..0xfc], &other.bytes[..0xfc]);
+            assert_eq!(&env.bytes[0x100..], &other.bytes[0x100..]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compiled_thumb_nonleaf_reuses_private_spill_around_struct_mutations() -> Result<(), String> {
     // arm-none-eabi-gcc -O2 -mcpu=arm7tdmi -mthumb:
     // mutate(object) increments object->state. reuse(object, value) spills object->pointer

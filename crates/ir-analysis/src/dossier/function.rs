@@ -41,6 +41,7 @@ pub(super) fn write(
             "signature": signature.map(|signature| present_signature(layout, signature)),
             "l1_ops": {
                 "counts_exclude_terminators": true,
+                "analyzed": body.blocks.iter().map(|b| b.insts.len()).sum::<usize>(),
                 "canonical": canonical,
                 "unconditional": counts.map(|counts| counts.unconditional),
                 "guided": counts.map(|counts| counts.guided),

@@ -20,7 +20,7 @@ pub struct Binding {
     pub width: Width,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Operand {
     Value(ValueId),
     Imm(Bits),
@@ -105,7 +105,7 @@ impl std::fmt::Display for BarrierReason {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Op {
     Const(Bits),
     Unary(Unary),
