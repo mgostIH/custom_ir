@@ -14,7 +14,7 @@ pub enum Mode {
     System,
 }
 impl Mode {
-    fn decode(cpsr: u32) -> Result<Self, String> {
+    pub(crate) fn decode(cpsr: u32) -> Result<Self, String> {
         Ok(match cpsr & 31 {
             0x10 => Self::User,
             0x11 => Self::Fiq,

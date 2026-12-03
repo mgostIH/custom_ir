@@ -9,6 +9,8 @@ mod alu;
 mod build;
 pub mod bus;
 pub mod cpu;
+pub mod hardware;
+pub mod trace;
 mod multiply;
 mod shift;
 mod transfer;

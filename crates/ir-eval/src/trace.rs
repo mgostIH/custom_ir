@@ -36,7 +36,8 @@ impl From<Event<'_>> for Request {
 }
 
 impl Request {
-    fn as_event(&self) -> Event<'_> {
+    /// Borrow the recorded request without reallocating its write payload.
+    pub fn as_event(&self) -> Event<'_> {
         match self {
             Self::ReadReg(r, w) => Event::ReadReg(*r, *w),
             Self::WriteReg(r, v) => Event::WriteReg(*r, v),
