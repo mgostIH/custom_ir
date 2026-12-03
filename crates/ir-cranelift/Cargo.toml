@@ -17,6 +17,7 @@ dynasmrt = "=5.1.0"
 ir-passes = { path = "../ir-passes" }
 arch-common = { path = "../lifters/arch-common" }
 arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
 arch-x86 = { path = "../lifters/arch-x86" }
 object = { version = "0.41", default-features = false, features = ["read", "std"] }
 

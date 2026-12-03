@@ -48,6 +48,9 @@ impl Builder {
         b.block();
         b
     }
+    pub(crate) fn fr1(&self) -> bool {
+        self.source[0].address.context == crate::MIPS_FR1
+    }
     pub(crate) fn current(&self) -> BlockId {
         self.here
     }
@@ -149,6 +152,9 @@ impl Builder {
     }
     pub(crate) fn un(&mut self, op: Unary, v: Val) -> Val {
         self.emit(Op::Unary(op), v.width(), &[v])
+    }
+    pub(crate) fn select(&mut self, cond: Val, yes: Val, no: Val) -> Val {
+        self.emit(Op::Select, yes.width(), &[cond, yes, no])
     }
     pub(crate) fn extract(&mut self, v: Val, lo: u16, width: Width) -> Val {
         self.emit(Op::Extract { lo, width }, width, &[v])

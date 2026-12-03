@@ -11,6 +11,7 @@ egglog = { version = "=3.0.0", default-features = false }
 
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
 arch-x86 = { path = "../lifters/arch-x86" }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 

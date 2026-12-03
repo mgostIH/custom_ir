@@ -977,6 +977,7 @@ version = "0.1.0"
 dependencies = [
  "arch-common",
  "arch-gba",
+ "arch-mips",
  "arch-x86",
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1013,6 +1014,7 @@ version = "0.1.0"
 dependencies = [
  "arch-common",
  "arch-gba",
+ "arch-mips",
  "arch-x86",
  "egglog",
  "ir-core",

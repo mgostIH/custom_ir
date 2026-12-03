@@ -13,6 +13,16 @@ pub fn run_observed(
     ram: &[u8],
     observe: impl FnMut(Event<'_>),
 ) -> Result<(Exit, Ram), String> {
+    run_observed_in_context(MIPS, words, regs, ram, observe)
+}
+
+pub fn run_observed_in_context(
+    context: ContextId,
+    words: &[u32],
+    regs: &[(u16, u64)],
+    ram: &[u8],
+    observe: impl FnMut(Event<'_>),
+) -> Result<(Exit, Ram), String> {
     struct Host<F> {
         ram: Ram,
         observe: F,
@@ -50,7 +60,7 @@ pub fn run_observed(
     let bytes: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
     let unit = Vr4300.lift(Window {
         address: Address {
-            context: MIPS,
+            context,
             pc: 0x1000,
         },
         bytes: &bytes,

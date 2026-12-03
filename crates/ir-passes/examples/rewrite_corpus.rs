@@ -12,6 +12,7 @@ use std::{
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB};
+use arch_mips::{MIPS, Vr4300};
 use arch_x86::{LONG, X86, assume_canonical_memory_and_control_targets};
 use ir_core::{
     ast::{Function, Inst, Op, Operand, Term, TrapReason, ValueId},
@@ -26,7 +27,7 @@ use object::{
     read::elf::ElfFile32,
 };
 
-const FIXTURES: [(&str, Mode, &str); 3] = [
+const FIXTURES: [(&str, Mode, &str); 4] = [
     (
         "recover-arm",
         Mode::Arm,
@@ -41,6 +42,12 @@ const FIXTURES: [(&str, Mode, &str); 3] = [
         "recover-x86",
         Mode::X86,
         include_str!("../../ir-analysis/tests/fixtures/recover-x86.hex"),
+    ),
+    // O32 leaf: lw v0,0(a0); sll v0,v0,8; srl v0,v0,8; jr ra; addiu v0,v0,1.
+    (
+        "mask-mips",
+        Mode::Mips,
+        "8c 82 00 00 00 02 12 00 00 02 12 02 03 e0 00 08 24 42 00 01",
     ),
 ];
 const EMERALD: [&str; 5] = [
@@ -64,6 +71,7 @@ enum Mode {
     Arm,
     Thumb,
     X86,
+    Mips,
 }
 
 impl Mode {
@@ -72,6 +80,7 @@ impl Mode {
             Self::Arm => ARM,
             Self::Thumb => THUMB,
             Self::X86 => LONG,
+            Self::Mips => MIPS,
         };
         Address { context, pc }
     }
@@ -81,6 +90,7 @@ impl Mode {
             Self::Arm => "ARM",
             Self::Thumb => "Thumb",
             Self::X86 => "x86-64",
+            Self::Mips => "VR4300",
         }
     }
 }
@@ -266,6 +276,7 @@ fn lift_region(units: &mut Windows, mode: Mode, start: u64, bytes: &[u8]) -> Res
     let lifter: &dyn Lifter = match mode {
         Mode::Arm | Mode::Thumb => &Gba,
         Mode::X86 => &X86,
+        Mode::Mips => &Vr4300,
     };
     lift_region_as(units, mode, start, bytes, lifter)
 }

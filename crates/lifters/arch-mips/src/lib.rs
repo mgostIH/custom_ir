@@ -2,6 +2,8 @@
 //! instruction bundle: its target, predicate and link belong to the first instruction;
 //! the second instruction runs before the transfer (unless annulled). Traps are host
 //! boundaries, not a simulation of the CP0 exception vector, EPC/BD, caches or TLB.
+//! COP1 contexts assume CU1 is enabled. `MIPS` selects Status.FR=0 (O32 pairs);
+//! `MIPS_FR1` selects FR=1. A privileged status transition requires a new context.
 use arch_common::{Abi, DirectCall, Lifted, Lifter, RegDesc, Window};
 use build::{Builder, Val, lit};
 use ir_core::{
@@ -9,12 +11,14 @@ use ir_core::{
     provenance::{Address, Bundle, SourceInst},
 };
 mod build;
+mod cop1;
 mod integer;
 mod memory;
 pub use integer::{UNPREDICTABLE_HI, UNPREDICTABLE_LO};
 
 pub struct Vr4300;
 pub const MIPS: ContextId = ContextId(0);
+pub const MIPS_FR1: ContextId = ContextId(1);
 pub const HI: RegId = RegId(32);
 pub const LO: RegId = RegId(33);
 pub const PC: RegId = RegId(34);
@@ -63,6 +67,7 @@ enum Test {
     GtZero,
     LtZero,
     GeZero,
+    Cop1(bool),
 }
 enum Target {
     Direct(u64),
@@ -105,6 +110,7 @@ impl Control {
                     false,
                 )
             }
+            0x11 if rs == 8 && rt < 4 => (Test::Cop1(rt & 1 != 0), relative, None, rt & 2 != 0),
             4 | 20 => (Test::Eq, relative, None, op >= 20),
             5 | 21 => (Test::Ne, relative, None, op >= 20),
             6 | 22 if rt == 0 => (Test::LeZero, relative, None, op >= 20),
@@ -136,6 +142,11 @@ impl Control {
         let zero = lit(Width::B64, 0);
         let (op, l, r) = match self.test {
             Test::Always => return None,
+            Test::Cop1(on_true) => {
+                let fcsr = b.reg(FCSR, Width::B32);
+                let c = b.extract(fcsr, 23, Width::B1);
+                return Some(if on_true { c } else { b.un(Unary::Not, c) });
+            }
             Test::Eq => (Binary::Eq, lhs(b), rhs(b)),
             Test::Ne => (Binary::Ne, lhs(b), rhs(b)),
             Test::LtZero => (Binary::SLt, lhs(b), zero),
@@ -154,7 +165,7 @@ fn bundle(address: Address, bytes: &[u8]) -> Bundle {
     .into()
 }
 fn scalar(b: &mut Builder, w: u32) {
-    if !integer::lower(b, w) && !memory::lower(b, w) {
+    if !integer::lower(b, w) && !memory::lower(b, w) && !cop1::lower(b, w) {
         b.trap(TrapReason::Unimplemented);
     }
 }
@@ -238,7 +249,7 @@ impl Lifter for Vr4300 {
         })
     }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
-        if w.address.context != MIPS {
+        if !matches!(w.address.context, MIPS | MIPS_FR1) {
             return Err("unknown VR4300 execution context".into());
         }
         let raw = word(w.bytes)?;

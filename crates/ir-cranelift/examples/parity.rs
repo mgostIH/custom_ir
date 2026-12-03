@@ -42,6 +42,14 @@ const X86: &[u8] = &[
     0x75, 0xf0, // jne start
     0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1 under the guest MXCSR rounding mode
 ];
+const MIPS: &[u8] = &[
+    0x8c, 0x23, 0x00, 0x00, // lw $v1, 0($at)
+    0x24, 0x63, 0x00, 0x01, // addiu $v1, $v1, 1
+    0xac, 0x23, 0x00, 0x00, // sw $v1, 0($at)
+    0x64, 0x21, 0x00, 0x04, // daddiu $at, $at, 4
+    0x14, 0x40, 0xff, 0xfb, // bne $v0, $zero, start
+    0x64, 0x42, 0xff, 0xff, // daddiu $v0, $v0, -1 (both paths; branch sees old $v0)
+];
 
 struct Guest<'a> {
     name: &'static str,
@@ -52,6 +60,8 @@ struct Guest<'a> {
     pc: RegId,
     pointer: RegId,
     count: RegId,
+    endian: Endian,
+    reg_count: u16,
 }
 
 impl Guest<'_> {
@@ -88,8 +98,12 @@ impl Guest<'_> {
             ..Ram::default()
         };
         // Wraparound and signed-overflow data, followed by reproducible nonzero RAM.
-        ram.bytes[0x40..0x48].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
-        for reg in (0..48).filter_map(|r| self.lifter.register(RegId(r))) {
+        let edge_words = match self.endian {
+            Endian::Little => [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+            Endian::Big => [0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff],
+        };
+        ram.bytes[0x40..0x48].copy_from_slice(&edge_words);
+        for reg in (0..self.reg_count).filter_map(|r| self.lifter.register(RegId(r))) {
             let id = u64::from(reg.id.0);
             let raw = match reg.name {
                 "mxcsr" => 0x5fa0,
@@ -97,9 +111,10 @@ impl Guest<'_> {
                 "xmm0" => 0x4433_2211_3f80_0000,
                 "xmm1" => 0x1122_3344_3380_0000,
                 "t" => u64::from(self.entry.context == arch_gba::THUMB),
+                "zero" => 0,
                 _ if reg.id == self.pc => self.entry.pc,
                 _ if reg.id == self.pointer => self.ram_base + 0x40,
-                _ if reg.id == self.count => n,
+                _ if reg.id == self.count => n - u64::from(self.name == "mips"),
                 _ => 0xa5cc_d9d1_720d_e921 ^ (id * 0x0102_0304),
             };
             let mut bytes = [0; 16];
@@ -237,7 +252,7 @@ impl Guest<'_> {
                     _ => continue,
                 };
                 assert_eq!(access.width, Width::B32);
-                assert_eq!(access.endian, Endian::Little);
+                assert_eq!(access.endian, self.endian);
                 assert_eq!(address % 4, 0);
                 print!(" {kind}:{address:x}:4:{:x}", value.low_u64());
                 accesses += 1;
@@ -341,6 +356,8 @@ fn main() -> Result<(), String> {
             pc: arch_gba::PC,
             pointer: RegId(0),
             count: RegId(1),
+            endian: Endian::Little,
+            reg_count: 48,
         }
         .run()?;
     }
@@ -356,6 +373,25 @@ fn main() -> Result<(), String> {
         pc: arch_x86::RIP,
         pointer: RegId(7),
         count: RegId(1),
+        endian: Endian::Little,
+        reg_count: 48,
+    }
+    .run()?;
+    Guest {
+        name: "mips",
+        lifter: &arch_mips::Vr4300,
+        entry: Address {
+            context: arch_mips::MIPS,
+            pc: 0xffff_ffff_8010_0000,
+        },
+        code: MIPS,
+        ram_base: 0xffff_ffff_8020_0000,
+        pc: arch_mips::PC,
+        pointer: RegId(1),
+        count: RegId(2),
+        endian: Endian::Big,
+        // The integer fixture checks every GPR, HI, LO and PC, not COP1 state.
+        reg_count: arch_mips::PC.0 + 1,
     }
     .run()
 }

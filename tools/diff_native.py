@@ -6,7 +6,7 @@
 
 The Rust fixture runner first checks native code against ir-eval, including every
 ordered Recorder request and reply (even IR register reads). Unicorn executes the
-original guest loops and independently checks the instruction path, all modeled
+original guest loops and independently checks the instruction path, modeled
 registers/flags, the entire RAM page, and ordered data access addresses/sizes/values.
 Unicorn does not expose IR-level register access callbacks.
 
@@ -25,6 +25,7 @@ from pathlib import Path
 
 from unicorn import (
     UC_ARCH_ARM,
+    UC_ARCH_MIPS,
     UC_ARCH_X86,
     UC_HOOK_CODE,
     UC_ERR_READ_UNMAPPED,
@@ -34,11 +35,15 @@ from unicorn import (
     UC_MEM_READ,
     UC_MODE_64,
     UC_MODE_ARM,
+    UC_MODE_BIG_ENDIAN,
+    UC_MODE_MIPS64,
     UC_PROT_EXEC,
     UC_PROT_READ,
+    UC_TLB_CPU,
     Uc,
     UcError,
     arm_const,
+    mips_const,
     x86_const,
 )
 
@@ -50,6 +55,12 @@ X86_GPRS = (
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", *(f"r{i}" for i in range(8, 16)), "rip",
 )
 X86_REGS = (*X86_GPRS, "mxcsr", *(f"xmm{i}" for i in range(16)))
+MIPS_GPRS = (
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4",
+    "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9",
+    "k0", "k1", "gp", "sp", "fp", "ra",
+)
+KSEG0_PHYS_MASK = 0x1FFFFFFF
 ARM_FLAGS = dict(n=31, z=30, c=29, v=28, t=5)
 X86_FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, of=11)
 Access = tuple[str, int, int, int]
@@ -99,12 +110,15 @@ def fixtures(text):
 
 
 def compare_guest(case, *, fault=False):
+    mips = case.isa == "mips"
+    code_map, ram_map = case.entry, case.ram_base
     if case.isa == "x86":
         uc = Uc(UC_ARCH_X86, UC_MODE_64)
         reg_ids = {name: getattr(x86_const, f"UC_X86_REG_{name.upper()}") for name in X86_REGS}
         flags_reg, flag_bits = x86_const.UC_X86_REG_EFLAGS, X86_FLAGS
         # Bit 1 is fixed, DF is deliberately set and preserved by the fixture.
         fixed_flags, start, pc_name = 2 | (1 << 10), case.entry, "rip"
+        pointer = "rdi"
     elif case.isa in ("arm", "thumb"):
         uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         uc.ctl_set_cpu_model(arm_const.UC_CPU_ARM_TI925T)
@@ -112,71 +126,99 @@ def compare_guest(case, *, fault=False):
         flags_reg, flag_bits = arm_const.UC_ARM_REG_CPSR, ARM_FLAGS
         # System mode selects the shared SP/LR bank. emu_start enters Thumb via bit 0.
         fixed_flags, start, pc_name = 0x1F, case.entry | (case.isa == "thumb"), "pc"
+        pointer = "r0"
+    elif mips:
+        uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS64 | UC_MODE_BIG_ENDIAN)
+        uc.ctl_set_cpu_model(mips_const.UC_CPU_MIPS64_VR5432)
+        uc.ctl_set_tlb_mode(UC_TLB_CPU)
+        reg_ids = {name: getattr(mips_const, f"UC_MIPS_REG_{i}") for i, name in enumerate(MIPS_GPRS)}
+        reg_ids.update(hi=mips_const.UC_MIPS_REG_HI, lo=mips_const.UC_MIPS_REG_LO, pc=mips_const.UC_MIPS_REG_PC)
+        flags_reg, flag_bits = mips_const.UC_MIPS_REG_CP0_STATUS, {}
+        # Kernel mode with KX/SX/UX enabled, ERL/EXL clear.
+        fixed_flags, start, pc_name = 0xE0, case.entry, "pc"
+        pointer = "at"
+        code_map, ram_map = case.entry & KSEG0_PHYS_MASK, case.ram_base & KSEG0_PHYS_MASK
     else:
         raise ValueError(f"unknown ISA {case.isa!r}")
 
     def flags(regs):
         return fixed_flags | sum(regs[name] << bit for name, bit in flag_bits.items())
 
-    uc.mem_map(case.entry, PAGE, UC_PROT_READ | UC_PROT_EXEC)
-    uc.mem_write(case.entry, case.code)
-    uc.mem_map(case.ram_base, PAGE)
-    uc.mem_write(case.ram_base, case.initial_ram)
-    uc.reg_write(flags_reg, flags(case.initial_regs) & ~(1 << 5) if case.isa != "x86" else flags(case.initial_regs))
+    uc.mem_map(code_map, PAGE, UC_PROT_READ | UC_PROT_EXEC)
+    uc.mem_write(code_map, case.code)
+    uc.mem_map(ram_map, PAGE)
+    uc.mem_write(ram_map, case.initial_ram)
+    status = flags(case.initial_regs)
+    if "t" in flag_bits:
+        status &= ~(1 << flag_bits["t"])
+    uc.reg_write(flags_reg, status)
+    # MIPS emu_start's "until" can stop before it publishes the sentinel PC.
+    until = 0 if mips else case.stop
     for name, reg in reg_ids.items():
         uc.reg_write(reg, case.initial_regs[name])
     if fault:
-        pointer = "rdi" if case.isa == "x86" else "r0"
         address = case.ram_base + PAGE
         uc.reg_write(reg_ids[pointer], address)
         faults = []
+
         def unmapped(guest, kind, addr, size, value, user):
             faults.append((addr, size))
             return False
+
         uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED, unmapped)
         try:
-            uc.emu_start(start, case.stop, count=128)
+            uc.emu_start(start, until, count=128)
         except UcError as error:
-            if error.errno != UC_ERR_READ_UNMAPPED or faults != [(address, 4)]:
-                raise
+            expected_faults = [(ram_map + PAGE, 4)]
+            if error.errno != UC_ERR_READ_UNMAPPED or faults != expected_faults:
+                raise RuntimeError(f"unmapped read: expected {expected_faults}, Unicorn {faults}: {error}") from error
         else:
             raise RuntimeError("unmapped first load did not fault")
         for name, reg in reg_ids.items():
             expected = address if name == pointer else case.initial_regs[name]
             if uc.reg_read(reg) != expected:
                 raise RuntimeError(f"unmapped read changed {name}")
-        if uc.reg_read(flags_reg) != flags(case.initial_regs) or bytes(uc.mem_read(case.ram_base, PAGE)) != case.initial_ram:
+        if uc.reg_read(flags_reg) != flags(case.initial_regs) or bytes(uc.mem_read(ram_map, PAGE)) != case.initial_ram:
             raise RuntimeError("unmapped read changed flags or RAM")
         return
 
     pcs = []
     accesses = []
+    reached_stop = False
 
     def on_code(guest, address, size, _):
-        if not case.entry <= address <= case.stop - size:
+        nonlocal reached_stop
+        if mips and address == case.stop:
+            reached_stop = True
             guest.emu_stop()
-            raise RuntimeError(f"fetch outside guest code at {address:#x}")
+            return
+        if not case.entry <= address <= case.stop - size or (mips and size != 4):
+            guest.emu_stop()
+            raise RuntimeError(f"invalid Unicorn fetch at {address:#x}/{size}")
         pcs.append(address)
 
     def on_access(guest, kind, address, size, value, _):
-        if not case.ram_base <= address <= case.ram_base + len(case.initial_ram) - size:
+        # The MIPS CPU TLB supplies physical addresses to data hooks.
+        if not ram_map <= address <= ram_map + len(case.initial_ram) - size:
             guest.emu_stop()
             raise RuntimeError(f"data access outside guest RAM at {address:#x}")
         if kind == UC_MEM_READ:
-            value = int.from_bytes(guest.mem_read(address, size), "little")
+            value = int.from_bytes(guest.mem_read(address, size), "big" if mips else "little")
         else:
             # Unicorn supplies write values as signed int64, but guest memory is bytes.
             value &= (1 << (size * 8)) - 1
-        accesses.append(("r" if kind == UC_MEM_READ else "w", address, size, value))
+        accesses.append(("r" if kind == UC_MEM_READ else "w", case.ram_base + address - ram_map, size, value))
 
     uc.hook_add(UC_HOOK_CODE, on_code)
+    # No MIPS load/store is in the delay slot: Unicorn write hooks on a
+    # delay-slot store can perturb execution. Compare every access and PC.
     uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, on_access)
-    uc.emu_start(start, case.stop, count=128)
+    uc.emu_start(start, until, count=128)
 
     actual_flags = uc.reg_read(flags_reg)
     actual = {name: uc.reg_read(reg) for name, reg in reg_ids.items()}
     actual.update({name: (actual_flags >> bit) & 1 for name, bit in flag_bits.items()})
-    if actual[pc_name] != case.stop:
+    if actual[pc_name] != case.stop or (mips and not reached_stop):
         raise RuntimeError(f"Unicorn left guest at {actual[pc_name]:#x}, expected stop {case.stop:#x}")
     if actual.keys() != case.final_regs.keys():
         raise RuntimeError(f"different modeled register sets: {actual.keys() ^ case.final_regs.keys()}")
@@ -191,7 +233,7 @@ def compare_guest(case, *, fault=False):
     ):
         if actual != expected:
             raise RuntimeError(f"{label}: expected {expected!r}, Unicorn {actual!r}")
-    ram = bytes(uc.mem_read(case.ram_base, PAGE))
+    ram = bytes(uc.mem_read(ram_map, PAGE))
     if ram != case.final_ram:
         offset = next(i for i, (a, b) in enumerate(zip(ram, case.final_ram, strict=True)) if a != b)
         raise RuntimeError(f"RAM {case.ram_base + offset:#x}: expected {case.final_ram[offset]:#x}, Unicorn {ram[offset]:#x}")
@@ -318,7 +360,8 @@ def main():
     try:
         emitted = subprocess.check_output(RUNNER, cwd=ROOT, text=True)
         cases = list(fixtures(emitted))
-        if {case.name for case in cases} != {f"{isa}-{n}" for isa in ("arm", "thumb", "x86") for n in (1, 3, 7)} or len(cases) != 9:
+        expected_names = {f"{isa}-{n}" for isa in ("arm", "thumb", "x86", "mips") for n in (1, 3, 7)}
+        if {case.name for case in cases} != expected_names or len(cases) != len(expected_names):
             raise RuntimeError("expected exactly three loop cases for each ISA")
         for case in cases:
             name = case.name
