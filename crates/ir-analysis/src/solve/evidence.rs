@@ -52,7 +52,7 @@ pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) 
     }
     let mut filtered = BTreeMap::<(Node, Tag), Vec<Node>>::new();
     for a in &g.affines {
-        if a.kind == AffineKind::Exact && a.base != a.result {
+        if a.kind != AffineKind::Alignment && a.base != a.result {
             filtered
                 .entry((a.result, Tag::Pointer))
                 .or_default()

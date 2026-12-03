@@ -1,7 +1,7 @@
 //! Recover stack accesses as side-table metadata over verified IR.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use arch_common::Abi;
+use arch_common::{Abi, PointerDisplacement};
 use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
@@ -17,16 +17,18 @@ pub use webs::ScopedSlot;
 pub enum FrameContract {
     /// Assume an ABI-conforming, downward-growing stack and ordinary byte-addressed RAM.
     /// Unrelated ordinary stores do not alias unescaped local bytes below entry SP.
-    /// ABI calls preserve only the part still allocated at the call. Only ABI argument
-    /// registers and the explicit call target/context can expose additional addresses.
+    /// ABI calls preserve only the part still allocated at the call outside the
+    /// ABI's argument home area. ABI argument registers and the explicit call
+    /// target/context can expose additional addresses.
     ///
-    /// Callers selecting this contract must know that the candidate local bytes are not
-    /// also used for unmodeled outgoing stack arguments, register home areas, or other
-    /// callee-addressable storage. `Abi` does not describe those extents. Bytes below the
-    /// current allocation, including a leaf red zone at a call, are never protected this way.
+    /// Callers must also exclude unmodeled outgoing stack arguments and any other
+    /// callee-addressable storage not described by `Abi`. Bytes below the current
+    /// allocation, including a leaf red zone at a call, are never protected this way.
+    /// For word-encoded SPs, the private frame must be a contiguous canonical object.
     #[default]
     AbiPrivateLocals,
     /// Do not assume frame isolation: a call or unclassified store may alias any slot.
+    /// Only native-width affine stack addresses are recovered under this contract.
     StrictFlatMemory,
 }
 
@@ -49,8 +51,10 @@ pub enum SlotKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlotLifetime {
+    /// No ambiguous alias along a continuing path. A terminal host event can
+    /// still observe the slot; scoped webs do not hide that observation.
     NonEscaping,
-    /// May be exposed, overlapped, or clobbered through an untracked address/effect.
+    /// May be exposed, overlapped, or clobbered through a continuing untracked effect.
     Escaping,
 }
 
@@ -66,10 +70,99 @@ pub struct Slot {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StackForm {
+    /// Full-width arithmetic from entry SP.
+    Native,
+    /// An exact expression in the low word of entry SP.
+    Word,
+    /// Sign-extend a Word and then add this full-width displacement.
+    Extended(i64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StackAddress {
+    offset: i64,
+    form: StackForm,
+}
+
+fn signed(width: Width, bits: u64) -> i64 {
+    let shift = 64 - width.bits();
+    ((bits << shift) as i64) >> shift
+}
+
+impl StackAddress {
+    const ENTRY: Self = Self {
+        offset: 0,
+        form: StackForm::Native,
+    };
+
+    fn width(self, abi: &Abi<'_>) -> Width {
+        match self.form {
+            StackForm::Word => abi.pointer_displacement.word_width(abi.pointer_width),
+            StackForm::Native | StackForm::Extended(_) => abi.pointer_width,
+        }
+    }
+
+    fn shift(self, width: Width, delta: u64) -> Self {
+        let add = |offset: i64| signed(width, (offset as u64).wrapping_add(delta));
+        match self.form {
+            StackForm::Extended(tail) => Self {
+                form: StackForm::Extended(add(tail)),
+                ..self
+            },
+            StackForm::Native | StackForm::Word => Self {
+                offset: add(self.offset),
+                ..self
+            },
+        }
+    }
+
+    fn low_word(self, word: Width) -> Self {
+        let tail = match self.form {
+            StackForm::Extended(tail) => tail,
+            StackForm::Word | StackForm::Native => 0,
+        };
+        Self {
+            offset: signed(word, self.offset.wrapping_add(tail) as u64),
+            form: StackForm::Word,
+        }
+    }
+
+    fn sign_extend(self) -> Self {
+        Self {
+            form: StackForm::Extended(0),
+            ..self
+        }
+    }
+
+    fn displacement(self, abi: &Abi<'_>, contract: FrameContract) -> Option<i64> {
+        let word = abi.pointer_displacement.word_width(abi.pointer_width);
+        let offset = match self.form {
+            StackForm::Native => self.offset,
+            StackForm::Extended(tail) if contract == FrameContract::AbiPrivateLocals => {
+                // In an ABI stack object, this native-width tail cannot traverse
+                // the noncanonical gap. Never reduce it modulo the word width.
+                if signed(word, tail as u64) != tail {
+                    return None;
+                }
+                self.offset.checked_add(tail)?
+            }
+            StackForm::Extended(_) | StackForm::Word => return None,
+        };
+        let width = if contract == FrameContract::AbiPrivateLocals {
+            word
+        } else {
+            abi.pointer_width
+        };
+        (signed(width, offset as u64) == offset).then_some(offset)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fact {
     Unknown,
     Const(u64),
-    Stack(i64),
+    Stack(StackAddress),
     /// Stack-derived on at least one path, but no single affine displacement is valid.
     StackUnknown,
 }
@@ -150,7 +243,9 @@ fn operand(values: &Values, arg: &Operand) -> Fact {
 }
 
 fn write_reg(regs: &mut Registers, reg: RegId, width: Width, mut fact: Fact, abi: &Abi<'_>) {
-    if reg == abi.stack_pointer && width != abi.pointer_width {
+    if reg == abi.stack_pointer && width != abi.pointer_width
+        || matches!(fact, Fact::Stack(address) if width != address.width(abi))
+    {
         fact = if fact.stack_derived() {
             Fact::StackUnknown
         } else {
@@ -206,8 +301,6 @@ fn binary(
     let shift = 64 - width.bits();
     let mask = u64::MAX >> shift;
     let constant = |bits| Const(bits & mask);
-    // Bitvector displacements use the unique signed representative at the pointer width.
-    let stack = |bits: u64| Stack(((bits << shift) as i64) >> shift);
     let add = |a: u64, b| a.wrapping_add(b).wrapping_add(carry);
     let sub = |a: u64, b| a.wrapping_sub(b).wrapping_sub(carry);
     Some(match (op, lhs, rhs) {
@@ -215,20 +308,33 @@ fn binary(
         (Binary::Sub, Const(a), Const(b)) => constant(sub(a, b)),
         (Binary::And, Const(a), Const(b)) => constant(a & b),
         (Binary::Add, Stack(a), Const(b)) | (Binary::Add, Const(b), Stack(a)) => {
-            stack(add(a as u64, b))
+            Stack(a.shift(width, add(0, b)))
         }
-        (Binary::Sub, Stack(a), Const(b)) => stack(sub(a as u64, b)),
-        (Binary::Sub, Stack(a), Stack(b)) => constant(sub(a as u64, b as u64)),
-        (Binary::And, Stack(offset), Const(bits)) | (Binary::And, Const(bits), Stack(offset)) => {
+        (Binary::Sub, Stack(a), Const(b)) => Stack(a.shift(width, sub(0, b))),
+        (Binary::Sub, Stack(a), Stack(b)) => match (a.form, b.form) {
+            (StackForm::Native, StackForm::Native) | (StackForm::Word, StackForm::Word) => {
+                constant(sub(a.offset as u64, b.offset as u64))
+            }
+            (StackForm::Extended(x), StackForm::Extended(y)) if a.offset == b.offset => {
+                constant(sub(x as u64, y as u64))
+            }
+            _ => return None,
+        },
+        (Binary::And, Stack(address), Const(bits)) | (Binary::And, Const(bits), Stack(address)) => {
             let cleared = !bits & mask;
             // These bits of (entry SP + offset) are known from alignment alone.
-            if bits & !(entry_alignment - 1) == 0 {
-                return Some(constant(offset as u64 & bits));
+            let low = match address.form {
+                StackForm::Extended(tail) => address.offset.wrapping_add(tail) as u64,
+                StackForm::Native | StackForm::Word => address.offset as u64,
+            };
+            let aligned_bits = (entry_alignment - 1) & mask;
+            if bits & !aligned_bits == 0 {
+                return Some(constant(low & bits));
             }
-            if cleared & !(entry_alignment - 1) != 0 {
+            if cleared & !aligned_bits != 0 {
                 return None;
             }
-            stack(offset as u64 & bits)
+            Stack(address.shift(width, (low & cleared).wrapping_neg()))
         }
         _ => return None,
     })
@@ -254,6 +360,12 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
     match &inst.op {
         Op::Const(bits) => immediate(bits),
         Op::Binary(op @ (Binary::Add | Binary::Sub | Binary::And)) => arith(*op, 0),
+        Op::Binary(op @ (Binary::Eq | Binary::Ne)) => {
+            let (Const(lhs), Const(rhs)) = (arg(0)?, arg(1)?) else {
+                return None;
+            };
+            Some(Const(u64::from((lhs == rhs) == (*op == Binary::Eq))))
+        }
         Op::Adc | Op::Sbb => {
             let Const(carry) = arg(2)? else { return None };
             let op = if inst.op == Op::Adc {
@@ -273,8 +385,26 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
             Some(Const(folded & (u64::MAX >> (64 - width.bits()))))
         }
         Op::Extract { lo: 0, .. } | Op::Trunc(_) | Op::ZExt(_) | Op::SExt(_) => {
-            // A Stack fact already has pointer width, so only identity casts preserve it.
-            arg(0).filter(|fact| width == abi.pointer_width && matches!(fact, Stack(_)))
+            let Stack(address) = arg(0)? else { return None };
+            if address.width(abi) == width {
+                return Some(Stack(address));
+            }
+            let PointerDisplacement::SignExtended(word) = abi.pointer_displacement else {
+                return None;
+            };
+            if matches!(inst.op, Op::Extract { lo: 0, .. } | Op::Trunc(_))
+                && address.width(abi) == abi.pointer_width
+                && width == word
+            {
+                Some(Stack(address.low_word(word)))
+            } else if matches!(inst.op, Op::SExt(_))
+                && address.form == StackForm::Word
+                && width == abi.pointer_width
+            {
+                Some(Stack(address.sign_extend()))
+            } else {
+                None
+            }
         }
         Op::Unary(_)
         | Op::Binary(_)
@@ -311,7 +441,9 @@ fn stack_taint(inst: &Inst, values: &Values) -> Fact {
 fn result(inst: &Inst, values: &Values, regs: &Registers, abi: &Abi<'_>) -> Fact {
     if let Op::ReadReg(reg, width) = inst.op {
         let fact = regs.get(&reg).copied().unwrap_or(Fact::Unknown);
-        if reg == abi.stack_pointer && (width != abi.pointer_width || fact == Fact::Unknown) {
+        if reg == abi.stack_pointer && (width != abi.pointer_width || fact == Fact::Unknown)
+            || matches!(fact, Fact::Stack(address) if width != address.width(abi))
+        {
             Fact::StackUnknown
         } else {
             fact
@@ -401,21 +533,16 @@ fn mark_overlaps(slots: &mut BTreeMap<(i64, Width), Slot>, pointer_width: Width)
     }
 }
 
-fn stack_offset(regs: &Registers, abi: &Abi<'_>) -> Option<i64> {
-    if let Some(&Fact::Stack(offset)) = regs.get(&abi.stack_pointer) {
-        Some(offset)
-    } else {
-        None
-    }
-}
-
-fn call_stack_floor(regs: &Registers, abi: &Abi<'_>) -> Option<i64> {
-    // At a machine call, SP may already include a pushed return address. Those bytes are
-    // not caller locals. Reject a wrapping adjustment rather than treating it as allocation.
-    let caller_sp =
-        stack_offset(regs, abi)?.checked_add(i64::from(abi.call_return_stack_adjust))?;
-    let max = i64::MAX >> (64 - abi.pointer_width.bits());
-    (caller_sp <= max).then_some(caller_sp)
+fn call_stack_floor(regs: &Registers, abi: &Abi<'_>, contract: FrameContract) -> Option<i64> {
+    let Fact::Stack(address) = *regs.get(&abi.stack_pointer)? else {
+        return None;
+    };
+    // At a machine call, SP may already include a pushed return address. Exclude
+    // both those bytes and the callee's register-argument home interval.
+    let reserved = i64::from(abi.call_return_stack_adjust) + i64::from(abi.call_stack_home);
+    let floor = address.displacement(abi, contract)?.checked_add(reserved)?;
+    let word = abi.pointer_displacement.word_width(abi.pointer_width);
+    (signed(word, floor as u64) == floor).then_some(floor)
 }
 
 #[derive(Default)]
@@ -474,15 +601,21 @@ pub(crate) fn recover_verified(
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());
     }
+    let word = abi.pointer_displacement.word_width(abi.pointer_width);
     if !abi.stack_alignment.is_power_of_two() {
         return Err("entry stack alignment must be a power of two".into());
+    }
+    if matches!(abi.pointer_displacement, PointerDisplacement::SignExtended(_))
+        && (word >= abi.pointer_width || word.bits() < abi.stack_alignment.trailing_zeros() as u16)
+    {
+        return Err("invalid signed ABI pointer word width".into());
     }
 
     let mut values = definitions(f);
     let mut inputs: Vec<Option<Inputs>> = f.blocks.iter().map(|_| None).collect();
     // Entry has an implicit predecessor even when an IR edge branches back to it.
     inputs[0] = Some(Inputs {
-        regs: Registers::from([(abi.stack_pointer, Fact::Stack(0))]),
+        regs: Registers::from([(abi.stack_pointer, Fact::Stack(StackAddress::ENTRY))]),
         params: Vec::new(),
     });
     let mut work = Work {
@@ -614,7 +747,13 @@ pub(crate) fn recover_verified(
                 } else if MemoryContract::Normal.register_effect(&inst.op)
                     == RegisterEffect::Clobber
                 {
-                    exposure.all = true;
+                    // The callback still observes machine state (e.g. in a slice
+                    // rooted at this event). If it accepts the trap, TrapExit ends
+                    // execution before any other instruction can see its writes.
+                    let terminal_trap = matches!(inst.op, Op::Trap(_))
+                        && index + 1 == body.insts.len()
+                        && matches!(body.term, Term::TrapExit(_));
+                    exposure.all |= !terminal_trap;
                     regs.clear();
                 } else if inst.op.is_pure() {
                     exposure.all |= inst
@@ -631,7 +770,14 @@ pub(crate) fn recover_verified(
             // There are no recovered object bounds, so a published or unbounded stack
             // address may alias anything. Non-stack reads do not kill reaching stores.
             exposure.all |= address == Fact::StackUnknown || write && publishes(&inst.args[1]);
-            let Fact::Stack(offset) = address else {
+            let offset = if let Fact::Stack(address) = address {
+                let offset = address.displacement(abi, contract);
+                exposure.all |= offset.is_none();
+                offset
+            } else {
+                None
+            };
+            let Some(offset) = offset else {
                 if write && !exposure.all {
                     // L1 can defer the architectural SP write across ordinary stores.
                     // Only calls expose the allocation boundary to another stack user.
@@ -668,7 +814,7 @@ pub(crate) fn recover_verified(
             } => {
                 exposure.all |=
                     publishes(context) || publishes(target) || registers_publish(&regs, abi.args);
-                exposure.alias_unowned(contract, call_stack_floor(&regs, abi));
+                exposure.alias_unowned(contract, call_stack_floor(&regs, abi, contract));
             }
             Term::Return(args) => {
                 exposure.all |= args.iter().any(publishes) || registers_publish(&regs, abi.results);
@@ -691,7 +837,12 @@ pub(crate) fn recover_verified(
         }
     }
     if !exposure.all {
-        mark_overlaps(&mut frame.slots, abi.pointer_width);
+        let width = if contract == FrameContract::AbiPrivateLocals {
+            word
+        } else {
+            abi.pointer_width
+        };
+        mark_overlaps(&mut frame.slots, width);
     }
     frame.scoped = webs::split(f, &frame.slots)?;
     Ok(frame)

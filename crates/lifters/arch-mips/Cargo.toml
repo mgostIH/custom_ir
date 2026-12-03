@@ -1,0 +1,17 @@
+[package]
+name = "arch-mips"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+arch-common = { path = "../arch-common" }
+ir-core = { path = "../../ir-core" }
+
+[dev-dependencies]
+ir-eval = { path = "../../ir-eval" }
+ir-passes = { path = "../../ir-passes" }
+ir-sat = { path = "../../ir-sat" }
+ir-analysis = { path = "../../ir-analysis" }
+
+[lints]
+workspace = true

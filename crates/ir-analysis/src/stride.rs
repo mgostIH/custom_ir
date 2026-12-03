@@ -1,5 +1,6 @@
 //! Exact bitvector address decompositions and simple SSA loop recurrences.
 use crate::value::ValueAnalysis;
+use arch_common::{Abi, PointerDisplacement};
 use ir_core::{ast::*, provenance::Site, verify::verify};
 use std::collections::HashMap;
 
@@ -12,12 +13,48 @@ pub enum IndexKind {
     Iteration,
 }
 
-/// The memory address is `base + offset + stride * index` modulo the address width.
+/// Exact arithmetic for an observed indexed effective address.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum AddressArithmetic {
+    /// `base + offset + stride * index` modulo the address width.
+    #[default]
+    Native,
+    /// `sext_word(low_word(base) + offset + stride * index) + outer_offset`,
+    /// where the inner sum wraps at `word`, and the outer sum at the address
+    /// width. No claim is made about the original high bits of `base`.
+    SignExtended { word: Width, outer_offset: i64 },
+}
+
+impl AddressArithmetic {
+    pub(crate) fn object_offset(self, offset: i64) -> Option<i64> {
+        match self {
+            Self::Native => Some(offset),
+            Self::SignExtended { word, outer_offset } => {
+                if signed(word, outer_offset as u64) != outer_offset {
+                    return None;
+                }
+                let sum = offset.checked_add(outer_offset)?;
+                (signed(word, sum as u64) == sum).then_some(sum)
+            }
+        }
+    }
+
+    pub(crate) fn canonical_base(self, base: u64, pointer_width: Width) -> u64 {
+        match self {
+            Self::Native => base,
+            Self::SignExtended { word, .. } => signed(word, base) as u64 & mask(pointer_width),
+        }
+    }
+}
+
+/// Indexed memory address evidence with its explicit arithmetic form.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexedAccess {
     pub site: Site,
     pub base: Operand,
+    /// Offset added inside the selected arithmetic form's modular sum.
     pub offset: i64,
+    pub arithmetic: AddressArithmetic,
     pub stride: i64,
     pub index: ValueId,
     pub index_kind: IndexKind,
@@ -347,12 +384,20 @@ struct Recovery<'a> {
     values: Values,
     ranges: &'a ValueAnalysis,
     recurrences: HashMap<ValueId, Recurrence>,
+    sign_extensions: HashMap<ValueId, Affine>,
+    narrow_bases: HashMap<ValueId, ValueId>,
 }
 
 impl<'a> Recovery<'a> {
-    fn new(f: &Function, ranges: &'a ValueAnalysis) -> Self {
+    fn new(f: &Function, ranges: &'a ValueAnalysis, abi: Option<&Abi<'_>>) -> Self {
         let preds = Predecessors::new(f);
         let mut values = Values::default();
+        let word_pointer = abi.and_then(|abi| match abi.pointer_displacement {
+            PointerDisplacement::SignExtended(word) => Some((word, abi.pointer_width)),
+            PointerDisplacement::Native => None,
+        });
+        let mut sign_extensions = HashMap::new();
+        let mut narrow_bases = HashMap::new();
         for &p in &f.params {
             if p.width.bits() <= 64 {
                 values.0.insert(
@@ -385,9 +430,28 @@ impl<'a> Recovery<'a> {
             for inst in &body.insts {
                 for &r in &inst.results {
                     if r.width.bits() <= 64 {
-                        let affine = values
-                            .inst(inst)
-                            .unwrap_or_else(|| Affine::atom(r.width, r.id));
+                        let mut affine = values.inst(inst);
+                        if let Some((word, pointer)) = word_pointer {
+                            if inst.op == Op::SExt(pointer) && r.width == pointer
+                                && let Some(src) = values.affine(&inst.args[0])
+                                && src.width == word
+                            {
+                                sign_extensions.insert(r.id, src);
+                            } else if r.width == word
+                                && matches!(inst.op, Op::Trunc(_) | Op::Extract { lo: 0, .. })
+                                && let Operand::Value(id) = inst.args[0]
+                                && let Some(src) = values.affine(&inst.args[0])
+                                && src.width == pointer
+                            {
+                                // Only an explicit sign extension round trips through
+                                // truncation. For other values keep the narrow SSA atom.
+                                affine = sign_extensions.get(&id).copied();
+                                if affine.is_none() {
+                                    narrow_bases.insert(r.id, id);
+                                }
+                            }
+                        }
+                        let affine = affine.unwrap_or_else(|| Affine::atom(r.width, r.id));
                         values.0.insert(
                             r.id,
                             Definition {
@@ -418,6 +482,8 @@ impl<'a> Recovery<'a> {
         }
         Self {
             values,
+            sign_extensions,
+            narrow_bases,
             ranges,
             recurrences,
         }
@@ -442,6 +508,39 @@ impl<'a> Recovery<'a> {
     fn access(&self, address: &Operand, block: BlockId, inst: usize) -> Option<IndexedAccess> {
         let site = Site::Inst(block, inst);
         let affine = self.values.affine(address)?;
+        if let [Some(TermValue { id, coeff: 1 }), None] = affine.terms
+            && let Some(&word_affine) = self.sign_extensions.get(&id)
+        {
+            let arithmetic = AddressArithmetic::SignExtended {
+                word: word_affine.width,
+                outer_offset: signed(affine.width, affine.constant),
+            };
+            let mut access = self.decompose(word_affine, site, block, arithmetic)?;
+            arithmetic.object_offset(access.offset)?;
+            if let Operand::Value(id) = access.base
+                && let Some(&base) = self.narrow_bases.get(&id)
+            {
+                let base = Operand::Value(base);
+                if self
+                    .ranges
+                    .operand(block, &base)
+                    .is_none_or(|fact| fact.may_be_sign_extended(word_affine.width))
+                {
+                    access.base = base;
+                }
+            }
+            return Some(access);
+        }
+        self.decompose(affine, site, block, AddressArithmetic::Native)
+    }
+
+    fn decompose(
+        &self,
+        affine: Affine,
+        site: Site,
+        block: BlockId,
+        arithmetic: AddressArithmetic,
+    ) -> Option<IndexedAccess> {
         let width = affine.width;
         let (base, offset, stride, index) = match affine.terms {
             [Some(a), Some(b)] => {
@@ -469,6 +568,7 @@ impl<'a> Recovery<'a> {
                         site,
                         base: iv.initial.base.clone(),
                         offset: signed(width, affine.constant.wrapping_add(iv.initial.offset)),
+                        arithmetic,
                         stride: signed(width, iv.step),
                         index: term.id,
                         index_kind: IndexKind::Iteration,
@@ -494,6 +594,7 @@ impl<'a> Recovery<'a> {
             site,
             base,
             offset: signed(width, offset),
+            arithmetic,
             stride: signed(width, stride),
             index,
             index_kind: IndexKind::Value,
@@ -542,14 +643,14 @@ fn memory_operands(f: &Function) -> impl Iterator<Item = (BlockId, usize, &Opera
     })
 }
 
-/// Recover exact indexed memory address evidence. `values` must describe the same function.
+/// Recover native-width indexed address evidence. `values` must describe the same function.
 pub fn recover(f: &Function, values: &ValueAnalysis) -> Result<Vec<IndexedAccess>, String> {
     verify(f)?;
     let mut operands = memory_operands(f).peekable();
     if operands.peek().is_none() {
         return Ok(Vec::new());
     }
-    Ok(Recovery::new(f, values).accesses(operands))
+    Ok(Recovery::new(f, values, None).accesses(operands))
 }
 
 /// Recover loop inductions even if their values never feed a memory access.
@@ -559,18 +660,19 @@ pub fn inductions(f: &Function, values: &ValueAnalysis) -> Result<Vec<Induction>
     if f.blocks.iter().all(|block| block.params.is_empty()) {
         return Ok(Vec::new());
     }
-    Ok(Recovery::new(f, values).into_inductions())
+    Ok(Recovery::new(f, values, None).into_inductions())
 }
 
 pub(crate) fn recover_verified(
     f: &Function,
     values: &ValueAnalysis,
+    abi: &Abi<'_>,
 ) -> (Vec<Induction>, Vec<IndexedAccess>) {
     let mut operands = memory_operands(f).peekable();
     if operands.peek().is_none() && f.blocks.iter().all(|block| block.params.is_empty()) {
         return (Vec::new(), Vec::new());
     }
-    let recovery = Recovery::new(f, values);
+    let recovery = Recovery::new(f, values, Some(abi));
     let accesses = recovery.accesses(operands);
     (recovery.into_inductions(), accesses)
 }

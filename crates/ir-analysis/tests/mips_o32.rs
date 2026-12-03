@@ -1,0 +1,263 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use arch_common::{Lifter, Window};
+use arch_mips::{MIPS, O32, Vr4300};
+use ir_analysis::{
+    AccessKind, Field, Tag, analyze,
+    effects::{RegionBase, summarize},
+    frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract},
+    model::AffineKind,
+    stride::AddressArithmetic,
+    view::link_calls,
+};
+use ir_core::{
+    ast::{Function, RegId, ValueId, Width},
+    provenance::Address,
+    text::parse,
+};
+
+const ENTRY: Address = Address {
+    context: MIPS,
+    pc: 0x1000,
+};
+
+fn lift(words: &[u32]) -> Result<Function, String> {
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let mut units = BTreeMap::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let address = Address {
+            pc: ENTRY.pc + offset as u64,
+            ..ENTRY
+        };
+        let unit = Vr4300.lift(Window {
+            address,
+            bytes: &bytes[offset..],
+        })?;
+        offset += unit.len;
+        units.insert(address, unit);
+    }
+    link_calls(ENTRY, units, &O32)
+}
+
+#[test]
+fn lifted_addiu_recovers_frame_pointer_and_argument_field() -> Result<(), String> {
+    let f = lift(&[
+        0x27bd_ffe0, // addiu sp, sp, -32
+        0x27be_0000, // addiu fp, sp, 0
+        0xafc5_0018, // sw a1, 24(fp)
+        0x8fa2_0018, // lw v0, 24(sp)
+        0x2488_000c, // addiu t0, a0, 12
+        0x8d03_0004, // lw v1, 4(t0)
+        0x27bd_0020, // addiu sp, sp, 32
+        0x03e0_0008, // jr ra
+        0,
+    ])?;
+    let strict = recover_with_contract(&f, &O32, FrameContract::StrictFlatMemory)?;
+    assert!(strict.slots.is_empty());
+
+    let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+    let frame = &a.frames[&ENTRY];
+    let slot = &frame.slots[&(-8, Width::B32)];
+    assert_eq!(frame.slots.len(), 1);
+    assert_eq!(slot.kind, SlotKind::Local);
+    assert_eq!(slot.lifetime, SlotLifetime::NonEscaping);
+    assert_eq!(frame.scoped.len(), 1);
+    assert_eq!(frame.scoped[0].writes, slot.writes);
+    assert_eq!(frame.scoped[0].reads, slot.reads);
+
+    let a0 = a.signatures[&ENTRY].inputs[&RegId(4)];
+    assert!(a.types[a0.0].fields.contains_key(&Field {
+        access: AccessKind::Load,
+        offset: 16,
+        width: Width::B32,
+    }));
+    assert!(
+        a.constraints
+            .affines
+            .iter()
+            .any(|a| { a.kind == AffineKind::AbiWord && a.delta == 12 && a.width == Width::B32 })
+    );
+    Ok(())
+}
+
+#[test]
+fn outgoing_o32_home_area_is_not_a_private_local() -> Result<(), String> {
+    let f = parse(
+        "fn @home() -> () {
+        entry:
+            %sp: bv64 = read_reg[29, bv64]
+            %low: bv32 = trunc[bv32] %sp
+            %allocated: bv32 = sub %low, 32:bv32
+            %base: bv64 = sext[bv64] %allocated
+            write_reg[29, bv64] %base
+            %partial: bv64 = add %base, 12:bv64
+            %local: bv64 = add %base, 16:bv64
+            write_mem[bv32, be, align=4] %base, 1:bv32
+            write_mem[bv32, be, align=4] %partial, 2:bv32
+            write_mem[bv32, be, align=4] %local, 3:bv32
+            call 0:bv32, 8192:bv64, resume
+        resume:
+            %a: bv32 = read_mem[bv32, be, align=4] %base
+            %b: bv32 = read_mem[bv32, be, align=4] %partial
+            %c: bv32 = read_mem[bv32, be, align=4] %local
+            ret
+        }",
+    )?;
+    let frame = recover(&f, &O32)?;
+    for offset in [-32, -20] {
+        assert_eq!(
+            frame.slots[&(offset, Width::B32)].lifetime,
+            SlotLifetime::Escaping
+        );
+    }
+    assert_eq!(
+        frame.slots[&(-16, Width::B32)].lifetime,
+        SlotLifetime::NonEscaping
+    );
+    assert_eq!(frame.scoped.len(), 1);
+    assert_eq!(frame.scoped[0].offset, -16);
+    Ok(())
+}
+
+#[test]
+fn lifted_scaled_index_preserves_the_outer_memory_displacement() -> Result<(), String> {
+    let f = lift(&[
+        0x0005_4080, // sll t0, a1, 2
+        0x0088_4821, // addu t1, a0, t0
+        0x8d22_000c, // lw v0, 12(t1)
+        0x03e0_0008, // jr ra
+        0,
+    ])?;
+    let functions = BTreeMap::from([(ENTRY, f)]);
+    let a = analyze(&functions, &O32)?;
+    assert_eq!(a.strided.len(), 1, "{:?}", a.strided);
+    let access = a.strided.values().next().expect("one indexed access");
+    assert_eq!(access.stride, 4);
+    assert_eq!(access.offset, 0);
+    assert_eq!(access.field.offset, 12);
+    assert_eq!(
+        access.arithmetic,
+        AddressArithmetic::SignExtended {
+            word: Width::B32,
+            outer_offset: 12,
+        }
+    );
+    assert!(a.types[access.base.0].tags.contains(&Tag::Pointer));
+
+    let effects = summarize(&functions, &a, &O32)?;
+    assert!(effects[&ENTRY].unknown_memory_read);
+    assert!(effects[&ENTRY].memory_reads.is_empty());
+    Ok(())
+}
+
+#[test]
+fn native_and_word_addresses_distinguish_the_word_sign_boundary() -> Result<(), String> {
+    let f = parse(
+        "fn @boundary() -> () {
+        entry:
+            %word: bv32 = add 0x7ffffffc:bv32, 4:bv32
+            %word_address: bv64 = sext[bv64] %word
+            %native_address: bv64 = add 0x7ffffffc:bv64, 4:bv64
+            %a: bv8 = read_mem[bv8, be, align=1] %word_address
+            %b: bv8 = read_mem[bv8, be, align=1] %native_address
+            ret
+        }",
+    )?;
+    let functions = BTreeMap::from([(ENTRY, f)]);
+    let a = analyze(&functions, &O32)?;
+    let effects = summarize(&functions, &a, &O32)?;
+    let reads = &effects[&ENTRY].memory_reads;
+    assert!(!effects[&ENTRY].unknown_memory_read);
+    assert_eq!(
+        reads
+            .iter()
+            .map(|region| region.base)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            RegionBase::Global(0x0000_0000_8000_0000),
+            RegionBase::Global(0xffff_ffff_8000_0000),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn tagged_b64_root_does_not_inherit_the_low_word_pointer_shape() -> Result<(), String> {
+    let f = parse(
+        "fn @tagged(%0: bv64) -> () {
+        entry:
+            %1: bv64 = and %0, 0xffffffff:bv64
+            %2: bv64 = or %1, 0x100000000:bv64
+            %3: bv32 = trunc[bv32] %2
+            %4: bv32 = add %3, 8:bv32
+            %5: bv64 = sext[bv64] %4
+            %6: bv8 = read_mem[bv8, be, align=1] %5
+            ret
+        }",
+    )?;
+    let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+    let tagged = a.values[&(ENTRY, ValueId(2))];
+    let word = a.values[&(ENTRY, ValueId(3))];
+    assert!(!a.types[tagged.0].tags.contains(&Tag::Pointer));
+    assert!(a.types[tagged.0].fields.is_empty());
+    assert!(a.types[word.0].fields.contains_key(&Field {
+        access: AccessKind::Load,
+        offset: 8,
+        width: Width::B8,
+    }));
+    Ok(())
+}
+
+#[test]
+fn zero_extended_sp_is_not_a_canonical_stack_address() -> Result<(), String> {
+    let f = parse(
+        "fn @wrong_width() -> () {
+        entry:
+            %sp: bv64 = read_reg[29, bv64]
+            %low: bv32 = trunc[bv32] %sp
+            %adjusted: bv32 = sub %low, 8:bv32
+            %bad: bv64 = zext[bv64] %adjusted
+            %load: bv32 = read_mem[bv32, be, align=4] %bad
+            ret
+        }",
+    )?;
+    assert!(recover(&f, &O32)?.slots.is_empty());
+    Ok(())
+}
+
+#[test]
+fn wider_native_offset_does_not_wrap_to_a_private_word_slot() -> Result<(), String> {
+    let f = parse(
+        "fn @shadow() -> () {
+        entry:
+            %sp: bv64 = read_reg[29, bv64]
+            %low: bv32 = trunc[bv32] %sp
+            %adjusted: bv32 = sub %low, 8:bv32
+            %local: bv64 = sext[bv64] %adjusted
+            %shadow: bv64 = add %local, 0x100000000:bv64
+            write_mem[bv32, be, align=4] %local, 1:bv32
+            write_mem[bv32, be, align=4] %shadow, 2:bv32
+            ret
+        }",
+    )?;
+    let frame = recover(&f, &O32)?;
+    assert_eq!(frame.slots.len(), 1);
+    let local = &frame.slots[&(-8, Width::B32)];
+    assert_eq!(local.writes.len(), 1);
+    assert_eq!(local.lifetime, SlotLifetime::Escaping);
+    assert!(frame.scoped.is_empty());
+    Ok(())
+}
+
+#[test]
+fn entry_sp_alignment_proves_the_lifted_word_access_always_traps() -> Result<(), String> {
+    let f = lift(&[
+        0x27a8_fffa, // addiu t0, sp, -6
+        0x8d02_0000, // lw v0, 0(t0)
+        0x03e0_0008, // jr ra
+        0,
+    ])?;
+    assert!(recover(&f, &O32)?.slots.is_empty());
+    Ok(())
+}

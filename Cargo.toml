@@ -3,6 +3,7 @@ members = [
     "crates/ir-core", "crates/ir-eval", "crates/ir-passes", "crates/ir-analysis",
     "crates/ir-lean", "crates/ir-sat", "crates/ir-cranelift", "crates/emerald-save",
     "crates/lifters/arch-common", "crates/lifters/arch-gba", "crates/lifters/arch-x86",
+    "crates/lifters/arch-mips",
 ]
 resolver = "3"
 

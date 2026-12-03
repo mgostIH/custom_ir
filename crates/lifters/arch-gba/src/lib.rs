@@ -29,7 +29,9 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: SP,
     stack_alignment: 8,
     call_return_stack_adjust: 0,
+    call_stack_home: 0,
     pointer_width: Width::B32,
+    pointer_displacement: arch_common::PointerDisplacement::Native,
     args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
     results: &[RegId(0), RegId(1)],
     callee_saved: &[

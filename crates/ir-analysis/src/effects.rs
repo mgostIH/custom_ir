@@ -3,9 +3,10 @@
 use crate::{
     Analysis,
     module::components::callee_first,
+    stride::AddressArithmetic,
     value::{AbsVal, ValueAnalysis, transfer_into},
 };
-use arch_common::Abi;
+use arch_common::{Abi, PointerDisplacement};
 use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
@@ -510,21 +511,27 @@ fn local(
         .get(&key)
         .ok_or("missing frame analysis for effect summary")?;
     let (values, entries) = origins(key, f, analysis, ranges, abi, budget)?;
-    let stack: BTreeMap<_, _> = frame
-        .slots
-        .values()
-        .flat_map(|slot| {
-            slot.reads
-                .iter()
-                .chain(&slot.writes)
-                .map(|&site| (site, slot.offset))
-        })
-        .collect();
+    let stack: BTreeMap<_, _> = if abi.pointer_displacement == PointerDisplacement::Native {
+        frame
+            .slots
+            .values()
+            .flat_map(|slot| {
+                slot.reads
+                    .iter()
+                    .chain(&slot.writes)
+                    .map(|&site| (site, slot.offset))
+            })
+            .collect()
+    } else {
+        // Word-encoded frame offsets are logical ABI coordinates, not
+        // necessarily native-width affine expressions in L1.
+        BTreeMap::new()
+    };
     let stride_sites = analysis
         .strided
         .range((key, Site::Inst(BlockId(0), 0))..=(key, Site::Term(BlockId(u32::MAX))));
     let bases: BTreeSet<_> = stride_sites
-        .filter(|(_, a)| a.constant_base.is_none())
+        .filter(|(_, a)| a.constant_base.is_none() && a.arithmetic == AddressArithmetic::Native)
         .map(|(_, a)| a.base)
         .collect();
     let by_node: HashMap<_, _> = if bases.is_empty() {
@@ -570,6 +577,9 @@ fn local(
                         });
                     let region = addr.map(|loc| loc.region(access.width, None)).or_else(|| {
                         let a = analysis.strided.get(&(key, site))?;
+                        if a.arithmetic != AddressArithmetic::Native {
+                            return None;
+                        }
                         let base = if let Some(pc) = a.constant_base {
                             Location::new(RegionBase::Global(pc), input.width())
                         } else {

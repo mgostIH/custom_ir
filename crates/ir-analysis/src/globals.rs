@@ -448,6 +448,7 @@ fn pointer_cells(
         }
         if let Some(&observation) = m.indexed
             && observation.constant_base.is_none()
+            && observation.arithmetic == crate::stride::AddressArithmetic::Native
             && let Some(Ground::Cell(cell, offset)) = at(observation.base)
             && cell.width == m.address_width
         {
@@ -474,7 +475,9 @@ fn pointer_cells(
 }
 
 fn envelope(m: Memory<'_>, base: u64, access: StridedAccess) -> Option<Range<u128>> {
-    if m.address_width.bits() > 64 {
+    // A word wrap or sign transition can split the address range. The native
+    // unsigned linear envelope below does not model either transition.
+    if m.address_width.bits() > 64 || access.arithmetic != crate::stride::AddressArithmetic::Native {
         return None;
     }
     let (lo, hi) = access.count_bound?;
@@ -559,7 +562,7 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
                     stride: observation.stride,
                 })
                 .or_default()
-                .entry((observation.offset, m.width))
+                .entry((observation.field.offset, m.width))
                 .or_default()
                 .record(
                     m.kind,

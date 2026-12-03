@@ -680,6 +680,7 @@ fn an_indexed_region_at_a_shifted_base_keeps_its_own_shape() -> Result<(), Strin
             base: tail,
             constant_base: None,
             offset: 0,
+            arithmetic: Default::default(),
             stride: 8,
             index: ValueId(0),
             index_kind: IndexKind::Value,

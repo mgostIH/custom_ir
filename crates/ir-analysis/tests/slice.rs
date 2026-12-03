@@ -44,6 +44,51 @@ fn evaluate(
 }
 
 #[test]
+fn terminal_traps_observe_stack_and_registers_without_clobbering_the_other_arm() -> Result<(), String>
+{
+    for (after_trap, lifetime) in [
+        ("trap_exit[7]", SlotLifetime::NonEscaping),
+        ("jump done", SlotLifetime::Escaping),
+    ] {
+        let f = fixture(&format!(
+            "fn @trap(%take: bv1) -> bv32 {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %slot: bv32 = sub %sp, 8:bv32
+                write_reg[11, bv32] %slot
+                write_mem[bv32, le, align=4] %slot, 42:bv32
+                br_if %take, fault, done
+            fault:
+                trap[7]
+                {after_trap}
+            done:
+                %value: bv32 = read_mem[bv32, le, align=4] %slot
+                ret %value
+            }}"
+        ))?;
+        let frame = recover(&f, &AAPCS)?;
+        assert_eq!(frame.slots[&(-8, Width::B32)].lifetime, lifetime);
+        assert_eq!(
+            frame.scoped.len(),
+            usize::from(lifetime == SlotLifetime::NonEscaping)
+        );
+        let graph = SliceGraph::with_policy(
+            &f,
+            MemoryPolicy::PlainRam {
+                frame: Some(&frame),
+            },
+        )?;
+        let trap = graph.backward(Seed::Site(inst(1, 0)))?;
+        assert!(
+            trap.sites.contains(&inst(0, 2)),
+            "trap observes register write"
+        );
+        assert!(trap.sites.contains(&inst(0, 3)), "trap observes stack store");
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_inputs_and_ram_do_not_change_the_sliced_result() -> Result<(), String> {
     let f = fixture(
         "fn @independent(%addr: bv32, %noise_addr: bv32, %ignored: bv8) -> bv8 {

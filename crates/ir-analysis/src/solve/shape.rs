@@ -37,7 +37,7 @@ pub(super) fn record(
             }
         }
     }
-    if subtypes.is_empty() && projected.inherited.is_empty() && projected.aligned.is_empty() {
+    if subtypes.is_empty() && projected.inherited.is_empty() && projected.sketches.is_empty() {
         return;
     }
 
@@ -50,7 +50,7 @@ pub(super) fn record(
     }
     type Targets<'a> = BTreeMap<Node, Option<Cow<'a, Witnesses>>>;
     let mut inherited: BTreeMap<usize, BTreeMap<Field, Targets<'_>>> = BTreeMap::new();
-    let shape_only = projected.inherited.iter().chain(&projected.aligned);
+    let shape_only = projected.inherited.iter().chain(&projected.sketches);
     for (&(base, field, target), origins) in direct().chain(shape_only.map(|(o, w)| (o, Some(w)))) {
         let witnesses = inherited
             .entry(components.find(base.0))

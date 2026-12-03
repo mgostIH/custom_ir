@@ -200,7 +200,7 @@ fn add_affine_identities(affines: &BTreeSet<Affine>, subtypes: &mut Cow<'_, Subt
 struct Projected {
     direct: BTreeMap<Observation, Witnesses>,
     inherited: BTreeMap<Observation, Witnesses>,
-    aligned: BTreeMap<Observation, Witnesses>,
+    sketches: BTreeMap<Observation, Witnesses>,
 }
 
 impl Projected {
@@ -208,7 +208,7 @@ impl Projected {
         for (old, new, relation) in [
             (&mut self.direct, next.direct, Some("FieldEdge")),
             (&mut self.inherited, next.inherited, Some("SuperField")),
-            (&mut self.aligned, next.aligned, None),
+            (&mut self.sketches, next.sketches, None),
         ] {
             for (observation, origins) in new {
                 match old.entry(observation) {
@@ -233,6 +233,7 @@ enum ProjectionKind {
     Direct,
     Inherited,
     Aligned,
+    Logical,
 }
 
 #[derive(Clone, Copy)]
@@ -244,15 +245,27 @@ struct Step<'a> {
 impl Step<'_> {
     fn shifts(self) -> bool {
         self.affine
-            .is_some_and(|a| a.kind == AffineKind::Exact && !a.identity())
+            .is_some_and(|a| a.kind != AffineKind::Alignment && a.shift(0) != 0)
     }
 
     fn translate(self, offset: i64, kind: ProjectionKind) -> Option<(i64, ProjectionKind)> {
-        use ProjectionKind::{Aligned, Direct, Inherited};
+        use ProjectionKind::{Aligned, Direct, Inherited, Logical};
         match self.affine {
             None if kind == Aligned => None,
+            None if kind == Logical => Some((offset, Logical)),
             None => Some((offset, Inherited)),
             Some(a) if a.kind == AffineKind::Exact => Some((a.shift(offset), kind)),
+            Some(a) if a.kind == AffineKind::AbiWord && kind == Aligned => None,
+            Some(a) if a.kind == AffineKind::AbiWord => {
+                // A native-width suffix must not be reduced modulo the word;
+                // it can move an otherwise canonical address out of the object.
+                let extension = 64 - a.width.bits();
+                if (offset << extension) >> extension != offset {
+                    return None;
+                }
+                let sum = offset.checked_add(a.delta)?;
+                (a.shift(offset) == sum).then_some((sum, Logical))
+            }
             Some(_) if kind == Direct || kind == Aligned => Some((offset, Aligned)),
             Some(_) => None,
         }
@@ -441,7 +454,7 @@ impl<'a> AddressGraph<'a> {
                         let dest = match kind {
                             ProjectionKind::Direct => &mut out.direct,
                             ProjectionKind::Inherited => &mut out.inherited,
-                            ProjectionKind::Aligned => &mut out.aligned,
+                            ProjectionKind::Aligned | ProjectionKind::Logical => &mut out.sketches,
                         };
                         let witness = dest
                             .entry((step.to, Field { offset, ..field }, target))

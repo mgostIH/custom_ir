@@ -131,13 +131,18 @@ pub struct ConstantAccess {
     pub payload: Node,
 }
 
-/// Observed `base + stride * index + offset` address, modulo its address width.
+/// An indexed memory observation; see [`crate::stride::AddressArithmetic`]
+/// for the exact effective address equation.
+/// `field.offset` is the logical object coordinate, not necessarily `offset`.
 /// For a pointer induction variable the index denotes its iteration, not its raw address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StridedAccess {
     pub base: Node,
+    /// Known base in the address encoding, before applying either displacement.
     pub constant_base: Option<u64>,
+    /// Offset added inside the selected arithmetic form's modular sum.
     pub offset: i64,
+    pub arithmetic: crate::stride::AddressArithmetic,
     pub stride: i64,
     pub index: ir_core::ast::ValueId,
     pub index_kind: crate::stride::IndexKind,
@@ -161,6 +166,10 @@ pub struct Affine {
 pub enum AffineKind {
     /// `result = base + delta` modulo the arithmetic width.
     Exact,
+    /// `result = sext((low_word(base) + delta) mod 2^width)`.
+    /// A logical ABI object projection, not full-width affine arithmetic or
+    /// permission to alias the base with the result, even at zero displacement.
+    AbiWord,
     /// A local aligned access may describe the unmasked logical address.
     /// This is not an alias or a relation transferable through calls.
     Alignment,

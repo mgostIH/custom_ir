@@ -148,7 +148,7 @@ pub(super) fn analyze(
             let f = &fs[&addr];
             let frame = frame::recover_verified(f, abi, frame_contract)?;
             let ranges = crate::value::analyze_verified(f)?;
-            let (ivs, indexed) = crate::stride::recover_verified(f, &ranges);
+            let (ivs, indexed) = crate::stride::recover_verified(f, &ranges, abi);
             result.inductions.insert(addr, ivs);
             let context = crate::extract::ExtractContext {
                 indexed,

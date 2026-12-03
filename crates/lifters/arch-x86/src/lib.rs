@@ -73,7 +73,9 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: RSP,
     stack_alignment: 8,
     call_return_stack_adjust: 8,
+    call_stack_home: 0,
     pointer_width: Width::B64,
+    pointer_displacement: arch_common::PointerDisplacement::Native,
     args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
     results: &[RegId(0), RegId(2)],
     callee_saved: &[

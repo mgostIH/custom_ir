@@ -38,6 +38,31 @@ pub struct DirectCall {
     pub resume: Address,
 }
 
+/// Encoding of an ABI pointer in the bitvector width used by the lifter.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub enum PointerDisplacement {
+    /// Add displacements modulo the full pointer width.
+    #[default]
+    Native,
+    /// An ABI pointer is a sign-extended word. Word arithmetic first truncates to
+    /// this width, adds modulo that width, and sign-extends the result.
+    ///
+    /// This describes valid ABI pointers, not arbitrary register contents. It does
+    /// not rewrite pointer-width IR arithmetic (which can leave the canonical
+    /// address range). An ABI object occupies a contiguous canonical byte range.
+    SignExtended(Width),
+}
+
+impl PointerDisplacement {
+    /// Width of the displacement ring for this pointer encoding.
+    pub const fn word_width(self, pointer_width: Width) -> Width {
+        match self {
+            Self::Native => pointer_width,
+            Self::SignExtended(width) => width,
+        }
+    }
+}
+
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
@@ -46,7 +71,12 @@ pub struct Abi<'a> {
     /// Bytes added to SP by an ABI-conforming return on a `Term::Call` continuation.
     /// The call instruction's explicit effects, such as pushing a return address, precede it.
     pub call_return_stack_adjust: u16,
+    /// Bytes starting at caller SP reserved for the callee's register-argument
+    /// home area, excluding any explicit return-address push.
+    pub call_stack_home: u16,
+    /// Width used by the lifter for pointer registers and machine addresses.
     pub pointer_width: Width,
+    pub pointer_displacement: PointerDisplacement,
     pub args: &'a [RegId],
     pub results: &'a [RegId],
     pub callee_saved: &'a [RegId],

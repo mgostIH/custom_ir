@@ -67,6 +67,16 @@ impl AbsVal {
         (self.width.bits() <= 64).then_some((self.zero, self.one))
     }
 
+    pub(crate) fn may_be_sign_extended(self, word: Width) -> bool {
+        let Some((zeros, ones)) = self.known_bits() else {
+            return true;
+        };
+        // A sign-extended word has one common value in its sign bit and all
+        // higher bits. Opposite known bits in that range rule out that encoding.
+        let sign_and_high = u64::MAX << (word.bits() - 1);
+        zeros & sign_and_high == 0 || ones & sign_and_high == 0
+    }
+
     pub fn contains(self, u: u64) -> bool {
         if self.width.bits() > 64 {
             return true;

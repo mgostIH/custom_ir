@@ -9,7 +9,7 @@ use crate::{
     stride::IndexedAccess,
     value::{AbsVal, ValueAnalysis},
 };
-use arch_common::Abi;
+use arch_common::{Abi, PointerDisplacement};
 use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
@@ -209,6 +209,7 @@ struct Extract<'a> {
     function: Address,
     provenance: Option<&'a Provenance>,
     pointer_width: Width,
+    pointer_displacement: PointerDisplacement,
     mem: Vec<(Site, Node, Field, Node)>,
     constant_accesses: Vec<(Site, ConstantAccess)>,
 }
@@ -311,18 +312,81 @@ impl Extract<'_> {
         Some(bits)
     }
 
+    fn constant_displacement(&self, i: &Inst, sub: bool) -> Option<(usize, i64)> {
+        let lhs = self.constant(&i.args[0]).and_then(signed_constant);
+        let rhs = self.constant(&i.args[1]).and_then(signed_constant);
+        match (lhs, rhs) {
+            (None, Some(k)) => Some((0, if sub { k.wrapping_neg() } else { k })),
+            (Some(k), None) if !sub => Some((1, k)),
+            _ => None,
+        }
+    }
+
+    fn known_noncanonical(&self, node: Node, word: Width, exact: Option<u64>) -> bool {
+        let width = self.widths[&node];
+        if width != self.pointer_width {
+            return false;
+        }
+        let fact = exact
+            .map(|bits| AbsVal::constant(width, bits))
+            .or_else(|| self.facts.get(&node).copied());
+        fact.is_some_and(|fact| !fact.may_be_sign_extended(word))
+    }
+
+    fn word_projection(&mut self, operand: &Operand, input: Node, result: Node) {
+        let PointerDisplacement::SignExtended(word) = self.pointer_displacement else {
+            return;
+        };
+        if self.widths[&input] != word || self.widths[&result] != self.pointer_width {
+            return;
+        }
+        let (base, delta) = self
+            .defining_inst(operand)
+            .and_then(|i| {
+                let Op::Binary(op @ (Binary::Add | Binary::Sub)) = i.op else {
+                    return None;
+                };
+                let (base, delta) = self.constant_displacement(i, op == Binary::Sub)?;
+                Some((&i.args[base], delta))
+            })
+            .unwrap_or((operand, 0));
+        let Operand::Value(id) = base else { return };
+        let narrow = self.ids[id];
+        let wide = self
+            .defining_inst(base)
+            .filter(|i| matches!(i.op, Op::Trunc(_) | Op::Extract { lo: 0, .. }))
+            .and_then(|i| match &i.args[0] {
+                Operand::Value(id) => {
+                    let candidate = self.ids[id];
+                    (self.widths[&candidate] == self.pointer_width
+                        && !self.known_noncanonical(
+                            candidate,
+                            word,
+                            self.constant(&i.args[0]).map(Bits::low_u64),
+                        ))
+                    .then_some(candidate)
+                }
+                Operand::Imm(_) => None,
+            });
+        let shift = 64 - word.bits();
+        self.g.affine(Affine {
+            base: wide.unwrap_or(narrow),
+            result,
+            delta: (delta << shift) >> shift,
+            width: word,
+            kind: AffineKind::AbiWord,
+        });
+    }
+
     fn arithmetic(&mut self, i: &Inst, x: Node, y: Node, result: Node, sub: bool) {
         let width = i.results[0].width;
         if width.bits() > 64 {
             return;
         }
-        let lhs = self.constant(&i.args[0]).and_then(signed_constant);
-        let rhs = self.constant(&i.args[1]).and_then(signed_constant);
-        let (base, delta) = match (lhs, rhs) {
-            (None, Some(k)) => (x, if sub { k.wrapping_neg() } else { k }),
-            (Some(k), None) if !sub => (y, k),
-            _ => return,
+        let Some((base, delta)) = self.constant_displacement(i, sub) else {
+            return;
         };
+        let base = if base == 0 { x } else { y };
         self.g.affine(Affine {
             base,
             result,
@@ -515,6 +579,9 @@ impl Extract<'_> {
                 self.require(x, tag, Weak, origins());
                 self.produce(n, tag, Weak, origins());
                 self.g.extensions.insert((x, n, tag));
+                if matches!(i.op, Op::SExt(_)) {
+                    self.word_projection(&i.args[0], x, n);
+                }
             }
             Op::Trunc(_) | Op::Extract { .. } => {
                 self.numeric(result, &[a.expect("slice input")], origins());
@@ -618,6 +685,7 @@ pub(crate) fn extract(
         function: key,
         provenance,
         pointer_width: abi.pointer_width,
+        pointer_displacement: abi.pointer_displacement,
         mem: vec![],
         constant_accesses: vec![],
     };
@@ -810,25 +878,32 @@ pub(crate) fn extract(
                 unreachable!("strided memory instruction")
             };
             let base = x.arg(&a.base);
-            x.require(base, Tag::Pointer, Strong, &origins);
             let constant_base = ranges
                 .operand(block, &a.base)
                 .and_then(AbsVal::unsigned)
                 .and_then(|(lo, hi)| (lo == hi).then_some(lo));
+            if !matches!(
+                a.arithmetic,
+                crate::stride::AddressArithmetic::SignExtended { word, .. }
+                    if x.known_noncanonical(base, word, constant_base)
+            ) {
+                x.require(base, Tag::Pointer, Strong, &origins);
+            }
+            let constant_base =
+                constant_base.map(|base| a.arithmetic.canonical_base(base, x.pointer_width));
+            let offset = a.arithmetic.object_offset(a.offset).expect("checked logical offset");
             strided.insert(
                 site,
                 StridedAccess {
                     base,
                     constant_base,
                     offset: a.offset,
+                    arithmetic: a.arithmetic,
                     stride: a.stride,
                     index: a.index,
                     index_kind: a.index_kind,
                     count_bound: a.count_bound,
-                    field: Field {
-                        offset: a.offset,
-                        ..field
-                    },
+                    field: Field { offset, ..field },
                     payload: val,
                 },
             );
