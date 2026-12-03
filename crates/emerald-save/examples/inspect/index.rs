@@ -16,13 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn identity(target: Target) -> (&'static str, &'static str) {
-    match target {
-        Target::Gba => ("gba", "aapcs"),
-        Target::X86 => ("x86", "sysv"),
-    }
-}
-
 pub(super) fn project_contract(
     project: &Project,
     fallback: FrameContract,
@@ -61,7 +54,7 @@ pub(super) fn build(
         start,
     } = input;
     let sha1 = image.digest.ok_or("index requires an image digest")?;
-    let (isa, abi_name) = identity(target);
+    let (isa, abi_name) = target.identity();
     let project = options.project.as_ref();
     let mut frame = FrameContract::AbiPrivateLocals;
     let clipped;

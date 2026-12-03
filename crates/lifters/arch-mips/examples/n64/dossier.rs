@@ -41,7 +41,8 @@ pub(super) fn input<'a>(
 ) -> Input<'a> {
     Input {
         module: "n64",
-        abi_name: "vr4300_o32",
+        isa: "mips",
+        abi_name: "o32",
         abi: &O32,
         image,
         discovery,

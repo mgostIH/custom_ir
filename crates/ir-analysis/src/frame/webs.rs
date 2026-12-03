@@ -10,7 +10,9 @@ use ir_core::{
 
 use super::{Slot, SlotLifetime};
 
-/// One connected set of accesses to a non-escaping stack slot.
+/// One connected set of byte accesses to a non-escaping stack slot.
+/// A read in either byte order consumes the same stored bytes, but does not
+/// necessarily represent the same scalar value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScopedSlot {
     pub offset: i64,

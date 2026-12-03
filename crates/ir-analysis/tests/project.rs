@@ -91,7 +91,7 @@ fn project_edges_keep_the_fallback_and_annotations_only_label_evidence() -> Resu
     let frame = FrameContract::AbiPrivateLocals;
     let analysis = analyze_with_readonly(&discovery.functions, &AAPCS, 100_000, &discovery.provenance, frame, &readonly)?;
     let input = Input {
-        module: "offline project", abi_name: "aapcs", abi: &AAPCS,
+        module: "offline project", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
         image: Image { origin: "offline cartridge", digest: Some(&project.manifest.sha1), mappings: &[], readonly: &readonly },
         discovery: &discovery, view: IrView::Canonical, functions: &discovery.functions, provenance: &discovery.provenance,
         analysis: &analysis, memory: MemoryContract::Normal, frame, limits,

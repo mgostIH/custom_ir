@@ -117,7 +117,43 @@ fn guarded_table_residual_and_forwarding_preserve_generic_effects() -> Result<()
     assert!(getter.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectLimit));
     let entries = [SELECTED, REFINED, REJECTED, UNKNOWN].into_iter()
         .map(|addr| (addr, format!("entry_{:x}", addr.pc))).collect();
-    let (index, profile) = whole::build(&entries, &AAPCS, &readonly, Limits::default(), |addr| root(addr, &readonly))?;
+    let run = |cache| {
+        let options = whole::BuildOptions { cache, ..Default::default() };
+        let mut callbacks = BTreeMap::<Address, usize>::new();
+        let (index, profile) = whole::build_with_options(&entries, &AAPCS, &readonly, Limits::default(), options, |addr| {
+            *callbacks.entry(addr).or_default() += 1;
+            root(addr, &readonly)
+        })?;
+        assert_eq!(callbacks.len(), index.len());
+        let cached = &profile.canonical_cache;
+        let reloads = index.len() - cached.memory_hits - cached.spool_hits;
+        assert_eq!(cached.reloads, reloads);
+        assert!(callbacks.values().all(|&loads| loads == if reloads == 0 { 1 } else { 2 }));
+        assert_eq!(cached.planner_read_errors, 0);
+        assert!(profile.specialization_plan_exact_us <= profile.abstract_analysis_us);
+        Ok::<_, String>((index, profile))
+    };
+    let (index, profile) = run(whole::CacheLimits::default())?;
+    assert_eq!(profile.canonical_cache.reloads, 0);
+    assert_eq!(profile.canonical_cache.planner_memory_hits, 3);
+    assert_eq!(profile.canonical_cache.planner_spool_hits, 0);
+    assert_eq!(profile.specialization_plan_exact_functions, 3);
+    assert_eq!(profile.specialization_plan_exact_lanes, 3);
+    assert_eq!(profile.specialization_plan_uncached_functions, 0);
+    for (limits, spool, uncached) in [
+        (whole::CacheLimits { memory_bytes: 0, spool_bytes: 32_768 }, 3, 0),
+        (whole::CacheLimits::DISABLED, 0, 3),
+        (whole::CacheLimits { memory_bytes: 1, spool_bytes: 1 }, 0, 3),
+    ] {
+        let (compared, other) = run(limits)?;
+        assert_eq!(compared, index);
+        assert_eq!(other.canonical_cache.planner_memory_hits, 0);
+        assert_eq!(other.canonical_cache.planner_spool_hits, spool);
+        assert_eq!(other.specialization_plan_uncached_functions, uncached);
+        assert_eq!(other.specialization_built, profile.specialization_built);
+        assert_eq!(other.specialization_used, profile.specialization_used);
+        assert_eq!(other.specialization_fallback, profile.specialization_fallback);
+    }
     let get = |addr| index.iter().find(|f| f.entry == crate::index::Pc::from(addr)).expect("summary");
     assert_eq!(profile.failed_functions, 0);
     assert_eq!(profile.specialization_built, 3); // two admitted getter arms and one wrapper
@@ -261,6 +297,59 @@ done:
     assert_eq!(Key::at(&ranges, BlockId(1), SELECTOR), None);
     assert_eq!(Key::at(&ranges, BlockId(1), RegId(4)), Some(Key(RegId(4), Width::B32, 3)));
     assert_eq!(Key::at(&ranges, BlockId(2), SELECTOR), Some(Key(SELECTOR, Width::B32, 2)));
+    Ok(())
+}
+
+#[test]
+fn exact_planning_queries_only_live_interested_lanes() -> Result<(), String> {
+    let getter = parse(DISPATCH)?;
+    let leaf = parse("fn @leaf() -> () { entry: ret }")?;
+    let caller = parse("fn @mixed() -> () {
+entry:
+    write_reg[1, bv32] 6:bv32
+    call 0:bv32, 8192:bv32, irrelevant
+irrelevant:
+    write_reg[0, bv32] 8:bv32
+    call 0:bv32, 4096:bv32, host_clobber
+host_clobber:
+    write_reg[1, bv32] 9:bv32
+    barrier[fence]
+    %fresh: bv32 = read_reg[1, bv32]
+    call 0:bv32, 4096:bv32, matched
+matched:
+    write_reg[0, bv32] 8:bv32
+    write_reg[1, bv32] 1:bv32
+    %known: bv32 = read_reg[1, bv32]
+    write_reg[1, bv32] %known
+    call 0:bv32, 4096:bv32, done
+done:
+    ret
+}")?;
+    let mut catalog = [&getter, &leaf, &caller].map(|f| Catalog::inspect(f, &AAPCS));
+    let addresses = BTreeMap::from([(GETTER, 0), (WRAPPER, 1), (SELECTED, 2)]);
+    let selector = lane(&AAPCS, SELECTOR);
+    assert_eq!(catalog[2].calls[3].forwarded[1], selector);
+    let mut analyzed = Vec::new();
+    let demands = plan(&mut catalog, &addresses, &[vec![0], vec![1], vec![2]], &[0, 1, 2], &AAPCS,
+        |i, item, masks, lanes| {
+            analyzed.push(i);
+            assert_eq!(masks, [0, 0, 0, selector]);
+            assert_eq!(lanes, 1);
+            item.resolve(&caller, RegisterContext { abi: &AAPCS, image: None }, masks);
+        });
+    assert_eq!(analyzed, [2]);
+    assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key(SELECTOR, Width::B32, 1)]);
+    assert!(!demands[1].candidate());
+    assert_eq!(catalog[2].calls[3].forwarded[1], 0);
+
+    let mut uncached = [&getter, &leaf, &caller].map(|f| Catalog::inspect(f, &AAPCS));
+    assert_eq!(uncached[2].capture_uncached(&caller, RegisterContext { abi: &AAPCS, image: None }), 4);
+    let fallback = plan(&mut uncached, &addresses, &[vec![0], vec![1], vec![2]], &[0, 1, 2], &AAPCS,
+        |_, _, _, _| panic!("uncached caller should already have its exact seeds"));
+    for (lazy, eager) in demands.iter().zip(fallback) {
+        assert_eq!(lazy.interested, eager.interested);
+        assert_eq!(lazy.counts, eager.counts);
+    }
     Ok(())
 }
 

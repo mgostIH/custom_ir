@@ -229,6 +229,44 @@ fn signed_constant(b: &Bits) -> Option<i64> {
     let w = b.width().bits();
     (w <= 64).then(|| ((b.low_u64() << (64 - w)) as i64) >> (64 - w))
 }
+#[derive(Clone, Copy)]
+struct Sources<'a> {
+    function: Address,
+    provenance: Option<&'a Provenance>,
+    canonical_blocks: Option<&'a [BlockId]>,
+}
+
+impl Sources<'_> {
+    fn at(self, site: Site) -> Witnesses {
+        let canonical = self.canonical_blocks.map_or(site, |blocks| match site {
+            Site::Term(block) => Site::Term(blocks[block.0 as usize]),
+            Site::Inst(block, idx) => Site::Inst(blocks[block.0 as usize], idx),
+        });
+        Witnesses::at_origin(self.function, site, canonical, self.provenance)
+    }
+}
+
+fn stack_order(f: &Function, site: Site) -> Endian {
+    let Site::Inst(block, index) = site else {
+        unreachable!("stack accesses are instructions");
+    };
+    match f.blocks[block.0 as usize].insts[index].op {
+        Op::ReadMem(access) | Op::WriteMem(access) => {
+            // A single byte has no byte order.
+            if access.width == Width::B8 {
+                Endian::Little
+            } else {
+                access.endian
+            }
+        }
+        Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+        | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+        | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..)
+        | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) =>
+            unreachable!("stack accesses are ordinary memory operations"),
+    }
+}
+
 struct Extract<'a> {
     g: Graph,
     ids: BTreeMap<ValueId, Node>,
@@ -237,9 +275,7 @@ struct Extract<'a> {
     register_widths: BTreeMap<RegId, Width>,
     widths: BTreeMap<Node, Width>,
     facts: BTreeMap<Node, AbsVal>,
-    function: Address,
-    provenance: Option<&'a Provenance>,
-    canonical_blocks: Option<&'a [BlockId]>,
+    sources: Sources<'a>,
     pointer_width: Width,
     pointer_displacement: PointerDisplacement,
     mem: Vec<(Site, Node, Field, Node)>,
@@ -276,14 +312,6 @@ impl Extract<'_> {
         if let Some(fact) = ranges.operand(block, &Operand::Value(id)) {
             self.record_fact(self.ids[&id], fact);
         }
-    }
-
-    fn origins(&self, site: Site) -> Witnesses {
-        let canonical = self.canonical_blocks.map_or(site, |blocks| match site {
-            Site::Term(block) => Site::Term(blocks[block.0 as usize]),
-            Site::Inst(block, idx) => Site::Inst(blocks[block.0 as usize], idx),
-        });
-        Witnesses::at_origin(self.function, site, canonical, self.provenance)
     }
 
     fn require(&mut self, node: Node, tag: Tag, strength: Strength, origins: &Witnesses) {
@@ -504,8 +532,8 @@ impl Extract<'_> {
 
     fn ordinary(&mut self, i: &Inst, site: Site) {
         let witnesses = std::cell::OnceCell::new();
-        let (function, provenance) = (self.function, self.provenance);
-        let origins = || witnesses.get_or_init(|| Witnesses::at(function, site, provenance));
+        let sources = self.sources;
+        let origins = || witnesses.get_or_init(|| sources.at(site));
         let mut args = i.args.iter().map(|x| self.arg(x));
         let a = args.next();
         let b = args.next();
@@ -723,9 +751,7 @@ pub(crate) fn extract(
         register_widths: BTreeMap::new(),
         widths: BTreeMap::new(),
         facts: BTreeMap::new(),
-        function: key,
-        provenance,
-        canonical_blocks,
+        sources: Sources { function: key, provenance, canonical_blocks },
         pointer_width: abi.pointer_width,
         pointer_displacement: abi.pointer_displacement,
         mem: vec![],
@@ -806,13 +832,13 @@ pub(crate) fn extract(
                 x.g.flow(val, result);
                 x.g.flow(result, val);
                 if r == abi.stack_pointer {
-                    let origins = x.origins(site);
+                    let origins = x.sources.at(site);
                     x.produce(result, Tag::Pointer, Weak, &origins);
                 }
             } else if let Op::WriteReg(r, _) = i.op {
                 let val = x.arg(&i.args[0]);
                 if r == abi.stack_pointer {
-                    let origins = x.origins(site);
+                    let origins = x.sources.at(site);
                     x.require(val, Tag::Pointer, Weak, &origins);
                 }
                 regs.insert(r, val);
@@ -866,7 +892,7 @@ pub(crate) fn extract(
             }
             Term::BranchIf { cond, .. } => {
                 let v = x.arg(cond);
-                let origins = x.origins(Site::Term(block));
+                let origins = x.sources.at(Site::Term(block));
                 x.require(v, Tag::Boolean, Strong, &origins);
             }
             Term::IndirectJump { .. } | Term::Jump(_) | Term::TrapExit(_) => {}
@@ -892,7 +918,7 @@ pub(crate) fn extract(
         }
     }
     enum Content {
-        Web(Node),
+        Web(Option<Node>),
         Stack(i64),
     }
     let mut slots = BTreeMap::new();
@@ -901,16 +927,22 @@ pub(crate) fn extract(
         .iter()
         .map(|web| {
             let n = x.typed(web.width);
-            slots.extend(
-                web.reads
-                    .iter()
-                    .chain(&web.writes)
-                    .map(|&s| (s, Content::Web(n))),
-            );
+            // The web connects byte definitions, not necessarily equal scalar values.
+            // A single scalar representation can summarize homogeneous definitions;
+            // reads in another order use the bytes without inheriting that scalar.
+            let definitions = if web.writes.is_empty() { &web.reads } else { &web.writes };
+            let mut orders = definitions.iter().map(|&s| stack_order(f, s));
+            let order = orders.next().filter(|&order| orders.all(|other| other == order));
+            let stored = order.map(|_| n);
+            slots.extend(web.writes.iter().map(|&s| (s, Content::Web(stored))));
+            slots.extend(web.reads.iter().map(|&s| {
+                let loaded = stored.filter(|_| order == Some(stack_order(f, s)));
+                (s, Content::Web(loaded))
+            }));
             n
         })
         .collect();
-    let mut stack = None;
+    let mut stack = [None; 2];
     for (&(offset, _), slot) in frame
         .slots
         .iter()
@@ -923,7 +955,7 @@ pub(crate) fn extract(
     let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.access.site, a)).collect();
     let mut strided = BTreeMap::new();
     for (site, addr, mut field, val) in std::mem::take(&mut x.mem) {
-        let origins = x.origins(site);
+        let origins = x.sources.at(site);
         if let Some(observation) = indexed.get(&site) {
             let a = &observation.access;
             let base = x.arg(&a.base);
@@ -958,15 +990,20 @@ pub(crate) fn extract(
         match slots.get(&site) {
             Some(Content::Web(web)) => {
                 x.require(addr, Tag::Pointer, Strong, &origins);
-                match field.access {
-                    AccessKind::Load => x.g.flow(*web, val),
-                    AccessKind::Store => x.g.flow(val, *web),
+                if let Some(web) = web {
+                    match field.access {
+                        AccessKind::Load => x.g.flow(*web, val),
+                        AccessKind::Store => x.g.flow(val, *web),
+                    }
                 }
             }
             Some(Content::Stack(off)) => {
                 x.require(addr, Tag::Pointer, Strong, &origins);
                 field.offset = *off;
-                let base = *stack.get_or_insert_with(|| x.typed(abi.pointer_width));
+                // A shared field base would let closure synthesize a store-to-load
+                // copy even across different byte orders. Keep the two views disjoint.
+                let order = usize::from(stack_order(f, site) == Endian::Big);
+                let base = *stack[order].get_or_insert_with(|| x.typed(abi.pointer_width));
                 x.field(base, field, val, &origins);
             }
             None => x.field(addr, field, val, &origins),
@@ -982,5 +1019,69 @@ pub(crate) fn extract(
         calls,
         strided,
         constant_accesses: x.constant_accesses,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arch_gba::{AAPCS, ARM};
+    use ir_core::{provenance::SourceInst, text::parse};
+
+    #[test]
+    fn ordinary_witnesses_on_a_guarded_slice_keep_canonical_sites() -> Result<(), String> {
+        let f = parse(
+            "fn @guarded(%x: bv32) -> (bv1, bv1) {
+            entry:
+                br_if 0:bv1, discarded, kept
+            discarded:
+                %dead: bv1 = slt %x, 0:bv32
+                ret %dead, 0:bv1
+            kept:
+                %signed: bv1 = slt %x, 0:bv32
+                %unsigned: bv1 = ult %x, 0:bv32
+                ret %signed, %unsigned
+            }",
+        )?;
+        let key = Address { context: ARM, pc: 0x1000 };
+        let signed_site = Site::Inst(BlockId(2), 0);
+        let source = Address { pc: 0x1008, ..key };
+        let provenance = Provenance::from([
+            (Site::Inst(BlockId(1), 0), vec![SourceInst {
+                address: Address { pc: 0x1004, ..key },
+                bytes: Box::new([0; 4]),
+            }].into()),
+            (signed_site, vec![SourceInst { address: source, bytes: Box::new([0; 4]) }].into()),
+        ]);
+        let sliced = crate::specialization::slice(&f, &crate::value::analyze_verified(&f)?, &provenance)
+            .expect("reachable guarded slice");
+        assert_eq!(sliced.canonical_blocks, [BlockId(0), BlockId(2)]);
+
+        let local = extract(
+            key,
+            &sliced.function,
+            &AAPCS,
+            &BTreeMap::from([(key, Interface::default())]),
+            &Frame::default(),
+            ExtractContext {
+                indexed: Vec::new(),
+                ranges: &crate::value::analyze_verified(&sliced.function)?,
+                immutable_literals: &BTreeMap::new(),
+                stateful: None,
+                canonical_blocks: Some(&sliced.canonical_blocks),
+            },
+            Some(&sliced.provenance),
+        );
+        for (tag, site, address) in [
+            (Tag::Signed, signed_site, Some(source)),
+            (Tag::Unsigned, Site::Inst(BlockId(2), 1), None),
+        ] {
+            let origins = &local.graph.tag_origins[&(
+                local.signature.params[0],
+                Claim { direction: Requires, strength: Strong, tag },
+            )];
+            assert!(origins.iter().copied().eq([Origin { function: key, site, address }]));
+        }
+        Ok(())
     }
 }

@@ -673,7 +673,6 @@ mod tests {
         assert!(err.is_empty());
         assert_eq!(brief, cli(&args)?.0);
         assert!(brief.starts_with("Offline VR4300 O32 fixture"));
-        assert!(brief.contains("vr4300_o32"));
         assert!(brief.contains("read_reg[$sp"));
         assert!(brief.contains("$ra"));
         assert!(brief.contains("@0xffffffff80001014")); // Actual JAL.

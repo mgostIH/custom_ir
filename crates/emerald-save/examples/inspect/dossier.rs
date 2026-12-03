@@ -125,7 +125,8 @@ mod tests {
         let mut output = Vec::new();
         write(&mut output, Input {
             module: "offline \"MMIO\"\nfixture",
-            abi_name: target.abi_name(),
+            isa: target.identity().0,
+            abi_name: target.identity().1,
             abi,
             image: Image {
                 origin: target.fixture_origin(),

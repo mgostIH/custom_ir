@@ -104,6 +104,8 @@ pub struct Supplements<'a> {
 /// The immutable literals in `analysis` must use the same readonly ranges as `image`.
 pub struct Input<'a> {
     pub module: &'a str,
+    /// Stable target identifiers shared with project manifests and index headers.
+    pub isa: &'a str,
     pub abi_name: &'a str,
     pub abi: &'a Abi<'a>,
     pub image: Image<'a>,
@@ -242,6 +244,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "kind": "header",
         "format": FORMAT,
         "module": input.module,
+        "isa": input.isa,
         "analyzed_ir": analyzed_ir(input),
         "base_ir": input.view.name(),
         "l3_auxiliary_inputs": input.supplements.summary.map(|log|json!({

@@ -1,5 +1,8 @@
 use arch_gba::{AAPCS, ARM};
-use ir_analysis::{AccessKind, Analysis, Field, Tag, analyze, frame::SlotLifetime};
+use ir_analysis::{
+    AccessKind, Analysis, Field, Tag, analyze, frame::SlotLifetime,
+    slice::{MemoryPolicy, Seed, SliceGraph},
+};
 use ir_core::{
     ast::{BlockId, Width},
     provenance::{Address, Site},
@@ -357,5 +360,59 @@ fn a_partially_overlapping_store_prevents_scoping() -> Result<(), String> {
     assert!(has_field(&analysis, -8, Width::B32, AccessKind::Store));
     assert!(has_field(&analysis, -6, Width::B16, AccessKind::Load));
     assert!(has_field(&analysis, -6, Width::B16, AccessKind::Store));
+    Ok(())
+}
+
+#[test]
+fn stack_byte_dependencies_do_not_copy_types_across_endian_reinterpretation() -> Result<(), String> {
+    let field = Field { offset: 4, width: Width::B8, access: AccessKind::Load };
+    for (store_order, reverse_order) in [("le", "be"), ("be", "le")] {
+        for load_order in [store_order, reverse_order] {
+            for escaping in [false, true] {
+                let expose = if escaping { "write_reg[0, bv32] %slot" } else { "" };
+                let f = parse(&format!(
+                    "fn @reinterpret(%dead: bv32, %value: bv32) -> (bv1, bv8) {{
+                    entry:
+                        %sp: bv32 = read_reg[13, bv32]
+                        %slot: bv32 = sub %sp, 16:bv32
+                        write_mem[bv32, {store_order}, align=4] %slot, %dead
+                        write_mem[bv32, {store_order}, align=4] %slot, %value
+                        %same: bv32 = read_mem[bv32, {store_order}, align=4] %slot
+                        %negative: bv1 = slt %same, 0:bv32
+                        %address: bv32 = read_mem[bv32, {load_order}, align=4] %slot
+                        %field: bv32 = add %address, 4:bv32
+                        %byte: bv8 = read_mem[bv8, le, align=1] %field
+                        {expose}
+                        ret %negative, %byte
+                    }}"
+                ))?;
+                let fs = BTreeMap::from([(FUNCTION, f)]);
+                let f = &fs[&FUNCTION];
+                let analysis = analyze(&fs, &AAPCS)?;
+                let params = &analysis.signatures[&FUNCTION].params;
+                let stored = &analysis.types[params[1].0];
+                let copies_value = store_order == load_order;
+                assert!(stored.tags.contains(&Tag::Signed), "{store_order}/{load_order}, escaping={escaping}");
+                assert_eq!(
+                    (stored.tags.contains(&Tag::Pointer), stored.field(&field).is_some()),
+                    (copies_value, copies_value),
+                    "{store_order}/{load_order}, escaping={escaping}",
+                );
+                let frame = &analysis.frames[&FUNCTION];
+                assert_eq!(
+                    frame.slots[&(-16, Width::B32)].lifetime,
+                    if escaping { SlotLifetime::Escaping } else { SlotLifetime::NonEscaping },
+                );
+                if !escaping {
+                    let graph = SliceGraph::with_policy(f, MemoryPolicy::PlainRam { frame: Some(frame) })?;
+                    let load = graph.backward(Seed::Site(inst(0, 6)))?;
+                    assert_eq!(load.params, BTreeSet::from([f.params[1].id]));
+                    assert!(load.sites.contains(&inst(0, 3)));
+                    assert!(!load.sites.contains(&inst(0, 2)));
+                    assert!(!load.entry_memory);
+                }
+            }
+        }
+    }
     Ok(())
 }

@@ -18,12 +18,40 @@ fn source(offset: u64) -> SourceInst {
 
 fn input<'a>(discovery: &'a Discovery, analysis: &'a Analysis) -> Input<'a> {
     Input {
-        module: "fixture", abi_name: "AAPCS", abi: &AAPCS,
+        module: "fixture", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
         image: Image { origin: "offline", digest: None, mappings: &[], readonly: &[] },
         discovery, view: IrView::Canonical, functions: &discovery.functions,
         provenance: &discovery.provenance, analysis, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, limits: Limits::default(), supplements: Supplements::default(),
     }
+}
+
+#[test]
+fn rendering_rechecks_index_identity_after_binding() -> TestResult {
+    use crate::index::{Header, Index};
+    let sha1 = "1234567890abcdef1234567890abcdef12345678";
+    let source = Index {
+        header: Header {
+            isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.into(), view: "canonical".into(),
+            ..Header::default()
+        },
+        ..Index::default()
+    };
+    let mut bytes = Vec::new();
+    source.write(&mut bytes)?;
+    let index = CalleeIndex::read(bytes.as_slice(), sha1, "gba", "aapcs")?;
+    let discovery = Discovery::default();
+    let analysis = crate::analyze(&discovery.functions, &AAPCS)?;
+    let mut live = input(&discovery, &analysis);
+    live.image.digest = Some(sha1);
+    live.supplements.index = Some(&index);
+    indexed::validate(&live)?;
+    live.abi_name = "o32";
+    assert!(indexed::validate(&live).expect_err("wrong ABI").to_string().contains("ABI mismatch"));
+    live.abi_name = "aapcs";
+    live.isa = "mips";
+    assert!(indexed::validate(&live).expect_err("wrong ISA").to_string().contains("ISA mismatch"));
+    Ok(())
 }
 
 #[test]

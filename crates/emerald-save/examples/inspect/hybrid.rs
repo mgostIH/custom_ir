@@ -645,7 +645,8 @@ pub(super) fn run(
     };
     emit(out, if options.assume_aligned_loads { &exact_options } else { options }, Target::Gba, &roots, Input {
         module: "Emerald hardware",
-        abi_name: Target::Gba.abi_name(),
+        isa: Target::Gba.identity().0,
+        abi_name: Target::Gba.identity().1,
         abi: &AAPCS,
         image,
         discovery: &discovered,
@@ -815,7 +816,7 @@ mod tests {
         let generate = || -> Result<Vec<u8>, String> {
             let mut out = Vec::new();
             dossier::write(&mut out, Input {
-                module: "replayed Thumb", abi_name: Target::Gba.abi_name(), abi: &AAPCS,
+                module: "replayed Thumb", isa: Target::Gba.identity().0, abi_name: Target::Gba.identity().1, abi: &AAPCS,
                 image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[] },
                 discovery: &discovery, view: IrView::FactGuided, functions: &functions, provenance: &provenance,
                 analysis: &analysis, memory: ir_passes::MemoryContract::Normal, frame, limits,

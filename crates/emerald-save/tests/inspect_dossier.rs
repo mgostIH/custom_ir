@@ -129,7 +129,6 @@ fn embedded_fixture_uses_selected_output_contract_and_focus() -> Result<(), Stri
     assert!(run(&["--fixture", "thumb", "--slice", "site:b999:0"]).expect_err("absent site").contains("does not exist"));
 
     let brief = String::from_utf8(run(&["--fixture", "x86", "--format", "brief", "--max-functions", "1", "--slice", "reg:rax"])?).map_err(|e| e.to_string())?;
-    assert!(brief.contains("SysV AMD64"));
     assert!(brief.contains("rsp"));
     assert!(brief.contains("Focused may-dependence"));
     assert!(brief.contains("inspect_fixture"));

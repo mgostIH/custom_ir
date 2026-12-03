@@ -327,6 +327,9 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
             },
         )?;
         assert_eq!((profile.analyzed_functions, profile.failed_functions), (successful, 1));
+        assert_eq!(profile.specialization_plan_exact_functions, profile.specialization_plan_uncached_functions);
+        assert_eq!(profile.canonical_cache.planner_memory_hits, 0);
+        assert_eq!(profile.canonical_cache.planner_spool_hits, 0);
         assert_eq!(callbacks.len(), successful + 1);
         assert_eq!(callbacks[&at(FAILED)], 1);
         assert_eq!(summary(&functions, FAILED).failure.as_deref(), Some("discovery: unavailable immutable root"));

@@ -9,7 +9,7 @@ use crate::{
 use arch_common::Abi;
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, time::Duration};
 
 const MAX_KEYS: usize = 24;
 const MAX_CANDIDATES: usize = 4 * MAX_KEYS;
@@ -82,40 +82,109 @@ fn lane(abi: &Abi<'_>, reg: RegId) -> Mask {
     abi.args.iter().take(Mask::BITS as usize).position(|&r| r == reg).map_or(0, |i| 1 << i)
 }
 
+fn lanes(mut mask: Mask) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 { return None; }
+        let bit = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(bit)
+    })
+}
+
+fn clobbers_registers(op: &Op) -> bool {
+    ir_core::MemoryContract::Normal.register_effect(op) == ir_core::memory::RegisterEffect::Clobber
+}
+
 struct Call {
+    block: BlockId,
     target: Address,
-    constants: Vec<Key>,
+    possible_constants: Mask,
     forwarded: [Mask; Mask::BITS as usize],
+}
+
+#[derive(Default)]
+struct RegisterFlow {
+    carried: Mask,
+    reads: Mask,
+    writes: Mask,
+    incoming: Mask,
+    seen: bool,
+    queued: bool,
+}
+
+// Overapproximate which registers could be bound at a direct site, not their
+// values. A fresh read can only produce Top; keep its alias for a subsequent
+// block, where a branch test might refine it. Writes can bind values even
+// after a call or host register clobber.
+fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) {
+    if calls.is_empty() { return; }
+    let preserved = abi.callee_saved.iter()
+        .filter(|&&reg| reg != abi.stack_pointer).fold(0, |mask, &reg| mask | lane(abi, reg));
+    let mut flows: Vec<_> = f.blocks.iter().map(|block| {
+        let mut flow = RegisterFlow { carried: Mask::MAX, ..RegisterFlow::default() };
+        for inst in &block.insts {
+            match inst.op {
+                Op::ReadReg(reg, _) => flow.reads |= lane(abi, reg),
+                Op::WriteReg(reg, _) => flow.writes |= lane(abi, reg),
+                _ if clobbers_registers(&inst.op) => {
+                    flow.carried = 0;
+                    flow.reads = 0;
+                    flow.writes = 0;
+                }
+                Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+                | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_)
+                | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+            }
+        }
+        flow
+    }).collect();
+    let mut queue = VecDeque::from([0]);
+    flows[0].seen = true;
+    flows[0].queued = true;
+    // At most one initial visit plus one enqueue per newly incoming lane.
+    while let Some(i) = queue.pop_front() {
+        let flow = &mut flows[i];
+        flow.queued = false;
+        let mut outgoing = (flow.incoming & flow.carried) | flow.writes | flow.reads;
+        if matches!(f.blocks[i].term, Term::Call { .. }) { outgoing &= preserved; }
+        for edge in f.blocks[i].term.edges() {
+            let next = &mut flows[edge.block.0 as usize];
+            let changed = !next.seen || outgoing & !next.incoming != 0;
+            next.incoming |= outgoing;
+            next.seen = true;
+            if changed && !next.queued {
+                next.queued = true;
+                queue.push_back(edge.block.0 as usize);
+            }
+        }
+    }
+    for call in calls {
+        let flow = &flows[call.block.0 as usize];
+        if flow.seen {
+            call.possible_constants = (flow.incoming & flow.carried) | flow.writes;
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Catalog {
     branches: Mask,
-    eligible: bool,
     calls: Vec<Call>,
+    seeds: Vec<(usize, Key)>,
+    captured: bool,
 }
 
 impl Catalog {
-    pub(crate) fn inspect(f: &Function, context: RegisterContext<'_, '_>) -> Self {
+    pub(crate) fn inspect(f: &Function, abi: &Abi<'_>) -> Self {
         let mut out = Self::default();
-        if f.blocks.len() > MAX_BLOCKS
+        if abi.args.is_empty() || f.blocks.len() > MAX_BLOCKS
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_OPS
+            || !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. }) || destination(&b.term).is_some())
+            || verify(f).is_err()
         {
             return out;
         }
-        let mut sites: Vec<_> = f.blocks.iter().enumerate()
-            .filter_map(|(i, b)| Some((i, destination(&b.term)?))).collect();
-        if sites.is_empty() && !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. })) {
-            return out;
-        }
-        if verify(f).is_err() {
-            return out;
-        }
-        // Canonical IR normally flushes a direct site's dirty versions as final
-        // writes. The full value analysis is needed for SSA expressions, joins,
-        // implicit unmodified registers, and guard-refined versions.
-        let ranges = (!sites.is_empty()).then(|| value::analyze_registers(f, context.image, context.abi, None).ok()).flatten();
-        let abi = context.abi;
         let mut defs = HashMap::<ValueId, Mask>::new();
         let mut regs = HashMap::<RegId, Mask>::new();
         let deps = |defs: &HashMap<ValueId, Mask>, arg: &Operand| match arg {
@@ -155,32 +224,81 @@ impl Catalog {
             }
             if !changed { break; }
         }
-        out.eligible = true;
-        for block in &f.blocks {
+        let arguments = abi.args.iter().take(Mask::BITS as usize).fold(0, |mask, &reg| mask | lane(abi, reg));
+        for (i, block) in f.blocks.iter().enumerate() {
             if let Term::BranchIf { cond, .. } = &block.term {
                 out.branches |= deps(&defs, cond);
             }
-        }
-        out.calls = sites.drain(..).map(|(i, target)| {
-            let mut forwarded = [0; Mask::BITS as usize];
-            let mut constants = Vec::new();
-            for (j, &reg) in abi.args.iter().take(Mask::BITS as usize).enumerate() {
-                if let Some(key) = ranges.as_ref().and_then(|r| Key::at(r, BlockId(i as u32), reg)) {
-                    constants.push(key);
-                } else {
-                    forwarded[j] = f.blocks[i].insts.iter().rev().find_map(|inst| {
-                        if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
-                            Some(deps(&defs, &inst.args[0]))
-                        } else {
-                            (ir_core::MemoryContract::Normal.register_effect(&inst.op)
-                                == ir_core::memory::RegisterEffect::Clobber).then_some(0)
+            if let Some(target) = destination(&block.term) {
+                let mut forwarded = [0; Mask::BITS as usize];
+                let mut remaining = arguments;
+                for inst in block.insts.iter().rev() {
+                    if let Op::WriteReg(reg, _) = inst.op {
+                        let bit = lane(abi, reg);
+                        if remaining & bit != 0 {
+                            forwarded[bit.trailing_zeros() as usize] = deps(&defs, &inst.args[0]);
+                            remaining &= !bit;
                         }
-                    }).unwrap_or_else(|| lane(abi, reg) | regs.get(&reg).copied().unwrap_or_default());
+                    } else if clobbers_registers(&inst.op) {
+                        remaining = 0;
+                    }
+                    if remaining == 0 { break; }
+                }
+                for n in lanes(remaining) {
+                    forwarded[n] = (1 << n) | regs.get(&abi.args[n]).copied().unwrap_or_default();
+                }
+                out.calls.push(Call { block: BlockId(i as u32), target, possible_constants: 0, forwarded });
+            }
+        }
+        mark_possible_constants(f, abi, &mut out.calls);
+        out
+    }
+
+    fn scan<'a>(
+        f: &Function,
+        context: RegisterContext<'_, '_>,
+        sites: impl Iterator<Item = (usize, &'a mut Call, Mask)>,
+        seeds: &mut Vec<(usize, Key)>,
+    ) {
+        let Ok(ranges) = context.analyze(f, None, None) else { return; };
+        for (i, call, mask) in sites {
+            for n in lanes(mask) {
+                if let Some(key) = Key::at(&ranges, call.block, context.abi.args[n]) {
+                    call.forwarded[n] = 0;
+                    seeds.push((i, key));
                 }
             }
-            Call { target, constants, forwarded }
-        }).collect();
-        out
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &[Mask]) {
+        let sites = self.calls.iter_mut().zip(masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
+        Self::scan(f, context, sites, &mut self.seeds);
+    }
+
+    /// There is no body to borrow later when the canonical cache is disabled
+    /// or rejects this artifact. Capture seeds while the verified body is live.
+    pub(crate) fn capture_uncached(&mut self, f: &Function, context: RegisterContext<'_, '_>) -> usize {
+        self.captured = true;
+        let lanes = self.calls.iter().map(|call| call.possible_constants.count_ones() as usize).sum();
+        if lanes != 0 {
+            let sites = self.calls.iter_mut().enumerate().map(|(i, call)| {
+                let mask = call.possible_constants;
+                (i, call, mask)
+            });
+            Self::scan(f, context, sites, &mut self.seeds);
+        }
+        lanes
+    }
+
+    fn interested(&self, target_mask: impl Fn(Address) -> Mask) -> Mask {
+        let mut interested = self.branches;
+        for call in &self.calls {
+            for n in lanes(target_mask(call.target)) {
+                interested |= call.forwarded[n];
+            }
+        }
+        interested
     }
 }
 
@@ -212,46 +330,67 @@ impl Demand {
 }
 
 pub(crate) fn plan(
-    catalog: impl Iterator<Item = Option<Catalog>>,
+    catalog: &mut [Catalog],
     addresses: &BTreeMap<Address, usize>,
     components: &[Vec<usize>],
     component: &[usize],
     abi: &Abi<'_>,
+    mut resolve: impl FnMut(usize, &mut Catalog, &[Mask], usize),
 ) -> Vec<Demand> {
-    let catalog: Vec<_> = catalog.collect();
     let mut demands: Vec<_> = (0..catalog.len()).map(|_| Demand::default()).collect();
-    for (id, &i) in components.iter().enumerate().flat_map(|(id, m)| m.iter().map(move |i| (id, i))) {
-        let Some(item) = &catalog[i] else { continue };
-        if !item.eligible { continue; }
+    let order = || components.iter().enumerate().flat_map(|(id, m)| m.iter().map(move |&i| (id, i)));
+    let target_mask = |demands: &[Demand], id, target| {
+        addresses.get(&target).filter(|&&j| component[j] != id).map_or(0, |&j| demands[j].interested)
+    };
+    for (id, i) in order() {
+        demands[i].interested = catalog[i].interested(|target| target_mask(&demands, id, target));
+    }
+    let mut masks = Vec::new();
+    for (id, i) in order() {
+        let item = &mut catalog[i];
+        if item.calls.is_empty() { continue; }
+        masks.clear();
         let mut interested = item.branches;
+        let mut count = 0;
         for call in &item.calls {
-            let Some(&j) = addresses.get(&call.target) else { continue };
-            if component[j] == id { continue; }
-            for (bit, &from) in call.forwarded.iter().enumerate() {
-                if demands[j].interested & (1 << bit) != 0 { interested |= from; }
+            let requested = target_mask(&demands, id, call.target);
+            let exact = if item.captured { 0 } else { requested & call.possible_constants };
+            masks.push(exact);
+            count += exact.count_ones() as usize;
+            for n in lanes(requested & !exact) { interested |= call.forwarded[n]; }
+        }
+        if count != 0 {
+            resolve(i, item, &masks, count);
+            // Exact constants don't forward entry arguments. Only the
+            // remaining lanes contribute to this caller's refined interest.
+            for (call, &mask) in item.calls.iter().zip(&masks) {
+                for n in lanes(mask) { interested |= call.forwarded[n]; }
             }
         }
         demands[i].interested = interested;
     }
-    for (i, item) in catalog.iter().enumerate() {
-        let Some(item) = item else { continue };
-        for call in &item.calls {
-            let Some(&j) = addresses.get(&call.target) else { continue };
-            if component[i] == component[j] { continue; }
-            for &key in &call.constants { demands[j].record(abi, key, 1); }
+    // Keep exact seeds in catalog/site/lane order before applying the existing
+    // first-seen candidate bound, regardless of the order of the body reads.
+    for (i, item) in catalog.iter_mut().enumerate() {
+        for (site, key) in std::mem::take(&mut item.seeds) {
+            let Some(&j) = addresses.get(&item.calls[site].target) else { continue };
+            if component[i] != component[j] {
+                demands[j].record(abi, key, 1);
+            }
         }
     }
     // Request keys for forwarded constants before the child SCC is solved.
     // At most a caller's own admitted keys can seed this bounded search.
     for (id, &i) in components.iter().enumerate().rev().flat_map(|(id, m)| m.iter().map(move |i| (id, i))) {
-        let Some(item) = &catalog[i] else { continue };
+        let item = &catalog[i];
         let keys: Vec<_> = demands[i].keys().map(|key| (key, demands[i].counts[&key])).collect();
         if keys.is_empty() { continue; }
         for call in &item.calls {
             let Some(&j) = addresses.get(&call.target) else { continue };
             if component[j] == id || !demands[j].candidate() { continue; }
             for &(Key(reg, width, bits), weight) in &keys {
-                for (n, &source) in call.forwarded.iter().enumerate().take(abi.args.len()) {
+                for n in lanes(demands[j].interested) {
+                    let source = call.forwarded[n];
                     if source & lane(abi, reg) != 0 {
                         demands[j].record(abi, Key(abi.args[n], width, bits), weight);
                     }

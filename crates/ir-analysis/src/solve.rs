@@ -126,7 +126,8 @@ fn saturate_fields(
             Ok(Projected::default())
         } else {
             let _affine = Timer::new(phases.map(|p| &mut p.affine_projection));
-            project_fields(g, subtypes, limits, &mut work)
+            AddressGraph::new(g, subtypes, &mut work)?
+                .project_affected(g, limits, &mut ProjectionScratch::default(), &mut work)
         };
     }
     let setup = Timer::new(phases.as_deref_mut().map(|p| &mut p.rule_setup));
@@ -135,20 +136,38 @@ fn saturate_fields(
         db.field(observation, true, &mut work)?;
     }
     drop(setup);
+    let mut addresses = if g.affines.is_empty() {
+        None
+    } else {
+        let _affine = Timer::new(phases.as_deref_mut().map(|p| &mut p.affine_projection));
+        Some(AddressGraph::new(g, subtypes, &mut work)?)
+    };
+    let mut scratch = ProjectionScratch::default();
     let mut projected = Projected::default();
     loop {
-        if !g.affines.is_empty() {
+        if let Some(addresses) = &addresses {
             let _affine = Timer::new(phases.as_deref_mut().map(|p| &mut p.affine_projection));
-            let next = project_fields(g, subtypes, limits, &mut work)?;
+            let next = addresses.project_affected(g, limits, &mut scratch, &mut work)?;
             projected.merge(next, &mut db, limits, &mut work)?;
         }
-        let _variance = Timer::new(phases.as_deref_mut().map(|p| &mut p.variance_closure));
-        let fresh = db.run(&mut work)?;
-        let before = subtypes.len();
-        for edge in fresh {
-            insert_subtype(subtypes, edge);
+        let variance = Timer::new(phases.as_deref_mut().map(|p| &mut p.variance_closure));
+        let mut fresh = db.run(&mut work)?;
+        let Some(addresses) = &mut addresses else {
+            for edge in fresh {
+                insert_subtype(subtypes, edge);
+            }
+            break;
+        };
+        // Closure reports new variance facts, some of which were already seed
+        // Sub edges. Keep only the changes to the projection graph.
+        fresh.retain(|&edge| insert_subtype(subtypes, edge));
+        drop(variance);
+        if fresh.is_empty() {
+            break;
         }
-        if subtypes.len() == before || g.affines.is_empty() {
+        let _affine = Timer::new(phases.as_deref_mut().map(|p| &mut p.affine_projection));
+        addresses.add_subtypes(&fresh, &mut work)?;
+        if addresses.finished.is_empty() {
             break;
         }
     }
@@ -156,25 +175,28 @@ fn saturate_fields(
     Ok(projected)
 }
 
+// Full rescan oracle: rebuild the graph and visit every original observation
+// at each stage, independently of the incremental dirty-set selection.
+#[cfg(test)]
 fn project_fields(
     g: &Graph,
     subtypes: &Subtypes,
     limits: FieldLimits,
     work: &mut FieldWork,
 ) -> Result<Projected, String> {
-    work.charge(
-        g.count
-            .saturating_add(subtypes.len())
-            .saturating_add(g.affines.len())
-            .saturating_add(g.fields.len()),
-        "affine field projection",
-    )?;
-    AddressGraph::new(g.count, subtypes, &g.affines).project(g, limits.projection_rows, work)
+    AddressGraph::new(g, subtypes, work)?.project(
+        g,
+        g.fields.iter(),
+        limits.projection_rows,
+        &mut ProjectionScratch::default(),
+        work,
+    )
 }
 
-fn insert_subtype(subtypes: &mut Cow<'_, Subtypes>, edge: (Node, Node)) {
-    if !subtypes.contains(&edge) {
-        subtypes.to_mut().insert(edge);
+fn insert_subtype(subtypes: &mut Cow<'_, Subtypes>, edge: (Node, Node)) -> bool {
+    match subtypes {
+        Cow::Borrowed(existing) if existing.contains(&edge) => false,
+        Cow::Borrowed(_) | Cow::Owned(_) => subtypes.to_mut().insert(edge),
     }
 }
 
@@ -375,65 +397,150 @@ enum Cycle {
     General,
 }
 
+const AFFINE_STAGE: &str = "affine field projection";
+const OUTSIDE: usize = usize::MAX;
+const DIRTY: usize = usize::MAX - 1;
+
+#[derive(Default)]
+struct AddressEdges<'a> {
+    backward: Vec<Step<'a>>,
+    forward: Vec<Node>,
+    unsorted: bool,
+}
+
 struct AddressGraph<'a> {
-    backward: Vec<Vec<Step<'a>>>,
+    edges: Vec<AddressEdges<'a>>,
+    // OUTSIDE means unreachable from any affine result. Other nodes belong
+    // to the SCC rooted at the given original-node id (or are temporarily DIRTY).
     component: Vec<usize>,
     cycles: Vec<Cycle>,
+    finished: Vec<Node>,
+    pending: Vec<(Node, usize)>,
+    // Key into the original field set; projected and inherited fields never
+    // become new seeds in a later projection round.
+    first_field: Vec<Option<&'a Observation>>,
+}
+
+#[derive(Default)]
+struct ProjectionScratch {
+    pending: Vec<Frame>,
+    on_path: Vec<Option<usize>>,
 }
 
 impl<'a> AddressGraph<'a> {
-    fn new(count: usize, subtypes: &Subtypes, affines: &'a BTreeSet<Affine>) -> Self {
-        let mut backward = vec![vec![]; count];
-        let mut forward = vec![vec![]; count];
+    fn new(g: &'a Graph, subtypes: &Subtypes, work: &mut FieldWork) -> Result<Self, String> {
+        work.charge(
+            g.count
+                .saturating_add(subtypes.len())
+                .saturating_add(g.affines.len())
+                .saturating_add(g.fields.len()),
+            AFFINE_STAGE,
+        )?;
+        let mut graph = Self {
+            edges: (0..g.count).map(|_| AddressEdges::default()).collect(),
+            component: vec![OUTSIDE; g.count],
+            cycles: vec![Cycle::NoShift; g.count],
+            finished: Vec::new(),
+            pending: Vec::new(),
+            first_field: vec![None; g.count],
+        };
         for (base, result, affine) in subtypes
             .iter()
             .map(|&(a, b)| (a, b, None))
-            .chain(affines.iter().map(|a| (a.base, a.result, Some(a))))
+            .chain(g.affines.iter().map(|a| (a.base, a.result, Some(a))))
         {
-            backward[result.0].push(Step { to: base, affine });
-            forward[base.0].push(result);
+            graph.edges[result.0].backward.push(Step { to: base, affine });
+            graph.edges[base.0].forward.push(result);
         }
+        for observation @ &(base, ..) in &g.fields {
+            graph.first_field[base.0].get_or_insert(observation);
+        }
+        for affine in &g.affines {
+            graph.mark_descendants(affine.result, work)?;
+        }
+        graph.classify(work)?;
+        Ok(graph)
+    }
 
-        // Only a supertype of an affine result can project through that relation.
-        let mut relevant = vec![false; count];
-        let mut pending = Vec::new();
-        let mut finished = Vec::new();
-        for seed in affines.iter().map(|a| a.result) {
-            if std::mem::replace(&mut relevant[seed.0], true) {
-                continue;
+    fn add_subtypes(&mut self, fresh: &Subtypes, work: &mut FieldWork) -> Result<(), String> {
+        work.charge(fresh.len(), AFFINE_STAGE)?;
+        self.finished.clear();
+        for &(from, to) in fresh {
+            self.edges[from.0].forward.push(to);
+            let incoming = &mut self.edges[to.0];
+            incoming.unsorted = incoming.unsorted || incoming.backward.last().is_some_and(|step| {
+                step.affine.is_some() || step.to > from
+            });
+            incoming.backward.push(Step { to: from, affine: None });
+        }
+        // Add the entire delta first. A reachable source can now reach all
+        // destinations along a chain of new edges, regardless of delta order.
+        for &(from, to) in fresh {
+            if self.component[from.0] != OUTSIDE {
+                self.mark_descendants(to, work)?;
             }
-            pending.push((seed, forward[seed.0].iter()));
-            while let Some((at, edges)) = pending.last_mut() {
-                if let Some(&next) = edges.next() {
-                    if !std::mem::replace(&mut relevant[next.0], true) {
-                        pending.push((next, forward[next.0].iter()));
-                    }
-                } else {
-                    finished.push(*at);
-                    pending.pop();
+        }
+        // The dirty set is forward-closed: a changed SCC and every observation
+        // whose backward traversal could see it are wholly inside this set.
+        self.classify(work)
+    }
+
+    fn mark_descendants(&mut self, seed: Node, work: &mut FieldWork) -> Result<(), String> {
+        if self.component[seed.0] == DIRTY {
+            return Ok(());
+        }
+        self.mark(seed, work)?;
+        while let Some((at, cursor)) = self.pending.last_mut() {
+            if let Some(&next) = self.edges[at.0].forward.get(*cursor) {
+                *cursor += 1;
+                if self.component[next.0] != DIRTY {
+                    self.mark(next, work)?;
                 }
+            } else {
+                self.finished.push(*at);
+                self.pending.pop();
             }
         }
+        Ok(())
+    }
 
-        let mut component = vec![usize::MAX; count];
-        let mut cycles = Vec::new();
-        let mut members = Vec::new();
-        for seed in finished.into_iter().rev() {
-            if component[seed.0] != usize::MAX {
+    fn mark(&mut self, node: Node, work: &mut FieldWork) -> Result<(), String> {
+        work.charge(1usize.saturating_add(self.edges[node.0].forward.len()), AFFINE_STAGE)?;
+        self.component[node.0] = DIRTY;
+        self.pending.push((node, 0));
+        Ok(())
+    }
+
+    fn classify(&mut self, work: &mut FieldWork) -> Result<(), String> {
+        // Kosaraju's second pass, restricted to the changed part of the graph.
+        // Using original node ids for component ids lets unaffected SCCs keep
+        // their classifications even when the dirty SCCs merge.
+        for &seed in self.finished.iter().rev() {
+            if self.component[seed.0] != DIRTY {
                 continue;
             }
-            let id = cycles.len();
+            let id = seed.0;
             let mut sources = Cycle::NoShift;
             let mut displaces = false;
-            component[seed.0] = id;
-            members.push(seed);
-            while let Some(at) = members.pop() {
-                for step in &backward[at.0] {
-                    if relevant[step.to.0] && component[step.to.0] == usize::MAX {
-                        component[step.to.0] = id;
-                        members.push(step.to);
+            self.component[seed.0] = id;
+            self.pending.push((seed, 0));
+            while let Some((at, _)) = self.pending.pop() {
+                let incoming = &mut self.edges[at.0];
+                let degree = incoming.backward.len();
+                work.charge(1usize.saturating_add(degree), AFFINE_STAGE)?;
+                if incoming.unsorted {
+                    // Match a fresh graph's backward traversal order, including
+                    // subtype edges indexed while the destination was outside.
+                    work.charge(degree.saturating_mul(degree.ilog2() as usize), AFFINE_STAGE)?;
+                    incoming.backward.sort_unstable_by_key(|step| (step.affine, step.to));
+                    incoming.unsorted = false;
+                }
+                for step in &incoming.backward {
+                    if self.component[step.to.0] == DIRTY {
+                        self.component[step.to.0] = id;
+                        self.pending.push((step.to, 0));
                     }
-                    if component[step.to.0] == id && step.affine.is_some() {
+                    if self.component[step.to.0] == id && step.affine.is_some() {
                         displaces |= step.shifts();
                         sources = match sources {
                             Cycle::NoShift => Cycle::OneSource(at),
@@ -443,32 +550,54 @@ impl<'a> AddressGraph<'a> {
                     }
                 }
             }
-            cycles.push(if displaces { sources } else { Cycle::NoShift });
+            self.cycles[id] = if displaces { sources } else { Cycle::NoShift };
         }
-        Self {
-            backward,
-            component,
-            cycles,
-        }
+        Ok(())
     }
 
-    fn project(&self, g: &Graph, limit: usize, work: &mut FieldWork) -> Result<Projected, String> {
+    fn project_affected(
+        &self,
+        g: &Graph,
+        limits: FieldLimits,
+        scratch: &mut ProjectionScratch,
+        work: &mut FieldWork,
+    ) -> Result<Projected, String> {
+        let observations = self
+            .finished
+            .iter()
+            .filter_map(|base| self.first_field[base.0])
+            .flat_map(|&first| {
+                g.fields.range(first..).take_while(move |observation| observation.0 == first.0)
+            });
+        self.project(g, observations, limits.projection_rows, scratch, work)
+    }
+
+    fn project<'g>(
+        &self,
+        g: &Graph,
+        observations: impl Iterator<Item = &'g Observation>,
+        limit: usize,
+        scratch: &mut ProjectionScratch,
+        work: &mut FieldWork,
+    ) -> Result<Projected, String> {
         // Acyclic joins can also have exponentially many candidate offsets. Fail
         // explicitly on such inputs rather than conflating independent paths.
         const MAX_DEMANDS: usize = 1_000_000;
         let mut remaining = MAX_DEMANDS;
         let mut out = Projected::default();
         let mut rows = 0;
-        let mut pending = Vec::new();
         // A completed demand covers another visit with additional blocked paths:
         // widening only removes transitions. It does NOT cover a visit that can
         // bypass one of its original blockers. Keep the result until the deepest
         // such ancestor leaves the stack (all shallower ancestors stay with it).
         let mut memo = BTreeMap::new();
-        let mut on_path = vec![None; self.component.len()];
-        for observation @ &(at, field, target) in &g.fields {
-            if self.component[at.0] == usize::MAX {
+        let ProjectionScratch { pending, on_path } = scratch;
+        for observation @ &(at, field, target) in observations {
+            if self.component[at.0] == OUTSIDE {
                 continue;
+            }
+            if on_path.is_empty() {
+                on_path.resize(self.component.len(), None);
             }
             let origins = g.field_origins.get(observation);
             memo.clear();
@@ -484,14 +613,14 @@ impl<'a> AddressGraph<'a> {
             } else {
                 memo.insert(seed, Scope::Global);
             }
-            work.charge(self.backward[at.0].len(), "affine field projection")?;
+            work.charge(self.edges[at.0].backward.len(), AFFINE_STAGE)?;
             pending.push(Frame::new(seed, remaining));
             while !pending.is_empty() {
                 let tip = pending.len() - 1;
                 let frame = &mut pending[tip];
                 let d = frame.demand;
                 let here = self.component[d.at.0];
-                if let Some(&step) = self.backward[d.at.0].get(frame.cursor) {
+                if let Some(&step) = self.edges[d.at.0].backward.get(frame.cursor) {
                     frame.cursor += 1;
                     let there = self.component[step.to.0];
                     let same = here == there;
@@ -519,7 +648,7 @@ impl<'a> AddressGraph<'a> {
                             witness.merge(origins);
                         }
                     }
-                    if there == usize::MAX {
+                    if there == OUTSIDE {
                         continue;
                     }
                     // Copy-only cycles before the sole affine source need no
@@ -553,7 +682,7 @@ impl<'a> AddressGraph<'a> {
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or("affine field projection exceeds analysis state budget")?;
-                    work.charge(self.backward[next.at.0].len(), "affine field projection")?;
+                    work.charge(self.edges[next.at.0].backward.len(), AFFINE_STAGE)?;
                     if self.cycles[there] == Cycle::General && !closed {
                         on_path[step.to.0] = Some(pending.len());
                     } else {

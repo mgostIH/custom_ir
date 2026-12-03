@@ -106,6 +106,9 @@ pub fn prepare_module<'a>(
     support: SupportInputs,
 ) -> Result<PreparedModule<'a>, String> {
     if view == IrView::Canonical && bound.is_none() {
+        if let Some(entry) = d.functions.keys().find(|e| !d.provenance.contains_key(e)) {
+            return Err(format!("missing provenance for {entry:?}"));
+        }
         return Ok(PreparedModule {
             functions: Cow::Borrowed(&d.functions),
             provenance: Cow::Borrowed(&d.provenance),
@@ -122,8 +125,10 @@ pub fn prepare_module<'a>(
         support,
     });
     for (&entry, canonical) in &d.functions {
+        let canonical_source = d.provenance.get(&entry)
+            .ok_or_else(|| format!("missing provenance for {entry:?}"))?;
         let (mut body, mut source) =
-            super::prepare(canonical, &d.provenance[&entry], abi, frame, view)
+            super::prepare(canonical, canonical_source, abi, frame, view)
                 .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
         if let Some(log) = &mut summary {
             let decisions = match frame {
@@ -276,6 +281,24 @@ impl SummaryLog<'_> {
         }
         for (why, n) in reasons {
             writeln!(out, "  retained ({n}): {why}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_provenance_rejects_borrowed_and_rewritten_views() -> Result<(), String> {
+        let mut d = Discovery::default();
+        let entry = Address { context: arch_gba::THUMB, pc: 0x1000 };
+        d.functions.insert(entry, ir_core::text::parse("fn @leaf() -> () { entry: ret }")?);
+        for view in [IrView::Canonical, IrView::FactGuided] {
+            let err = prepare_module(&d, &arch_gba::AAPCS, FrameContract::default(), view, None,
+                SupportInputs::default()).err().ok_or("accepted missing provenance")?;
+            assert_eq!(err, format!("missing provenance for {entry:?}"));
         }
         Ok(())
     }

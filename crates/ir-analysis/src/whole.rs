@@ -51,6 +51,14 @@ pub struct RunProfile {
     pub specialization_peak_held_nodes: usize,
     /// Guarded-solve portion of `kernel_solve_us`.
     pub specialization_kernel_us: u64,
+    /// Body analyses for exact planning, including uncached catalog fallbacks.
+    pub specialization_plan_exact_functions: usize,
+    /// Eligible call-site/argument pairs submitted to those analyses.
+    pub specialization_plan_exact_lanes: usize,
+    /// Subset of `specialization_plan_exact_functions` without a cached body.
+    pub specialization_plan_uncached_functions: usize,
+    /// Planning-only exact analysis; a subset of `abstract_analysis_us`.
+    pub specialization_plan_exact_us: u64,
     /// Bounded sample of successful selections at unconditioned caller sites.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub specialization_witnesses: Vec<SpecializationWitness>,
@@ -144,6 +152,22 @@ impl Times {
     }
 }
 
+#[derive(Default)]
+struct Planning {
+    functions: usize,
+    lanes: usize,
+    uncached: usize,
+    exact: Duration,
+}
+
+impl Planning {
+    fn scan(&mut self, lanes: usize, elapsed: Duration) {
+        self.functions += 1;
+        self.lanes += lanes;
+        self.exact += elapsed;
+    }
+}
+
 #[derive(Default, PartialEq, Eq)]
 struct Footprint {
     blocks: u32,
@@ -221,7 +245,7 @@ impl CatalogEntry {
         self.wire.effects.unknown_write = true;
     }
 
-    fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, guarded: specialization::RegisterContext<'_, '_>) {
+    fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, abi: &Abi<'_>) {
         self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
         let Some(f) = found.functions.get(&entry) else {
             self.failed("no canonical function body".into());
@@ -236,7 +260,7 @@ impl CatalogEntry {
         }
         if self.wire.failure.is_none() {
             let start = Instant::now();
-            self.guarded = specialization::Catalog::inspect(f, guarded);
+            self.guarded = specialization::Catalog::inspect(f, abi);
             self.times.abstract_analysis += start.elapsed();
         }
         self.direct.extend(direct_calls(f));
@@ -304,6 +328,7 @@ fn collect_catalog(
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
     guarded: crate::specialization::RegisterContext<'_, '_>,
+    planning: &mut Planning,
 ) -> BTreeMap<Address, CatalogEntry> {
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
@@ -314,9 +339,19 @@ fn collect_catalog(
         let start = Instant::now();
         match load(entry) {
             Ok(found) => {
-                item.catalog(entry, &found, limits.max_blocks_per_function, guarded);
+                item.catalog(entry, &found, limits.max_blocks_per_function, guarded.abi);
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
                     item.canonical = cache.store(f, found.provenance.get(&entry));
+                    if item.canonical.is_none() {
+                        let start = Instant::now();
+                        let lanes = item.guarded.capture_uncached(f, guarded);
+                        let elapsed = start.elapsed();
+                        item.times.abstract_analysis += elapsed;
+                        if lanes != 0 {
+                            planning.uncached += 1;
+                            planning.scan(lanes, elapsed);
+                        }
+                    }
                 }
             }
             Err(err) => item.failed(format!("discovery: {err}")),
@@ -547,8 +582,9 @@ pub fn build_with_options(
     let image = (!image.is_empty()).then_some(&image);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
-    let guarded = crate::specialization::RegisterContext { abi, image };
-    let catalog = collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded);
+    let guarded = specialization::RegisterContext { abi, image };
+    let mut planning = Planning::default();
+    let catalog = collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded, &mut planning);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -575,15 +611,43 @@ pub fn build_with_options(
             }
         }
     }
-    let demands = specialization::plan(
-        catalog.iter_mut().map(|item| {
-            let guarded = std::mem::take(&mut item.guarded);
-            item.wire.failure.is_none().then_some(guarded)
-        }),
-        &indices, &components, &component, abi,
-    );
-    let mut shared = Times { aggregation: start.elapsed(), ..Default::default() };
-    let mut profile = RunProfile { requested_roots:entries.len(),..RunProfile::default() };
+    let mut hints: Vec<_> = catalog.iter_mut().map(|item| std::mem::take(&mut item.guarded)).collect();
+    let exact_before = planning.exact;
+    let mut plan_reads = Duration::ZERO;
+    let demands = specialization::plan(&mut hints, &indices, &components, &component, abi,
+        |i, hints, masks, lanes| {
+            let item = &mut catalog[i];
+            let Some(stored) = &item.canonical else { return; };
+            let start = Instant::now();
+            let body = cache.body(stored);
+            let elapsed = start.elapsed();
+            plan_reads += elapsed;
+            item.times.lift += elapsed;
+            let Some(f) = body else {
+                item.canonical = None; // Let the normal region reload recover the canonical body.
+                item.wire.diagnostics.push("specialization planning: canonical cache read failed".into());
+                return;
+            };
+            let start = Instant::now();
+            hints.resolve(&f, guarded, masks);
+            drop(f);
+            let elapsed = start.elapsed();
+            item.times.abstract_analysis += elapsed;
+            planning.scan(lanes, elapsed);
+        });
+    drop(hints);
+    let mut shared = Times {
+        aggregation: start.elapsed().saturating_sub(plan_reads + (planning.exact - exact_before)),
+        ..Default::default()
+    };
+    let mut profile = RunProfile {
+        requested_roots: entries.len(),
+        specialization_plan_exact_functions: planning.functions,
+        specialization_plan_exact_lanes: planning.lanes,
+        specialization_plan_uncached_functions: planning.uncached,
+        specialization_plan_exact_us: us(planning.exact),
+        ..Default::default()
+    };
     let mut schemes = BTreeMap::<Address, Scheme>::new();
     let mut specialization = specialization::Counts::default();
     let mut held_guarded_nodes = 0;

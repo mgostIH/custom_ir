@@ -40,6 +40,10 @@ impl Default for CacheLimits {
 pub struct CacheProfile {
     pub memory_hits: usize,
     pub spool_hits: usize,
+    /// Nondestructive reads of canonical bodies for exact specialization planning.
+    pub planner_memory_hits: usize,
+    pub planner_spool_hits: usize,
+    pub planner_read_errors: usize,
     /// Callbacks invoked after cataloging, including failed reloads.
     pub reloads: usize,
     /// Successfully stored encoded bytes; disk usage is bounded even when a write fails.
@@ -118,25 +122,44 @@ impl Cache {
         Ok(Stored::Spool { offset, len: self.scratch.len(), checksum: checksum(&self.scratch) })
     }
 
-    pub fn take(&mut self, stored: Stored) -> Option<(Function, Option<Provenance>)> {
-        let artifact = match stored {
-            Stored::Memory(bytes) => {
-                let artifact = decode(&bytes);
-                self.profile.memory_hits += usize::from(artifact.is_some());
-                artifact
+    pub fn body(&mut self, stored: &Stored) -> Option<Function> {
+        let body = match self.bytes(stored) {
+            Some(mut bytes) => {
+                let body = body_text(&mut bytes).and_then(|text| text::parse(text).ok());
+                self.profile.codec_rejections += usize::from(body.is_none());
+                body
             }
+            None => None,
+        };
+        match (&body, stored) {
+            (Some(_), Stored::Memory(_)) => self.profile.planner_memory_hits += 1,
+            (Some(_), Stored::Spool { .. }) => self.profile.planner_spool_hits += 1,
+            (None, _) => self.profile.planner_read_errors += 1,
+        }
+        body
+    }
+
+    pub fn take(&mut self, stored: Stored) -> Option<(Function, Option<Provenance>)> {
+        let artifact = decode(self.bytes(&stored)?);
+        match (&artifact, stored) {
+            (Some(_), Stored::Memory(_)) => self.profile.memory_hits += 1,
+            (Some(_), Stored::Spool { .. }) => self.profile.spool_hits += 1,
+            (None, _) => self.profile.codec_rejections += 1,
+        }
+        artifact
+    }
+
+    fn bytes<'a>(&'a mut self, stored: &'a Stored) -> Option<&'a [u8]> {
+        match stored {
+            Stored::Memory(bytes) => Some(bytes),
             Stored::Spool { offset, len, checksum: expected } => {
-                if self.read(offset, len).is_err() || checksum(&self.scratch) != expected {
+                if self.read(*offset, *len).is_err() || checksum(&self.scratch) != *expected {
                     self.profile.io_errors += 1;
                     return None;
                 }
-                let artifact = decode(&self.scratch);
-                self.profile.spool_hits += usize::from(artifact.is_some());
-                artifact
+                Some(&self.scratch)
             }
-        };
-        self.profile.codec_rejections += usize::from(artifact.is_none());
-        artifact
+        }
     }
 
     fn read(&mut self, offset: u64, len: usize) -> io::Result<()> {
@@ -267,9 +290,13 @@ fn take_bundle(input: &mut &[u8]) -> Option<Bundle> {
     Some(bundle.into())
 }
 
+fn body_text<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+    let len = take_u32(input)? as usize;
+    str::from_utf8(take_bytes(input, len)?).ok()
+}
+
 fn decode(mut input: &[u8]) -> Option<(Function, Option<Provenance>)> {
-    let len = take_u32(&mut input)? as usize;
-    let text = str::from_utf8(take_bytes(&mut input, len)?).ok()?;
+    let text = body_text(&mut input)?;
     let sites = take_u32(&mut input)?;
     let source = if sites == u32::MAX {
         None
@@ -322,6 +349,9 @@ mod tests {
         let source = Provenance::from([(inst, Arc::clone(&bundle)), (term, bundle)]);
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
         let stored = cache.store(&f, Some(&source)).ok_or("expected spool record")?;
+        assert_eq!(cache.body(&stored).as_ref(), Some(&f));
+        assert_eq!(cache.profile.planner_spool_hits, 1);
+        assert_eq!(cache.profile.spool_hits, 0);
         let (body, restored) = cache.take(stored).ok_or("expected cached artifact")?;
         let restored = restored.ok_or("expected source map")?;
         assert_eq!(body, f);
@@ -341,8 +371,10 @@ mod tests {
         assert!(cache.store(&f, None).is_none());
         assert_eq!(cache.profile.capacity_rejections, 1);
         cache.spool.as_ref().ok_or("missing spool")?.set_len(0).map_err(|e| e.to_string())?;
+        assert!(cache.body(&stored).is_none());
+        assert_eq!(cache.profile.planner_read_errors, 1);
         assert!(cache.take(stored).is_none());
-        assert_eq!(cache.profile.io_errors, 1);
+        assert_eq!(cache.profile.io_errors, 2);
         assert_eq!(cache.profile.spool_hits, 0);
         Ok(())
     }

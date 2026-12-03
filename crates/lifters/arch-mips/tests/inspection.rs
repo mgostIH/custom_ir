@@ -509,7 +509,8 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
     let pc = |addr: Address| json!({"context": addr.context.0, "pc": format!("{:#x}", addr.pc)});
     let header = &rows[0];
     assert_eq!(header["kind"], "header");
-    assert_eq!(header["abi"]["name"], "vr4300_o32");
+    assert_eq!(header["isa"], "mips");
+    assert_eq!(header["abi"]["name"], "o32");
     assert_eq!(header["image"]["digest"], hash);
     assert_eq!(header["image"]["mappings"][0]["guest_start"], pc(ENTRY));
     assert_eq!(header["image"]["mappings"][0]["file_offset"], "0x0");

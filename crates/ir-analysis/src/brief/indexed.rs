@@ -18,26 +18,28 @@ impl CalleeIndex {
     /// Accept a plain or gzip snapshot only if its SHA-1, ISA and ABI match the live source.
     pub fn read(input: impl BufRead, sha1: &str, isa: &str, abi: &str) -> Result<Self, String> {
         let Index { header, mut functions, .. } = Index::read(input)?;
-        if !header.sha1.eq_ignore_ascii_case(sha1) {
-            return Err(format!("index image SHA-1 mismatch: snapshot {}, live {sha1}", header.sha1));
-        }
-        for (kind, indexed, live) in [("ISA", header.isa.as_str(), isa), ("ABI", header.abi.as_str(), abi)] {
-            if indexed != live {
-                return Err(format!("index {kind} mismatch: snapshot {indexed:?}, live {live:?}"));
-            }
-        }
+        check_identity(&header, sha1, isa, abi)?;
         functions.sort_unstable_by_key(|function| function.entry);
         Ok(Self { header, functions })
     }
 }
 
-pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
-    if let Some(index) = input.supplements.index
-        && !input.image.digest.is_some_and(|sha1| index.header.sha1.eq_ignore_ascii_case(sha1))
-    {
-        return Err(io::Error::other("index image SHA-1 mismatch with brief input"));
+fn check_identity(header: &Header, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
+    if !header.sha1.eq_ignore_ascii_case(sha1) {
+        return Err(format!("index image SHA-1 mismatch: snapshot {}, live {sha1}", header.sha1));
+    }
+    for (kind, indexed, live) in [("ISA", header.isa.as_str(), isa), ("ABI", header.abi.as_str(), abi)] {
+        if indexed != live {
+            return Err(format!("index {kind} mismatch: snapshot {indexed:?}, live {live:?}"));
+        }
     }
     Ok(())
+}
+
+pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
+    let Some(index) = input.supplements.index else { return Ok(()) };
+    let digest = input.image.digest.ok_or_else(|| io::Error::other("missing live image SHA-1"))?;
+    check_identity(&index.header, digest, input.isa, input.abi_name).map_err(io::Error::other)
 }
 
 pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {

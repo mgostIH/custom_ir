@@ -25,14 +25,14 @@ fn emit(
     readonly: &[(u64, &[u8])],
     hardware: Option<&HardwareLookup<'_>>,
 ) -> TestResult<Vec<u8>> {
-    emit_with_abi(discovery, readonly, hardware, ("AAPCS", &AAPCS))
+    emit_with_abi(discovery, readonly, hardware, ("gba", "aapcs", &AAPCS))
 }
 
 fn emit_with_abi(
     discovery: &Discovery,
     readonly: &[(u64, &[u8])],
     hardware: Option<&HardwareLookup<'_>>,
-    (abi_name, abi): (&str, &Abi<'_>),
+    (isa, abi_name, abi): (&str, &str, &Abi<'_>),
 ) -> TestResult<Vec<u8>> {
     let analysis = analyze_with_readonly(
         &discovery.functions, abi, 100_000, &discovery.provenance,
@@ -41,6 +41,7 @@ fn emit_with_abi(
     let mut out = Vec::new();
     dossier::write(&mut out, &Input {
         module: "object-evidence",
+        isa,
         abi_name,
         abi,
         image: Image { origin: "offline test", digest: None, mappings: &[], readonly },
@@ -318,7 +319,7 @@ fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> T
                 ret
         }",
     )?);
-    let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("O32", &O32))?)?;
+    let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("mips", "o32", &O32))?)?;
     let region = self::rows(&rows, "strided_region").next().expect("signed-word array");
     assert_eq!(region["constant_base"], "0xffffffff80001234");
     let access = &items(&region["accesses"])[0];
@@ -354,7 +355,7 @@ fn endpoints_are_exact_past_signed_offset_and_unsigned_address_limits() -> TestR
                 ret
         }",
     )?);
-    let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("O32", &O32))?)?;
+    let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("mips", "o32", &O32))?)?;
     let overlap = self::rows(&rows, "shape").flat_map(|shape| items(&shape["field_groups"]))
         .find(|group| group["kind"] == "overlap").expect("overlap at the last signed offset");
     assert_eq!(overlap["offsets_half_open"], json!(["9223372036854775806", "9223372036854775808"]));

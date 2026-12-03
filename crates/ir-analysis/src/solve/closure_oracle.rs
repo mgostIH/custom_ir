@@ -1,7 +1,7 @@
 use super::{
-    FIELD_LIMITS, FieldLimits, FieldWork, Observation, Projected, Saturation, Subtypes,
-    add_affine_identities, closure::Closure, evidence, project_fields, saturate, saturate_with_limits,
-    shape,
+    AddressGraph, FIELD_LIMITS, FieldLimits, FieldWork, Observation, Projected, ProjectionScratch,
+    Saturation, Subtypes, add_affine_identities, closure::Closure, evidence, project_fields,
+    saturate, saturate_with_limits, shape,
 };
 use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Origin, Witnesses};
 use arch_gba::ARM;
@@ -135,8 +135,8 @@ fn retain(old: &mut BTreeMap<Observation, Witnesses>, next: BTreeMap<Observation
     }
 }
 
-// Keep affine projection and sketch recording the same on both sides: the existing
-// shape oracle checks recording itself. Here only the source of the Horn facts differs.
+// Rebuild the full projection on the oracle side and compare against delta
+// evaluation of both stages. The shape oracle checks recording itself.
 fn compare<'g>(g: &'g Graph, case: impl Debug) -> Result<Saturation<'g>, String> {
     let mut seeds = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut seeds);
@@ -294,6 +294,124 @@ fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Re
             actual.types[base.0].field_origins(label, leaf),
             g.field_origins.get(&(payload, load(4), leaf)),
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn variance_closes_a_cycle_with_two_affine_sources() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [p, x, q, y, join, target] = std::array::from_fn(|_| g.fresh());
+    for (base, result, delta) in [(p, x, 8), (q, y, 16)] {
+        g.affine(Affine { base, result, delta, width: Width::B32, kind: AffineKind::Exact });
+    }
+    g.flow(x, y);
+    g.field(x, load(0), target);
+    g.field(join, store(100), y);
+    g.field(join, load(100), p);
+    g.field(join, load(100), q);
+
+    let actual = compare(&g, "variance closes a two-source affine cycle")?;
+    assert!(actual.subtypes.contains(&(y, p)));
+    assert!(actual.subtypes.contains(&(y, q)));
+    assert_eq!(actual.types[p.0][&load(8)], BTreeSet::from([target]));
+    assert_eq!(actual.types[q.0][&load(24)], BTreeSet::from([target]));
+    assert!(!actual.types[q.0].own_fields().targets.contains_key(&load(24)));
+    Ok(())
+}
+
+#[test]
+fn affine_delta_skips_unaffected_observations_and_retains_dormant_edges() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [bridge, read, entry, base, result, other_base, other_result, target, dormant] =
+        std::array::from_fn(|_| g.fresh());
+    for (base, result) in [(base, result), (other_base, other_result)] {
+        g.affine(Affine { base, result, delta: 8, width: Width::B32, kind: AffineKind::Exact });
+    }
+    g.field(read, load(4), target);
+    g.field(read, load(8), target);
+    g.field(other_result, load(0), target);
+
+    let mut work = field_work();
+    let mut scratch = ProjectionScratch::default();
+    let mut index = AddressGraph::new(&g, &g.subtypes, &mut work)?;
+    let initial = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+    assert_eq!(initial.direct.keys().copied().collect::<Vec<_>>(), [(other_base, load(8), target)]);
+    assert!(initial.inherited.is_empty());
+
+    index.add_subtypes(&Subtypes::from([(bridge, read), (dormant, other_result)]), &mut work)?;
+    let before = work.remaining;
+    let unaffected = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+    assert_eq!(before, work.remaining);
+    assert!(unaffected.direct.is_empty() && unaffected.inherited.is_empty() && unaffected.sketches.is_empty());
+
+    // The first edge sorts before the one making its source reachable, and
+    // neither new edge directly touches the original observation at `read`.
+    index.add_subtypes(&Subtypes::from([(entry, bridge), (result, entry)]), &mut work)?;
+    let changed = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+    assert!(changed.direct.is_empty());
+    assert_eq!(
+        changed.inherited.keys().copied().collect::<Vec<_>>(),
+        [(base, load(12), target), (base, load(16), target)],
+    );
+    Ok(())
+}
+
+#[test]
+fn staged_affine_deltas_match_full_rescans() -> Result<(), String> {
+    for seed in 0..32u64 {
+        let mut state = seed + 1;
+        let mut choose = |len| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize % len
+        };
+        let mut g = Graph { count: 10, ..Graph::default() };
+        for _ in 0..4 {
+            let kind = [AffineKind::Exact, AffineKind::AbiWord, AffineKind::Alignment][choose(3)];
+            g.affine(Affine {
+                base: Node(choose(8)),
+                result: Node(choose(8)),
+                delta: if kind == AffineKind::Alignment { 0 } else { [-4, 4, 8][choose(3)] },
+                width: Width::B32,
+                kind,
+            });
+        }
+        for i in 0..8 {
+            let row = (Node(i), load([-4, 0, 4][choose(3)]), Node(8 + choose(2)));
+            g.field(row.0, row.1, row.2);
+            g.field_origins.entry(row).or_default().insert(Origin {
+                function: Address { context: ARM, pc: 0 },
+                site: Site::Inst(BlockId(0), i),
+                address: None,
+            });
+        }
+        let mut sub = Subtypes::new();
+        let mut work = field_work();
+        let mut oracle_work = field_work();
+        let mut index = AddressGraph::new(&g, &sub, &mut work)?;
+        let mut scratch = ProjectionScratch::default();
+        let mut actual = Projected::default();
+        let mut expected = Projected::default();
+        for stage in 0..5 {
+            if stage != 0 {
+                let fresh = (0..4)
+                    .map(|_| (Node(choose(8)), Node(choose(8))))
+                    .filter(|&(a, b)| a != b && sub.insert((a, b)))
+                    .collect();
+                index.add_subtypes(&fresh, &mut work)?;
+            }
+            let incremental = index.project_affected(&g, FIELD_LIMITS, &mut scratch, &mut work)?;
+            let rescan = project_fields(&g, &sub, FIELD_LIMITS, &mut oracle_work)?;
+            retain(&mut actual.direct, incremental.direct);
+            retain(&mut actual.inherited, incremental.inherited);
+            retain(&mut actual.sketches, incremental.sketches);
+            retain(&mut expected.direct, rescan.direct);
+            retain(&mut expected.inherited, rescan.inherited);
+            retain(&mut expected.sketches, rescan.sketches);
+            assert_eq!(actual.direct, expected.direct, "seed {seed}, stage {stage}: direct");
+            assert_eq!(actual.inherited, expected.inherited, "seed {seed}, stage {stage}: inherited");
+            assert_eq!(actual.sketches, expected.sketches, "seed {seed}, stage {stage}: sketch");
+        }
     }
     Ok(())
 }

@@ -476,6 +476,7 @@ fn thumb_jump_table_keeps_the_bounded_biased_selector_and_true_origin() -> Resul
     let mut text = Vec::new();
     brief::write(&mut text, &Input {
         module: "Thumb switch regression",
+        isa: "gba",
         abi_name: "AAPCS",
         abi: &AAPCS,
         image: Image { origin: "offline fixture", digest: None, mappings: &[], readonly },

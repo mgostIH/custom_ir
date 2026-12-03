@@ -10,10 +10,10 @@ pub(super) enum Target {
 }
 
 impl Target {
-    pub(super) const fn abi_name(self) -> &'static str {
+    pub(super) const fn identity(self) -> (&'static str, &'static str) {
         match self {
-            Self::Gba => "AAPCS (GBA ARMv4T)",
-            Self::X86 => "SysV AMD64 (integer and pointer registers)",
+            Self::Gba => ("gba", "aapcs"),
+            Self::X86 => ("x86", "sysv"),
         }
     }
 

@@ -24,6 +24,7 @@ fn rows<'a>(rows: &'a [Value], kind: &'a str) -> impl Iterator<Item = &'a Value>
 fn make_input<'a>(discovery: &'a Discovery, analysis: &'a Analysis, abi: &'a Abi<'a>) -> Input<'a> {
     Input {
         module: "fixture\n\"dossier\"",
+        isa: "fixture",
         abi_name: "fixture ABI",
         abi,
         image: Image { origin: "offline", digest: None, mappings: &[], readonly: &[] },
@@ -273,6 +274,7 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
         &discovery.functions, &O32, 100_000, &discovery.provenance, FrameContract::default(), &readonly,
     )?;
     let input = Input {
+        isa: "mips",
         abi_name: "O32",
         image: Image { origin: "offline O32", digest: Some("fixture"), mappings: &[ImageMapping { guest: entry, file_offset: 0x1000, len: 4 }], readonly: &readonly },
         memory: MemoryContract::PreciseFaults,

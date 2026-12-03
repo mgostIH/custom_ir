@@ -38,8 +38,8 @@ fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
     let names = &fixture.names;
     let roots = fixture.roots.as_slice();
     let image = fixture.image();
-    let (abi_name, sp) = if label == "x86" { ("SysV", "rsp") } else { ("AAPCS", "sp") };
-    assert!(fixture.target.abi_name().starts_with(abi_name));
+    let (identity, sp) = if label == "x86" { (("x86", "sysv"), "rsp") } else { (("gba", "aapcs"), "sp") };
+    assert_eq!(fixture.target.identity(), identity);
     assert_eq!(fixture.target.reg_names()(abi.stack_pointer), Some(sp));
     assert!(image.digest.is_some());
     assert!(!image.origin.is_empty());

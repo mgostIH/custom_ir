@@ -55,7 +55,7 @@ struct Inspection<'a> {
 
 fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
     let Some(path) = &options.index_file else { return Ok(None); };
-    let (isa, abi) = index::identity(target);
+    let (isa, abi) = target.identity();
     let digest = digest.ok_or("--index requires an image SHA-1")?;
     let result = std::fs::File::open(path)
         .map_err(|error| error.to_string())
@@ -75,7 +75,7 @@ fn inspect(
     let mut image = image;
     let mut frame = frame;
     if let Some(project) = &options.project {
-        let (isa, name) = index::identity(target);
+        let (isa, name) = target.identity();
         project.check_image(image.digest.ok_or("project requires image identity")?, isa, name)?;
         restricted = project.readonly(image.readonly);
         image.readonly = &restricted;
@@ -106,7 +106,8 @@ fn inspect(
     let analysis = prepared.analyze(abi,100_000,frame,image.readonly)?;
     emit(out, options, target, roots, Input {
         module: label,
-        abi_name: target.abi_name(),
+        isa: target.identity().0,
+        abi_name: target.identity().1,
         abi,
         image,
         discovery: &discovered,
@@ -204,7 +205,7 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
             };
             if options.use_summaries {
                 let p=options.project.as_ref().ok_or("--use-summaries requires --project")?;
-                let (isa,name)=index::identity(fixture.target);
+                let (isa,name)=fixture.target.identity();
                 options.bound=Some(p.bind_summaries(bytes,isa,name,fixture.abi,|at,len| {
                     fixture.code_window(at).and_then(|b|b.get(..usize::try_from(len).ok()?))
                         .ok_or_else(|| format!("summary outside admitted fixture code at {at:?}"))
