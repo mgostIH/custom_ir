@@ -83,6 +83,8 @@ pub struct IndexedAccess {
 
 pub(crate) struct IndexedObservation {
     pub access: IndexedAccess,
+    /// Exact base bits at the access site, before canonical address encoding.
+    pub constant_base: Option<u64>,
     /// Result whose additive preimage uses the scaled index, not an object pointer.
     pub projection_barrier: Option<ValueId>,
 }
@@ -184,7 +186,12 @@ impl Affine {
             (None, None) => self.anchor.or(other.anchor),
         };
         self.constant = self.constant.wrapping_add(other.constant) & mask;
-        self.anchor = anchor;
+        // An additive identity is not a separate table origin. Prefer the
+        // first positive displacement from zero, in this arithmetic width.
+        self.anchor = match anchor {
+            Some(0) if signed(self.width, self.constant) > 0 => Some(self.constant),
+            anchor => anchor,
+        };
         self.projection_barrier = projection_barrier;
         self.literal = false;
         // Cancel/combine common terms before claiming space for new ones.
@@ -371,12 +378,12 @@ impl Values<'_> {
         }
         let pair = || Some((self.affine(&inst.args[0])?, self.affine(&inst.args[1])?));
         let scale = |a: Affine, operand: &Operand, factor| {
-            // An explicitly scaled sum is one index. Also keep the actual SSA
-            // operand for a forwarded identity: it can carry a branch bound
-            // that is not present on its equivalent, dominating source.
-            let identity = a.constant == 0
-                && matches!(a.terms, [Some(TermValue { coeff: 1, .. }), None]);
-            let a = if factor != 1 && (a.terms[1].is_some() || identity) {
+            // An explicitly scaled sum is one index: its bias belongs to the
+            // selector, not to the address base. Also retain a forwarded
+            // identity's actual SSA operand for site-local branch bounds.
+            let single = matches!(a.terms, [Some(TermValue { coeff: 1, .. }), None]);
+            let biased = a.constant != 0 && a.terms[0].is_some();
+            let a = if factor != 1 && (single || biased || a.terms[1].is_some()) {
                 let Operand::Value(id) = operand else {
                     return None;
                 };
@@ -680,8 +687,8 @@ impl<'a> Recovery<'a> {
             .filter(|&bound| bound != (0, mask(width)))
     }
 
-    fn constant_at(&self, block: BlockId, value: ValueId) -> Option<u64> {
-        let (lo, hi) = self.ranges.operand(block, &Operand::Value(value))?.unsigned()?;
+    fn constant_at(&self, block: BlockId, operand: &Operand) -> Option<u64> {
+        let (lo, hi) = self.ranges.operand(block, operand)?.unsigned()?;
         (lo == hi).then_some(lo)
     }
 
@@ -695,11 +702,11 @@ impl<'a> Recovery<'a> {
     ) -> Option<(u64, u64)> {
         let (lo, hi) = self.numeric_bound(block, index, width)?;
         let start = base.checked_add_signed(signed(width, offset))?;
+        let bound = if base == 0 { start } else { base.min(start) };
         // Distinguish a known address plus a bounded scalar from an arbitrary
         // pointer plus a displacement. This also covers zero-extended byte loads
         // without requiring a loop or claiming any number of table elements.
-        (lo < hi && hi < base && hi < start && start.checked_add(hi)? <= mask(width))
-            .then_some((lo, hi))
+        (lo < hi && hi < bound && start.checked_add(hi)? <= mask(width)).then_some((lo, hi))
     }
 
     fn invariant_limit(&self, header: usize, rhs: ValueId) -> bool {
@@ -798,6 +805,7 @@ impl<'a> Recovery<'a> {
                     .operand(block, &base)
                     .is_none_or(|fact| fact.may_be_sign_extended(word_affine.width))
                 {
+                    access.constant_base = self.constant_at(block, &base);
                     access.access.base = base;
                 }
             }
@@ -816,12 +824,12 @@ impl<'a> Recovery<'a> {
         let width = affine.width;
         let mut inferred_ordinal = false;
         let mut unit_bound = None;
-        let (base, offset, stride, index, index_kind, projection_barrier) = match affine.terms {
+        let (mut base, offset, stride, index, index_kind, mut projection_barrier) = match affine.terms {
             [Some(a), Some(b)] => {
                 // A proven constant in an SSA operand (e.g. a readonly literal
                 // load) is also a base. Retain the original SSA operand.
                 let bounded = |base: TermValue, index: TermValue| {
-                    let base = self.constant_at(block, base.id)?;
+                    let base = self.constant_at(block, &Operand::Value(base.id))?;
                     self.absolute_unit_bound(block, index.id, width, base, affine.constant)
                 };
                 let (absolute_a, absolute_b) = if a.coeff == 1 && b.coeff == 1 {
@@ -890,6 +898,19 @@ impl<'a> Recovery<'a> {
             }
             [None, Some(_)] | [None, None] => return None,
         };
+        let mut offset = signed(width, offset);
+        let mut constant_base = self.constant_at(block, &base);
+        if constant_base == Some(0) && offset > 0 {
+            // Fold a known-zero base in the inner sum. In particular do not
+            // cross the sign-extension boundary by absorbing its outer offset.
+            let constant = offset as u64;
+            base = Operand::Imm(Bits::from_u64(width, constant));
+            constant_base = Some(constant);
+            offset = 0;
+            if affine.terms[1].is_some() {
+                projection_barrier = affine.projection_barrier;
+            }
+        }
         let (count_bound, symbolic_bound) = if index_kind == IndexKind::Value {
             let numeric = unit_bound.or_else(|| self.numeric_bound(block, index, width));
             let symbolic = self.symbolic_bound(block, inst, index, inferred_ordinal);
@@ -902,7 +923,7 @@ impl<'a> Recovery<'a> {
             access: IndexedAccess {
                 site: Site::Inst(block, inst),
                 base,
-                offset: signed(width, offset),
+                offset,
                 arithmetic,
                 stride: signed(width, stride),
                 index,
@@ -910,6 +931,7 @@ impl<'a> Recovery<'a> {
                 count_bound,
                 symbolic_bound,
             },
+            constant_base,
             projection_barrier,
         })
     }

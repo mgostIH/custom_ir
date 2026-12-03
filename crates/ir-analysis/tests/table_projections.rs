@@ -45,12 +45,12 @@ fn native_table_store_does_not_project_onto_the_scaled_index() -> Result<(), Str
     let shared = f.blocks[0].insts[7].results[0].id;
     let a = analyze(&BTreeMap::from([(entry, f)]), &AAPCS)?;
     let table = a.strided[&(entry, Site::Inst(BlockId(0), 3))];
-    assert_eq!((table.constant_base, table.stride), (Some(0), 4));
+    assert_eq!((table.constant_base, table.stride), (Some(12), 4));
     assert_eq!(
         table.field,
         Field {
             access: AccessKind::Store,
-            offset: 12,
+            offset: 0,
             width: Width::B32,
         }
     );
@@ -142,32 +142,88 @@ fn o32_table_load_preserves_an_unrelated_negative_field_of_the_scaled_index() ->
 }
 
 #[test]
+fn zero_table_anchor_folds_only_the_inner_word_offset() -> Result<(), String> {
+    let entry = Address { context: MIPS, pc: 4096 };
+    for (identity, base_sum) in [
+        ("%identity: bv32 = add %scaled, 0:bv32", "add 0x7ffffffc:bv32, %identity"),
+        ("%identity: bv32 = add 0:bv32, %scaled", "sub %identity, 0x80000004:bv32"),
+        ("%zero: bv32 = and %index, 0:bv32
+          %identity: bv32 = add %zero, %scaled", "add %identity, 0x7ffffffc:bv32"),
+    ] {
+        let f = parse(&format!(
+            "fn @word_table(%index: bv32) -> () {{
+            entry:
+                %ok: bv1 = ult %index, 3:bv32
+                br_if %ok, lookup, fallback
+            lookup:
+                %scaled: bv32 = shl %index, 2:bv32
+                {identity}
+                %word: bv32 = {base_sum}
+                %wide: bv64 = sext[bv64] %word
+                %addr: bv64 = add %wide, 4:bv64
+                %value: bv32 = read_mem[bv32, be, align=4] %addr
+                ret
+            fallback:
+                ret
+            }}"
+        ))?;
+        let index = f.params[0].id;
+        let scaled = f.blocks[1].insts[0].results[0].id;
+        let site = (entry, Site::Inst(BlockId(1), f.blocks[1].insts.len() - 1));
+        let functions = BTreeMap::from([(entry, f)]);
+        let a = analyze(&functions, &O32)?;
+        let access = a.strided[&site];
+        assert_eq!((access.constant_base, access.offset), (Some(0x7fff_fffc), 0));
+        assert_eq!((access.index, access.count_bound), (index, Some((0, 2))));
+        assert_eq!(access.field.offset, 4);
+        assert_eq!(
+            access.arithmetic,
+            AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 }
+        );
+        assert!(a.types[a.values[&(entry, scaled)].0].fields().next().is_none());
+        let effects = ir_analysis::effects::summarize(&functions, &a, &O32)?;
+        let globals = ir_analysis::globals::aggregate(&a, &functions, &effects);
+        let key = ir_analysis::globals::StrideKey { base: 0x8000_0000, stride: 4 };
+        let fields = &globals.clusters[0].strided[&key];
+        assert_eq!(fields[&(0, Width::B32)].reads[&site].byte_envelope, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn constant_base_pointer_recurrence_keeps_its_local_field() -> Result<(), String> {
     let entry = Address {
         context: ARM,
         pc: 4096,
     };
-    let f = parse(
-        "fn @walk(%again: bv1) -> () {
-        entry:
-            jump loop(4096:bv32)
-        loop(%pointer: bv32):
-            %value: bv32 = read_mem[bv32, le, align=4] %pointer
-            %next: bv32 = add %pointer, 8:bv32
-            br_if %again, loop(%next), exit
-        exit:
-            ret
-        }",
-    )?;
-    let pointer = f.blocks[1].params[0].id;
-    let value = f.blocks[1].insts[0].results[0].id;
-    let a = analyze(&BTreeMap::from([(entry, f)]), &AAPCS)?;
-    let walk = a.strided[&(entry, Site::Inst(BlockId(1), 0))];
-    assert_eq!(
-        (walk.constant_base, walk.index_kind, walk.index),
-        (Some(4096), IndexKind::Iteration, pointer)
-    );
-    let pointer_ty = &a.types[a.values[&(entry, pointer)].0];
-    assert!(pointer_ty[&walk.field].contains(&a.values[&(entry, value)]));
+    for (initial, delta, base) in [(4096, 0, 4096), (0, 4, 4)] {
+        let f = parse(&format!(
+            "fn @walk(%again: bv1) -> () {{
+            entry:
+                jump loop({initial}:bv32)
+            loop(%pointer: bv32):
+                %addr: bv32 = add %pointer, {delta}:bv32
+                %value: bv32 = read_mem[bv32, le, align=4] %addr
+                %next: bv32 = add %pointer, 8:bv32
+                br_if %again, loop(%next), exit
+            exit:
+                ret
+            }}"
+        ))?;
+        let pointer = f.blocks[1].params[0].id;
+        let value = f.blocks[1].insts[1].results[0].id;
+        let a = analyze(&BTreeMap::from([(entry, f)]), &AAPCS)?;
+        let walk = a.strided[&(entry, Site::Inst(BlockId(1), 1))];
+        assert_eq!(
+            (walk.constant_base, walk.offset, walk.index_kind, walk.index, walk.stride),
+            (Some(base), 0, IndexKind::Iteration, pointer, 8)
+        );
+        let pointer_ty = &a.types[a.values[&(entry, pointer)].0];
+        let field = Field { offset: delta, ..walk.field };
+        assert!(pointer_ty[&field].contains(&a.values[&(entry, value)]));
+        let iv = &a.inductions[&entry][0];
+        assert!(matches!(&iv.initial, ir_core::ast::Operand::Imm(bits) if bits.low_u64() == initial));
+        assert_eq!((iv.variable, iv.offset, iv.step), (pointer, 0, 8));
+    }
     Ok(())
 }

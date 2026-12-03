@@ -590,6 +590,62 @@ theorem reduce_half_descends {a : Value w} {first last x : BitVec w} {cut : Nat}
     ⟨Int.le_trans hfirst.2.1.1 hs.1, Int.le_trans hs.2 hlast.2.1.2⟩,
     (masks_meet_iff.mp hm).1⟩
 
+/-- The low `k` bits are zero; beyond the source width the bits are already zero. -/
+def LowZero (x : BitVec w) (k : Nat) : Prop :=
+  x.setWidth k = 0
+
+theorem low_zero_iff_dvd {x : BitVec w} {k : Nat} : LowZero x k ↔ 2 ^ k ∣ x.toNat := by
+  constructor
+  · intro h
+    have hmod := congrArg BitVec.toNat h
+    rw [BitVec.toNat_setWidth] at hmod
+    exact Nat.dvd_of_mod_eq_zero hmod
+  · intro h
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_setWidth]
+    exact Nat.mod_eq_zero_of_dvd h
+
+/-- The offset is its width-`w` residue, so this also covers encoded negative
+displacements. A modular wrap cannot introduce a nonzero low bit. -/
+theorem stack_add_low_zero {sp delta : BitVec w} {j k : Nat}
+    (hsp : LowZero sp k) (hdelta : 2 ^ j ∣ delta.toNat) (hjk : j ≤ k) :
+    LowZero (sp + delta) j := by
+  apply low_zero_iff_dvd.mpr
+  rw [BitVec.toNat_add]
+  have hsum : 2 ^ j ∣ sp.toNat + delta.toNat :=
+    Nat.dvd_add (Nat.dvd_trans (Nat.pow_dvd_pow 2 hjk) (low_zero_iff_dvd.mp hsp)) hdelta
+  by_cases hjw : j ≤ w
+  · apply Nat.dvd_of_mod_eq_zero
+    rw [Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 hjw)]
+    exact Nat.mod_eq_zero_of_dvd hsum
+  · rw [Nat.mod_eq_zero_of_dvd (Nat.dvd_trans (Nat.pow_dvd_pow 2 (by omega)) hsum)]
+    exact Nat.dvd_zero _
+
+/-- ARM7TDMI rotates the loaded bus word by `8 * (EA & 3)`; this models just
+the rotate, not the memory access or its alignment/fault semantics. -/
+def arm7WordRotate (word address : BitVec 32) : BitVec 32 :=
+  word.rotateRight (((address &&& 3) <<< (3 : Nat)).toNat)
+
+theorem arm7_aligned_word_rotate_identity {address : BitVec 32} {j : Nat} (word : BitVec 32)
+    (haddr : LowZero address j) (hj : 2 ≤ j) :
+    arm7WordRotate word address = word := by
+  have hmask : address &&& 3 = 0 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_and]
+    change address.toNat &&& (2 ^ 2 - 1) = 0
+    rw [Nat.and_two_pow_sub_one_eq_mod]
+    exact Nat.mod_eq_zero_of_dvd
+      (Nat.dvd_trans (Nat.pow_dvd_pow 2 hj) (low_zero_iff_dvd.mp haddr))
+  rw [arm7WordRotate, hmask]
+  change word.rotateRight 0 = word
+  rw [BitVec.rotateRight_def, Nat.zero_mod, Nat.sub_zero, BitVec.ushiftRight_zero,
+    BitVec.shiftLeft_eq_zero (Nat.le_refl 32), BitVec.or_zero]
+
+theorem arm7_stack_word_rotate_identity {sp delta : BitVec 32} {j k : Nat} (word : BitVec 32)
+    (hsp : LowZero sp k) (hdelta : 2 ^ j ∣ delta.toNat) (hjk : j ≤ k) (hj : 2 ≤ j) :
+    arm7WordRotate word (sp + delta) = word :=
+  arm7_aligned_word_rotate_identity word (stack_add_low_zero hsp hdelta hjk) hj
+
 /-! At the environment level, absent facts are top and absent exits are
 bottom. Concretizations are predicates over whole states, so correlations
 need not be represented abstractly. -/

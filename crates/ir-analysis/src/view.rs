@@ -31,13 +31,7 @@ pub fn prepare(
             if private_stack && frame != FrameContract::AbiPrivateLocals {
                 return Err("private-stack mem2reg requires AbiPrivateLocals".into());
             }
-            let analysis = match frame {
-                FrameContract::AbiPrivateLocals => crate::value::analyze_with_entry_stack_alignment(&f, abi)?,
-                FrameContract::StrictFlatMemory => crate::value::analyze(&f)?,
-            };
-            let facts = analysis.definition_known_bits();
-            drop(analysis);
-            let clean = ir_passes::clean_with_pack_sources(&mut f, source, &facts, packs)?.provenance;
+            let clean = crate::value::clean_with_fact_sources(&mut f, source, abi, frame, packs)?;
             if private_stack { crate::mem2reg::promote(&mut f, &clean, abi)? } else { clean }
         }
     };

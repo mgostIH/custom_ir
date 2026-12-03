@@ -8,12 +8,15 @@ use crate::project::{ByteRange, CodeRange, Manifest, Project, RegisterBinding, S
 
 use super::*;
 
+mod cleanup;
+
 const GBA_CALLER: Address = Address { context: arch_gba::THUMB, pc: 0x0800_0100 };
 const GBA_HELPER: Address = Address { context: arch_gba::THUMB, pc: 0x0800_0120 };
 const MIPS_CALLER: Address = Address { context: arch_mips::MIPS, pc: 0x1000 };
 const MIPS_HELPER: Address = Address { context: arch_mips::MIPS, pc: 0x1020 };
 const THUMB_ZERO: &[u8] = &[0, 0x29, 0, 0xd1, 0, 0x20, 0x70, 0x47]; // cmp r1,#0; bne +0; mov r0,#0; bx lr
-const THUMB_SWAP: &[u8] = &[0x02, 0x46, 0x08, 0x46, 0x11, 0x46, 0x70, 0x47];
+// ARMv4T low-register copies use LSLS #0 (sets N/Z); low-to-low high-register MOV is reserved.
+const THUMB_SWAP: &[u8] = &[0x02, 0x00, 0x08, 0x00, 0x11, 0x00, 0x70, 0x47];
 const THUMB_LOAD: &[u8] = &[0, 0x68, 0x70, 0x47]; // ldr r0,[r0]; bx lr
 const MIPS_ID: &[u8] = &[0, 0x80, 0x10, 0x25, 0x03, 0xe0, 0, 8, 0, 0, 0, 0];
 const TOTAL_SPEC: &str = "fn @total(%a: bv32, %b: bv32) -> bv32 {
@@ -49,6 +52,15 @@ fn contract(abi: &Abi<'_>, args: usize, results: usize) -> SummaryContract {
 fn bound(
     abi: &Abi<'_>, target: Address, bytes: &[u8], spec: &str, contract: SummaryContract, reads: Vec<ByteRange>,
 ) -> Result<BoundSummaries, String> {
+    bound_with_footprint(abi, target, bytes, spec, contract, SummaryFootprint {
+        memory_reads: reads, ..SummaryFootprint::default()
+    })
+}
+
+fn bound_with_footprint(
+    abi: &Abi<'_>, target: Address, bytes: &[u8], spec: &str, contract: SummaryContract,
+    mut footprint: SummaryFootprint,
+) -> Result<BoundSummaries, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let scratch = loop {
         let path = std::env::temp_dir().join(format!("ir-l3-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -64,11 +76,8 @@ fn bound(
         isa: isa.into(), abi: abi_name.into(), contracts: vec![], rule_packs: vec![],
         code: vec![CodeRange { context: target.context.0, start: target.pc, end: target.pc + bytes.len() as u64 }], memory: vec![],
     };
-    let footprint = SummaryFootprint {
-        register_reads: contract.parameters.iter().map(|r| r.register).collect(),
-        register_writes: contract.results.iter().map(|r| r.register).collect(), memory_reads: reads,
-        ..SummaryFootprint::default()
-    };
+    footprint.register_reads.extend(contract.parameters.iter().map(|r| r.register));
+    footprint.register_writes.extend(contract.results.iter().map(|r| r.register));
     let row = VerifiedSummary::seal(target.into(), bytes, bytes, "specs/scalar.ir".into(), spec, contract,
         Verification::CraneliftDifferential { cases: 4, seed: 0 }, footprint, abi)?;
     fs::create_dir_all(scratch.0.join("facts/specs")).map_err(|e| e.to_string())?;
@@ -84,6 +93,7 @@ fn bound(
 struct Probe {
     regs: BTreeMap<RegId, Bits>,
     stores: Vec<(u64, Bits)>,
+    snapshots: Vec<BTreeMap<RegId, Bits>>,
 }
 
 impl MachineEnv for Probe {
@@ -92,8 +102,12 @@ impl MachineEnv for Probe {
             Event::ReadReg(r, w) => Ok(Some(self.regs.get(&r).cloned().unwrap_or(Bits::from_u64(w, 0)))),
             Event::WriteReg(r, value) => { self.regs.insert(r, value.clone()); Ok(None) }
             Event::WriteMem(addr, _, value) => { self.stores.push((addr, value.clone())); Ok(None) }
-            e @ (Event::ReadMem(..) | Event::ReadInput(..) | Event::Trap(..) | Event::Barrier(..)
-                | Event::DeviceRead(..) | Event::DeviceWrite(..)) => Err(format!("unexpected fixture event {e:?}")),
+            Event::Trap(_) | Event::Barrier(_) => {
+                self.snapshots.push(self.regs.clone());
+                Ok(None)
+            }
+            e @ (Event::ReadMem(..) | Event::ReadInput(..) | Event::DeviceRead(..) | Event::DeviceWrite(..)) =>
+                Err(format!("unexpected fixture event {e:?}")),
         }
     }
 }

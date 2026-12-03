@@ -571,7 +571,11 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
             && let Some(base) = observation.constant_base
         {
             let origin = zero_index_address(*m, base, observation);
-            join(base);
+            // A normalized base already at the zero-index coordinate needs
+            // only one join; the distinct arithmetic anchor still matters.
+            if base != origin {
+                join(base);
+            }
             join(origin);
             indexed.push((StrideKey { base: origin, stride: observation.stride }, i, 0));
         }

@@ -181,7 +181,7 @@ impl CatalogEntry {
 
     fn failed(&mut self, why: String) {
         self.wire.failure = Some(why);
-        self.wire.unresolved = true;
+        self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;
         self.wire.effects.unknown_read = true;
         self.wire.effects.unknown_write = true;
@@ -198,9 +198,10 @@ impl CatalogEntry {
         self.wire.ops = self.size.ops;
         if f.blocks.len() > limit {
             self.failed("canonical function exceeds block limit".into());
-            return;
+            // Keep the already discovered call witnesses, but never publish liveness or types.
         }
         self.direct.extend(direct_calls(f));
+        self.wire.local_unresolved |= f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none());
         for edge in found.edges().iter().filter(|e| e.function == entry) {
             let block = edge.analysis_site.and_then(|site| match site {
                 Site::Term(block) => Some(block),
@@ -227,7 +228,7 @@ impl CatalogEntry {
             };
             self.edges.push(LocatedEdge {
                 site: block,
-                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind: kind.into(), reads: Vec::new() },
+                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind: kind.into(), reads: None },
             });
         }
         // A canonical discovery provides a witnessed source for every direct call.
@@ -236,7 +237,7 @@ impl CatalogEntry {
         for &(block, target) in &self.direct {
             if !witnessed.contains(&block) {
                 self.wire.diagnostics.push(format!("direct call to {} lacks source provenance", address(target)));
-                self.wire.unresolved = true;
+                self.wire.local_unresolved = true;
             }
         }
     }
@@ -298,7 +299,10 @@ fn collect_catalog(
                 // The single-root discovery could not admit it; the outer catalog did.
                 continue;
             }
-            item.wire.unresolved |= !informative(&d.kind);
+            // A cap on admitting a named callee does not hide the local outgoing edge.
+            let known_external = d.kind == DiagnosticKind::FunctionLimit
+                && d.target.is_some_and(|target| item.direct.iter().any(|&(_, a)| a == target));
+            item.wire.local_unresolved |= !known_external && !informative(&d.kind);
             item.wire.diagnostics.push(diagnostic_message(d));
         }
     }
@@ -363,7 +367,6 @@ fn finalize(
         let start = Instant::now();
         for &(_, target) in &item.direct {
             if !indices.get(&target).is_some_and(|&i| available[i]) {
-                item.wire.unresolved = true;
                 item.wire.diagnostics.push(format!("direct call target {} not analyzed", address(target)));
             }
         }
@@ -382,9 +385,13 @@ fn finalize(
         item.wire.calls.dedup_by(|later, first| {
             let same = (later.source, later.target, &later.kind) == (first.source, first.target, &first.kind);
             if same {
-                first.reads.append(&mut later.reads);
-                first.reads.sort_unstable();
-                first.reads.dedup();
+                if let (Some(a), Some(b)) = (&mut first.reads, &mut later.reads) {
+                    a.append(b);
+                    a.sort_unstable();
+                    a.dedup();
+                } else {
+                    first.reads = None; // An unknown observation dominates the union.
+                }
             }
             same
         });
@@ -473,6 +480,11 @@ pub fn build_profiled(
     let mut schemes = BTreeMap::<Address, Scheme>::new();
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
+    for item in catalog.iter().filter(|item| item.wire.failure.is_some()) {
+        for &(_, callee) in &item.direct {
+            caller_use.entry(callee).or_default().incomplete = true;
+        }
+    }
     for (id, mut members) in components.into_iter().enumerate() {
         members.retain(|&i| catalog[i].wire.failure.is_none());
         if members.is_empty() {
@@ -522,13 +534,13 @@ pub fn build_profiled(
                     for edge in &mut item.edges {
                         if matches!(edge.wire.kind.as_str(), "direct" | "trace:call" | "trace:project_call" | "human:call")
                             && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
-                            edge.wire.reads.clone_from(regs);
+                            edge.wire.reads = Some(regs.clone());
                         }
                     }
                     let mut summary = records.remove(&a).expect("checked coverage");
                     summary.name = std::mem::take(&mut item.wire.name);
                     summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
-                    summary.unresolved |= item.wire.unresolved || effects[&a].unresolved_indirect || summary.effects.unknown_call;
+                    summary.local_unresolved = item.wire.local_unresolved;
                     summary.diagnostics.append(&mut item.wire.diagnostics);
                     item.wire = summary;
                     item.times.aggregation += start.elapsed();

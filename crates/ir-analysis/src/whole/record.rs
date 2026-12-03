@@ -313,6 +313,7 @@ pub(super) fn summarize(
             machine_return_sites,
             shapes: schemas.finish(),
             effects: EffectFlags {
+                unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,
                 unknown_read: local.unknown_memory_read,
                 unknown_write: local.unknown_memory_write,

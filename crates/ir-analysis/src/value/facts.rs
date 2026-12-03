@@ -1,6 +1,8 @@
 //! The point at which a path-sensitive analysis may safely specialize *all* uses of SSA.
-use super::{ValueAnalysis, analyze};
-use ir_core::{ast::{Function, ValueId}, verify::verify};
+use super::{ValueAnalysis, analyze, analyze_verified_with_abi_stack};
+use crate::frame::FrameContract;
+use arch_common::Abi;
+use ir_core::{ast::{Function, ValueId}, provenance::Provenance, verify::verify};
 use ir_passes::{saturate::{self, KnownBits, RulePacks}, simplify::simplify};
 use std::{collections::HashMap, fmt};
 
@@ -46,6 +48,22 @@ pub fn optimize_with_fact_sources(
     Ok(ir_passes::saturate_with_fact_sources(f, source, &facts)?.provenance)
 }
 
+/// Clean an independent presentation copy under its selected frame contract.
+pub(crate) fn clean_with_fact_sources(
+    f: &mut Function,
+    source: &Provenance,
+    abi: &Abi<'_>,
+    frame: FrameContract,
+    packs: RulePacks,
+) -> Result<Provenance, String> {
+    verify(f)?;
+    let facts = match frame {
+        FrameContract::AbiPrivateLocals => analyze_verified_with_abi_stack(f, abi)?,
+        FrameContract::StrictFlatMemory => super::analyze_verified(f)?,
+    }.definition_known_bits();
+    Ok(ir_passes::clean_with_pack_sources(f, source, &facts, packs)?.provenance)
+}
+
 /// Counts exclude terminators. Both alternatives start from the *same* canonical IR;
 /// neither mutates the function whose provenance the inspector presents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,7 +93,87 @@ pub fn compare_saturation(f: &Function) -> Result<SaturationCounts, String> {
 mod tests {
     use super::*;
     use ir_core::text::parse;
-    use ir_core::ast::{BlockId, Operand};
+    use ir_core::ast::{BlockId, Operand, Width};
+
+    #[test]
+    fn abi_stack_facts_follow_reads_not_calls_or_register_names() -> Result<(), String> {
+        let f = parse("fn @stack_reads(%replacement: bv32) -> (bv32, bv32, bv32, bv32, bv32) {
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %odd: bv32 = sub %sp, 13:bv32
+                write_reg[4, bv32] %odd
+                %frame: bv32 = sub %sp, 24:bv32
+                write_reg[13, bv32] %frame
+                call 0:bv32, 0x1000:bv32, resume(%odd)
+            resume(%snapshot: bv32):
+                %post_call: bv32 = read_reg[13, bv32]
+                %saved: bv32 = read_reg[4, bv32]
+                write_reg[13, bv32] %saved
+                %copied: bv32 = read_reg[13, bv32]
+                barrier[fence]
+                %clobbered: bv32 = read_reg[13, bv32]
+                write_reg[13, bv32] %snapshot
+                %restored: bv32 = read_reg[13, bv32]
+                write_reg[13, bv32] %replacement
+                %overwritten: bv32 = read_reg[13, bv32]
+                ret %post_call, %copied, %clobbered, %restored, %overwritten
+        }")?;
+        let abi = Abi { call_return_stack_adjust: 6, ..arch_gba::AAPCS };
+        let bits = analyze_verified_with_abi_stack(&f, &abi)?.definition_known_bits();
+        let read = |i: usize| bits.get(&f.blocks[1].insts[i].results[0].id).copied();
+        assert_eq!(read(0), Some(KnownBits { zero: 1, one: 6 })); // -24 + 6
+        assert_eq!(read(3), Some(KnownBits { zero: 4, one: 3 })); // -13
+        assert_eq!(read(5), None);
+        assert_eq!(read(7), read(3));
+        assert_eq!(read(9), None);
+        Ok(())
+    }
+
+    #[test]
+    fn call_adjustment_and_alignment_use_the_pointer_width() -> Result<(), String> {
+        let f = parse("fn @narrow() -> (bv8) {
+            entry:
+                %sp: bv8 = read_reg[13, bv8]
+                %frame: bv8 = sub %sp, 10:bv8
+                write_reg[13, bv8] %frame
+                call 0:bv32, 1:bv8, resume
+            resume:
+                %sp8: bv8 = read_reg[13, bv8]
+                ret %sp8
+        }")?;
+        let abi = Abi {
+            pointer_width: Width::B8,
+            stack_alignment: 512,
+            call_return_stack_adjust: 261,
+            ..arch_gba::AAPCS
+        };
+        let bits = analyze_verified_with_abi_stack(&f, &abi)?.definition_known_bits();
+        let insts = &f.blocks[1].insts;
+        // The aligned entry has all eight bits clear; -10 + 261 == 251 mod 256.
+        assert_eq!(bits[&insts[0].results[0].id], KnownBits { zero: 4, one: 251 });
+        let wider = Abi { pointer_width: Width::B16, ..abi };
+        assert!(analyze_verified_with_abi_stack(&f, &wider)?.definition_known_bits().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_backedge_with_a_replacement_sp_invalidates_the_read() -> Result<(), String> {
+        let f = parse("fn @loop(%again: bv1, %replacement: bv32) -> (bv32) {
+            entry:
+                call 0:bv32, 0x1000:bv32, resume
+            resume:
+                %sp: bv32 = read_reg[13, bv32]
+                br_if %again, replace, done
+            replace:
+                write_reg[13, bv32] %replacement
+                jump resume
+            done:
+                ret %sp
+        }")?;
+        let bits = analyze_verified_with_abi_stack(&f, &arch_gba::AAPCS)?.definition_known_bits();
+        assert!(!bits.contains_key(&f.blocks[1].insts[0].results[0].id));
+        Ok(())
+    }
 
     #[test]
     fn definition_masks_do_not_leak_facts_from_a_use() -> Result<(), String> {

@@ -179,6 +179,15 @@ impl StackAddress {
         }
     }
 
+    // The aligned entry pointer and any sign extension leave these low bits
+    // unchanged; signed offsets still add modulo the aligned region.
+    fn low_offset(self) -> u64 {
+        match self.form {
+            StackForm::Extended(tail) => self.offset.wrapping_add(tail) as u64,
+            StackForm::Native | StackForm::Word => self.offset as u64,
+        }
+    }
+
     fn displacement(self, abi: &Abi<'_>, contract: FrameContract) -> Option<i64> {
         let word = abi.pointer_displacement.word_width(abi.pointer_width);
         let offset = match self.form {
@@ -367,10 +376,7 @@ fn binary(
         (Binary::And, Stack(address), Const(bits)) | (Binary::And, Const(bits), Stack(address)) => {
             let cleared = !bits & mask;
             // These bits of (entry SP + offset) are known from alignment alone.
-            let low = match address.form {
-                StackForm::Extended(tail) => address.offset.wrapping_add(tail) as u64,
-                StackForm::Native | StackForm::Word => address.offset as u64,
-            };
+            let low = address.low_offset();
             let aligned_bits = (entry_alignment - 1) & mask;
             if bits & !aligned_bits == 0 {
                 return Some(constant(low & bits));
@@ -636,6 +642,32 @@ impl Exposure {
     }
 }
 
+/// Exact offsets modulo the ABI alignment at each native-width SP read.
+/// The caller must assume ABI-preserved calls, including the return adjustment.
+/// Use fixed-point definitions so an exact offset on just one path is not a fact.
+pub(crate) fn stack_read_residues<'a>(
+    f: &'a Function,
+    abi: &Abi<'_>,
+) -> Result<(u64, impl Iterator<Item = (ValueId, u64)> + use<'a>), String> {
+    stack_word_width(abi)?;
+    let read = Op::ReadReg(abi.stack_pointer, abi.pointer_width);
+    let mask = u64::from(abi.stack_alignment - 1) & (u64::MAX >> (64 - abi.pointer_width.bits()));
+    let values = if mask == 0 { Values::new() } else { affine(f, abi, &mut Registers::new())?.values };
+    let reads = f.blocks.iter().flat_map(|b| &b.insts).filter_map(move |inst| {
+        if mask != 0 && inst.op == read && let Fact::Stack(address) = values[&inst.results[0].id].fact {
+            Some((inst.results[0].id, address.low_offset() & mask))
+        } else {
+            None
+        }
+    });
+    Ok((mask, reads))
+}
+
+struct Affine {
+    values: Values,
+    inputs: Vec<Option<Inputs>>,
+}
+
 /// Recover accesses whose address is a single constant displacement from entry SP on all paths,
 /// using [`FrameContract::AbiPrivateLocals`].
 pub fn recover(f: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
@@ -657,12 +689,7 @@ pub fn recover_with_contract(
     recover_verified(f, abi, contract, None)
 }
 
-pub(crate) fn recover_verified(
-    f: &Function,
-    abi: &Abi<'_>,
-    contract: FrameContract,
-    context: Option<ContextId>,
-) -> Result<Frame, String> {
+fn stack_word_width(abi: &Abi<'_>) -> Result<Width, String> {
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());
     }
@@ -675,7 +702,10 @@ pub(crate) fn recover_verified(
     {
         return Err("invalid signed ABI pointer word width".into());
     }
+    Ok(word)
+}
 
+fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers) -> Result<Affine, String> {
     let mut values = definitions(f);
     let mut inputs: Vec<Option<Inputs>> = f.blocks.iter().map(|_| None).collect();
     // Entry has an implicit predecessor even when an IR edge branches back to it.
@@ -688,7 +718,6 @@ pub(crate) fn recover_verified(
         queued: vec![false; f.blocks.len()],
     };
     work.push(0);
-    let mut regs = Registers::new();
     // Charge block visits to initial reachability, at most two losses of precision per
     // input component, or up to three notifications (including first definition) per SSA use.
     let reg_count = f
@@ -724,11 +753,11 @@ pub(crate) fn recover_verified(
         }
         for inst in &body.insts {
             if let Op::WriteReg(reg, width) = inst.op {
-                write_reg(&mut regs, reg, width, operand(&values, &inst.args[0]), abi);
+                write_reg(regs, reg, width, operand(&values, &inst.args[0]), abi);
             } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
                 regs.clear();
             } else if let Some(binding) = inst.results.first() {
-                let fact = result(inst, &values, &regs, abi);
+                let fact = result(inst, &values, regs, abi);
                 work.define(&mut values, binding.id, fact);
                 if inst.results.len() > 1 {
                     let taint = stack_taint(inst, &values);
@@ -771,7 +800,7 @@ pub(crate) fn recover_verified(
             let dest = edge.block.0 as usize;
             let params = edge.args.iter().map(|arg| operand(&values, arg));
             let changed = if let Some(input) = &mut inputs[dest] {
-                input.merge(&regs, params)
+                input.merge(regs, params)
             } else {
                 inputs[dest] = Some(Inputs {
                     regs: regs.clone(),
@@ -784,6 +813,18 @@ pub(crate) fn recover_verified(
             }
         }
     }
+    Ok(Affine { values, inputs })
+}
+
+pub(crate) fn recover_verified(
+    f: &Function,
+    abi: &Abi<'_>,
+    contract: FrameContract,
+    context: Option<ContextId>,
+) -> Result<Frame, String> {
+    let word = stack_word_width(abi)?;
+    let mut regs = Registers::new();
+    let Affine { values, inputs } = affine(f, abi, &mut regs)?;
 
     // Emit only fixed-point facts, not provisional offsets seen on the first pass through a loop.
     let mut frame = Frame {

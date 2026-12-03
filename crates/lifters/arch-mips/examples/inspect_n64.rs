@@ -601,7 +601,7 @@ mod tests {
         let snapshot = Index::read(fs::read(&index_path)?.as_slice())?;
         assert!(snapshot.header.contracts.iter().any(|c| c == "reachable_mapped_boot_only_no_rom_scan"));
         let boot = snapshot.functions.iter().find(|f| f.entry.1 == root).ok_or("missing boot root")?;
-        assert!(boot.unresolved, "project evidence cannot prove the unresolved transfer");
+        assert!(boot.local_unresolved, "project evidence cannot prove the unresolved transfer");
         for (target, kind) in [(root + 16, "human:branch"), (root + 24, "trace:project_call")] {
             assert!(boot.calls.iter().any(|edge| edge.source.1 == root + 8
                 && edge.target.1 == target && edge.kind == kind));

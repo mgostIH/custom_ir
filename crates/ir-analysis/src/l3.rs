@@ -4,6 +4,7 @@ mod guards;
 mod inline;
 mod inputs;
 mod liveness;
+mod tidy;
 pub(crate) mod state;
 pub use inputs::CalleeInputs;
 pub use state::{analyze, StatefulCall, StatefulDisposition};
@@ -24,7 +25,8 @@ pub const ABI_PRIVATE_PROJECTION_CONTRACT: &str = "normal memory; ABI result and
 pub enum Projection {
     /// ABI return observation, with no stack-effect forgiveness. Uncovered calls are opaque.
     NoPrivateStack,
-    /// Additionally assume ABI-only inputs at residual calls and ordinary unobserved callee stack.
+    /// Also project ABI-unobservable writes, assuming ABI-only inputs at uncovered
+    /// direct calls and ordinary unobserved callee stack.
     AbiPrivate,
 }
 
@@ -185,8 +187,11 @@ pub fn substitute_with_inputs(
         }
     }
     drop(guard_analysis);
+    let calls = liveness::Calls { abi, summaries, inputs };
+    let covered: Vec<_> = plans.iter().map(|plan| plan.as_ref()
+        .filter(|p| p.unresolved.is_empty()).map(|p| p.summary)).collect();
     if plans.iter().any(Option::is_some) {
-        for (n, reason) in liveness::reject(f, abi, summaries, projection, inputs, &mut plans)? {
+        for (n, reason) in liveness::reject(f, projection, &calls, &covered, &mut plans)? {
             let id = BlockId(n as u32);
             let site = Site::Term(id);
             retained.insert(id, RetainedCall { callee: destination(&f.blocks[n].term), site, pc: pc(site), reason });
@@ -194,25 +199,42 @@ pub fn substitute_with_inputs(
     }
     let mut provenance = source.clone();
     let mut applied = Vec::new();
-    if plans.iter().any(Option::is_some) {
+    if plans.iter().any(Option::is_some) || projection == Projection::AbiPrivate {
         let mut view = f.clone();
-        let mut fresh = Fresh::new(&view);
         let mut fallbacks = Vec::new();
-        for (n, plan) in plans.into_iter().enumerate().filter_map(|(n, plan)| Some((n, plan?))) {
-            let site = Site::Term(BlockId(n as u32));
-            let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan)?;
-            let record = &plan.summary.record;
-            let mode = ApplicationMode::from(&record.verification);
-            if let Some(fallback) = fallback { fallbacks.push((applied.len(), fallback)); }
-            applied.push(Application {
-                callee: plan.callee, site, pc: pc(site), mode, projection, guarded: false,
-                contract: record.contract.clone(), reason: plan.reason,
-            });
+        if plans.iter().any(Option::is_some) {
+            let mut fresh = Fresh::new(&view);
+            for (n, plan) in plans.into_iter().enumerate().filter_map(|(n, plan)| Some((n, plan?))) {
+                let site = Site::Term(BlockId(n as u32));
+                let fallback = inline::materialize(&mut view, &mut provenance, BlockId(n as u32), &mut fresh, &plan)?;
+                let record = &plan.summary.record;
+                let mode = ApplicationMode::from(&record.verification);
+                if let Some(fallback) = fallback { fallbacks.push((applied.len(), fallback)); }
+                applied.push(Application {
+                    callee: plan.callee, site, pc: pc(site), mode, projection, guarded: false,
+                    contract: record.contract.clone(), reason: plan.reason,
+                });
+            }
         }
-        let no_readonly = ir_passes::ReadOnlyImage::new(&[])?;
-        let cleaned = ir_passes::canonicalize_with_sources(&mut view, &provenance, &no_readonly)?;
-        provenance = cleaned.provenance;
-        let calls: HashSet<_> = cleaned.terminators.into_iter().zip(&view.blocks).filter_map(|(origin, b)| {
+        let mut origins = if applied.is_empty() {
+            (0..view.blocks.len()).map(|n| BlockId(n as u32)).collect()
+        } else {
+            let no_readonly = ir_passes::ReadOnlyImage::new(&[])?;
+            let cleaned = ir_passes::canonicalize_with_sources(&mut view, &provenance, &no_readonly)?;
+            provenance = cleaned.provenance;
+            cleaned.terminators
+        };
+        if projection == Projection::AbiPrivate {
+            let mut cleaned = false;
+            loop {
+                let trimmed = liveness::trim_writes(&mut view, &mut provenance, &calls, &origins, &covered)?;
+                if cleaned && !trimmed { break; }
+                // Cleanup can fold a branch or discard a block that demanded a write.
+                tidy::clean(&mut view, &mut provenance, &mut origins)?;
+                cleaned = true;
+            }
+        }
+        let calls: HashSet<_> = origins.into_iter().zip(&view.blocks).filter_map(|(origin, b)| {
             matches!(b.term, Term::Call { .. }).then_some(origin)
         }).collect();
         retained.retain(|site, _| calls.contains(site));

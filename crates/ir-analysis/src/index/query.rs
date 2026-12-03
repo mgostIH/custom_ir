@@ -96,7 +96,7 @@ impl Index {
                 edges.sort_unstable();
                 for edge in edges {
                     found = true;
-                    writeln!(out, "  {} via {} at {} continuation-reads={:?}", label(function.entry), edge_label(edge), edge.source, edge.reads)?;
+                    writeln!(out, "  {} via {} at {} continuation-reads={}", label(function.entry), edge_label(edge), edge.source, Reads(&edge.reads))?;
                 }
             }
             if !found {
@@ -113,7 +113,7 @@ impl Index {
             } else {
                 writeln!(out, "  no indexed body; caller information incomplete")?;
             }
-            let unresolved = self.functions.iter().filter(|f| f.unresolved || f.effects.unknown_call || f.failure.is_some()).count();
+            let unresolved = self.functions.iter().filter(|f| f.local_unresolved || f.effects.unknown_call || f.effects.unresolved_indirect || f.failure.is_some()).count();
             if unresolved != 0 {
                 writeln!(out, "  {unresolved} functions have unresolved transfers, unknown calls or unavailable bodies; incoming list is not exhaustive")?;
             }
@@ -127,15 +127,19 @@ impl Index {
             for edge in edges {
                 write!(out, "  {} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
                 if is_call(edge) {
-                    write!(out, " continuation-reads={:?}", edge.reads)?;
+                    write!(out, " continuation-reads={}", Reads(&edge.reads))?;
                 }
                 writeln!(out)?;
             }
             if focus.calls.is_empty() {
                 writeln!(out, "  no recorded transfers")?;
             }
-            if focus.unresolved || focus.effects.unknown_call {
-                writeln!(out, "  unresolved transfers or unknown calls; outgoing list is not exhaustive")?;
+            if focus.local_unresolved {
+                writeln!(out, "  unresolved local transfers; outgoing list is not exhaustive")?;
+            } else if focus.effects.unknown_call {
+                writeln!(out, "  transitive callees have unknown calls or unavailable bodies")?;
+            } else if focus.effects.unresolved_indirect {
+                writeln!(out, "  transitive callees have unresolved transfers")?;
             }
             if focus.machine_returns != 0 {
                 write!(out, "  machine returns: {}", focus.machine_returns)?;
@@ -213,7 +217,7 @@ impl Index {
             ops += u64::from(function.ops);
             returns += u64::from(function.machine_returns);
             failed += usize::from(function.failure.is_some());
-            unresolved += usize::from(function.unresolved);
+            unresolved += usize::from(function.local_unresolved || function.effects.unknown_call || function.effects.unresolved_indirect || function.failure.is_some());
             unknown_callers += usize::from(function.unknown_callers);
             unknown_calls += usize::from(function.effects.unknown_call);
             unknown_reads += usize::from(function.effects.unknown_read);
@@ -246,6 +250,14 @@ impl Index {
             census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees)")?;
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
+    }
+}
+
+struct Reads<'a>(&'a Option<Vec<u16>>);
+
+impl fmt::Display for Reads<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 { Some(reads) => write!(f, "{reads:?}"), None => f.write_str("unknown") }
     }
 }
 

@@ -106,11 +106,11 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     index.objects = vec![object(0x200, 8, "shared"), object(0x204, 2, "nested"), object(0x300, 8, "shared")];
     let mut caller = function(Pc(1, 0x100), "same", vec![access(0x204, 0, 16, false, None)]);
     caller.calls = ["direct", "static_local", "human:call", "trace:project_call"].into_iter().enumerate().map(|(i, kind)| CallEdge {
-        target: Pc(0, 0x100), kind: kind.into(), source: Pc(1, 0x108 + 2 * i as u64), reads: vec![1],
+        target: Pc(0, 0x100), kind: kind.into(), source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]),
     }).collect();
     let mut target = function(Pc(0, 0x100), "same", vec![]);
     target.unknown_callers = true;
-    target.unresolved = true;
+    target.local_unresolved = true;
     target.caller_dead = vec![0];
     index.functions = vec![caller, target];
     // A symbol that looks like a literal must not choose one of two code modes.
@@ -213,7 +213,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":1", "\"version\":9", "version"),
+        ("\"version\":2", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),

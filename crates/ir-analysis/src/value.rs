@@ -6,6 +6,7 @@ pub use facts::{
     SaturationCounts, compare_saturation, optimize_with_fact_sources, optimize_with_facts,
     optimize_with_rule_packs,
 };
+pub(crate) use facts::clean_with_fact_sources;
 
 pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
@@ -45,6 +46,7 @@ struct EntryStackPointer {
 struct Assumptions<'a, 'image> {
     image: Option<&'a ReadOnlyImage<'image>>,
     entry_sp: Option<&'a EntryStackPointer>,
+    stack_reads: Option<&'a Env>,
 }
 
 impl Assumptions<'_, '_> {
@@ -352,6 +354,13 @@ impl ValueAnalysis {
         let mut dirty = false;
         for inst in &body.insts {
             budget.spend(1 + inst.args.len() + inst.results.len())?;
+            if let Some(reads) = assumptions.stack_reads
+                && matches!(inst.op, Op::ReadReg(..))
+                && let Some(&known) = reads.get(&inst.results[0].id)
+            {
+                values.insert(inst.results[0].id, known);
+                continue;
+            }
             if *preserves_entry_sp && let Some(sp) = assumptions.entry_sp {
                 if inst.op == Op::ReadReg(sp.reg, sp.value.width()) {
                     values.insert(inst.results[0].id, sp.value);
@@ -762,7 +771,7 @@ pub fn analyze_with_entry_stack_alignment(f: &Function, abi: &Abi<'_>) -> Result
             .restrict_known_bits(u64::from(abi.stack_alignment - 1), 0)
             .expect("an aligned pointer always has a witness"),
     });
-    analyze_verified_with(f, Assumptions { image: None, entry_sp: entry_sp.as_ref() })
+    analyze_verified_with(f, Assumptions { entry_sp: entry_sp.as_ref(), ..Assumptions::default() })
 }
 
 /// Analyze a function already checked by the IR verifier.
@@ -774,7 +783,25 @@ pub(crate) fn analyze_verified_with_image(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<ValueAnalysis, String> {
-    analyze_verified_with(f, Assumptions { image, entry_sp: None })
+    analyze_verified_with(f, Assumptions { image, ..Assumptions::default() })
+}
+
+/// Verified ABI-private input only: unlike entry-only alignment, the affine frame
+/// facts rely on ABI-preserved calls. They constrain the SSA result at the specific
+/// SP read, not the register itself at other sites or the values passed to a call.
+fn analyze_verified_with_abi_stack(f: &Function, abi: &Abi<'_>) -> Result<ValueAnalysis, String> {
+    let (mask, reads) = crate::frame::stack_read_residues(f, abi)?;
+    if mask == 0 {
+        return analyze_verified(f);
+    }
+    let top = AbsVal::top(abi.pointer_width);
+    let stack_reads = reads
+        .map(|(id, low)| {
+            let known = top.restrict_known_bits(mask ^ low, low).expect("a residue always fits its pointer");
+            (id, known)
+        })
+        .collect();
+    analyze_verified_with(f, Assumptions { stack_reads: Some(&stack_reads), ..Assumptions::default() })
 }
 
 fn analyze_verified_with(

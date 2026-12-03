@@ -90,7 +90,7 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<CallEdge>,
     #[serde(default, skip_serializing_if = "is_false")]
-    pub unresolved: bool,
+    pub local_unresolved: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +135,9 @@ mod ports {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EffectFlags {
+    /// A non-return indirect transfer in this function or an analyzed callee.
+    #[serde(skip_serializing_if = "is_false")]
+    pub unresolved_indirect: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub unknown_call: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -165,8 +168,9 @@ pub struct CallEdge {
     pub target: Pc,
     pub kind: String,
     pub source: Pc,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reads: Vec<u16>,
+    /// Absent if continuation analysis is unavailable; an empty known set is meaningful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<u16>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -208,7 +212,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-const VERSION: u32 = 1;
+// V1 omitted both unknown and proved-empty continuation reads. Do not silently upgrade.
+const VERSION: u32 = 2;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -337,6 +342,9 @@ impl Index {
         for function in &self.functions {
             if !entries.insert(function.entry) {
                 return Err(format!("duplicate index function entry {}", function.entry));
+            }
+            if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
+                return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
             }
             for access in &function.accesses {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;

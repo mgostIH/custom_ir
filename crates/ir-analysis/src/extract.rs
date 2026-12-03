@@ -7,7 +7,7 @@ use crate::{
         Strength::{Strong, Weak},
         *,
     },
-    stride::IndexedObservation,
+    stride::{AddressArithmetic, IndexedObservation},
     value::{AbsVal, ValueAnalysis},
 };
 use arch_common::{Abi, PointerDisplacement};
@@ -343,6 +343,11 @@ impl Extract<'_> {
     }
 
     fn constant_displacement(&self, i: &Inst, sub: bool) -> Option<(usize, i64)> {
+        // Absolute indexed accesses are not object displacements from their
+        // scaled scalar. This also applies when projecting an ABI address word.
+        if self.projection_barriers.contains(&i.results[0].id) {
+            return None;
+        }
         let lhs = self.constant(&i.args[0]).and_then(signed_constant);
         let rhs = self.constant(&i.args[1]).and_then(signed_constant);
         match (lhs, rhs) {
@@ -372,9 +377,6 @@ impl Extract<'_> {
         }
         let (base, delta) = self
             .defining_inst(operand)
-            // Still project to the address word itself. A recovered absolute base
-            // is not a displacement from its scalar index, including at stride one.
-            .filter(|i| !self.projection_barriers.contains(&i.results[0].id))
             .and_then(|i| {
                 let Op::Binary(op @ (Binary::Add | Binary::Sub)) = i.op else {
                     return None;
@@ -413,7 +415,7 @@ impl Extract<'_> {
 
     fn arithmetic(&mut self, i: &Inst, x: Node, y: Node, result: Node, sub: bool) {
         let width = i.results[0].width;
-        if width.bits() > 64 || self.projection_barriers.contains(&i.results[0].id) {
+        if width.bits() > 64 {
             return;
         }
         let Some((base, delta)) = self.constant_displacement(i, sub) else {
@@ -908,29 +910,24 @@ pub(crate) fn extract(
             slots.insert(site, Content::Stack(offset));
         }
     }
-    let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.access.site, a.access)).collect();
+    let indexed: BTreeMap<_, _> = indexed.into_iter().map(|a| (a.access.site, a)).collect();
     let mut strided = BTreeMap::new();
     for (site, addr, mut field, val) in std::mem::take(&mut x.mem) {
         let origins = x.origins(site);
-        if let Some(a) = indexed.get(&site) {
-            let Site::Inst(block, _) = site else {
-                unreachable!("strided memory instruction")
-            };
+        if let Some(observation) = indexed.get(&site) {
+            let a = &observation.access;
             let base = x.arg(&a.base);
-            let constant_base = ranges
-                .operand(block, &a.base)
-                .and_then(AbsVal::unsigned)
-                .and_then(|(lo, hi)| (lo == hi).then_some(lo));
+            let constant_base = observation.constant_base;
             if !matches!(
                 a.arithmetic,
-                crate::stride::AddressArithmetic::SignExtended { word, .. }
+                AddressArithmetic::SignExtended { word, .. }
                     if x.known_noncanonical(base, word, constant_base)
             ) {
                 x.require(base, Tag::Pointer, Strong, &origins);
             }
             let constant_base =
                 constant_base.map(|base| a.arithmetic.canonical_base(base, x.pointer_width));
-            let offset = a.arithmetic.object_offset(a.offset).expect("checked logical offset");
+            let field_offset = a.arithmetic.object_offset(a.offset).expect("checked logical offset");
             strided.insert(
                 site,
                 StridedAccess {
@@ -943,7 +940,7 @@ pub(crate) fn extract(
                     index_kind: a.index_kind,
                     count_bound: a.count_bound,
                     symbolic_bound: a.symbolic_bound,
-                    field: Field { offset, ..field },
+                    field: Field { offset: field_offset, ..field },
                     payload: val,
                 },
             );

@@ -2,7 +2,7 @@ use arch_common::Lifted;
 use arch_gba::{AAPCS, ARM};
 use ir_analysis::{
     discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets, discover, discover_with_observed},
-    index::{FunctionSummary, Pc},
+    index::{FunctionSummary, Header, Index, Pc},
     whole,
 };
 use ir_core::{provenance::Address, text::parse};
@@ -94,7 +94,7 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     assert!(profile.functions.iter().all(|f| f.scc_members == 1 && f.materialized_nodes.is_some()));
     let caller = summary(&index, MAIN);
     let callee = summary(&index, CALLEE);
-    assert!(!caller.unresolved, "{caller:?}");
+    assert!(!caller.local_unresolved, "{caller:?}");
     assert_eq!(caller.inputs, [1]); // the callee really takes r0, not every ABI argument
     assert!(caller.input_types[&1].starts_with("ptr"), "{caller:?}");
     assert!(caller.shapes.iter().any(|s| s.contains("+4")), "{caller:?}");
@@ -103,7 +103,7 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     assert!(caller.accesses.is_empty()); // inherited type evidence is not a caller observation
     let edge = caller.calls.iter().find(|e| e.kind == "direct").expect("direct call");
     assert_eq!(edge.target, callee.entry);
-    assert_eq!(edge.reads, [0]);
+    assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
     assert_eq!(callee.outputs, [0, 1]);
     assert_eq!(callee.caller_dead, [1]);
     assert!(callee.unknown_callers); // an open image isn't proof about all callers
@@ -122,8 +122,8 @@ fn a_later_unknown_call_can_observe_either_abi_result() -> Result<(), String> {
     })?;
     let caller = summary(&index, MAIN);
     let callee = summary(&index, CALLEE);
-    assert!(caller.effects.unknown_call && caller.unresolved);
-    assert_eq!(caller.calls.iter().find(|e| e.kind == "direct").expect("direct call").reads, [0, 1]);
+    assert!(caller.effects.unknown_call && caller.local_unresolved);
+    assert_eq!(caller.calls.iter().find(|e| e.kind == "direct").expect("direct call").reads.as_deref(), Some([0, 1].as_slice()));
     assert!(callee.caller_dead.is_empty());
     Ok(())
 }
@@ -145,7 +145,7 @@ fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Res
     assert!(summary(&index, CALLEE).failure.as_deref().is_some_and(|s| s.contains("lift unavailable")));
     assert!(summary(&index, OTHER).failure.is_none());
     let caller = summary(&index, MAIN);
-    assert!(caller.failure.is_none() && caller.unresolved && caller.effects.unknown_call);
+    assert!(caller.failure.is_none() && !caller.local_unresolved && caller.effects.unknown_call);
     assert!(caller.calls.iter().any(|e| e.kind == "direct_external" && e.target == at(CALLEE).into()));
     assert!(caller.diagnostics.iter().any(|d| d.contains("not analyzed")));
     Ok(())
@@ -161,7 +161,7 @@ fn image_admission_cap_retains_the_direct_target_and_diagnostic() -> Result<(), 
     })?;
     assert_eq!(index.len(), 1);
     let caller = summary(&index, MAIN);
-    assert!(caller.unresolved && caller.effects.unknown_call);
+    assert!(!caller.local_unresolved && caller.effects.unknown_call);
     assert!(caller.calls.iter().any(|e| e.kind == "direct_external" && e.target == at(CALLEE).into()));
     assert!(caller.diagnostics.iter().any(|d| d.starts_with("FunctionLimit")));
     Ok(())
@@ -184,10 +184,51 @@ fn witnessed_entry_opens_a_root_without_proving_a_call() -> Result<(), String> {
     })?;
     assert_eq!(index.len(), 2);
     let dispatch = summary(&index, MAIN);
-    assert!(dispatch.unresolved && !dispatch.effects.unknown_call);
+    assert!(dispatch.local_unresolved && !dispatch.effects.unknown_call);
     assert!(dispatch.calls.iter().any(|e| e.kind == "trace:entry" && e.target == at(CALLEE).into()));
     assert!(!dispatch.calls.iter().any(|e| e.kind.starts_with("direct")));
     assert!(summary(&index, CALLEE).caller_dead.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cold_index_separates_failed_empty_and_transitively_unknown_continuations() -> Result<(), String> {
+    let run = |programs: &[(u64, &str)], block_limit| -> Result<Index, String> {
+        let limits = Limits { max_blocks_per_function: block_limit, ..Limits::default() };
+        let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], limits,
+            |entry| root(entry, programs))?;
+        let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
+            view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        Index::read(bytes.as_slice())
+    };
+    let callees = |index: &Index| -> Result<String, String> {
+        let mut output = Vec::new();
+        index.query("--callees", Some("caller"), &mut output)?;
+        String::from_utf8(output).map_err(|e| e.to_string())
+    };
+    let failed = run(&[(MAIN, CALLER), (CALLEE, BODY)], 1)?;
+    let caller = summary(&failed.functions, MAIN);
+    assert!(caller.failure.as_deref().is_some_and(|s| s.contains("block limit")));
+    assert_eq!(caller.calls.iter().find(|e| e.kind == "direct").expect("retained call").reads, None);
+    let text = callees(&failed)?;
+    assert!(text.contains("continuation-reads=unknown") && !text.contains("continuation-reads=[]"), "{text}");
+
+    let parent = "fn @parent() -> () { entry: call 0:bv32, 8192:bv32, done
+        done: write_reg[0, bv32] 1:bv32
+              write_reg[1, bv32] 2:bv32
+              ret }";
+    let indirect = "fn @indirect() -> () { entry: %target: bv32 = read_reg[4, bv32]
+        call 0:bv32, %target, done
+        done: ret }";
+    let known = run(&[(MAIN, parent), (CALLEE, indirect)], 10)?;
+    let caller = summary(&known.functions, MAIN);
+    assert!(!caller.local_unresolved && caller.effects.unknown_call);
+    assert_eq!(caller.calls[0].reads.as_deref(), Some([].as_slice()));
+    let text = callees(&known)?;
+    assert!(text.contains("continuation-reads=[]") && text.contains("transitive callees have unknown calls"), "{text}");
+    assert!(!text.contains("outgoing list is not exhaustive"), "{text}");
     Ok(())
 }
 
