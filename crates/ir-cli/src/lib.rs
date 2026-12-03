@@ -42,6 +42,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match command.as_ref().map(|c| c.to_str()) {
         None | Some(Some("help" | "--help" | "-h")) => help(rest.first()),
         Some(Some("inspect")) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
+        Some(Some("query")) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
+            help(Some(&OsString::from("query")))
+        }
         Some(Some("query")) => {
             let Some((index, queries)) = strings(rest).ok().and_then(|args| {
                 let (index, queries) = args.split_first()?;

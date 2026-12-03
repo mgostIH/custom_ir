@@ -1,5 +1,29 @@
 # PLAN.md — Multi-Level Lossless Binary Analysis IR
 
+## Status & Architecture Map
+
+The plan below is the original brief, kept as written. This table reconciles
+its phase gates with what shipped; [`REPORT.md`](REPORT.md) has the current
+verification results and [`docs/HISTORY.md`](docs/HISTORY.md) the per-milestone record.
+
+| Phase / gate | Status | Where it lives | Deviation from the plan |
+|---|---|---|---|
+| 0 Smoke test | Done, then removed | (`crates/smoke_ir` deleted) | Scaffolding only, as intended |
+| 1 L0 core, text format, verifier, evaluator | Done | `ir-core`, `ir-eval` | Arbitrary widths up to 65,535 bits |
+| 2 GBA lifter + Unicorn oracle | Done | `arch-gba`, `tools/diff_gba.py` | Plus ARM7-specific Rust goldens and live mGBA bus replay where Unicorn is not a hardware oracle |
+| 3 L0→L1 + Z3 translation validation | Done | `ir-passes`, `ir-core::smt`, `ir-sat::equiv` | Also pure-Rust SAT equivalence; cyclic CFGs are rejected, never weakened |
+| 4 FP IR + softfloat | Done | `ir-core::fp`, `ir-eval::softfloat` | Checked against Berkeley TestFloat (3,456,000 results) |
+| 5 egglog + second architecture | Done | `ir-passes::saturate` (5 rule packs, 140 rules), `arch-mips`, `arch-x86` | Rules proved in Z3 and Lean; per-ISA packs never imply ABI or alignment |
+| 6 L2 + Retypd-style types | Done (finite, observed-label solver) | `ir-analysis` (core), `ir-index` (whole ROM), `ir-report` (briefs, dossiers) | Not Retypd's full pushdown inference; a whole-ROM streaming index and queries were added |
+| 7 Hooks: Lean, SAT, native, concolic | Shipped beyond hooks | `ir-lean`, `ir-sat`, `ir-cranelift`, `ir-sat::concolic` | Lean exports semantics, proofs and certificates; L3 contract-bound summaries |
+| Hardening round | Done | `ir-fuzz`, `ir-cli` | Five-oracle differential fuzzer; one `custom-ir` CLI; `--checkout`/`POKEEMERALD_DIR` |
+
+Crate DAG (acyclic): `ir-core → ir-eval → ir-passes → ir-analysis → ir-index →
+ir-report`, with `ir-sat`, `ir-lean` and `ir-cranelift` beside them and `ir-cli`
+on top. The workspace layout in section 4 predates this split.
+
+---
+
 ## 1. Project Mission & Hard Constraints
 
 Build a **pure-Rust**, modular binary representation and analysis framework that preserves exact machine semantics at the lowest level while enabling clean algebraic simplification, static analysis (including Retypd-style polymorphic type recovery, `arXiv:1603.05495`), and future emulation/recompilation/concolic execution.

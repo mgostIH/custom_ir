@@ -1,0 +1,85 @@
+name: ci
+
+# Tier 1 is the offline gate every commit must pass: no ROM, emulator, solver,
+# prover or Python. Tier 2 runs the formal and oracle suites with Lean 4 and Z3.
+#
+# ir-sat depends on the sibling repository by path (../sat_solver). Until it is
+# hosted, these jobs need it checked out next to this workspace; replace the
+# placeholder repository below once it exists (or vendor it as a submodule).
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_OFFLINE: "false"
+
+jobs:
+  offline:
+    name: Tier 1 - offline tests and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: custom_ir
+      # The sibling SAT solver plugs in here, at ../sat_solver relative to the workspace.
+      - uses: actions/checkout@v4
+        with:
+          repository: OWNER/sat_solver # placeholder until sat_solver is published
+          path: sat_solver
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: custom_ir
+      - name: Fetch locked dependencies
+        working-directory: custom_ir
+        run: cargo fetch --locked
+      - name: Clippy (warnings denied)
+        working-directory: custom_ir
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests (includes the offline three-oracle differential fuzzer)
+        working-directory: custom_ir
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo test --locked --workspace
+
+  formal:
+    name: Tier 2 - Lean, Z3 and the five-oracle fuzzer
+    needs: offline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: custom_ir
+      - uses: actions/checkout@v4
+        with:
+          repository: OWNER/sat_solver # placeholder: same sibling checkout as tier 1
+          path: sat_solver
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: custom_ir
+      - name: Install elan (Lean toolchain pinned by crates/ir-lean/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v5
+      - name: Lean 4 kernel suite
+        working-directory: custom_ir
+        run: cargo test --locked -p ir-lean -- --ignored
+      - name: Z3 rewrite-rule suite and pack-registry consistency
+        working-directory: custom_ir
+        run: uv run tools/verify_rules.py
+      - name: Z3 translation-validation suite
+        working-directory: custom_ir
+        run: uv run tools/verify_equiv.py
+      - name: Five-oracle differential fuzzer (ir-eval, Cranelift, SAT, Z3, Lean)
+        working-directory: custom_ir
+        env:
+          IR_FUZZ_CASES: "256"
+        run: cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture

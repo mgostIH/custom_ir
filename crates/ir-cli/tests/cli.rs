@@ -72,6 +72,10 @@ fn help_and_unknown_commands() {
         assert!(text(&help.stdout).contains(command), "{command}");
         let usage = custom_ir(&["help", command]);
         assert!(usage.status.success() && !usage.stdout.is_empty(), "help {command}");
+        for flag in ["--help", "-h"] {
+            let inline = custom_ir(&[command, flag]);
+            assert!(inline.status.success() && !inline.stdout.is_empty(), "{command} {flag}: {}", text(&inline.stderr));
+        }
     }
     let unknown = custom_ir(&["frobnicate"]);
     assert!(!unknown.status.success() && text(&unknown.stderr).contains("unknown command"));

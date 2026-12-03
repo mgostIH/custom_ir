@@ -1,0 +1,145 @@
+# custom_ir
+
+A pure-Rust, multi-level binary IR for lossless lifting, verified simplification
+and static analysis of machine code. The first real target is the Game Boy
+Advance (ARM7TDMI: ARM and Thumb); VR4300 (N64, big-endian MIPS III) and an
+x86-64 subset share the same core. `cargo test` needs no ROM, emulator, solver,
+prover, compiler or Python.
+
+## The four levels
+
+| Level | What it is | Guarantee |
+|---|---|---|
+| **L0** machine-faithful lift | Flat SSA micro-ops with explicit flags and ordered register, memory, device, trap and barrier events; byte provenance kept in a side table | Exact architectural replay against the same host (registers, flags, memory accesses, traps, event order; not cycle timing) |
+| **L1** canonical SSA | Block parameters instead of phis, registers promoted to SSA, memory and MMIO still ordered events; equality saturation over 140 egglog rewrite rules | Every rule is checked by Z3 at concrete widths and by Lean; L0→L1 is translation-validated by SAT/SMT |
+| **L2** evidence | Value ranges, stack frames and def-use webs, register/memory effects, a Retypd-style type solver, global layouts, and a streaming whole-ROM index | Additive side tables: L2 never rewrites L0/L1 |
+| **L3** contract-bound summaries | A callee replaced by a verified summary only under an explicit, byte-matched project contract and receipt | A separate projection; the lossless levels are unchanged |
+
+## Workspace
+
+```mermaid
+graph LR
+  core[ir-core] --> eval[ir-eval]
+  core --> common[arch-common]
+  eval --> passes[ir-passes]
+  common --> passes
+  common --> lifters["arch-gba / arch-mips / arch-x86"]
+  eval --> cranelift[ir-cranelift]
+  passes --> analysis[ir-analysis]
+  analysis --> index[ir-index]
+  index --> report[ir-report]
+  analysis --> sat[ir-sat]
+  cranelift --> sat
+  analysis --> lean[ir-lean]
+  report --> save[emerald-save]
+  sat --> save
+  save --> cli[ir-cli]
+  report --> cli
+```
+
+| Crate | Role |
+|---|---|
+| `ir-core` | AST, verifier, mnemonic-first text format, provenance, SMT-LIB2 exporter |
+| `ir-eval` | Reference interpreter, `MachineEnv` host trait, softfloat |
+| `ir-passes` | L0→L1 canonicalization, CSE/DCE, egglog saturation with per-ISA rule packs |
+| `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
+| `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
+| `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
+| `ir-sat` | Bit-blasting, pure-Rust SAT (sibling `../sat_solver`), equivalence, contract verification |
+| `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
+| `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
+| `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `n64` |
+| `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
+| `emerald-save` | Self-contained Emerald save-sector showcase plus mGBA trace replay |
+
+## Quickstart
+
+```sh
+# Offline gate (what CI tier 1 runs)
+cargo test --locked --workspace
+cargo clippy --locked --all-targets -- -D warnings
+
+# Inspect the embedded fixtures (no external files)
+cargo run --release -p ir-cli --bin custom-ir -- inspect --fixture thumb --format brief
+cargo run --release -p ir-cli --bin custom-ir -- n64 --fixture --format brief
+cargo run --release -p ir-cli --bin custom-ir -- verify --demo GetCameraCoords --sat   # embedded ELF fixture
+```
+
+### Real Emerald ROM
+
+Real runs read `pokeemerald.elf` and `pokeemerald.gba` (SHA-1
+`f3ae088181bf583e55daf962a92bb46f4f1d07b7`) from `--checkout DIR`, otherwise from
+`$POKEEMERALD_DIR`. A missing checkout or image is an error with a non-zero
+exit, never a silent skip.
+
+```sh
+export POKEEMERALD_DIR=../Github/pokeemerald
+cargo build --release -p ir-cli
+custom-ir() { target/release/custom-ir "$@"; }
+
+custom-ir inspect --real --index-all --index-out emerald.index --profile-out emerald.profile.json
+custom-ir inspect --real --symbol CalculateBaseDamage --max-functions 1 --format brief \
+  --view clean --mem2reg --use-summaries --project project --index emerald.index
+custom-ir query emerald.index --global-struct gSaveBlock1Ptr --offset +0x490 --witness-limit 5
+custom-ir query emerald.index --callees SetBoxMonData
+custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
+custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
+```
+
+`custom-ir help COMMAND` lists every option.
+
+### Formal and oracle checks (CI tier 2)
+
+```sh
+cargo test --locked -p ir-lean -- --ignored          # Lean 4 kernel suite (elan; or LEAN_BIN)
+uv run tools/verify_rules.py                         # Z3 over all rewrite rules + pack registry check
+IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture
+uv run tools/diff_gba.py --egglog --require-real-fixtures   # Unicorn sweeps: also diff_mips, diff_x86
+uv run tools/diff_native.py --aot                    # native JIT/AOT parity
+uv run tools/diff_mgba.py --real                     # live mGBA capture and replay
+```
+
+The differential fuzzer drives `ir-eval`, the Cranelift JIT (callback and fast
+memory-window paths), the SAT bit-blaster, SMT-LIB2/Z3 and the Lean semantics on
+the same generated functions. A mismatch prints the seed, case index and printed
+IR; reproduce it with `IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
+
+### The sibling SAT solver
+
+`ir-sat` depends on `../sat_solver/crates/{sat-cdcl,sat-types}` by path. The two
+repositories co-evolve locally; check out `sat_solver` next to this workspace
+before building. Cargo's two lint-inheritance notices come from that checkout.
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| **web** | A def-use web of private stack bytes: the writes and reads of one slot that only reach each other. Non-escaping webs can be promoted (mem2reg) under the ABI-private-locals contract. |
+| **sketch** | The Retypd type for one constraint-graph node: a finite tree of capabilities (loads, stores, fields at offsets) closed under the subtyping constraints. |
+| **shape** | A recovered object layout: fields at byte offsets with widths and witnesses, possibly strided; a candidate, never a proof of a C type or object bounds. |
+| **contract** | An explicit, named precondition an analysis or projection relies on (memory model, frame isolation, alignment, call-fact scope). Printed with every result that depends on it. |
+| **receipt** | The sealed record that a summary was verified (an exact proof or a 10,000-case differential) for exact bytes in an exact image; required before L3 substitutes it. Detects drift, not forgery. |
+| **via_call** | A field access witnessed through a nonrepeating direct call path of at most eight hops, citing both the issuing call and the leaf instruction; never counted as a local access. |
+| **dossier** | Deterministic NDJSON (`custom-ir.dossier.v1`) of one analyzed module, keeping static candidates, proved facts, unknown effects and observed transfers distinct. |
+| **brief** | The compact text report of a module or a focused slice, written for human and LLM review. |
+
+## Fixture provenance
+
+No ROM, BIOS or third-party executable is distributed. `crates/emerald-save`
+runs by default on a hand-assembled Thumb fixture (`src/image/fixture.rs`) with
+the same save-sector layout. `src/image.rs::check_real_layout` embeds the
+expected Thumb halfwords of agbcc's `CalculateChecksum` and the
+`GetSaveValidStatus` first-slot predicate (plus literal-pool values), so a
+`--real` run is checked instruction for instruction against the matched
+ELF/ROM before it is analyzed; any other build is rejected rather than
+reinterpreted. The other test fixtures (`crates/ir-analysis/tests/fixtures`,
+`crates/ir-cli/src/verify/data`) are relocation-free machine bytes or IR with
+their regeneration commands.
+
+## Further reading
+
+- [`REPORT.md`](REPORT.md): current state and the latest verification results
+- [`PLAN.md`](PLAN.md): the original plan with a status map
+- [`PROFILE.md`](PROFILE.md): whole-ROM performance profiles
+- [`docs/HISTORY.md`](docs/HISTORY.md): milestone-by-milestone history and metrics

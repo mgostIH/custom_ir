@@ -80,6 +80,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let mut mem2reg = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
+        let arg = if arg == "-h" { "--help".to_owned() } else { arg };
         let mut value = || {
             if args.peek().is_none_or(|next| next.starts_with("--")) {
                 return Err(format!("{arg} requires a value"));
