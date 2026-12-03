@@ -1,12 +1,15 @@
 //! Execute one verified function concretely and shadow selected inputs with bitvectors.
 //!
 //! The host must implement stable registers and ordinary, nonaliasing byte RAM for
-//! the declared ranges, with the requested byte order. Opaque events must not
-//! read or change shadow-dependent state except through their explicit requests.
+//! the declared ranges, with the requested byte order. Selected ordered memory
+//! reads are independent host replies, never RAM. Opaque events must not read
+//! or change shadow-dependent state except through their explicit requests
+//! and replies.
 //! Addresses and opaque write payloads are fixed to their observed values, not
 //! symbolically dispatched. Different inputs require a fresh live host; replay is
 //! only for the exact requests and exit of a previously recorded execution.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -38,6 +41,35 @@ pub struct InputRead {
     pub occurrence: usize,
 }
 
+/// One dynamic ordered ReadMem reply, indexed from zero for this exact address and access.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OrderedRead {
+    pub address: u64,
+    pub access: Access,
+    pub occurrence: usize,
+}
+
+impl Ord for OrderedRead {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |read: &Self| {
+            (
+                read.address,
+                read.access.width,
+                read.access.endian as u8,
+                read.access.align,
+                read.occurrence,
+            )
+        };
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for OrderedRead {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Inputs {
     pub params: Vec<Bits>,
@@ -45,6 +77,9 @@ pub struct Inputs {
     pub memory: BTreeMap<u64, u8>,
     /// Values the host must return for these reads. Missing entries use and capture the live reply.
     pub reads: BTreeMap<InputRead, Bits>,
+    /// Full ordered memory replies, including fixed bits. Missing entries use and capture
+    /// the live reply. The engine checks supplied values; it never replaces host replies.
+    pub ordered_reads: BTreeMap<OrderedRead, Bits>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -275,6 +310,7 @@ pub struct Concolic<'a> {
     function: &'a Function,
     executable: Executable<'a>,
     config: Config,
+    ordered_read_masks: HashMap<(u64, Access), Bits>,
 }
 
 impl<'a> Concolic<'a> {
@@ -292,7 +328,46 @@ impl<'a> Concolic<'a> {
             function,
             executable,
             config,
+            ordered_read_masks: HashMap::new(),
         })
+    }
+
+    /// Symbolize the masked bits of each successful ReadMem reply matching the
+    /// exact address, width, endianness and alignment. The nonzero mask is in
+    /// reply bit order; other bits stay fixed to the observed value. The host
+    /// still performs the original request once, with its normal effects.
+    pub fn with_ordered_read(
+        mut self,
+        address: u64,
+        access: Access,
+        variable_mask: Bits,
+    ) -> Result<Self, String> {
+        if !access.width.bits().is_multiple_of(8) || !access.align.is_power_of_two() {
+            return Err(format!("invalid ordered read access {access:?}"));
+        }
+        if variable_mask.width() != access.width || variable_mask == Bits::from_u64(access.width, 0)
+        {
+            return Err("ordered read requires a nonzero mask of the access width".into());
+        }
+        let in_ram = if self.config.ram.is_empty() {
+            last_byte(address, access.width)?;
+            false
+        } else {
+            ram_access(&self.config.ram, address, access.width)?
+        };
+        if in_ram {
+            return Err(format!("ordered read at {address:#x} overlaps declared RAM"));
+        }
+        if self
+            .ordered_read_masks
+            .insert((address, access), variable_mask)
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate ordered read selector at {address:#x}: {access:?}"
+            ));
+        }
+        Ok(self)
     }
 
     pub fn run(
@@ -302,7 +377,7 @@ impl<'a> Concolic<'a> {
         fuel: usize,
     ) -> Result<Run, String> {
         let mut machine = self.executable.start(&inputs.params)?;
-        let mut shadow = Shadow::new(&self.config, self.function, inputs)?;
+        let mut shadow = Shadow::new(&self.config, &self.ordered_read_masks, self.function, inputs)?;
         for _ in 0..fuel {
             let site = machine
                 .site()
@@ -477,6 +552,7 @@ enum Source {
     Param(usize),
     Byte(u64),
     Read { read: InputRead, supplied: bool },
+    OrderedRead { read: OrderedRead, supplied: bool },
 }
 
 struct Dispatch {
@@ -571,15 +647,29 @@ fn candidate(
             Source::Read { read, .. } => {
                 inputs.reads.insert(read, bits);
             }
+            Source::OrderedRead { read, .. } => {
+                inputs.ordered_reads.insert(read, bits);
+            }
         }
     }
     for (source, _) in &analysis.sources[source_len..] {
-        if let Source::Read {
-            read,
-            supplied: false,
-        } = source
-        {
-            inputs.reads.remove(read);
+        match source {
+            Source::Read {
+                read,
+                supplied: false,
+            } => {
+                inputs.reads.remove(read);
+            }
+            Source::OrderedRead {
+                read,
+                supplied: false,
+            } => {
+                inputs.ordered_reads.remove(read);
+            }
+            Source::Param(_)
+            | Source::Byte(_)
+            | Source::Read { supplied: true, .. }
+            | Source::OrderedRead { supplied: true, .. } => {}
         }
     }
     Candidate {
@@ -601,6 +691,7 @@ struct Register {
 
 struct Shadow<'a> {
     config: &'a Config,
+    ordered_read_masks: &'a HashMap<(u64, Access), Bits>,
     inputs: Inputs,
     seeds: Vec<bool>,
     analysis: Option<Analysis>,
@@ -610,12 +701,18 @@ struct Shadow<'a> {
     expected: HashMap<u64, u8>,
     registers: HashMap<RegId, Register>,
     reads: HashMap<u32, usize>,
+    ordered_reads: HashMap<(u64, Access), usize>,
     branches: Vec<Branch>,
     edge_args: Vec<Option<Symbol>>,
 }
 
 impl<'a> Shadow<'a> {
-    fn new(config: &'a Config, function: &Function, inputs: &Inputs) -> Result<Self, String> {
+    fn new(
+        config: &'a Config,
+        ordered_read_masks: &'a HashMap<(u64, Access), Bits>,
+        function: &Function,
+        inputs: &Inputs,
+    ) -> Result<Self, String> {
         let mut expected = HashMap::with_capacity(inputs.memory.len());
         for (&address, &byte) in &inputs.memory {
             if !ram_access(&config.ram, address, Width::B8)? {
@@ -632,8 +729,19 @@ impl<'a> Shadow<'a> {
         {
             return Err("input values specified for an unselected ReadInput source".into());
         }
+        for (read, reply) in &inputs.ordered_reads {
+            if !ordered_read_masks.contains_key(&(read.address, read.access)) {
+                return Err(format!(
+                    "input value specified for unselected ordered read {read:?}"
+                ));
+            }
+            if reply.width() != read.access.width {
+                return Err(format!("incorrect input width for ordered read {read:?}"));
+            }
+        }
         let mut shadow = Self {
             config,
+            ordered_read_masks,
             inputs: inputs.clone(),
             seeds: Vec::new(),
             analysis: None,
@@ -642,20 +750,37 @@ impl<'a> Shadow<'a> {
             expected,
             registers: HashMap::new(),
             reads: HashMap::new(),
+            ordered_reads: HashMap::new(),
             branches: Vec::new(),
             edge_args: Vec::new(),
         };
         for &index in &config.parameters {
-            let word = shadow.fresh(Source::Param(index), &inputs.params[index]);
+            let word = shadow.fresh(Source::Param(index), &inputs.params[index], None);
             shadow.values.insert(function.params[index].id, word);
         }
         Ok(shadow)
     }
 
-    fn fresh(&mut self, source: Source, concrete: &Bits) -> Symbol {
+    fn fresh(&mut self, source: Source, concrete: &Bits, mask: Option<&Bits>) -> Symbol {
         let analysis = self.analysis.get_or_insert_with(Analysis::default);
-        let word = Arc::new(analysis.aig.fresh(concrete.width()));
-        self.seeds.extend((0..word.len()).map(|i| bit(concrete, i)));
+        let word = if let Some(mask) = mask {
+            (0..usize::from(concrete.width().bits()))
+                .map(|i| {
+                    let value = bit(concrete, i);
+                    if bit(mask, i) {
+                        self.seeds.push(value);
+                        analysis.aig.input()
+                    } else {
+                        Lit::constant(value)
+                    }
+                })
+                .collect()
+        } else {
+            let word = analysis.aig.fresh(concrete.width());
+            self.seeds.extend((0..word.len()).map(|i| bit(concrete, i)));
+            word
+        };
+        let word = Arc::new(word);
         analysis.sources.push((source, Arc::clone(&word)));
         word
     }
@@ -708,6 +833,8 @@ impl<'a> Shadow<'a> {
                 self.values.remove(&binding.id);
                 if ram_access(&self.config.ram, address, access.width)? {
                     self.load(address, *access, binding, machine)?;
+                } else if let Some(mask) = self.ordered_read_masks.get(&(address, *access)) {
+                    self.read_ordered(address, *access, mask, binding, machine)?;
                 }
             }
             Op::WriteMem(access) => {
@@ -740,7 +867,7 @@ impl<'a> Shadow<'a> {
                     if &*seed != bits {
                         return Err(format!("host did not supply selected input {read:?}"));
                     }
-                    let word = self.fresh(Source::Read { read, supplied }, bits);
+                    let word = self.fresh(Source::Read { read, supplied }, bits, None);
                     self.values.insert(binding.id, word);
                 } else {
                     self.values.remove(&binding.id);
@@ -827,6 +954,41 @@ impl<'a> Shadow<'a> {
         Ok(())
     }
 
+    fn read_ordered(
+        &mut self,
+        address: u64,
+        access: Access,
+        mask: &Bits,
+        binding: Binding,
+        machine: &Machine<'_>,
+    ) -> Result<(), String> {
+        let next = self.ordered_reads.entry((address, access)).or_default();
+        let read = OrderedRead {
+            address,
+            access,
+            occurrence: *next,
+        };
+        *next += 1;
+        let bits = bound(machine, binding)?;
+        let supplied = match self.inputs.ordered_reads.entry(read) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if entry.get() != bits {
+                    return Err(format!(
+                        "host did not supply selected ordered read {read:?}"
+                    ));
+                }
+                true
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(bits.clone());
+                false
+            }
+        };
+        let word = self.fresh(Source::OrderedRead { read, supplied }, bits, Some(mask));
+        self.values.insert(binding.id, word);
+        Ok(())
+    }
+
     fn load(
         &mut self,
         address: u64,
@@ -857,7 +1019,7 @@ impl<'a> Shadow<'a> {
                     bits
                 } else {
                     let input = Bits::from_u64(Width::B8, u64::from(expected));
-                    let symbol = self.fresh(Source::Byte(addr), &input);
+                    let symbol = self.fresh(Source::Byte(addr), &input, None);
                     let bits: [Lit; 8] = symbol
                         .as_slice()
                         .try_into()

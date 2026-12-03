@@ -49,8 +49,20 @@ pub struct IndirectTargets {
     pub exhaustive: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolverProofKind {
+    /// Completeness, if asserted, is an arbitrary resolver's soundness contract.
+    ExternalContract,
+    /// A complete reply is the exact SAT projection of the requested residual.
+    SatProjection,
+}
+
 pub trait IndirectResolver {
     fn resolve(&mut self, request: IndirectRequest<'_>) -> Result<IndirectTargets, String>;
+
+    fn proof_kind(&self) -> ResolverProofKind {
+        ResolverProofKind::ExternalContract
+    }
 }
 
 impl<F> IndirectResolver for F
@@ -77,6 +89,8 @@ pub enum DiagnosticKind {
     ValueAnalysisFailed(String),
     ResolverFailed(String),
     ResidualIndirect,
+    ObservedGuard,
+    ObservedExternalEntry,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -87,21 +101,110 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
 }
 
+/// An observation is a witness for one transfer, not for completeness.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ObservedTargetKind {
+    /// Allow a guarded jump to a local destination, with the original fallback.
+    SameFunction,
+    /// The caller has independently identified the target as a function entry.
+    /// Discover it separately without reinterpreting the transfer as a call.
+    ExternalEntry,
+}
+
+/// Observed machine transfers, keyed by complete source and target addresses.
+#[derive(Default)]
+pub struct ObservedTargets(BTreeMap<Address, BTreeMap<Address, ObservedTargetKind>>);
+
+impl ObservedTargets {
+    /// An independent entry witness takes precedence over local guard permission.
+    pub fn insert(&mut self, source: Address, target: Address, kind: ObservedTargetKind) {
+        let targets = self.0.entry(source).or_default();
+        match kind {
+            ObservedTargetKind::SameFunction => { targets.entry(target).or_insert(kind); }
+            ObservedTargetKind::ExternalEntry => { targets.insert(target, kind); }
+        }
+    }
+
+    pub fn targets(&self, source: Address) -> impl Iterator<Item = (Address, ObservedTargetKind)> + '_ {
+        self.0.get(&source).into_iter().flatten().map(|(&target, &kind)| (target, kind))
+    }
+
+    fn is_external(&self, source: Address, target: Address) -> bool {
+        self.0.get(&source).and_then(|targets| targets.get(&target))
+            == Some(&ObservedTargetKind::ExternalEntry)
+    }
+}
+
+/// How a target was obtained. Completeness here is scoped to the analyzed
+/// residual when the target was proposed, not to the stabilized function.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum EdgeEvidence {
+    Direct,
+    /// Interval and immutable-ROM analysis; even a complete set may overapproximate.
+    RomStatic { exhaustive: bool },
+    /// Exact context/PC projection of a supported residual path query.
+    SatExhaustive,
+    ExternallyResolved { exhaustive: bool },
+    Dynamic(ObservedTargetKind),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DiscoveredEdge {
+    pub function: Address,
+    pub source: Address,
+    pub window: Address,
+    /// Original terminator site in the lifted window, stable across CFG rewrites.
+    pub site: Site,
+    /// The representation of that terminator in the returned analysis CFG, if it survived.
+    pub analysis_site: Option<Site>,
+    pub target: Address,
+    pub evidence: EdgeEvidence,
+}
+
 #[derive(Default)]
 pub struct Discovery {
     pub functions: BTreeMap<Address, Function>,
     /// Exact surviving analysis sites only, never raw window block/instruction indices.
     pub provenance: BTreeMap<Address, Provenance>,
     pub diagnostics: Vec<Diagnostic>,
+    edges: BTreeSet<DiscoveredEdge>,
 }
 
-struct Inputs<'a, 'i, 'r, D> {
+impl Discovery {
+    /// Machine edges can have multiple, independent evidence kinds.
+    pub fn edges(&self) -> &BTreeSet<DiscoveredEdge> {
+        &self.edges
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EntryRequest {
+    function: Address,
+    source: Address,
+    target: Address,
+    observed: Option<DiscoveredEdge>,
+}
+
+impl EntryRequest {
+    fn direct(function: Address, source: Address, target: Address) -> Self {
+        Self { function, source, target, observed: None }
+    }
+
+    fn observed(edge: DiscoveredEdge) -> Self {
+        Self {
+            function: edge.function, source: edge.source, target: edge.target, observed: Some(edge),
+        }
+    }
+}
+
+struct Inputs<'a, 'i, 'r, 'o, D> {
     abi: Abi<'a>,
     limits: Limits,
     image: ReadOnlyImage<'i>,
     readonly: &'i [(u64, &'i [u8])],
     decode: D,
     resolver: Option<&'r mut dyn IndirectResolver>,
+    observed: &'o ObservedTargets,
 }
 
 /// Decode only reachable, explicitly targeted windows. `None` means that the
@@ -118,15 +221,36 @@ pub fn discover(
     decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
 ) -> Result<Discovery, String> {
-    let mut input = Inputs { abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode, resolver };
+    discover_with_observed(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default())
+}
+
+/// Discover under the same decoder and resource bounds as [`discover`], allowing
+/// witnessed indirect destinations to be guarded or explored as independent roots.
+/// A witness never serves as a proof that a residual transfer is unreachable.
+pub fn discover_with_observed(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    observed: &ObservedTargets,
+) -> Result<Discovery, String> {
+    let mut input = Inputs { abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode, resolver, observed };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
-    pending.extend(entries.iter().copied().map(|addr| (addr, addr, addr)));
+    pending.extend(entries.iter().copied().map(|addr| EntryRequest::direct(addr, addr, addr)));
     let mut failed = BTreeMap::<Address, DiagnosticKind>::new();
     let mut diagnostics = BTreeSet::new();
-    while let Some((function, source, entry)) = pending.pop_front() {
-        if result.functions.contains_key(&entry) { continue; }
+    while let Some(EntryRequest { function, source, target: entry, observed }) = pending.pop_front() {
         let site = |kind| Diagnostic { function, source, target: Some(entry), kind };
+        if result.functions.contains_key(&entry) {
+            if let Some(edge) = observed {
+                result.edges.insert(edge);
+                diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
+            }
+            continue;
+        }
         if let Some(kind) = failed.get(&entry) {
             diagnostics.insert(site(kind.clone()));
             continue;
@@ -146,28 +270,45 @@ pub fn discover(
         };
         local.follow(&mut input, exits);
         let linked = local.recover(&mut input)?;
-        diagnostics.extend(local.diagnostics);
         for (index, block) in linked.function.blocks.iter().enumerate() {
             if let Term::Call { context, target, .. } = &block.term {
-                let source = view::source_address(
-                    &linked.provenance,
-                    Site::Term(BlockId(index as u32)),
-                    linked.terminators[index].0,
-                );
-                if let Some(address) = immediate_address(context, target) {
-                    pending.push_back((entry, source, address));
+                let location = linked.terminators[index];
+                let site = Site::Term(BlockId(index as u32));
+                let source = view::source_address(&linked.provenance, site, location.0);
+                if let Some(target) = immediate_address(context, target) {
+                    local.record(location, source, target, EdgeEvidence::Direct);
+                    pending.push_back(EntryRequest::direct(entry, source, target));
+                    if input.observed.is_external(source, target) {
+                        local.record(location, source, target, EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry));
+                    }
                 } else {
-                    diagnostics.insert(Diagnostic {
-                        function: entry,
-                        source,
-                        target: None,
-                        kind: DiagnosticKind::ResidualIndirect,
-                    });
+                    local.report(source, None, DiagnosticKind::ResidualIndirect);
                 }
             }
         }
+        let sites = linked.terminators.iter().enumerate()
+            .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
+            .collect::<BTreeMap<_, _>>();
+        for ((location, source, target), evidence) in local.edges {
+            for evidence in evidence {
+                let edge = DiscoveredEdge {
+                    function: entry, source, window: location.0, site: Site::Term(location.1),
+                    analysis_site: sites.get(&location).copied(), target, evidence,
+                };
+                if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) {
+                    pending.push_back(EntryRequest::observed(edge));
+                } else {
+                    result.edges.insert(edge);
+                }
+            }
+        }
+        diagnostics.extend(local.diagnostics);
         result.functions.insert(entry, linked.function);
         result.provenance.insert(entry, linked.provenance);
+        if let Some(edge) = observed {
+            result.edges.insert(edge);
+            diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
+        }
     }
     result.diagnostics.extend(diagnostics);
     Ok(result)
@@ -189,6 +330,7 @@ struct Local {
     ids: BTreeMap<Address, ValueIds>,
     blocks: usize,
     diagnostics: BTreeSet<Diagnostic>,
+    edges: BTreeMap<(Location, Address, Address), BTreeSet<EdgeEvidence>>,
 }
 
 impl Local {
@@ -197,6 +339,7 @@ impl Local {
             entry,
             units: BTreeMap::new(), refuted: BTreeMap::new(), blocked_static: BTreeMap::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
+            edges: BTreeMap::new(),
         }
     }
 
@@ -204,9 +347,31 @@ impl Local {
         self.diagnostics.insert(Diagnostic { function: self.entry, source, target, kind });
     }
 
+    fn record(&mut self, origin: Location, source: Address, target: Address, evidence: EdgeEvidence) {
+        let kinds = self.edges.entry((origin, source, target)).or_default();
+        let (weak, strong) = match evidence {
+            EdgeEvidence::RomStatic { .. } => (
+                EdgeEvidence::RomStatic { exhaustive: false }, EdgeEvidence::RomStatic { exhaustive: true },
+            ),
+            EdgeEvidence::ExternallyResolved { .. } => (
+                EdgeEvidence::ExternallyResolved { exhaustive: false }, EdgeEvidence::ExternallyResolved { exhaustive: true },
+            ),
+            EdgeEvidence::Direct | EdgeEvidence::SatExhaustive | EdgeEvidence::Dynamic(_) => {
+                kinds.insert(evidence);
+                return;
+            }
+        };
+        if evidence == strong {
+            kinds.remove(&weak);
+        } else if kinds.contains(&strong) {
+            return;
+        }
+        kinds.insert(evidence);
+    }
+
     fn admit<D>(
         &mut self,
-        input: &mut Inputs<'_, '_, '_, D>,
+        input: &mut Inputs<'_, '_, '_, '_, D>,
         address: Address,
         reserve: usize,
     ) -> Result<StaticExits, DiagnosticKind>
@@ -250,11 +415,18 @@ impl Local {
         Ok(exits.into_iter().map(|(block, target)| ((address, block), target)).collect())
     }
 
-    fn follow<D>(&mut self, input: &mut Inputs<'_, '_, '_, D>, exits: StaticExits)
+    fn follow<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>, exits: StaticExits)
     where D: FnMut(Address) -> Result<Option<Lifted>, String>,
     {
         let mut pending = VecDeque::from(exits);
         while let Some((site, target)) = pending.pop_front() {
+            let unit = &self.units[&site.0];
+            let source = view::source_address(&unit.provenance, Site::Term(site.1), site.0);
+            if input.observed.is_external(source, target) {
+                // Keep a machine transfer to this independently witnessed entry,
+                // rather than requiring it to decode as a parameter-free local.
+                continue;
+            }
             match self.admit(input, target, 0) {
                 Ok(exits) => pending.extend(exits),
                 Err(kind) => { self.blocked_static.insert(site, (target, kind)); }
@@ -262,7 +434,7 @@ impl Local {
         }
     }
 
-    fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, D>) -> Result<Linked, String>
+    fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Linked, String>
     where D: FnMut(Address) -> Result<Option<Lifted>, String>,
     {
         loop {
@@ -290,7 +462,7 @@ impl Local {
                     location: site,
                     source,
                     width: defs.width(target),
-                    dispatch: self.dispatch.remove(&site).unwrap_or_default(),
+                    dispatch: self.dispatch.remove(&site).unwrap_or_else(|| Dispatch::new(site.1)),
                 };
                 let mut exhaustive = false;
                 match facts {
@@ -304,7 +476,8 @@ impl Local {
                             self.report(source, None, DiagnosticKind::IndirectAnalysisLimit);
                         }
                         exhaustive = self.candidates(
-                            input, &mut round, &mut exit, &found.targets, found.exhaustive,
+                            input, &mut round, &mut exit, found.targets, found.exhaustive,
+                            EdgeEvidence::RomStatic { exhaustive: found.exhaustive },
                         )?;
                     }
                     Err(message) => {
@@ -312,29 +485,36 @@ impl Local {
                     }
                 }
                 if !exhaustive && let Some(resolver) = input.resolver.as_deref_mut() {
+                    let proof_kind = resolver.proof_kind();
                     match resolver.resolve(IndirectRequest {
                         function: &linked.function, block: id, source, context, target,
                         readonly: input.readonly, max_targets: input.limits.max_indirect_targets,
                     }) {
-                        Ok(found) => {
-                            let mut candidates = BTreeSet::new();
-                            let mut exhaustive_reply = found.exhaustive;
-                            for target in found.targets {
-                                if candidates.insert(target)
-                                    && candidates.len() > input.limits.max_indirect_targets
-                                {
-                                    candidates.remove(&target);
-                                    self.report(source, None, DiagnosticKind::IndirectLimit);
-                                    exhaustive_reply = false;
-                                    break;
-                                }
+                        Ok(mut found) => {
+                            found.targets.sort_unstable();
+                            found.targets.dedup();
+                            if found.targets.len() > input.limits.max_indirect_targets {
+                                found.targets.truncate(input.limits.max_indirect_targets);
+                                self.report(source, None, DiagnosticKind::IndirectLimit);
+                                found.exhaustive = false;
                             }
+                            let evidence = match (proof_kind, found.exhaustive) {
+                                (ResolverProofKind::SatProjection, true) => EdgeEvidence::SatExhaustive,
+                                (ResolverProofKind::ExternalContract, exhaustive)
+                                | (ResolverProofKind::SatProjection, exhaustive) => EdgeEvidence::ExternallyResolved { exhaustive },
+                            };
                             exhaustive = self.candidates(
-                                input, &mut round, &mut exit, &candidates, exhaustive_reply,
+                                input, &mut round, &mut exit, found.targets, found.exhaustive, evidence,
                             )?;
                         }
                         Err(error) => self.report(source, None, DiagnosticKind::ResolverFailed(error)),
                     }
+                }
+                // Static and solver proofs take priority for the target budget,
+                // but an observed edge is still separate evidence for an admitted target.
+                let observations = input.observed;
+                for (target, kind) in observations.targets(source) {
+                    self.candidate(input, &mut round, &mut exit, target, EdgeEvidence::Dynamic(kind))?;
                 }
                 if exhaustive {
                     if let Some(last) = exit.dispatch.last_guard {
@@ -361,50 +541,82 @@ impl Local {
 
     fn candidates<D>(
         &mut self,
-        input: &mut Inputs<'_, '_, '_, D>,
+        input: &mut Inputs<'_, '_, '_, '_, D>,
         round: &mut Round,
         exit: &mut Exit,
-        candidates: &BTreeSet<Address>,
+        candidates: impl IntoIterator<Item = Address>,
         mut exhaustive: bool,
+        evidence: EdgeEvidence,
     ) -> Result<bool, String>
     where D: FnMut(Address) -> Result<Option<Lifted>, String>,
     {
-        for &target in candidates {
-            if exit.dispatch.accepted.contains(&target) { continue; }
-            if exit.dispatch.attempted.contains(&target) {
+        for target in candidates {
+            if input.observed.is_external(exit.source, target) {
                 exhaustive = false;
                 continue;
             }
-            if exit.dispatch.attempted.len() == input.limits.max_indirect_targets {
-                self.report(exit.source, None, DiagnosticKind::IndirectLimit);
+            if !self.candidate(input, round, exit, target, evidence)? {
                 exhaustive = false;
-                break;
             }
-            exit.dispatch.attempted.insert(target);
-            let admitted = if view::fits(exit.width, target.pc) {
-                self.admit(input, target, GUARD_BLOCKS)
-            } else {
-                Err(DiagnosticKind::InvalidTarget)
-            };
-            let exits = match admitted {
-                Ok(exits) => exits,
-                Err(kind) => {
-                    exhaustive = false;
-                    self.report(exit.source, Some(target), kind);
-                    continue;
-                }
-            };
-            let (window, old) = exit.location;
-            let unit = self.units.get_mut(&window).ok_or("missing indirect source window")?;
-            let ids = self.ids.entry(window).or_insert_with(|| ValueIds::new(&unit.function));
-            exit.location.1 = dispatch::guard(unit, old, target, exit.width, ids)?;
-            exit.dispatch.last_guard = Some(old);
-            exit.dispatch.accepted.insert(target);
-            self.blocks += GUARD_BLOCKS;
-            round.grew = true;
-            self.follow(input, exits);
         }
         Ok(exhaustive)
+    }
+
+    fn candidate<D>(
+        &mut self,
+        input: &mut Inputs<'_, '_, '_, '_, D>,
+        round: &mut Round,
+        exit: &mut Exit,
+        target: Address,
+        evidence: EdgeEvidence,
+    ) -> Result<bool, String>
+    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    {
+        let origin = (exit.location.0, exit.dispatch.origin);
+        if exit.dispatch.accepted.contains(&target) {
+            self.record(origin, exit.source, target, evidence);
+            if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) {
+                self.report(exit.source, Some(target), DiagnosticKind::ObservedGuard);
+            }
+            return Ok(true);
+        }
+        if exit.dispatch.attempted.contains(&target) {
+            return Ok(false);
+        }
+        if exit.dispatch.attempted.len() >= input.limits.max_indirect_targets {
+            self.report(exit.source, None, DiagnosticKind::IndirectLimit);
+            return Ok(false);
+        }
+        exit.dispatch.attempted.insert(target);
+        if !view::fits(exit.width, target.pc) {
+            self.report(exit.source, Some(target), DiagnosticKind::InvalidTarget);
+            return Ok(false);
+        }
+        if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) {
+            self.record(origin, exit.source, target, evidence);
+            return Ok(false);
+        }
+        let exits = match self.admit(input, target, GUARD_BLOCKS) {
+            Ok(exits) => exits,
+            Err(kind) => {
+                self.report(exit.source, Some(target), kind);
+                return Ok(false);
+            }
+        };
+        let (window, old) = exit.location;
+        let unit = self.units.get_mut(&window).ok_or("missing indirect source window")?;
+        let ids = self.ids.entry(window).or_insert_with(|| ValueIds::new(&unit.function));
+        exit.location.1 = dispatch::guard(unit, old, target, exit.width, ids)?;
+        exit.dispatch.last_guard = Some(old);
+        exit.dispatch.accepted.insert(target);
+        self.blocks += GUARD_BLOCKS;
+        round.grew = true;
+        self.follow(input, exits);
+        self.record(origin, exit.source, target, evidence);
+        if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) {
+            self.report(exit.source, Some(target), DiagnosticKind::ObservedGuard);
+        }
+        Ok(true)
     }
 }
 

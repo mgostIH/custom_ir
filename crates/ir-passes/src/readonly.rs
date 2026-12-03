@@ -143,6 +143,30 @@ pub fn canonicalize_with_sources(
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
 ) -> Result<ViewSources, String> {
+    transform_with_sources(
+        f, source,
+        |f| super::promote::registers(f, MemoryContract::Normal),
+        |addr, access| image.read(addr, access),
+    )
+}
+
+/// Saturation changes the number and order of pure instructions, but not the
+/// block, order or identity of host events. Keep those witnesses through the
+/// subsequent cleanup. Never transfer an old instruction index to a new DAG.
+pub fn saturate_with_fact_sources(
+    f: &mut Function,
+    source: &Provenance,
+    facts: &std::collections::HashMap<ValueId, super::KnownBits>,
+) -> Result<ViewSources, String> {
+    transform_with_sources(f, source, |f| super::saturate_with_facts(f, facts), |_, _| None)
+}
+
+fn transform_with_sources(
+    f: &mut Function,
+    source: &Provenance,
+    transform: impl FnOnce(&mut Function) -> Result<(), String>,
+    read: impl Fn(u64, Access) -> Option<Bits>,
+) -> Result<ViewSources, String> {
     verify(f)?;
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
         let term = BlockId(index as u32);
@@ -152,14 +176,17 @@ pub fn canonicalize_with_sources(
             .collect();
         BlockOrigin { term, events }
     }).collect();
-    super::promote::registers(f, MemoryContract::Normal)?;
+    transform(f)?;
     super::simplify::simplify_tracked(
         f,
-        |addr, access| image.read(addr, access),
+        read,
         |_| {},
         Some(&mut origins),
     )?;
     verify(f)?;
+    if origins.len() != f.blocks.len() {
+        return Err("analysis view lost block origins".into());
+    }
 
     let mut provenance = Provenance::new();
     let mut terminators = Vec::with_capacity(origins.len());

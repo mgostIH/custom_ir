@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use arch_common::Abi;
 use ir_analysis::{
     AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses,
-    discover::{DiagnosticKind, Discovery},
+    discover::{Diagnostic, DiagnosticKind, Discovery},
     effects::{self, Effects, MemoryRegion, RegionBase},
     frame::{SlotKind, SlotLifetime},
     globals::{self, Accesses, Payload, Sites},
@@ -14,7 +14,7 @@ use ir_analysis::{
 };
 use ir_core::{
     ast::{BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
-    provenance::{Address, Site},
+    provenance::{Address, Provenance, Site},
 };
 
 const ITEMS: usize = 6;
@@ -22,7 +22,7 @@ const WITNESSES: usize = 3;
 const ROWS: usize = 12;
 
 // Keep the total even when the display is capped, and render only the displayed items.
-fn preview<T>(
+pub(super) fn preview<T>(
     items: impl IntoIterator<Item = T>,
     limit: usize,
     fmt: impl Fn(T) -> String,
@@ -39,7 +39,12 @@ fn preview<T>(
     }
 }
 
-fn rows<T>(items: impl IntoIterator<Item = T>, limit: usize, indent: &str, show: impl Fn(T)) {
+pub(super) fn rows<T>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+    indent: &str,
+    show: impl FnMut(T),
+) {
     let mut items = items.into_iter();
     items.by_ref().take(limit).for_each(show);
     let omitted = items.count();
@@ -48,11 +53,11 @@ fn rows<T>(items: impl IntoIterator<Item = T>, limit: usize, indent: &str, show:
     }
 }
 
-fn pc(address: Address) -> String {
+pub(super) fn pc(address: Address) -> String {
     format!("{:#x}/ctx{}", address.pc, address.context.0)
 }
 
-fn ir_site(site: Site) -> String {
+pub(super) fn ir_site(site: Site) -> String {
     match site {
         Site::Inst(block, idx) => format!("b{}:{idx}", block.0),
         Site::Term(block) => format!("b{}:term", block.0),
@@ -69,7 +74,7 @@ fn reg(reg: RegId) -> String {
     format!("r{}", reg.0)
 }
 
-fn operand(arg: &Operand) -> String {
+pub(super) fn operand(arg: &Operand) -> String {
     match arg {
         Operand::Value(id) => format!("%{}", id.0),
         Operand::Imm(bits) => bits.to_string(),
@@ -105,19 +110,27 @@ fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value analysis failed", Some(msg)),
         DiagnosticKind::ResolverFailed(msg) => ("resolver failed", Some(msg)),
         DiagnosticKind::ResidualIndirect => ("residual indirect transfer", None),
+        DiagnosticKind::ObservedGuard => ("observed local target guarded", None),
+        DiagnosticKind::ObservedExternalEntry => ("observed independent entry", None),
     }
 }
 
+pub(super) struct Module<'a> {
+    pub names: &'a BTreeMap<Address, String>,
+    pub functions: &'a BTreeMap<Address, Function>,
+    pub provenance: &'a BTreeMap<Address, Provenance>,
+    pub diagnostics: &'a [Diagnostic],
+}
+
 struct Report<'a> {
-    names: &'a BTreeMap<Address, String>,
-    discovery: &'a Discovery,
+    module: Module<'a>,
     analysis: &'a Analysis,
     layout: Layout<'a>,
 }
 
 impl Report<'_> {
     fn name(&self, func: Address) -> &str {
-        self.names.get(&func).map_or("", String::as_str)
+        self.module.names.get(&func).map_or("", String::as_str)
     }
 
     fn function_label(&self, func: Address) -> String {
@@ -131,7 +144,7 @@ impl Report<'_> {
 
     fn at(&self, function: Address, site: Site) -> String {
         let Some(bundle) = self
-            .discovery
+            .module
             .provenance
             .get(&function)
             .and_then(|p| p.get(&site))
@@ -171,9 +184,9 @@ impl Report<'_> {
     fn graph(&self) {
         println!(
             "Call graph ({} functions; names and PCs are from this module):",
-            self.discovery.functions.len()
+            self.module.functions.len()
         );
-        for &function in self.discovery.functions.keys() {
+        for &function in self.module.functions.keys() {
             let mut calls = BTreeMap::<Option<Address>, Vec<BlockId>>::new();
             for (&(_, block), call) in self
                 .analysis
@@ -183,7 +196,7 @@ impl Report<'_> {
                 let target = call.target.or_else(|| {
                     let Term::Call {
                         context, target, ..
-                    } = &self.discovery.functions[&function].blocks[block.0 as usize].term
+                    } = &self.module.functions[&function].blocks[block.0 as usize].term
                     else {
                         return None;
                     };
@@ -205,7 +218,7 @@ impl Report<'_> {
             }
             rows(calls, ROWS, "    ", |(target, blocks)| {
                 let label = match target {
-                    Some(target) if self.discovery.functions.contains_key(&target) => {
+                    Some(target) if self.module.functions.contains_key(&target) => {
                         self.function_label(target)
                     }
                     Some(target) => format!("{} [body unavailable]", self.function_label(target)),
@@ -221,10 +234,10 @@ impl Report<'_> {
         }
         println!(
             "Unresolved sites / discovery diagnostics ({}):",
-            self.discovery.diagnostics.len()
+            self.module.diagnostics.len()
         );
         let mut diagnostics = BTreeMap::<_, Vec<_>>::new();
-        for d in &self.discovery.diagnostics {
+        for d in self.module.diagnostics {
             let (kind, detail) = diagnostic_kind(&d.kind);
             diagnostics.entry(kind).or_default().push((d, detail));
         }
@@ -845,22 +858,44 @@ pub(super) fn show(
     discovery: &Discovery,
     analysis: &Analysis,
 ) -> Result<(), String> {
+    show_module(
+        label,
+        abi,
+        Module {
+            names,
+            functions: &discovery.functions,
+            provenance: &discovery.provenance,
+            diagnostics: &discovery.diagnostics,
+        },
+        analysis,
+        true,
+    )
+}
+
+pub(super) fn show_module(
+    label: &str,
+    abi: &Abi<'_>,
+    module: Module<'_>,
+    analysis: &Analysis,
+    compare_saturation: bool,
+) -> Result<(), String> {
     let report = Report {
-        names,
-        discovery,
+        module,
         analysis,
         layout: Layout::build(analysis)?,
     };
-    let effects = effects::summarize(&discovery.functions, analysis, abi)?;
+    let effects = effects::summarize(report.module.functions, analysis, abi)?;
     println!("\n=== {label} — L2 module inspection ===");
     report.graph();
-    for (&function, body) in &discovery.functions {
+    for (&function, body) in report.module.functions {
         println!(
             "\n{} ({} IR blocks)",
             report.function_label(function),
             body.blocks.len()
         );
-        println!("  {}", ir_analysis::value::compare_saturation(body)?);
+        if compare_saturation {
+            println!("  {}", ir_analysis::value::compare_saturation(body)?);
+        }
         show_effects(&effects[&function]);
         report.signature(function);
         report.frame(function);
@@ -870,7 +905,7 @@ pub(super) fn show(
     println!();
     report.globals(&globals::aggregate(
         analysis,
-        &discovery.functions,
+        report.module.functions,
         &effects,
     ));
     report.shapes();

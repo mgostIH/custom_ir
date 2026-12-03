@@ -3,6 +3,8 @@ use ir_core::{
     ast::{Function, RegId, Width},
     provenance::{Address, Provenance},
 };
+mod fingerprint;
+pub use fingerprint::image_sha1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Window<'a> {

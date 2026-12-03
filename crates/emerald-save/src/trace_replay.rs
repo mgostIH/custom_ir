@@ -1,10 +1,10 @@
 //! Replay an mGBA observation through the GBA lifter, interpreter, and native backend.
-mod cpu;
+pub(crate) mod cpu;
 mod machine;
 mod native;
-mod ram;
+pub(crate) mod ram;
 
-use arch_common::{Lifter, Window};
+use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, trace::{Boundary, Step, Trace}};
 use cpu::CpuFile;
 use ir_analysis::value::optimize_with_facts;
@@ -117,17 +117,21 @@ struct Programs {
     audit: Function,
 }
 
+pub(crate) fn lift_step(step: &Step) -> Result<Lifted, String> {
+    let count = match step.address.context {
+        ARM => 4,
+        THUMB if step.opcode <= u32::from(u16::MAX) => 2,
+        THUMB => return Err("oversized Thumb opcode".into()),
+        _ => return Err("unknown GBA trace context".into()),
+    };
+    let bytes = step.opcode.to_le_bytes();
+    // The hardware records Thumb BL halves as independent instructions.
+    Gba.lift(Window { address: step.address, bytes: &bytes[..count] })
+}
+
 impl Programs {
     fn lift(step: &Step) -> Result<Self, String> {
-        let count = match step.address.context {
-            ARM => 4,
-            THUMB if step.opcode <= u32::from(u16::MAX) => 2,
-            THUMB => return Err("oversized Thumb opcode".into()),
-            _ => return Err("unknown GBA trace context".into()),
-        };
-        let bytes = step.opcode.to_le_bytes();
-        // The hardware records Thumb BL halves as independent instructions.
-        let l0 = Gba.lift(Window { address: step.address, bytes: &bytes[..count] })?.function;
+        let l0 = lift_step(step)?.function;
         let canonical = canonicalize_with_contract(&l0, MemoryContract::PreciseFaults)?;
         let facts = optimize_with_facts(canonical.clone())?;
         let audit = native::instrument(&facts)?;

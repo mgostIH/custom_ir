@@ -1,4 +1,4 @@
-//! Inspect one guest address space at a time. No guest execution or external toolchain needed.
+//! Inspect one guest address space; hardware mode also replays captured observations.
 use std::{collections::BTreeMap, path::Path};
 
 use arch_common::{Abi, Lifted};
@@ -11,6 +11,8 @@ use ir_sat::resolve::PathSatResolver;
 
 #[path = "inspect/fixture.rs"]
 mod fixture;
+#[path = "inspect/hybrid.rs"]
+mod hybrid;
 #[path = "inspect/real.rs"]
 mod real;
 #[path = "inspect/report.rs"]
@@ -36,11 +38,16 @@ fn inspect(
     report::show(label, abi, names, &discovered, &analysis)
 }
 
-const USAGE: &str = "inspect_module [--fixture [arm|thumb|x86] | --real [CHECKOUT]]";
+const USAGE: &str =
+    "inspect_module [--fixture [arm|thumb|x86] | --real [CHECKOUT] | --hardware CHECKOUT TRACE...]";
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let selection = args.next();
+    if mode.as_deref() == Some("--hardware") {
+        let checkout = selection.as_deref().ok_or(USAGE)?;
+        return hybrid::run(Path::new(checkout), args.map(std::path::PathBuf::from));
+    }
     if args.next().is_some() {
         return Err(USAGE.into());
     }

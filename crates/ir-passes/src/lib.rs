@@ -8,7 +8,7 @@ pub mod promote;
 mod readonly;
 pub use readonly::{
     ReadOnlyImage, ViewSources, canonicalize_with_sources, fold_readonly_memory,
-    fold_readonly_memory_with_sites,
+    fold_readonly_memory_with_sites, saturate_with_fact_sources,
 };
 pub mod saturate;
 pub use saturate::{KnownBits, saturate_with_facts, saturate_with_facts_profiled};

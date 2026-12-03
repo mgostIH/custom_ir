@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     ops::Bound::Excluded,
     path::Path,
@@ -15,8 +15,8 @@ use object::{
     read::elf::ElfFile32,
 };
 
-const ROM: u64 = 0x0800_0000;
-const ROM_END: u64 = 0x0a00_0000;
+pub(super) const ROM: u64 = 0x0800_0000;
+pub(super) const ROM_END: u64 = 0x0a00_0000;
 // The cartridge entry branch itself is not patched by gbafix.
 const OVERLAY_START: u64 = ROM + 4;
 const HEADER_END: u64 = ROM + 0xc0;
@@ -35,7 +35,12 @@ type Elf<'a> = ElfFile32<'a, LittleEndian>;
 type Readonly<'a> = Vec<(u64, &'a [u8])>;
 type Mapping = BTreeMap<u64, Option<ContextId>>;
 
-pub(super) fn run(dir: &Path) -> Result<(), String> {
+pub(super) struct Images {
+    pub elf: Vec<u8>,
+    pub rom: Vec<u8>,
+}
+
+pub(super) fn read_images(dir: &Path) -> Result<Option<Images>, String> {
     let read = |name| {
         let path = dir.join(name);
         match fs::read(&path) {
@@ -44,22 +49,32 @@ pub(super) fn run(dir: &Path) -> Result<(), String> {
             Err(err) => Err(format!("{}: {err}", path.display())),
         }
     };
-    let (Some(elf_bytes), Some(rom)) = (read("pokeemerald.elf")?, read("pokeemerald.gba")?) else {
-        println!(
-            "SKIP: missing pokeemerald.elf or pokeemerald.gba in {}",
-            dir.display()
-        );
-        return Ok(());
-    };
-    let elf = Elf::parse(&*elf_bytes).map_err(|e| format!("Emerald ELF: {e}"))?;
+    let Some(elf) = read("pokeemerald.elf")? else { return Ok(None) };
+    Ok(read("pokeemerald.gba")?.map(|rom| Images { elf, rom }))
+}
+
+pub(super) fn parse_elf(bytes: &[u8]) -> Result<Elf<'_>, String> {
+    let elf = Elf::parse(bytes).map_err(|e| format!("Emerald ELF: {e}"))?;
     if elf.architecture() != Architecture::Arm || elf.kind() != ObjectKind::Executable {
         return Err("expected a linked little-endian ARM32 ELF".into());
     }
     if elf.symbol_table().is_none() {
         return Err("missing ELF symbol table; use an unstripped Emerald ELF".into());
     }
+    Ok(elf)
+}
+
+pub(super) fn run(dir: &Path) -> Result<(), String> {
+    let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
+        println!(
+            "SKIP: missing pokeemerald.elf or pokeemerald.gba in {}",
+            dir.display()
+        );
+        return Ok(());
+    };
+    let elf = parse_elf(&elf_bytes)?;
     let readonly = verified_rom(&elf, &rom)?;
-    let symbols = Symbols::read(&elf)?;
+    let symbols = Symbols::read(&elf, None)?;
     let save = Program::new(
         &elf,
         &rom,
@@ -77,7 +92,7 @@ fn allocated(flags: SectionFlags) -> bool {
     matches!(flags, SectionFlags::Elf { sh_flags, .. } if sh_flags & SHF_ALLOC == SHF_ALLOC)
 }
 
-fn rom_bytes(rom: &[u8], start: u64, len: usize) -> Result<&[u8], String> {
+pub(super) fn rom_bytes(rom: &[u8], start: u64, len: usize) -> Result<&[u8], String> {
     start
         .checked_sub(ROM)
         .and_then(|offset| usize::try_from(offset).ok())
@@ -86,7 +101,7 @@ fn rom_bytes(rom: &[u8], start: u64, len: usize) -> Result<&[u8], String> {
         .ok_or_else(|| format!("ROM does not contain {len} bytes at {start:#010x}"))
 }
 
-fn verified_rom<'a>(elf: &Elf<'_>, rom: &'a [u8]) -> Result<Readonly<'a>, String> {
+pub(super) fn verified_rom<'a>(elf: &Elf<'_>, rom: &'a [u8]) -> Result<Readonly<'a>, String> {
     if rom.len() as u64 > ROM_END - ROM {
         return Err("ROM exceeds the primary Game Pak window".into());
     }
@@ -163,14 +178,24 @@ struct Symbol {
     size: u64,
 }
 
+impl Symbol {
+    fn entry(self) -> Address {
+        let pc = self.tagged_pc & !1;
+        let context = if pc == self.tagged_pc { ARM } else { THUMB };
+        Address { context, pc }
+    }
+}
+
 struct Symbols<'a> {
     functions: HashMap<&'a str, Symbol>,
     mappings: HashMap<SectionIndex, Mapping>,
+    sampled: Vec<(&'a str, Symbol)>,
 }
 
 impl<'a> Symbols<'a> {
-    fn read(elf: &Elf<'a>) -> Result<Self, String> {
+    fn read(elf: &Elf<'a>, observed: Option<&BTreeSet<Address>>) -> Result<Self, String> {
         let mut functions = HashMap::new();
+        let mut sampled = Vec::new();
         let mut mappings: HashMap<SectionIndex, Mapping> = HashMap::new();
         let names = SAVE_ROOTS
             .iter()
@@ -184,19 +209,24 @@ impl<'a> Symbols<'a> {
             };
             match symbol.elf_symbol().st_type() {
                 STT_FUNC if symbol.size() != 0 => {
-                    let raw = symbol
-                        .name_bytes()
-                        .map_err(|e| format!("ELF function name: {e}"))?;
-                    if let Some(name) = names.clone().find(|name| name.as_bytes() == raw) {
-                        let entry = Symbol {
-                            section,
-                            tagged_pc: symbol.address(),
-                            size: symbol.size(),
-                        };
-                        if functions.insert(name, entry).is_some() {
-                            return Err(format!(
-                                "multiple defined, sized function symbols for {name}"
-                            ));
+                    let entry = Symbol {
+                        section,
+                        tagged_pc: symbol.address(),
+                        size: symbol.size(),
+                    };
+                    if let Some(observed) = observed {
+                        let start = entry.entry();
+                        let end = Address { pc: start.pc + entry.size, ..start };
+                        if observed.range(start..end).next().is_some() {
+                            let name = symbol.name().map_err(|e| format!("ELF function name: {e}"))?;
+                            sampled.push((name, entry));
+                        }
+                    } else {
+                        let raw = symbol.name_bytes().map_err(|e| format!("ELF function name: {e}"))?;
+                        if let Some(name) = names.clone().find(|name| name.as_bytes() == raw)
+                            && functions.insert(name, entry).is_some()
+                        {
+                            return Err(format!("multiple defined, sized function symbols for {name}"));
                         }
                     }
                 }
@@ -223,17 +253,19 @@ impl<'a> Symbols<'a> {
         Ok(Self {
             functions,
             mappings,
+            sampled,
         })
     }
 }
 
 struct Code<'a> {
     start: Address,
+    entry: Address,
     bytes: &'a [u8],
 }
 
-struct Program<'a> {
-    names: BTreeMap<Address, String>,
+pub(super) struct Program<'a> {
+    pub(super) names: BTreeMap<Address, String>,
     roots: Vec<Address>,
     code: Vec<Code<'a>>,
 }
@@ -247,24 +279,52 @@ impl<'a> Program<'a> {
         helpers: &[&str],
         externals: &[&str],
     ) -> Result<Self, String> {
+        let mut selected = Vec::new();
+        for &name in roots.iter().chain(helpers).chain(externals) {
+            let external = externals.contains(&name);
+            match symbols.functions.get(name) {
+                Some(&symbol) => selected.push((name, symbol, external)),
+                None if external => (),
+                None => return Err(format!("missing defined, sized function symbol for {name}")),
+            }
+        }
+        let mut program = Self::mapped(elf, rom, symbols, selected)?;
+        for &name in roots {
+            program.roots.push(symbols.functions[name].entry());
+        }
+        Ok(program)
+    }
+
+    pub(super) fn for_hardware(
+        elf: &Elf<'_>,
+        rom: &'a [u8],
+        addresses: &BTreeSet<Address>,
+    ) -> Result<Self, String> {
+        let symbols = Symbols::read(elf, Some(addresses))?;
+        // A non-ROM symbol may correspond to BIOS code or a RAM copy, not
+        // independently available executable bytes from this image.
+        let selected = symbols.sampled.iter().filter_map(|&(name, symbol)| {
+            (HEADER_END..ROM_END).contains(&symbol.entry().pc).then_some((name, symbol, false))
+        });
+        Self::mapped(elf, rom, &symbols, selected)
+    }
+
+    fn mapped<'s>(
+        elf: &Elf<'_>,
+        rom: &'a [u8],
+        symbols: &Symbols<'_>,
+        selected: impl IntoIterator<Item = (&'s str, Symbol, bool)>,
+    ) -> Result<Self, String> {
         let mut program = Self {
             names: BTreeMap::new(),
             roots: Vec::new(),
             code: Vec::new(),
         };
         let mut extents = Vec::new();
-        for &name in roots.iter().chain(helpers).chain(externals) {
-            let external = externals.contains(&name);
-            let Some(&symbol) = symbols.functions.get(name) else {
-                if external {
-                    continue;
-                }
-                return Err(format!("missing defined, sized function symbol for {name}"));
-            };
-            let pc = symbol.tagged_pc & !1;
+        for (name, symbol, external) in selected {
+            let entry = symbol.entry();
+            let Address { pc, context: mode } = entry;
             let end = pc + symbol.size;
-            let mode = if pc == symbol.tagged_pc { ARM } else { THUMB };
-            let entry = Address { context: mode, pc };
             if program.names.insert(entry, name.to_owned()).is_some() {
                 return Err(format!("multiple named function entries at {pc:#010x}"));
             }
@@ -308,6 +368,7 @@ impl<'a> Program<'a> {
                     }
                     program.code.push(Code {
                         start: Address { context, pc: start },
+                        entry,
                         bytes: rom_bytes(rom, start, (boundary - start) as usize)?,
                     });
                 }
@@ -315,9 +376,6 @@ impl<'a> Program<'a> {
                 active = next;
             }
             extents.push((pc, end, name));
-            if roots.contains(&name) {
-                program.roots.push(entry);
-            }
         }
         extents.sort_unstable();
         for pair in extents.windows(2) {
@@ -332,22 +390,28 @@ impl<'a> Program<'a> {
         Ok(program)
     }
 
-    fn decode(&self, address: Address) -> Result<Option<Lifted>, String> {
-        let Some(index) = self
+    fn range(&self, address: Address) -> Option<&Code<'a>> {
+        let index = self
             .code
             .partition_point(|r| r.start.pc <= address.pc)
-            .checked_sub(1)
-        else {
+            .checked_sub(1)?;
+        let range = &self.code[index];
+        let width = if address.context == THUMB { 2 } else { 4 };
+        (range.start.context == address.context
+            && address.pc.is_multiple_of(width)
+            && address.pc - range.start.pc < range.bytes.len() as u64)
+            .then_some(range)
+    }
+
+    pub(super) fn entry_containing(&self, address: Address) -> Option<Address> {
+        self.range(address).map(|range| range.entry)
+    }
+
+    pub(super) fn decode(&self, address: Address) -> Result<Option<Lifted>, String> {
+        let Some(range) = self.range(address) else {
             return Ok(None);
         };
-        let range = &self.code[index];
-        if range.start.context != address.context {
-            return Ok(None);
-        }
         let offset = address.pc - range.start.pc;
-        if offset >= range.bytes.len() as u64 {
-            return Ok(None);
-        }
         Gba.lift(Window {
             address,
             bytes: &range.bytes[offset as usize..],
@@ -393,6 +457,7 @@ mod tests {
             roots: vec![start],
             code: vec![Code {
                 start,
+                entry: start,
                 bytes: &bytes[..2],
             }],
         };

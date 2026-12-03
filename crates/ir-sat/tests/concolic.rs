@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ir_core::ast::{Bits, Width};
+use ir_core::ast::{Access, Bits, Endian, Width};
 use ir_core::provenance::Address;
 use ir_core::text::parse;
 use ir_eval::memory::Ram;
 use ir_eval::trace::Request;
 use ir_eval::{Event, Exit, MachineEnv};
-use ir_sat::concolic::{Concolic, Config, Coverage, Goal, InputRead, Inputs, Limits};
+use ir_sat::concolic::{Concolic, Config, Coverage, Goal, InputRead, Inputs, Limits, OrderedRead};
 
 fn u8_bits(byte: u8) -> Bits {
     Bits::from_u64(Width::B8, u64::from(byte))
@@ -367,6 +367,227 @@ fn input_occurrences_and_opaque_devices_stay_distinct() -> Result<(), String> {
     assert!(candidate.reaches(changed.execution()));
     let re = program.replay(&candidate.inputs, records, &changed.execution().exit, 20)?;
     assert!(candidate.reaches(re.execution()));
+    Ok(())
+}
+
+const ORDERED_ADDRESS: u64 = 16;
+const ORDERED_ACCESS: Access = Access {
+    width: Width::B16,
+    endian: Endian::Little,
+    align: 2,
+};
+
+fn ordered_read(occurrence: usize) -> OrderedRead {
+    OrderedRead {
+        address: ORDERED_ADDRESS,
+        access: ORDERED_ACCESS,
+        occurrence,
+    }
+}
+
+fn u16_bits(value: u16) -> Bits {
+    Bits::from_u64(Width::B16, u64::from(value))
+}
+
+struct OrderedHost<'a> {
+    supplied: &'a Inputs,
+    next: usize,
+    wrote: bool,
+}
+
+impl<'a> OrderedHost<'a> {
+    fn new(supplied: &'a Inputs) -> Self {
+        Self {
+            supplied,
+            next: 0,
+            wrote: false,
+        }
+    }
+}
+
+impl MachineEnv for OrderedHost<'_> {
+    fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        match event {
+            Event::ReadMem(ORDERED_ADDRESS, ORDERED_ACCESS) => {
+                let fallback = match (self.next, self.wrote) {
+                    (0, false) => 0xa423,
+                    (1, true) => 0x5b82,
+                    (2, true) => 0x1122,
+                    _ => return Err(format!("ordered read {} out of sequence", self.next)),
+                };
+                let read = ordered_read(self.next);
+                self.next += 1;
+                Ok(Some(
+                    self.supplied
+                        .ordered_reads
+                        .get(&read)
+                        .cloned()
+                        .unwrap_or_else(|| u16_bits(fallback)),
+                ))
+            }
+            Event::WriteMem(ORDERED_ADDRESS, ORDERED_ACCESS, value)
+                if self.next == 1 && !self.wrote && value == &u16_bits(0xa423) =>
+            {
+                self.wrote = true;
+                Ok(None)
+            }
+            Event::ReadMem(..)
+            | Event::WriteMem(..)
+            | Event::ReadReg(..)
+            | Event::WriteReg(..)
+            | Event::ReadInput(..)
+            | Event::Trap(_)
+            | Event::Barrier(_)
+            | Event::DeviceRead(..)
+            | Event::DeviceWrite(..) => Err(format!("unexpected event {event:?}")),
+        }
+    }
+}
+
+#[test]
+fn selected_memory_replies_are_masked_occurrences_of_ordered_reads() -> Result<(), String> {
+    let f = parse(
+        "fn @ordered() -> bv8 {
+        entry:
+            %first: bv16 = read_mem[bv16, le, align=2] 16:bv16
+            write_mem[bv16, le, align=2] 16:bv16, %first
+            %second: bv16 = read_mem[bv16, le, align=2] 16:bv16
+            %write_changed: bv1 = ne %first, 0xa423:bv16
+            br_if %write_changed, success, check_fixed_bits
+        check_fixed_bits:
+            %fixed: bv16 = and %second, 0xfffa:bv16
+            %fixed_changed: bv1 = ne %fixed, 0x5b82:bv16
+            br_if %fixed_changed, success, check_mask
+        check_mask:
+            %wanted: bv1 = eq %second, 0x5b87:bv16
+            br_if %wanted, success, fallback
+        fallback:
+            %third: bv16 = read_mem[bv16, le, align=2] 16:bv16
+            ret 0:bv8
+        success:
+            ret 1:bv8
+    }",
+    )?;
+    let program = Concolic::new(&f, Config::default())?
+        .with_ordered_read(ORDERED_ADDRESS, ORDERED_ACCESS, u16_bits(0x0005))?;
+    let seed = Inputs::default();
+    let mut rejected = Vec::new();
+    assert!(
+        matches!(program.record(&seed, &mut Ram::default(), 20, &mut rejected),
+            Err(error) if error.contains("unmapped access"))
+    );
+    let [fault] = rejected.as_slice() else {
+        return Err("a failed ordered read should not be retried".into());
+    };
+    assert_eq!(fault.request, Request::ReadMem(ORDERED_ADDRESS, ORDERED_ACCESS));
+    assert!(fault.outcome.is_err());
+    let mut records = Vec::new();
+    let run = program.record(&seed, &mut OrderedHost::new(&seed), 20, &mut records)?;
+    let execution = run.execution();
+    assert_eq!(execution.exit, Exit::Return(vec![u8_bits(0)]));
+    assert_eq!(
+        execution.inputs.ordered_reads,
+        BTreeMap::from([
+            (ordered_read(0), u16_bits(0xa423)),
+            (ordered_read(1), u16_bits(0x5b82)),
+            (ordered_read(2), u16_bits(0x1122)),
+        ])
+    );
+    let request = Request::ReadMem(ORDERED_ADDRESS, ORDERED_ACCESS);
+    assert_eq!(
+        records.iter().map(|record| &record.request).collect::<Vec<_>>(),
+        [
+            &request,
+            &Request::WriteMem(ORDERED_ADDRESS, ORDERED_ACCESS, u16_bits(0xa423)),
+            &request,
+            &request,
+        ]
+    );
+    program.replay(&seed, records.iter().cloned(), &execution.exit, 20)?;
+    let alternatives = run.alternatives(&Coverage::default(), 0)?;
+    let [candidate] = alternatives.branches.as_slice() else {
+        return Err("only a change within the second read's mask should be possible".into());
+    };
+    assert_eq!(
+        candidate.inputs.ordered_reads,
+        BTreeMap::from([
+            (ordered_read(0), u16_bits(0xa423)),
+            (ordered_read(1), u16_bits(0x5b87)),
+        ])
+    );
+    assert!(
+        matches!(program.replay(&candidate.inputs, records, &execution.exit, 20),
+            Err(error) if error.contains("host did not supply selected ordered read"))
+    );
+    let mut changed_records = Vec::new();
+    let changed = program.record(
+        &candidate.inputs,
+        &mut OrderedHost::new(&candidate.inputs),
+        20,
+        &mut changed_records,
+    )?;
+    assert_eq!(changed.execution().exit, Exit::Return(vec![u8_bits(1)]));
+    assert!(candidate.reaches(changed.execution()));
+    assert_eq!(changed_records.len(), 3);
+    program.replay(&candidate.inputs, changed_records, &changed.execution().exit, 20)?;
+    Ok(())
+}
+
+#[test]
+fn nonmatching_memory_accesses_stay_concrete_and_selectors_cannot_collide() -> Result<(), String> {
+    let f = parse(
+        "fn @unselected() -> bv16 {
+        entry:
+            write_mem[bv16, le, align=2] 16:bv16, 5:bv16
+            %byte: bv8 = read_mem[bv8, le, align=2] 16:bv16
+            %big: bv16 = read_mem[bv16, be, align=2] 16:bv16
+            %aligned: bv16 = read_mem[bv16, le, align=1] 16:bv16
+            %other: bv16 = read_mem[bv16, le, align=2] 18:bv16
+            ret %other
+    }",
+    )?;
+    let new = |config| Concolic::new(&f, config);
+    fn select(program: Concolic<'_>) -> Result<Concolic<'_>, String> {
+        program.with_ordered_read(ORDERED_ADDRESS, ORDERED_ACCESS, u16_bits(1))
+    }
+    let program = select(new(Config::default())?)?;
+    let seed = Inputs::default();
+    let concrete = program.run(&seed, &mut ram(&seed)?, 10)?;
+    assert!(!concrete.has_symbolic_inputs());
+    assert!(concrete.execution().inputs.ordered_reads.is_empty());
+    let unexpected_access = OrderedRead {
+        access: Access {
+            align: 1,
+            ..ORDERED_ACCESS
+        },
+        ..ordered_read(0)
+    };
+    let inputs = Inputs {
+        ordered_reads: BTreeMap::from([(unexpected_access, u16_bits(0))]),
+        ..Inputs::default()
+    };
+    assert!(
+        matches!(program.run(&inputs, &mut ram(&seed)?, 10),
+            Err(error) if error.contains("unselected ordered read"))
+    );
+    assert!(
+        matches!(select(program), Err(error) if error.contains("duplicate ordered read selector"))
+    );
+    let ram_config = |range| Config {
+        parameters: BTreeSet::new(),
+        read_inputs: BTreeSet::new(),
+        ram: vec![range],
+    };
+    assert!(
+        matches!(select(new(ram_config(16..=31))?), Err(error) if error.contains("overlaps declared RAM"))
+    );
+    assert!(
+        matches!(select(new(ram_config(17..=31))?), Err(error) if error.contains("declared RAM boundary"))
+    );
+    assert!(
+        matches!(new(Config::default())?.with_ordered_read(ORDERED_ADDRESS, ORDERED_ACCESS, u8_bits(1)),
+            Err(error) if error.contains("mask of the access width"))
+    );
     Ok(())
 }
 

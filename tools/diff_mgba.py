@@ -13,10 +13,11 @@ use capture_mgba.py for a different build. Default Cargo tests use no external f
 import argparse
 import hashlib
 import os
-from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
@@ -26,18 +27,42 @@ SHA1 = "f3ae088181bf583e55daf962a92bb46f4f1d07b7"
 # Label, frame, symbol (None = frame boundary), byte offset (or skipped instructions), steps.
 # Keys: A on frames 1 mod 30, released on all other frames. Each case boots cleanly.
 CASES = (
+    ("sound-init", 0, "SoundInit", 0x38, 14),
     ("irq", 285, None, 0, 1),
     ("irq-post", 284, None, 41584, 4),
     ("title-keys", 285, "ReadKeys", 0, 17),
     ("title-callback", 285, "CallCallbacks", 0, 13),
     ("title-ppu", 285, "CopyBufferedValueToGpuReg", 0, 12),
-    ("palette-dma", 285, "TransferPlttBuffer", 0x24, 1),
+    ("palette-dma", 285, "TransferPlttBuffer", 0x14, 9),
     ("menu-keys", 421, "ReadKeys", 0, 17),
     ("menu-callback", 421, "CallCallbacks", 0, 13),
     ("menu-task", 421, "RunTasks", 0, 42),
     ("menu-select", 421, "Task_HandleMainMenuInput", 0, 12),
     ("new-game", 502, "Task_NewGameBirchSpeech_Init", 0, 8),
 )
+
+
+def example(name, *args, env, collect=False):
+    return subprocess.run(
+        ["cargo", "run", "--quiet", "--release", "--locked", "-p", "emerald-save",
+         "--example", name, "--", *args],
+        cwd=ROOT, env=env, check=True, text=True, stdout=subprocess.PIPE if collect else None,
+    ).stdout
+
+
+def counterfactual(capture, original, out, env):
+    result = example("solve_mgba", original, env=env, collect=True)
+    print(result, end="", flush=True)
+    masks = re.findall(r"^override-keys=([0-9a-fA-F]{1,3})$", result, re.MULTILINE)
+    if len(masks) != 1 or int(masks[0], 16) > 0x3ff:
+        raise ValueError("solver did not produce exactly one ten-button override")
+    alternate = out / "menu-keys-counterfactual.trace"
+    # Repeat the same boot, frame schedule and trigger, changing *only* the
+    # hardware keypad at capture start. Neither PC nor RAM is injected.
+    command = capture.copy()
+    command[command.index("--output") + 1] = alternate
+    subprocess.run([*command, "--override-keys", masks[0]], check=True, cwd=ROOT, env=env)
+    example("solve_mgba", original, alternate, env=env)
 
 
 def run(args, out):
@@ -60,6 +85,7 @@ def run(args, out):
                 raise ValueError(f"ambiguous or missing function extent: {name}+{offset:#x}")
             entries[name] = found[0]["st_value"] & ~1
     env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
+    observations = []
     for label, frame, name, offset, steps in CASES:
         if args.case and label not in args.case:
             continue
@@ -77,8 +103,13 @@ def run(args, out):
         if args.mgba_build:
             capture += ["--mgba-build", args.mgba_build]
         subprocess.run(capture, check=True, cwd=ROOT, env=env)
-        subprocess.run(["cargo", "run", "--quiet", "--release", "--locked", "-p", "emerald-save",
-                        "--example", "replay_mgba", "--", trace], check=True, cwd=ROOT, env=env)
+        example("replay_mgba", trace, env=env)
+        if label == "menu-keys":
+            counterfactual(capture, trace, out, env)
+        if label in ("sound-init", "title-keys", "title-ppu", "palette-dma", "title-callback", "menu-keys", "menu-callback", "menu-task"):
+            observations.append(trace)
+    if observations:
+        example("inspect_module", "--hardware", args.checkout, *observations, env=env)
 
 
 def main():

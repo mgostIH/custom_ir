@@ -2,7 +2,7 @@
 
 use arch_common::Abi;
 use ir_analysis::{
-    discover::{IndirectRequest, IndirectResolver, IndirectTargets},
+    discover::{IndirectRequest, IndirectResolver, IndirectTargets, ResolverProofKind},
     frame, value,
 };
 use ir_core::{ast::ContextId, provenance::Address};
@@ -126,6 +126,10 @@ impl<'abi> PathSatResolver<'abi> {
 }
 
 impl IndirectResolver for PathSatResolver<'_> {
+    fn proof_kind(&self) -> ResolverProofKind {
+        ResolverProofKind::SatProjection
+    }
+
     fn resolve(&mut self, request: IndirectRequest<'_>) -> Result<IndirectTargets, String> {
         match self.resolve_with_status(request)? {
             Resolution::Complete(targets) => Ok(IndirectTargets {

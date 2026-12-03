@@ -33,7 +33,7 @@ impl<'a> FastWindows<'a> {
     }
 }
 
-pub(super) fn check_bus(bus: &Bus) -> Result<(), String> {
+pub(crate) fn check_bus(bus: &Bus) -> Result<(), String> {
     if !matches!(bus.bytes, 1 | 2 | 4)
         || !bus.address.is_multiple_of(u32::from(bus.bytes))
         || (bus.bytes < 4 && bus.value >= (1 << (bus.bytes * 8)))

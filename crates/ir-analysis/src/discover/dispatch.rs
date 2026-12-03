@@ -5,11 +5,17 @@ use ir_core::{ast::*, provenance::{Address, Site}};
 
 use crate::view::address_operands;
 
-#[derive(Default)]
 pub(super) struct Dispatch {
+    pub origin: BlockId,
     pub attempted: BTreeSet<Address>,
     pub accepted: BTreeSet<Address>,
     pub last_guard: Option<BlockId>,
+}
+
+impl Dispatch {
+    pub(super) fn new(origin: BlockId) -> Self {
+        Self { origin, attempted: BTreeSet::new(), accepted: BTreeSet::new(), last_guard: None }
+    }
 }
 
 /// The two blocks introduced by a comparison and its taken constant exit.

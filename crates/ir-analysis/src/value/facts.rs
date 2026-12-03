@@ -28,6 +28,17 @@ pub fn optimize_with_facts(mut canonical: Function) -> Result<Function, String> 
     Ok(canonical)
 }
 
+/// Optimize the caller's independent L1 copy, retaining exact origins for the
+/// surviving memory/opaque events and terminators only. Used for static slices
+/// anchored at an observed hardware transaction.
+pub fn optimize_with_fact_sources(
+    f: &mut Function,
+    source: &ir_core::provenance::Provenance,
+) -> Result<ir_core::provenance::Provenance, String> {
+    let facts = analyze(f)?.definition_known_bits();
+    Ok(ir_passes::saturate_with_fact_sources(f, source, &facts)?.provenance)
+}
+
 /// Counts exclude terminators. Both alternatives start from the *same* canonical IR;
 /// neither mutates the function whose provenance the inspector presents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

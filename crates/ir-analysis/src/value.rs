@@ -2,7 +2,7 @@
 mod domain;
 mod facts;
 mod relations;
-pub use facts::{SaturationCounts, compare_saturation, optimize_with_facts};
+pub use facts::{SaturationCounts, compare_saturation, optimize_with_fact_sources, optimize_with_facts};
 
 pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
