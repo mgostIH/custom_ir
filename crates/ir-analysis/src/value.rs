@@ -71,6 +71,15 @@ pub struct ValueAnalysis {
 }
 
 impl ValueAnalysis {
+    /// Terminator snapshots in CFG order. `None` is unreachable; a missing
+    /// in-scope binding in a reachable snapshot is Top. Snapshot bindings
+    /// have no iteration-order guarantee.
+    pub fn snapshots(&self) -> impl ExactSizeIterator<Item = Option<impl Iterator<Item = (ValueId, AbsVal)> + '_>> {
+        self.exits.iter().map(|state| {
+            state.as_ref().map(|state| state.values.iter().map(|(&id, &value)| (id, value)))
+        })
+    }
+
     /// False for an unknown block or a block proven unreachable.
     pub fn reachable(&self, block: BlockId) -> bool {
         self.exits.get(block.0 as usize).is_some_and(Option::is_some)

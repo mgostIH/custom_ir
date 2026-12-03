@@ -1,5 +1,5 @@
-//! Export verified IR syntax as self-contained Lean 4 data, not an execution model
-//! or a proof that a pass preserves behavior. Export does not invoke Lean.
+//! Export verified IR syntax, proof obligations, and independently checkable
+//! analysis certificates. Exporting source does not run the Lean kernel.
 
 use std::fmt::{self, Write};
 
@@ -10,6 +10,7 @@ use ir_core::ast::{
 };
 use ir_core::verify::verify;
 
+pub mod certify;
 pub mod rules;
 
 /// Verify `function`, then emit Lean source defining `CustomIR.exportedFunction`.

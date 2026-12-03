@@ -1,4 +1,5 @@
 import Init.Data.BitVec.Basic
+import Init.Omega
 
 /- Syntax data only. Block IDs are zero-based indices into `Function.blocks`.
    Widths are in bits, except that `Access.align` is in bytes. -/

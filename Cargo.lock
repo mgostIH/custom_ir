@@ -1010,7 +1010,9 @@ dependencies = [
 name = "ir-lean"
 version = "0.1.0"
 dependencies = [
+ "ir-analysis",
  "ir-core",
+ "ir-eval",
  "ir-passes",
 ]
 

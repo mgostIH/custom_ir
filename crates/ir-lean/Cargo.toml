@@ -4,8 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
 ir-passes = { path = "../ir-passes" }
+
+[dev-dependencies]
+ir-eval = { path = "../ir-eval" }
 
 [lints]
 workspace = true
