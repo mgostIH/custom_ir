@@ -1,0 +1,159 @@
+# Whole-ROM profile: Pokémon Emerald and SM64
+
+## 1. Measurements
+
+**Full Emerald: 94.162 seconds, 472.13 MiB peak RSS, 1,750,448 bytes on disk.** The index includes all 15,856 distinct executable ELF function entries. A successful record is an analysis result under the declared contracts, not proof that all paths or all callers were found. There are 337 explicit analysis failures; none is silently replaced by an empty summary.
+
+### Reproduce
+
+```sh
+CARGO_NET_OFFLINE=true cargo build --locked --release -p emerald-save --example inspect_module
+CARGO_NET_OFFLINE=true cargo build --locked --release -p arch-mips --example inspect_n64
+python3 tools/profile_index.py --out target/whole-rom-profile/reproduction \
+    --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
+IDX=target/whole-rom-profile/reproduction/emerald-all.index
+target/release/examples/inspect_module --query-index "$IDX" --callers ReadKeys
+target/release/examples/inspect_module --query-index "$IDX" --global-struct gBattleMons
+```
+
+Use a new/empty output directory. `tools/profile_index.py` is an optional Linux/standard-library benchmark driver, not a test dependency. It saves **all** invocations, stdout/stderr, five index/profile pairs and 12 fresh-process query timings (`timings.json`). This run used `target/whole-rom-profile/final`. Release defaults, Ryzen 9 9950X, Linux 7.3.6 x86-64, rustc 1.100.0 (LLVM 23.1.5). Serial processes, prebuilt executables, warm input files, no build or concurrent differential sweep in the measured interval; one observation per command, not a median and not a cold-disk measurement. `wait4` reports child CPU time and maximum RSS. Optional `/proc/self/status` sampling identifies phase boundaries, not allocations.
+
+Emerald ROM SHA-1 `f3ae088181bf583e55daf962a92bb46f4f1d07b7` agrees with the paired ELF in the declared readonly ranges. Canonical discovery L1, normal memory and ABI-private frame analysis; **no** aligned-load lifting, Mem2Reg, compiler-idiom saturation, L3 receipts or observed-target overlay in this index. The `.n64` input actually has `.v64` byte order; normalized `.z64` SHA-1 `9bef1128717f958171a4afac3ed78ee2bb4e86ce`. Only the mapped, reachable boot code at `0xffffffff80246000` was admitted for SM64. ROM file bytes are not a declaration that runtime RDRAM is immutable.
+
+| Prebuilt release workload | Records | Analyzed / failed | Wall s | User / sys s | Peak KiB | Index bytes |
+|---|---|---|---|---|---|---|
+| Emerald: all ELF entries | 15,913 | 15,576 / 337 | 94.161931 | 93.172400 / 0.617926 | 483,460 | 1,750,448 |
+| CB2_Overworld, cap 358 | 358 | 355 / 3 | 1.157844 | 1.111922 / 0.039691 | 167,856 | 283,346 |
+| AgbMain, cap 358 | 296 | 296 / 0 | 0.607156 | 0.568172 / 0.036322 | 106,068 | 281,351 |
+| CalculateBaseDamage, cap 1 | 1 | 1 / 0 | 0.176788 | 0.148230 / 0.027801 | 112,424 | 253,365 |
+| SM64 boot, cap 32 | 25 | 25 / 0 | 0.047585 | 0.041737 / 0.005492 | 23,276 | 2,296 |
+
+The full index is 22,504,244 bytes before gzip. The single Emerald root still carries image-wide ELF labels; its 253,365 bytes are not a typical per-function storage cost. `AgbMain` and the SM64 boot closure stopped below their caps. The index omits executable bytes, emulator state and internal SSA graphs.
+
+### Where time went
+
+| Full Emerald, disjoint wall categories | Seconds | % of wall |
+|---|---|---|
+| ELF/ROM, mappings, SHA-1, symbol catalog | 0.050032 | 0.05 |
+| Instruction decode/lift | 1.203432 | 1.28 |
+| Window linking + register promotion + canonical simplification | 9.849128 | 10.46 |
+| Other discovery (including recovery and two-pass plumbing) | 5.102447 | 5.42 |
+| Frame recovery, ValueAnalysis/Pentagons, literals and strides | 2.401807 | 2.55 |
+| Retypd extraction, call interfaces, closure and scheme projection | 62.553426 | 66.43 |
+| SCC-local effects/layout, evidence recording, call graph and finalization | 7.357151 | 7.81 |
+| Cross-image global/shape-coordinate census | 0.022441 | 0.02 |
+| Index validation, encoding, compression and publication | 0.199681 | 0.21 |
+| RSS sampling (separate profiler overhead) | 0.407821 | 0.43 |
+| Unattributed remainder | 5.014565 | 5.33 |
+
+Inside Retypd, 58.685049 s was the solver kernel and 0.638944 s was projection of callee schemes. These are **nested**, not additional stages. “Other” includes uninstrumented cleanup, destruction, profile output and process overhead. The 22 ms global census is measured separately; the persisted records retain the local observations and the query driver can rebuild the census. `--profile-out` metadata is deliberately **not** part of the deterministic index. Largest SCC: three functions; largest *materialized* local graph: 10,626 nodes, `CreateInterfaceSprites` (`0x080bdb7c`, 138 blocks). A function hitting a guard has no invented node count.
+
+### Outliers and memory
+
+Top ten **attributable elapsed times**, not sampled CPU time or a count of the game’s executions. Direct sites and stage times come from the full sweep. Shared work on a multi-member SCC is reported once, not divided equally among members. All ten below are singleton regions. Repeated calls to a field-ID getter expose a particularly expensive interface; the timings do not establish that each call costs the same.
+
+| Function | Thumb entry | Blocks / ops | Direct sites | Total ms | Retypd ms | Measured workload / outcome |
+|---|---|---|---|---|---|---|
+| InitDomeTrainers | `0x0818f02c` | 127 / 2512 | 31 | 792.681 | 689.265 | 11 `GetMonData2` calls; shape cap |
+| UpdateHealthboxAttribute | `0x08074860` | 79 / 751 | 34 | 574.186 | 568.895 | 11 `GetMonData2` calls; shape cap |
+| BattleIntroDrawPartySummaryScreens | `0x0803af80` | 44 / 390 | 18 | 475.146 | 470.754 | 12 `GetMonData2` calls; shape cap |
+| SetDisplayMonData | `0x080cec00` | 71 / 957 | 38 | 473.004 | 465.831 | 8 calls each to `GetMonData2` and `GetBoxMonData2`; shape cap |
+| ExtractMonDataToSummaryStruct | `0x081c00f0` | 62 / 736 | 38 | 462.527 | 458.162 | 34 `GetMonData2` calls; relation cap |
+| CreateHatchedMon | `0x08071348` | 28 / 442 | 19 | 435.592 | 432.539 | 9 `GetMonData2`, 8 `SetMonData`; shape cap |
+| DisplayTrainerInfoOnCard | `0x081924e0` | 293 / 2274 | 36 | 425.838 | 326.500 | 4,612 materialized nodes; flags, icons and party loops; succeeded |
+| SetBattlePartyIds | `0x08033050` | 42 / 275 | 9 | 409.702 | 406.874 | All 9 direct sites call `GetMonData2`; shape cap |
+| GetEvolutionTargetSpecies | `0x0806d098` | 98 / 863 | 18 | 386.654 | 372.797 | 12 `GetMonData2` calls; relation cap |
+| BuildEggMoveset | `0x08070470` | 82 / 733 | 13 | 373.111 | 357.550 | 3 `GiveMoveToMon`, 3 `DeleteFirstMoveAndGiveMoveToMon`; shape cap |
+
+Top ten **block counts**. Control-flow descriptions are from the paired Emerald source and the actual lifted body. Block count alone is a poor predictor of memory or solver cost: the 28-block `CreateHatchedMon` took seven times longer than the 294-block movement routine.
+
+| Function | Thumb entry | Blocks | Ops | Direct sites | Total ms | Control-flow evidence |
+|---|---|---|---|---|---|---|
+| GetMewMoveDirection | `0x081d427c` | 294 | 1528 | 41 | 62.117 | Movement candidates, player/rock coordinate branches |
+| DisplayTrainerInfoOnCard | `0x081924e0` | 293 | 2274 | 36 | 425.838 | Trainer card flags, sprite selection and per-party loops |
+| CalculateBaseDamage | `0x0806957c` | 281 | 2751 | 55 | 78.331 | Damage modifiers and helper calls |
+| rfu_LMAN_REQ_callback | `0x0800c7b4` | 239 | 1819 | 37 | 36.468 | RFU request-ID switch and protocol state transitions |
+| CB2_HandleStartMultiBattle | `0x08037df4` | 202 | 1487 | 62 | 43.292 | Start-battle communication state machine |
+| SetMoveEffect | `0x08048760` | 197 | 1541 | 31 | 28.826 | Battle-effect dispatch and status guards |
+| SecretBasePerStepCallback | `0x080ea3e4` | 190 | 994 | 37 | 13.699 | Task states, position and metatile tests |
+| DoMoveRelearnerMain | `0x08160868` | 189 | 1361 | 58 | 114.889 | Menu-state switch; shape cap |
+| GetBoxMonData2 | `0x0806a674` | 184 | 1203 | 9 | 104.099 | Shared box-getter field-ID dispatch, including packed data |
+| DoTVShowPokemonContestLiveUpdates | `0x080f2a10` | 182 | 1496 | 30 | 48.711 | Contest TV state switch and nested outcome switches |
+
+Largest ten **sampled process high-water checkpoints** (in descending order), not per-function private heap usage. VmRSS can already have fallen by the time the profiler samples a new VmHWM. Two phases of the same getter appear because both raised the process high-water mark. Later allocations below that historical peak cannot be ranked with this instrumentation.
+
+| Region (first entry) | Thumb PC | Checkpoint | SCC members | VmHWM KiB | VmRSS KiB |
+|---|---|---|---|---|---|
+| ExtractMonDataToSummaryStruct | `0x081c00f0` | type_region | 1 | 483,460 | 375,280 |
+| CopyPlayerPartyMonToBattleData | `0x0806b9fc` | type_region | 1 | 413,836 | 335,588 |
+| ConvertPokemonToBattleTowerPokemon | `0x080686fc` | type_region | 1 | 358,484 | 316,184 |
+| Cmd_jumpifcantswitch | `0x0804cbb0` | type_region | 1 | 312,924 | 312,924 |
+| GetEvolutionTargetSpecies | `0x0806d098` | type_region | 1 | 312,636 | 302,936 |
+| CalculateMonStats | `0x08068d0c` | type_region | 1 | 307,952 | 267,720 |
+| GetHighestLevelInPlayerParty | `0x08165cb4` | type_region | 1 | 211,460 | 211,460 |
+| GetDeoxysStat | `0x08068a10` | type_region | 3 | 211,084 | 211,084 |
+| GetBoxMonData2 | `0x0806a674` | record_region | 1 | 209,536 | 209,536 |
+| GetBoxMonData2 | `0x0806a674` | type_region | 1 | 199,316 | 199,316 |
+
+**CB2_Overworld: why the reported 956 MB spike was plausible.** Before streaming, the solver already ran per SCC, but `module.rs` retained the module's discovered bodies, value environments, constraints, solved types and provenance across SCCs. Each solve therefore ran on top of state accumulated for prior components. Inherited sketches also copied target and witness sets to each missing-field recipient. This identifies two amplification mechanisms in the old code, **not** an allocator reconstruction of the earlier process. We did not reproduce or reinterpret the units of the historical 956 MB observation.
+
+The 358-record CB2 sweep now peaked at **167,856 KiB (163.92 MiB)** by `wait4`. `CB2_Overworld` itself cost 1.220 ms and materialized 86 nodes. The `/proc` samples for `GetBoxMonData2` went from 100,396 KiB HWM at reload to 158,276 after type solving and 167,856 after recording. Later sampled HWM reached 168,584 in the three-member `GetDeoxysStat` region and 168,780 after `SetBoxMonData` hit the field-sketch cap. The sampled `/proc` and `wait4` counters are reported independently. Three CB2-region records failed: `SetBoxMonData`, `UpdatePartyPokerusTime`, `IsMirageIslandPresent`. The detailed live IR now scales with the largest admitted SCC; **total RSS** also includes the image, catalog, compact records, still-needed callee schemes and allocator retention.
+
+### Coverage: symbols, transfers and budgets are different denominators
+
+* The ELF contains 15,858 `STT_FUNC` rows: 15,471 `.text`, 387 `lib_text`. `GetMonData2/3` and `GetBoxMonData2/3` are exact address-alias pairs, giving 15,856 roots (12 ARM, 15,844 Thumb). All were indexed. Another 57 Thumb entries were reached by direct edges. They are **not** necessarily additional source functions: `GetOpponentMonData` uses `BL` at `0x0806002a` to its own epilogue at `0x0806079a`.
+* Of 15,913 records, **15,576 (97.88%)** produced summaries. **6,440** have no unresolved-transfer/call/body marker, **9,136** are analyzed with one, and **337** failed. Of the 6,440, only 2,801 also have neither unknown read nor unknown write. Across all records there are 12,761 with unknown reads and 11,599 with unknown writes. May-effects and structural evidence are not complete execution coverage.
+* **337 bounded failures:** 326 exceeded 1,000,000 materialized field-target/provenance slots, seven exceeded the 1,000,000-row/candidate-insert relation limit, two exceeded 16,000,000 affine projection work units, and two exceeded the affine projection state limit. No `BlockLimit` or 100k-node module wall. These are work/representation bounds, not claimed byte limits. Failing rows consumed 33.188 s of attributable time including 31.819 s in Retypd. The index keeps their identities and diagnostics, not partial types presented as solved.
+* Discovery recorded 1,421 residual indirect sites in 1,409 functions; 12 `IndirectAnalysisLimit`, two `IndirectLimit`, and 25 `Unavailable` sites (12 functions). Categories overlap. The box getter and setter tables have 69 and 65 distinct ROM destinations against a cap of 64. `CallCallbacks` is different: `gMain.callback2` loaded at `0x0800052a` reaches the mutable `_call_via_r0` thunk (`bx r0`). A trace witness would not prove its remaining targets absent.
+* All **17** Emerald unsupported-site diagnostics were Thumb `SVC/SWI`: 15 BIOS library wrappers, sound BIOS `#0x2a` (`0x082e04b0`), and `RunScriptCommand`'s inline HALT `#2` (`0x08098d64`). Discovery stops at such an instruction, so e.g. `SoftReset`'s adjacent `svc #0` after a diagnosed `svc #1` is not counted twice. These are diagnosed reached sites, not every unsupported encoding that could ever execute.
+* SM64: 25 analyzed, 14 without an unresolved marker, 12 global clusters, zero recovered pointer cells or strided tables in this boot view. Eleven unsupported sites in nine bodies: four `CACHE`, five `MFC0`, two `MTC0` (e.g. `0xffffffff80324648` word `bd100000`; `0xffffffff80327e10` word `409b7000`). None of these eleven was COP1. Two other indirects remain open. No RSP code, DMA-loaded overlay or rest-of-ROM code coverage is implied.
+
+### Query costs and what the index buys
+
+| Fresh process on the full index | Wall ms | Peak KiB | Output bytes |
+|---|---|---|---|
+| `--who-touches 0x03005d90` | 151.167 | 71,816 | 498,289 |
+| `--global-struct 0x03005d8c` | 150.830 | 71,872 | 544,516 |
+| `--global-struct 0x02024084` | 152.781 | 71,752 | 1,028,303 |
+| `--callers ReadKeys` | 124.197 | 49,560 | 274 |
+
+Each process opens, decompresses, parses and validates the index before answering. Includes formatting/writing its answer, not terminal rendering. The seven named-global queries took 148.931–159.713 ms; `--stats --top-globals 10` took 175.063 ms. No relifting. 24,636 labels, 2,488 observed direct global layouts, 159 pointer cells, 2,152 constant-base strided table groups. Per-site counts: 37,176 direct, 17,082 through pointer cells, 20,120 strided; observation classes are not disjoint.
+
+Selected fields from the actual query output, omitting intervening rows and most witnesses. **R/W count static sites, not executions.** Absolute storage and the unknown pointee of a mutable pointer cell are different objects. Array offsets are zero-index coordinates, not proved allocation extents or array lengths.
+
+```text
+gSaveBlock1Ptr  0x03005d8c  cell bv32 R1120 W1
+  pointee +0x0 bv16 R42 W11; +0x2 bv16 R40 W8
+  W SetPlayerCoordsFromWarp @0x08084b7e, @0x08084b88
+gSaveBlock2Ptr  0x03005d90  cell bv32 R1269 W2
+  pointee +0x8 bv8 R66 W1; +0x9 bv8 R13 W9
+gBattleResources 0x020244a8 cell bv32 R187 W2; read at BattleStartClearSetData @0x08039faa
+gMain           0x030022c0  +0x4 bv32 R9 W2 (CallCallbacks @0x0800052a)
+                            +0x2a bv16 R0 W2 (InitKeys @0x080005d4)
+gBattleMons     0x02024084  stride 88: +0x0 bv16 R18 W0; +0x6 bv16 R5 W0
+                            +0x14 retains bv8, bv16 and bv32 observations
+gBattleMoves    0x0831c898  stride 12: +0..+8 bv8, R28/29/20/5/7/2/18/3/5, W0
+                            other sites use stride 4; not merged with stride 12
+gSprites        0x02020630  stride 68: +0x5 bv8 R210 W178
+gTasks          0x03005e00  stride 40: +0x0 bv32 R18 W468; +0x8 bv16 R610 W524
+                            W Task_WaitForSaveFileErrorWindow @0x0802fa96
+```
+
+The witness aggregates preserve distinct widths/directions; coalescing a table does not assert that every byte in the address envelope was touched. `ReadKeys` illustrates the distinction between an ABI register surviving and a C return value:
+
+```text
+Callers of ReadKeys@0x80005e4/ctx1
+  AgbMain@0x80003a4/ctx1 via direct (proved) at 0x800042c/ctx1 continuation-reads=[1]
+  unknown callers possible (open world)
+```
+
+The index marks 2,491 output-register cases caller-dead among **known callers only**. It does **not** mark `ReadKeys.r1` dead. Looking at the code: the reset path reads `gMain.heldKeysRaw` into a fresh `r1` at `0x08000436`; on the bypass path a nested call overwrites `r1` before reading it (`0x0808769c` or `0x080876b2`). The backward caller-use analysis cannot treat callee *may*-writes as *must*-kills; later opaque calls therefore keep a possible `r1` use alive. The real useful result is the global write at `0x08000636`. Removing this false positive requires a normal-return must-overwrite transfer, not declaring all caller-saved registers dead.
+
+## 2. Independent engineering second opinion
+
+1. **Share inherited field sketches and their witnesses before raising any limits.** 326/337 failures were sketch capacity, and nine of the ten slowest bodies failed. `solve/shape.rs` computes per-component, per-field alternatives; nodes without their own observation should reference that set rather than duplicate it. Preserve own-field precedence and make `layout.rs` consume it without re-expanding. Judge this by newly recovered witnesses and peak RSS as well as time to rejection. The 31.819 s in failed Retypd rows includes work *before* materialization, not 31.819 s of measured copying.
+2. **Measure and specialize the type-closure kernel, not the instruction decoder.** The solver alone used 58.685 s; scheme projection used 0.639 s. Separate rule setup, variance closure, affine propagation and sketch materialization before implementing deltas. One promising workload is an exact constant field-ID specialization: 31/34 `GetMonData2` sites in `ExtractMonDataToSummaryStruct` explicitly write an immediate `r1` in the call block, as do 11/11 in `UpdateHealthboxAttribute`. Cache a bounded, guarded interface for that argument and retain the generic one for nonconstant calls. This is a hypothesis worth testing, not a measured speedup.
+3. **Avoid repeating canonicalization without retaining all bodies.** Discovery took 16.155 s, 9.849 s in linking/canonicalization and only 1.203 s in decode. Instrument catalog vs reload, then test a byte-bounded cache or a cheaper catalog that reproduces exactly the same edges and byte provenance. Keeping every canonical SSA body in RAM would lose the main CB2 improvement. Likewise, SCC-local effects/layout/recording took 7.357 s: measure repeated scans of identical shape memberships before optimizing the 22 ms global merge.
+4. **For interactive use, reuse one loaded index and one global census.** A cold CLI call already answers in 0.12–0.18 s; printing a megabyte of witnesses is less useful to an LLM than a field summary and one representative PC per claim. Offer paged evidence, with the exhaustive list still available. A new on-disk database, faster compression, broad SCC parallelism and JIT tuning are not the first remedies: encoding costs 0.2 s, and concurrent heavy solves would trade unmeasured speed for higher peak memory.
+
+**Capability priorities.** Distinguish shared epilogues and interworking callback thunks from real source-level calls using byte provenance; add must-overwrite-on-normal-return summaries independently of may-effects. Make IRQ/BIOS and MIPS system-control/cache effects explicit before claiming more coverage. For larger N64 programs, require a segment/overlay map or witnessed load epoch before treating a PC as mapped executable code. Keep `image, context, PC, width, contracts, origin` on each query result across ISAs; a declared label, observed field, dynamically seen callback, bounded-fuzz receipt and exhaustive proof answer different questions. [REPORT.md](REPORT.md) records the opt-in rule-pack, Mem2Reg and L3 comparisons; they are not optimizations secretly included in this canonical sweep.

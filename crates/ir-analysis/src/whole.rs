@@ -23,12 +23,22 @@ const MAX_REGION_NODES: usize = 100_000;
 // Reject an oversized SCC before accumulating bodies or building constraints.
 const MAX_REGION_ITEMS: usize = 200_000;
 
+mod memory;
+pub use memory::HighWater;
+
 #[derive(Default, Serialize)]
 pub struct RunProfile {
     pub discovery_lift_us: u64,
     pub abstract_analysis_us: u64,
     pub retypd_us: u64,
     pub aggregation_us: u64,
+    /// Subsets of `retypd_us`: do not add them to stage totals.
+    pub kernel_solve_us: u64,
+    pub scheme_projection_us: u64,
+    pub requested_roots: usize,
+    pub shared_components: Vec<ComponentProfile>,
+    pub rss_sampling_us: u64,
+    pub high_water: Vec<HighWater>,
     pub functions: Vec<FunctionProfile>,
     pub analyzed_functions: usize,
     pub failed_functions: usize,
@@ -36,7 +46,8 @@ pub struct RunProfile {
     pub largest_scc: usize,
 }
 
-/// Per-function timings exclude shared SCC work, which appears in the run totals.
+/// Singleton SCC solve/aggregation belongs to its one function. Work genuinely
+/// shared by multiple members is listed separately; never divide it arbitrarily.
 #[derive(Serialize)]
 pub struct FunctionProfile {
     pub entry: Pc,
@@ -44,11 +55,21 @@ pub struct FunctionProfile {
     pub blocks: u32,
     pub ops: u32,
     pub us: u64,
+    pub scc_members: usize,
+    pub materialized_nodes: Option<usize>,
     pub discovery_lift_us: u64,
     pub abstract_analysis_us: u64,
     pub retypd_us: u64,
     pub aggregation_us: u64,
     pub failed: bool,
+}
+
+#[derive(Serialize)]
+pub struct ComponentProfile {
+    pub members: Vec<Pc>,
+    pub shared_abstract_us: u64,
+    pub shared_retypd_us: u64,
+    pub shared_aggregation_us: u64,
 }
 
 fn us(d: Duration) -> u64 {
@@ -68,11 +89,13 @@ struct Times {
 }
 
 impl Times {
-    fn function(&self, summary: &FunctionSummary) -> FunctionProfile {
+    fn function(&self, summary: &FunctionSummary, scc_members: usize, materialized_nodes: Option<usize>) -> FunctionProfile {
         FunctionProfile {
             entry: summary.entry,
             name: summary.name.clone(),
             blocks: summary.blocks,
+            scc_members,
+            materialized_nodes,
             ops: summary.ops,
             us: us(self.lift + self.abstract_analysis + self.retypd + self.aggregation),
             discovery_lift_us: us(self.lift),
@@ -138,6 +161,8 @@ struct CatalogEntry {
     edges: Vec<LocatedEdge>,
     diagnostics: Vec<Diagnostic>,
     times: Times,
+    scc_members: usize,
+    materialized_nodes: Option<usize>,
 }
 
 impl CatalogEntry {
@@ -149,6 +174,8 @@ impl CatalogEntry {
             edges: Vec::new(),
             diagnostics: Vec::new(),
             times: Times::default(),
+            scc_members: 0,
+            materialized_nodes: None,
         }
     }
 
@@ -234,6 +261,7 @@ fn collect_catalog(
     entries: &BTreeMap<Address, String>,
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    peaks: &mut memory::Tracker,
 ) -> BTreeMap<Address, CatalogEntry> {
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
@@ -247,6 +275,7 @@ fn collect_catalog(
             Err(err) => item.failed(format!("discovery: {err}")),
         }
         item.times.lift += start.elapsed();
+        peaks.sample("catalog",Some(entry),1);
         // Hints and witnessed external entries can add independent roots. They
         // never contribute a call graph edge or strengthen a caller's semantics.
         let additional = item.edges.iter().filter(|e| independent_target(&e.wire.kind))
@@ -290,6 +319,7 @@ fn reload(
     addresses: &[Address],
     catalog: &mut [CatalogEntry],
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    peaks: &mut memory::Tracker,
 ) -> Result<Resident, String> {
     let size = members.iter().fold(0usize, |n, &i| n.saturating_add(catalog[i].size.items));
     if size > MAX_REGION_ITEMS {
@@ -302,6 +332,7 @@ fn reload(
         let start = Instant::now();
         let found = load(entry);
         catalog[i].times.lift += start.elapsed();
+        peaks.sample("reload",Some(entry),members.len());
         let mut found = found.map_err(|e| format!("reloading {}: {e}", address(entry)))?;
         let Some(f) = found.functions.remove(&entry) else {
             catalog[i].wire.diagnostics.extend(found.diagnostics.into_iter()
@@ -362,7 +393,7 @@ fn finalize(
         item.times.aggregation += start.elapsed();
         local_times.include(&item.times);
     }
-    profile.functions = catalog.iter().map(|e| e.times.function(&e.wire)).collect();
+    profile.functions = catalog.iter().map(|e| e.times.function(&e.wire,e.scc_members,e.materialized_nodes)).collect();
     profile.analyzed_functions = available.iter().filter(|&&ok| ok).count();
     profile.failed_functions = catalog.len() - profile.analyzed_functions;
     local_times.include(shared);
@@ -394,11 +425,23 @@ pub fn build_with_contract(
     readonly: &[(u64, &[u8])],
     limits: Limits,
     frame_contract: FrameContract,
-    mut load: impl FnMut(Address) -> Result<Discovery, String>,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    build_profiled(entries,abi,readonly,limits,frame_contract,false,load)
+}
+
+/// When requested, sample process-wide Linux VmHWM at phase boundaries. The
+/// index result is independent of host support for profiling or sample values.
+pub fn build_profiled(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>, readonly: &[(u64,&[u8])], limits:Limits, frame_contract:FrameContract,
+    sample_memory:bool, mut load: impl FnMut(Address)->Result<Discovery,String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
-    let catalog = collect_catalog(entries, limits, &mut load);
+    let mut peaks=memory::Tracker::new(sample_memory);
+    peaks.sample("image_loaded",None,0);
+    let catalog = collect_catalog(entries, limits, &mut load,&mut peaks);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -426,7 +469,7 @@ pub fn build_with_contract(
         }
     }
     let mut shared = Times { aggregation: start.elapsed(), ..Default::default() };
-    let mut profile = RunProfile::default();
+    let mut profile = RunProfile { requested_roots:entries.len(),..RunProfile::default() };
     let mut schemes = BTreeMap::<Address, Scheme>::new();
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
@@ -440,11 +483,16 @@ pub fn build_with_contract(
         let wanted = members.iter().filter(|&&i| needed[i] != 0).map(|&i| addresses[i]).collect();
         let mut exports = BTreeMap::new();
         let mut analysis_times = AnalysisTimes::default();
+        let mut joint=Times::default();
+        let mut region_nodes=None;
         let result = (|| {
-            let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load)?;
+            let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load,&mut peaks)?;
             let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
-                module::Region { imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times, frame_contract })?;
+                module::Region { imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times, frame_contract });
+            peaks.sample("type_region",Some(addresses[members[0]]),members.len());
+            let analysis=analysis?;
             profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
+            region_nodes=Some(analysis.constraints.count);
             let start = Instant::now();
             let records = effects::summarize_region(&fs, &analysis, abi, &imports).and_then(|mut effects| {
                 let mut records = record::summarize(&fs, &sources, &analysis, abi, &effects)?;
@@ -490,12 +538,30 @@ pub fn build_with_contract(
                 }
                 Ok(())
             });
-            shared.aggregation += start.elapsed().saturating_sub(
+            joint.aggregation += start.elapsed().saturating_sub(
                 members.iter().map(|&i| catalog[i].times.aggregation).sum::<Duration>());
             records
         })();
-        shared.abstract_analysis += analysis_times.shared.abstract_analysis;
-        shared.retypd += analysis_times.shared.retypd;
+        peaks.sample("record_region",Some(addresses[members[0]]),members.len());
+        joint.abstract_analysis = analysis_times.shared.abstract_analysis;
+        joint.retypd = analysis_times.shared.retypd;
+        profile.kernel_solve_us+=us(analysis_times.kernel_solve);
+        profile.scheme_projection_us+=us(analysis_times.scheme_projection);
+        for &i in &members {
+            catalog[i].scc_members=members.len();
+            catalog[i].materialized_nodes=region_nodes;
+        }
+        if let [only]=members.as_slice() {
+            catalog[*only].times.include(&joint);
+        } else {
+            profile.shared_components.push(ComponentProfile {
+                members:members.iter().map(|&i| addresses[i].into()).collect(),
+                shared_abstract_us:us(joint.abstract_analysis),
+                shared_retypd_us:us(joint.retypd),
+                shared_aggregation_us:us(joint.aggregation),
+            });
+            shared.include(&joint);
+        }
         for (addr, times) in analysis_times.functions {
             let item = &mut catalog[indices[&addr]];
             item.times.abstract_analysis += times.abstract_analysis;
@@ -523,5 +589,7 @@ pub fn build_with_contract(
             }
         }
     }
+    profile.rss_sampling_us=us(peaks.overhead);
+    profile.high_water=peaks.samples;
     Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
 }

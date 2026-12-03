@@ -166,6 +166,15 @@ impl IndexOptions {
         {
             return Err("profile and index must have different output paths".into());
         }
+        // Measure the full cross-image merge separately from the SCC-local
+        // shape projection. Persist site evidence once rather than duplicating
+        // potentially huge field memberships in both layouts and functions.
+        let census = self.profile_out.as_ref().map(|_| {
+            let start=Instant::now();
+            let layouts=super::globals::synthesize(index)?;
+            let counts=super::globals::counts(&layouts);
+            Ok::<_,String>((counts,start.elapsed().as_micros()))
+        }).transpose()?;
         let start = Instant::now();
         atomic_write(path, |out| {
             if path.extension().is_some_and(|ext| ext == "jsonl") {
@@ -183,8 +192,11 @@ impl IndexOptions {
             run: &'a RunProfile,
             driver: DriverTiming,
             serialization_us: u128,
+            global_synthesis_us: u128,
+            global_counts: super::globals::Counts,
         }
         if let Some(file) = &self.profile_out {
+            let (global_counts,global_synthesis_us)=census.expect("requested census");
             atomic_write(file, |out| {
                 serde_json::to_writer(
                     out,
@@ -192,6 +204,8 @@ impl IndexOptions {
                         run: profile,
                         driver: timing,
                         serialization_us,
+                        global_counts,
+                        global_synthesis_us,
                     },
                 )
                 .map_err(|e| e.to_string())

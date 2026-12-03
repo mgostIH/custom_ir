@@ -1,8 +1,8 @@
 //! Finite Retypd-style closure over the observed nodes and field labels.
-use egglog::{Core, EGraph, Error, FullState, Read, Value, Write};
+use egglog::{CommandOutput, EGraph, Error, FullState, Read, Value, Write, prelude::run_ruleset};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
 };
 
 use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
@@ -34,6 +34,55 @@ const RULES: &str = r#"
 (rule ((Variance a b)) ((Sub a b)))
 "#;
 
+// Logical storage/work units, not allocator byte or wall-clock limits. A solve either
+// reaches the original fixpoint and builds all sketches or returns a budget diagnostic.
+#[derive(Clone, Copy)]
+struct FieldLimits {
+    relation_rows: usize,
+    projection_rows: usize,
+    shape_slots: usize,
+    work: usize,
+}
+
+const FIELD_LIMITS: FieldLimits = FieldLimits {
+    relation_rows: 1_000_000,
+    projection_rows: 1_000_000,
+    shape_slots: 1_000_000,
+    work: 16_000_000,
+};
+
+struct FieldWork {
+    limit: usize,
+    remaining: usize,
+}
+
+impl FieldWork {
+    fn charge(&mut self, units: usize, stage: &str) -> Result<(), String> {
+        self.remaining = self.remaining.checked_sub(units).ok_or_else(|| {
+            format!("{stage} exceeds analysis field work budget ({} units)", self.limit)
+        })?;
+        Ok(())
+    }
+}
+
+fn relation_space(rows: usize, limit: usize) -> Result<(), String> {
+    if rows > limit {
+        return Err(format!(
+            "egglog field closure exceeds analysis relation budget ({limit} live rows and candidate inserts)"
+        ));
+    }
+    Ok(())
+}
+
+fn projection_space(rows: usize, limit: usize) -> Result<(), String> {
+    if rows > limit {
+        return Err(format!(
+            "affine field projection exceeds analysis observation budget ({limit} rows)"
+        ));
+    }
+    Ok(())
+}
+
 type Observation = (Node, Field, Node);
 type Subtypes = BTreeSet<(Node, Node)>;
 
@@ -49,6 +98,10 @@ pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
 }
 
 pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
+    saturate_with_limits(g, FIELD_LIMITS)
+}
+
+fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>, String> {
     validate(g)?;
     let mut types = Vec::new();
     types
@@ -58,22 +111,32 @@ pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
     if !g.fields.is_empty() {
-        let projected = saturate_fields(g, &mut subtypes)?;
-        shape::record(g, &subtypes, &projected, &mut types);
+        let projected = saturate_fields(g, &mut subtypes, limits)?;
+        shape::record(g, &subtypes, &projected, &mut types, limits.shape_slots)?;
     }
     evidence::propagate(g, &subtypes, &mut types);
     Ok(Saturation { types, subtypes })
 }
 
-fn saturate_fields(g: &Graph, subtypes: &mut Cow<'_, Subtypes>) -> Result<Projected, String> {
+fn saturate_fields(
+    g: &Graph,
+    subtypes: &mut Cow<'_, Subtypes>,
+    limits: FieldLimits,
+) -> Result<Projected, String> {
+    let mut work = FieldWork {
+        limit: limits.work,
+        remaining: limits.work,
+    };
     // One observed target cannot generate variance, even after address projection.
     if g.fields.len() == 1 {
         return if g.affines.is_empty() {
             Ok(Projected::default())
         } else {
-            AddressGraph::new(g.count, subtypes, &g.affines).project(g)
+            project_fields(g, subtypes, limits, &mut work)
         };
     }
+    let mut seed_rows = subtypes.len().saturating_add(g.fields.len());
+    relation_space(seed_rows, limits.relation_rows)?;
     let mut db = EGraph::default().with_num_threads(1);
     db.parse_and_run_program(Some("subtyping.egg".into()), RULES)
         .map_err(egg_error)?;
@@ -81,7 +144,12 @@ fn saturate_fields(g: &Graph, subtypes: &mut Cow<'_, Subtypes>) -> Result<Projec
         for &(sub, sup) in subtypes.iter() {
             state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
         }
-        add_chain_shortcuts(&mut state, g)?;
+        add_chain_shortcuts(g, |sub, sup| {
+            seed_rows += 1;
+            relation_space(seed_rows, limits.relation_rows).map_err(Error::BackendError)?;
+            state.add("Sub", (sub.0 as i64, sup.0 as i64))?;
+            Ok(())
+        })?;
         for &observation in &g.fields {
             add_field(&mut state, "FieldEdge", observation)?;
         }
@@ -91,15 +159,14 @@ fn saturate_fields(g: &Graph, subtypes: &mut Cow<'_, Subtypes>) -> Result<Projec
     let mut projected = Projected::default();
     loop {
         if !g.affines.is_empty() {
-            let incoming = AddressGraph::new(g.count, subtypes, &g.affines);
-            let next = incoming.project(g)?;
-            db.update(|mut state| projected.merge(next, &mut state))
+            let next = project_fields(g, subtypes, limits, &mut work)?;
+            let relation_rows = db.num_tuples();
+            db.update(|mut state| projected.merge(next, &mut state, limits, relation_rows))
                 .map_err(egg_error)?;
         }
-        db.parse_and_run_program(None, "(run-schedule (saturate (run)))")
-            .map_err(egg_error)?;
+        run_field_closure(&mut db, limits.relation_rows, &mut work)?;
         let before = subtypes.len();
-        db.update(|state| {
+        db.read(|state| {
             read_relation(&state, "Variance", |[a, b]| {
                 insert_subtype(subtypes, (node_id(a)?, node_id(b)?));
                 Ok(())
@@ -112,6 +179,94 @@ fn saturate_fields(g: &Graph, subtypes: &mut Cow<'_, Subtypes>) -> Result<Projec
     }
 
     Ok(projected)
+}
+
+fn project_fields(
+    g: &Graph,
+    subtypes: &Subtypes,
+    limits: FieldLimits,
+    work: &mut FieldWork,
+) -> Result<Projected, String> {
+    work.charge(
+        g.count
+            .saturating_add(subtypes.len())
+            .saturating_add(g.affines.len())
+            .saturating_add(g.fields.len()),
+        "affine field projection",
+    )?;
+    AddressGraph::new(g.count, subtypes, &g.affines).project(g, limits.projection_rows, work)
+}
+
+fn run_field_closure(db: &mut EGraph, limit: usize, work: &mut FieldWork) -> Result<(), String> {
+    loop {
+        let sub = db.get_size("Sub");
+        let fields = db.get_size("FieldEdge");
+        let supers = db.get_size("SuperField");
+        let variance = db.get_size("Variance");
+        let rows = sub + fields + supers + variance;
+        relation_space(rows, limit)?;
+        work.charge(rows, "egglog field closure")?;
+
+        // Each rule emits one row per match, from the tables at the start of this
+        // round. Semi-naive timestamp partitions only reduce this bound. A check
+        // after running would be too late: the backend can stage the whole join.
+        let unary = fields + variance;
+        let coarse = unary
+            .saturating_add(sub.saturating_add(fields).saturating_mul(supers))
+            .saturating_add((supers / 2).saturating_mul(supers - supers / 2));
+        let matches = if coarse <= (limit - rows).min(work.remaining) {
+            coarse
+        } else {
+            // Tighten by the actual join keys, not weak components or all nodes.
+            // Disjoint labels/bases therefore do not pay for each other's products.
+            db.read(|state| field_join_bound(&state, unary)).map_err(egg_error)?
+        };
+        relation_space(rows.saturating_add(matches), limit)?;
+        work.charge(matches, "egglog field closure")?;
+
+        let output = run_ruleset(db, "").map_err(egg_error)?;
+        let [CommandOutput::RunSchedule(report)] = output.as_slice() else {
+            return Err("egglog subtyping: expected one field-round report".into());
+        };
+        // The preflight reserves the upper bound. Carry only the reported
+        // matches (plus the row scan charged above) into the cumulative budget.
+        let executed: usize = report.num_matches_per_rule.values().sum();
+        work.remaining += matches
+            .checked_sub(executed)
+            .ok_or("egglog field closure exceeded its preflight match bound")?;
+        if !report.updated {
+            return Ok(());
+        }
+    }
+}
+
+// Mirrors RULES without materializing matches. Counting self-pairs and matches
+// that would reinsert an existing row keeps this an upper bound on staged work.
+fn field_join_bound<'a, 'db: 'a>(
+    state: &impl Read<'a, 'db>,
+    mut matches: usize,
+) -> Result<usize, Error> {
+    let mut bases = HashMap::<_, usize>::new();
+    let mut labels = HashMap::<_, [usize; 2]>::new();
+    read_relation(state, "SuperField", |[base, access, offset, width, _]| {
+        *bases.entry(base).or_default() += 1;
+        labels.entry([base, offset, width]).or_default()[access as usize] += 1;
+        Ok(())
+    })?;
+    for &[loads, stores] in labels.values() {
+        matches = matches.saturating_add(loads.saturating_mul(stores));
+    }
+    read_relation(state, "Sub", |[_, sup]| {
+        matches = matches.saturating_add(bases.get(&sup).copied().unwrap_or_default());
+        Ok(())
+    })?;
+    read_relation(state, "FieldEdge", |[base, access, offset, width, _]| {
+        if let Some(counts) = labels.get(&[base, offset, width]) {
+            matches = matches.saturating_add(counts[access as usize]);
+        }
+        Ok(())
+    })?;
+    Ok(matches)
 }
 
 fn add_field(
@@ -204,7 +359,14 @@ struct Projected {
 }
 
 impl Projected {
-    fn merge(&mut self, next: Self, state: &mut FullState<'_, '_>) -> Result<(), Error> {
+    fn merge(
+        &mut self,
+        next: Self,
+        state: &mut FullState<'_, '_>,
+        limits: FieldLimits,
+        mut relation_rows: usize,
+    ) -> Result<(), Error> {
+        let mut rows = self.direct.len() + self.inherited.len() + self.sketches.len();
         for (old, new, relation) in [
             (&mut self.direct, next.direct, Some("FieldEdge")),
             (&mut self.inherited, next.inherited, Some("SuperField")),
@@ -213,7 +375,12 @@ impl Projected {
             for (observation, origins) in new {
                 match old.entry(observation) {
                     Entry::Vacant(slot) => {
+                        rows += 1;
+                        projection_space(rows, limits.projection_rows).map_err(Error::BackendError)?;
                         if let Some(relation) = relation {
+                            relation_rows += 1;
+                            relation_space(relation_rows, limits.relation_rows)
+                                .map_err(Error::BackendError)?;
                             add_field(state, relation, observation)?;
                         }
                         slot.insert(origins);
@@ -403,12 +570,13 @@ impl<'a> AddressGraph<'a> {
         }
     }
 
-    fn project(&self, g: &Graph) -> Result<Projected, String> {
+    fn project(&self, g: &Graph, limit: usize, work: &mut FieldWork) -> Result<Projected, String> {
         // Acyclic joins can also have exponentially many candidate offsets. Fail
         // explicitly on such inputs rather than conflating independent paths.
         const MAX_DEMANDS: usize = 1_000_000;
         let mut remaining = MAX_DEMANDS;
         let mut out = Projected::default();
+        let mut rows = 0;
         let mut pending = Vec::new();
         // A completed demand covers another visit with additional blocked paths:
         // widening only removes transitions. It does NOT cover a visit that can
@@ -434,6 +602,7 @@ impl<'a> AddressGraph<'a> {
             } else {
                 memo.insert(seed, Scope::Global);
             }
+            work.charge(self.backward[at.0].len(), "affine field projection")?;
             pending.push(Frame::new(seed, remaining));
             while !pending.is_empty() {
                 let tip = pending.len() - 1;
@@ -456,9 +625,14 @@ impl<'a> AddressGraph<'a> {
                             ProjectionKind::Inherited => &mut out.inherited,
                             ProjectionKind::Aligned | ProjectionKind::Logical => &mut out.sketches,
                         };
-                        let witness = dest
-                            .entry((step.to, Field { offset, ..field }, target))
-                            .or_default();
+                        let witness = match dest.entry((step.to, Field { offset, ..field }, target)) {
+                            Entry::Occupied(slot) => slot.into_mut(),
+                            Entry::Vacant(slot) => {
+                                rows += 1;
+                                projection_space(rows, limit)?;
+                                slot.insert(Witnesses::default())
+                            }
+                        };
                         if let Some(origins) = origins {
                             witness.merge(origins);
                         }
@@ -497,6 +671,7 @@ impl<'a> AddressGraph<'a> {
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or("affine field projection exceeds analysis state budget")?;
+                    work.charge(self.backward[next.at.0].len(), "affine field projection")?;
                     if self.cycles[there] == Cycle::General && !closed {
                         on_path[step.to.0] = Some(pending.len());
                     } else {
@@ -533,7 +708,10 @@ impl<'a> AddressGraph<'a> {
 // for each aligned interval of length 2, 4, 8, ... . These are existing subtype paths,
 // not new variance constraints. A path of n edges needs fewer than n shortcuts, and any
 // segment within it decomposes into O(log n) intervals (including single edges).
-fn add_chain_shortcuts(state: &mut FullState<'_, '_>, g: &Graph) -> Result<(), Error> {
+fn add_chain_shortcuts(
+    g: &Graph,
+    mut insert: impl FnMut(Node, Node) -> Result<(), Error>,
+) -> Result<(), Error> {
     if g.subtypes.len() < 2 {
         return Ok(());
     }
@@ -576,7 +754,7 @@ fn add_chain_shortcuts(state: &mut FullState<'_, '_>, g: &Graph) -> Result<(), E
             len += 1;
             for end in &mut ends[..len.trailing_zeros() as usize] {
                 if *end != to {
-                    state.add("Sub", (end.0 as i64, to.0 as i64))?;
+                    insert(*end, to)?;
                 }
                 *end = to;
             }
@@ -644,8 +822,8 @@ fn node_id(id: i64) -> Result<Node, String> {
         .map_err(|_| format!("invalid inferred node {id}"))
 }
 
-fn read_relation<const N: usize>(
-    state: &FullState<'_, '_>,
+fn read_relation<'a, 'db: 'a, const N: usize>(
+    state: &impl Read<'a, 'db>,
     name: &str,
     mut visit: impl FnMut([i64; N]) -> Result<(), String>,
 ) -> Result<(), Error> {
@@ -657,4 +835,195 @@ fn read_relation<const N: usize>(
         result.is_ok()
     })?;
     result.map_err(Error::BackendError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Origin;
+    use arch_gba::ARM;
+    use ir_core::{
+        ast::{BlockId, Width},
+        provenance::{Address, Site},
+    };
+
+    fn load(offset: i64) -> Field {
+        Field {
+            offset,
+            width: Width::B32,
+            access: AccessKind::Load,
+        }
+    }
+
+    fn check_budget(g: &Graph, limits: FieldLimits, diagnostic: &str) {
+        match saturate_with_limits(g, limits) {
+            Ok(_) => panic!("expected {diagnostic}"),
+            Err(error) => assert!(error.contains(diagnostic), "{error}"),
+        }
+    }
+
+    #[test]
+    fn variance_preflights_the_store_load_join_but_not_disjoint_pairs() -> Result<(), String> {
+        let limits = FieldLimits {
+            relation_rows: 256,
+            ..FIELD_LIMITS
+        };
+        let mut g = Graph::default();
+        let mut pairs = Vec::new();
+        let mut aliases = Vec::new();
+        for _ in 0..12 {
+            let [alias, read, write, loaded, stored] = std::array::from_fn(|_| g.fresh());
+            g.flow(alias, read);
+            g.flow(alias, write);
+            g.field(read, load(0), loaded);
+            g.field(
+                write,
+                Field {
+                    access: AccessKind::Store,
+                    ..load(0)
+                },
+                stored,
+            );
+            pairs.push((stored, loaded));
+            aliases.push((alias, read, write));
+        }
+        let solved = saturate_with_limits(&g, limits)?;
+        assert_eq!(solved.subtypes.len(), g.subtypes.len() + pairs.len());
+        assert!(pairs.iter().all(|edge| solved.subtypes.contains(edge)));
+        drop(solved);
+
+        // Same input size, but every load meets every store at one subtype.
+        let shared = aliases[0].0;
+        g.subtypes.clear();
+        for (_, read, write) in aliases {
+            g.flow(shared, read);
+            g.flow(shared, write);
+        }
+        check_budget(&g, limits, "egglog field closure exceeds analysis relation budget");
+        Ok(())
+    }
+
+    #[test]
+    fn projection_copy_join_is_bounded_even_without_variance() {
+        let mut g = Graph::default();
+        let [sup, target] = std::array::from_fn(|_| g.fresh());
+        for offset in 0..16 {
+            let sub = g.fresh();
+            g.flow(sub, sup);
+            g.field(sup, load(offset), target);
+        }
+        check_budget(
+            &g,
+            FieldLimits {
+                relation_rows: 128,
+                ..FIELD_LIMITS
+            },
+            "egglog field closure exceeds analysis relation budget",
+        );
+    }
+
+    #[test]
+    fn field_work_budget_applies_even_when_tables_fit() {
+        let mut g = Graph::default();
+        for offset in 0..2 {
+            let [base, target] = std::array::from_fn(|_| g.fresh());
+            g.field(base, load(offset), target);
+        }
+        check_budget(
+            &g,
+            FieldLimits {
+                work: 10,
+                ..FIELD_LIMITS
+            },
+            "egglog field closure exceeds analysis field work budget",
+        );
+    }
+
+    #[test]
+    fn affine_projection_bounds_terminal_fanout() -> Result<(), String> {
+        let mut g = Graph::default();
+        let [address, target] = std::array::from_fn(|_| g.fresh());
+        let bases: [Node; 12] = std::array::from_fn(|_| g.fresh());
+        g.field(address, load(0), target);
+        for base in bases {
+            g.affine(Affine {
+                base,
+                result: address,
+                delta: 8,
+                width: Width::B32,
+                kind: AffineKind::Exact,
+            });
+        }
+        check_budget(
+            &g,
+            FieldLimits {
+                projection_rows: bases.len() - 1,
+                ..FIELD_LIMITS
+            },
+            "affine field projection exceeds analysis observation budget",
+        );
+        let solved = saturate_with_limits(
+            &g,
+            FieldLimits {
+                projection_rows: bases.len(),
+                ..FIELD_LIMITS
+            },
+        )?;
+        for base in bases {
+            assert_eq!(solved.types[base.0].fields[&load(8)], BTreeSet::from([target]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shape_budget_counts_missing_recipients_and_retained_witnesses() -> Result<(), String> {
+        let mut g = Graph::default();
+        let [a, b, target] = std::array::from_fn(|_| g.fresh());
+        let missing: [Node; 16] = std::array::from_fn(|_| g.fresh());
+        g.flow(a, b);
+        for base in missing {
+            g.flow(base, b);
+        }
+        let field = load(0);
+        let [left, right] = [a, b].map(|base| Origin {
+            function: Address { context: ARM, pc: 0 },
+            site: Site::Inst(BlockId(0), base.0),
+            address: None,
+        });
+        for (base, origin) in [(a, left), (b, right)] {
+            g.field(base, field, target);
+            g.field_origins.entry((base, field, target)).or_default().insert(origin);
+        }
+        // Each own field has a target, a provenance entry, and its own origin.
+        // Recipients of the joined field retain both origins.
+        let slots = 2 * 3 + missing.len() * 4;
+        check_budget(
+            &g,
+            FieldLimits {
+                shape_slots: slots - 1,
+                ..FIELD_LIMITS
+            },
+            "field sketch materialization exceeds analysis shape budget",
+        );
+        let solved = saturate_with_limits(
+            &g,
+            FieldLimits {
+                shape_slots: slots,
+                ..FIELD_LIMITS
+            },
+        )?;
+        let origins = |base: Node| {
+            solved.types[base.0].field_origins[&(field, target)]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(origins(a), [left]);
+        assert_eq!(origins(b), [right]);
+        for base in missing {
+            assert_eq!(solved.types[base.0].fields[&field], BTreeSet::from([target]));
+            assert_eq!(origins(base), [left, right]);
+        }
+        Ok(())
+    }
 }

@@ -422,7 +422,7 @@ fn run(
             ..DriverTiming::default()
         };
         let single = Limits { max_functions: 1, ..limits };
-        let (functions, profile) = whole::build_with_contract(&entries, &O32, image.readonly, limits, frame, |root| {
+        let (functions, profile) = whole::build_profiled(&entries, &O32, image.readonly, limits, frame,index.profile_out.is_some(), |root| {
             let d = scan.discover(&[root], single, |addr| {
                 let started = load_started.map(|_| Instant::now());
                 let result = decode(addr);

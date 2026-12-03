@@ -99,7 +99,7 @@ pub(super) fn build(
     let mut decode_time = Duration::ZERO;
     let mut canonical_time = Duration::ZERO;
     let (mut functions, mut profile) =
-        whole::build_with_contract(&roots, abi, readonly, limits, frame, |root| {
+        whole::build_profiled(&roots, abi, readonly, limits, frame, options.index.profile_out.is_some(), |root| {
             let mut decoder = |at| {
                 let start = Instant::now();
                 let unit = lift(root, at);

@@ -89,6 +89,9 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     assert_eq!(lifted, [at(MAIN), at(CALLEE), at(CALLEE), at(MAIN)]);
     assert_eq!((profile.analyzed_functions, profile.failed_functions, profile.largest_scc), (2, 0, 1));
     assert!(profile.largest_nodes > 0);
+    assert_eq!(profile.requested_roots, 1);
+    assert!(profile.shared_components.is_empty(), "both singleton solves are individually attributable");
+    assert!(profile.functions.iter().all(|f| f.scc_members == 1 && f.materialized_nodes.is_some()));
     let caller = summary(&index, MAIN);
     let callee = summary(&index, CALLEE);
     assert!(!caller.unresolved, "{caller:?}");
@@ -205,6 +208,9 @@ fn mutual_recursion_uses_one_resident_region() -> Result<(), String> {
         root(entry, &[(MAIN, a), (CALLEE, b)])
     })?;
     assert_eq!(profile.largest_scc, 2);
+    let [component] = profile.shared_components.as_slice() else { panic!("expected one shared solve") };
+    assert_eq!(component.members, [Pc::from(at(MAIN)), Pc::from(at(CALLEE))]);
+    assert!(profile.functions.iter().all(|f| f.scc_members == 2 && f.materialized_nodes == Some(profile.largest_nodes)));
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
     assert!(index.iter().all(|f| f.effects.read_input && !f.effects.unknown_call));
     Ok(())

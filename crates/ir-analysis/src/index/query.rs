@@ -241,14 +241,9 @@ impl Index {
         writeln!(out, "proved direct calls: {direct} (external {external}); machine returns: {returns}")?;
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
+        let census=globals::counts(layouts);
         writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; ELF labels: {}",
-            layouts.iter().filter(|l| l.cell.is_none() && !l.fields.is_empty()).count(),
-            layouts.iter().filter(|l| l.cell.is_some()).count(),
-            layouts.iter().map(|l| {
-                let mut previous = None;
-                l.fields.keys().filter(|f| f.stride!=0 && previous.replace((f.stride,f.table))!=Some((f.stride,f.table))).count()
-            }).sum::<usize>(),
-            self.objects.len())?;
+            census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees)")?;
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
     }

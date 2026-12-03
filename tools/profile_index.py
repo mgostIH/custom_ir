@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Measure prebuilt release index and query CLIs on Linux (no build step)."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import sys
+import time
+
+
+def index_run(out, name, binary, args, inputs=()):
+    index = f"{name}.index"
+    profile = f"{name}.profile.json"
+    return {
+        "kind": "index",
+        "argv": [str(binary), *args, "--index-all", "--index-out", str(out / index),
+                 "--profile-out", str(out / profile)],
+        "warm_inputs": [str(binary), *map(str, inputs)],
+        "index": index,
+        "profile": profile,
+    }
+
+
+def query_run(out, binary, source, args):
+    index = out / f"{source}.index"
+    return {
+        "kind": "query",
+        "argv": [str(binary), "--query-index", str(index), *args],
+        "warm_inputs": [str(binary), str(index)],
+        "source": source,
+    }
+
+
+def matrix(args, out, emerald_cli, n64_cli):
+    if args.smoke:
+        return {
+            "smoke-emerald-thumb": index_run(out, "smoke-emerald-thumb", emerald_cli,
+                                             ["--fixture", "thumb"]),
+            "smoke-sm64-fixture": index_run(out, "smoke-sm64-fixture", n64_cli,
+                                          ["--fixture", "--max-functions", "1"]),
+            "query-smoke-emerald": query_run(out, emerald_cli, "smoke-emerald-thumb",
+                                            ["--stats", "--top-globals", "10"]),
+            "query-smoke-n64": query_run(out, n64_cli, "smoke-sm64-fixture",
+                                        ["--stats", "--top-globals", "10"]),
+        }
+
+    emerald = args.emerald.resolve()
+    rom = args.sm64.resolve()
+    inputs = (emerald / "pokeemerald.elf", emerald / "pokeemerald.gba")
+    for path in (*inputs, rom):
+        if not path.is_file():
+            raise ValueError(f"missing benchmark input: {path}")
+    real = ["--real", str(emerald)]
+    runs = {"emerald-all": index_run(out, "emerald-all", emerald_cli, real, inputs)}
+    for name, symbol, cap in (
+        ("emerald-cb2-overworld", "CB2_Overworld", "358"),
+        ("emerald-agb-main", "AgbMain", "358"),
+        ("emerald-calculate-base-damage", "CalculateBaseDamage", "1"),
+    ):
+        runs[name] = index_run(out, name, emerald_cli,
+                               [*real, "--symbol", symbol, "--max-functions", cap], inputs)
+    runs["sm64-boot"] = index_run(out, "sm64-boot", n64_cli,
+                                ["--rom", str(rom), "--max-functions", "32"], (rom,))
+
+    queries = {
+        "query-who-touches-03005d90": ["--who-touches", "0x03005d90"],
+        "query-global-struct-03005d8c": ["--global-struct", "0x03005d8c"],
+        "query-global-struct-02024084": ["--global-struct", "0x02024084"],
+        "query-callers-ReadKeys": ["--callers", "ReadKeys"],
+    }
+    for symbol in ("gSaveBlock1Ptr", "gSaveBlock2Ptr", "gMain", "gBattleMons", "gBattleMoves",
+                   "gSprites", "gTasks"):
+        queries[f"query-global-struct-{symbol}"] = ["--global-struct", symbol]
+    queries["query-stats-top-globals"] = ["--stats", "--top-globals", "10"]
+    runs.update((name, query_run(out, emerald_cli, "emerald-all", flags))
+                for name, flags in queries.items())
+    return runs
+
+
+def measure(out, run):
+    # Prime inputs outside the timer; do not assume that a previous workload ran.
+    buffer = bytearray(1 << 20)
+    for path in run["warm_inputs"]:
+        with open(path, "rb", buffering=0) as stream:
+            while stream.readinto(buffer):
+                pass
+    argv = run["argv"]
+    with (out / run["stdout"]).open("xb") as stdout, (out / run["stderr"]).open("xb") as stderr:
+        redirects = ((os.POSIX_SPAWN_DUP2, stdout.fileno(), 1),
+                     (os.POSIX_SPAWN_DUP2, stderr.fileno(), 2))
+        start = time.perf_counter_ns()
+        pid = os.posix_spawn(argv[0], argv, os.environ, file_actions=redirects,
+                            setsigdef=(signal.SIGPIPE,))
+        try:
+            _, status, usage = os.wait4(pid, 0)
+        except KeyboardInterrupt:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.wait4(pid, 0)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+            raise
+        wall_us = (time.perf_counter_ns() - start) // 1_000
+    run.update(returncode=os.waitstatus_to_exitcode(status), wall_us=wall_us,
+               user_us=round(usage.ru_utime * 1_000_000), sys_us=round(usage.ru_stime * 1_000_000),
+               peak_rss_kib=usage.ru_maxrss)
+
+
+def execute(args):
+    out = args.out.resolve()
+    binaries = args.bin_dir.resolve()
+    emerald_cli, n64_cli = (binaries / name for name in ("inspect_module", "inspect_n64"))
+    for path in (emerald_cli, n64_cli):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"missing prebuilt release executable: {path}")
+    runs = matrix(args, out, emerald_cli, n64_cli)
+    for name, run in runs.items():
+        run.update(name=name, command=shlex.join(run["argv"]), stdout=f"{name}.stdout.txt",
+                   stderr=f"{name}.stderr.txt", status="pending")
+    report = {
+        "schema_version": 1,
+        "mode": "smoke" if args.smoke else "full",
+        "cwd": str(Path.cwd()),
+        "filesystem_cache": "Warm attempt: pre-read each listed warm_inputs file before timing; "
+                            "no cache drop or guarantee of residency.",
+        "process_model": "Serial, fresh prebuilt process per run; OS page cache shared. "
+                         "Build and input pre-read excluded. Wall = spawn through wait4; "
+                         "user/sys CPU and peak RSS are Linux wait4 child rusage.",
+        "runs": runs,
+    }
+
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError(f"refusing nonempty output directory (prior results are not reused): {out}")
+    result = out / "timings.json"
+    # Exclusive initial creation also prevents two runners from using this directory concurrently.
+    with result.open("x") as stream:
+        stream.write(json.dumps(report, indent=2) + "\n")
+
+    def save():
+        temporary = out / "timings.json.tmp"
+        temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(result)
+
+    failed = False
+    for name, run in runs.items():
+        source = run.get("source")
+        if source is not None and runs[source]["status"] != "completed":
+            run.update(status="skipped", error=f"{source} did not complete successfully")
+        else:
+            try:
+                measure(out, run)
+                if run["returncode"] != 0:
+                    run.update(status="failed", error=f"exit status {run['returncode']}; see {run['stderr']}")
+                elif run["kind"] == "index" and not all((out / run[key]).is_file() for key in ("index", "profile")):
+                    run.update(status="failed", error="index or profile output missing")
+                else:
+                    run["status"] = "completed"
+            except OSError as error:
+                run.update(status="failed", error=str(error))
+            except KeyboardInterrupt:
+                run["status"] = "interrupted"
+                save()
+                return 130
+        save()
+        if run["status"] == "completed":
+            print(f"completed {name} wall_us={run['wall_us']} user_us={run['user_us']} "
+                  f"sys_us={run['sys_us']} peak_rss_kib={run['peak_rss_kib']}", flush=True)
+        else:
+            failed = True
+            print(f"{run['status']} {name}: {run['error']}", flush=True)
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="new or empty output directory")
+    parser.add_argument("--emerald", type=Path, help="checkout containing pokeemerald.elf and pokeemerald.gba")
+    parser.add_argument("--sm64", type=Path, help="Super Mario 64 ROM")
+    parser.add_argument("--bin-dir", type=Path, default=Path("target/release/examples"),
+                        help="directory of prebuilt release examples (default: %(default)s)")
+    parser.add_argument("--smoke", action="store_true", help="run small embedded fixtures without ROMs")
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        parser.error("Linux is required (wait4 ru_maxrss in KiB)")
+    if not args.smoke and (args.emerald is None or args.sm64 is None):
+        parser.error("--emerald and --sm64 are required for the full matrix")
+    try:
+        return execute(args)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

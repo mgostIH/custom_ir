@@ -220,6 +220,24 @@ pub(super) struct Layout<'a> {
     pub(super) fields: BTreeMap<Field, Vec<Observation<'a>>>,
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct Counts {
+    pub observed_globals: usize,
+    pub pointer_cells: usize,
+    pub strided_tables: usize,
+}
+
+pub(super) fn counts(layouts:&[Layout<'_>]) -> Counts {
+    Counts {
+        observed_globals:layouts.iter().filter(|l| l.cell.is_none() && !l.fields.is_empty()).count(),
+        pointer_cells:layouts.iter().filter(|l| l.cell.is_some()).count(),
+        strided_tables:layouts.iter().map(|l|{
+            let mut last=None;
+            l.fields.keys().filter(|f| f.stride!=0 && last.replace((f.stride,f.table))!=Some((f.stride,f.table))).count()
+        }).sum(),
+    }
+}
+
 impl<'a> Layout<'a> {
     fn new(base: u64, extent: Option<Extent>, cell: Option<Cell>) -> Self {
         Self { base, extent, cell, anchors: vec![base], direct_bytes: Vec::new(), fields: BTreeMap::new() }

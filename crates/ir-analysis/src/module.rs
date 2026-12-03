@@ -98,6 +98,9 @@ pub(crate) struct PhaseTimes {
 
 #[derive(Default)]
 pub(crate) struct AnalysisTimes {
+    /// Nested subsets of shared Retypd time, not additional wall-clock stages.
+    pub kernel_solve: Duration,
+    pub scheme_projection: Duration,
     pub shared: PhaseTimes,
     pub functions: BTreeMap<Address, PhaseTimes>,
 }
@@ -459,14 +462,19 @@ fn analyze_impl(
                 );
             }
         }
-        let _type_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
+        let (outer,kernel,mut projection)=match times.as_deref_mut() {
+            Some(t)=>(Some(&mut t.shared.retypd),Some(&mut t.kernel_solve),Some(&mut t.scheme_projection)),
+            None=>(None,None,None),
+        };
+        let _type_timer = Timer::new(outer);
         let wanted = |i: usize| wanted.is_some_and(|wanted| wanted.contains(&addresses[i]));
         let mut types = if members.iter().any(|&i| uses[i] != 0 || wanted(i)) {
-            let solved = solve::saturate(&region)?;
+            let solved = { let _kernel=Timer::new(kernel); solve::saturate(&region)? };
             for (&i, (signature, _)) in members.iter().zip(&locals) {
                 if uses[i] != 0 || wanted(i) {
                     let interface = remap_signature(signature, |n| rebase(n, local_offsets[i]));
                     let width = |n| result.widths.get(&rebase(n, base)).copied();
+                    let _projection=Timer::new(projection.as_deref_mut());
                     let projected = summary::project(&region, &solved, &interface, width, limit)?;
                     if uses[i] != 0 {
                         summaries[i] = Some(projected);
@@ -480,6 +488,7 @@ fn analyze_impl(
             }
             solved.types
         } else {
+            let _kernel=Timer::new(kernel);
             solve::solve(&region)?
         };
         if base != 0 {

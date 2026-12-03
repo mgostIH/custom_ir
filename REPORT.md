@@ -169,6 +169,67 @@ done
 target/release/examples/inspect_module --real --symbol CalculateBaseDamage --max-functions 1 --view clean --mem2reg --project project --use-summaries --format brief
 ```
 
+## Whole-ROM results and verification
+
+The canonical sweep indexed **all 15,858 Emerald ELF function symbols**:
+15,856 distinct executable roots after two alias pairs, plus 57 direct-edge
+entries (some shared epilogues). In **94.162 s** it produced 15,576 analyses
+and 337 explicit budget failures at **483,460 KiB** peak RSS. The compressed
+index is **1,750,448 bytes**; the four requested cold-process cross-reference
+queries took **124–153 ms** without lifting. `CB2_Overworld` and its 357
+discovered entries took 1.158 s and 167,856 KiB peak, versus the earlier
+reported 956 MB. SM64 boot: 25 entries, 25 analyses, 11 unsupported sites
+(CACHE/COP0); this is not coverage of DMA-loaded overlays.
+
+[PROFILE.md](PROFILE.md) has the reproduction command, exclusive stage
+timings, top-ten outliers, memory attribution limits, actual global fields
+and witnesses, and the independent engineering review. Retypd took
+62.553 s (66.4%); 326 of the 337 failures exhausted field-sketch capacity.
+Only 6,440 index records are free of unresolved transfers/calls/body
+diagnostics. The index does **not** infer a closed-world C return type for
+`ReadKeys`: see the disassembly and `r1` may-use explanation in the profile.
+
+| Milestone from `c24ecded61` | Offline workspace passed | Ignored | Strict Clippy |
+|---|---:|---:|---|
+| Rewrite packs | 665 | 16 | passed |
+| Private stack, layouts, clean view | 684 | 17 | passed |
+| Streaming index and project | 709 | 17 | passed |
+| Compositional summaries | 731 | 17 | passed |
+| Whole-ROM profiling and resource bounds | 736 | 17 | passed |
+
+Final opt-in verification (not dependencies of the offline workspace tests):
+
+```sh
+CARGO_NET_OFFLINE=true cargo test --locked --workspace
+CARGO_NET_OFFLINE=true cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -p ir-lean -- --ignored
+cargo test --locked -p arch-mips --example inspect_n64
+uv run tools/verify_rules.py
+uv run tools/diff_gba.py --egglog --require-real-fixtures
+uv run tools/diff_mips.py
+uv run tools/diff_x86.py
+uv run tools/diff_native.py --aot
+uv run tools/diff_mgba.py --real
+```
+
+Lean 4.35.0: 12 kernel tests passed, including all **140** pack variants,
+the abstract domain and positive/negative invariant certificates. Z3 checked
+all 140 rules and rejected the negative controls; the Rust SAT rule validator
+passed in the offline suite. N64 inspector: 7 example tests passed. Unicorn
+matched GBA on 10,240 sequences plus 29 real fixture executions, MIPS on 167
+sequences, and x86 on 916. Native differential: 12 loop runs, four precise
+faults, two linked C AOT invocations. Live mGBA: 12 verified windows, 162
+steps, 81 CPU bus actions, 1,076 DMA actions, two IRQ transitions and 53
+audited native inline hits, including replay of the alternate keypad edge.
+
+`verify_spec` returned exact UNSAT for both camera routines and the bounded
+aligned search. The two one-bit camera mutants, off-by-one checksum and
+lossless odd-address search each produced a counterexample. Rerunning the
+six 10,000-case native contracts above reproduced the checked-in receipt
+manifest byte-for-byte; the final `CalculateBaseDamage` summary run still
+had 2,042 instructions and 18 executable calls. Differential receipts are
+not UNSAT certificates.
+
 ## Checked analysis, queryable machine code and spec verification
 
 **What is certified.** `c737117108` checks the actual Rust analyzer at each concrete terminator, not just individual transfer formulas: all `Binary`/`Unary` operations at bv1–bv4, widened Boolean guards, self-operands, parallel phis, and 288 seeded CFGs (216 with loops). Independent SAT miters compare fact-guided and canonical branching DAGs at bv1–bv8. Executable register, arithmetic, and comparison dispatch now makes the operation class explicit. The audit also fixed lost constant stack displacements through extract/trunc/zero-extension.
