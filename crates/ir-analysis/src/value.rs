@@ -27,11 +27,20 @@ const MAX_WORK: usize = 32_000_000;
 const WIDEN_AFTER: u8 = 2;
 const NARROW_PASSES: usize = 2;
 type Env = HashMap<ValueId, AbsVal>;
+type RegisterEnv = HashMap<RegId, RegisterValue>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RegisterValue {
+    value: AbsVal,
+    // Branch facts can refine the current version while this alias dominates.
+    alias: Option<ValueId>,
+}
 type Refinements = [Option<(ValueId, AbsVal)>; 4];
 
 #[derive(Clone, Debug, Default)]
 struct State {
     values: Env,
+    registers: RegisterEnv,
     relations: Relations,
     preserves_entry_sp: bool,
 }
@@ -47,11 +56,18 @@ struct Assumptions<'a, 'image> {
     image: Option<&'a ReadOnlyImage<'image>>,
     entry_sp: Option<&'a EntryStackPointer>,
     stack_reads: Option<&'a Env>,
+    stack_loads: Option<&'a Env>,
+    register_args: Option<&'a Abi<'a>>,
+    entry_arg: Option<(RegId, Width, u64)>,
 }
 
 impl Assumptions<'_, '_> {
     fn entry(self) -> State {
-        State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() }
+        let mut state = State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() };
+        if let Some((reg, width, bits)) = self.entry_arg {
+            state.registers.insert(reg, RegisterValue { value: AbsVal::constant(width, bits), alias: None });
+        }
+        state
     }
 }
 
@@ -111,6 +127,27 @@ impl ValueAnalysis {
     /// False for an unknown block or a block proven unreachable.
     pub fn reachable(&self, block: BlockId) -> bool {
         self.exits.get(block.0 as usize).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn reachable_edge(&self, f: &Function, from: BlockId, index: usize) -> bool {
+        let block = from.0 as usize;
+        self.exits[block].as_ref().is_some_and(|env| {
+            self.outgoing(f, &f.blocks[block], env).nth(index).is_some_and(|(_, guard)| guard.is_some())
+        })
+    }
+
+    /// Full scalar value at this exact point, before a call clobbers registers.
+    pub(crate) fn register_constant(&self, block: BlockId, reg: RegId) -> Option<(Width, u64)> {
+        let state = self.exits.get(block.0 as usize)?.as_ref()?;
+        let value = self.register_value(&state.values, *state.registers.get(&reg)?, &[None; 4]);
+        Some((value.width(), singleton(value)?))
+    }
+
+    fn register_value(&self, env: &Env, reg: RegisterValue, facts: &Refinements) -> AbsVal {
+        reg.alias
+            .and_then(|id| overridden(id, facts).or_else(|| env.get(&id).copied()))
+            .and_then(|known| reg.value.intersect(known))
+            .unwrap_or(reg.value)
     }
 
     /// True if this ordering is guaranteed at a reachable block terminator.
@@ -349,14 +386,51 @@ impl ValueAnalysis {
         assumptions: Assumptions<'_, '_>,
     ) -> Result<(), String> {
         budget.spend(1)?;
-        let State { values, relations, preserves_entry_sp } = state;
+        let State { values, registers, relations, preserves_entry_sp } = state;
         let mut track = !scratch.relations.exhausted();
         let mut dirty = false;
         for inst in &body.insts {
             budget.spend(1 + inst.args.len() + inst.results.len())?;
+            if assumptions.register_args.is_some() {
+                if let Op::ReadReg(reg, width) = inst.op {
+                    let id = inst.results[0].id;
+                    let mut value = registers.get(&reg).filter(|v| v.value.width() == width).map_or_else(
+                        || AbsVal::top(width),
+                        |&known| self.register_value(values, known, &[None; 4]),
+                    );
+                    if let Some(&known) = assumptions.stack_reads.and_then(|reads| reads.get(&id)) {
+                        value = value.intersect(known).unwrap_or(known);
+                    }
+                    if !is_top(value) {
+                        values.insert(id, value);
+                    }
+                    registers.insert(reg, RegisterValue { value, alias: Some(id) });
+                    continue;
+                }
+                if let Op::WriteReg(reg, _) = inst.op {
+                    let arg = &inst.args[0];
+                    let value = self.value(values, arg);
+                    let alias = match arg {
+                        Operand::Value(id) => Some(*id),
+                        Operand::Imm(_) => None,
+                    };
+                    registers.insert(reg, RegisterValue { value, alias });
+                    continue;
+                }
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    registers.clear();
+                }
+            }
             if let Some(reads) = assumptions.stack_reads
                 && matches!(inst.op, Op::ReadReg(..))
                 && let Some(&known) = reads.get(&inst.results[0].id)
+            {
+                values.insert(inst.results[0].id, known);
+                continue;
+            }
+            if let Some(loads) = assumptions.stack_loads
+                && matches!(inst.op, Op::ReadMem(_))
+                && let Some(&known) = loads.get(&inst.results[0].id)
             {
                 values.insert(inst.results[0].id, known);
                 continue;
@@ -424,9 +498,20 @@ impl ValueAnalysis {
             args,
             params,
             widen,
+            after_call,
         } = incoming;
-        let State { values: env, relations, preserves_entry_sp } = state;
+        let State { values: env, registers, relations, preserves_entry_sp } = state;
         let facts = &guard.values;
+        // The continuation cannot inherit caller-saved versions. Normal ABIs
+        // may also adjust SP on return.
+        let edge_reg = |reg, mut current: RegisterValue| {
+            if after_call.is_some_and(|(preserved, sp): (&[RegId], RegId)| reg == sp || !preserved.contains(&reg)) {
+                return None;
+            }
+            current.value = self.register_value(env, current, facts);
+            current.alias = current.alias.filter(|&id| self.live_in(id, to));
+            (!is_top(current.value) || current.alias.is_some()).then_some(current)
+        };
         let next_relations = |work: &mut RelationWork| {
             relations.on_edge(
                 guard.relation,
@@ -444,7 +529,21 @@ impl ValueAnalysis {
             }
             // Top is absorbing for join, so only existing non-top facts can change.
             budget.spend(old.values.capacity())?;
+            budget.spend(old.registers.len())?;
             let mut values_changed = false;
+            old.registers.retain(|&reg, previous| {
+                let Some(next) = registers.get(&reg).and_then(|&v| edge_reg(reg, v)) else {
+                    values_changed = true;
+                    return false;
+                };
+                let value = previous.value.join(next.value);
+                let value = if widen && previous.value != value { previous.value.widen(value) } else { value };
+                let alias = previous.alias.filter(|_| previous.alias == next.alias);
+                let joined = RegisterValue { value, alias };
+                values_changed |= *previous != joined;
+                *previous = joined;
+                !is_top(value) || alias.is_some()
+            });
             old.values.retain(|&id, previous| {
                 let (width, site) = self.definitions[&id];
                 let next = if let Site::Parameter(block, index) = site
@@ -483,6 +582,7 @@ impl ValueAnalysis {
             })
         } else {
             budget.spend(env.capacity() + params.len())?;
+            budget.spend(registers.len())?;
             let mut first = Env::new();
             for (&id, &value) in env {
                 if self.live_in(id, to) {
@@ -504,6 +604,7 @@ impl ValueAnalysis {
             }
             *entry = Some(State {
                 values: first,
+                registers: registers.iter().filter_map(|(&reg, &v)| Some((reg, edge_reg(reg, v)?))).collect(),
                 relations: next_relations(work),
                 preserves_entry_sp: *preserves_entry_sp,
             });
@@ -533,6 +634,7 @@ struct Incoming<'a> {
     args: &'a [Operand],
     params: &'a [Binding],
     widen: bool,
+    after_call: Option<(&'a [RegId], RegId)>,
 }
 
 fn lookup(env: &Env, id: ValueId, width: Width) -> AbsVal {
@@ -786,22 +888,100 @@ pub(crate) fn analyze_verified_with_image(
     analyze_verified_with(f, Assumptions { image, ..Assumptions::default() })
 }
 
+pub(crate) fn analyze_registers<'a>(
+    f: &Function,
+    image: Option<&'a ReadOnlyImage<'_>>,
+    abi: &'a Abi<'a>,
+    entry_arg: Option<(RegId, Width, u64)>,
+) -> Result<ValueAnalysis, String> {
+    analyze_verified_with(f, Assumptions { image, register_args: Some(abi), entry_arg, ..Assumptions::default() })
+}
+
+/// A guarded analysis can read the value of a proved private spill without
+/// rewriting its memory events. Every surviving read must be reached by the
+/// one known write, not by an implicit entry memory definition.
+pub(crate) fn analyze_guarded_registers<'a>(
+    f: &Function,
+    image: Option<&'a ReadOnlyImage<'_>>,
+    abi: &'a Abi<'a>,
+    entry_arg: Option<(RegId, Width, u64)>,
+    frame: &crate::frame::Frame,
+) -> Result<ValueAnalysis, String> {
+    use crate::frame::{FrameContract, SlotKind, SlotLifetime};
+    use ir_core::provenance::Site;
+    let assumptions = Assumptions { image, register_args: Some(abi), entry_arg, ..Assumptions::default() };
+    if frame.contract() != FrameContract::AbiPrivateLocals {
+        return analyze_verified_with(f, assumptions);
+    }
+    let webs = frame.scoped.iter().filter(|web| {
+        let slot = &frame.slots[&(web.offset, web.width)];
+        slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
+            && !web.has_entry && web.writes.len() == 1 && !web.reads.is_empty()
+    });
+    let mut webs = webs.peekable();
+    if webs.peek().is_none() {
+        return analyze_verified_with(f, assumptions);
+    }
+    let stack_reads = stack_read_facts(f, abi)?;
+    let assumptions = Assumptions { stack_reads: Some(&stack_reads), ..assumptions };
+    let base = analyze_verified_with(f, assumptions)?;
+    let mut stack_loads = Env::new();
+    for web in webs {
+        let Site::Inst(block, idx) = web.writes[0] else { continue };
+        let write = &f.blocks[block.0 as usize].insts[idx];
+        let Op::WriteMem(stored) = write.op else { continue };
+        let bytes = stored.width.bits() / 8;
+        if !stored.width.bits().is_multiple_of(8) || !bytes.is_power_of_two()
+            || web.offset > -i64::from(bytes)
+        {
+            continue;
+        }
+        let aligned = |align: u16| {
+            let required = bytes.max(align);
+            abi.stack_alignment >= required && web.offset.rem_euclid(i64::from(required)) == 0
+        };
+        if !aligned(stored.align) { continue; }
+        let Some(value) = base.operand(block, &write.args[1]).filter(|v| singleton(*v).is_some()) else { continue };
+        for &read in &web.reads {
+            let Site::Inst(read_block, read_idx) = read else { continue };
+            if !base.dominates(block.0 as usize, read_block.0 as usize)
+                || block == read_block && idx >= read_idx
+            {
+                continue;
+            }
+            let inst = &f.blocks[read_block.0 as usize].insts[read_idx];
+            if let Op::ReadMem(access) = inst.op
+                && access.width == stored.width && access.endian == stored.endian && aligned(access.align)
+            {
+                stack_loads.insert(inst.results[0].id, value);
+            }
+        }
+    }
+    if stack_loads.is_empty() {
+        return Ok(base);
+    }
+    drop(base);
+    analyze_verified_with(f, Assumptions { stack_loads: Some(&stack_loads), ..assumptions })
+}
+
 /// Verified ABI-private input only: unlike entry-only alignment, the affine frame
 /// facts rely on ABI-preserved calls. They constrain the SSA result at the specific
 /// SP read, not the register itself at other sites or the values passed to a call.
 fn analyze_verified_with_abi_stack(f: &Function, abi: &Abi<'_>) -> Result<ValueAnalysis, String> {
+    let stack_reads = stack_read_facts(f, abi)?;
+    analyze_verified_with(f, Assumptions { stack_reads: Some(&stack_reads), ..Assumptions::default() })
+}
+
+fn stack_read_facts(f: &Function, abi: &Abi<'_>) -> Result<Env, String> {
     let (mask, reads) = crate::frame::stack_read_residues(f, abi)?;
-    if mask == 0 {
-        return analyze_verified(f);
-    }
+    if mask == 0 { return Ok(Env::new()); }
     let top = AbsVal::top(abi.pointer_width);
-    let stack_reads = reads
+    Ok(reads
         .map(|(id, low)| {
             let known = top.restrict_known_bits(mask ^ low, low).expect("a residue always fits its pointer");
             (id, known)
         })
-        .collect();
-    analyze_verified_with(f, Assumptions { stack_reads: Some(&stack_reads), ..Assumptions::default() })
+        .collect())
 }
 
 fn analyze_verified_with(
@@ -867,7 +1047,7 @@ fn analyze_with_budget(
         let entry = entries[block]
             .as_ref()
             .expect("only reached blocks are queued");
-        budget.spend(entry.values.capacity())?;
+        budget.spend(entry.values.capacity() + entry.registers.len())?;
         let mut env = entry.clone();
         let body = &f.blocks[block];
         analysis.evaluate(body, &mut env, &mut scratch, &mut budget, assumptions)?;
@@ -888,6 +1068,8 @@ fn analyze_with_budget(
                 args: &edge.args,
                 params: &f.blocks[to].params,
                 widen,
+                after_call: assumptions.register_args.filter(|_| matches!(body.term, Term::Call { .. }))
+                    .map(|abi| (abi.callee_saved, abi.stack_pointer)),
             };
             let changed = analysis.merge(
                 to,
@@ -964,6 +1146,8 @@ fn narrow(
                     args: &edge.args,
                     params: &f.blocks[to].params,
                     widen: false,
+                    after_call: assumptions.register_args.filter(|_| matches!(f.blocks[block].term, Term::Call { .. }))
+                        .map(|abi| (abi.callee_saved, abi.stack_pointer)),
                 },
                 &mut scratch.relations,
                 budget,
@@ -999,6 +1183,17 @@ fn meet_exit(mut env: State, old: &State, work: &mut RelationWork) -> Option<Sta
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(value);
+            }
+        }
+    }
+    for (&reg, &prior) in &old.registers {
+        match env.registers.entry(reg) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let next = entry.get_mut();
+                next.value = next.value.intersect(prior.value)?;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(prior);
             }
         }
     }

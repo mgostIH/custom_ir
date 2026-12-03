@@ -132,7 +132,7 @@ fn assert_sketches(types: &[Inferred], expected: &[Eager], case: impl Debug) {
 fn closure(g: &Graph) -> Result<(Cow<'_, Subtypes>, Projected), String> {
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
-    let projected = saturate_fields(g, &mut subtypes, FIELD_LIMITS)?;
+    let projected = saturate_fields(g, &mut subtypes, FIELD_LIMITS, None)?;
     Ok((subtypes, projected))
 }
 

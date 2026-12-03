@@ -7,14 +7,16 @@ use crate::{
     model::{Affine, Graph, Inferred, Node, SketchFields},
     project::{BoundSummaries, BoundSummary},
     solve,
+    specialization::{Counts, Key, RegisterContext},
+    timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::Function, provenance::Address, verify::verify};
+use ir_core::{ast::{BlockId, Function, Op, Term, TrapReason}, provenance::Address, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub(crate) mod components;
@@ -125,6 +127,54 @@ fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
 pub(crate) struct Scheme {
     interface: Interface,
     constraints: summary::Summary,
+    candidate: bool,
+    guarded: BTreeMap<Key, summary::Summary>,
+}
+
+impl Scheme {
+    pub(crate) fn mark_candidate(&mut self, candidate: bool) {
+        self.candidate = candidate;
+    }
+
+    pub(crate) fn held_nodes(&self) -> usize {
+        self.guarded.values().map(|s| s.graph.count).sum()
+    }
+
+    pub(crate) fn guard<'a>(&'a self, key: Key, canonical_blocks: &'a [BlockId], private_stack_values: bool) -> Guard<'a> {
+        Guard { key, canonical_blocks, interface: &self.interface, private_stack_values }
+    }
+
+    pub(crate) fn install(&mut self, key: Key, variant: Scheme) -> usize {
+        let nodes = variant.constraints.graph.count;
+        self.guarded.insert(key, variant.constraints);
+        nodes
+    }
+
+    fn select<'a>(&'a self, values: &crate::value::ValueAnalysis, block: BlockId) -> Option<(Key, &'a summary::Summary)> {
+        let mut last = None;
+        for &Key(reg, ..) in self.guarded.keys() {
+            if last == Some(reg) { continue; }
+            last = Some(reg);
+            if let Some(key) = Key::at(values, block, reg)
+                && let Some(summary) = self.guarded.get(&key)
+            {
+                return Some((key, summary));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn applies(&self, values: &crate::value::ValueAnalysis, block: BlockId) -> bool {
+        self.select(values, block).is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Guard<'a> {
+    key: Key,
+    canonical_blocks: &'a [BlockId],
+    interface: &'a Interface,
+    private_stack_values: bool,
 }
 
 #[derive(Default)]
@@ -137,25 +187,10 @@ pub(crate) struct PhaseTimes {
 pub(crate) struct AnalysisTimes {
     /// Nested subsets of shared Retypd time, not additional wall-clock stages.
     pub kernel_solve: Duration,
+    pub phases: KernelPhases,
     pub scheme_projection: Duration,
     pub shared: PhaseTimes,
     pub functions: BTreeMap<Address, PhaseTimes>,
-}
-
-struct Timer<'a>(Option<(&'a mut Duration, Instant)>);
-
-impl<'a> Timer<'a> {
-    fn new(total: Option<&'a mut Duration>) -> Self {
-        Self(total.map(|total| (total, Instant::now())))
-    }
-}
-
-impl Drop for Timer<'_> {
-    fn drop(&mut self) {
-        if let Some((total, start)) = self.0.take() {
-            *total += start.elapsed();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -164,6 +199,8 @@ struct Context<'a> {
     bound: Option<&'a BoundSummaries>,
     exports: Option<(&'a BTreeSet<Address>, &'a mut BTreeMap<Address, Scheme>)>,
     times: Option<&'a mut AnalysisTimes>,
+    guard: Option<Guard<'a>>,
+    counts: Option<&'a mut Counts>,
 }
 
 pub(super) fn analyze(
@@ -205,6 +242,7 @@ fn stateful_scheme(
         ranges: &ranges,
         immutable_literals: &BTreeMap::new(),
         stateful: None,
+        canonical_blocks: None,
     };
     let known = BTreeMap::from([(target, Interface::default())]);
     let mut local = extract(target, spec, abi, &known, &frame::Frame::default(), context, None);
@@ -232,6 +270,8 @@ pub(crate) struct Region<'a> {
     pub exports: &'a mut BTreeMap<Address, Scheme>,
     pub times: &'a mut AnalysisTimes,
     pub frame_contract: frame::FrameContract,
+    pub guard: Option<Guard<'a>>,
+    pub counts: &'a mut Counts,
 }
 
 pub(crate) fn analyze_region(
@@ -247,6 +287,8 @@ pub(crate) fn analyze_region(
         exports: Some((region.wanted, region.exports)),
         bound: None,
         times: Some(region.times),
+        guard: region.guard,
+        counts: Some(region.counts),
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
 }
@@ -258,7 +300,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -288,6 +330,22 @@ fn analyze_impl(
         }));
         Ok((addr, frame::recover_verified(f, abi, frame_contract, Some(addr.context))?))
     }).collect::<Result<BTreeMap<_, _>, String>>()?;
+    if guard.is_some() {
+        // A missing dispatch arm remains missing even if the transfer's target
+        // became a singleton. Only canonical local edges and proved returns count.
+        for (&addr, f) in fs {
+            for (i, block) in f.blocks.iter().enumerate() {
+                if (matches!(block.term, Term::IndirectJump { .. })
+                    && !frames[&addr].machine_returns.contains_key(&BlockId(i as u32)))
+                    || matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+                    || matches!(block.term, Term::Call { .. }) && destination(&block.term).is_none()
+                    || block.insts.iter().any(|i| matches!(i.op, Op::Trap(TrapReason::Unimplemented)))
+                {
+                    return Err("guarded path reaches an unresolved transfer or instruction".into());
+                }
+            }
+        }
+    }
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     let imported_interfaces = if let Some(imports) = imports {
         let targets: BTreeSet<_> = fs.values().flat_map(|f| f.blocks.iter())
@@ -297,7 +355,7 @@ fn analyze_impl(
     } else {
         BTreeMap::new()
     };
-    let known = interfaces(
+    let mut known = interfaces(
         fs,
         &frames,
         abi,
@@ -307,6 +365,11 @@ fn analyze_impl(
         imported_interfaces,
         &stateful,
     );
+    if let Some(g) = guard {
+        // A guarded arm may preserve a register written by another arm.
+        // Keep the generic ports and model such pass-throughs explicitly.
+        known.insert(addresses[0], g.interface.clone());
+    }
     let mut component = vec![0; addresses.len()];
     for (id, members) in components.iter().enumerate() {
         for &i in members {
@@ -355,7 +418,18 @@ fn analyze_impl(
             let value_timer = Timer::new(times.as_mut().map(|t| {
                 &mut t.functions.entry(addr).or_default().abstract_analysis
             }));
-            let ranges = crate::value::analyze_verified_with_image(f, image)?;
+            let ranges = if let Some(g) = guard {
+                RegisterContext { abi, image }.analyze(f, Some(g.key), g.private_stack_values.then_some(frame))?
+            } else if imports.is_some_and(|imports| f.blocks.iter().any(|block|
+                destination(&block.term).and_then(|a| imports.get(&a)).is_some_and(|s| !s.guarded.is_empty())))
+            {
+                // Failure to prove the exact register version must leave the
+                // generic import available rather than fail this caller.
+                crate::value::analyze_registers(f, image, abi, None)
+                    .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
+            } else {
+                crate::value::analyze_verified_with_image(f, image)?
+            };
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr));
             let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi);
             indexed.retain(|a| !literals.contains_key(&a.access.site));
@@ -365,6 +439,7 @@ fn analyze_impl(
                 ranges: &ranges,
                 immutable_literals: &literals,
                 stateful: stateful.get(&addr),
+                canonical_blocks: guard.map(|g| g.canonical_blocks),
             };
             drop(value_timer);
             let _type_timer = Timer::new(times.as_mut().map(|t| {
@@ -456,8 +531,23 @@ fn analyze_impl(
                             summaries[j] = None;
                         }
                     }
-                } else if let Some(import) = call.target.and_then(|a| imports?.get(&a)) {
-                    let scheme = &import.constraints;
+                } else if let Some((target, import)) = call.target.and_then(|a| Some((a, imports?.get(&a)?))) {
+                    let specialized = import.select(&result.ranges[&addr], block)
+                        .filter(|(_, s)| s.graph.count <= remaining - region.count);
+                    if let Some(counts) = counts.as_deref_mut() {
+                        if let Some((key, _)) = specialized {
+                            counts.used += 1;
+                            if guard.is_none() {
+                                let source = provenance.get(&addr)
+                                    .and_then(|p| p.get(&ir_core::provenance::Site::Term(block)))
+                                    .and_then(|b| b.last()).map(|i| i.address);
+                                counts.witness(addr, target, source, key);
+                            }
+                        } else {
+                            counts.fallback += usize::from(import.candidate);
+                        }
+                    }
+                    let scheme = specialized.map_or(&import.constraints, |(_, s)| s);
                     let fresh = append(&mut region, &scheme.graph, remaining)?;
                     connect(&mut region, &site, &scheme.signature, fresh);
                     result.widths.extend(scheme.widths.iter()
@@ -499,14 +589,17 @@ fn analyze_impl(
                 );
             }
         }
-        let (outer,kernel,mut projection)=match times.as_deref_mut() {
-            Some(t)=>(Some(&mut t.shared.retypd),Some(&mut t.kernel_solve),Some(&mut t.scheme_projection)),
-            None=>(None,None,None),
+        if guard.is_some() && let Some(counts) = counts.as_deref_mut() {
+            counts.solver_nodes += region.count;
+        }
+        let (outer, kernel, phases, mut projection) = match times.as_deref_mut() {
+            Some(t) => (Some(&mut t.shared.retypd), Some(&mut t.kernel_solve), Some(&mut t.phases), Some(&mut t.scheme_projection)),
+            None => (None, None, None, None),
         };
         let _type_timer = Timer::new(outer);
         let wanted = |i: usize| wanted.is_some_and(|wanted| wanted.contains(&addresses[i]));
         let mut types = if members.iter().any(|&i| uses[i] != 0 || wanted(i)) {
-            let solved = { let _kernel=Timer::new(kernel); solve::saturate(&region)? };
+            let solved = { let _kernel=Timer::new(kernel); solve::saturate_profiled(&region, phases)? };
             for (&i, (signature, _)) in members.iter().zip(&locals) {
                 if uses[i] != 0 || wanted(i) {
                     let interface = remap_signature(signature, |n| rebase(n, local_offsets[i]));
@@ -519,6 +612,8 @@ fn analyze_impl(
                         out.insert(addresses[i], Scheme {
                             interface: known[&addresses[i]].clone(),
                             constraints: projected,
+                            candidate: false,
+                            guarded: BTreeMap::new(),
                         });
                     }
                 }
@@ -526,7 +621,7 @@ fn analyze_impl(
             solved.types
         } else {
             let _kernel=Timer::new(kernel);
-            solve::solve(&region)?
+            solve::saturate_profiled(&region, phases)?.types
         };
         if base != 0 {
             rebase_sketches(&mut types, base);

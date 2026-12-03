@@ -985,6 +985,7 @@ dependencies = [
  "ir-passes",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

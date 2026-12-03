@@ -1,5 +1,6 @@
-//! May-effects over verified L1. Regions describe addresses touched by observed operations,
-//! not must-effects, object bounds, or alias classes. Type sketches are not used as proofs.
+//! Register and may-memory effects over verified L1. Regions describe addresses
+//! touched by observed operations, not object bounds or alias classes.
+pub(crate) mod registers;
 use crate::{
     Analysis,
     module::components::callee_first,
@@ -81,6 +82,9 @@ impl MemoryRegion {
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
     pub register_inputs: BTreeSet<RegId>,
+    /// Registers overwritten before any entry-value read on all normal returns.
+    /// Empty when no normal return is reachable or a reachable effect is opaque.
+    pub must_write_regs: BTreeSet<RegId>,
     /// Explicit may-writes other than proved entry-value restorations.
     pub register_outputs: BTreeSet<RegId>,
     /// Touched ABI callee-saved registers proved preserved at every normal exit of this function.
@@ -112,6 +116,10 @@ pub struct Effects {
     pub unknown_memory_write: bool,
     /// Opaque register observation in the streamed analysis, including through callees.
     pub(crate) register_observer: bool,
+    /// Proof inputs include recognized frame saves, unlike the public may-input set.
+    pub(crate) raw_register_inputs: BTreeSet<RegId>,
+    /// There is a finite modeled normal-return path (or the proof was budgeted out).
+    pub(crate) can_return: bool,
     /// Additional exact SSA constants from local register/SSA propagation.
     /// Not populated from transitive effects or inferred pointee types.
     pub(crate) exact_values: BTreeMap<ValueId, u64>,
@@ -123,11 +131,16 @@ const MAX_WORK: usize = 2_000_000;
 const PROPAGATED_REGIONS: usize = 128;
 
 impl Effects {
-    /// Retain the transferable may-facts, not the originating SSA sites or the
-    /// transitive closure of call edges (the index stores the graph separately).
+    pub(crate) fn register_transfer_safe(&self) -> bool {
+        !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
+    }
+
+    /// Keep transferable effects, not originating SSA sites or the transitive
+    /// closure of call edges (the index stores the graph separately).
     pub(crate) fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
+            must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees, ..
         } = self;
@@ -142,6 +155,7 @@ impl Effects {
         let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
         Self {
             register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
+            must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             ..Self::default()
@@ -636,6 +650,7 @@ enum Callee<'a> {
 }
 
 struct Call<'a> {
+    block: BlockId,
     callee: Callee<'a>,
     state: State,
 }
@@ -714,8 +729,7 @@ fn local<'a>(
         let block = BlockId(n as u32);
         for (i, inst) in body.insts.iter().enumerate() {
             state.apply(inst, &values);
-            effects.register_observer |= imports.is_some()
-                && MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
+            effects.register_observer |= MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
             let site = Site::Inst(block, i);
             let (access, regions, unknown) = match inst.op {
                 Op::ReadReg(reg, _) => {
@@ -839,7 +853,7 @@ fn local<'a>(
                     state
                         .regs
                         .retain(|reg, _| *reg == abi.stack_pointer || abi.args.contains(reg));
-                    calls.push(Call { callee, state });
+                    calls.push(Call { block, callee, state });
                 } else {
                     effects.unknown_call = true;
                     effects.unknown_memory_read = true;
@@ -890,17 +904,24 @@ fn add_flag(current: &mut bool, incoming: bool) -> bool {
     incoming && !std::mem::replace(current, true)
 }
 
+#[derive(Clone, Copy)]
+struct TransferPolicy {
+    keep_origins: bool,
+    legacy_register_inputs: bool,
+}
+
 fn transfer(
     into: &mut Effects,
     from: &Effects,
     call: &Call<'_>,
     stack: RegId,
     limits: (usize, usize),
-    keep_origins: bool,
+    policy: TransferPolicy,
     budget: &mut Budget,
 ) -> Result<bool, String> {
+    let TransferPolicy { keep_origins, legacy_register_inputs } = policy;
     budget.spend(
-        1 + from.register_inputs.len()
+        1 + (if legacy_register_inputs { from.register_inputs.len() } else { 0 })
             + from.register_outputs.len()
             + from.memory_reads.len()
             + from.memory_writes.len()
@@ -918,11 +939,11 @@ fn transfer(
         into.immutable_reads.len(),
         into.stateful_callees.len(),
     );
-    into.register_inputs.extend(
-        from.register_inputs
-            .iter()
-            .filter(|&r| !call.state.overwritten.contains(r)),
-    );
+    if legacy_register_inputs {
+        into.register_inputs.extend(
+            from.register_inputs.iter().filter(|&r| !call.state.overwritten.contains(r)),
+        );
+    }
     into.register_outputs.extend(&from.register_outputs);
     into.stateful_callees.extend(&from.stateful_callees);
     if keep_origins {
@@ -1008,7 +1029,17 @@ pub fn summarize(
     analysis: &Analysis,
     abi: &Abi<'_>,
 ) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_impl(functions, analysis, abi, None)
+    summarize_with_memory(functions, analysis, abi, MemoryContract::Normal)
+}
+
+/// As [`summarize`], with an explicit fault-register observation contract.
+pub fn summarize_with_memory(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    memory: MemoryContract,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    summarize_impl(functions, analysis, abi, None, &BTreeSet::new(), memory)
 }
 
 pub(crate) fn summarize_region(
@@ -1016,8 +1047,9 @@ pub(crate) fn summarize_region(
     analysis: &Analysis,
     abi: &Abi<'_>,
     imports: &BTreeMap<Address, Effects>,
+    incomplete: &BTreeSet<Address>,
 ) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_impl(functions, analysis, abi, Some(imports))
+    summarize_impl(functions, analysis, abi, Some(imports), incomplete, MemoryContract::Normal)
 }
 
 fn summarize_impl(
@@ -1025,6 +1057,8 @@ fn summarize_impl(
     analysis: &Analysis,
     abi: &Abi<'_>,
     imports: Option<&BTreeMap<Address, Effects>>,
+    incomplete: &BTreeSet<Address>,
+    memory: MemoryContract,
 ) -> Result<BTreeMap<Address, Effects>, String> {
     let keep_origins = imports.is_none();
     if abi.pointer_width.bits() > 64 {
@@ -1039,6 +1073,37 @@ fn summarize_impl(
         let (summary, sites) = local(key, f, analysis, abi, &indices, imports, &mut budget)?;
         effects.push(summary);
         calls.push(sites);
+    }
+    let mut register_graph = registers::Graph::default();
+    for ((&key, f), sites) in functions.iter().zip(&calls) {
+        let mut sites = sites.iter().peekable();
+        register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory,
+            incomplete.contains(&key), |block| {
+                match sites.next_if(|call| call.block == block).map(|call| &call.callee) {
+                    Some(Callee::Resident(i)) => registers::Target::Resident(*i),
+                    Some(Callee::Imported(a)) => registers::Target::Imported(&imports.expect("imported call")[a]),
+                    Some(Callee::Stateful(e)) => registers::Target::Footprint(e),
+                    None => registers::Target::Unknown,
+                }
+            });
+    }
+    let register_facts = register_graph.solve(false);
+    let policy = TransferPolicy { keep_origins, legacy_register_inputs: register_facts.is_none() };
+    if let Some(facts) = register_facts {
+        for (e, facts) in effects.iter_mut().zip(facts) {
+            e.register_inputs = facts.inputs;
+            e.raw_register_inputs = facts.raw_inputs;
+            e.must_write_regs = facts.kills;
+            e.can_return = facts.can_return;
+            e.register_observer |= facts.opaque;
+        }
+    } else {
+        // Keep the original local-write-only may-input propagation, but do
+        // not let any streamed consumer apply a register transfer proof.
+        for e in &mut effects {
+            e.can_return = true;
+            e.register_observer = true;
+        }
     }
     let limits: Vec<_> = effects
         .iter()
@@ -1085,13 +1150,13 @@ fn summarize_impl(
                         let from = imports.and_then(|m| m.get(&addr)).ok_or("missing callee effects")?;
                         changed |= transfer(
                             &mut effects[caller], from, call, abi.stack_pointer,
-                            limits[caller], keep_origins, &mut budget,
+                            limits[caller], policy, &mut budget,
                         )?;
                     }
                     Callee::Stateful(from) => {
                         changed |= transfer(
                             &mut effects[caller], from, call, abi.stack_pointer,
-                            limits[caller], keep_origins, &mut budget,
+                            limits[caller], policy, &mut budget,
                         )?;
                     }
                     Callee::Resident(callee) if caller != callee => {
@@ -1099,7 +1164,7 @@ fn summarize_impl(
                             .expect("distinct resident function indices");
                         changed |= transfer(
                             into, from, call, abi.stack_pointer,
-                            limits[caller], keep_origins, &mut budget,
+                            limits[caller], policy, &mut budget,
                         )?;
                     }
                     Callee::Resident(_) => {
@@ -1116,6 +1181,9 @@ fn summarize_impl(
                 }
             }
         }
+    }
+    for e in &mut effects {
+        if !e.register_transfer_safe() { e.must_write_regs.clear(); }
     }
     Ok(functions.keys().copied().zip(effects).collect())
 }

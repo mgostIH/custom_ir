@@ -409,7 +409,8 @@ fn run(
             FrameContract::AbiPrivateLocals => "abi-private-locals",
             FrameContract::StrictFlatMemory => "strict-flat-memory",
         };
-        let mut contracts = vec!["normal".to_owned(), frame_name.to_owned(), origin.to_owned()];
+        let mut contracts = vec!["normal".to_owned(), frame_name.to_owned(), origin.to_owned(),
+            ir_analysis::index::CALL_FACT_SCOPE.to_owned()];
         if rom.is_some() {
             contracts.push("reachable_mapped_boot_only_no_rom_scan".to_owned());
         }
@@ -422,7 +423,8 @@ fn run(
             ..DriverTiming::default()
         };
         let single = Limits { max_functions: 1, ..limits };
-        let (functions, profile) = whole::build_profiled(&entries, &O32, image.readonly, limits, frame,index.profile_out.is_some(), |root| {
+        let build = index.build_options(frame, &mut contracts)?;
+        let (functions, profile) = whole::build_with_options(&entries, &O32, image.readonly, limits, build, |root| {
             let d = scan.discover(&[root], single, |addr| {
                 let started = load_started.map(|_| Instant::now());
                 let result = decode(addr);

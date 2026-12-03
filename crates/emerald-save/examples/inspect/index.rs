@@ -86,7 +86,8 @@ pub(super) fn build(
         ..limits
     };
     let mut contracts=vec![image.origin.to_owned(),format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional"),
-        "canonical L1; no egglog packs, entry-SP specialization, private-stack promotion or summary substitution; indirect closure only where statically established".into()];
+        "canonical L1; no egglog packs, entry-SP specialization, private-stack promotion or summary substitution; indirect closure only where statically established".into(),
+        ir_analysis::index::CALL_FACT_SCOPE.into()];
     if let Some(p) = project {
         contracts.extend(
             p.manifest
@@ -95,11 +96,12 @@ pub(super) fn build(
                 .map(|c| format!("project declaration: {c}")),
         );
     }
+    let build = options.index.build_options(frame, &mut contracts)?;
     let load_us = start.elapsed().as_micros() as u64;
     let mut decode_time = Duration::ZERO;
     let mut canonical_time = Duration::ZERO;
     let (mut functions, mut profile) =
-        whole::build_profiled(&roots, abi, readonly, limits, frame, options.index.profile_out.is_some(), |root| {
+        whole::build_with_options(&roots, abi, readonly, limits, build, |root| {
             let mut decoder = |at| {
                 let start = Instant::now();
                 let unit = lift(root, at);

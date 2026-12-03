@@ -2,7 +2,13 @@ mod common;
 
 use std::fmt::Write as _;
 
-fn check_audited(source: &str, assertions: &str, namespace: &str, theorems: &[&str]) {
+fn check_audited(
+    source: &str,
+    assertions: &str,
+    namespace: &str,
+    theorems: &[&str],
+    valid_axioms: impl Fn(&str, &[&str]) -> bool,
+) {
     let mut audit = String::from(assertions);
     for theorem in theorems {
         writeln!(audit, "#print axioms {namespace}.{theorem}").expect("write axiom command");
@@ -16,20 +22,26 @@ fn check_audited(source: &str, assertions: &str, namespace: &str, theorems: &[&s
         let dependencies = report
             .strip_prefix(&prefix)
             .unwrap_or_else(|| panic!("expected a report for {theorem}: {report}"));
-        if dependencies != "does not depend on any axioms" {
-            let axioms = dependencies
+        let axioms = if dependencies == "does not depend on any axioms" {
+            Vec::new()
+        } else {
+            dependencies
                 .strip_prefix("depends on axioms: [")
                 .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or_else(|| panic!("unexpected Lean axiom report: {report}"));
-            for axiom in axioms.split(',').map(str::trim) {
-                assert!(
-                    matches!(axiom, "propext" | "Classical.choice" | "Quot.sound"),
-                    "{report}"
-                );
-            }
-        }
+                .unwrap_or_else(|| panic!("unexpected Lean axiom report: {report}"))
+                .split(',')
+                .map(str::trim)
+                .collect()
+        };
+        assert!(valid_axioms(theorem, &axioms), "unexpected axioms: {report}");
     }
     assert_eq!(reports.next(), None, "unexpected Lean output: {stdout}");
+}
+
+fn foundational_axioms(_: &str, axioms: &[&str]) -> bool {
+    axioms
+        .iter()
+        .all(|axiom| matches!(*axiom, "propext" | "Classical.choice" | "Quot.sound"))
 }
 
 /// Opt-in: `cargo test -p ir-lean --test abstract_domain -- --ignored`.
@@ -74,6 +86,7 @@ example : LowZero (10 : BitVec 32) 1 ∧ arm7WordRotate 0x11223344 10 ≠ 0x1122
             "arm7_aligned_word_rotate_identity",
             "arm7_stack_word_rotate_identity",
         ],
+        foundational_axioms,
     );
 }
 
@@ -115,15 +128,18 @@ private theorem dead_at_cut : ¬ graph.Live true 0 := by
     | read edge hr => cases edge; simp [overwrite] at hr
     | later edge hn _ => cases edge; simp [overwrite] at hn
 
-private def samples : List (Observation Nat Nat) :=
-  [⟨.memory, [4], 4⟩, ⟨.event, [], 0⟩, ⟨.call, [2], 2⟩]
+private def samples : List (Observation Nat Nat Nat) :=
+  [⟨.memory, [4], 4, 14⟩, ⟨.event, [], 0, 14⟩, ⟨.call, [2], 2, 16⟩]
+
+private def sampleSteps : List TestStep :=
+  [inputStep .memory false, overwrite, inputStep .call true]
 
 -- Non-vacuous reachable execution: another register drives memory before the
 -- overwrite, then a later call sees the overwritten value, not 99 or 7.
-example : ∃ last, graph.Run 0 seed 3 last samples ∧ last.world = 16 := by
+example : ∃ last, graph.Run 0 seed 3 last sampleSteps samples ∧ last.world = 16 := by
   have original : graph.Run 0 (seed.write true 99) 3
       ((inputStep .call true).run (overwrite.run ((inputStep .memory false).run
-        (seed.write true 99)))) samples := by
+        (seed.write true 99)))) sampleSteps samples := by
     exact .cons Edge.memory trivial (.cons Edge.write trivial (.cons Edge.call trivial .nil))
   obtain ⟨last, run, agree⟩ := dead_write_elimination dead_at_cut original
   exact ⟨last, run, agree.1.symm.trans rfl⟩
@@ -156,11 +172,11 @@ example : (single readWrite).Live true 0 ∧
 -- The guard is used by actual execution: removing this live update loses a
 -- reachable transfer even though the transfer would overwrite the register.
 example :
-    (∃ last obs, (single readWrite).Run 0 (seed.write true 99) 1 last obs) ∧
-      ¬ (∃ last obs, (single readWrite).Run 0 seed 1 last obs) := by
+    (∃ last steps obs, (single readWrite).Run 0 (seed.write true 99) 1 last steps obs) ∧
+      ¬ (∃ last steps obs, (single readWrite).Run 0 seed 1 last steps obs) := by
   constructor
-  · exact ⟨_, _, .cons (step := readWrite) ⟨rfl, rfl, rfl⟩ rfl .nil⟩
-  · rintro ⟨last, obs, run⟩
+  · exact ⟨_, _, _, .cons (step := readWrite) ⟨rfl, rfl, rfl⟩ rfl .nil⟩
+  · rintro ⟨last, steps, obs, run⟩
     cases run with
     | cons edge enabled _ =>
       rw [edge.2.1] at enabled
@@ -173,6 +189,28 @@ example :
             "dead_write_elimination",
             "dead_write_trace_iff",
         ],
+        |_, axioms| axioms == ["propext", "Quot.sound"],
+    );
+}
+
+/// Opt-in: `cargo test -p ir-lean --test abstract_domain -- --ignored`.
+#[test]
+#[ignore = "requires Lean 4"]
+fn lean_proves_call_summary_transfers() {
+    check_audited(
+        include_str!("../src/register_transfers.lean"),
+        include_str!("register_transfers.lean"),
+        "IRRegisters",
+        &[
+            "must_overwrite_liveness_transfer",
+            "CFG.GuardedPruning.replay",
+            "constant_argument_specialization",
+        ],
+        |theorem, axioms| match theorem {
+            "must_overwrite_liveness_transfer" => axioms == ["propext", "Quot.sound"],
+            "CFG.GuardedPruning.replay" | "constant_argument_specialization" => axioms.is_empty(),
+            _ => false,
+        },
     );
 }
 
@@ -215,5 +253,6 @@ fn lean_proves_abstract_domain_soundness() {
         "\n",
         "IRAbstract",
         THEOREMS,
+        foundational_axioms,
     );
 }

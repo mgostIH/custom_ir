@@ -33,6 +33,9 @@ impl fmt::Display for Pc {
     }
 }
 
+/// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
+pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only";
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
@@ -79,6 +82,10 @@ pub struct FunctionSummary {
     pub outputs: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preserved: Vec<u16>,
+    /// Registers proved overwritten before any read at every canonical normal
+    /// return, under the index's normal-memory contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub must_write_regs: Vec<u16>,
     #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
     pub input_types: BTreeMap<u16, String>,
     #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]

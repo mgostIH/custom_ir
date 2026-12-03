@@ -25,7 +25,7 @@ use std::{fmt, io::{self, Write}};
 
 /// Write the evidence and every instruction and terminator of the analyzed L1.
 pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
-    let effects = effects::summarize(input.functions, input.analysis, input.abi)
+    let effects = effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
         .map_err(io::Error::other)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);

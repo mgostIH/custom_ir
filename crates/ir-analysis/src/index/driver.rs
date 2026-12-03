@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches HEX | --global-struct HEX | --callers NAME_OR_HEX | --callees NAME_OR_HEX | --top-globals N | --stats";
+pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches HEX | --global-struct HEX | --callers NAME_OR_HEX | --callees NAME_OR_HEX | --top-globals N | --stats";
 
 /// Persist entry names as project assertions even when an ELF name is also present.
 pub fn annotations(project: Option<&Project>) -> Annotations {
@@ -45,6 +45,7 @@ pub struct IndexOptions {
     pub profile_out: Option<PathBuf>,
     pub query_index: Option<PathBuf>,
     pub max_functions_explicit: bool,
+    private_stack_values: bool,
     queries: Vec<(String, Option<String>)>,
 }
 
@@ -58,6 +59,19 @@ pub struct DriverTiming {
 }
 
 impl IndexOptions {
+    pub fn build_options(&self, frame: crate::frame::FrameContract, contracts: &mut Vec<String>) -> Result<crate::whole::BuildOptions, String> {
+        if self.private_stack_values {
+            if frame != crate::frame::FrameContract::AbiPrivateLocals {
+                return Err("--index-private-stack-values requires ABI-private frame isolation".into());
+            }
+            contracts.push(crate::whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
+        }
+        Ok(crate::whole::BuildOptions {
+            frame_contract: frame, sample_memory: self.profile_out.is_some(), private_stack_values: self.private_stack_values,
+            ..Default::default()
+        })
+    }
+
     /// Leave architecture-specific arguments intact, including non-UTF8 ROM paths.
     pub fn peel_os(
         args: impl IntoIterator<Item = OsString>,
@@ -82,6 +96,11 @@ impl IndexOptions {
                 "--index-all" => {
                     if std::mem::replace(&mut build, true) {
                         return Err("repeated --index-all".into());
+                    }
+                }
+                "--index-private-stack-values" => {
+                    if std::mem::replace(&mut result.private_stack_values, true) {
+                        return Err("repeated --index-private-stack-values".into());
                     }
                 }
                 "--project" | "--index-out" | "--profile-out" | "--query-index" => {
@@ -111,6 +130,9 @@ impl IndexOptions {
         }
         if build != result.index_out.is_some() {
             return Err("--index-all and --index-out FILE must be specified together".into());
+        }
+        if !build && result.private_stack_values {
+            return Err("--index-private-stack-values requires --index-all".into());
         }
         if !build && result.profile_out.is_some() {
             return Err("--profile-out requires --index-all".into());

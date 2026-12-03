@@ -172,7 +172,7 @@ pub fn write_row(out: &mut impl Write, row: &Value) -> io::Result<()> {
 /// Present the supplied L1 and analysis results without running discovery, saturation
 /// or a solver. Only individual records are materialized for serialization.
 pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
-    let effects = effects::summarize(input.functions, input.analysis, input.abi)
+    let effects = effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
         .map_err(io::Error::other)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     write_header(out, input)?;

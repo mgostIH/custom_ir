@@ -1,0 +1,349 @@
+//! Run-local canonical artifacts. Only encoded bodies survive cataloging; a
+//! region still materializes its IR and value environments just once.
+
+use ir_core::{
+    ast::{BlockId, ContextId, Function},
+    provenance::{Address, Bundle, Provenance, Site, SourceInst},
+    text,
+};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs::File,
+    hash::{DefaultHasher, Hasher},
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
+
+// Independently cap the scratch space and decoder input for one artifact.
+const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Encoded byte budgets for one sweep. An artifact that does not fit is
+/// rediscovered through the exact canonical callback when needed.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheLimits {
+    pub memory_bytes: usize,
+    pub spool_bytes: usize,
+}
+
+impl CacheLimits {
+    pub const DISABLED: Self = Self { memory_bytes: 0, spool_bytes: 0 };
+}
+
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self { memory_bytes: 8 * 1024 * 1024, spool_bytes: 1024 * 1024 * 1024 }
+    }
+}
+
+#[derive(Default, Serialize)]
+pub struct CacheProfile {
+    pub memory_hits: usize,
+    pub spool_hits: usize,
+    /// Callbacks invoked after cataloging, including failed reloads.
+    pub reloads: usize,
+    /// Successfully stored encoded bytes; disk usage is bounded even when a write fails.
+    pub memory_bytes: usize,
+    pub spool_bytes: usize,
+    pub capacity_rejections: usize,
+    pub codec_rejections: usize,
+    pub io_errors: usize,
+}
+
+pub(super) enum Stored {
+    Memory(Box<[u8]>),
+    Spool { offset: u64, len: usize, checksum: u64 },
+}
+
+pub(super) struct Cache {
+    limits: CacheLimits,
+    spool: Option<File>,
+    spool_writable: bool,
+    scratch: Vec<u8>,
+    pub profile: CacheProfile,
+}
+
+impl Cache {
+    pub fn finish(self) -> CacheProfile {
+        self.profile
+    }
+
+    pub fn new(limits: CacheLimits) -> Self {
+        Self { limits, spool: None, spool_writable: true, scratch: Vec::new(), profile: CacheProfile::default() }
+    }
+
+    pub fn store(&mut self, f: &Function, source: Option<&Provenance>) -> Option<Stored> {
+        if self.limits.memory_bytes == 0 && self.limits.spool_bytes == 0 {
+            return None;
+        }
+        let memory_left = self.limits.memory_bytes - self.profile.memory_bytes;
+        let spool_left = if self.spool_writable { self.limits.spool_bytes - self.profile.spool_bytes } else { 0 };
+        let limit = MAX_ARTIFACT_BYTES.min(memory_left.max(spool_left));
+        self.scratch.clear();
+        if let Err(err) = encode(&mut self.scratch, limit, f, source) {
+            if matches!(err.kind(), io::ErrorKind::FileTooLarge | io::ErrorKind::OutOfMemory) {
+                self.profile.capacity_rejections += 1;
+            } else {
+                self.profile.codec_rejections += 1;
+            }
+            return None;
+        }
+        let len = self.scratch.len();
+        if len <= memory_left {
+            self.profile.memory_bytes += len;
+            return Some(Stored::Memory(std::mem::take(&mut self.scratch).into_boxed_slice()));
+        }
+        // All writes precede reads. A partial write can leave a tail, but it
+        // cannot overwrite earlier records or exceed the spool budget.
+        match self.append() {
+            Ok(record) => {
+                self.profile.spool_bytes += len;
+                Some(record)
+            }
+            Err(_) => {
+                self.profile.io_errors += 1;
+                self.spool_writable = false;
+                None
+            }
+        }
+    }
+
+    fn append(&mut self) -> io::Result<Stored> {
+        let offset = u64::try_from(self.profile.spool_bytes).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        if self.spool.is_none() {
+            self.spool = Some(tempfile::tempfile()?);
+        }
+        let file = self.spool.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        file.write_all(&self.scratch)?;
+        Ok(Stored::Spool { offset, len: self.scratch.len(), checksum: checksum(&self.scratch) })
+    }
+
+    pub fn take(&mut self, stored: Stored) -> Option<(Function, Option<Provenance>)> {
+        let artifact = match stored {
+            Stored::Memory(bytes) => {
+                let artifact = decode(&bytes);
+                self.profile.memory_hits += usize::from(artifact.is_some());
+                artifact
+            }
+            Stored::Spool { offset, len, checksum: expected } => {
+                if self.read(offset, len).is_err() || checksum(&self.scratch) != expected {
+                    self.profile.io_errors += 1;
+                    return None;
+                }
+                let artifact = decode(&self.scratch);
+                self.profile.spool_hits += usize::from(artifact.is_some());
+                artifact
+            }
+        };
+        self.profile.codec_rejections += usize::from(artifact.is_none());
+        artifact
+    }
+
+    fn read(&mut self, offset: u64, len: usize) -> io::Result<()> {
+        let file = self.spool.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        if len > self.scratch.capacity() {
+            self.scratch.try_reserve_exact(len - self.scratch.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        self.scratch.resize(len, 0);
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut self.scratch)
+    }
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+struct Capped<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl Write for Capped<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let needed = self.bytes.len() + bytes.len();
+        if needed > self.bytes.capacity() {
+            let capacity = self.bytes.capacity().saturating_mul(2).max(needed).min(self.limit);
+            self.bytes.try_reserve_exact(capacity - self.bytes.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn count(len: usize) -> io::Result<u32> {
+    u32::try_from(len).ok().filter(|&n| n != u32::MAX).ok_or(io::ErrorKind::FileTooLarge.into())
+}
+
+// The function is mnemonic text with explicit SSA IDs. The source stream is
+// length-prefixed binary; a bundle ID introduces its contents only at first use.
+fn encode(bytes: &mut Vec<u8>, limit: usize, f: &Function, source: Option<&Provenance>) -> io::Result<()> {
+    let mut out = Capped { bytes, limit };
+    out.write_all(&[0; 4])?;
+    write!(out, "{f}")?;
+    let text_end = out.bytes.len();
+    out.bytes[..4].copy_from_slice(&count(text_end - 4)?.to_le_bytes());
+    if let Some(source) = source {
+        out.write_all(&count(source.len())?.to_le_bytes())?;
+        if source.len() > (limit - out.bytes.len()) / 9 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut bundles = HashMap::new();
+        for (&site, bundle) in source {
+            let (block, inst) = match site {
+                Site::Term(block) => (block, None),
+                Site::Inst(block, idx) => (block, Some(idx)),
+            };
+            out.write_all(&block.0.to_le_bytes())?;
+            out.write_all(&[u8::from(inst.is_some())])?;
+            if let Some(idx) = inst {
+                out.write_all(&u64::try_from(idx).map_err(|_| io::ErrorKind::FileTooLarge)?.to_le_bytes())?;
+            }
+            let id = count(bundles.len())?;
+            let assigned = *bundles.entry(Arc::as_ptr(bundle)).or_insert(id);
+            out.write_all(&assigned.to_le_bytes())?;
+            if assigned == id {
+                out.write_all(&count(bundle.len())?.to_le_bytes())?;
+                for inst in bundle.as_ref() {
+                    out.write_all(&inst.address.context.0.to_le_bytes())?;
+                    out.write_all(&inst.address.pc.to_le_bytes())?;
+                    out.write_all(&count(inst.bytes.len())?.to_le_bytes())?;
+                    out.write_all(&inst.bytes)?;
+                }
+            }
+        }
+    } else {
+        out.write_all(&u32::MAX.to_le_bytes())?;
+    }
+    // Never turn a display-only or lossy representation into analysis input.
+    let encoded = str::from_utf8(&out.bytes[4..text_end]).map_err(|_| io::ErrorKind::InvalidData)?;
+    if !text::parse(encoded).is_ok_and(|decoded| decoded == *f) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn take_bytes<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (bytes, tail) = input.split_at_checked(n)?;
+    *input = tail;
+    Some(bytes)
+}
+
+fn take_array<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, tail) = input.split_first_chunk()?;
+    *input = tail;
+    Some(*bytes)
+}
+
+fn take_u32(input: &mut &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(take_array(input)?))
+}
+
+fn take_u64(input: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(take_array(input)?))
+}
+
+fn take_bundle(input: &mut &[u8]) -> Option<Bundle> {
+    let len = take_u32(input)? as usize;
+    if len > input.len() / 16 {
+        return None;
+    }
+    let mut bundle = Vec::with_capacity(len);
+    for _ in 0..len {
+        let context = ContextId(take_u32(input)?);
+        let pc = take_u64(input)?;
+        let size = take_u32(input)? as usize;
+        bundle.push(SourceInst { address: Address { context, pc }, bytes: take_bytes(input, size)?.into() });
+    }
+    Some(bundle.into())
+}
+
+fn decode(mut input: &[u8]) -> Option<(Function, Option<Provenance>)> {
+    let len = take_u32(&mut input)? as usize;
+    let text = str::from_utf8(take_bytes(&mut input, len)?).ok()?;
+    let sites = take_u32(&mut input)?;
+    let source = if sites == u32::MAX {
+        None
+    } else {
+        if sites as usize > input.len() / 9 {
+            return None;
+        }
+        let mut source = Provenance::new();
+        let mut bundles = Vec::<Bundle>::new();
+        for _ in 0..sites {
+            let block = BlockId(take_u32(&mut input)?);
+            let site = match take_array(&mut input)? {
+                [0] => Site::Term(block),
+                [1] => Site::Inst(block, take_u64(&mut input)?.try_into().ok()?),
+                _ => return None,
+            };
+            let id = take_u32(&mut input)? as usize;
+            if id == bundles.len() {
+                bundles.push(take_bundle(&mut input)?);
+            }
+            if source.insert(site, Arc::clone(bundles.get(id)?)).is_some() {
+                return None;
+            }
+        }
+        Some(source)
+    };
+    if !input.is_empty() {
+        return None;
+    }
+    Some((text::parse(text).ok()?, source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spooled_artifact_preserves_quoted_names_numeric_ids_and_shared_bundles() -> Result<(), String> {
+        let f = text::parse(r#"fn @"odd \" ƒ"(%80: bv32) -> bv32 {
+            entry:
+                %4294967295: bv32 = add %80, 1:bv32
+                ret %4294967295
+        }"#)?;
+        let inst = Site::Inst(BlockId(0), 0);
+        let term = Site::Term(BlockId(0));
+        let bundle: Bundle = vec![
+            SourceInst { address: Address { context: ContextId(3), pc: 0xffff_0000_0000_1234 }, bytes: [0, 0xff].into() },
+            SourceInst { address: Address { context: ContextId(1), pc: 0x4321 }, bytes: [4, 3, 2, 1].into() },
+        ].into();
+        let source = Provenance::from([(inst, Arc::clone(&bundle)), (term, bundle)]);
+        let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
+        let stored = cache.store(&f, Some(&source)).ok_or("expected spool record")?;
+        let (body, restored) = cache.take(stored).ok_or("expected cached artifact")?;
+        let restored = restored.ok_or("expected source map")?;
+        assert_eq!(body, f);
+        assert_eq!(restored, source);
+        assert!(Arc::ptr_eq(&restored[&inst], &restored[&term]));
+        assert_eq!(cache.profile.spool_hits, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn full_or_unreadable_spool_is_not_an_analysis_artifact() -> Result<(), String> {
+        let f = text::parse("fn @empty() -> () { entry: ret }")?;
+        let mut bytes = Vec::new();
+        encode(&mut bytes, MAX_ARTIFACT_BYTES, &f, None).map_err(|e| e.to_string())?;
+        let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: bytes.len() });
+        let stored = cache.store(&f, None).ok_or("expected spool record")?;
+        assert!(cache.store(&f, None).is_none());
+        assert_eq!(cache.profile.capacity_rejections, 1);
+        cache.spool.as_ref().ok_or("missing spool")?.set_len(0).map_err(|e| e.to_string())?;
+        assert!(cache.take(stored).is_none());
+        assert_eq!(cache.profile.io_errors, 1);
+        assert_eq!(cache.profile.spool_hits, 0);
+        Ok(())
+    }
+}

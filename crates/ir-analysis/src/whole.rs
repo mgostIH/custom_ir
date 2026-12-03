@@ -1,4 +1,5 @@
 //! Image-wide analysis: retain the call catalog, but only one SCC's bodies and solver state.
+mod cache;
 mod record;
 
 use crate::{
@@ -9,6 +10,7 @@ use crate::{
     index::{CallEdge, FunctionSummary, Pc},
     module::{self, AnalysisTimes, Scheme, components::callee_first},
     project::{TargetKind, TargetOrigin},
+    specialization,
 };
 use arch_common::Abi;
 use ir_core::{ast::{BlockId, Function, Term}, provenance::{Address, Provenance, Site}};
@@ -24,6 +26,7 @@ const MAX_REGION_NODES: usize = 100_000;
 const MAX_REGION_ITEMS: usize = 200_000;
 
 mod memory;
+pub use cache::{CacheLimits, CacheProfile};
 pub use memory::HighWater;
 
 #[derive(Default, Serialize)]
@@ -34,8 +37,25 @@ pub struct RunProfile {
     pub aggregation_us: u64,
     /// Subsets of `retypd_us`: do not add them to stage totals.
     pub kernel_solve_us: u64,
+    pub rule_setup_us: u64,
+    pub variance_closure_us: u64,
+    pub affine_projection_us: u64,
+    pub sketch_record_us: u64,
+    pub scalar_evidence_us: u64,
     pub scheme_projection_us: u64,
+    pub specialization_built: usize,
+    pub specialization_used: usize,
+    pub specialization_fallback: usize,
+    /// Region nodes presented to guarded solves, including failed solves.
+    pub specialization_solver_nodes: usize,
+    pub specialization_peak_held_nodes: usize,
+    /// Guarded-solve portion of `kernel_solve_us`.
+    pub specialization_kernel_us: u64,
+    /// Bounded sample of successful selections at unconditioned caller sites.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub specialization_witnesses: Vec<SpecializationWitness>,
     pub requested_roots: usize,
+    pub canonical_cache: CacheProfile,
     pub shared_components: Vec<ComponentProfile>,
     pub rss_sampling_us: u64,
     pub high_water: Vec<HighWater>,
@@ -44,6 +64,16 @@ pub struct RunProfile {
     pub failed_functions: usize,
     pub largest_nodes: usize,
     pub largest_scc: usize,
+}
+
+#[derive(Serialize)]
+pub struct SpecializationWitness {
+    pub caller: Pc,
+    pub callee: Pc,
+    pub source: Pc,
+    pub arg: u16,
+    pub width: u16,
+    pub value: u64,
 }
 
 /// Singleton SCC solve/aggregation belongs to its one function. Work genuinely
@@ -157,7 +187,9 @@ struct LocatedEdge {
 struct CatalogEntry {
     wire: FunctionSummary,
     size: Footprint,
+    canonical: Option<cache::Stored>,
     direct: Vec<(BlockId, Address)>,
+    guarded: specialization::Catalog,
     edges: Vec<LocatedEdge>,
     diagnostics: Vec<Diagnostic>,
     times: Times,
@@ -170,7 +202,9 @@ impl CatalogEntry {
         Self {
             wire: FunctionSummary { entry: entry.into(), name, unknown_callers: true, ..Default::default() },
             size: Footprint::default(),
+            canonical: None,
             direct: Vec::new(),
+            guarded: specialization::Catalog::default(),
             edges: Vec::new(),
             diagnostics: Vec::new(),
             times: Times::default(),
@@ -187,7 +221,7 @@ impl CatalogEntry {
         self.wire.effects.unknown_write = true;
     }
 
-    fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize) {
+    fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, guarded: specialization::RegisterContext<'_, '_>) {
         self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
         let Some(f) = found.functions.get(&entry) else {
             self.failed("no canonical function body".into());
@@ -199,6 +233,11 @@ impl CatalogEntry {
         if f.blocks.len() > limit {
             self.failed("canonical function exceeds block limit".into());
             // Keep the already discovered call witnesses, but never publish liveness or types.
+        }
+        if self.wire.failure.is_none() {
+            let start = Instant::now();
+            self.guarded = specialization::Catalog::inspect(f, guarded);
+            self.times.abstract_analysis += start.elapsed();
         }
         self.direct.extend(direct_calls(f));
         self.wire.local_unresolved |= f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none());
@@ -263,6 +302,8 @@ fn collect_catalog(
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     peaks: &mut memory::Tracker,
+    cache: &mut cache::Cache,
+    guarded: crate::specialization::RegisterContext<'_, '_>,
 ) -> BTreeMap<Address, CatalogEntry> {
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
@@ -272,10 +313,15 @@ fn collect_catalog(
         let mut item = CatalogEntry::new(entry, name);
         let start = Instant::now();
         match load(entry) {
-            Ok(found) => item.catalog(entry, &found, limits.max_blocks_per_function),
+            Ok(found) => {
+                item.catalog(entry, &found, limits.max_blocks_per_function, guarded);
+                if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+                    item.canonical = cache.store(f, found.provenance.get(&entry));
+                }
+            }
             Err(err) => item.failed(format!("discovery: {err}")),
         }
-        item.times.lift += start.elapsed();
+        item.times.lift += start.elapsed().saturating_sub(item.times.abstract_analysis);
         peaks.sample("catalog",Some(entry),1);
         // Hints and witnessed external entries can add independent roots. They
         // never contribute a call graph edge or strengthen a caller's semantics.
@@ -324,6 +370,7 @@ fn reload(
     catalog: &mut [CatalogEntry],
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     peaks: &mut memory::Tracker,
+    cache: &mut cache::Cache,
 ) -> Result<Resident, String> {
     let size = members.iter().fold(0usize, |n, &i| n.saturating_add(catalog[i].size.items));
     if size > MAX_REGION_ITEMS {
@@ -334,24 +381,39 @@ fn reload(
     for &i in members {
         let entry = addresses[i];
         let start = Instant::now();
-        let found = load(entry);
-        catalog[i].times.lift += start.elapsed();
-        peaks.sample("reload",Some(entry),members.len());
-        let mut found = found.map_err(|e| format!("reloading {}: {e}", address(entry)))?;
-        let Some(f) = found.functions.remove(&entry) else {
-            catalog[i].wire.diagnostics.extend(found.diagnostics.into_iter()
-                .filter(|d| d.function == entry).map(diagnostic_message));
-            return Err(format!("missing reloaded body at {}", address(entry)));
+        let cached = catalog[i].canonical.take().and_then(|record| cache.take(record));
+        let (phase, artifact) = if let Some(artifact) = cached {
+            ("cache_read", Ok(artifact))
+        } else {
+            cache.profile.reloads += 1;
+            ("reload", reload_uncached(entry, &mut catalog[i], load))
         };
-        if Footprint::of(&f) != catalog[i].size || !direct_calls(&f).eq(catalog[i].direct.iter().copied()) {
-            return Err(format!("canonical discovery changed at {} between passes", address(entry)));
-        }
+        catalog[i].times.lift += start.elapsed();
+        peaks.sample(phase, Some(entry), members.len());
+        let (f, source) = artifact?;
         fs.insert(entry, f);
-        if let Some(source) = found.provenance.remove(&entry) {
+        if let Some(source) = source {
             sources.insert(entry, source);
         }
     }
     Ok((fs, sources))
+}
+
+fn reload_uncached(
+    entry: Address,
+    item: &mut CatalogEntry,
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Function, Option<Provenance>), String> {
+    let mut found = load(entry).map_err(|e| format!("reloading {}: {e}", address(entry)))?;
+    let Some(f) = found.functions.remove(&entry) else {
+        item.wire.diagnostics.extend(found.diagnostics.into_iter()
+            .filter(|d| d.function == entry).map(diagnostic_message));
+        return Err(format!("missing reloaded body at {}", address(entry)));
+    };
+    if Footprint::of(&f) != item.size || !direct_calls(&f).eq(item.direct.iter().copied()) {
+        return Err(format!("canonical discovery changed at {} between passes", address(entry)));
+    }
+    Ok((f, found.provenance.remove(&entry)))
 }
 
 fn finalize(
@@ -441,14 +503,52 @@ pub fn build_with_contract(
 /// index result is independent of host support for profiling or sample values.
 pub fn build_profiled(
     entries: &BTreeMap<Address, String>,
-    abi: &Abi<'_>, readonly: &[(u64,&[u8])], limits:Limits, frame_contract:FrameContract,
-    sample_memory:bool, mut load: impl FnMut(Address)->Result<Discovery,String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    frame_contract: FrameContract,
+    sample_memory: bool,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    build_with_options(entries, abi, readonly, limits, BuildOptions {
+        frame_contract, sample_memory, ..BuildOptions::default()
+    }, load)
+}
+
+pub const PRIVATE_STACK_VALUE_CONTRACT: &str =
+    "guarded ABI schemes assume ABI entry stack alignment and value-preserving plain RAM for proven private frame spills";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildOptions {
+    pub frame_contract: FrameContract,
+    /// Permit guarded L2 proofs through proven ABI-private, naturally aligned
+    /// plain RAM spills. Canonical code and generic effects are not rewritten.
+    pub private_stack_values: bool,
+    pub sample_memory: bool,
+    pub cache: CacheLimits,
+}
+
+/// Analyze immutable canonical inputs. An admitted body may be served from
+/// the cache or rediscovered; the callback must provide the same view either way.
+pub fn build_with_options(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions,
+    mut load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, cache: cache_limits } = options;
+    if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
+        return Err("guarded private stack values require the ABI-private frame contract".into());
+    }
+    let mut cache = cache::Cache::new(cache_limits);
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
-    let catalog = collect_catalog(entries, limits, &mut load,&mut peaks);
+    let guarded = crate::specialization::RegisterContext { abi, image };
+    let catalog = collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -475,9 +575,18 @@ pub fn build_profiled(
             }
         }
     }
+    let demands = specialization::plan(
+        catalog.iter_mut().map(|item| {
+            let guarded = std::mem::take(&mut item.guarded);
+            item.wire.failure.is_none().then_some(guarded)
+        }),
+        &indices, &components, &component, abi,
+    );
     let mut shared = Times { aggregation: start.elapsed(), ..Default::default() };
     let mut profile = RunProfile { requested_roots:entries.len(),..RunProfile::default() };
     let mut schemes = BTreeMap::<Address, Scheme>::new();
+    let mut specialization = specialization::Counts::default();
+    let mut held_guarded_nodes = 0;
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     for item in catalog.iter().filter(|item| item.wire.failure.is_some()) {
@@ -497,16 +606,22 @@ pub fn build_profiled(
         let mut analysis_times = AnalysisTimes::default();
         let mut joint=Times::default();
         let mut region_nodes=None;
-        let result = (|| {
-            let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load,&mut peaks)?;
+        let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
+        let result: Result<(), String> = (|| {
+            let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache)?;
             let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
-                module::Region { imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times, frame_contract });
+                module::Region {
+                    imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times,
+                    frame_contract, guard: None, counts: &mut specialization,
+                });
             peaks.sample("type_region",Some(addresses[members[0]]),members.len());
-            let analysis=analysis?;
+            let mut analysis=analysis?;
             profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
             region_nodes=Some(analysis.constraints.count);
             let start = Instant::now();
-            let records = effects::summarize_region(&fs, &analysis, abi, &imports).and_then(|mut effects| {
+            let incomplete = members.iter().filter(|&&i| catalog[i].wire.local_unresolved)
+                .map(|&i| addresses[i]).collect();
+            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &incomplete).and_then(|mut effects| {
                 let mut records = record::summarize(&fs, &sources, &analysis, abi, &effects)?;
                 // Check the region before publishing any results or summaries.
                 if !fs.keys().eq(records.keys()) {
@@ -516,11 +631,7 @@ pub fn build_profiled(
                     let a = addresses[i];
                     let start = Instant::now();
                     let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
-                        |target| {
-                            let e = effects.get(&target).or_else(|| imports.get(&target))?;
-                            (!e.unknown_call && !e.unresolved_indirect && !e.trap && !e.register_observer)
-                                .then_some(&e.register_inputs)
-                        });
+                        |target| effects.get(&target).or_else(|| imports.get(&target)));
                     let item = &mut catalog[i];
                     for &(block, callee) in &item.direct {
                         let uses = caller_use.entry(callee).or_default();
@@ -552,12 +663,34 @@ pub fn build_profiled(
             });
             joint.aggregation += start.elapsed().saturating_sub(
                 members.iter().map(|&i| catalog[i].times.aggregation).sum::<Duration>());
-            records
+            records?;
+            let frames = std::mem::take(&mut analysis.frames);
+            drop(analysis);
+            // Prospective variants share the same resident budget as the
+            // variants already attached to imported generic schemes.
+            let empty_sources = Provenance::new();
+            for &i in &members {
+                let addr = addresses[i];
+                if let Some(export) = exports.get_mut(&addr) {
+                    specialization::build(specialization::Build {
+                        addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
+                        context: guarded, frame: &frames[&addr], private_stack_values,
+                        demand: &demands[i], imports: &schemes,
+                    }, export, &mut analysis_times, &mut specialization, &mut held_guarded_nodes);
+                }
+            }
+            Ok(())
         })();
         peaks.sample("record_region",Some(addresses[members[0]]),members.len());
         joint.abstract_analysis = analysis_times.shared.abstract_analysis;
         joint.retypd = analysis_times.shared.retypd;
         profile.kernel_solve_us+=us(analysis_times.kernel_solve);
+        let phases = &analysis_times.phases;
+        profile.rule_setup_us += us(phases.rule_setup);
+        profile.variance_closure_us += us(phases.variance_closure);
+        profile.affine_projection_us += us(phases.affine_projection);
+        profile.sketch_record_us += us(phases.sketch_record);
+        profile.scalar_evidence_us += us(phases.scalar_evidence);
         profile.scheme_projection_us+=us(analysis_times.scheme_projection);
         for &i in &members {
             catalog[i].scc_members=members.len();
@@ -581,27 +714,47 @@ pub fn build_profiled(
         }
         match result {
             Ok(()) => schemes.append(&mut exports),
-            Err(error) => for &i in &members {
-                let item = &mut catalog[i];
-                item.failed(format!("SCC analysis: {error}"));
-                for &(_, target) in &item.direct {
-                    caller_use.entry(target).or_default().incomplete = true;
+            Err(error) => {
+                (specialization.used, specialization.fallback, _) = selection_counts;
+                specialization.witnesses.truncate(selection_counts.2);
+                for &i in &members {
+                    let item = &mut catalog[i];
+                    item.failed(format!("SCC analysis: {error}"));
+                    for &(_, target) in &item.direct {
+                        caller_use.entry(target).or_default().incomplete = true;
+                    }
                 }
-            },
+            }
         }
         for i in members {
+            // Failed or oversized SCCs may leave artifacts that were never materialized.
+            catalog[i].canonical = None;
             for &j in &edges[i] {
                 if component[j] != id {
                     needed[j] -= 1;
                     if needed[j] == 0 {
-                        schemes.remove(&addresses[j]);
+                        if let Some(scheme) = schemes.remove(&addresses[j]) {
+                            held_guarded_nodes -= scheme.held_nodes();
+                        }
                         imports.remove(&addresses[j]);
                     }
                 }
             }
         }
     }
+    debug_assert_eq!(held_guarded_nodes, 0);
+    profile.specialization_built = specialization.built;
+    profile.specialization_used = specialization.used;
+    profile.specialization_fallback = specialization.fallback;
+    profile.specialization_solver_nodes = specialization.solver_nodes;
+    profile.specialization_peak_held_nodes = specialization.peak_held_nodes;
+    profile.specialization_kernel_us = us(specialization.kernel_solve);
+    profile.specialization_witnesses = specialization.witnesses.into_iter().map(|w| SpecializationWitness {
+        caller: w.caller.into(), callee: w.callee.into(), source: w.source.into(),
+        arg: w.key.0.0, width: w.key.1.bits(), value: w.key.2,
+    }).collect();
     profile.rss_sampling_us=us(peaks.overhead);
     profile.high_water=peaks.samples;
+    profile.canonical_cache = cache.finish();
     Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
 }

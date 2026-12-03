@@ -5,7 +5,7 @@ use ir_analysis::{
     index::{FunctionSummary, Header, Index, Pc},
     whole,
 };
-use ir_core::{provenance::Address, text::parse};
+use ir_core::{ast::BlockId, provenance::{Address, Site, SourceInst}, text::parse};
 use std::collections::BTreeMap;
 
 fn at(pc: u64) -> Address {
@@ -81,12 +81,9 @@ fn summary(index: &[FunctionSummary], pc: u64) -> &FunctionSummary {
 #[test]
 fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), String> {
     let entries = BTreeMap::from([named(MAIN, "caller")]);
-    let mut lifted = Vec::new();
     let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
-        lifted.push(entry);
         root(entry, &[(MAIN, CALLER), (CALLEE, BODY)])
     })?;
-    assert_eq!(lifted, [at(MAIN), at(CALLEE), at(CALLEE), at(MAIN)]);
     assert_eq!((profile.analyzed_functions, profile.failed_functions, profile.largest_scc), (2, 0, 1));
     assert!(profile.largest_nodes > 0);
     assert_eq!(profile.requested_roots, 1);
@@ -105,6 +102,7 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     assert_eq!(edge.target, callee.entry);
     assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
     assert_eq!(callee.outputs, [0, 1]);
+    assert_eq!(callee.must_write_regs, [1]);
     assert_eq!(callee.caller_dead, [1]);
     assert!(callee.unknown_callers); // an open image isn't proof about all callers
 
@@ -129,10 +127,34 @@ fn a_later_unknown_call_can_observe_either_abi_result() -> Result<(), String> {
 }
 
 #[test]
+fn streamed_normal_return_kill_hides_the_earlier_call_result_and_survives_reload() -> Result<(), String> {
+    let caller = "fn @caller() -> () {
+        entry: call 0:bv32, 8192:bv32, next
+        next: call 0:bv32, 12288:bv32, done
+        done: write_reg[0, bv32] 0:bv32
+            ret
+    }";
+    let killer = "fn @killer() -> () { entry: write_reg[1, bv32] 1:bv32\nret }";
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, BODY), (OTHER, killer)]))?;
+    let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
+        view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let restored = Index::read(bytes.as_slice())?;
+    let caller = summary(&restored.functions, MAIN);
+    assert_eq!(summary(&restored.functions, OTHER).must_write_regs, [1]);
+    assert_eq!(caller.calls.iter().find(|e| e.target == at(CALLEE).into()).and_then(|e| e.reads.as_deref()), Some([].as_slice()));
+    assert_eq!(summary(&restored.functions, CALLEE).caller_dead, [0, 1]);
+    Ok(())
+}
+
+#[test]
 fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Result<(), String> {
     let entries = BTreeMap::from([named(MAIN, "caller"), named(OTHER, "independent")]);
     let mut callee_loads = 0;
-    let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+    let options = whole::BuildOptions { cache: whole::CacheLimits::DISABLED, ..Default::default() };
+    let (index, profile) = whole::build_with_options(&entries, &AAPCS, &[], Limits::default(), options, |entry| {
         if entry == at(CALLEE) {
             callee_loads += 1;
             if callee_loads == 2 {
@@ -141,6 +163,8 @@ fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Res
         }
         root(entry, &[(MAIN, CALLER), (CALLEE, BODY), (OTHER, "fn @independent() -> () { entry: ret }")])
     })?;
+    assert_eq!(callee_loads, 2);
+    assert_eq!(profile.canonical_cache.reloads, 3);
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 1));
     assert!(summary(&index, CALLEE).failure.as_deref().is_some_and(|s| s.contains("lift unavailable")));
     assert!(summary(&index, OTHER).failure.is_none());
@@ -254,5 +278,86 @@ fn mutual_recursion_uses_one_resident_region() -> Result<(), String> {
     assert!(profile.functions.iter().all(|f| f.scc_members == 2 && f.materialized_nodes == Some(profile.largest_nodes)));
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
     assert!(index.iter().all(|f| f.effects.read_input && !f.effects.unknown_call));
+    Ok(())
+}
+
+#[test]
+fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result<(), String> {
+    const FAILED: u64 = 20_480;
+    const GLOBAL_LOAD: &str = r#"fn @"callee \"global\""() -> () {
+        entry:
+            %42: bv32 = read_mem[bv32, le, align=4] 32768:bv32
+            write_reg[0, bv32] %42
+            ret
+    }"#;
+    let mut entries = BTreeMap::from([named(MAIN, "caller"), named(FAILED, "unavailable")]);
+    let mut programs = vec![(MAIN, CALLER), (CALLEE, GLOBAL_LOAD)];
+    for pc in (OTHER..OTHER + 24).step_by(4) {
+        entries.insert(at(pc), format!("independent_{pc:x}"));
+        programs.push((pc, "fn @independent() -> () { entry: ret }"));
+    }
+    let successful = programs.len();
+    let run = |cache| -> Result<_, String> {
+        let options = whole::BuildOptions { cache, ..Default::default() };
+        let mut callbacks = BTreeMap::<Address, usize>::new();
+        let (functions, profile) = whole::build_with_options(
+            &entries, &AAPCS, &[], Limits::default(), options,
+            |entry| {
+                *callbacks.entry(entry).or_default() += 1;
+                if entry == at(FAILED) {
+                    return Err("unavailable immutable root".into());
+                }
+                discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, |a| {
+                    let mut lifted = decode(a, &programs)?;
+                    if let Some(unit) = &mut lifted {
+                        let site = if a == at(CALLEE) {
+                            Some(Site::Inst(BlockId(0), 0))
+                        } else {
+                            (a == at(MAIN)).then_some(Site::Term(BlockId(0)))
+                        };
+                        if let Some(site) = site {
+                            unit.len = 8;
+                            unit.provenance.insert(site, vec![SourceInst {
+                                address: at(a.pc + 4), bytes: [0x34, 0x12, 0, 0].into(),
+                            }].into());
+                        }
+                    }
+                    Ok(lifted)
+                }, None)
+            },
+        )?;
+        assert_eq!((profile.analyzed_functions, profile.failed_functions), (successful, 1));
+        assert_eq!(callbacks.len(), successful + 1);
+        assert_eq!(callbacks[&at(FAILED)], 1);
+        assert_eq!(summary(&functions, FAILED).failure.as_deref(), Some("discovery: unavailable immutable root"));
+        assert_eq!(summary(&functions, CALLEE).accesses[0].source, Some(at(CALLEE + 4).into()));
+        assert!(summary(&functions, MAIN).calls.iter().any(|e| e.kind == "direct" && e.source == at(MAIN + 4).into()));
+        let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
+            view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        Ok((bytes, callbacks, profile.canonical_cache))
+    };
+
+    let (cold, cold_callbacks, profile) = run(whole::CacheLimits::DISABLED)?;
+    assert_eq!((profile.memory_hits, profile.spool_hits, profile.reloads), (0, 0, successful));
+    assert!(programs.iter().all(|&(pc, _)| cold_callbacks[&at(pc)] == 2));
+    for (limits, expected_hits) in [
+        (whole::CacheLimits::default(), (successful, 0)),
+        (whole::CacheLimits { memory_bytes: 0, spool_bytes: 32_768 }, (0, successful)),
+        (whole::CacheLimits { memory_bytes: 1, spool_bytes: 1 }, (0, 0)),
+    ] {
+        let (warm, callbacks, profile) = run(limits)?;
+        assert_eq!(warm, cold);
+        assert_eq!((profile.memory_hits, profile.spool_hits), expected_hits);
+        let reloads = successful - expected_hits.0 - expected_hits.1;
+        assert_eq!(profile.reloads, reloads);
+        assert_eq!(profile.capacity_rejections, reloads);
+        assert!(programs.iter().all(|&(pc, _)| callbacks[&at(pc)] == if reloads == 0 { 1 } else { 2 }));
+        assert_eq!(profile.memory_bytes > 0, expected_hits.0 > 0);
+        assert_eq!(profile.spool_bytes > 0, expected_hits.1 > 0);
+        assert!(profile.memory_bytes <= limits.memory_bytes && profile.spool_bytes <= limits.spool_bytes);
+        assert_eq!((profile.codec_rejections, profile.io_errors), (0, 0));
+    }
     Ok(())
 }

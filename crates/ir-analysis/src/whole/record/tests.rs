@@ -254,9 +254,7 @@ fn result_use_crosses_loops_and_distinguishes_known_and_opaque_calls() -> Result
     ]);
     let analysis = analyze(&fs, &AAPCS)?;
     let effects = effects::summarize(&fs, &analysis, &AAPCS)?;
-    let known = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |a| {
-        effects.get(&a).map(|effects| &effects.register_inputs)
-    });
+    let known = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |a| effects.get(&a));
     let unknown = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |_| None);
     assert_eq!(known, BTreeMap::from([(BlockId(0), vec![]), (BlockId(3), vec![0])]));
     assert_eq!(unknown, BTreeMap::from([(BlockId(0), vec![1]), (BlockId(3), vec![0])]));
@@ -293,9 +291,7 @@ fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(
     let analysis = analyze(&fs, &abi)?;
     assert!(analysis.calls[&(entry, BlockId(1))].signature.inputs.is_empty());
     let effects = effects::summarize(&fs, &analysis, &abi)?;
-    let used = continuation_reads(&fs[&entry], entry, &analysis, &abi, |a| {
-        effects.get(&a).map(|effects| &effects.register_inputs)
-    });
+    let used = continuation_reads(&fs[&entry], entry, &analysis, &abi, |a| effects.get(&a));
     assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1]), (BlockId(1), vec![1])]));
     Ok(())
 }

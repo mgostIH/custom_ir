@@ -40,6 +40,7 @@ pub(crate) struct ExtractContext<'a> {
     pub ranges: &'a ValueAnalysis,
     pub immutable_literals: &'a BTreeMap<Site, ImmutableLiteral>,
     pub stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
+    pub canonical_blocks: Option<&'a [BlockId]>,
 }
 
 type Regs = BTreeSet<RegId>;
@@ -238,6 +239,7 @@ struct Extract<'a> {
     facts: BTreeMap<Node, AbsVal>,
     function: Address,
     provenance: Option<&'a Provenance>,
+    canonical_blocks: Option<&'a [BlockId]>,
     pointer_width: Width,
     pointer_displacement: PointerDisplacement,
     mem: Vec<(Site, Node, Field, Node)>,
@@ -277,7 +279,11 @@ impl Extract<'_> {
     }
 
     fn origins(&self, site: Site) -> Witnesses {
-        Witnesses::at(self.function, site, self.provenance)
+        let canonical = self.canonical_blocks.map_or(site, |blocks| match site {
+            Site::Term(block) => Site::Term(blocks[block.0 as usize]),
+            Site::Inst(block, idx) => Site::Inst(blocks[block.0 as usize], idx),
+        });
+        Witnesses::at_origin(self.function, site, canonical, self.provenance)
     }
 
     fn require(&mut self, node: Node, tag: Tag, strength: Strength, origins: &Witnesses) {
@@ -706,7 +712,7 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    ExtractContext { indexed, ranges, immutable_literals, stateful }: ExtractContext<'_>,
+    ExtractContext { indexed, ranges, immutable_literals, stateful, canonical_blocks }: ExtractContext<'_>,
     provenance: Option<&Provenance>,
 ) -> Local {
     let mut x = Extract {
@@ -719,6 +725,7 @@ pub(crate) fn extract(
         facts: BTreeMap::new(),
         function: key,
         provenance,
+        canonical_blocks,
         pointer_width: abi.pointer_width,
         pointer_displacement: abi.pointer_displacement,
         mem: vec![],
@@ -755,7 +762,10 @@ pub(crate) fn extract(
     let interface = &known[&key];
     let fallback = fallback_interface(abi);
     let call_interfaces = Calls { known, stateful, fallback: &fallback };
-    let live = liveness(f, &interface.outputs, &call_interfaces, abi, frame);
+    let mut live = liveness(f, &interface.outputs, &call_interfaces, abi, frame);
+    if canonical_blocks.is_some() {
+        live[0].extend(&interface.inputs);
+    }
     let entries: Vec<BTreeMap<_, _>> = live
         .iter()
         .map(|rs| rs.iter().map(|&r| (r, x.register(r))).collect())

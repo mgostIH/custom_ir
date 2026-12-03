@@ -51,7 +51,12 @@ impl Calls<'_> {
         &self, term: &Term, covered: Option<&BoundSummary>, live: &mut Live, bank: &BTreeSet<RegId>,
     ) {
         let Some(target) = destination(term) else { live.observe_all(bank); return; };
-        if let Some(used) = self.inputs.for_abi(&target, self.abi) {
+        let summary = covered.or_else(|| self.summaries.get(&target));
+        let (used, kills) = self.inputs.for_abi(&target, self.abi);
+        if let Some(kills) = kills && !summary.is_some_and(|s| s.record.footprint.may_trap) {
+            live.regs.retain(|r| !kills.contains(r));
+        }
+        if let Some(used) = used {
             live.regs.extend(used);
         } else if covered.is_none() {
             live.regs.extend(self.abi.args.iter().copied());
@@ -59,13 +64,11 @@ impl Calls<'_> {
         live.regs.extend(self.abi.callee_saved.iter().copied());
         live.regs.insert(self.abi.stack_pointer);
         live.regs.extend(self.link());
-        if let Some(summary) = covered.or_else(|| self.summaries.get(&target)) {
+        if let Some(summary) = summary {
             let footprint = &summary.record.footprint;
             live.regs.extend(footprint.register_reads.iter().copied().map(RegId));
             if footprint.may_trap { live.observe_all(bank); }
         }
-        // A residual machine call might pass through any register. Neither an
-        // ABI clobber list nor a receipt's may-write footprint is a definite kill.
     }
 }
 

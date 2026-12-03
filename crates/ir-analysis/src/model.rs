@@ -59,8 +59,12 @@ impl Witnesses {
     pub const LIMIT: usize = 4;
 
     pub fn at(function: Address, site: Site, provenance: Option<&Provenance>) -> Self {
+        Self::at_origin(function, site, site, provenance)
+    }
+
+    pub(crate) fn at_origin(function: Address, lookup: Site, site: Site, provenance: Option<&Provenance>) -> Self {
         let mut set = Self::default();
-        if let Some(bundle) = provenance.and_then(|p| p.get(&site)) {
+        if let Some(bundle) = provenance.and_then(|p| p.get(&lookup)) {
             for source in bundle.iter() {
                 set.insert(Origin {
                     function,

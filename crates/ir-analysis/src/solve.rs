@@ -7,6 +7,8 @@ use std::{
 
 use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
 
+use crate::timing::{KernelPhases, Timer};
+
 mod evidence;
 mod shape;
 pub(crate) use shape::Disjoint;
@@ -98,10 +100,19 @@ pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
 }
 
 pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
-    saturate_with_limits(g, FIELD_LIMITS)
+    saturate_profiled(g, None)
 }
 
+pub(crate) fn saturate_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
+    solve_with(g, FIELD_LIMITS, phases)
+}
+
+#[cfg(test)]
 fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>, String> {
+    solve_with(g, limits, None)
+}
+
+fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
     validate(g)?;
     let mut types = Vec::new();
     types
@@ -111,9 +122,11 @@ fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
     if !g.fields.is_empty() {
-        let projected = saturate_fields(g, &mut subtypes, limits)?;
+        let projected = saturate_fields(g, &mut subtypes, limits, phases.as_deref_mut())?;
+        let _record = Timer::new(phases.as_deref_mut().map(|p| &mut p.sketch_record));
         shape::record(g, &subtypes, &projected, &mut types, limits.shape_slots)?;
     }
+    let _evidence = Timer::new(phases.map(|p| &mut p.scalar_evidence));
     evidence::propagate(g, &subtypes, &mut types);
     Ok(Saturation { types, subtypes })
 }
@@ -122,6 +135,7 @@ fn saturate_fields(
     g: &Graph,
     subtypes: &mut Cow<'_, Subtypes>,
     limits: FieldLimits,
+    mut phases: Option<&mut KernelPhases>,
 ) -> Result<Projected, String> {
     let mut work = FieldWork {
         limit: limits.work,
@@ -132,9 +146,11 @@ fn saturate_fields(
         return if g.affines.is_empty() {
             Ok(Projected::default())
         } else {
+            let _affine = Timer::new(phases.map(|p| &mut p.affine_projection));
             project_fields(g, subtypes, limits, &mut work)
         };
     }
+    let setup = Timer::new(phases.as_deref_mut().map(|p| &mut p.rule_setup));
     let mut seed_rows = subtypes.len().saturating_add(g.fields.len());
     relation_space(seed_rows, limits.relation_rows)?;
     let mut db = EGraph::default().with_num_threads(1);
@@ -156,14 +172,17 @@ fn saturate_fields(
         Ok(())
     })
     .map_err(egg_error)?;
+    drop(setup);
     let mut projected = Projected::default();
     loop {
         if !g.affines.is_empty() {
+            let _affine = Timer::new(phases.as_deref_mut().map(|p| &mut p.affine_projection));
             let next = project_fields(g, subtypes, limits, &mut work)?;
             let relation_rows = db.num_tuples();
             db.update(|mut state| projected.merge(next, &mut state, limits, relation_rows))
                 .map_err(egg_error)?;
         }
+        let _variance = Timer::new(phases.as_deref_mut().map(|p| &mut p.variance_closure));
         run_field_closure(&mut db, limits.relation_rows, &mut work)?;
         let before = subtypes.len();
         db.read(|state| {

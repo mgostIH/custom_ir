@@ -283,3 +283,31 @@ fn retained_call_may_write_does_not_kill_and_footprint_reads_are_observed() -> R
     }
     Ok(())
 }
+
+#[test]
+fn residual_call_only_removes_writes_when_the_canonical_body_proves_a_kill() -> Result<(), String> {
+    let abi = &arch_gba::AAPCS;
+    let target = Address { pc: 0x0800_0140, ..GBA_HELPER };
+    let original = parse("fn @caller() -> bv32 {
+        entry: write_reg[12, bv32] 42:bv32
+            call 1:bv32, 0x08000140:bv32, next
+        next: %value: bv32 = read_reg[12, bv32]
+            ret %value
+    }")?;
+    for (body, killed) in [
+        ("write_reg[12, bv32] 7:bv32\nret", true),
+        ("%value: bv32 = read_reg[12, bv32]\nwrite_reg[12, bv32] %value\nret", false),
+        ("write_reg[12, bv32] 7:bv32\nbarrier[fence]\nret", false),
+    ] {
+        let body = parse(&format!("fn @callee() -> () {{ entry: {body} }}"))?;
+        let mut support = crate::discover::Discovery::default();
+        support.functions.insert(target, body);
+        let inputs = CalleeInputs::recover(&support, abi)?;
+        let mut projected = original.clone();
+        let result = substitute_with_inputs(&mut projected, &Provenance::new(), abi,
+            &BoundSummaries::default(), Projection::AbiPrivate, &inputs)?;
+        assert_eq!(result.retained.len(), 1);
+        assert_eq!(has_write(&projected, RegId(12)), !killed);
+    }
+    Ok(())
+}

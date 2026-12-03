@@ -60,6 +60,7 @@ fn option_diagnostics_are_specific() {
         (&["--view", "guided", "--view", "clean"], "specify --view only once"),
         (&["--view", "canonical", "--mem2reg"], "requires --view clean"),
         (&["--mem2reg", "--view", "guided"], "requires --view clean"),
+        (&["--index-private-stack-values", "--real"], "requires --index-all"),
         (&["--real", "--entry", "0x100000000"], "32-bit hexadecimal"),
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
@@ -312,6 +313,22 @@ fn elf_index_still_answers_calls_without_the_rom_or_elf() -> Result<(),String> {
     *broken.last_mut().ok_or("empty snapshot")? ^= 1;
     fs::write(&index, broken).map_err(|e| e.to_string())?;
     assert!(run(&["--query-index",path,"--stats"]).is_err(), "damaged gzip trailer accepted");
+    Ok(())
+}
+
+#[test]
+fn guarded_stack_forwarding_is_an_explicit_index_contract() -> Result<(), String> {
+    let dir = TestDir::new();
+    cartridge_fixture(&dir.0);
+    let file = dir.0.join("snapshot.jsonl");
+    let path = file.to_str().ok_or("non-UTF8 path")?;
+    for enabled in [false, true] {
+        let mut args = vec!["--real", dir.path(), "--index-all", "--index-out", path];
+        if enabled { args.push("--index-private-stack-values"); }
+        run(&args)?;
+        let index = ir_analysis::index::Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
+        assert_eq!(index.header.contracts.iter().any(|c| c == ir_analysis::whole::PRIVATE_STACK_VALUE_CONTRACT), enabled);
+    }
     Ok(())
 }
 

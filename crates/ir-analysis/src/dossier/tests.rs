@@ -294,6 +294,37 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
 }
 
 #[test]
+fn rendered_call_entry_reads_use_the_selected_fault_register_contract() -> TestResult {
+    let callee = Address { pc: 0x0800_0100, ..ENTRY };
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @caller() -> bv32 {
+        entry: call 1:bv32, 0x08000100:bv32, done
+        done: %v: bv32 = read_reg[1, bv32]
+            ret %v
+    }")?);
+    discovery.functions.insert(callee, parse("fn @callee() -> () {
+        entry: %v: bv32 = read_mem[bv32, le, align=4] 4096:bv32
+            write_reg[1, bv32] %v
+            ret
+    }")?);
+    let analysis = crate::analyze(&discovery.functions, &AAPCS)?;
+    let mut input = make_input(&discovery, &analysis, &AAPCS);
+    for (memory, reads) in [(MemoryContract::Normal, json!([])), (MemoryContract::PreciseFaults, json!([1]))] {
+        input.memory = memory;
+        let all = emit(&input)?;
+        let function = rows(&all, "function").find(|row| row["function"] == address(ENTRY)).ok_or("missing caller")?;
+        assert_eq!(function["effects"]["read_regs"], reads);
+        let mut brief = Vec::new();
+        crate::brief::write(&mut brief, &input)?;
+        let text = std::str::from_utf8(&brief)?;
+        let effects = text.lines().find(|line| line.starts_with("  May effects")).ok_or("missing caller effects")?;
+        let expected = if memory == MemoryContract::Normal { "read []" } else { "read [r#1]" };
+        assert!(effects.contains(expected), "{effects}");
+    }
+    Ok(())
+}
+
+#[test]
 fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() -> TestResult {
     let mut discovery = Discovery::default();
     discovery.functions.insert(ENTRY, parse("fn @sample() -> () {

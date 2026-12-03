@@ -363,6 +363,122 @@ fn recursive_displacement_keeps_known_offsets_and_widens() -> Result<(), String>
     Ok(())
 }
 
+#[test]
+fn must_overwrite_intersects_exits_and_rejects_an_earlier_read() -> Result<(), String> {
+    let e = run([(4096, "fn @diamond(%choose: bv1) -> bv32 {
+        entry: %before: bv32 = read_reg[3, bv32]
+            write_reg[3, bv32] 3:bv32
+            br_if %choose, left, right
+        left: write_reg[1, bv32] 1:bv32
+            write_reg[2, bv32] 2:bv32
+            ret %before
+        right: write_reg[2, bv32] 4:bv32
+            ret %before
+    }")])?;
+    let e = &e[&at(4096)];
+    assert_eq!(e.register_outputs, BTreeSet::from([RegId(1), RegId(2), RegId(3)]));
+    assert_eq!(e.register_inputs, BTreeSet::from([RegId(3)]));
+    assert_eq!(e.must_write_regs, BTreeSet::from([RegId(2)]));
+    Ok(())
+}
+
+#[test]
+fn must_overwrite_handles_zero_iteration_loops_and_recursive_normal_exits() -> Result<(), String> {
+    let e = run([
+        (4096, "fn @looping(%again: bv1) -> () {
+            entry: write_reg[2, bv32] 2:bv32
+                jump head
+            head: br_if %again, next, done
+            next: write_reg[1, bv32] 1:bv32
+                jump head
+            done: ret
+        }"),
+        (8192, "fn @recursive(%again: bv1) -> () {
+            entry: br_if %again, recurse, base
+            recurse: call 0:bv32, 12288:bv32, done
+            base: write_reg[1, bv32] 1:bv32
+                jump done
+            done: ret
+        }"),
+        (12288, "fn @peer() -> () {
+            entry: call 0:bv32, 8192:bv32, done
+            done: ret
+        }"),
+        (16384, "fn @no_base() -> () {
+            entry: write_reg[1, bv32] 1:bv32
+                call 0:bv32, 16384:bv32, done
+            done: ret
+        }"),
+        (20480, "fn @no_exit() -> () {
+            entry: jump spin
+            spin: write_reg[1, bv32] 1:bv32
+                jump spin
+        }"),
+    ])?;
+    for (pc, expected) in [(4096, &[RegId(2)][..]), (8192, &[RegId(1)]), (12288, &[RegId(1)]),
+        (16384, &[]), (20480, &[])] {
+        assert_eq!(e[&at(pc)].must_write_regs.iter().copied().collect::<Vec<_>>(), expected, "{pc}");
+    }
+    Ok(())
+}
+
+#[test]
+fn entry_reads_pass_through_may_writes_but_not_proved_kills() -> Result<(), String> {
+    for (callee, killed) in [
+        ("write_reg[1, bv32] 1:bv32\nret", true),
+        ("%arg: bv32 = read_reg[1, bv32]\nwrite_reg[1, bv32] 1:bv32\nwrite_reg[0, bv32] %arg\nret", false),
+        ("write_reg[1, bv32] 1:bv32\nbarrier[fence]\nret", false),
+        ("write_reg[1, bv32] 1:bv32\ntrap[1]\nret", false),
+        ("write_reg[1, bv32] 1:bv32\ncall 0:bv32, 28672:bv32, exit\nexit: ret", false),
+        ("write_reg[1, bv32] 1:bv32\nindirect_jump 0:bv32, 24576:bv32", false),
+    ] {
+        let callee_body = format!("fn @callee() -> () {{ entry: {callee} }}");
+        let e = run([
+            (4096, "fn @caller() -> () {
+                entry: call 0:bv32, 8192:bv32, second
+                second: call 0:bv32, 12288:bv32, exit
+                exit: ret
+            }"),
+            (8192, &callee_body),
+            (12288, "fn @consumer() -> bv32 {
+                entry: %arg: bv32 = read_reg[1, bv32]
+                    ret %arg
+            }"),
+        ])?;
+        assert_eq!(e[&at(8192)].must_write_regs.contains(&RegId(1)), killed, "{callee}");
+        assert_eq!(e[&at(4096)].register_inputs.contains(&RegId(1)), !killed, "{callee}");
+    }
+    Ok(())
+}
+
+#[test]
+fn precise_x86_faults_block_an_otherwise_known_register_kill() -> Result<(), String> {
+    use arch_x86::{LONG, SYSV};
+    use ir_analysis::effects::summarize_with_memory;
+    use ir_core::MemoryContract;
+    let at = |pc| Address { context: LONG, pc };
+    let reg = SYSV.results[0];
+    let callee = format!("fn @callee() -> () {{
+        entry: %data: bv64 = read_mem[bv64, le, align=8] 8192:bv64
+            write_reg[{}, bv64] %data
+            ret
+    }}", reg.0);
+    let caller = format!("fn @caller() -> bv64 {{
+        entry: call {}:bv32, 8192:bv64, next
+        next: %data: bv64 = read_reg[{}, bv64]
+            ret %data
+    }}", LONG.0, reg.0);
+    let fs = BTreeMap::from([(at(4096), parse(&caller)?), (at(8192), parse(&callee)?)]);
+    let analysis = analyze(&fs, &SYSV)?;
+    let normal = summarize_with_memory(&fs, &analysis, &SYSV, MemoryContract::Normal)?;
+    let precise = summarize_with_memory(&fs, &analysis, &SYSV, MemoryContract::PreciseFaults)?;
+    assert!(normal[&at(8192)].must_write_regs.contains(&reg));
+    assert!(!normal[&at(4096)].register_inputs.contains(&reg));
+    assert!(precise[&at(8192)].must_write_regs.is_empty());
+    assert!(precise[&at(4096)].register_inputs.contains(&reg));
+    Ok(())
+}
+
 fn word_region(base: RegionBase, offset: i64, outer_offset: i64) -> MemoryRegion {
     MemoryRegion {
         address_width: Width::B64,

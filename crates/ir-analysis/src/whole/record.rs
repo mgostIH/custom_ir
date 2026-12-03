@@ -309,6 +309,7 @@ pub(super) fn summarize(
             input_types,
             output_types,
             preserved: local.preserved_registers.iter().map(|r| r.0).collect(),
+            must_write_regs: local.must_write_regs.iter().map(|r| r.0).collect(),
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
             shapes: schemas.finish(),
@@ -351,7 +352,7 @@ pub(super) fn continuation_reads<'a>(
     key: Address,
     analysis: &Analysis,
     abi: &Abi<'_>,
-    known: impl Fn(Address) -> Option<&'a BTreeSet<RegId>>,
+    known: impl Fn(Address) -> Option<&'a Effects>,
 ) -> BTreeMap<BlockId, Vec<u16>> {
     let ranges = &analysis.ranges[&key];
     if analysis.calls.range((key, BlockId(0))..=(key, BlockId(u32::MAX))).next().is_none() {
@@ -378,7 +379,10 @@ pub(super) fn continuation_reads<'a>(
         }
         if let Term::Call { continuation, .. } = term {
             let inputs = analysis.calls.get(&(key, block))
-                .and_then(|call| Some((&call.signature.inputs, known(call.target?)?)));
+                .and_then(|call| {
+                    let effects = known(crate::extract::destination(term)?)?;
+                    effects.register_transfer_safe().then_some((&call.signature.inputs, effects))
+                });
             calls.push((block, continuation.block, inputs));
         }
     }
@@ -393,9 +397,17 @@ pub(super) fn continuation_reads<'a>(
             state.queued = false;
         }
         for &(block, _, inputs) in &calls {
-            flow[block.0 as usize].use_mask = inputs.map_or(all, |(abi_inputs, effect_inputs)| {
-                abi_inputs.keys().chain(effect_inputs).fold(0, |set, &r| set | mask(r))
+            let state = &mut flow[block.0 as usize];
+            let (uses, kills) = inputs.map_or((all, 0), |(abi_inputs, effects)| {
+                let kills = effects.must_write_regs.iter().fold(0, |set, &r| set | mask(r));
+                // Include actual reads even when the may-effects display
+                // treats the instruction as frame bookkeeping.
+                let reads = abi_inputs.keys().chain(&effects.register_inputs).chain(&effects.raw_register_inputs)
+                    .fold(0, |set, &r| set | mask(r));
+                (reads & !kills, kills)
             });
+            state.use_mask = uses;
+            state.pass_mask = all & !kills;
         }
         for &n in ranges.rpo().iter().rev() {
             let block = BlockId(n as u32);
@@ -407,9 +419,8 @@ pub(super) fn continuation_reads<'a>(
                     let scratch = frame.machine_returns.get(&block).and_then(|ret| ret.scratch).map_or(0, mask);
                     (all & !scratch, 0)
                 }
-                // Caller-saved permits clobber but is not a must-write. The
-                // earlier result can still reach uses after this call.
-                Term::Call { .. } => (flow[n].use_mask, all),
+                // Caller-saved permits clobber but is not a must-write.
+                Term::Call { .. } => (flow[n].use_mask, flow[n].pass_mask),
                 Term::BranchIf { .. } | Term::Jump(_) => (0, all),
             };
             for inst in body.insts.iter().rev() {
