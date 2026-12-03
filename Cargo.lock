@@ -91,6 +91,7 @@ name = "arch-gba"
 version = "0.1.0"
 dependencies = [
  "arch-common",
+ "ir-analysis",
  "ir-core",
  "ir-eval",
  "ir-passes",

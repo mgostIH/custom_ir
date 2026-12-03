@@ -145,6 +145,51 @@ fn boundaries_of_guard_and_host_domains() {
 }
 
 #[test]
+fn fact_guards_have_satisfiable_matches_only_at_supported_widths() {
+    use RuleValidation::{Equivalent, NotApplicable};
+    let registry = RuleRegistry::executable().expect("executable registry parses");
+    for name in [
+        "shl-fact-zero-amount",
+        "lshr-fact-zero-amount",
+        "ashr-fact-zero-amount",
+        "rotl-fact-zero-amount",
+        "rotr-fact-zero-amount",
+        "and-fact-identity",
+        "or-fact-identity",
+        "and-fact-disjoint",
+    ] {
+        for (w, expected) in [
+            (0, NotApplicable),
+            (1, Equivalent),
+            (64, Equivalent),
+            (65, NotApplicable),
+        ] {
+            assert_eq!(
+                registry.validate(name, &[("w", w)]),
+                Ok(expected),
+                "{name} {w}"
+            );
+        }
+    }
+    for name in ["zext-fact-roundtrip", "sext-fact-roundtrip"] {
+        for (w, k, expected) in [
+            (1, 1, NotApplicable),
+            (2, 0, NotApplicable),
+            (2, 1, Equivalent),
+            (64, 63, Equivalent),
+            (64, 64, NotApplicable),
+            (65, 63, NotApplicable),
+        ] {
+            assert_eq!(
+                registry.validate(name, &[("w", w), ("k", k)]),
+                Ok(expected),
+                "{name} {w} {k}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rejects_unsupported_syntax_and_incomplete_assignments() {
     for (from, to) in [
         ("(rewrite (Xor w a b)", "(birewrite (Xor w a b)"),
@@ -162,6 +207,11 @@ fn rejects_unsupported_syntax_and_incomplete_assignments() {
         ("(<= w k)", "(<= w free)"),
         ("(+ k j)", "(- k j)"),
         ("(Pow2 w (- n 1))", "(Pow2 w (- n 2))"),
+        ("(relation FactZero (i64 E))", "(relation FactZero (E i64))"),
+        ("(FactZero w b)", "(FactZero w free)"),
+        ("(FactZero w b)", "(FactZero 1 b)"),
+        ("(FactAndIdentity w a b)", "(FactAndIdentity w a (Not w b))"),
+        ("(FactSignExt w k a)", "(FactSignExt w free a)"),
     ] {
         assert!(
             RULES.contains(from),
@@ -243,4 +293,67 @@ fn mutated_rule_has_a_replayable_counterexample() {
     assert_eq!(model.lhs.low_u64(), (a ^ b) ^ b);
     assert_eq!(model.rhs.low_u64(), b);
     assert_ne!(model.lhs, model.rhs);
+}
+
+#[test]
+fn fact_guard_controls_have_replayable_counterexamples() {
+    let mutant = |name, from, to, indices: &[(&str, u16)]| {
+        assert!(
+            RULES.contains(from),
+            "control no longer changes registry: {from}"
+        );
+        let source = RULES.replacen(from, to, 1);
+        let registry = RuleRegistry::parse(&source).expect("mutant parses");
+        let result = registry.validate(name, indices).expect("solver result");
+        let RuleValidation::Counterexample(model) = result else {
+            panic!("expected SAT for {name}, got {result:?}");
+        };
+        assert_ne!(model.lhs, model.rhs);
+        model
+    };
+
+    let model = mutant(
+        "shl-fact-zero-amount",
+        "(Shl w a b) a :when ((FactZero w b))",
+        "(Shl w a b) b :when ((FactZero w b))",
+        &[("w", 5)],
+    );
+    assert_eq!(model.inputs["b"].low_u64(), 0);
+    assert_eq!(model.lhs, model.inputs["a"]);
+    assert_eq!(model.rhs, model.inputs["b"]);
+
+    let model = mutant(
+        "and-fact-identity",
+        "(FactAndIdentity w a b)",
+        "(FactOrIdentity w a b)",
+        &[("w", 5)],
+    );
+    let a = model.inputs["a"].low_u64();
+    let b = model.inputs["b"].low_u64();
+    assert_eq!(!a & b, 0, "counterexample must satisfy mutated guard");
+    assert_eq!(model.lhs.low_u64(), a & b);
+    assert_eq!(model.rhs.low_u64(), a);
+
+    let model = mutant(
+        "sext-fact-roundtrip",
+        "(FactSignExt w k a)",
+        "(FactZeroExt w k a)",
+        &[("w", 5), ("k", 3)],
+    );
+    let a = model.inputs["a"].low_u64();
+    assert_eq!(a >> 3, 0, "counterexample must satisfy mutated guard");
+    let high = if a & 0b00100 == 0 { 0 } else { 0b11000 };
+    assert_eq!(model.lhs.low_u64(), (a & 0b00111) | high);
+    assert_eq!(model.rhs.low_u64(), a);
+
+    let model = mutant(
+        "zext-fact-roundtrip",
+        "(FactZeroExt w k a)",
+        "(FactSignExt w k a)",
+        &[("w", 5), ("k", 3)],
+    );
+    let a = model.inputs["a"].low_u64();
+    assert_eq!(a >> 2, 0b111, "counterexample must satisfy mutated guard");
+    assert_eq!(model.lhs.low_u64(), a & 0b00111);
+    assert_eq!(model.rhs.low_u64(), a);
 }

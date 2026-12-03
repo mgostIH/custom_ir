@@ -7,6 +7,8 @@
 Each concrete-width query uses symbolic IR values. Widths themselves are SMT
 integers for guard feasibility, sort preservation and (where applicable) the
 algebraic proof. Z3 has no variable-width bitvector sort.
+Fact guards constrain the concrete input bits, and each guarded disequality
+query is preceded by a separate check that those constraints are satisfiable.
 """
 
 import itertools
@@ -20,6 +22,26 @@ import z3
 
 REGISTRY = Path(__file__).resolve().parents[1] / "crates/ir-passes/src/saturate.egg"
 WIDTHS = (1, 2, 8, 32, 64, 128, 512, 513, 514, 515)
+FACT_MAX_WIDTH = 64
+FACT_RELATIONS = {
+    "FactZero": ("i64", "E"),
+    "FactAndIdentity": ("i64", "E", "E"),
+    "FactOrIdentity": ("i64", "E", "E"),
+    "FactDisjoint": ("i64", "E", "E"),
+    "FactZeroExt": ("i64", "i64", "E"),
+    "FactSignExt": ("i64", "i64", "E"),
+}
+RELATION_SIGNATURES = FACT_RELATIONS | {
+    "KnownBits": ("i64", "E", "i64", "i64"),
+    "FactWidthMask": ("i64", "i64"),
+}
+KNOWN_BITS_BRIDGE = (
+    "rule",
+    (("KnownBits", "w", "a", "mask", "0"), ("FactWidthMask", "w", "mask")),
+    (("FactZero", "w", "a"),),
+    ":name",
+    '"known-bits-zero"',
+)
 MAX_WIDTH = 65535  # ir-core Width is a positive u16.
 MAX_LITERAL = 65535  # K and the OnesLshr count use u16 immediates.
 
@@ -40,11 +62,13 @@ class Rule:
     guards: tuple
 
 
-def rules(source: str) -> list[Rule]:
-    """Read the engine's S-expressions; reject unfamiliar executable forms."""
+def rules(source: str, *, fragment: bool = False) -> list[Rule]:
+    """Parse the executable registry, or a synthetic rewrite-only fragment."""
     stack: list[list] = []
     result = []
     names = set()
+    declarations = set()
+    has_mask_bridge = False
     name = None
     for token in re.findall(r";[^\n]*|[()]|[^\s();]+", source):
         if token.startswith(";"):
@@ -62,6 +86,20 @@ def rules(source: str) -> list[Rule]:
                 stack[-1].append(form)
             elif name is None and (form[:1] == ("datatype",) or form == ("function", "Root", ("i64",), "E", ":no-merge")):
                 continue
+            elif name is None and len(form) == 3 and form[0] == "relation":
+                _, relation, signature = form
+                if (not isinstance(relation, str) or relation not in RELATION_SIGNATURES
+                        or signature != RELATION_SIGNATURES[relation] or relation in declarations):
+                    raise ValueError(f"unsupported fact relation declaration: {form}")
+                declarations.add(relation)
+            elif name is None and form == KNOWN_BITS_BRIDGE:
+                if has_mask_bridge or result:
+                    raise ValueError("misplaced or duplicate known-bits-zero bridge")
+                if declarations != RELATION_SIGNATURES.keys():
+                    raise ValueError("known-bits-zero bridge requires all fact relation declarations")
+                # This exact projection recognizes only an all-zero word. It
+                # supplies FactZero to rewrites; it is not itself a rewrite.
+                has_mask_bridge = True
             elif form and form[0] == "rewrite" and name is not None:
                 match form:
                     case ("rewrite", tuple(lhs), rhs):
@@ -81,6 +119,8 @@ def rules(source: str) -> list[Rule]:
             raise ValueError(f"unexpected token: {token}")
     if stack or name or not result:
         raise ValueError("unclosed, unlabelled, or empty rule registry")
+    if not has_mask_bridge and (not fragment or declarations):
+        raise ValueError("missing known-bits-zero bridge")
     return result
 
 
@@ -117,6 +157,63 @@ class Term:
     payload: str | z3.ArithRef | None = None
 
 
+@dataclass(frozen=True)
+class FactGuard:
+    op: str
+    operands: tuple[Term, ...]
+    narrow: z3.ArithRef | None = None
+
+    def concrete(self, replacements, amounts):
+        # A known-zero/one mask certifies the corresponding concrete bits.
+        # Express those bit conditions without assuming the rewrite equality.
+        a, *rest = [bitvector(t, replacements, amounts) for t in self.operands]
+        match self.op:
+            case "FactZero":
+                return a == 0
+            case "FactAndIdentity":
+                return a & ~rest[0] == 0
+            case "FactOrIdentity":
+                return ~a & rest[0] == 0
+            case "FactDisjoint":
+                return a & rest[0] == 0
+            case "FactZeroExt" | "FactSignExt":
+                k = ground(self.narrow, replacements).as_long()
+                high = z3.Extract(a.size() - 1, k, a)
+                if self.op == "FactZeroExt":
+                    return high == 0
+                sign = z3.Extract(k - 1, k - 1, a)
+                return z3.Or(z3.And(sign == 0, high == 0), z3.And(sign == 1, high == -1))
+        raise ValueError(f"unsupported fact guard: {self.op}")
+
+    def indexed(self, bits):
+        a, *rest = self.operands
+        i = z3.Int(f"fact-index:{next(bits.quantifiers)}")
+        x = bits.bit(a, i)
+        valid = z3.And(i >= 0, i < a.width)
+        match self.op:
+            case "FactZero":
+                all_zero = z3.ForAll([i], z3.Implies(valid, z3.Not(x)))
+                # The indexed model may also represent this word as an
+                # unsigned shift count, independently of its individual bits.
+                count = bits.counts.get(a.payload)
+                return z3.And(all_zero, count == 0) if count is not None else all_zero
+            case "FactAndIdentity":
+                condition = z3.Implies(x, bits.bit(rest[0], i))
+            case "FactOrIdentity":
+                condition = z3.Implies(bits.bit(rest[0], i), x)
+            case "FactDisjoint":
+                condition = z3.Not(z3.And(x, bits.bit(rest[0], i)))
+            case "FactZeroExt":
+                valid = z3.And(valid, i >= self.narrow)
+                condition = z3.Not(x)
+            case "FactSignExt":
+                valid = z3.And(valid, i >= self.narrow)
+                condition = x == bits.bit(a, self.narrow - 1)
+            case _:
+                raise ValueError(f"unsupported fact guard: {self.op}")
+        return z3.ForAll([i], z3.Implies(valid, condition))
+
+
 class Model:
     """The typed match domain of a single rewrite, obtained from its syntax."""
 
@@ -127,8 +224,15 @@ class Model:
         self.shift_inputs = set()
         self.constraints = []
         self.left = self.term(rule.lhs)
-        self.guards = [self.guard(g) for g in rule.guards]
-        self.match = z3.simplify(z3.And(*self.constraints, *self.guards))
+        self.facts = []
+        index_guards = []
+        for guard in rule.guards:
+            match guard:
+                case (str(op), *_) if op in FACT_RELATIONS:
+                    self.facts.append(self.fact_guard(guard))
+                case _:
+                    index_guards.append(self.guard(guard))
+        self.match = z3.simplify(z3.And(*self.constraints, *index_guards))
         self.constraints.clear()
         self.right = self.term(rule.rhs, self.left.width, rhs=True)
         self.well_sorted = z3.simplify(z3.And(*self.constraints))
@@ -158,6 +262,29 @@ class Model:
                 return operators[op](self.integer(a), self.integer(b))
             case _:
                 raise ValueError(f"unsupported rewrite guard: {form}")
+
+    def fact_guard(self, form):
+        op, *args = form
+        if len(args) != len(FACT_RELATIONS[op]) or not all(isinstance(a, str) for a in args):
+            raise ValueError(f"unsupported fact guard: {form}")
+        w = self.integer(args.pop(0))
+        self.constraints.extend((w >= 1, w <= FACT_MAX_WIDTH))
+        narrow = None
+        if op in ("FactZeroExt", "FactSignExt"):
+            name = args.pop(0)
+            narrow = self.integer(name)
+            if name not in self.widths and not z3.is_int_value(narrow):
+                raise ValueError(f"expected a bound width in fact guard: {form}")
+            self.constraints.extend((narrow >= 1, narrow < w))
+        operands = []
+        for name in args:
+            if name not in self.values:
+                raise ValueError(f"unbound expression metavariable in guard: {name}")
+            width = self.values[name]
+            if not z3.eq(width, w):
+                raise ValueError(f"inconsistent expression width in guard: {name}")
+            operands.append(Term("Var", width, payload=name))
+        return FactGuard(op, tuple(operands), narrow)
 
     def width(self, expr, rhs):
         w = self.integer(expr, not rhs)
@@ -512,7 +639,8 @@ def parametric(model):
     except NotInAlgebra:
         pass
     else:
-        query = solver_for(model.match, i >= 0, i < model.left.width, *bits.constraints, left != right)
+        guards = [fact.indexed(bits) for fact in model.facts]
+        query = solver_for(model.match, i >= 0, i < model.left.width, *bits.constraints, *guards, left != right)
         if query.check() == z3.unsat:
             return "symbolic bit index and width"
     values = UnsignedValues()
@@ -529,22 +657,32 @@ def check_instance(model, replacements, premise, algebra):
     # proof. Cross-check actual bitvectors at endpoints and around saturation,
     # preserving all other operand bits as symbolic. Narrow counts stay symbolic.
     boundary = {}
-    if algebra:
+    if algebra and not model.facts:
         for name in sorted(model.shift_inputs):
             w = ground(model.values[name], replacements).as_long()
             if w > 8:
                 boundary[name] = (0, 1, w - 1, w, w + 1, 2**w - 1)
+    applicable = False
     for selected in itertools.product(*boundary.values()):
         amounts = dict(zip(boundary, selected, strict=True))
         left, right = (bitvector(term, replacements, amounts) for term in (model.left, model.right))
+        if model.facts:
+            solver = solver_for(premise, *(fact.concrete(replacements, amounts) for fact in model.facts))
+            if checked(solver) == z3.unsat:
+                continue
+        applicable = True
         disequality = z3.simplify(left != right)
         if not z3.is_false(disequality):
-            solver = solver_for(premise, disequality)
+            if model.facts:
+                solver.add(disequality)
+            else:
+                solver = solver_for(premise, disequality)
             if checked(solver) == z3.sat:
                 assignment = solver.model()
                 widths = ", ".join(f"{var}={value}" for var, value in replacements)
                 lhs, rhs = (assignment.eval(t, model_completion=True) for t in (left, right))
                 raise Counterexample(f"{widths}, sampled counts={amounts}: {lhs} != {rhs}\n{assignment}")
+    return applicable
 
 
 def prove(rule: Rule) -> tuple[int, str]:
@@ -574,19 +712,19 @@ def prove(rule: Rule) -> tuple[int, str]:
                 # The symbolic proof already covers every literal matching the
                 # guard; BV cross-checks exercise up to two feasible valuations.
                 valuation = [(v, solver.model().eval(v, model_completion=True)) for v in extra]
-                check_instance(model, replacements + valuation, z3.BoolVal(True), algebra)
+                applicable = check_instance(model, replacements + valuation, z3.BoolVal(True), algebra)
                 solver.add(z3.Or(*(v != n for v, n in valuation)))
                 if checked(solver) == z3.sat:
                     valuation = [(v, solver.model().eval(v, model_completion=True)) for v in extra]
-                    check_instance(model, replacements + valuation, z3.BoolVal(True), algebra)
-                instances += 1
+                    applicable |= check_instance(model, replacements + valuation, z3.BoolVal(True), algebra)
+                instances += applicable
                 continue
-        check_instance(model, replacements, premise, algebra)
-        instances += 1
+        instances += check_instance(model, replacements, premise, algebra)
     if not instances:
         # A guard can restrict widths to a set disjoint from the standard sample.
         replacements = [(v, witness.eval(v, model_completion=True)) for v in model.ints.values()]
-        check_instance(model, replacements, z3.BoolVal(True), algebra)
+        if not check_instance(model, replacements, z3.BoolVal(True), algebra):
+            raise Infeasible("no well-typed input satisfies the fact guard")
         instances = 1
     if not algebra:
         raise ValueError("bounded BV checks passed but no width-parametric proof was established")
@@ -594,7 +732,7 @@ def prove(rule: Rule) -> tuple[int, str]:
 
 
 def controls():
-    wrong, infeasible, wrong_bias = rules("""
+    wrong, infeasible, wrong_bias, wrong_shift, wrong_mask, wrong_sext, wrong_zext, impossible_fact = rules("""
         ; rule: wrong
         (rewrite (Add w a (K w 1)) a)
         ; rule: infeasible
@@ -603,8 +741,22 @@ def controls():
         (rewrite (Eq w (Sext w n (Low n w a)) a)
                  (Ult w (Add w a (Pow2 w n)) (Pow2 w n))
                  :when ((< n w)))
-    """)
-    for rule, expected in ((wrong, Counterexample), (infeasible, Infeasible), (wrong_bias, Counterexample)):
+        ; rule: wrong-shift-result
+        (rewrite (Shl w a b) b :when ((FactZero w b)))
+        ; rule: wrong-mask-guard
+        (rewrite (And w a b) a :when ((FactOrIdentity w a b)))
+        ; rule: wrong-sext-guard
+        (rewrite (Sext w k (Low k w a)) a :when ((FactZeroExt w k a)))
+        ; rule: wrong-zext-guard
+        (rewrite (Zext w k (Low k w a)) a :when ((FactSignExt w k a)))
+        ; rule: infeasible-fact-width
+        (rewrite (And w a b) a :when ((FactAndIdentity w a b) (< 64 w)))
+    """, fragment=True)
+    for rule, expected in (
+        (wrong, Counterexample), (infeasible, Infeasible), (wrong_bias, Counterexample),
+        (wrong_shift, Counterexample), (wrong_mask, Counterexample),
+        (wrong_sext, Counterexample), (wrong_zext, Counterexample), (impossible_fact, Infeasible),
+    ):
         try:
             prove(rule)
         except expected:
@@ -615,7 +767,7 @@ def controls():
 def main() -> int:
     try:
         controls()
-        print("controls: counterexample and infeasible condition detected")
+        print("controls: counterexamples and infeasible index/fact domains detected")
         for rule in rules(REGISTRY.read_text(encoding="utf-8")):
             try:
                 cases, algebra = prove(rule)

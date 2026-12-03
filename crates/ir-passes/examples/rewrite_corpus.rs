@@ -47,7 +47,7 @@ const FIXTURES: [(&str, Mode, &str); 4] = [
     (
         "mask-mips",
         Mode::Mips,
-        "8c 82 00 00 00 02 12 00 00 02 12 02 03 e0 00 08 24 42 00 01",
+        include_str!("../../ir-analysis/tests/fixtures/mask-mips.hex"),
     ),
 ];
 const EMERALD: [&str; 5] = [

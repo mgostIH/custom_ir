@@ -21,6 +21,28 @@ example :
   exact (IRRewrite.all_valid.signed_narrow_fits 2 1 3
     (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).2
 
+-- Neither input mask covers the word by itself; the union does.
+example : ((0x22 : BitVec 8) &&& 0x33) = 0x22 := by
+  refine IRRewrite.all_valid.and_fact_identity 8 0x22 0x33
+    (by decide) (by decide) (by decide) ?_
+  exact ⟨0xdd, 0x22, by unfold IRRewrite.KnownZero; decide,
+    by unfold IRRewrite.KnownOne; decide, by decide⟩
+
+-- A narrowing to one bit followed by extension distinguishes zero fill
+-- from sign fill, also at the largest width with host facts.
+example : ((1 : BitVec 64).truncate 1).zeroExtend 64 = 1 := by
+  refine IRRewrite.all_valid.zext_fact_roundtrip 64 1 1
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) ?_
+  unfold IRRewrite.FactZeroExt IRRewrite.KnownZero
+  decide
+
+example : ((BitVec.allOnes 64).truncate 1).signExtend 64 = BitVec.allOnes 64 := by
+  refine IRRewrite.all_valid.sext_fact_roundtrip 64 1 (BitVec.allOnes 64)
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) ?_
+  apply Or.inr
+  unfold IRRewrite.KnownOne
+  decide
+
 #print axioms IRRewrite.all_valid
 "#,
     );

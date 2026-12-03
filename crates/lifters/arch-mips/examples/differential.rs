@@ -5,12 +5,13 @@
 //! Access: bundle-index:kind:address:width:value. Bundle indices are zero-based.
 use arch_common::{Lifter, Window};
 use arch_mips::{HI, LO, MIPS, PC, Vr4300};
+use ir_analysis::value::optimize_with_facts;
 use ir_core::{
     ast::{Bits, Endian, Function, RegId, TrapReason, Width},
     provenance::Address,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{MemoryContract, canonicalize_with_contract, optimize_with_contract};
+use ir_passes::{MemoryContract, canonicalize_with_contract};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io::{self, BufRead, Write},
@@ -152,7 +153,8 @@ impl Request {
                     &artifact
                 }
                 Pipeline::Egglog => {
-                    artifact = optimize_with_contract(l0, CONTRACT).map_err(at_pc)?;
+                    artifact = optimize_with_facts(canonicalize_with_contract(l0, CONTRACT).map_err(at_pc)?)
+                        .map_err(at_pc)?;
                     &artifact
                 }
             };

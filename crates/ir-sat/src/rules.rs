@@ -13,7 +13,7 @@ use ir_passes::saturate::registry::{self, Constructor as C, Form, Rewrite, varia
 
 use Form::{Atom, List};
 
-use crate::{Aig, Lit, Word, blast};
+use crate::{Aig, Cdcl, Lit, Word, blast};
 
 pub struct RuleRegistry<'a> {
     rules: Vec<Rule<'a>>,
@@ -52,11 +52,11 @@ impl<'a> RuleRegistry<'a> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum RuleValidation {
-    /// The bitvector disequality is UNSAT at these concrete indices.
+    /// There is a satisfying match, and its bitvector disequality is UNSAT.
     Equivalent,
-    /// A left-hand-side host domain condition or match guard is false.
+    /// No match satisfies the host domain and guards at these indices.
     NotApplicable,
-    /// The bitvector disequality is SAT at these concrete indices.
+    /// An input satisfying all guards makes the bitvector disequality SAT.
     Counterexample(RuleCounterexample),
 }
 
@@ -75,6 +75,7 @@ pub struct Rule<'a> {
     rhs: Term,
     match_domain: Vec<Domain>,
     rhs_domain: Vec<Domain>,
+    facts: Vec<FactGuard>,
 }
 
 impl<'a> Rule<'a> {
@@ -95,6 +96,7 @@ impl<'a> Rule<'a> {
             rhs,
             match_domain,
             rhs_domain: scope.domain,
+            facts: scope.facts,
         })
     }
 
@@ -148,10 +150,24 @@ impl<'a> Rule<'a> {
             let bit = aig.xor(a, b);
             differs = aig.or(differs, bit);
         }
-        if differs == Lit::FALSE {
-            return Ok(RuleValidation::Equivalent);
-        }
-        let Some(model) = aig.solve(&[differs])? else {
+        let model = if self.facts.is_empty() {
+            if differs == Lit::FALSE {
+                return Ok(RuleValidation::Equivalent);
+            }
+            aig.solve(&[differs])?
+        } else {
+            let mut assumptions = Vec::new();
+            for fact in &self.facts {
+                fact.append(&mut aig, &indices, &inputs, &mut assumptions);
+            }
+            let mut solver = aig.encode::<Cdcl>()?;
+            if solver.solve(&assumptions)?.is_none() {
+                return Ok(RuleValidation::NotApplicable);
+            }
+            assumptions.push(differs);
+            solver.solve(&assumptions)?
+        };
+        let Some(model) = model else {
             return Ok(RuleValidation::Equivalent);
         };
         Ok(RuleValidation::Counterexample(RuleCounterexample {
@@ -287,6 +303,56 @@ impl Domain {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FactGuard {
+    Zero(usize),
+    AndIdentity(usize, usize),
+    OrIdentity(usize, usize),
+    Disjoint(usize, usize),
+    ZeroExt(Index, usize),
+    SignExt(Index, usize),
+}
+
+impl FactGuard {
+    /// A known-zero/one mask certifies the corresponding concrete bits. Check
+    /// those bit conditions directly, not the equality of the rewrite terms.
+    fn append(self, aig: &mut Aig, indices: &[u16], inputs: &[Word], out: &mut Vec<Lit>) {
+        match self {
+            Self::Zero(a) => out.extend(inputs[a].iter().map(|&bit| !bit)),
+            Self::AndIdentity(a, b) => out.extend(
+                inputs[a]
+                    .iter()
+                    .zip(&inputs[b])
+                    .map(|(&a, &b)| aig.or(!a, b)),
+            ),
+            Self::OrIdentity(a, b) => out.extend(
+                inputs[a]
+                    .iter()
+                    .zip(&inputs[b])
+                    .map(|(&a, &b)| aig.or(a, !b)),
+            ),
+            Self::Disjoint(a, b) => out.extend(
+                inputs[a]
+                    .iter()
+                    .zip(&inputs[b])
+                    .map(|(&a, &b)| aig.or(!a, !b)),
+            ),
+            Self::ZeroExt(k, a) => {
+                out.extend(
+                    inputs[a][usize::from(k.get(indices))..]
+                        .iter()
+                        .map(|&bit| !bit),
+                );
+            }
+            Self::SignExt(k, a) => {
+                let k = usize::from(k.get(indices));
+                let sign = inputs[a][k - 1];
+                out.extend(inputs[a][k..].iter().map(|&bit| !aig.xor(bit, sign)));
+            }
+        }
+    }
+}
+
 enum Literal {
     Small(Index),
     Ones,
@@ -396,6 +462,7 @@ struct Scope<'a> {
     indices: Vec<&'a str>,
     values: Vec<(&'a str, Index)>,
     domain: Vec<Domain>,
+    facts: Vec<FactGuard>,
     rhs: bool,
 }
 
@@ -453,6 +520,9 @@ impl<'a> Scope<'a> {
         let List(fields) = form else {
             return Err(format!("unsupported guard: {form:?}"));
         };
+        if self.fact_guard(fields)? {
+            return Ok(());
+        }
         let [Atom(op), a, b] = fields.as_slice() else {
             return Err(format!("unsupported guard: {form:?}"));
         };
@@ -466,6 +536,75 @@ impl<'a> Scope<'a> {
         let b = self.guard_arg(b)?;
         self.require(Domain::Guard(a, op, b));
         Ok(())
+    }
+
+    fn fact_guard(&mut self, fields: &[Form<'a>]) -> Result<bool, String> {
+        let fact = match fields {
+            [Atom("FactZero"), w, a] => {
+                let w = self.fact_width(w)?;
+                FactGuard::Zero(self.fact_value(a, w)?)
+            }
+            [
+                Atom(kind @ ("FactAndIdentity" | "FactOrIdentity" | "FactDisjoint")),
+                w,
+                a,
+                b,
+            ] => {
+                let w = self.fact_width(w)?;
+                let a = self.fact_value(a, w)?;
+                let b = self.fact_value(b, w)?;
+                match *kind {
+                    "FactAndIdentity" => FactGuard::AndIdentity(a, b),
+                    "FactOrIdentity" => FactGuard::OrIdentity(a, b),
+                    "FactDisjoint" => FactGuard::Disjoint(a, b),
+                    _ => unreachable!("matched a binary fact guard"),
+                }
+            }
+            [Atom(kind @ ("FactZeroExt" | "FactSignExt")), w, k, a] => {
+                let w = self.fact_width(w)?;
+                let k = self.index(k, false)?;
+                self.require(Domain::Positive(k));
+                self.require(Domain::Guard(
+                    GuardArg::Index(k),
+                    Comparison::Less,
+                    GuardArg::Index(w),
+                ));
+                let a = self.fact_value(a, w)?;
+                if *kind == "FactZeroExt" {
+                    FactGuard::ZeroExt(k, a)
+                } else {
+                    FactGuard::SignExt(k, a)
+                }
+            }
+            _ => return Ok(false),
+        };
+        self.facts.push(fact);
+        Ok(true)
+    }
+
+    fn fact_width(&mut self, form: &Form<'a>) -> Result<Index, String> {
+        let w = self.index(form, false)?;
+        self.require(Domain::Positive(w));
+        self.require(Domain::AtMost(w, Index::Number(64)));
+        Ok(w)
+    }
+
+    fn fact_value(&self, form: &Form<'a>, expected: Index) -> Result<usize, String> {
+        let Atom(name) = form else {
+            return Err(format!(
+                "expected expression metavariable in guard: {form:?}"
+            ));
+        };
+        let (slot, &(_, width)) = self
+            .values
+            .iter()
+            .enumerate()
+            .find(|&(_, &(value, _))| name == &value)
+            .ok_or_else(|| format!("unbound expression metavariable in guard: {name}"))?;
+        if width != expected {
+            return Err(format!("inconsistent expression width in guard: {name}"));
+        }
+        Ok(slot)
     }
 
     fn value(&mut self, name: &'a str, expected: Option<Index>) -> Result<(Term, Index), String> {

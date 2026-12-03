@@ -1,5 +1,7 @@
 //! Sparse abstract values at block terminators of a verified SSA CFG.
 mod domain;
+mod facts;
+pub use facts::{SaturationCounts, compare_saturation, optimize_with_facts};
 
 pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
@@ -165,6 +167,7 @@ impl ValueAnalysis {
         };
         if let Some(test) = test
             && let Op::Binary(op) = test.op
+            && op.is_comparison()
         {
             let [lhs, rhs] = test.args.as_slice() else {
                 unreachable!("verified binary comparison");

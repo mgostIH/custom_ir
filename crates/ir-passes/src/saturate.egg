@@ -35,6 +35,20 @@
   (Select i64 E E E))
 (function Root (i64) E :no-merge)
 
+; The host inserts exact-width masks at SSA definitions and literals.
+; Mask integers carry u64 patterns; this projection only compares them for equality.
+(relation KnownBits (i64 E i64 i64))
+(relation FactWidthMask (i64 i64))
+; The host supplies the other guard witnesses directly.
+(relation FactZero (i64 E))
+(relation FactAndIdentity (i64 E E))
+(relation FactOrIdentity (i64 E E))
+(relation FactDisjoint (i64 E E))
+(relation FactZeroExt (i64 i64 E))
+(relation FactSignExt (i64 i64 E))
+(rule ((KnownBits w a mask 0) (FactWidthMask w mask))
+      ((FactZero w a)) :name "known-bits-zero")
+
 ; rule: xor-commute
 (rewrite (Xor w a b) (Xor w b a))
 ; rule: xor-self
@@ -217,3 +231,24 @@
 (rewrite (Select w (K 1 1) a b) a)
 ; rule: select-condition
 (rewrite (Select 1 a (K 1 1) (K 1 0)) a)
+
+; rule: shl-fact-zero-amount
+(rewrite (Shl w a b) a :when ((FactZero w b)))
+; rule: lshr-fact-zero-amount
+(rewrite (Lshr w a b) a :when ((FactZero w b)))
+; rule: ashr-fact-zero-amount
+(rewrite (Ashr w a b) a :when ((FactZero w b)))
+; rule: rotl-fact-zero-amount
+(rewrite (Rotl w a b) a :when ((FactZero w b)))
+; rule: rotr-fact-zero-amount
+(rewrite (Rotr w a b) a :when ((FactZero w b)))
+; rule: and-fact-identity
+(rewrite (And w a b) a :when ((FactAndIdentity w a b)))
+; rule: or-fact-identity
+(rewrite (Or w a b) a :when ((FactOrIdentity w a b)))
+; rule: and-fact-disjoint
+(rewrite (And w a b) (K w 0) :when ((FactDisjoint w a b)))
+; rule: zext-fact-roundtrip
+(rewrite (Zext w k (Low k w a)) a :when ((FactZeroExt w k a)))
+; rule: sext-fact-roundtrip
+(rewrite (Sext w k (Low k w a)) a :when ((FactSignExt w k a)))

@@ -5,6 +5,7 @@
 //! `--fold-readonly` appends an executed literal-fold count before any error.
 use arch_common::{Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, bus::GbaBus, cpu::RegisterFile};
+use ir_analysis::value::optimize_with_facts;
 use ir_core::{
     ast::{Bits, RegId, Width},
     provenance::Address,
@@ -12,7 +13,6 @@ use ir_core::{
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step, memory::Ram};
 use ir_passes::{
     MemoryContract, canonicalize_with_contract, fold_readonly_memory_with_sites,
-    optimize_with_contract,
 };
 use std::io::{self, BufRead, Write};
 
@@ -151,7 +151,8 @@ impl Env {
                             }
                         }
                         Pipeline::Egglog => (
-                            optimize_with_contract(&f, contract).map_err(failed_at)?,
+                            optimize_with_facts(canonicalize_with_contract(&f, contract).map_err(failed_at)?)
+                                .map_err(failed_at)?,
                             Vec::new(),
                         ),
                     })

@@ -10,6 +10,7 @@ ir-eval = { path = "../../ir-eval" }
 unarm = { version = "2.3.0", default-features = false, features = ["arm", "thumb", "v4t"] }
 
 [dev-dependencies]
+ir-analysis = { path = "../../ir-analysis" }
 ir-passes = { path = "../../ir-passes" }
 
 [lints]

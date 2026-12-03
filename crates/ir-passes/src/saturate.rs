@@ -22,7 +22,24 @@ type Widths = HashMap<ValueId, Width>;
 /// Simplify total bitvector DAGs in verified L1 without moving any architectural events.
 /// Block boundaries, effects, and operations without an egglog encoding cut the DAG into regions.
 pub fn saturate(f: &mut Function) -> Result<(), String> {
-    saturate_impl(f, None)
+    saturate_with_facts(f, &HashMap::new())
+}
+
+/// Known-zero and known-one bits of an SSA definition, for widths up to 64.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownBits {
+    pub zero: u64,
+    pub one: u64,
+}
+
+/// Run [`saturate`] with facts that hold whenever each keyed SSA value is defined.
+/// The caller supplies the facts; this pass validates their IDs, widths, and masks,
+/// not their truth. Facts that only hold along particular uses cannot be supplied.
+pub fn saturate_with_facts(
+    f: &mut Function,
+    facts: &HashMap<ValueId, KnownBits>,
+) -> Result<(), String> {
+    saturate_impl(f, facts, None)
 }
 
 /// Egglog match counts for a single saturation pass.
@@ -35,8 +52,16 @@ pub struct SaturationStats {
 
 /// Run [`saturate`] and also collect counts from egglog's run reports.
 pub fn saturate_profiled(f: &mut Function) -> Result<SaturationStats, String> {
+    saturate_with_facts_profiled(f, &HashMap::new())
+}
+
+/// Run [`saturate_with_facts`] and also collect counts from egglog's run reports.
+pub fn saturate_with_facts_profiled(
+    f: &mut Function,
+    facts: &HashMap<ValueId, KnownBits>,
+) -> Result<SaturationStats, String> {
     let mut profile = Profile::new()?;
-    saturate_impl(f, Some(&mut profile))?;
+    saturate_impl(f, facts, Some(&mut profile))?;
     Ok(SaturationStats {
         matches: profile.matches,
     })
@@ -62,7 +87,8 @@ impl Profile {
             let (span, name) = if let ResolvedCommand::Function { span, .. } = command {
                 (span, None)
             } else if let ResolvedCommand::Rule { rule } = command {
-                (rule.span, Some(rule.name))
+                let name = (rule.name != registry::ZERO_PROJECTION).then_some(rule.name);
+                (rule.span, name)
             } else {
                 continue;
             };
@@ -93,6 +119,9 @@ impl Profile {
 
     fn record(&mut self, graph: &EGraph) -> Result<(), String> {
         for (key, &count) in &graph.get_overall_run_report().num_matches_per_rule {
+            if key.as_ref() == registry::ZERO_PROJECTION {
+                continue;
+            }
             let &slug = self
                 .slugs
                 .get(key.as_ref())
@@ -103,9 +132,14 @@ impl Profile {
     }
 }
 
-fn saturate_impl(f: &mut Function, mut profile: Option<&mut Profile>) -> Result<(), String> {
+fn saturate_impl(
+    f: &mut Function,
+    facts: &HashMap<ValueId, KnownBits>,
+    mut profile: Option<&mut Profile>,
+) -> Result<(), String> {
     let mut widths = Widths::new();
     let mut uses = HashMap::new();
+    let mut constants = HashMap::new();
     for &param in &f.params {
         widths.insert(param.id, param.width);
     }
@@ -124,9 +158,33 @@ fn saturate_impl(f: &mut Function, mut profile: Option<&mut Profile>) -> Result<
         }
         for inst in &block.insts {
             inst.args.iter().for_each(&mut count_use);
+            if !facts.is_empty()
+                && let Op::Const(bits) = &inst.op
+                && bits.width().bits() <= 64
+            {
+                constants.insert(inst.results[0].id, bits);
+            }
         }
         block.term.visit_operands(&mut count_use);
     }
+    for (id, bits) in facts {
+        let width = widths
+            .get(id)
+            .ok_or_else(|| format!("known bits reference unknown SSA value {id:?}"))?;
+        if width.bits() > 64 {
+            return Err(format!("known bits width for {id:?} exceeds 64: {width}"));
+        }
+        if bits.zero & bits.one != 0 {
+            return Err(format!("known-zero and known-one masks overlap for {id:?}"));
+        }
+        if (bits.zero | bits.one) & !low_mask(width.bits()) != 0 {
+            return Err(format!("known bits masks exceed {width} for {id:?}"));
+        }
+    }
+    let facts = Facts {
+        values: facts,
+        constants,
+    };
 
     let mut fresh = 0;
     let mut aliases = HashMap::new();
@@ -160,6 +218,7 @@ fn saturate_impl(f: &mut Function, mut profile: Option<&mut Profile>) -> Result<
                 region,
                 roots,
                 &widths,
+                &facts,
                 fresh,
                 profile.as_deref_mut(),
             )? {
@@ -295,6 +354,153 @@ fn operand_width(o: &Operand, widths: &Widths) -> Width {
     }
 }
 
+fn low_mask(bits: u16) -> u64 {
+    u64::MAX >> (64 - bits)
+}
+
+struct Facts<'a> {
+    values: &'a HashMap<ValueId, KnownBits>,
+    constants: HashMap<ValueId, &'a Bits>,
+}
+
+impl Facts<'_> {
+    fn operand(&self, operand: &Operand, mask: u64) -> KnownBits {
+        let constant = match operand {
+            Operand::Imm(bits) => Some(bits),
+            Operand::Value(id) => self.constants.get(id).copied(),
+        };
+        if let Some(bits) = constant {
+            return literal_mask(bits, mask);
+        }
+        value_id(operand)
+            .and_then(|id| self.values.get(&id).copied())
+            .unwrap_or_default()
+    }
+
+    fn seed_value(
+        &self,
+        state: &mut FullState<'_, '_>,
+        id: ValueId,
+        width: Width,
+        value: Value,
+    ) -> Result<(), Error> {
+        if self.values.is_empty() || width.bits() > 64 {
+            return Ok(());
+        }
+        let bits = if let Some(constant) = self.constants.get(&id) {
+            literal_mask(constant, low_mask(width.bits()))
+        } else if let Some(&known) = self.values.get(&id) {
+            known
+        } else {
+            return Ok(());
+        };
+        seed_known(state, width, value, bits)
+    }
+
+    fn seed_literal(
+        &self,
+        state: &mut FullState<'_, '_>,
+        bits: &Bits,
+        value: Value,
+    ) -> Result<(), Error> {
+        if !self.values.is_empty() && bits.width().bits() <= 64 {
+            seed_known(
+                state,
+                bits.width(),
+                value,
+                literal_mask(bits, low_mask(bits.width().bits())),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn seed_mask(
+        &self,
+        state: &mut FullState<'_, '_>,
+        op: Binary,
+        width: u16,
+        (a, ea): (&Operand, Value),
+        (b, eb): (&Operand, Value),
+    ) -> Result<(), Error> {
+        // Seed only pairs that can be consumed; the Cartesian product of region
+        // values could exhaust the tuple budget before the first rewrite round.
+        let mask = low_mask(width);
+        let a = self.operand(a, mask);
+        let b = self.operand(b, mask);
+        let w = i64::from(width);
+        if op == Binary::And {
+            if a.zero | b.one == mask {
+                state.add("FactAndIdentity", (w, ea, eb))?;
+            }
+            if b.zero | a.one == mask {
+                state.add("FactAndIdentity", (w, eb, ea))?;
+            }
+            if a.zero | b.zero == mask {
+                state.add("FactDisjoint", (w, ea, eb))?;
+            }
+        } else {
+            if a.one | b.zero == mask {
+                state.add("FactOrIdentity", (w, ea, eb))?;
+            }
+            if b.one | a.zero == mask {
+                state.add("FactOrIdentity", (w, eb, ea))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_extension(
+        &self,
+        state: &mut FullState<'_, '_>,
+        signed: bool,
+        width: u16,
+        narrow: u16,
+        (operand, value): (&Operand, Value),
+    ) -> Result<(), Error> {
+        let mask = low_mask(width);
+        let bits = self.operand(operand, mask);
+        let high = mask ^ low_mask(narrow);
+        let key = (i64::from(width), i64::from(narrow), value);
+        if signed {
+            // The retained sign bit must agree with every discarded bit.
+            let sign_and_high = high | (1 << (narrow - 1));
+            if bits.zero & sign_and_high == sign_and_high
+                || bits.one & sign_and_high == sign_and_high
+            {
+                state.add("FactSignExt", key)?;
+            }
+        } else if bits.zero & high == high {
+            state.add("FactZeroExt", key)?;
+        }
+        Ok(())
+    }
+}
+
+fn literal_mask(bits: &Bits, mask: u64) -> KnownBits {
+    let one = bits.low_u64();
+    KnownBits {
+        zero: mask ^ one,
+        one,
+    }
+}
+
+fn seed_known(
+    state: &mut FullState<'_, '_>,
+    width: Width,
+    value: Value,
+    bits: KnownBits,
+) -> Result<(), Error> {
+    if bits.zero | bits.one != 0 {
+        let w = i64::from(width.bits());
+        // The egglog integers are carriers for the patterns, not signed quantities.
+        state.add("KnownBits", (w, value, bits.zero as i64, bits.one as i64))?;
+        if bits.zero == low_mask(width.bits()) {
+            state.add("FactWidthMask", (w, bits.zero as i64))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Constants<'a> {
     ids: HashMap<&'a Bits, i64>,
@@ -320,7 +526,7 @@ impl<'a> Constants<'a> {
             return state.add("K", (w, i64::from(k)));
         }
         // Negative leaf IDs denote interned full-width bit patterns; nonnegative IDs
-        // refer to boundary SSA values. No algebra peeks at an opaque immediate.
+        // refer to boundary SSA values. Only the host inspects opaque immediates.
         let token = *self.ids.entry(bits).or_insert_with(|| {
             self.literals.push(bits);
             -(self.literals.len() as i64)
@@ -331,20 +537,27 @@ impl<'a> Constants<'a> {
 
 struct Inputs<'a> {
     widths: &'a Widths,
+    facts: &'a Facts<'a>,
     values: HashMap<ValueId, Value>,
     constants: Constants<'a>,
+    lows: HashMap<ValueId, (&'a Operand, Value)>,
 }
 
 impl<'a> Inputs<'a> {
     fn arg(&mut self, state: &mut FullState<'_, '_>, operand: &'a Operand) -> Result<Value, Error> {
         match operand {
-            Operand::Imm(bits) => self.constants.insert(state, bits),
+            Operand::Imm(bits) => {
+                let value = self.constants.insert(state, bits)?;
+                self.facts.seed_literal(state, bits, value)?;
+                Ok(value)
+            }
             Operand::Value(id) => {
                 if let Some(value) = self.values.get(id) {
                     return Ok(*value);
                 }
                 let value =
                     state.add("Leaf", (i64::from(self.widths[id].bits()), i64::from(id.0)))?;
+                self.facts.seed_value(state, *id, self.widths[id], value)?;
                 self.values.insert(*id, value);
                 Ok(value)
             }
@@ -366,12 +579,18 @@ impl<'a> Inputs<'a> {
                 state.add(head, (w, a))?
             }
             (Op::Binary(op), [a, b]) => {
-                let input = i64::from(operand_width(a, self.widths).bits());
-                let a = self.arg(state, a)?;
-                let b = self.arg(state, b)?;
+                let width = operand_width(a, self.widths).bits();
+                let ea = self.arg(state, a)?;
+                let eb = self.arg(state, b)?;
+                if !self.facts.values.is_empty()
+                    && width <= 64
+                    && matches!(op, Binary::And | Binary::Or)
+                {
+                    self.facts.seed_mask(state, *op, width, (a, ea), (b, eb))?;
+                }
                 state.add(
                     binary_head(*op).expect("supported binary operation"),
-                    (input, a, b),
+                    (i64::from(width), ea, eb),
                 )?
             }
             (Op::Select, [cond, a, b]) => {
@@ -382,17 +601,20 @@ impl<'a> Inputs<'a> {
             }
             (Op::Extract { .. } | Op::Trunc(_), [a]) => {
                 let input = i64::from(operand_width(a, self.widths).bits());
-                let a = self.arg(state, a)?;
-                if let Op::Extract { lo, .. } = inst.op {
-                    if lo == 0 {
-                        state.add("Low", (w, input, a))?
-                    } else if w == 1 && i64::from(lo) + 1 == input {
-                        state.add("Sign", (input, a))?
+                let ea = self.arg(state, a)?;
+                if let Op::Extract { lo, .. } = inst.op
+                    && lo != 0
+                {
+                    if w == 1 && i64::from(lo) + 1 == input {
+                        state.add("Sign", (input, ea))?
                     } else {
-                        state.add("Slice", (w, input, i64::from(lo), a))?
+                        state.add("Slice", (w, input, i64::from(lo), ea))?
                     }
                 } else {
-                    state.add("Low", (w, input, a))?
+                    if !self.facts.values.is_empty() && input <= 64 && w < input {
+                        self.lows.insert(out.id, (a, ea));
+                    }
+                    state.add("Low", (w, input, ea))?
                 }
             }
             (Op::ZExt(_) | Op::SExt(_), [a]) => {
@@ -402,12 +624,24 @@ impl<'a> Inputs<'a> {
                     "Sext"
                 };
                 let input = i64::from(operand_width(a, self.widths).bits());
+                if let Some(low) = value_id(a).and_then(|id| self.lows.get(&id).copied())
+                    && i64::from(operand_width(low.0, self.widths).bits()) == w
+                {
+                    self.facts.seed_extension(
+                        state,
+                        head == "Sext",
+                        out.width.bits(),
+                        operand_width(a, self.widths).bits(),
+                        low,
+                    )?;
+                }
                 let a = self.arg(state, a)?;
                 state.add(head, (w, input, a))?
             }
             // Input must be verified SSA, and the region contains only supported ops.
             _ => unreachable!("invalid saturation input: {inst:?}"),
         };
+        self.facts.seed_value(state, out.id, out.width, value)?;
         self.values.insert(out.id, value);
         Ok(())
     }
@@ -420,6 +654,7 @@ fn rewrite_region(
     region: &[Inst],
     roots: impl Iterator<Item = Binding>,
     widths: &Widths,
+    facts: &Facts<'_>,
     fresh: u64,
     profile: Option<&mut Profile>,
 ) -> Result<Option<RegionRewrite>, String> {
@@ -440,8 +675,10 @@ fn rewrite_region(
     let mut graph = template.clone();
     let mut inputs = Inputs {
         widths,
+        facts,
         values: HashMap::new(),
         constants: Constants::default(),
+        lows: HashMap::new(),
     };
     graph
         .update(|mut state| {

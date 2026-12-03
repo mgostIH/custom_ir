@@ -72,6 +72,7 @@ pub(super) fn show(d: &Discovery, a: &Analysis) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        println!("  {}", ir_analysis::value::compare_saturation(f)?);
         let sig = &a.signatures[&entry];
         println!(
             "  Signature evidence: [{}] -> [{}]",

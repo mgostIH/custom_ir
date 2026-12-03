@@ -84,9 +84,10 @@ fn constructor(head: &str) -> Option<LeanConstructor> {
 
 fn export(source: &str, with_proofs: bool) -> Result<String, String> {
     let rules = registry::parse(source)?;
-    let mut out = String::from(
-        "import Init.Data.BitVec.Basic\n\nnamespace IRRewrite\n\nset_option autoImplicit false\n",
-    );
+    let mut out = String::from(concat!(
+        "import Init.Data.BitVec.Basic\n\nnamespace IRRewrite\n\nset_option autoImplicit false\n\n",
+        include_str!("guards.lean"),
+    ));
     for Rewrite {
         name,
         lhs,
@@ -110,6 +111,7 @@ fn append_proofs<'a>(out: &mut String, rules: impl Iterator<Item = &'a str>) {
         include_str!("proofs/shifts.lean"),
         include_str!("proofs/widths.lean"),
         include_str!("proofs/flags.lean"),
+        include_str!("proofs/conditional.lean"),
         "\nnamespace IRRewrite\n\nstructure RegistryValid : Prop where\n",
     ));
     // Generate the certificate from the parsed registry, not the proof files. A
@@ -215,16 +217,59 @@ impl<'a> Scope<'a> {
     }
 
     fn guard(&mut self, term: &Form<'a>) -> Result<(), String> {
-        if let List(fields) = term
-            && let [Atom(op @ ("<" | "<=" | "=")), a, b] = fields.as_slice()
-        {
-            let a = self.guard_arg(a)?;
-            let b = self.guard_arg(b)?;
-            let op = if *op == "<=" { "≤" } else { op };
-            self.require(format!("{a} {op} {b}"));
-            return Ok(());
+        if let List(fields) = term {
+            match fields.as_slice() {
+                [Atom(op @ ("<" | "<=" | "=")), a, b] => {
+                    let a = self.guard_arg(a)?;
+                    let b = self.guard_arg(b)?;
+                    let op = if *op == "<=" { "≤" } else { op };
+                    self.require(format!("{a} {op} {b}"));
+                    return Ok(());
+                }
+                [Atom(op @ "FactZero"), w, _] => {
+                    return self.fact_guard(op, w, None, &fields[2..]);
+                }
+                [Atom(op @ ("FactAndIdentity" | "FactOrIdentity" | "FactDisjoint")), w, _, _] => {
+                    return self.fact_guard(op, w, None, &fields[2..]);
+                }
+                [Atom(op @ ("FactZeroExt" | "FactSignExt")), w, k, _] => {
+                    return self.fact_guard(op, w, Some(k), &fields[3..]);
+                }
+                _ => {}
+            }
         }
         Err(format!("unsupported guard: {term:?}"))
+    }
+
+    fn fact_guard(
+        &mut self,
+        op: &str,
+        width: &Form<'a>,
+        narrow: Option<&Form<'a>>,
+        args: &[Form<'a>],
+    ) -> Result<(), String> {
+        let w = self.index(width, false)?;
+        self.require(format!("{w} ≤ 64"));
+        let mut predicate = op.to_owned();
+        if let Some(narrow) = narrow {
+            let k = self.index(narrow, false)?;
+            self.require(format!("0 < {k}"));
+            self.require(format!("{k} < {w}"));
+            write!(predicate, " {k}").expect("String write");
+        }
+        for arg in args {
+            let Atom(name) = arg else {
+                return Err(format!(
+                    "expected fact guard expression metavariable: {arg:?}"
+                ));
+            };
+            if self.value(name, None)? != w {
+                return Err(format!("inconsistent fact guard expression width: {name}"));
+            }
+            write!(predicate, " v_{name}").expect("String write");
+        }
+        self.require(predicate);
+        Ok(())
     }
 
     fn value(&mut self, name: &'a str, expected: Option<Index<'a>>) -> Result<Index<'a>, String> {
@@ -469,6 +514,12 @@ mod tests {
             ("(+ k j)", "(- k j)"),
             ("(Pow2 w (- n 1))", "(Pow2 w (- n 2))"),
             ("(Pow2 w (- n 1))", "(Pow2 w (- unbound 1))"),
+            ("(FactZero w b)", "(FactUnknown w b)"),
+            ("(FactZero w b)", "(FactZero w)"),
+            ("(FactZero w b)", "(FactZero w fresh)"),
+            ("(FactZero w b)", "(FactZero w (K w 0))"),
+            ("(FactZero w b)", "(FactZero 1 b)"),
+            ("(FactZeroExt w k a)", "(FactZeroExt w fresh a)"),
         ] {
             assert!(
                 RULES.contains(from),

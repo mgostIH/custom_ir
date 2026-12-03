@@ -71,6 +71,53 @@ fn lift_fixture(
     Ok((entry, units))
 }
 
+#[test]
+fn proven_alignment_removes_load_rotation_in_lifted_arm_and_thumb() -> Result<(), String> {
+    // ARM: bic r1,r0,#3; ldr r2,[r1]; bx lr.
+    // Thumb: lsrs r0,#2; lsls r0,#2; ldr r2,[r0]; bx lr.
+    // No assumption on incoming r0, SP or RAM contents.
+    for (mode, hex) in [
+        (ARM, "03 10 c0 e3 00 20 91 e5 1e ff 2f e1"),
+        (THUMB, "80 08 80 00 02 68 70 47"),
+    ] {
+        let (entry, units) = lift_fixture(Gba, mode, hex)?;
+        let f = canonicalize(&link(entry, &units)?)?;
+        let rotates = |f: &Function| {
+            f.blocks.iter().flat_map(|b| &b.insts)
+                .filter(|i| i.op == Op::Binary(ir_core::ast::Binary::Ror)).count()
+        };
+        assert!(rotates(&f) > 0, "missing load rotation in fixture: {f}");
+        let optimized = ir_analysis::value::optimize_with_facts(f)?;
+        assert_eq!(rotates(&optimized), 0, "{optimized}");
+        assert!(optimized.blocks.iter().flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::ReadMem(_))));
+    }
+    Ok(())
+}
+
+#[test]
+fn mask_mips_fact_guided_profile() -> Result<(), String> {
+    let (entry, units) = lift_fixture(arch_mips::Vr4300, arch_mips::MIPS,
+        include_str!("fixtures/mask-mips.hex"))?;
+    let f = canonicalize(&link(entry, &units)?)?;
+    let counts = ir_analysis::value::compare_saturation(&f)?;
+    println!("mask-mips: {counts}");
+    let optimized = ir_analysis::value::optimize_with_facts(f)?;
+    let executable = ir_eval::Executable::new(&optimized)?;
+    let bits = |v| ir_core::ast::Bits::from_u64(Width::B64, v);
+    for word in [0x8000_0000u32, 0xffff_ffff, 0xff12_3456] {
+        let mut ram = ir_eval::memory::Ram {
+            base: 0,
+            bytes: word.to_be_bytes().into(),
+            regs: BTreeMap::from([(RegId(4), bits(0)), (RegId(31), bits(0x1000))]),
+        };
+        assert_eq!(executable.start(&[])?.run(&mut ram, 100)?,
+            ir_eval::Exit::IndirectJump(Address { context: arch_mips::MIPS, pc: 0x1000 }));
+        assert_eq!(ram.regs[&RegId(2)].low_u64(), u64::from((word & 0x00ff_ffff) + 1));
+    }
+    Ok(())
+}
+
 fn assert_recovered_list_and_spill(
     analysis: &Analysis,
     function: &Function,

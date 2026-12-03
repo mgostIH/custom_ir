@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 
 use arch_common::{Lifter, Window};
 use arch_gba::{ARM, Gba};
@@ -7,7 +8,10 @@ use ir_core::{ast::*, provenance::Address, text::parse, verify::verify};
 use ir_eval::{Executable, Exit, memory::Ram};
 use ir_passes::{
     canonicalize, cfg,
-    saturate::{saturate, saturate_profiled},
+    saturate::{
+        KnownBits, RULES, registry, saturate, saturate_profiled, saturate_with_facts,
+        saturate_with_facts_profiled,
+    },
 };
 
 fn assert_parity<const N: usize>(
@@ -160,6 +164,268 @@ fn profiled_includes_unmatched_rules_without_live_regions() -> Result<(), String
     assert_eq!(stats.matches["xor-self"], 0);
     assert!(stats.matches.values().all(|&count| count == 0));
     assert!(f.blocks[0].insts.is_empty());
+    Ok(())
+}
+
+fn fact(id: ValueId, zero: u64, one: u64) -> (ValueId, KnownBits) {
+    (id, KnownBits { zero, one })
+}
+
+#[test]
+fn supplied_facts_remove_variable_shifts_masks_and_extensions() -> Result<(), String> {
+    let before = parse(
+        "fn @facts(%x: bv64, %mask: bv64, %upper: bv64, %subset: bv64, %count: bv64, %neg: bv64)
+            -> (bv64, bv64, bv64, bv64, bv64, bv64, bv64, bv64, bv64, bv64, bv64) {
+        entry:
+            %shl: bv64 = shl %x, %count
+            %lshr: bv64 = lshr %x, %count
+            %ashr: bv64 = ashr %x, %count
+            %rol: bv64 = rol %x, %count
+            %ror: bv64 = ror %x, %count
+            %and_imm: bv64 = and 0xffffffff:bv64, %x
+            %and_value: bv64 = and %x, %mask
+            %or: bv64 = or %x, %subset
+            %disjoint: bv64 = and %x, %upper
+            %low: bv32 = trunc[bv32] %x
+            %zext: bv64 = zext[bv64] %low
+            %sign: bv8 = extract[0, bv8] %neg
+            %sext: bv64 = sext[bv64] %sign
+            ret %shl, %lshr, %ashr, %rol, %ror, %and_imm, %and_value, %or, %disjoint, %zext, %sext
+        }",
+    )?;
+    verify(&before)?;
+    let [x, mask, upper, subset, count, neg] = before.params.as_slice() else {
+        return Err("unexpected test parameters".into());
+    };
+    let lower = u64::from(u32::MAX);
+    let set = 0x1_0001;
+    let facts = HashMap::from([
+        fact(x.id, !lower, set),
+        fact(mask.id, 0, lower),
+        fact(upper.id, lower, 0),
+        fact(subset.id, !set, 0),
+        fact(count.id, u64::MAX, 0),
+        fact(neg.id, 0, !0x7f),
+    ]);
+
+    let mut after = before.clone();
+    let stats = saturate_with_facts_profiled(&mut after, &facts)?;
+    verify(&after)?;
+    let mut repeat = before.clone();
+    saturate_with_facts(&mut repeat, &facts)?;
+    assert_eq!(repeat, after);
+    assert!(after.blocks[0].insts.is_empty());
+    let mut expected = vec![Operand::Value(x.id); 11];
+    expected[8] = Operand::Imm(Bits::from_u64(Width::B64, 0));
+    expected[10] = Operand::Value(neg.id);
+    assert_eq!(after.blocks[0].term, Term::Return(expected));
+    let mut baseline = before.clone();
+    let unconditional = saturate_profiled(&mut baseline)?;
+    let mut empty = before.clone();
+    let empty_stats = saturate_with_facts_profiled(&mut empty, &HashMap::new())?;
+    assert_eq!(empty, baseline);
+    assert_eq!(empty_stats, unconditional);
+    for name in [
+        "shl-fact-zero-amount",
+        "lshr-fact-zero-amount",
+        "ashr-fact-zero-amount",
+        "rotl-fact-zero-amount",
+        "rotr-fact-zero-amount",
+        "and-fact-identity",
+        "or-fact-identity",
+        "and-fact-disjoint",
+        "zext-fact-roundtrip",
+        "sext-fact-roundtrip",
+    ] {
+        assert!(stats.matches[name] > 0, "{name}");
+        assert_eq!(unconditional.matches[name], 0, "{name}");
+    }
+    assert_parity(
+        &before,
+        &after,
+        [
+            [set, lower, !lower, set, 0, !0x7f],
+            [lower, u64::MAX, 0, 0, 0, u64::MAX],
+            [set | 0x8000_0000, lower, 1 << 63, 1, 0, !0x20],
+        ]
+        .map(|case| case.map(|x| Bits::from_u64(Width::B64, x))),
+    )
+}
+
+#[test]
+fn fact_guards_need_all_discarded_bits_and_the_retained_sign() -> Result<(), String> {
+    let before = parse(
+        "fn @partial(%x: bv32, %y: bv32, %count: bv32) -> (bv32, bv32, bv32, bv32, bv32) {
+        entry:
+            %shift: bv32 = ror %x, %count
+            %and: bv32 = and %x, %y
+            %or: bv32 = or %x, %y
+            %sign: bv8 = trunc[bv8] %y
+            %sx: bv32 = sext[bv32] %sign
+            %low: bv8 = trunc[bv8] %x
+            %zx: bv32 = zext[bv32] %low
+            ret %shift, %and, %or, %sx, %zx
+        }",
+    )?;
+    verify(&before)?;
+    let facts = HashMap::from([
+        fact(before.params[0].id, 0x7fff_ff00, 0),
+        fact(before.params[1].id, 0xffff_ff00, 0),
+        fact(before.params[2].id, 0xffff_fffe, 0),
+    ]);
+    let mut after = before.clone();
+    let stats = saturate_with_facts_profiled(&mut after, &facts)?;
+    verify(&after)?;
+    assert!(
+        stats
+            .matches
+            .iter()
+            .all(|(name, &count)| !name.contains("-fact-") || count == 0)
+    );
+    assert_eq!(after, before);
+    assert_parity(
+        &before,
+        &after,
+        [[0x8000_0081, 0x81, 1], [0x80, 1, 0]]
+            .map(|case| case.map(|x| Bits::from_u64(Width::B32, x))),
+    )
+}
+
+#[test]
+fn facts_on_original_ssa_definitions_survive_region_cuts_and_aliases() -> Result<(), String> {
+    let mut source = String::from(
+        "fn @cuts(%x: bv32, %count: bv32) -> (bv32, bv32) {
+        entry:
+            %local: bv32 = sub %count, %count
+            %first: bv32 = rol %x, %local\n",
+    );
+    // The final copy is exported from the full region and used as a leaf in the next.
+    for i in 0..126 {
+        writeln!(source, "%copy{i}: bv32 = or %count, 0:bv32").expect("writing to a string");
+    }
+    source.push_str(
+        "%second: bv32 = lshr %x, %copy125
+         barrier[2]
+         %third: bv32 = ashr %second, %copy125
+         ret %first, %third
+         }",
+    );
+    let mut f = parse(&source)?;
+    verify(&f)?;
+    let facts = HashMap::from([
+        fact(f.blocks[0].insts[0].results[0].id, 0xffff_ffff, 0),
+        fact(f.blocks[0].insts[127].results[0].id, 0xffff_ffff, 0),
+    ]);
+    let before = f.clone();
+    let stats = saturate_with_facts_profiled(&mut f, &facts)?;
+    verify(&f)?;
+    assert!(stats.matches["rotl-fact-zero-amount"] > 0);
+    assert!(stats.matches["lshr-fact-zero-amount"] > 0);
+    assert!(stats.matches["ashr-fact-zero-amount"] > 0);
+    assert_eq!(f.blocks[0].insts, vec![before.blocks[0].insts[129].clone()]);
+    assert_eq!(
+        f.blocks[0].term,
+        Term::Return(vec![Operand::Value(f.params[0].id); 2])
+    );
+    assert_parity(
+        &before,
+        &f,
+        [0, 1, u64::from(u32::MAX)].map(|x| [x, 0].map(|x| Bits::from_u64(Width::B32, x))),
+    )
+}
+
+#[test]
+fn malformed_fact_maps_fail_before_any_rewrite() -> Result<(), String> {
+    let before = parse(
+        "fn @invalid(%x: bv8, %wide: bv65) -> bv8 {
+        entry:
+            %zero: bv8 = xor %x, %x
+            ret %zero
+        }",
+    )?;
+    verify(&before)?;
+    let p = before.params[0].id;
+    for ((id, bits), error) in [
+        (fact(ValueId(u32::MAX), 0, 0), "unknown SSA value"),
+        (fact(before.params[1].id, 0, 0), "exceeds 64"),
+        (fact(p, 4, 4), "masks overlap"),
+        (fact(p, 0, 256), "masks exceed"),
+    ] {
+        let mut f = before.clone();
+        let got = saturate_with_facts(&mut f, &HashMap::from([(id, bits)]))
+            .expect_err("invalid fact map");
+        assert!(got.contains(error), "{got}");
+        assert_eq!(f, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn address_alignment_uses_a_constant_across_an_effect_boundary() -> Result<(), String> {
+    let before = parse(
+        "fn @align(%ptr: bv32) -> (bv32, bv32) {
+        entry:
+            %keep: bv32 = const 0xfffffffc
+            barrier[2]
+            %word: bv32 = and %ptr, %keep
+            %lane: bv32 = and %ptr, 3:bv32
+            ret %word, %lane
+        }",
+    )?;
+    verify(&before)?;
+    let ptr = before.params[0].id;
+    let mut after = before.clone();
+    saturate_with_facts(&mut after, &HashMap::from([fact(ptr, 3, 0)]))?;
+    verify(&after)?;
+    assert_eq!(after.blocks[0].insts, vec![before.blocks[0].insts[1].clone()]);
+    assert_eq!(
+        after.blocks[0].term,
+        Term::Return(vec![
+            Operand::Value(ptr),
+            Operand::Imm(Bits::from_u64(Width::B32, 0)),
+        ])
+    );
+    assert_parity(
+        &before,
+        &after,
+        [0, 0x8000_0004, 0xffff_fffc].map(|x| [Bits::from_u64(Width::B32, x)]),
+    )
+}
+
+#[test]
+fn registry_checks_the_host_fact_relation_signatures() -> Result<(), String> {
+    let rules = registry::parse(RULES)?;
+    let disjoint = rules
+        .iter()
+        .find(|rule| rule.name == "and-fact-disjoint")
+        .ok_or("missing guarded rewrite")?;
+    assert!(matches!(
+        disjoint.guards.as_slice(),
+        [registry::Form::List(terms)] if matches!(
+            terms.as_slice(),
+            [
+                registry::Form::Atom("FactDisjoint"),
+                registry::Form::Atom("w"),
+                registry::Form::Atom("a"),
+                registry::Form::Atom("b"),
+            ]
+        )
+    ));
+    let declaration = "(relation FactDisjoint (i64 E E))";
+    for invalid in [
+        "",
+        "(relation FactDisjoint (i64 i64 E))",
+        "(relation FactDisjoint (i64 E E)) (relation FactDisjoint (i64 E E))",
+    ] {
+        assert!(registry::parse(&RULES.replace(declaration, invalid)).is_err());
+    }
+    let zero_projection = "(KnownBits w a mask 0) (FactWidthMask w mask)";
+    for invalid in [
+        "(KnownBits w a mask one) (FactWidthMask w mask)",
+        "(KnownBits w a mask 0)",
+    ] {
+        assert!(registry::parse(&RULES.replace(zero_projection, invalid)).is_err());
+    }
     Ok(())
 }
 

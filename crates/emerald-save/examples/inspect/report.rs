@@ -848,6 +848,7 @@ pub(super) fn show(
             report.function_label(function),
             body.blocks.len()
         );
+        println!("  {}", ir_analysis::value::compare_saturation(body)?);
         show_effects(&effects[&function]);
         report.signature(function);
         report.frame(function);

@@ -11,6 +11,7 @@ pub use readonly::{
     fold_readonly_memory_with_sites,
 };
 pub mod saturate;
+pub use saturate::{KnownBits, saturate_with_facts, saturate_with_facts_profiled};
 pub mod simplify;
 
 /// Produce an independent analysis artifact. Neither L0 nor its byte provenance is mutated.
