@@ -1,0 +1,204 @@
+use std::{collections::BTreeSet, path::Path};
+
+use arch_gba::{ARM, THUMB};
+use ir_core::ast::ContextId;
+use ir_sat::spec::{DifferentialOptions, ExactLimits};
+
+use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
+
+pub(super) const DEFAULT_REAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Github/pokeemerald");
+pub(super) const USAGE: &str = "\
+Usage: verify_spec SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
+       verify_spec --demo NAME [--real [CHECKOUT]] [--mutant] [OPTIONS]\n\
+\n\
+Choose one source:\n\
+  --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
+  --elf GAME.elf --rom GAME.gba (--symbol NAME | --entry ADDRESS) [--mode arm|thumb]\n\
+                                           independently checked ELF/ROM pair\n\
+  --rom GAME.gba --entry ADDRESS --mode arm|thumb\n\
+                                           raw GBA ROM, absolute Game Pak address\n\
+  --fixture                                built-in Thumb adds r0,#1; bx lr\n\
+  --demo NAME                              GetCameraCoords, SetCameraCoords,\n\
+                                           CalculateChecksum, GetBackgroundEventAtPosition\n\
+\n\
+Options:\n\
+  --sat (default)                          exact proof under the explicit interface\n\
+  --max-blocks N --max-states N --max-gates N --max-conflicts N --max-bytes N\n\
+  --proof-dir DIR                          write miter.cnf and proof.drat on proof\n\
+  --fuzz                                   seeded differential testing (not proof)\n\
+  --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
+  --counterexample FILE                    save a mismatch as replayable JSON\n\
+  --replay FILE                            run that concrete case, not a proof\n\
+  --block-budget N                         differential/replay fuel (default 8192)\n\
+  --lift-budget N                          maximum decoded windows (default 4096)\n\
+  --assume-aligned-loads                   GBA view requiring naturally aligned dynamic loads\n\
+  --help                                   show usage and interface JSON format\n\
+\n\
+Real checksum example: --demo CalculateChecksum --real --fuzz";
+
+pub(super) enum Guest<'a> {
+    Ir(&'a Path),
+    Elf { elf: &'a Path, rom: &'a Path, entry: ElfEntry<'a>, mode: Option<ContextId> },
+    Raw { rom: &'a Path, entry: u64, mode: ContextId },
+    Fixture,
+}
+
+pub(super) enum Input<'a> {
+    Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
+    Demo { name: &'a str, real: Option<Real<'a>>, mutant: bool },
+}
+
+pub(super) enum Real<'a> { DefaultCheckout, Checkout(&'a Path) }
+
+pub(super) enum Check<'a> {
+    Exact { limits: ExactLimits, proof_dir: Option<&'a Path> },
+    Differential(DifferentialOptions),
+    Replay { file: &'a Path, block_budget: u64 },
+}
+
+pub(super) struct Options<'a> {
+    pub input: Input<'a>,
+    pub check: Check<'a>,
+    pub aligned: bool,
+    pub lift_budget: usize,
+    pub counterexample: Option<&'a Path>,
+}
+
+#[derive(Clone, Copy)]
+enum Engine { Sat, Fuzz }
+
+pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
+    if matches!(args, [only] if matches!(only.as_ref(), "--help" | "-h")) { return Ok(None); }
+    let mut args = args.iter().map(AsRef::as_ref).peekable();
+    let mut seen = BTreeSet::new();
+    let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
+    let (mut entry, mut symbol, mut mode, mut demo, mut real) = (None, None, None, None, None);
+    let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
+    let mut exact = ExactLimits::default();
+    let mut diff = DifferentialOptions::default();
+    let mut lift_budget = DEFAULT_LIFT_BUDGET;
+    while let Some(arg) = args.next() {
+        let flag = match arg {
+            "--guest" => "--guest-ir",
+            "--spec-ir" => "--spec",
+            "--address" => "--entry",
+            "--exact" => "--sat",
+            "--differential" => "--fuzz",
+            "--cex" => "--counterexample",
+            _ => arg,
+        };
+        if !seen.insert(flag) { return Err(format!("repeated option {flag}")); }
+        let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty())
+            .ok_or_else(|| format!("{flag} requires a value"));
+        match flag {
+            "--guest-ir" => guest_ir = Some(Path::new(value()?)),
+            "--spec" => spec = Some(Path::new(value()?)),
+            "--contract" => contract = Some(Path::new(value()?)),
+            "--elf" => elf = Some(Path::new(value()?)),
+            "--rom" => rom = Some(Path::new(value()?)),
+            "--entry" => entry = Some(integer(value()?, flag)?),
+            "--mode" => mode = Some(gba_mode(value()?)?),
+            "--symbol" => symbol = Some(value()?),
+            "--demo" => demo = Some(value()?),
+            "--real" => real = Some(if let Some(dir) = args.next_if(|next| !next.starts_with('-')) {
+                if dir.is_empty() { return Err("--real checkout is empty".into()); }
+                Real::Checkout(Path::new(dir))
+            } else { Real::DefaultCheckout }),
+            "--mutant" | "--fixture" | "--assume-aligned-loads" => (),
+            "--sat" => engine = Some(Engine::Sat),
+            "--fuzz" => engine = Some(Engine::Fuzz),
+            "--proof-dir" => proof_dir = Some(Path::new(value()?)),
+            "--counterexample" => counterexample = Some(Path::new(value()?)),
+            "--replay" => replay = Some(Path::new(value()?)),
+            "--seed" => diff.seed = integer(value()?, flag)?,
+            "--cases" => diff.cases = size(value()?, flag)?,
+            "--block-budget" => diff.block_budget = positive(value()?, flag)?,
+            "--lift-budget" => lift_budget = size(value()?, flag)?,
+            "--max-blocks" => exact.max_blocks = size(value()?, flag)?,
+            "--max-states" => exact.max_states = size(value()?, flag)?,
+            "--max-gates" => exact.max_gates = size(value()?, flag)?,
+            "--max-conflicts" => exact.max_conflicts = positive(value()?, flag)?,
+            "--max-bytes" => exact.max_bytes = size(value()?, flag)?,
+            _ => return Err(format!("unknown option {arg:?}; try --help")),
+        }
+    }
+    if seen.contains("--sat") && seen.contains("--fuzz") { return Err("choose --sat or --fuzz, not both".into()); }
+    let aligned = seen.contains("--assume-aligned-loads");
+    let fixture = seen.contains("--fixture");
+    let mutant = seen.contains("--mutant");
+    let input = if let Some(name) = demo {
+        if guest_ir.is_some() || spec.is_some() || contract.is_some() || elf.is_some() || rom.is_some()
+            || entry.is_some() || symbol.is_some() || mode.is_some() || fixture
+        {
+            return Err("--demo supplies its own guest, spec, and contract".into());
+        }
+        Input::Demo { name, real, mutant }
+    } else {
+        if real.is_some() || mutant { return Err("--real and --mutant require --demo".into()); }
+        let guest = match (guest_ir, elf, rom, entry, symbol, mode, fixture) {
+            (Some(path), None, None, None, None, None, false) => {
+                if aligned || seen.contains("--lift-budget") {
+                    return Err("lift options cannot change a supplied --guest-ir".into());
+                }
+                Guest::Ir(path)
+            }
+            (None, Some(elf), Some(rom), None, Some(name), mode, false) =>
+                Guest::Elf { elf, rom, entry: ElfEntry::Symbol(name), mode },
+            (None, Some(elf), Some(rom), Some(addr), None, mode, false) =>
+                Guest::Elf { elf, rom, entry: ElfEntry::Address(addr), mode },
+            (None, None, Some(rom), Some(entry), None, Some(mode), false) => Guest::Raw { rom, entry, mode },
+            (None, None, None, None, None, None, true) => Guest::Fixture,
+            _ => return Err("choose --guest-ir, --elf with --rom and exactly one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
+        };
+        let spec = spec.ok_or("--spec is required")?;
+        let contract = contract.ok_or("--contract is required; input state is never implicit")?;
+        Input::Files { guest, spec, contract }
+    };
+    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-")) || proof_dir.is_some();
+    let fuzz_only = seen.contains("--seed") || seen.contains("--cases");
+    let check = if let Some(file) = replay {
+        if engine.is_some() || fuzz_only || exact_only || counterexample.is_some() {
+            return Err("--replay cannot be combined with solver/testing options or --counterexample".into());
+        }
+        Check::Replay { file, block_budget: diff.block_budget }
+    } else {
+        match engine.unwrap_or(Engine::Sat) {
+            Engine::Sat => {
+                if fuzz_only || seen.contains("--block-budget") {
+                    return Err("--seed, --cases, and --block-budget require --fuzz (replay also accepts --block-budget)".into());
+                }
+                Check::Exact { limits: exact, proof_dir }
+            }
+            Engine::Fuzz => {
+                if exact_only { return Err("--proof-dir and --max-* require --sat".into()); }
+                Check::Differential(diff)
+            }
+        }
+    };
+    Ok(Some(Options { input, check, aligned, lift_budget, counterexample }))
+}
+
+pub(super) fn gba_mode(text: &str) -> Result<ContextId, String> {
+    match text {
+        "arm" => Ok(ARM),
+        "thumb" => Ok(THUMB),
+        _ => Err(format!("expected ARM7 mode arm or thumb, got {text:?}")),
+    }
+}
+
+pub(super) fn integer(text: &str, what: &str) -> Result<u64, String> {
+    let (radix, digits) = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        (16, hex)
+    } else { (10, text) };
+    u64::from_str_radix(digits, radix).map_err(|error| format!("invalid {what} {text:?}: {error}"))
+}
+
+fn positive(text: &str, flag: &str) -> Result<u64, String> {
+    let value = integer(text, flag)?;
+    if value == 0 { return Err(format!("{flag} must be positive")); }
+    Ok(value)
+}
+
+fn size(text: &str, flag: &str) -> Result<usize, String> {
+    usize::try_from(positive(text, flag)?).map_err(|_| format!("{flag} does not fit the host size"))
+}

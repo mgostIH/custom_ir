@@ -1,6 +1,8 @@
 //! Only this adapter depends on the external solver's types. The boundary uses
-//! signed DIMACS literals, temporary assumptions, and total SAT models.
-use sat_cdcl::Solver;
+//! signed DIMACS literals, temporary assumptions, total SAT models, and text DRAT.
+use std::io::Write;
+
+use sat_cdcl::{ProofFormat, Solver};
 use sat_types::{Lit, Status, Var};
 
 pub trait SatSolver: Sized {
@@ -37,6 +39,24 @@ impl Cdcl {
         Self::from_solver(variables, Solver::new(config))
     }
 
+    /// Install proof logging on a fresh solver, before the first input clause.
+    pub(crate) fn with_proof(
+        variables: u32,
+        sink: impl Write + Send + 'static,
+    ) -> Result<Self, String> {
+        let mut solver = Self::for_queries(variables)?;
+        solver.backend.set_proof(Box::new(sink), ProofFormat::Text);
+        Ok(solver)
+    }
+
+    /// A single bounded solve over permanent clauses, never under assumptions.
+    pub(crate) fn search_with_proof(mut self, limit: u64) -> Result<Search, String> {
+        self.backend.set_conflict_limit(Some(limit));
+        let status = self.backend.solve();
+        self.backend.finish_proof().map_err(|e| format!("writing DRAT proof: {e}"))?;
+        self.answer(status)
+    }
+
     pub(crate) fn conflicts(&self) -> u64 {
         self.backend.stats().conflicts
     }
@@ -52,7 +72,12 @@ impl Cdcl {
     pub(crate) fn search(&mut self, assumptions: &[i32], limit: Option<u64>) -> Result<Search, String> {
         self.convert(assumptions)?;
         self.backend.set_conflict_limit(limit);
-        match self.backend.solve_with_assumptions(&self.scratch) {
+        let status = self.backend.solve_with_assumptions(&self.scratch);
+        self.answer(status)
+    }
+
+    fn answer(&self, status: Status) -> Result<Search, String> {
+        match status {
             Status::Unsat => Ok(Search::Unsat),
             Status::Unknown => Ok(Search::Limit),
             Status::Sat => (0..self.variables)

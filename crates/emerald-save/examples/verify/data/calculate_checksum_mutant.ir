@@ -1,0 +1,24 @@
+// The loop stops one word early (a nonempty complete-word prefix loses its last word).
+fn @calculate_checksum_mutant(%data: bv32, %size: bv32) -> bv32 {
+  entry:
+    %n: bv32 = lshr %size, 2:bv32
+    jump loop(%data, %n, 0:bv32)
+
+  loop(%ptr: bv32, %left: bv32, %sum: bv32):
+    %done: bv1 = ule %left, 1:bv32
+    br_if %done, fold, read
+
+  read:
+    %word: bv32 = read_mem[bv32, le, align=4] %ptr
+    %next_sum: bv32 = add %sum, %word
+    %next_ptr: bv32 = add %ptr, 4:bv32
+    %next_left: bv32 = sub %left, 1:bv32
+    jump loop(%next_ptr, %next_left, %next_sum)
+
+  fold:
+    %carry: bv32 = lshr %sum, 16:bv32
+    %folded: bv32 = add %sum, %carry
+    %low: bv16 = trunc[bv16] %folded
+    %return: bv32 = zext[bv32] %low
+    ret %return
+}

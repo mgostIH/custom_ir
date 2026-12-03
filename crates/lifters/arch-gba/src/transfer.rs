@@ -208,6 +208,14 @@ fn read_mem(b: &mut Builder, address: Val, width: Width) -> Val {
     b.emit(Op::ReadMem(cpu_access(width)), width, &[address])
 }
 
+fn read_specialized_mem(b: &mut Builder, address: Val, width: Width) -> Val {
+    let mut access = cpu_access(width);
+    if matches!((b.load_alignment, address), (crate::LoadAlignment::Checked, Val::Ssa(_))) {
+        access.align = width.bits() / 8;
+    }
+    b.emit(Op::ReadMem(access), width, &[address])
+}
+
 fn extend(b: &mut Builder, value: Val, signed: bool) -> Val {
     let width = Width::B32;
     b.emit(
@@ -231,12 +239,12 @@ fn read(b: &mut Builder, address: Val, data: Data) -> Val {
         Data::SignedHalf => {
             // Exactly one bus read: GBA LDRSH at an odd address behaves as LDRSB.
             let signed_read = |b: &mut Builder, width| {
-                let value = read_mem(b, address, width);
+                let value = read_specialized_mem(b, address, width);
                 extend(b, value, true)
             };
             match address {
                 Val::Lit(_, n) => signed_read(b, if n & 1 == 0 { Width::B16 } else { Width::B8 }),
-                Val::Ssa(_) if b.assume_aligned_loads => signed_read(b, Width::B16),
+                Val::Ssa(_) if b.load_alignment.specializes() => signed_read(b, Width::B16),
                 Val::Ssa(_) => {
                     let odd = b.bit(address, 0);
                     b.choose(
@@ -255,7 +263,7 @@ fn read(b: &mut Builder, address: Val, data: Data) -> Val {
 // LDR and LDRH rotate the bus result, zero-extending a halfword before rotation.
 fn read_rotated(b: &mut Builder, address: Val, width: Width) -> Val {
     let mask = u32::from(width.bits() / 8 - 1);
-    let mut value = read_mem(b, address, width);
+    let mut value = read_specialized_mem(b, address, width);
     if width == Width::B16 {
         value = extend(b, value, false);
     }
@@ -267,7 +275,7 @@ fn read_rotated(b: &mut Builder, address: Val, width: Width) -> Val {
             }
             word(bits)
         }
-        Val::Ssa(_) if b.assume_aligned_loads => return value,
+        Val::Ssa(_) if b.load_alignment.specializes() => return value,
         Val::Ssa(_) => {
             let low = b.bin(Binary::And, address, word(mask));
             b.bin(Binary::Shl, low, word(3))

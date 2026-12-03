@@ -1,0 +1,374 @@
+use std::{collections::BTreeMap, path::Path};
+
+use emerald_save::cartridge::entry_address;
+use ir_core::{ast::{Bits, ContextId, Endian, RegId, Width}, provenance::Address};
+use ir_sat::spec::{BinaryExit, Bus, Byte, Case, Contract, Counterexample, MemoryWord, Observations, Output, Region, RegionKind, Source, WordInit};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{cli::{gba_mode, integer}, load};
+
+pub(super) const HELP: &str = r#"Interface JSON example (guest and spec both take bv32 and return bv32):
+{
+  "registers": [{"id": 0, "init": {"range": {"width": 32, "lo": 0, "hi": "0xffffffff"}}}],
+  "regions": [{"base": "0x02000000", "kind": "ram", "bytes": [
+    {"hex": "cafe"}, {"fill": {"count": 6, "value": 0, "free": "0xff"}}
+  ]}],
+  "binary_args": [{"register": 0}], "spec_args": [{"register": 0}],
+  "outputs": [{"binary": {"return": 0}, "spec": {"return": 0}}],
+  "preserved": [], "binary_exit": "return", "binary_bus": "flat", "spec_bus": "flat"
+}
+Other register initialization: {"fixed": "0x1234:bv32"}. Sources also accept
+{"constant": "1:bv32"} or {"memory": {"address": "0x02000000", "width": 16, "endian": "le"}}.
+Outputs also accept {"register": 0} or {"memory": {...}}. Memory mappings read raw
+initial/final bytes, not CPU bus events. Region kinds: ram, read_only, observed_ram,
+mmio_write; a fill byte's fixed value and independent free-bit mask must not overlap.
+Memory byte order: le or be. Bus: flat or gba. Indirect guest exit example:
+{"indirect": {"address": "0x03007f00", "mode": "thumb"}}. Declare guest LR separately.
+For supplied IR, use {"indirect": {"address": "0x00400000", "context": 1}}.
+Unlisted registers and addresses are not initialized to zero. A mismatch exits 1;
+invalid inputs, unsupported behavior, and exhausted budgets exit 2, not a proof.
+"#;
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Number { Decimal(u64), Text(String) }
+
+impl Number {
+    fn get(self, what: &str) -> Result<u64, String> {
+        match self { Self::Decimal(n) => Ok(n), Self::Text(text) => integer(&text, what) }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonContract {
+    #[serde(default)] registers: Vec<Register>,
+    #[serde(default)] regions: Vec<JsonRegion>,
+    binary_args: Vec<JsonSource>,
+    spec_args: Vec<JsonSource>,
+    outputs: Vec<OutputPair>,
+    #[serde(default)] preserved: Vec<u16>,
+    binary_exit: JsonExit,
+    binary_bus: JsonBus,
+    spec_bus: JsonBus,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Register { id: u16, init: Init }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Init { Fixed(String), Range(Range) }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Range { width: u16, lo: Number, hi: Number }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonRegion { base: Number, kind: JsonKind, bytes: Vec<ByteRun> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonKind { Ram, ReadOnly, ObservedRam, MmioWrite }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ByteRun { Hex(String), Fill(Fill) }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fill { count: usize, value: Number, free: Number }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonSource { Constant(String), Register(u16), Memory(JsonWord) }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputPair { binary: JsonOutput, spec: JsonOutput }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonOutput { Return(usize), Register(u16), Memory(JsonWord) }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonWord { address: Number, width: u16, endian: JsonEndian }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonEndian { Le, Be }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonExit { Return, Indirect(Indirect) }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Indirect { Gba(GbaExit), Ir(IrExit) }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GbaExit { address: Number, mode: String }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IrExit { address: Number, context: u32 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonBus { Flat, Gba }
+
+pub(super) fn read(path: &Path) -> Result<Contract, String> {
+    decode(&load::read(path)?).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn decode(text: &[u8]) -> Result<Contract, String> {
+    let input: JsonContract = serde_json::from_slice(text).map_err(|error| error.to_string())?;
+    let mut registers = BTreeMap::new();
+    for Register { id, init } in input.registers {
+        let init = match init {
+            Init::Fixed(value) => WordInit::Fixed(parse_bits(&value)?),
+            Init::Range(Range { width, lo, hi }) => WordInit::Range {
+                width: word_width(width)?, lo: lo.get("range lower bound")?, hi: hi.get("range upper bound")?,
+            },
+        };
+        if registers.insert(RegId(id), init).is_some() {
+            return Err(format!("duplicate entry register {id}"));
+        }
+    }
+    let binary_exit = match input.binary_exit {
+        JsonExit::Return => BinaryExit::Return,
+        JsonExit::Indirect(exit) => BinaryExit::Indirect(match exit {
+            Indirect::Gba(GbaExit { address, mode }) => entry_address(address.get("exit address")?, gba_mode(&mode)?)?,
+            Indirect::Ir(IrExit { address, context }) => Address { pc: address.get("exit address")?, context: ContextId(context) },
+        }),
+    };
+    Ok(Contract {
+        registers,
+        regions: input.regions.into_iter().map(region).collect::<Result<_, _>>()?,
+        binary_args: input.binary_args.into_iter().map(source).collect::<Result<_, _>>()?,
+        spec_args: input.spec_args.into_iter().map(source).collect::<Result<_, _>>()?,
+        outputs: input.outputs.into_iter().map(|pair| Ok((output(pair.binary)?, output(pair.spec)?)))
+            .collect::<Result<_, String>>()?,
+        preserved: input.preserved.into_iter().map(RegId).collect(),
+        binary_exit,
+        binary_bus: bus(input.binary_bus),
+        spec_bus: bus(input.spec_bus),
+    })
+}
+
+fn word_width(width: u16) -> Result<Width, String> {
+    Width::new(width).ok_or_else(|| "bit width must be positive".into())
+}
+
+fn parse_bits(value: &str) -> Result<Bits, String> {
+    let (value, width) = value.split_once(":bv").ok_or_else(|| format!("expected a width-qualified literal such as 0xff:bv8, got {value:?}"))?;
+    let width = word_width(width.parse::<u16>().map_err(|error| format!("invalid bit width {width:?}: {error}"))?)?;
+    Bits::parse(width, value)
+}
+
+fn format_bits(bits: &Bits) -> String { format!("{bits}:{}", bits.width()) }
+
+fn bus(bus: JsonBus) -> Bus {
+    match bus { JsonBus::Flat => Bus::Flat, JsonBus::Gba => Bus::Gba }
+}
+
+fn endian(endian: Endian) -> &'static str {
+    match endian { Endian::Little => "le", Endian::Big => "be" }
+}
+
+fn word(JsonWord { address, width, endian }: JsonWord) -> Result<MemoryWord, String> {
+    Ok(MemoryWord {
+        address: address.get("memory address")?, width: word_width(width)?,
+        endian: match endian { JsonEndian::Le => Endian::Little, JsonEndian::Be => Endian::Big },
+    })
+}
+
+fn source(source: JsonSource) -> Result<Source, String> {
+    Ok(match source {
+        JsonSource::Constant(value) => Source::Constant(parse_bits(&value)?),
+        JsonSource::Register(id) => Source::Register(RegId(id)),
+        JsonSource::Memory(memory) => Source::Memory(word(memory)?),
+    })
+}
+
+fn output(output: JsonOutput) -> Result<Output, String> {
+    Ok(match output {
+        JsonOutput::Return(index) => Output::Return(index),
+        JsonOutput::Register(id) => Output::Register(RegId(id)),
+        JsonOutput::Memory(memory) => Output::Memory(word(memory)?),
+    })
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_bytes(text: &str) -> Result<impl ExactSizeIterator<Item = Result<u8, String>> + '_, String> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() { return Err("hex byte string must have an even number of digits".into()); }
+    Ok(pairs.iter().enumerate().map(|(index, &[hi, lo])| {
+        (|| Some((hex_digit(hi)? << 4) | hex_digit(lo)?))()
+            .ok_or_else(|| format!("invalid hexadecimal byte at offset {index}"))
+    }))
+}
+
+fn format_bytes(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    let digits = b"0123456789abcdef";
+    for &byte in bytes {
+        text.push(char::from(digits[usize::from(byte >> 4)]));
+        text.push(char::from(digits[usize::from(byte & 15)]));
+    }
+    text
+}
+
+fn region(JsonRegion { base, kind, bytes }: JsonRegion) -> Result<Region, String> {
+    let base = base.get("region base")?;
+    let kind = match kind {
+        JsonKind::Ram => RegionKind::Ram, JsonKind::ReadOnly => RegionKind::ReadOnly,
+        JsonKind::ObservedRam => RegionKind::ObservedRam, JsonKind::MmioWrite => RegionKind::MmioWrite,
+    };
+    let len = bytes.iter().try_fold(0usize, |total, run| {
+        let len = match run {
+            ByteRun::Hex(text) => hex_bytes(text)?.len(),
+            ByteRun::Fill(fill) if fill.count != 0 => fill.count,
+            ByteRun::Fill(_) => return Err("fill count must be positive".into()),
+        };
+        total.checked_add(len).ok_or_else(|| "region byte count overflows".to_owned())
+    })?;
+    len.checked_sub(1).and_then(|last| u64::try_from(last).ok())
+        .and_then(|last| base.checked_add(last)).ok_or("empty or wrapping interface region")?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|error| format!("region is too large: {error}"))?;
+    for run in bytes {
+        match run {
+            ByteRun::Hex(text) => {
+                for byte in hex_bytes(&text)? { data.push(Byte::fixed(byte?)); }
+            }
+            ByteRun::Fill(Fill { count, value, free }) => {
+                let value = u8::try_from(value.get("fill value")?).map_err(|_| "fill value does not fit a byte")?;
+                let free = u8::try_from(free.get("fill free mask")?).map_err(|_| "fill free mask does not fit a byte")?;
+                if value & free != 0 { return Err("fill value overlaps its free-bit mask".into()); }
+                data.resize(data.len() + count, Byte { value, free });
+            }
+        }
+    }
+    Ok(Region { base, kind, bytes: data })
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CaseRegister { id: u16, value: String }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CaseRegion { base: Number, bytes: String }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CaseInputs { registers: Vec<CaseRegister>, memory: Vec<CaseRegion> }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    format: String,
+    aligned_loads: bool,
+    seed: Option<Number>,
+    case: Option<usize>,
+    inputs: CaseInputs,
+    binary: Value,
+    spec: Value,
+}
+
+const WITNESS_FORMAT: &str = "verify_spec-counterexample-v1";
+
+pub(super) fn encode_witness(
+    item: &Counterexample, contract: &Contract, aligned: bool, seed: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let witness = Witness {
+        format: WITNESS_FORMAT.to_owned(), aligned_loads: aligned,
+        seed: seed.map(|seed| Number::Text(format!("{seed:#x}"))), case: item.case,
+        inputs: CaseInputs {
+            registers: item.inputs.registers.iter().map(|(&id, value)| CaseRegister { id: id.0, value: format_bits(value) }).collect(),
+            memory: item.inputs.memory.iter().zip(&contract.regions).map(|(bytes, region)| CaseRegion {
+                base: Number::Text(format!("{:#x}", region.base)), bytes: format_bytes(bytes),
+            }).collect(),
+        },
+        binary: observations(&item.binary_outputs), spec: observations(&item.spec_outputs),
+    };
+    let mut json = serde_json::to_vec_pretty(&witness).map_err(|error| error.to_string())?;
+    json.push(b'\n');
+    Ok(json)
+}
+
+fn observations(observations: &Observations) -> Value {
+    json!({
+        "outputs": observations.outputs.iter().map(format_bits).collect::<Vec<_>>(),
+        "preserved": observations.preserved.iter().map(format_bits).collect::<Vec<_>>(),
+        "stores": observations.stores.iter().map(|store| json!({
+            "address": format!("{:#x}", store.address), "width": store.access.width.bits(),
+            "endian": endian(store.access.endian), "align": store.access.align, "value": format_bits(&store.value),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub(super) fn replay_case(path: &Path, contract: &Contract, aligned: bool) -> Result<Case, String> {
+    decode_witness(&load::read(path)?, contract, aligned).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<Case, String> {
+    let witness: Witness = serde_json::from_slice(text).map_err(|error| error.to_string())?;
+    if witness.format != WITNESS_FORMAT { return Err(format!("unknown witness format {:?}", witness.format)); }
+    if witness.aligned_loads != aligned {
+        return Err("witness uses a different load view; match the original --assume-aligned-loads setting".into());
+    }
+    if witness.inputs.memory.len() != contract.regions.len() { return Err("witness region count does not match the contract".into()); }
+    let mut memory = Vec::with_capacity(contract.regions.len());
+    for (saved, region) in witness.inputs.memory.into_iter().zip(&contract.regions) {
+        let base = saved.base.get("witness region base")?;
+        if base != region.base { return Err(format!("witness region at {base:#x} does not match contract region at {:#x}", region.base)); }
+        let bytes = hex_bytes(&saved.bytes)?;
+        if bytes.len() != region.bytes.len() { return Err(format!("witness region at {base:#x} has the wrong byte count")); }
+        memory.push(bytes.collect::<Result<_, _>>()?);
+    }
+    let mut registers = BTreeMap::new();
+    for CaseRegister { id, value } in witness.inputs.registers {
+        if registers.insert(RegId(id), parse_bits(&value)?).is_some() {
+            return Err(format!("duplicate witness register {id}"));
+        }
+    }
+    let case = Case { registers, memory };
+    contract.validate_case(&case)?;
+    Ok(case)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_rejects_unknown_fields_duplicates_and_overflow() {
+        let json = r#"{"binary_args": [], "spec_args": [], "outputs": [],
+            "binary_exit":"return", "binary_bus":"flat", "spec_bus":"flat"}"#;
+        assert!(decode(json.as_bytes()).is_ok());
+        for fields in [
+            r#""unknown":true"#,
+            r#""binary_bus":"gba""#,
+            r#""registers":[{"id":1,"init":{"fixed":"0x100:bv8"}}]"#,
+            r#""registers":[{"id":1,"init":{"fixed":"1:bv8"}},{"id":1,"init":{"fixed":"2:bv8"}}]"#,
+            r#""regions":[{"base":32,"kind":"ram","bytes":[{"hex":"abc"}]}]"#,
+            r#""regions":[{"base":32,"kind":"ram","bytes":[{"fill":{"count":1,"value":1,"free":1}}]}]"#,
+        ] {
+            let invalid = format!("{{{fields},{}", &json[1..]);
+            assert!(decode(invalid.as_bytes()).is_err(), "accepted {invalid}");
+        }
+    }
+}

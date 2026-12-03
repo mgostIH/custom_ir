@@ -1,0 +1,8 @@
+// Flip just the least significant bit of the written X word.
+fn @get_camera_coords_mutant(%out_x: bv32, %out_y: bv32, %x: bv16, %y: bv16) -> () {
+  entry:
+    %wrong_x: bv16 = xor %x, 1:bv16
+    write_mem[bv16, le, align=1] %out_x, %wrong_x
+    write_mem[bv16, le, align=1] %out_y, %y
+    ret
+}

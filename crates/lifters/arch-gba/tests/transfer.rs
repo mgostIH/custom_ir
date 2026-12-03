@@ -3,7 +3,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, C, Gba, N, T, THUMB, V, Z, assume_aligned_loads, bus::GbaBus};
+use arch_gba::{ARM, C, Gba, N, T, THUMB, V, Z, assume_aligned_loads, bus::GbaBus, checked_assume_aligned_loads};
 use common::{run, state};
 use ir_core::{
     ast::{Access, Binary, Bits, ContextId, Endian, Function, Op, RegId, TrapReason, Width},
@@ -534,6 +534,40 @@ fn aligned_load_view_keeps_statically_misaligned_arm_loads_exact() -> Result<(),
             physical,
             [Read(PC + 8 + physical_offset, width), Reg(0, expected), Reg(15, PC + 4)],
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_load_view_marks_only_dynamic_specialized_reads() -> Result<(), String> {
+    let assumed = assume_aligned_loads();
+    let checked = checked_assume_aligned_loads();
+    for (opcode, expected_align) in [
+        (0xe591_0000u32, 4), // LDR r0,[r1]
+        (0xe1d1_00b0, 2), // LDRH r0,[r1]
+        (0xe1d1_00f0, 2), // LDRSH r0,[r1]
+        (0xe101_0092, 4), // SWP r0,r2,[r1]
+        (0xe5d1_0000, 1), // LDRB r0,[r1]
+        (0xe891_0001, 1), // LDMIA r1,{r0}
+        (0xe59f_0001, 1), // LDR r0,[pc,#1]
+        (0xe1df_00f1, 1), // LDRSH r0,[pc,#1]
+    ] {
+        let window = Window {
+            address: Address { context: ARM, pc: PC.into() },
+            bytes: &opcode.to_le_bytes(),
+        };
+        let expected = assumed.lift(window)?.function;
+        let mut actual = checked.lift(window)?.function;
+        let mut reads = 0;
+        for inst in actual.blocks.iter_mut().flat_map(|block| &mut block.insts) {
+            if let Op::ReadMem(access) = &mut inst.op {
+                reads += 1;
+                assert_eq!(access.align, expected_align);
+                access.align = 1;
+            }
+        }
+        assert_eq!(reads, 1);
+        assert_eq!(actual, expected);
     }
     Ok(())
 }

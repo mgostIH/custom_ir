@@ -42,13 +42,27 @@ pub struct Gba;
 /// Keep the original lift and byte provenance from [`Gba`] as L0; lift the same
 /// source windows with this lifter to obtain the specialized analysis view.
 pub fn assume_aligned_loads() -> impl Lifter {
-    GbaLifter {
-        assume_aligned_loads: true,
+    GbaLifter { load_alignment: LoadAlignment::Assumed }
+}
+
+/// Like [`assume_aligned_loads`], but marks dynamic specialized reads with
+/// their natural IR access alignment. Use a host that checks `Access::align`
+/// against the original CPU address to enforce the view's precondition.
+pub fn checked_assume_aligned_loads() -> impl Lifter {
+    GbaLifter { load_alignment: LoadAlignment::Checked }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LoadAlignment { Lossless, Assumed, Checked }
+
+impl LoadAlignment {
+    const fn specializes(self) -> bool {
+        matches!(self, Self::Assumed | Self::Checked)
     }
 }
 
 struct GbaLifter {
-    assume_aligned_loads: bool,
+    load_alignment: LoadAlignment,
 }
 
 pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
@@ -191,10 +205,7 @@ impl Lifter for Gba {
     }
 
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
-        GbaLifter {
-            assume_aligned_loads: false,
-        }
-        .lift(w)
+        GbaLifter { load_alignment: LoadAlignment::Lossless }.lift(w)
     }
 }
 
@@ -240,7 +251,7 @@ impl Lifter for GbaLifter {
             let raw = u32::from_le_bytes([w.bytes[0], w.bytes[1], w.bytes[2], w.bytes[3]]);
             (raw, unarm::parse_arm(raw, pc, &options), 4)
         };
-        let mut b = Builder::new(pc, thumb, raw, self.assume_aligned_loads);
+        let mut b = Builder::new(pc, thumb, raw, self.load_alignment);
         // Unlike the decoded Illegal variant, the raw ARM predicate still exists on an unknown opcode.
         let cond = if thumb {
             Some(ins.cond())

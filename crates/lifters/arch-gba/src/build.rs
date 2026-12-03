@@ -1,4 +1,4 @@
-use crate::{ARM, N, THUMB, Z};
+use crate::{ARM, LoadAlignment, N, THUMB, Z};
 use ir_core::ast::*;
 use unarm::Reg;
 
@@ -41,7 +41,7 @@ pub(crate) struct Builder {
     pub(crate) pc: u32,
     pub(crate) thumb: bool,
     pub(crate) raw: u32,
-    pub(crate) assume_aligned_loads: bool,
+    pub(crate) load_alignment: LoadAlignment,
     next_id: u32,
     insts: Vec<Inst>,
     flow: Flow,
@@ -51,12 +51,12 @@ pub(crate) struct Builder {
     params: Vec<Binding>,
 }
 impl Builder {
-    pub(crate) fn new(pc: u32, thumb: bool, raw: u32, assume_aligned_loads: bool) -> Self {
+    pub(crate) fn new(pc: u32, thumb: bool, raw: u32, load_alignment: LoadAlignment) -> Self {
         Self {
             pc,
             thumb,
             raw,
-            assume_aligned_loads,
+            load_alignment,
             next_id: 0,
             insts: vec![],
             flow: Flow::Next,

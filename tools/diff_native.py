@@ -131,12 +131,12 @@ def compare_guest(case, *, fault=False):
         uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS64 | UC_MODE_BIG_ENDIAN)
         uc.ctl_set_cpu_model(mips_const.UC_CPU_MIPS64_VR5432)
         uc.ctl_set_tlb_mode(UC_TLB_CPU)
-        reg_ids = {name: getattr(mips_const, f"UC_MIPS_REG_{i}") for i, name in enumerate(MIPS_GPRS)}
-        reg_ids.update(hi=mips_const.UC_MIPS_REG_HI, lo=mips_const.UC_MIPS_REG_LO, pc=mips_const.UC_MIPS_REG_PC)
+        reg_ids = {f"${name}": getattr(mips_const, f"UC_MIPS_REG_{i}") for i, name in enumerate(MIPS_GPRS)}
+        reg_ids.update({"$hi": mips_const.UC_MIPS_REG_HI, "$lo": mips_const.UC_MIPS_REG_LO, "$pc": mips_const.UC_MIPS_REG_PC})
         flags_reg, flag_bits = mips_const.UC_MIPS_REG_CP0_STATUS, {}
         # Kernel mode with KX/SX/UX enabled, ERL/EXL clear.
-        fixed_flags, start, pc_name = 0xE0, case.entry, "pc"
-        pointer = "at"
+        fixed_flags, start, pc_name = 0xE0, case.entry, "$pc"
+        pointer = "$at"
         code_map, ram_map = case.entry & KSEG0_PHYS_MASK, case.ram_base & KSEG0_PHYS_MASK
     else:
         raise ValueError(f"unknown ISA {case.isa!r}")

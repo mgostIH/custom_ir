@@ -170,26 +170,50 @@ impl Aig {
         self.encode_with(S::new)
     }
     fn encode_with<S: SatSolver>(&self, make: impl FnOnce(u32) -> Result<S, String>) -> Result<Encoded<S>, String> {
+        let solver = self.emit_cnf(&[], |variables, _| make(variables), S::add_clause)?;
+        Ok(Encoded {
+            solver,
+            variables: self.nodes.len() as u32,
+            assumptions: Vec::new(),
+        })
+    }
+
+    /// Send the same Tseitin encoding to any clause sink, followed by permanent
+    /// assertions. A false assertion contributes an empty clause; true is omitted.
+    pub(crate) fn emit_cnf<S>(
+        &self,
+        assertions: &[Lit],
+        start: impl FnOnce(u32, u64) -> Result<S, String>,
+        mut add: impl FnMut(&mut S, &[i32]) -> Result<(), String>,
+    ) -> Result<S, String> {
         self.complete()?;
         let variables = self.nodes.len() as u32;
-        let mut solver = make(variables)?;
+        let clauses = 3 * self.gates.len() as u64
+            + assertions.iter().filter(|&&literal| literal != Lit::TRUE).count() as u64;
+        let mut sink = start(variables, clauses)?;
         for (i, node) in self.nodes.iter().enumerate() {
             match *node {
                 Node::Input => {}
                 Node::And(a, b) => {
                     let z = Lit::node(i).dimacs();
                     let (a, b) = (a.dimacs(), b.dimacs());
-                    solver.add_clause(&[-z, a])?;
-                    solver.add_clause(&[-z, b])?;
-                    solver.add_clause(&[z, -a, -b])?;
+                    add(&mut sink, &[-z, a])?;
+                    add(&mut sink, &[-z, b])?;
+                    add(&mut sink, &[z, -a, -b])?;
                 }
             }
         }
-        Ok(Encoded {
-            solver,
-            variables,
-            assumptions: Vec::new(),
-        })
+        for &literal in assertions {
+            if literal.0 >> 1 > variables {
+                return Err("literal outside encoded AIG".into());
+            }
+            match literal.as_const() {
+                Some(true) => {}
+                Some(false) => add(&mut sink, &[])?,
+                None => add(&mut sink, &[literal.dimacs()])?,
+            }
+        }
+        Ok(sink)
     }
     pub fn solve(&self, assertions: &[Lit]) -> Result<Option<Model>, String> {
         self.complete()?;
@@ -246,7 +270,7 @@ impl<S: SatSolver> Encoded<S> {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct Model(Vec<bool>);
+pub struct Model(pub(crate) Vec<bool>);
 impl Model {
     pub fn get(&self, lit: Lit) -> bool {
         let var = lit.0 >> 1;

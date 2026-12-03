@@ -6,6 +6,7 @@ pub mod dossier;
 pub mod equiv;
 pub mod path;
 pub mod resolve;
+pub mod spec;
 pub mod symabs;
 pub(crate) use aig::query;
 pub mod rules;

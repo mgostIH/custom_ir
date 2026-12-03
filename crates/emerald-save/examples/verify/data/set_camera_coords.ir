@@ -1,0 +1,10 @@
+// Save the two input coordinate words, X before Y.
+fn @set_camera_coords(%pos: bv32, %x_word: bv32, %y_word: bv32) -> () {
+  entry:
+    %y_addr: bv32 = add %pos, 2:bv32
+    %x: bv16 = trunc[bv16] %x_word
+    %y: bv16 = trunc[bv16] %y_word
+    write_mem[bv16, le, align=1] %pos, %x
+    write_mem[bv16, le, align=1] %y_addr, %y
+    ret
+}

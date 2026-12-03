@@ -1,0 +1,290 @@
+mod cases;
+mod host;
+
+use std::{collections::BTreeMap, time::Instant};
+
+use ir_core::{
+    ast::{Bits, Function, Op, RegId},
+    provenance::Site,
+};
+use ir_cranelift::{CompileOptions, MAX_FAST_REGIONS, Native};
+use ir_eval::{Executable, Exit, Step};
+
+use self::{
+    cases::Cases,
+    host::{Backing, Host, raw_word},
+};
+use super::{
+    BinaryExit, Bus, Case, Contract, Counterexample, DifferentialOptions, Observations, Output,
+    RegionKind, Source, Verdict,
+};
+
+/// Test the contracted observations with repeatable edge cases and random inputs.
+/// A mismatch is a counterexample; a successful sample is not a proof.
+pub fn differential(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    options: DifferentialOptions,
+) -> Result<Verdict, String> {
+    c.validate(binary, spec)?;
+    if options.cases == 0 {
+        return Err("differential comparison requires at least one case".into());
+    }
+    let start = Instant::now();
+    let binary_windows = window_count(binary, Side::Binary.bus(c), c)
+        .map_err(|error| format!("binary: {error}"))?;
+    let spec_windows = window_count(spec, Side::Spec.bus(c), c)
+        .map_err(|error| format!("spec: {error}"))?;
+    let binary = Native::compile_with(
+        binary,
+        CompileOptions { fast_regions: binary_windows },
+    )
+    .map_err(|error| format!("compiling binary: {error}"))?;
+    let spec = Native::compile_with(spec, CompileOptions { fast_regions: spec_windows })
+        .map_err(|error| format!("compiling spec: {error}"))?;
+    let mut cases = Cases::new(c, options.seed);
+    let mut state = State::new(c);
+    let mut actual = empty_observations(c);
+    let mut expected = empty_observations(c);
+    for i in 0..options.cases {
+        cases.fill(i);
+        state
+            .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
+                run_native(&binary, args, host, binary_windows, options.block_budget)
+            })
+            .map_err(|error| format!("binary case {i}: {error}"))?;
+        state
+            .run(&cases.input, Side::Spec, spec_windows, &mut expected, |args, host| {
+                run_native(&spec, args, host, spec_windows, options.block_budget)
+            })
+            .map_err(|error| format!("spec case {i}: {error}"))?;
+        if actual != expected {
+            return Ok(Verdict::Counterexample(Box::new(Counterexample {
+                inputs: cases.input,
+                binary_outputs: actual,
+                spec_outputs: expected,
+                case: Some(i),
+            })));
+        }
+    }
+    Ok(Verdict::DifferentialPassed {
+        cases: options.cases,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}
+
+/// Replay a concrete case in the independent IR interpreter, with the same
+/// contract and block-budget units as native execution.
+pub fn replay(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+) -> Result<(Observations, Observations), String> {
+    c.validate(binary, spec)?;
+    c.validate_case(case)?;
+    let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
+    let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
+    let mut state = State::new(c);
+    let mut actual = empty_observations(c);
+    let mut expected = empty_observations(c);
+    state
+        .run(case, Side::Binary, 0, &mut actual, |args, host| {
+            interpret(&binary, args, host, block_budget)
+        })
+        .map_err(|error| format!("binary replay: {error}"))?;
+    state
+        .run(case, Side::Spec, 0, &mut expected, |args, host| {
+            interpret(&spec, args, host, block_budget)
+        })
+        .map_err(|error| format!("spec replay: {error}"))?;
+    Ok((actual, expected))
+}
+
+fn run_native(
+    program: &Native<'_>,
+    args: &[Bits],
+    host: &mut Host<'_>,
+    windows: usize,
+    block_budget: u64,
+) -> Result<Exit, String> {
+    let mut machine = program.start(args)?;
+    if windows == 0 {
+        machine.run(host, block_budget)
+    } else {
+        machine.run_fast(host, block_budget)
+    }
+}
+
+fn interpret(
+    program: &Executable<'_>,
+    args: &[Bits],
+    host: &mut Host<'_>,
+    block_budget: u64,
+) -> Result<Exit, String> {
+    let mut machine = program.start(args)?;
+    for _ in 0..block_budget {
+        loop {
+            let terminator = matches!(machine.site(), Some(Site::Term(_)));
+            if let Step::Exit(exit) = machine.step(host)? {
+                return Ok(exit);
+            }
+            // Every executed terminator starts a new block, including self-loops.
+            if terminator {
+                break;
+            }
+        }
+    }
+    Err("interpreter block budget exhausted".into())
+}
+
+fn window_count(function: &Function, bus: Bus, c: &Contract) -> Result<usize, String> {
+    let mut eligible = false;
+    for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+        if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
+            // All eligible shapes must obey the bus: the fast-path guard
+            // checks bounds, endianness and alignment, not GBA transfer legality.
+            bus.physical(0, access)?;
+            eligible |= matches!(access.width.bits(), 8 | 16 | 32 | 64);
+        }
+    }
+    if !eligible {
+        return Ok(0);
+    }
+    Ok(c.regions
+        .iter()
+        .filter(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ReadOnly))
+        .take(MAX_FAST_REGIONS)
+        .count())
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Binary,
+    Spec,
+}
+
+impl Side {
+    fn bus(self, contract: &Contract) -> Bus {
+        match self {
+            Self::Binary => contract.binary_bus,
+            Self::Spec => contract.spec_bus,
+        }
+    }
+
+    fn arguments(self, contract: &Contract) -> &[Source] {
+        match self {
+            Self::Binary => &contract.binary_args,
+            Self::Spec => &contract.spec_args,
+        }
+    }
+
+    fn exit(self, contract: &Contract) -> BinaryExit {
+        match self {
+            Self::Binary => contract.binary_exit,
+            Self::Spec => BinaryExit::Return,
+        }
+    }
+}
+
+fn empty_observations(c: &Contract) -> Observations {
+    Observations {
+        outputs: Vec::with_capacity(c.outputs.len()),
+        preserved: Vec::with_capacity(c.preserved.len()),
+        stores: Vec::new(),
+    }
+}
+
+fn register(bank: &BTreeMap<RegId, Bits>, reg: RegId) -> Result<Bits, String> {
+    bank.get(&reg).cloned().ok_or_else(|| format!("undefined register {}", reg.0))
+}
+
+struct State<'a> {
+    contract: &'a Contract,
+    memory: Vec<Backing>,
+    registers: BTreeMap<RegId, Bits>,
+    args: Vec<Bits>,
+}
+
+impl<'a> State<'a> {
+    fn new(contract: &'a Contract) -> Self {
+        Self {
+            contract,
+            memory: Backing::all(contract),
+            registers: BTreeMap::new(),
+            args: Vec::with_capacity(contract.binary_args.len().max(contract.spec_args.len())),
+        }
+    }
+
+    fn run(
+        &mut self,
+        case: &Case,
+        side: Side,
+        fast_count: usize,
+        observations: &mut Observations,
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
+    ) -> Result<(), String> {
+        let c = self.contract;
+        Backing::reset_all(&mut self.memory, case);
+        self.registers.retain(|reg, value| {
+            if let Some(input) = case.registers.get(reg) {
+                value.clone_from(input);
+                true
+            } else {
+                false
+            }
+        });
+        for (reg, input) in &case.registers {
+            self.registers.entry(*reg).or_insert_with(|| input.clone());
+        }
+        self.args.clear();
+        for source in side.arguments(c) {
+            self.args.push(match source {
+                Source::Constant(value) => value.clone(),
+                Source::Register(reg) => register(&case.registers, *reg)?,
+                Source::Memory(word) => raw_word(c, &self.memory, *word)?,
+            });
+        }
+        observations.stores.clear();
+        let mut host = Host::new(
+            c, side.bus(c), &self.memory, &mut self.registers, &mut observations.stores,
+            fast_count,
+        );
+        let exit = execute(&self.args, &mut host)?;
+        let returns = match (side.exit(c), exit) {
+            (BinaryExit::Return, Exit::Return(values)) => values,
+            (BinaryExit::Indirect(expected), Exit::IndirectJump(actual)) if expected == actual => {
+                Vec::new()
+            }
+            (expected, actual) => {
+                return Err(format!("wrong exit: expected {expected:?}, got {actual:?}"));
+            }
+        };
+        observations.outputs.clear();
+        for &(left, right) in &c.outputs {
+            let location = match side {
+                Side::Binary => left,
+                Side::Spec => right,
+            };
+            observations.outputs.push(match location {
+                Output::Return(index) => returns
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| format!("missing return value {index}"))?,
+                Output::Register(reg) => register(&self.registers, reg)?,
+                Output::Memory(word) => raw_word(c, &self.memory, word)?,
+            });
+        }
+        let preserved = match side {
+            Side::Binary => &self.registers,
+            Side::Spec => &case.registers,
+        };
+        observations.preserved.clear();
+        for &reg in &c.preserved {
+            observations.preserved.push(register(preserved, reg)?);
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,40 @@
+// Find the first matching row; elevation zero matches every requested elevation.
+// This is ordinary sequential little-endian memory, not the ARM7TDMI unaligned bus.
+fn @get_background_event_at_position(%table: bv32, %count: bv8, %x: bv32, %y: bv32, %elevation: bv32) -> bv32 {
+  entry:
+    %n: bv32 = zext[bv32] %count
+    %wanted_x: bv16 = trunc[bv16] %x
+    %wanted_y: bv16 = trunc[bv16] %y
+    %wanted_elevation: bv8 = trunc[bv8] %elevation
+    jump loop(%table, %n)
+
+  loop(%row: bv32, %left: bv32):
+    %more: bv1 = ne %left, 0:bv32
+    br_if %more, inspect, miss
+
+  inspect:
+    %y_addr: bv32 = add %row, 2:bv32
+    %elevation_addr: bv32 = add %row, 4:bv32
+    %row_x: bv16 = read_mem[bv16, le, align=1] %row
+    %row_y: bv16 = read_mem[bv16, le, align=1] %y_addr
+    %row_elevation: bv8 = read_mem[bv8, le, align=1] %elevation_addr
+    %same_x: bv1 = eq %row_x, %wanted_x
+    %same_y: bv1 = eq %row_y, %wanted_y
+    %same_elevation: bv1 = eq %row_elevation, %wanted_elevation
+    %any_elevation: bv1 = eq %row_elevation, 0:bv8
+    %same_xy: bv1 = and %same_x, %same_y
+    %valid_elevation: bv1 = or %same_elevation, %any_elevation
+    %match: bv1 = and %same_xy, %valid_elevation
+    br_if %match, hit, advance
+
+  advance:
+    %next_row: bv32 = add %row, 12:bv32
+    %next_left: bv32 = sub %left, 1:bv32
+    jump loop(%next_row, %next_left)
+
+  hit:
+    ret %row
+
+  miss:
+    ret 0:bv32
+}

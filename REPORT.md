@@ -16,6 +16,124 @@ The executable pipeline is L0 lift/replay → L1 canonicalization and equality s
 
 Later fixes address post-commit review findings; the hashes above identify the feature introductions, not isolated versions to use instead of HEAD.
 
+## Checked analysis, queryable machine code and spec verification
+
+**What is certified.** `c737117108` checks the actual Rust analyzer at each concrete terminator, not just individual transfer formulas: all `Binary`/`Unary` operations at bv1–bv4, widened Boolean guards, self-operands, parallel phis, and 288 seeded CFGs (216 with loops). Independent SAT miters compare fact-guided and canonical branching DAGs at bv1–bv8. Executable register, arithmetic, and comparison dispatch now makes the operation class explicit. The audit also fixed lost constant stack displacements through extract/trunc/zero-extension.
+
+`3eda9126a8` exports the **actual Rust terminator snapshots** together with the verified AST. Lean's `checkCertificate_sound` proves coverage for all reachable terminators, with parallel rebinding and arbitrarily many backedges. It uses only `propext` and `Quot.sound` in Lean 4.35.0. Kernel controls reject a falsely dead `bv1 and` arm, a one-too-small bound and a strict order on reachable equal values. This certifies the exported instance against the Lean semantics, not the Rust compiler, the lifter, or every future analyzer output. Unsupported operations admit arbitrary results at the declared widths; calls, machine jumps and trap exits are outside the checker fragment. The executable validator can reject a correct invariant: at most 256 candidate values per fresh word or established cutpoint interval and 32,768 candidate instantiations per check. The separate `CutpointObligations` interface has no enumeration limit. The wide induction control really uses a bv32 phi and arithmetic, with count in `[0,7]`; the checksum/search kernel controls are reduced cores, not certifications of entire ROM routines.
+
+```sh
+export CARGO_NET_OFFLINE=true
+cargo test --locked -p ir-analysis --test soundness_oracle
+cargo test --locked -p ir-sat --test fact_optimize_soundness
+cargo run --quiet --locked -p ir-lean --example export -- --certificate < function.ir > /tmp/function.lean
+(cd crates/ir-lean && lean /tmp/function.lean)
+cargo test --locked -p ir-lean -- --ignored
+```
+
+**Measured Emerald precision (`68d272a522`).** The original lossless lifter is still `Gba`. Only `--assume-aligned-loads` obtains the separate naturally-aligned analysis view; hardware trace replay does not adopt it.
+
+| Default static inspection, same ELF and ROM | Before | After |
+|---|---:|---:|
+| Validator / checksum / event search L1 blocks | 65 / 7 / 18 | 47 / 4 / 8 |
+| Residual indirect exits / recognized ABI returns | 6 / 0 | 0 / 6 |
+| Save / camera-field top-level shapes | 11 / 10 | 9 / 9 |
+| Save / camera-field ordinary global clusters | 12 / 3 | 2 / 1 |
+| Save / camera-field separately identified immutable read sites | 0 / 0 | 24 / 2 |
+| `inspect_module --real`, prebuilt debug / release (seconds) | 1.478 / 0.242 | 1.868 / 0.278 |
+
+These are whole-report wall times, build excluded, one isolated run per mode; **no aggregate speedup was observed**. Six ABI returns bypass the indirect solver, but the report also runs type, value, effect, slice and saturation analyses. `ReadFlash` is still an unavailable external in the default curated module. An immutable literal is conditional on the supplied bytes and a matching full, aligned access; the read is still an ordered event. Unmatched/possibly mutable reads remain ordinary effects.
+
+The two six-field sector shapes did **not** differ in strong tags on this binary. Before the fix, 12 original nodes in `Shape#3` were `bv32`, and 10 instantiated summary ports in `Shape#10` had *unknown width*. Both groups had `{Integer, Pointer}` with primary classification `Pointer`. Projecting and reinstantiating known port widths put all 22 in one six-field shape. A structured pointer's scalar uses no longer color its pointee partition; different known pointer widths and different field payloads still distinguish shapes. Scalar conflicts remain available with witnesses.
+
+Both real compacted loop headers are `bb1` (formerly `bb3`). `CalculateChecksum`'s index `%200 <u %198` compares against the **word count**, not `%57` (`i+1`); it also bounds the independently strength-reduced stride-4 load. All three stride-12 event row accesses have `%380 <u %381`. This is a per-access ordering, not a recovered allocation length. The validator's loaded sector ID is not either induction variable. ABI return-scratch `r1` is no longer a possible result of the Thumb `pop {r1}; bx r1` exits. `CalculateChecksum` preserves `r4,sp`; non-bookkeeping writes to preserved registers can still be may-effects.
+
+**Queryable inspection (`967c956e31`).** Sizes are for complete annotated briefs versus the default NDJSON dossier *without* its optional IR row. Emerald symbol runs use a one-function discovery cap; unavailable callee bodies remain explicit. Tokenizer: `o200k_base`, ordinary encoding with `tiktoken==0.12.0` (measurement only).
+
+| Query | Brief bytes | Dossier bytes | Brief tokens | Dossier tokens |
+|---|---:|---:|---:|---:|
+| CalculateBaseDamage | 195327 | 561286 | 97005 | 178628 |
+| ReadKeys | 10527 | 42434 | 4991 | 13013 |
+| GetBackgroundEventAtPosition | 11040 | 30793 | 5062 | 9360 |
+| CalculateChecksum | 5981 | 16910 | 2572 | 5080 |
+| GetSaveValidStatus | 30880 | 97739 | 14902 | 31445 |
+| SM64 boot, 16-function cap | 126368 | 387077 | 55665 | 114853 |
+
+The real briefs are **2.79–4.03× smaller in bytes**, not the aspirational 5–8×. They still define every SSA value and retain every analyzed L1 instruction. `CalculateBaseDamage` alone has 281 blocks and 2,751 instructions; the value-analysis allowance now accounts for the cost of full environment sweeps, with a hard cap of 32 million work units. Thumb, ARM, x86 and O32 fixture briefs matched byte-for-byte across separate processes.
+
+Excerpts of actual static briefs (the `@` addresses are event witnesses, not inferred PCs for neighboring pure operations):
+
+```text
+  ABI live-in (r0:ptr<Shape#0>:bv32, r1:ptr<Shape#1>:bv32, r2:?:bv32, r3:?:bv32) -> possible results (r0:?:bv32)
+    %129: bv32 = read_mem[bv32, le, align=1] 0x080695cc:bv32  // @0x80695b6/1; immutable [0x80695cc] => 0x20244e0 (successful read)
+    %5: bv16 = read_mem[bv16, le, align=1] 0x04000130:bv32  // @0x80005e8/1; MMIO "KEYINPUT" [0x4000130]
+    %112: bv16 = read_mem[bv16, le, align=1] %101  // @0x809d13e/1; strided %52+12*%380 mod bv32; index-bounds=0..254; index <u %381
+```
+
+The first two lines are from `CalculateBaseDamage`; the third from `ReadKeys` (101-site generic-bus forward slice); the fourth from `GetBackgroundEventAtPosition`. The SM64 boot view recognizes, for example, `0xffffffff80246338/0 @0xffffffff80246394/0: machine-return (proved under ABI)`. No ROMs are shipped.
+
+```sh
+cargo build --locked --release -p emerald-save --example inspect_module -p arch-mips --example inspect_n64
+for f in CalculateBaseDamage ReadKeys GetBackgroundEventAtPosition CalculateChecksum GetSaveValidStatus; do
+  for fmt in brief dossier; do
+    target/release/examples/inspect_module --real --symbol "$f" --max-functions 1 --format "$fmt" > "/tmp/$f.$fmt"
+  done
+done
+target/release/examples/inspect_module --real --symbol ReadKeys --max-functions 1 --slice mmio --format brief
+target/release/examples/inspect_module --real --entry 0809d11c --thumb --assume-aligned-loads --slice return --format brief
+target/release/examples/inspect_n64 --rom "$SM64_ROM" --max-functions 16 --format brief
+uv run --python 3.13 --no-project --with tiktoken==0.12.0 python -c 'import sys,tiktoken; s=open(sys.argv[1]).read(); print(len(s.encode()),len(tiktoken.get_encoding("o200k_base").encode_ordinary(s)))' /tmp/CalculateChecksum.brief
+```
+
+### Binary versus specification
+
+`ir_sat::spec::{exact,differential,replay}` share one explicit interface: initial register domains, immutable/ordinary/monitored bytes, optional write-only MMIO sinks, parameter bindings, output mappings, preserved registers, and expected exit. The two sides get the same inputs but independent mutable state. Exact checking asks for an input where either side fails to complete **or** the observations differ; a reachable cutoff is inconclusive, never an UNSAT proof. A successful result carries the Tseitin DIMACS formula and a non-incremental text DRAT proof. That proof certifies the supplied CNF; the lifter, encoding and interface-to-CNF translation are not thereby kernel-verified. Differential checking JIT-compiles both sides and does **not** substitute a test count for a proof. Saved counterexamples replay in `ir-eval`.
+
+| Real Emerald function | Contract and observed result |
+|---|---|
+| `GetCameraCoords`, `SetCameraCoords` | **Exact UNSAT**, separately, for fixed valid disjoint pointers, all coordinate halfwords, final X/Y, ordered halfword stores, and preserved SP. Both one-bit mutants replayed with X=Y=0: first store `0` in the binary vs `1` in the spec. |
+| `CalculateChecksum` (`0x08153164`) | Canonical L1 from the lossless lift, 4 KiB aligned buffer, byte lengths `0..4096`, modulo-32 sum, `r4` and SP preserved. **10,000 differential cases in 50 ms** (release, including both JIT compilations, case generation and observation comparison; excludes ELF loading/lifting). Seed `0x5eedcafe`. The off-by-one mutant failed at case 1: 4,096 `ff` bytes, binary `0xfbff`, mutant `0xfc00`. |
+| `GetBackgroundEventAtPosition` (`0x0809d11c`) | **Exact UNSAT** on the explicitly alignment-checked view for 0–3 rows with arbitrary X/Y/elevation, returning the first eligible row or null, preserving `r4..r7` and SP. In a separate odd-pointer domain, lossless L0 returns null and the sequential spec returns `0x02001201`. The odd `LDRH` reads the aligned-down halfword `0x349a` and rotates the zero-extended word by 8; the spec reads `0x1234`. The tested row has zero elevation and query `(0x1234,0x5678,7)`. This is not a counterexample to the aligned theorem. |
+
+The camera miters each simplified to one **empty input clause** (`p cnf 64 1`); this was independently confirmed from the artifacts. The local `drat-trim` printed `trivial UNSAT` / `s VERIFIED` but returned status 1 on those two trivial inputs. The nontrivial search miter had 2,634 variables and 6,553 clauses; `drat-trim` returned status 0 and `s VERIFIED` (237 core lemmas, 51,803 resolution steps). No unconstrained guest pointer, arbitrary callee, or real device behavior is implied by these contracts. The checked aligned verifier lift enforces the CPU address alignment **before** GBA bus round-down.
+
+```sh
+cargo build --locked --release -p emerald-save --example verify_spec
+v=target/release/examples/verify_spec
+for f in GetCameraCoords SetCameraCoords; do
+  "$v" --demo "$f" --real --sat --proof-dir "/tmp/$f-proof"
+  "$v" --demo "$f" --real --sat --mutant --counterexample "/tmp/$f.json"  # expected exit 1
+  "$v" --demo "$f" --real --mutant --replay "/tmp/$f.json"              # expected exit 1
+done
+"$v" --demo CalculateChecksum --real --fuzz --cases 10000 --seed 0x5eedcafe
+"$v" --demo CalculateChecksum --real --fuzz --cases 10000 --seed 0x5eedcafe --mutant --counterexample /tmp/checksum.json
+"$v" --demo CalculateChecksum --real --mutant --replay /tmp/checksum.json
+"$v" --demo GetBackgroundEventAtPosition --real --sat --assume-aligned-loads --proof-dir /tmp/search-proof
+../sat_solver/tools/bin/drat-trim /tmp/search-proof/miter.cnf /tmp/search-proof/proof.drat
+"$v" --demo GetBackgroundEventAtPosition --real --sat --counterexample /tmp/odd.json
+"$v" --demo GetBackgroundEventAtPosition --real --replay /tmp/odd.json
+"$v" --guest-ir guest.ir --spec candidate.ir --contract interface.json --sat --proof-dir /tmp/miter
+```
+
+Omit `--real` for the checked-in relocation-free fixture; `--help` describes the JSON contract and the ELF/raw-ROM selectors. Exit 1 denotes a concrete difference; invalid input or inconclusive verification exits 2. CLI/fixture tests are part of ordinary offline `cargo test --locked --workspace`.
+
+**Verification from `44e3657843`.** Each stage passed `CARGO_NET_OFFLINE=true cargo test --locked --workspace` and `cargo clippy --locked --all-targets -- -D warnings`. Counts (passed/ignored), in order: **591/7**, **591/15**, **617/16**, **626/16**, **656/16**. The only Rust unsafe allowance remains `ir-cranelift/src/lib.rs:211`. Normal dependency edges remain acyclic: the Lean exporter and SAT verifier consume `ir-analysis`, not vice versa. The two Cargo manifest warnings about lint inheritance belong to the sibling SAT workspace.
+
+Final opt-in checks: **12** Lean 4.35.0 tests passed, including all 94 registry identities, abstract-domain theorems, Rust/evaluator crosschecks, and eight certificate controls. The Z3 oracle checked **94** rules and detected its counterexample and infeasibility controls. GBA matched **10,240** randomized sequences and **29** real fixture runs (seed `0xa7d1`); MIPS matched **167** (seed `0x5eed4300`); the CFG-change x86 sweep matched **916** (seed `0x5eed8664`). Native/IR/Unicorn matched 12 loops and four unmapped-read controls; both linked AOT C invocations passed. Fresh mGBA captures verified 12 windows, 162 steps, 81 CPU bus actions, 1,076 DMA actions, two IRQ boundaries and 53 audited inline hits, and independently confirmed the `override-keys=000` counterfactual. These are replay observations, not exhaustive hardware proofs.
+
+```sh
+export CARGO_NET_OFFLINE=true
+cargo test --locked --workspace
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -p ir-lean -- --ignored
+uv run tools/verify_rules.py
+uv run tools/diff_gba.py --egglog --require-real-fixtures
+uv run tools/diff_mips.py
+uv run tools/diff_x86.py
+uv run tools/diff_native.py --aot
+uv run tools/diff_mgba.py --real
+```
+
 ## Witness-grounded simplification, discovery and hardware replay
 
 **Keep the evidence classes separate.** A mask exported at an SSA definition holds for every execution of that definition. An inequality at a successor is local to that path. An O32 stack recovery is conditional on the declared ABI. A transfer seen 100 times in mGBA is still only an observation; it cannot close a residual jump.
