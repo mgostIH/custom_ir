@@ -4,7 +4,6 @@
 //! decode bytes or treat a memory location as constant on its own. Load and
 //! validate the project, check the exact image identity, then clip independent
 //! image admission before using the facts.
-pub(crate) mod render;
 mod receipts;
 
 pub use receipts::{
@@ -13,7 +12,7 @@ pub use receipts::{
     Verification, VerifiedSummary,
 };
 
-use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, index::Pc};
+use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, Pc};
 use arch_common::{Abi, Lifted};
 use ir_core::{ast::ContextId, memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;

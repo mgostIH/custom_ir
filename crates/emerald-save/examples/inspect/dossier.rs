@@ -1,10 +1,9 @@
 use std::{collections::BTreeMap, io::Write};
 
 use arch_gba::{bus::{Region, region}, hardware::Label};
-use ir_analysis::{
-    dossier::{self, HardwareLookup, Input, IrView, Supplements},
-    value::{SaturationCounts, compare_saturation},
-};
+use ir_report::{dossier, dossier::Input, dossier::Supplements};
+use ir_index::HardwareLookup;
+use ir_analysis::{view::IrView, value::{SaturationCounts, compare_saturation}};
 use ir_core::{ast::{Function, Width}, verify::verify};
 use ir_passes::{ReadOnlyImage, saturate, simplify};
 use ir_sat::dossier::sample_facts;
@@ -27,13 +26,13 @@ pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'st
     }
 }
 
-pub(super) fn indexed_hardware(isa: &str) -> Option<ir_analysis::index::driver::HardwareNames<'static>> {
+pub(super) fn indexed_hardware(isa: &str) -> Option<ir_index::driver::HardwareNames<'static>> {
     fn register(name: &str) -> Option<(u64, u64)> {
         arch_gba::hardware::REGISTERS.iter()
             .find(|r| r.name == name || r.name.split('/').any(|alias| alias == name))
             .map(|r| (u64::from(r.address), u64::from(r.bytes)))
     }
-    (isa == "gba").then_some(ir_analysis::index::driver::HardwareNames {
+    (isa == "gba").then_some(ir_index::driver::HardwareNames {
         label: &gba_label, resolve_register: &register,
     })
 }
@@ -94,12 +93,8 @@ mod tests {
     use arch_common::{Abi, Lifter, Window};
     use arch_gba::{AAPCS, Gba, THUMB};
     use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
-    use ir_analysis::{
-        analyze_with_readonly,
-        discover::{Limits, discover},
-        dossier::{FORMAT, Image, ImageMapping},
-        frame::FrameContract,
-    };
+    use ir_analysis::{analyze_with_readonly, discover::{Limits, discover}, frame::FrameContract};
+use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
     use ir_core::provenance::Address;
     use ir_passes::MemoryContract;
 

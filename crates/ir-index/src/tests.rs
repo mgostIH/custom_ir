@@ -1,0 +1,564 @@
+use super::*;
+use ir_analysis::project::{FieldAnnotation, FieldDirection, FunctionAnnotation, ObjectAnnotation, ObjectKind, Project, StructAnnotation};
+use super::{driver::{HardwareNames, IndexOptions}, query::{Direction, QueryOptions, WitnessOptions}};
+use std::{io::Cursor, path::Path};
+
+fn make_index() -> Index {
+    Index {
+        header: Header {
+            sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+            isa: "gba".into(),
+            abi: "aapcs".into(),
+            view: "canonical".into(),
+            contracts: vec!["abi-v1".into()],
+        },
+        ..Index::default()
+    }
+}
+
+fn wire(index: &Index) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    index.write(&mut buffer).expect("valid test fixture");
+    buffer
+}
+
+fn query(index: &Index, option: &str, arg: Option<&str>) -> Result<String, String> {
+    let mut buffer = Vec::new();
+    index.query(option, arg, &mut buffer)?;
+    Ok(String::from_utf8(buffer).expect("UTF-8 index records"))
+}
+
+fn witnesses(index: &Index, option: &str, arg: &str, filters: WitnessOptions) -> Result<String, String> {
+    let mut buffer = Vec::new();
+    index.query_with_options(option, Some(arg), &mut buffer, None, None, QueryOptions { witnesses: filters, ..Default::default() })?;
+    Ok(String::from_utf8(buffer).expect("UTF-8 witnesses"))
+}
+
+fn access(base: u64, offset: i64, width: u16, write: bool, source: Option<Pc>) -> Access {
+    Access { base, offset, width, address_bits: 32, arithmetic: "native".into(), write, source, ..Access::default() }
+}
+
+fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
+    FunctionSummary { entry, name: name.into(), accesses, ..FunctionSummary::default() }
+}
+
+fn object(base: u64, size: u64, name: &str) -> ObjectName {
+    ObjectName { base, size, name: name.into() }
+}
+
+#[test]
+fn cold_snapshot_merges_site_fields_and_keeps_real_witnesses() -> Result<(), String> {
+    let mut index = make_index();
+    let cell = |offset, write, source| Access {
+        cell: true, cell_width: Some(32), ..access(0x3020, offset, 16, write, source)
+    };
+    let table = |offset, width, write, source| Access {
+        stride: 8, index_kind: Some("value".into()), bounds: Some((0, 3)), ..access(0x8040, offset, width, write, source)
+    };
+    index.objects = vec![object(0x8040, 32, "gRows"), object(0x3020, 4, "gPointer"), object(0x3020, 4, "gPointerAlias")];
+    index.functions = vec![
+        function(Pc(1, 0x104), "Writer", vec![
+            cell(0, true, Some(Pc(1, 0x108))), cell(2, true, Some(Pc(1, 0x10a))),
+            table(4, 16, true, Some(Pc(1, 0x10c))), access(0x8040, 0, 32, true, Some(Pc(1, 0x10e))),
+        ]),
+        function(Pc(0, 0x100), "Reader", vec![
+            access(0x3020, 0, 32, false, Some(Pc(0, 0x110))),
+            cell(0, false, Some(Pc(0, 0x112))), cell(2, false, None),
+            table(0, 32, false, Some(Pc(0, 0x116))), table(4, 16, false, Some(Pc(0, 0x118))),
+            access(0x8040, 2, 16, false, Some(Pc(0, 0x11a))),
+        ]),
+    ];
+    let bytes = wire(&index);
+    index.functions.reverse();
+    index.objects.reverse();
+    assert_eq!(wire(&index), bytes);
+    drop(index);
+    // Only the compact bytes survive: no lifter, image or inference context is available here.
+    let cold = Index::read(Cursor::new(&bytes))?;
+    assert_eq!(wire(&cold), bytes);
+    let cell = query(&cold, "--global-struct", Some("gPointerAlias"))?;
+    assert!(cell.contains("gPointer [ELF]"), "{cell}");
+    assert!(cell.contains("pointer-cell 0x3020 bv32"), "{cell}");
+    assert!(cell.contains("field +0x0 bv16 R1 W1"), "{cell}");
+    assert!(cell.contains("field +0x2 bv16 R1 W1"), "{cell}");
+    assert!(cell.contains("Reader@0x100/ctx0 witness=0x112/ctx0"), "{cell}");
+    assert!(cell.contains("Writer@0x104/ctx1 witness=0x10a/ctx1"), "{cell}");
+    assert!(cell.contains("Reader@0x100/ctx0 witness=unavailable"), "{cell}");
+
+    let rows = query(&cold, "--global-struct", Some("gRows"))?;
+    assert!(rows.contains("object-bytes=[0x8040, 0x8060)"), "{rows}");
+    assert!(rows.contains("observed direct bytes [0x8040, 0x8044)"), "{rows}");
+    assert!(rows.contains("field +0x2 bv16 R1 W0"), "{rows}");
+    assert!(rows.contains("field +0x4 bv16 R1 W1 stride=8 table=0x8040"), "{rows}");
+    assert!(rows.contains("index [0..3]"), "{rows}");
+    assert!(rows.contains("not every byte necessarily accessed"), "{rows}");
+
+    let default_touches = query(&cold, "--who-touches", Some("0x804c"))?;
+    assert!(default_touches.contains("Strided observations withheld: R1 W1"), "{default_touches}");
+    assert!(!default_touches.contains("witness="), "{default_touches}");
+    let possible = WitnessOptions { include_possible: true, ..Default::default() };
+    let touches = witnesses(&cold, "--who-touches", "0x804c", possible)?;
+    assert!(touches.contains("R bv16 possible strided access"), "{touches}");
+    assert!(touches.contains("W bv16 possible strided access"), "{touches}");
+    let hole = witnesses(&cold, "--who-touches", "0x804e", possible)?;
+    assert!(hole.contains("no matching observed access"), "{hole}");
+    let cell_accesses = query(&cold, "--who-touches", Some("gPointer"))?;
+    assert!(cell_accesses.contains("not a touch of the cell's bytes"), "{cell_accesses}");
+    assert!(cell_accesses.contains("R bv32 observed direct access"), "{cell_accesses}");
+    let top = query(&cold, "--top-globals", Some("1"))?;
+    assert!(top.contains("R3 W2 (2 functions) global 0x8040"), "{top}");
+    assert!(!top.contains("gPointer"), "{top}");
+    Ok(())
+}
+
+#[test]
+fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String> {
+    let mut index = make_index();
+    index.objects = vec![object(0x200, 8, "shared"), object(0x204, 2, "nested"), object(0x300, 8, "shared")];
+    let mut caller = function(Pc(1, 0x100), "same", vec![access(0x204, 0, 16, false, None)]);
+    caller.calls = ["direct", "static_local", "human:call", "trace:project_call"].into_iter().enumerate().map(|(i, kind)| CallEdge {
+        target: Pc(0, 0x100), kind: kind.into(), source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]),
+    }).collect();
+    let mut target = function(Pc(0, 0x100), "same", vec![]);
+    target.unknown_callers = true;
+    target.local_unresolved = true;
+    target.caller_dead = vec![0];
+    index.functions = vec![caller, target];
+    // A symbol that looks like a literal must not choose one of two code modes.
+    index.annotations.functions.push(FunctionAnnotation { address: Pc(1, 0x100), name: "0x100".into() });
+    assert!(query(&index, "--callers", Some("same")).expect_err("invalid or ambiguous request").contains("ambiguous function"));
+    assert!(query(&index, "--callers", Some("0x100")).expect_err("invalid or ambiguous request").contains("ambiguous function"));
+    assert!(query(&index, "--global-struct", Some("shared")).expect_err("invalid or ambiguous request").contains("ambiguous global"));
+    let callers = query(&index, "--callers", Some("same@0x100/ctx0"))?;
+    assert!(callers.contains("direct (proved) at 0x108/ctx1 continuation-reads=[1]"), "{callers}");
+    assert!(callers.contains("human:call (hint, not proved)"), "{callers}");
+    assert!(callers.contains("project-reported observation, not proved"), "{callers}");
+    assert!(!callers.contains("0x10a"), "{callers}");
+    assert!(callers.contains("among known callers only"), "{callers}");
+    assert!(callers.contains("not exhaustive"), "{callers}");
+    let stats = query(&index, "--stats", None)?;
+    assert!(stats.contains("contracts: abi-v1"), "{stats}");
+    assert!(stats.contains("proved direct calls: 1"), "{stats}");
+    assert!(stats.contains("caller-dead outputs: 0 (plus 1 among known callers only)"), "{stats}");
+    let callees = query(&index, "--callees", Some("0x100/ctx1"))?;
+    assert!(callees.contains("1 non-call transfer") && !callees.contains("0x10a"), "{callees}");
+    let layout = query(&index, "--global-struct", Some("0x204"))?;
+    assert!(layout.contains("global 0x200 shared [ELF]"), "{layout}");
+    assert!(layout.contains("global 0x204 nested [ELF]"), "{layout}");
+    assert_eq!(layout.matches("R bv16 observed").count(), 1, "{layout}");
+    Ok(())
+}
+
+#[test]
+fn annotation_labels_do_not_turn_conflicts_or_missing_fields_into_facts() -> Result<(), String> {
+    let mut index = make_index();
+    index.functions.push(function(Pc(0, 0x100), "ElfName", vec![access(0x800, 4, 16, true, None)]));
+    index.annotations = Annotations {
+        functions: vec![FunctionAnnotation { address: Pc(0, 0x100), name: "WriterHint".into() }],
+        objects: vec![ObjectAnnotation { base: 0x800, kind: ObjectKind::Global, name: "ObjectHint".into() }],
+        structs: vec![StructAnnotation { base: 0x800, kind: ObjectKind::Global, name: "LayoutHint".into() }],
+        fields: vec![
+            FieldAnnotation { base: 0x800, kind: ObjectKind::Global, offset: 4, name: "ConflictField".into(), width: Some(32), direction: Some(FieldDirection::Read) },
+            FieldAnnotation { base: 0x800, kind: ObjectKind::Global, offset: 6, name: "MissingField".into(), width: None, direction: None },
+        ],
+    };
+    let cold = Index::read(Cursor::new(wire(&index)))?;
+    let layout = query(&cold, "--global-struct", Some("LayoutHint"))?;
+    assert!(layout.contains("ObjectHint@0x800 [human object]"), "{layout}");
+    assert!(layout.contains("ConflictField [human field; conflict with observed width or direction]"), "{layout}");
+    assert!(layout.contains("MissingField at 0x800+0x6 [human field; unobserved]"), "{layout}");
+    let touches = query(&cold, "--who-touches", Some("ObjectHint"))?;
+    assert!(touches.contains("WriterHint@0x100/ctx0 [human]"), "{touches}");
+    assert!(!layout.contains("object-bytes="), "{layout}");
+    Ok(())
+}
+
+#[test]
+fn query_time_overlay_must_match_image() -> Result<(), String> {
+    let mut index = make_index();
+    let project = Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/project"))?;
+    let mut output = Vec::new();
+    assert!(index.query_with_project("--stats", None, &mut output, Some(&project)).expect_err("invalid or ambiguous request").contains("SHA-1 mismatch"));
+    assert!(output.is_empty());
+    index.header.sha1.clone_from(&project.manifest.sha1);
+    let annotation = &project.annotations.functions[0];
+    index.functions.push(function(annotation.address, "IndexName", vec![]));
+    index.query_with_project("--callees", Some(&annotation.name), &mut output, Some(&project))?;
+    let output = String::from_utf8(output).expect("UTF-8 index records");
+    assert!(output.contains(&format!("{}@{} [human]", annotation.name, annotation.address)), "{output}");
+    Ok(())
+}
+
+#[test]
+fn signed_and_wrapping_addresses_preserve_access_certainty() -> Result<(), String> {
+    let mut index = make_index();
+    index.header.isa = "mips".into();
+    index.header.abi = "o32".into();
+    let finite = Access {
+        stride: -8, address_bits: 64, arithmetic: "sext_word:32:2".into(), bounds: Some((0, 2)),
+        ..access(0xffff_ffff_8000_2010, 0, 16, false, Some(Pc(0, 0xffff_ffff_8000_1004)))
+    };
+    let wrapped = Access {
+        stride: i64::MIN, address_bits: 64, bounds: Some((0, u64::MAX)),
+        ..access(u64::MAX, 0, 16, true, None)
+    };
+    index.functions.push(function(Pc(0, 0xffff_ffff_8000_1000), "Sub", vec![finite, wrapped]));
+    let cold = Index::read(Cursor::new(wire(&index)))?;
+    let possible = WitnessOptions { include_possible: true, ..Default::default() };
+    let strided = witnesses(&cold, "--who-touches", "0x8000200b", possible)?;
+    assert!(strided.contains("possible strided access"), "{strided}");
+    assert!(strided.contains("[0xffffffff80002002, 0xffffffff80002014)"), "{strided}");
+    let max = witnesses(&cold, "--who-touches", "0xffffffffffffffff", possible)?;
+    assert!(max.contains("address relation unknown"), "{max}");
+    assert!(max.contains("no single linear byte envelope"), "{max}");
+    assert!(query(&cold, "--callees", Some("0x80001000"))?.contains("Sub@0xffffffff80001000/ctx0"));
+    Ok(())
+}
+
+#[test]
+fn malformed_records_and_invalid_geometry_are_rejected() {
+    let mut index = make_index();
+    index.functions.push(function(Pc(1, 0x100), "A", vec![Access {
+        stride: 8, bounds: Some((0, 2)), ..access(0x800, 0, 16, false, None)
+    }]));
+    index.objects.push(object(u64::MAX, 1, "last"));
+    let bytes = wire(&index);
+    let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    for (old, new, error) in [
+        ("\"version\":2", "\"version\":1", "version"),
+        ("\"functions\":1", "\"functions\":2", "trailer counts"),
+        ("\"width\":16", "\"width\":0", "invalid address or access width"),
+        ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
+        ("\"base\":2048", "\"base\":4294967296", "base outside"),
+        ("\"bounds\":[0,2]", "\"bounds\":[4,2]", "invalid index bounds"),
+        ("\"arithmetic\":\"native\"", "\"arithmetic\":\"sext_word:99:2\"", "invalid address arithmetic"),
+        ("\"size\":1", "\"size\":2", "invalid object label or extent"),
+        ("\"width\":16", "\"width\":16,\"unexpected\":2", "unknown field"),
+    ] {
+        assert!(as_text.contains(old), "fixture does not contain {old}");
+        let text = as_text.replacen(old, new, 1);
+        let failure = Index::read(Cursor::new(text)).expect_err("invalid or ambiguous request");
+        assert!(failure.contains(error), "expected {error:?}; got {failure:?}");
+    }
+    let cutoff = as_text.rfind("{\"kind\":\"end\"").expect("index fixture trailer");
+    assert!(Index::read(Cursor::new(&bytes[..cutoff])).expect_err("invalid or ambiguous request").contains("missing index trailer"));
+    assert!(Index::read(Cursor::new(&bytes[..bytes.len() - 1])).expect_err("invalid or ambiguous request").contains("unterminated index record"));
+    let trailing = format!("{as_text}\n");
+    assert!(Index::read(Cursor::new(trailing)).expect_err("invalid or ambiguous request").contains("after index trailer"));
+    let overlong = vec![b' '; MAX_RECORD_BYTES + 1];
+    assert!(Index::read(Cursor::new(overlong)).expect_err("invalid or ambiguous request").contains("byte limit"));
+    let mut budget = 1;
+    let failure = next_record(&mut Cursor::new(&bytes), &mut Vec::new(), &mut budget, 1).expect_err("oversized record");
+    assert!(failure.contains("total byte limit"), "{failure}");
+    let mut budget = MAX_INDEX_BYTES;
+    let failure = next_record(&mut Cursor::new(&bytes), &mut Vec::new(), &mut budget, MAX_INDEX_RECORDS + 1).expect_err("oversized record");
+    assert!(failure.contains("total record limit"), "{failure}");
+    index.functions.push(index.functions[0].clone());
+    assert!(index.write(Vec::new()).expect_err("invalid or ambiguous request").contains("duplicate index function entry"));
+}
+
+#[test]
+fn groups_keep_exact_counts_and_sample_each_field() -> Result<(), String> {
+    let mut index = make_index();
+    index.objects.push(object(0x500, 4, "Pointer"));
+    index.annotations.objects.push(ObjectAnnotation { base: 0x500, kind: ObjectKind::Cell, name: "CellHint".into() });
+    let mut sites: Vec<_> = (0..5).map(|i| access(0x500, 0, 32, false, Some(Pc(0, 0x110 + i)))).collect();
+    sites.extend([
+        access(0x500, 2, 8, true, Some(Pc(0, 0x120))),
+        Access { cell: true, ..access(0x500, 0, 16, false, Some(Pc(0, 0x124))) },
+        Access { cell: true, stride: 8, field_offset: Some(2), ..access(0x500, 0x12, 16, true, Some(Pc(0, 0x128))) },
+        Access { stride: 8, bounds: Some((0, 3)), ..access(0x500, 2, 16, true, Some(Pc(0, 0x12c))) },
+        Access { cell: true, ..access(0x900, 0, 16, false, Some(Pc(0, 0x130))) },
+        Access { stride: 8, bounds: Some((1, 1)), ..access(0x600, 0, 16, false, Some(Pc(0, 0x134))) },
+    ]);
+    let mut owner = function(Pc(0, 0x100), "Owner", sites);
+    owner.effects.unknown_write = true;
+    index.functions.push(owner);
+
+    let default = query(&index, "--who-touches", Some("Pointer"))?;
+    assert!(default.contains("field +0x0 bv32 R5 W0") && default.contains("2 more witnesses omitted"), "{default}");
+    assert!(default.contains("Strided observations withheld: R0 W1") && !default.contains("witness=0x12c"), "{default}");
+    assert!(default.contains("witness=0x120") && default.contains("witness=0x128"), "{default}");
+    assert!(!default.contains("witness=0x113") && !default.contains("witness=0x130"), "{default}");
+
+    let all = WitnessOptions { all: true, include_possible: true, ..Default::default() };
+    let output = witnesses(&index, "--who-touches", "Pointer", all)?;
+    let direct = output.find("Direct byte observations").expect("direct group");
+    let pointee = output.find("Pointer cells and pointee observations").expect("pointee group");
+    let strided = output.find("Strided observations").expect("strided group");
+    assert!(direct < pointee && pointee < strided, "{output}");
+    assert!(output.contains("witness=0x114") && output.contains("witness=0x12c"), "{output}");
+    assert!(!output.contains("omitted"), "{output}");
+
+    let counts_only = WitnessOptions { limit: Some(0), all: false, ..all };
+    let counts = witnesses(&index, "--who-touches", "Pointer", counts_only)?;
+    assert!(counts.contains("field +0x0 bv32 R5 W0") && !counts.contains("witness="), "{counts}");
+
+    let writes = WitnessOptions { direction: Direction::Writes, offset: Some(2), limit: Some(1), ..Default::default() };
+    for (option, selector) in [("--who-touches", "Pointer"), ("--global-struct", "Pointer"), ("--who-touches", "CellHint")] {
+        let output = witnesses(&index, option, selector, writes)?;
+        assert!(output.contains("field +0x2 bv8 R0 W1") && output.contains("field +0x2 bv16 R0 W1 stride=8"), "{output}");
+        assert!(output.contains("at 0x502 bytes=") && output.contains("pointee(loaded from 0x500)+0x12"), "{output}");
+        assert!(!output.contains("witness=0x110") && !output.contains("witness=0x124"), "{output}");
+        assert!(!output.contains("observed direct bytes ["), "{output}");
+    }
+    let read = WitnessOptions { direction: Direction::Reads, offset: Some(2), ..Default::default() };
+    let output = witnesses(&index, "--who-touches", "Pointer", read)?;
+    assert!(output.contains("no matching observed access") && !output.contains("witness="), "{output}");
+    let output = witnesses(&index, "--who-touches", "Pointer", WitnessOptions { offset: Some(0x20), ..all })?;
+    assert!(!output.contains("witness="), "{output}");
+
+    let crossing = witnesses(&index, "--who-touches", "0x503..0x504", all)?;
+    assert!(crossing.contains("at 0x500 bytes=") && crossing.contains("witness=0x12c"), "{crossing}");
+    assert!(!crossing.contains("witness=0x120") && !crossing.contains("witness=0x130"), "{crossing}");
+    for (option, span) in [
+        ("--who-touches", "0x504..0x505"),
+        ("--global-struct", "0x522..0x524"),
+        ("--global-struct", "0x600..0x601"),
+    ] {
+        let missing = witnesses(&index, option, span, all)?;
+        assert!(!missing.contains("witness="), "{missing}");
+    }
+    Ok(())
+}
+
+fn delegation_fixture() -> Index {
+    let mut index = make_index();
+    index.objects.push(object(0x500, 4, "Pointer"));
+    let cell = |base, offset, write, source| Access {
+        cell: true, cell_width: Some(32), ..access(base, offset, 16, write, source)
+    };
+    let mut caller = function(Pc(0, 0x100), "Caller", vec![cell(0x500, 2, false, Some(Pc(0, 0x104)))]);
+    caller.blocks = 2;
+    let mut callee = function(Pc(0, 0x200), "Relay", Vec::new());
+    callee.blocks = 1;
+    let mut leaf = function(Pc(1, 0x300), "Leaf", Vec::new());
+    leaf.blocks = 1;
+    leaf.ops = 4;
+    let read = DelegatedAccess {
+        access: cell(0x500, 2, false, Some(Pc(0, 0x110))),
+        block: 0,
+        callee: callee.entry,
+        leaf: leaf.entry,
+        leaf_site: (0, 0),
+        leaf_source: Some(Pc(1, 0x304)),
+    };
+    caller.delegated_accesses = vec![
+        read.clone(),
+        DelegatedAccess { block: 1, ..read.clone() },
+        DelegatedAccess {
+            access: cell(0x500, 2, true, Some(Pc(0, 0x110))), leaf_site: (0, 1),
+            leaf_source: Some(Pc(1, 0x306)), ..read.clone()
+        },
+        DelegatedAccess {
+            access: cell(0x500, 4, false, None), leaf_site: (0, 2), leaf_source: None, ..read.clone()
+        },
+        DelegatedAccess { access: cell(0x600, 2, true, None), leaf_site: (0, 3), leaf_source: None, ..read },
+    ];
+    index.functions = vec![caller, callee, leaf];
+    index
+}
+
+#[test]
+fn cold_delegated_witnesses_keep_separate_counts_and_provenance() -> Result<(), String> {
+    let original = delegation_fixture();
+    let bytes = wire(&original);
+    let cold = Index::read(Cursor::new(&bytes))?;
+    assert_eq!(cold.functions, original.functions);
+    assert_eq!(wire(&cold), bytes);
+    assert_eq!(cold.functions[0].accesses.len(), 1);
+
+    for option in ["--global-struct", "--who-touches"] {
+        let all = witnesses(&cold, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
+        assert!(all.contains("field +0x2 bv16 R1 W0; via_call R2 W1"), "{all}");
+        assert!(all.contains("field +0x4 bv16 R0 W0; via_call R1 W0"), "{all}");
+        assert!(all.contains("in Caller@0x100/ctx0 witness=0x104/ctx0"), "{all}");
+        assert_eq!(all.matches("via_call caller=Caller@0x100/ctx0 callee=Relay@0x200/ctx0").count(), 4, "{all}");
+        assert!(all.contains("caller block 0; call witness=0x110/ctx0") && all.contains("caller block 1; call witness=0x110/ctx0"), "{all}");
+        assert!(all.contains("leaf=Leaf@0x300/ctx1 (block 0, op 0; leaf witness=0x304/ctx1)"), "{all}");
+        assert!(all.contains("caller block 0; call witness=unavailable") && all.contains("op 2; leaf witness=unavailable"), "{all}");
+        assert!(all.contains("not a touch of the cell's bytes"), "{all}");
+
+        let writes = WitnessOptions { direction: Direction::Writes, offset: Some(2), limit: Some(1), ..Default::default() };
+        let filtered = witnesses(&cold, option, "Pointer", writes)?;
+        assert!(filtered.contains("field +0x2 bv16 R0 W0; via_call R0 W1"), "{filtered}");
+        assert!(filtered.contains("leaf=Leaf@0x300/ctx1 (block 0, op 1; leaf witness=0x306/ctx1)"), "{filtered}");
+        assert!(!filtered.contains("field +0x4") && !filtered.contains("witness=0x104") && !filtered.contains("witness=0x304"), "{filtered}");
+
+        let reads = WitnessOptions { direction: Direction::Reads, offset: Some(2), ..writes };
+        let limited = witnesses(&cold, option, "Pointer", reads)?;
+        assert!(limited.contains("field +0x2 bv16 R1 W0; via_call R2 W0") && limited.contains("2 more witnesses omitted"), "{limited}");
+        assert_eq!(limited.lines().filter(|line| line.contains("witness=")).count(), 1, "{limited}");
+        let counts = witnesses(&cold, option, "Pointer", WitnessOptions { limit: Some(0), ..reads })?;
+        assert!(counts.contains("field +0x2 bv16 R1 W0; via_call R2 W0") && !counts.contains("witness="), "{counts}");
+    }
+
+    let top = query(&cold, "--top-globals", None)?;
+    assert!(top.contains("R1 W0 (1 functions); via_call R3 W1 (1 callers) pointer-cell 0x500"), "{top}");
+    assert!(top.contains("R0 W0 (0 functions); via_call R0 W1 (1 callers) pointer-cell 0x600"), "{top}");
+    let top_one = query(&cold, "--top-globals", Some("1"))?;
+    assert!(top_one.contains("pointer-cell 0x500") && !top_one.contains("pointer-cell 0x600"), "{top_one}");
+    let stats = query(&cold, "--stats", None)?;
+    assert!(stats.contains("observed global layouts: 0; pointer-cell layouts: 1; strided tables: 0"), "{stats}");
+    assert!(stats.contains("observations: direct 0, through pointer cells 1, strided 0"), "{stats}");
+    assert!(stats.contains("delegated observations: via_call R3 W2 (pointer-cell layouts: 2)"), "{stats}");
+    Ok(())
+}
+
+#[test]
+fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String> {
+    let mut legacy = delegation_fixture();
+    legacy.functions[0].delegated_accesses.clear();
+    let bytes = wire(&legacy);
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    assert!(text.contains("\"version\":2") && !text.contains("delegated_accesses"), "{text}");
+    let cold = Index::read(Cursor::new(&bytes))?;
+    assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
+    assert_eq!(wire(&cold), bytes);
+    let output = query(&cold, "--who-touches", Some("Pointer"))?;
+    assert!(output.contains("field +0x2 bv16 R1 W0") && !output.contains("via_call"), "{output}");
+    Ok(())
+}
+
+#[test]
+fn malformed_delegation_is_rejected_on_write_and_read() {
+    let valid = delegation_fixture();
+    let bytes = wire(&valid);
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    for (old, new, error) in [
+        ("\"cell\":true,\"source\":[0,272]", "\"cell\":true,\"stride\":1,\"source\":[0,272]", "expected a native, fixed pointer-cell field"),
+        ("\"block\":0,\"callee\"", "\"block\":2,\"callee\"", "invalid caller block"),
+        ("\"callee\":[0,512]", "\"callee\":[0,513]", "missing or failed immediate callee"),
+        ("\"leaf_site\":[0,0]", "\"leaf_site\":[0,4]", "invalid leaf site"),
+        ("\"leaf_source\":[1,772]", "\"other_pc\":[1,772]", "unknown field"),
+    ] {
+        assert!(text.contains(old), "fixture does not contain {old}");
+        let invalid = text.replacen(old, new, 1);
+        let result = Index::read(Cursor::new(invalid)).expect_err("malformed delegation");
+        assert!(result.contains(error), "{result}");
+    }
+    let mut duplicate = valid;
+    let record = duplicate.functions[0].delegated_accesses[0].clone();
+    duplicate.functions[0].delegated_accesses.push(record);
+    let error = duplicate.write(Vec::new()).expect_err("duplicate delegation");
+    assert!(error.contains("duplicate delegation"), "{error}");
+}
+
+#[test]
+fn driver_applies_witness_options_to_relevant_queries_only() {
+    let peel = |args: &[&str]| IndexOptions::peel(args.iter().map(|arg| (*arg).to_owned()));
+    assert!(peel(&["--reads-only"]).is_err());
+    assert!(peel(&["--query-index", "file", "--stats", "--all-witnesses"]).is_err());
+    for filters in [
+        &["--reads-only", "--writes-only"][..],
+        &["--all-witnesses", "--witness-limit", "1"],
+        &["--witness-limit", "-1"],
+        &["--offset", "+0x"],
+        &["--offset", "+0x+1"],
+        &["--offset", "4"],
+    ] {
+        let mut args = vec!["--query-index", "file", "--who-touches", "0x500"];
+        args.extend_from_slice(filters);
+        assert!(peel(&args).is_err(), "{args:?}");
+    }
+    assert!(peel(&["--query-index", "file", "--stats", "--who-touches", "Name", "--offset", "-0x4", "--witness-limit", "0"]).is_ok());
+}
+
+#[test]
+fn driver_only_expands_non_call_transfers_for_callees() -> Result<(), String> {
+    let peel = |args: &[&str]| IndexOptions::peel(args.iter().copied().map(str::to_owned));
+    for args in [
+        &["--include-local"][..],
+        &["--query-index", "file", "--include-local"],
+        &["--query-index", "file", "--callers", "Root", "--include-local"],
+        &["--query-index", "file", "--stats", "--include-local"],
+        &["--query-index", "file", "--callees", "Root", "--include-local", "--include-local"],
+    ] {
+        assert!(peel(args).is_err(), "{args:?}");
+    }
+
+    let non_calls = [
+        "static_local", "sat_local", "resolver_local", "human:branch", "human:entry",
+        "trace:branch", "trace:entry", "trace:return", "trace:project_branch", "trace:project_entry",
+        "future_kind",
+    ];
+    let calls = ["direct", "direct_external", "human:call", "trace:call", "trace:project_call"];
+    let mut index = make_index();
+    let target = Pc(0, 0x300);
+    let edge = |source, kind: &str| CallEdge { target, source: Pc(0, source), kind: kind.into(), reads: None };
+    let mut root = function(Pc(0, 0x100), "Root", vec![]);
+    root.calls.extend(calls.into_iter().zip(0x100..).map(|(kind, source)| edge(source, kind)));
+    root.calls.extend(non_calls.into_iter().zip(0x180..).map(|(kind, source)| edge(source, kind)));
+    root.local_unresolved = true;
+    root.machine_returns = 1;
+    root.diagnostics.push("discovery diagnostic".into());
+    let mut branch = function(Pc(0, 0x200), "BranchOnly", vec![]);
+    branch.calls.push(edge(0x220, "static_local"));
+    index.functions = vec![root, branch, function(target, "Target", vec![])];
+    let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    index.write(file.as_file())?;
+    let path = file.path().to_str().ok_or("expected UTF-8 test path")?;
+    let render = |args: &[&str]| -> Result<String, String> {
+        let args = ["--query-index", path].into_iter().chain(args.iter().copied());
+        let (options, rest) = IndexOptions::peel(args.map(str::to_owned))?;
+        assert!(rest.is_empty());
+        let mut out = Vec::new();
+        assert!(options.run_query(&mut out)?);
+        Ok(String::from_utf8(out).expect("UTF-8 call query output"))
+    };
+    let default = render(&["--callees", "Root"])?;
+    assert!(default.contains("11 non-call transfers") && default.contains("--include-local"), "{default}");
+    assert_eq!(default.matches("continuation-reads=").count(), calls.len(), "{default}");
+    assert!(!default.contains("0x180/ctx0"), "{default}");
+    for diagnostic in ["not exhaustive", "machine returns: 1", "discovery diagnostic"] {
+        assert!(default.contains(diagnostic), "{default}");
+    }
+    let expanded = render(&["--callers", "Target", "--include-local", "--callees", "Root"])?;
+    let (incoming, outgoing) = expanded.split_once("Callees of").ok_or("missing outgoing query")?;
+    assert_eq!(incoming.matches("continuation-reads=").count(), calls.len(), "{incoming}");
+    assert!(!incoming.contains("not a call"), "{incoming}");
+    for source in 0x180..0x180 + non_calls.len() {
+        assert!(outgoing.lines().any(|line| line.ends_with(&format!("at {source:#x}/ctx0"))
+            && line.contains("(not a call)") && !line.contains("continuation-reads=")), "{outgoing}");
+    }
+    assert!(!outgoing.contains("omitted"), "{outgoing}");
+    let branch_only = render(&["--callees", "BranchOnly"])?;
+    assert!(branch_only.contains("no recorded calls") && branch_only.contains("1 non-call transfer"), "{branch_only}");
+    Ok(())
+}
+
+#[test]
+fn cold_hardware_lookup_labels_spans_without_fabricating_accesses() -> Result<(), String> {
+    use arch_gba::hardware::{Label, REGISTERS};
+
+    let mut index = make_index();
+    index.functions.push(function(Pc(0, 0x100), "Io", vec![
+        access(0x0400_012f, 0, 32, false, Some(Pc(0, 0x104))),
+        access(0x0400_0132, 0, 16, true, Some(Pc(0, 0x108))),
+    ]));
+    let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    index.write(file.as_file())?;
+    let path = file.path().to_str().ok_or("expected UTF-8 test path")?;
+    let label = |addr, width: ir_core::ast::Width| Some(Label(u32::try_from(addr).ok()?, width.bits().div_ceil(8)).to_string());
+    let resolve = |name: &str| REGISTERS.iter().find(|r| r.name == name).map(|r| (r.address.into(), r.bytes.into()));
+    let render = |args: &[&str]| -> Result<String, String> {
+        let (options, _) = IndexOptions::peel(["--query-index", path].into_iter().chain(args.iter().copied()).map(str::to_owned))?;
+        let mut out = Vec::new();
+        assert!(options.run_query_with_names(&mut out, |isa| {
+            assert_eq!(isa, "gba");
+            Some(HardwareNames { label: &label, resolve_register: &resolve })
+        })?);
+        Ok(String::from_utf8(out).expect("UTF-8 hardware output"))
+    };
+    let touches = render(&["--who-touches", "KEYINPUT..KEYCNT"])?;
+    assert!(touches.contains("KEYINPUT/KEYCNT [hardware]") && touches.contains("witness=0x104"), "{touches}");
+    assert!(!touches.contains("witness=0x108") && !touches.contains("[ELF]"), "{touches}");
+    let layout = render(&["--global-struct", "KEYINPUT..=KEYCNT", "--writes-only"])?;
+    assert!(layout.contains("KEYCNT [hardware]") && layout.contains("witness=0x108"), "{layout}");
+    assert!(!layout.contains("witness=0x104"), "{layout}");
+    let missing = render(&["--who-touches", "KEYINPUT", "--writes-only"])?;
+    assert!(missing.contains("no matching observed access") && !missing.contains("witness="), "{missing}");
+    let top = render(&["--top-globals", "1"])?;
+    assert!(top.contains("KEYINPUT/KEYCNT [hardware]") && !top.contains("[ELF]"), "{top}");
+    Ok(())
+}

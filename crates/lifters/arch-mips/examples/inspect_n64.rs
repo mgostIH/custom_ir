@@ -2,16 +2,9 @@
 //! No execution, decompression, PIF boot simulation or implicit ROM search.
 use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
-use ir_analysis::{
-    brief,
-    dossier::{Image, ImageMapping, Input, IrView, query_focus},
-    discover::{Discovery, Limits, discover},
-    frame::FrameContract,
-    index::{Header, Index, driver::{self, DriverTiming, IndexOptions}},
-    project::{CodeRange, Project},
-    view::prepare_module,
-    whole,
-};
+use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
+use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
+use ir_index::{Header, Index, driver::{self, DriverTiming, IndexOptions}, whole};
 use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use std::{
@@ -439,7 +432,7 @@ fn run(
             FrameContract::StrictFlatMemory => "strict-flat-memory",
         };
         let mut contracts = vec!["normal".to_owned(), frame_name.to_owned(), origin.to_owned(),
-            ir_analysis::index::CALL_FACT_SCOPE.to_owned()];
+            ir_index::CALL_FACT_SCOPE.to_owned()];
         if rom.is_some() {
             contracts.push("reachable_mapped_boot_only_no_rom_scan".to_owned());
         }

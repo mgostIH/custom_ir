@@ -3,7 +3,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, Gba, THUMB, assume_aligned_loads};
 use emerald_save::cartridge::{FOLDABLE_START, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address};
-use ir_analysis::{dossier::{Image, ImageMapping}, frame::FrameContract};
+use ir_report::{dossier::Image, dossier::ImageMapping};
+use ir_analysis::frame::FrameContract;
 use ir_core::{ast::ContextId, provenance::Address};
 
 use super::{Inspection, options::Options, target::{Target, hex_digest}};

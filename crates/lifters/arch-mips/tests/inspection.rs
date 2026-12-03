@@ -7,17 +7,8 @@ use std::collections::BTreeSet;
 
 use arch_mips::{MIPS_FR1, O32};
 use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};
-use ir_analysis::{
-    AccessKind, Analysis, Field, Tag, analyze_with_readonly,
-    discover::{DiagnosticKind, Discovery, Limits, discover},
-    dossier::ImageMapping,
-    effects::{MemoryRegion, RegionBase, Stride, summarize},
-    frame::{FrameContract, SlotKind, SlotLifetime},
-    globals::{StrideKey, aggregate},
-    layout::Layout,
-    slice::{MemoryPolicy, Seed, SliceGraph},
-    stride::AddressArithmetic,
-};
+use ir_analysis::{AccessKind, Analysis, Field, Tag, analyze_with_readonly, discover::{DiagnosticKind, Discovery, Limits, discover}, effects::{MemoryRegion, RegionBase, Stride, summarize}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{StrideKey, aggregate}, layout::Layout, slice::{MemoryPolicy, Seed, SliceGraph}, stride::AddressArithmetic};
+use ir_report::dossier::ImageMapping;
 use ir_core::{
     ast::{Access, Endian, Op, RegId, Term, Width},
     provenance::{Address, Provenance, Site},
@@ -488,7 +479,7 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
             &discovery,
             &analysis,
             Limits::default(),
-            ir_analysis::dossier::Image { origin:"offline O32 fixture; linked fixture bytes immutable",
+            ir_report::dossier::Image { origin:"offline O32 fixture; linked fixture bytes immutable",
                 mappings:&mappings,readonly:&ro,digest:Some(&hash) },
         );
         dossier::write(&mut output, input, ENTRY, None)?;

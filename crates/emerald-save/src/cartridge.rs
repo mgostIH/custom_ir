@@ -7,7 +7,7 @@ use std::{
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, THUMB};
-use ir_analysis::dossier::ImageMapping;
+use ir_report::dossier::ImageMapping;
 use ir_core::{ast::ContextId, provenance::Address};
 use object::{
     Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol,
@@ -256,13 +256,13 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
 
     /// ELF-declared data bounds for naming observations. These do not imply
     /// immutability or authorize new executable windows.
-    pub fn object_names(&self) -> Vec<ir_analysis::index::ObjectName> {
+    pub fn object_names(&self) -> Vec<ir_index::ObjectName> {
         self.elf.symbols().filter_map(|s| {
             if s.elf_symbol().st_type() != STT_OBJECT { return None; }
             let sec = self.elf.section_by_index(s.section_index()?).ok()?;
             let name = s.name().ok()?;
             if !allocated(sec.flags()) || name.is_empty() { return None; }
-            Some(ir_analysis::index::ObjectName { base: s.address(), size: s.size(), name: name.into() })
+            Some(ir_index::ObjectName { base: s.address(), size: s.size(), name: name.into() })
         }).collect()
     }
 

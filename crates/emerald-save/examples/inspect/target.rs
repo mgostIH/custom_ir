@@ -1,6 +1,6 @@
 //! Image identity and lifting assumptions shared by fixture loading and inspection.
 use arch_common::Lifter;
-use ir_analysis::dossier::RegNameFn;
+use ir_report::dossier::RegNameFn;
 use ir_core::ast::RegId;
 
 #[derive(Clone, Copy)]

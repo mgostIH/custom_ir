@@ -1,13 +1,7 @@
 use arch_common::Lifter;
 use arch_mips::{O32, Vr4300};
-use ir_analysis::{
-    Analysis,
-    discover::{Discovery, Limits},
-    dossier::{self, Focus, Image, Input, IrView, SliceDirection, Supplements},
-    frame::FrameContract,
-    slice::MemoryPolicy,
-    value::{SaturationCounts, compare_saturation},
-};
+use ir_analysis::{Analysis, discover::{Discovery, Limits}, view::IrView, frame::FrameContract, slice::MemoryPolicy, value::{SaturationCounts, compare_saturation}};
+use ir_report::{dossier, dossier::Focus, dossier::Image, dossier::Input, dossier::SliceDirection, dossier::Supplements};
 use ir_core::{
     ast::{BlockId, Function, RegId, Term},
     memory::MemoryContract,

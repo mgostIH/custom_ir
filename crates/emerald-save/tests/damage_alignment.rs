@@ -2,13 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use arch_gba::{AAPCS, Gba, THUMB};
 use emerald_save::cartridge::{ExecutableRom, parse_elf, read_images};
-use ir_analysis::{
-    AccessKind, Field, analyze_with_readonly,
-    discover::{Limits, discover},
-    dossier::IrView,
-    frame::FrameContract,
-    view::prepare,
-};
+use ir_analysis::{AccessKind, Field, analyze_with_readonly, discover::{Limits, discover}, view::IrView, frame::FrameContract, view::prepare};
 use ir_core::{
     ast::{Binary, Function, Op, Operand, RegId, Term, ValueId, Width},
     provenance::{Address, Provenance, Site},

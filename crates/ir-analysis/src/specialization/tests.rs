@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    discover::{DiagnosticKind, Discovery, Limits, discover},
-    index::FunctionSummary,
-    whole,
-};
+use crate::discover::{Discovery, Limits, discover};
 use arch_common::Lifted;
 use arch_gba::{AAPCS, ARM};
 use ir_core::{provenance::SourceInst, text::parse};
@@ -105,85 +101,6 @@ fn ram(table: &[u8], selector: u64) -> Ram {
     ]) }
 }
 
-fn field(summary: &FunctionSummary, offset: usize) -> bool {
-    summary.shapes.iter().any(|shape| shape.contains(&format!("+{offset} ")))
-}
-
-#[test]
-fn guarded_table_residual_and_forwarding_preserve_generic_effects() -> Result<(), String> {
-    let table = table();
-    let readonly = [(TABLE, table.as_slice())];
-    let getter = root(GETTER, &readonly)?;
-    assert!(getter.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectLimit));
-    let entries = [SELECTED, REFINED, REJECTED, UNKNOWN].into_iter()
-        .map(|addr| (addr, format!("entry_{:x}", addr.pc))).collect();
-    let run = |cache| {
-        let options = whole::BuildOptions { cache, ..Default::default() };
-        let mut callbacks = BTreeMap::<Address, usize>::new();
-        let (index, profile) = whole::build_with_options(&entries, &AAPCS, &readonly, Limits::default(), options, |addr| {
-            *callbacks.entry(addr).or_default() += 1;
-            root(addr, &readonly)
-        })?;
-        assert_eq!(callbacks.len(), index.len());
-        let cached = &profile.canonical_cache;
-        let reloads = index.len() - cached.memory_hits - cached.spool_hits;
-        assert_eq!(cached.reloads, reloads);
-        assert!(callbacks.values().all(|&loads| loads == if reloads == 0 { 1 } else { 2 }));
-        assert_eq!(cached.planner_read_errors, 0);
-        assert!(profile.specialization_plan_exact_us <= profile.abstract_analysis_us);
-        Ok::<_, String>((index, profile))
-    };
-    let (index, profile) = run(whole::CacheLimits::default())?;
-    assert_eq!(profile.canonical_cache.reloads, 0);
-    assert_eq!(profile.canonical_cache.planner_memory_hits, 3);
-    assert_eq!(profile.canonical_cache.planner_spool_hits, 0);
-    assert_eq!(profile.specialization_plan_exact_functions, 3);
-    assert_eq!(profile.specialization_plan_exact_lanes, 3);
-    assert_eq!(profile.specialization_plan_uncached_functions, 0);
-    for (limits, spool, uncached) in [
-        (whole::CacheLimits { memory_bytes: 0, spool_bytes: 32_768 }, 3, 0),
-        (whole::CacheLimits::DISABLED, 0, 3),
-        (whole::CacheLimits { memory_bytes: 1, spool_bytes: 1 }, 0, 3),
-    ] {
-        let (compared, other) = run(limits)?;
-        assert_eq!(compared, index);
-        assert_eq!(other.canonical_cache.planner_memory_hits, 0);
-        assert_eq!(other.canonical_cache.planner_spool_hits, spool);
-        assert_eq!(other.specialization_plan_uncached_functions, uncached);
-        assert_eq!(other.specialization_built, profile.specialization_built);
-        assert_eq!(other.specialization_used, profile.specialization_used);
-        assert_eq!(other.specialization_fallback, profile.specialization_fallback);
-    }
-    let get = |addr| index.iter().find(|f| f.entry == crate::index::Pc::from(addr)).expect("summary");
-    assert_eq!(profile.failed_functions, 0);
-    assert_eq!(profile.specialization_built, 3); // two admitted getter arms and one wrapper
-    assert_eq!(profile.specialization_used, 3); // two roots and the guarded wrapper's call
-    assert_eq!(profile.specialization_fallback, 3); // generic wrapper, residual selector, unknown
-    assert!(profile.specialization_solver_nodes > 0);
-    assert!((1..=MAX_HELD_NODES).contains(&profile.specialization_peak_held_nodes));
-    assert_eq!(profile.specialization_witnesses.len(), 2);
-    for (addr, selector, wanted, absent) in [(SELECTED, 0, 4, 8), (REFINED, 1, 8, 4)] {
-        let summary = get(addr);
-        assert!(field(summary, wanted) && !field(summary, absent), "{summary:#?}");
-        let edge = summary.calls.iter().find(|e| e.kind == "direct").expect("direct edge");
-        assert_eq!(summary.calls.iter().filter(|e| e.kind == "direct").count(), 1);
-        assert!(profile.specialization_witnesses.iter().any(|w| {
-            w.caller == addr.into() && w.callee == edge.target && w.source == edge.source
-                && w.arg == SELECTOR.0 && w.width == 32 && w.value == selector
-        }));
-        assert!(summary.accesses.is_empty(), "child sites must not become caller-local access sites");
-        // Types may be conditional, but effects and continuation reads must
-        // still describe the generic function, including the default write.
-        assert!(summary.effects.unresolved_indirect && summary.effects.unknown_write);
-    }
-    for addr in [GETTER, WRAPPER, REJECTED, UNKNOWN] {
-        let summary = get(addr);
-        assert!(field(summary, 4) && field(summary, 8), "{summary:#?}");
-    }
-    assert!(get(GETTER).local_unresolved);
-    Ok(())
-}
-
 #[test]
 fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
     let table = table();
@@ -238,42 +155,13 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
 }
 
 #[test]
-fn bounded_demands_do_not_solve_nondiscriminating_calls() -> Result<(), String> {
+fn bounded_demands_cap_candidates_and_keys() -> Result<(), String> {
     let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
     for selector in 0..(2 * MAX_CANDIDATES) as u64 {
         demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1);
     }
     assert_eq!(demand.counts.len(), MAX_CANDIDATES);
     assert_eq!(demand.keys().count(), MAX_KEYS);
-    let body = "fn @not_a_dispatch() -> () {
-entry:
-    %selector: bv32 = read_reg[1, bv32]
-    %other: bv32 = read_reg[2, bv32]
-    %choose: bv1 = eq %selector, %other
-    br_if %choose, one, two
-one:
-    write_reg[0, bv32] 1:bv32
-    ret
-two:
-    write_reg[0, bv32] 2:bv32
-    ret
-}";
-    let entries = BTreeMap::from([(REJECTED, "reg_constant".into())]);
-    let (_, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |addr| {
-        let limits = Limits { max_functions: 1, ..Limits::default() };
-        discover(&[addr], &AAPCS, &[], limits, |target| {
-            if target == GETTER {
-                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, len: 4 }))
-            } else {
-                lift(target)
-            }
-        }, None)
-    })?;
-    assert_eq!(profile.failed_functions, 0);
-    assert_eq!(profile.specialization_built, 0);
-    assert_eq!(profile.specialization_used, 0);
-    assert_eq!(profile.specialization_solver_nodes, 0);
-    assert_eq!(profile.specialization_fallback, 1);
     Ok(())
 }
 
@@ -395,48 +283,5 @@ no:
             assert_eq!(original.bytes, narrowed.bytes);
         }
     }
-    let incompatible = whole::BuildOptions {
-        frame_contract: FrameContract::StrictFlatMemory, private_stack_values: true, ..Default::default()
-    };
-    assert!(whole::build_with_options(&BTreeMap::new(), &AAPCS, &[], Limits::default(), incompatible,
-        |_| Err("no roots".into())).is_err());
-    Ok(())
-}
-
-#[test]
-fn specializing_an_scc_member_requires_cutting_its_recursive_call() -> Result<(), String> {
-    let body = "fn @recursive_getter() -> () {
-entry:
-    %selector: bv32 = read_reg[1, bv32]
-    %matches: bv1 = eq %selector, 1:bv32
-    br_if %matches, selected, recurse
-selected:
-    %base: bv32 = read_reg[0, bv32]
-    %field: bv32 = add %base, 4:bv32
-    %result: bv32 = read_mem[bv32, le, align=4] %field
-    write_reg[0, bv32] %result
-    ret
-recurse:
-    call 0:bv32, 8192:bv32, done
-done:
-    ret
-}";
-    let entries = BTreeMap::from([(REFINED, "selected_root".into()), (REJECTED, "recursive_root".into())]);
-    let (_, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |addr| {
-        let limits = Limits { max_functions: 1, ..Limits::default() };
-        discover(&[addr], &AAPCS, &[], limits, |target| {
-            if target == GETTER {
-                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, len: 4 }))
-            } else {
-                lift(target)
-            }
-        }, None)
-    })?;
-    assert_eq!(profile.failed_functions, 0);
-    assert_eq!(profile.largest_scc, 2);
-    assert_eq!(profile.specialization_built, 1);
-    assert_eq!(profile.specialization_used, 1);
-    assert_eq!(profile.specialization_fallback, 1);
-    assert_eq!(profile.specialization_witnesses[0].caller, REFINED.into());
     Ok(())
 }

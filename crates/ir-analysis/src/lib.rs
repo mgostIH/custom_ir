@@ -4,42 +4,63 @@
 //!
 //! This is a finite, direct-call analysis of observed capabilities, not Retypd's
 //! full pushdown constraint-language inference or a C type reconstruction pass.
+//! Whole-program streaming, persistence and queries live in `ir-index`;
+//! human and LLM presentation in `ir-report`.
 use arch_common::Abi;
 use ir_core::{
     ast::*,
     provenance::{Address, Provenance, Site},
 };
 use ir_passes::ReadOnlyImage;
-use std::collections::BTreeMap;
-pub mod brief;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt};
 pub mod discover;
-mod display;
-pub mod dossier;
 pub mod effects;
-mod extract;
+pub mod extract;
 pub mod frame;
 pub mod globals;
-pub mod index;
 pub mod l3;
 pub mod layout;
 mod literal;
 pub mod mem2reg;
 pub mod model;
-mod module;
+pub mod module;
 pub mod project;
 pub mod slice;
 pub mod solve;
 pub mod stride;
-mod specialization;
-mod timing;
+pub mod specialization;
+pub mod timing;
 pub mod value;
-pub mod whole;
 pub mod view;
 pub use literal::ImmutableLiteral;
 pub use model::{
     AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
     StridedAccess, Tag, Witnesses,
 };
+
+/// A code address in serialized evidence: context, then program counter.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Pc(pub u32, pub u64);
+
+impl From<Address> for Pc {
+    fn from(value: Address) -> Self {
+        Self(value.context.0, value.pc)
+    }
+}
+
+impl From<Pc> for Address {
+    fn from(value: Pc) -> Self {
+        Self { context: ContextId(value.0), pc: value.1 }
+    }
+}
+
+impl fmt::Display for Pc {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{:#x}/ctx{}", self.1, self.0)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Signature {
     /// ABI registers actually observed as live-ins; outputs are possible returned registers,

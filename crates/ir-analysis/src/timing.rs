@@ -19,7 +19,7 @@ impl Drop for Timer<'_> {
 
 /// Disjoint subsets of the kernel's total time. No timing data enters a type or an index record.
 #[derive(Default)]
-pub(crate) struct KernelPhases {
+pub struct KernelPhases {
     pub rule_setup: Duration,
     pub variance_closure: Duration,
     pub affine_projection: Duration,

@@ -39,7 +39,7 @@ fn a_removed_pure_expression_does_not_move_its_pc_onto_a_memory_observation() ->
 
 #[test]
 fn clean_cse_shares_all_adc_results_but_never_an_input_event() -> Result<(), String> {
-    use ir_analysis::{dossier::IrView, frame::FrameContract, view::prepare};
+    use ir_analysis::{view::IrView, frame::FrameContract, view::prepare};
     use ir_passes::saturate::RulePacks;
     let f = parse("fn @again(%x: bv8, %y: bv8, %in: bv1) -> (bv8,bv1,bv1,bv8,bv1,bv1,bv8,bv8) {
         entry:

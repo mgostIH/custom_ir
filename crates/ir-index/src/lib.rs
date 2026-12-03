@@ -1,0 +1,412 @@
+//! Whole-program streaming analysis and its compact, image-specific index.
+//! No lifted program or analysis graph is needed to query a written index.
+//! [`whole`] builds summaries one strongly connected region at a time; this
+//! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
+pub mod display;
+pub mod driver;
+mod globals;
+mod query;
+pub mod whole;
+
+use ir_analysis::{Pc, project::Annotations};
+use ir_core::ast::Width;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, Write},
+};
+
+/// Architecture-specific name lookup for a known absolute access, with no inference
+/// about accesses the caller does not recognize.
+pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
+
+/// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
+pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    pub sha1: String,
+    pub isa: String,
+    pub abi: String,
+    pub view: String,
+    pub contracts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Index {
+    pub header: Header,
+    pub functions: Vec<FunctionSummary>,
+    pub objects: Vec<ObjectName>,
+    pub annotations: Annotations,
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectName {
+    pub base: u64,
+    /// A zero-size symbol is a label, not evidence of an extent.
+    pub size: u64,
+    pub name: String,
+}
+
+impl ObjectName {
+    fn end(&self) -> u128 {
+        u128::from(self.base) + u128::from(self.size)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionSummary {
+    pub entry: Pc,
+    pub name: String,
+    pub blocks: u32,
+    pub ops: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved: Vec<u16>,
+    /// Registers proved overwritten before any read at every canonical normal
+    /// return, under the index's normal-memory contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub must_write_regs: Vec<u16>,
+    #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_types: BTreeMap<u16, String>,
+    #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_types: BTreeMap<u16, String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub machine_returns: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_return_sites: Vec<Pc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<CallEdge>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accesses: Vec<Access>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_accesses: Vec<DelegatedAccess>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<String>,
+    #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
+    pub effects: EffectFlags,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_dead: Vec<u16>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unknown_callers: bool,
+}
+
+// Keep register IDs numeric in JSON, including inside the tagged record envelope.
+// JSON object keys would silently turn them into strings in serde's buffered variant.
+mod ports {
+    use std::{collections::BTreeMap, fmt};
+    use serde::{Deserializer, Serializer, de::{Error, SeqAccess, Visitor}};
+    pub fn serialize<S: Serializer>(ports: &BTreeMap<u16,String>, s: S) -> Result<S::Ok,S::Error> {
+        s.collect_seq(ports)
+    }
+    pub fn deserialize<'de,D: Deserializer<'de>>(d:D) -> Result<BTreeMap<u16,String>,D::Error> {
+        struct Ports;
+        impl<'de> Visitor<'de> for Ports {
+            type Value=BTreeMap<u16,String>;
+            fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("a list of register/type pairs")}
+            fn visit_seq<A:SeqAccess<'de>>(self,mut seq:A)->Result<Self::Value,A::Error> {
+                let mut ports=BTreeMap::new();
+                while let Some((id,ty))=seq.next_element()? {
+                    if ports.insert(id,ty).is_some() {return Err(A::Error::custom("duplicate register port"));}
+                }
+                Ok(ports)
+            }
+        }
+        d.deserialize_seq(Ports)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EffectFlags {
+    /// A non-return indirect transfer in this function or an analyzed callee.
+    #[serde(skip_serializing_if = "is_false")]
+    pub unresolved_indirect: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub unknown_call: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub unknown_read: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub unknown_write: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub device_read: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub device_write: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub barrier: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub trap: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub read_input: bool,
+}
+
+impl EffectFlags {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallEdge {
+    pub target: Pc,
+    pub kind: String,
+    pub source: Pc,
+    /// Absent if continuation analysis is unavailable; an empty known set is meaningful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<u16>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    pub base: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stride: i64,
+    pub width: u16,
+    pub address_bits: u16,
+    /// `native` or `sext_word:<bits>:<outer-offset>`; the latter's numbers are decimal.
+    pub arithmetic: String,
+    /// Inclusive index bounds, not an allocation extent or a claim that every index occurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cell: bool,
+    /// The exact original op witness, absent when there was no unique mapped site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Pc>,
+    /// Optional logical field offset, distinct from the bias of the physical address formula.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_offset: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_kind: Option<String>,
+}
+
+/// A pointer-cell field accessed in a callee, not a local operation of the caller.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedAccess {
+    /// Native pointer-cell field geometry; `source` is the caller's exact call PC, if known.
+    pub access: Access,
+    /// Canonical block of the caller's direct call terminator.
+    pub block: u32,
+    pub callee: Pc,
+    pub leaf: Pc,
+    /// Canonical block and operation index in the leaf function.
+    pub leaf_site: (u32, u32),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_source: Option<Pc>,
+}
+
+impl DelegatedAccess {
+    fn validate_geometry(&self) -> Result<(), &'static str> {
+        let form = globals::Form::validate(&self.access)?;
+        if form != globals::Form::Native || !self.access.cell || self.access.stride != 0 {
+            return Err("expected a native, fixed pointer-cell field");
+        }
+        Ok(())
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+// V1 omitted both unknown and proved-empty continuation reads. Do not silently upgrade.
+const VERSION: u32 = 2;
+const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Record<H, A, O, F> {
+    Header { version: u32, header: H, annotations: A },
+    Object { data: O },
+    Function { data: F },
+    End { objects: usize, functions: usize },
+}
+
+type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary>;
+
+fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
+    buffer.clear();
+    serde_json::to_writer(&mut *buffer, &row).map_err(|e| e.to_string())?;
+    if buffer.len() >= MAX_RECORD_BYTES {
+        return Err("index record exceeds byte limit".into());
+    }
+    buffer.push(b'\n');
+    *remaining = remaining.checked_sub(buffer.len()).ok_or("index exceeds total byte limit")?;
+    out.write_all(buffer).map_err(|e| e.to_string())
+}
+
+fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut usize, line: usize) -> Result<Option<OwnedRecord>, String> {
+    if line > MAX_INDEX_RECORDS {
+        return Err("index exceeds total record limit".into());
+    }
+    buffer.clear();
+    loop {
+        let chunk = input.fill_buf().map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            return if buffer.is_empty() { Ok(None) } else { Err(format!("unterminated index record at line {line}")) };
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let count = newline.map_or(chunk.len(), |n| n + 1);
+        if count > MAX_RECORD_BYTES - buffer.len() {
+            return Err(format!("index record exceeds byte limit at line {line}"));
+        }
+        *remaining = remaining.checked_sub(count).ok_or("index exceeds total byte limit")?;
+        buffer.extend_from_slice(&chunk[..count]);
+        input.consume(count);
+        if newline.is_some() {
+            return serde_json::from_slice(buffer).map(Some).map_err(|e| format!("index line {line}: {e}"));
+        }
+    }
+}
+
+impl Index {
+    pub fn write(&self, mut out: impl Write) -> Result<(), String> {
+        if self.functions.len().saturating_add(self.objects.len()) > MAX_INDEX_RECORDS - 2 {
+            return Err("index exceeds total record limit".into());
+        }
+        self.validate()?;
+        let mut functions: Vec<_> = self.functions.iter().collect();
+        functions.sort_unstable_by_key(|f| f.entry);
+        let mut objects: Vec<_> = self.objects.iter().collect();
+        objects.sort_unstable();
+        let mut buffer = Vec::new();
+        let mut remaining = MAX_INDEX_BYTES;
+        record(&mut out, &mut buffer, &mut remaining, Record::Header { version: VERSION, header: &self.header, annotations: &self.annotations })?;
+        for data in objects {
+            record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
+        }
+        for data in functions {
+            record(&mut out, &mut buffer, &mut remaining, Record::Function { data })?;
+        }
+        record(&mut out, &mut buffer, &mut remaining, Record::End { objects: self.objects.len(), functions: self.functions.len() })?;
+        out.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn read(mut input: impl BufRead) -> Result<Self, String> {
+        // Even a one-byte BufRead window suffices: 0x1f cannot begin JSON.
+        // Check the decoded trailer and gzip CRC before accepting the index.
+        if input.fill_buf().map_err(|e| e.to_string())?.first() == Some(&0x1f) {
+            Self::read_jsonl(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
+        } else {
+            Self::read_jsonl(input)
+        }
+    }
+
+    fn read_jsonl(mut input: impl BufRead) -> Result<Self, String> {
+        let mut buffer = Vec::new();
+        let mut remaining = MAX_INDEX_BYTES;
+        let Some(Record::Header { version, header, annotations }) = next_record(&mut input, &mut buffer, &mut remaining, 1)? else {
+            return Err("missing index header".into());
+        };
+        if version != VERSION {
+            return Err(format!("unsupported index version {version} (expected {VERSION})"));
+        }
+        let mut index = Self { header, annotations, ..Self::default() };
+        for line in 2.. {
+            match next_record(&mut input, &mut buffer, &mut remaining, line)? {
+                Some(Record::Object { data }) => index.objects.push(data),
+                Some(Record::Function { data }) => index.functions.push(data),
+                Some(Record::End { objects, functions }) => {
+                    if objects != index.objects.len() || functions != index.functions.len() {
+                        return Err("index trailer counts do not match records".into());
+                    }
+                    if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+                        return Err("unexpected bytes after index trailer".into());
+                    }
+                    index.validate()?;
+                    return Ok(index);
+                }
+                Some(Record::Header { .. }) => return Err(format!("unexpected index header at line {line}")),
+                None => return Err("missing index trailer".into()),
+            }
+        }
+        unreachable!()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let header = &self.header;
+        if header.sha1.len() != 40 || !header.sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid index image SHA-1".into());
+        }
+        if [&header.isa, &header.abi, &header.view].iter().any(|key| key.trim().is_empty()) {
+            return Err("index header must identify ISA, ABI and view".into());
+        }
+        self.annotations.validate()?;
+        let mut entries = BTreeMap::new();
+        for function in &self.functions {
+            if entries.insert(function.entry, function).is_some() {
+                return Err(format!("duplicate index function entry {}", function.entry));
+            }
+            if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
+                return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
+            }
+            for access in &function.accesses {
+                globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
+            }
+            if function.calls.iter().any(|call| call.kind.trim().is_empty()) {
+                return Err(format!("empty call kind in {}", function.entry));
+            }
+        }
+        for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
+            let mut seen = BTreeSet::new();
+            for delegated in &caller.delegated_accesses {
+                let invalid = |e| format!("delegated access in {}: {e}", caller.entry);
+                delegated.validate_geometry().map_err(invalid)?;
+                if caller.failure.is_some() || delegated.block >= caller.blocks {
+                    return Err(invalid("invalid caller block"));
+                }
+                if !entries.get(&delegated.callee).is_some_and(|callee| callee.failure.is_none()) {
+                    return Err(invalid("missing or failed immediate callee"));
+                }
+                let (block, op) = delegated.leaf_site;
+                if !entries.get(&delegated.leaf).is_some_and(|leaf| leaf.failure.is_none() && block < leaf.blocks && op < leaf.ops) {
+                    return Err(invalid("invalid leaf site"));
+                }
+                if !seen.insert(delegated) {
+                    return Err(invalid("duplicate delegation"));
+                }
+            }
+        }
+        let mut symbols = BTreeSet::new();
+        for object in &self.objects {
+            if object.name.trim().is_empty() || object.end() > 1u128 << 64 {
+                return Err(format!("invalid object label or extent at {:#x}", object.base));
+            }
+            if !symbols.insert(object) {
+                return Err(format!("duplicate index object {} at {:#x}", object.name, object.base));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

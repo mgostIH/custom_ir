@@ -1,18 +1,8 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use arch_common::Abi;
-use ir_analysis::{
-    AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses,
-    discover::{Diagnostic, DiagnosticKind},
-    dossier::{Input, IrView},
-    effects::{self, Effects, MemoryRegion, RegionBase},
-    frame::{FrameContract, SlotKind, SlotLifetime},
-    globals::{self, Accesses, Payload, Sites},
-    layout::{FieldGroup, Layout, LayoutField, Region},
-    slice::{MemoryPolicy, Seed, SliceGraph},
-    stride::{AddressArithmetic, IndexKind},
-    value::AbsVal,
-};
+use ir_analysis::{AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses, discover::{Diagnostic, DiagnosticKind}, view::IrView, effects::{self, Effects, MemoryRegion, RegionBase}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{self, Accesses, Payload, Sites}, layout::{FieldGroup, Layout, LayoutField, Region}, slice::{MemoryPolicy, Seed, SliceGraph}, stride::{AddressArithmetic, IndexKind}, value::AbsVal};
+use ir_report::dossier::Input;
 use ir_core::{
     ast::{BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},

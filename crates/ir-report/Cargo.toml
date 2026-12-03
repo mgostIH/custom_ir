@@ -1,0 +1,19 @@
+[package]
+name = "ir-report"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+arch-common = { path = "../lifters/arch-common" }
+ir-analysis = { path = "../ir-analysis" }
+ir-core = { path = "../ir-core" }
+ir-index = { path = "../ir-index" }
+ir-passes = { path = "../ir-passes" }
+serde_json = "1.0"
+
+[dev-dependencies]
+arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
+
+[lints]
+workspace = true

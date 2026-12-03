@@ -372,7 +372,8 @@ fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
 
 #[test]
 fn elf_index_still_answers_calls_without_the_rom_or_elf() -> Result<(),String> {
-    use ir_analysis::index::{CallEdge, Index, Pc};
+    use ir_index::{CallEdge, Index};
+use ir_analysis::Pc;
 
     let dir = TestDir::new();
     cartridge_fixture(&dir.0);
@@ -409,7 +410,8 @@ fn elf_index_still_answers_calls_without_the_rom_or_elf() -> Result<(),String> {
 #[test]
 fn live_index_enriches_unavailable_direct_callees_without_replacing_live_ir() -> Result<(), String> {
     use arch_gba::THUMB;
-    use ir_analysis::index::{Access, Index, Pc};
+    use ir_index::{Access, Index};
+use ir_analysis::Pc;
 
     let dir = TestDir::new();
     cartridge_fixture(&dir.0);
@@ -442,7 +444,7 @@ fn live_index_enriches_unavailable_direct_callees_without_replacing_live_ir() ->
     assert_eq!(before.split_once("\nL1 @").map(|(_, l1)| l1), after.split_once("\nL1 @").map(|(_, l1)| l1));
     assert!(after.contains("1 analyzed / 1 discovered functions"), "{after}");
     for evidence in [
-        "snapshot view=\"canonical\"", ir_analysis::whole::PRIVATE_STACK_VALUE_CONTRACT,
+        "snapshot view=\"canonical\"", ir_index::whole::PRIVATE_STACK_VALUE_CONTRACT,
         "indexed callee 0x800010c", "\"odd_load\"", "unknown-write", "preserved=[r4]",
         "must-write before read=[r1]", "open world; unknown callers possible", ": [r0]",
         "globals R=1 W=1; through pointer cells R=1 W=1",
@@ -529,8 +531,8 @@ fn guarded_stack_forwarding_is_an_explicit_index_contract() -> Result<(), String
         let mut args = vec!["--real", dir.path(), "--index-all", "--index-out", path];
         if enabled { args.push("--index-private-stack-values"); }
         run(&args)?;
-        let index = ir_analysis::index::Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
-        assert_eq!(index.header.contracts.iter().any(|c| c == ir_analysis::whole::PRIVATE_STACK_VALUE_CONTRACT), enabled);
+        let index = ir_index::Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
+        assert_eq!(index.header.contracts.iter().any(|c| c == ir_index::whole::PRIVATE_STACK_VALUE_CONTRACT), enabled);
     }
     Ok(())
 }
@@ -585,7 +587,7 @@ fn live_project_brief_counts_actual_inline_and_retained_call_sites() -> Result<(
     contract.preserved.sort_unstable();
     contract.preserved.dedup();
     let receipt = VerifiedSummary::seal(
-        ir_analysis::index::Pc(1, 0x0800_0120), &rom, &rom[0x120..], receipt.spec, spec,
+        ir_analysis::Pc(1, 0x0800_0120), &rom, &rom[0x120..], receipt.spec, spec,
         contract, receipt.verification, receipt.footprint, &AAPCS,
     )?;
     let manifest = serde_json::json!({
@@ -763,7 +765,7 @@ fn hardware_replays_unaligned_access_independently_of_opt_in_query() -> Result<(
 #[test]
 fn hardware_text_streams_analysis_and_correlation_to_the_supplied_writer() -> Result<(), String> {
     use std::io::{self, Write};
-    use ir_analysis::index::driver::CliOutput;
+    use ir_index::driver::CliOutput;
 
     struct Cutoff { remaining: usize, error: io::ErrorKind }
     impl Write for Cutoff {
@@ -841,7 +843,8 @@ fn hardware_project_restricts_both_static_reports_but_not_capture_correlation() 
 #[test]
 fn hardware_forwards_matched_index_and_byte_bound_summaries_to_both_views() -> Result<(), String> {
     use arch_gba::{AAPCS, THUMB};
-    use ir_analysis::{index::{Index, Pc}, project::VerifiedSummary};
+    use ir_index::Index;
+use ir_analysis::{Pc, project::VerifiedSummary};
 
     let dir = TestDir::new();
     // Both halfwords are bx lr; the first returns and the ELF extent is four bytes.

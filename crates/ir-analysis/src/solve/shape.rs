@@ -143,20 +143,21 @@ pub(super) fn record(
     Ok(())
 }
 
-pub(crate) struct Disjoint {
+/// Union-find over `0..count` with path halving and union by size.
+pub struct Disjoint {
     parent: Vec<usize>,
     size: Vec<usize>,
 }
 
 impl Disjoint {
-    pub(crate) fn new(count: usize) -> Self {
+    pub fn new(count: usize) -> Self {
         Self {
             parent: (0..count).collect(),
             size: vec![1; count],
         }
     }
 
-    pub(crate) fn find(&mut self, mut n: usize) -> usize {
+    pub fn find(&mut self, mut n: usize) -> usize {
         while self.parent[n] != n {
             self.parent[n] = self.parent[self.parent[n]];
             n = self.parent[n];
@@ -164,7 +165,7 @@ impl Disjoint {
         n
     }
 
-    pub(crate) fn join(&mut self, a: usize, b: usize) {
+    pub fn join(&mut self, a: usize, b: usize) {
         let (mut a, mut b) = (self.find(a), self.find(b));
         if a != b {
             if self.size[a] < self.size[b] {

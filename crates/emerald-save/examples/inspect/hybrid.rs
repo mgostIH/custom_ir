@@ -14,16 +14,11 @@ use arch_gba::{
 };
 use emerald_save::trace_replay::{Stats, verify};
 use emerald_save::cartridge::{ExecutableRom, Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
-use ir_analysis::{
-    AccessKind,
-    discover::{
+use ir_analysis::{AccessKind, discover::{
         DiagnosticKind, Discovery, EdgeEvidence, ObservedTargetKind, ObservedTargets,
         discover_with_observed,
-    },
-    dossier::Image,
-    frame::FrameContract,
-    slice::{Seed, Slice, SliceGraph},
-};
+    }, frame::FrameContract, slice::{Seed, Slice, SliceGraph}};
+use ir_report::dossier::Image;
 use ir_core::{
     ast::{BlockId, Function, Inst, Op, Operand, Term, ValueId},
     provenance::{Address, Site},
@@ -678,7 +673,8 @@ mod tests {
     use super::*;
     use arch_common::{Lifter, Window};
     use ir_analysis::discover::{Limits, discover};
-    use ir_analysis::{analyze_with_readonly, dossier::{Input, IrView, Supplements}};
+    use ir_analysis::{analyze_with_readonly, view::IrView};
+use ir_report::{dossier::Input, dossier::Supplements};
 
     #[test]
     fn correlates_only_unique_canonical_memory_sites() -> Result<(), String> {

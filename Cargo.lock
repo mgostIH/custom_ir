@@ -113,7 +113,9 @@ dependencies = [
  "ir-core",
  "ir-cranelift",
  "ir-eval",
+ "ir-index",
  "ir-passes",
+ "ir-report",
  "ir-sat",
  "serde_json",
 ]
@@ -766,7 +768,9 @@ dependencies = [
  "ir-core",
  "ir-cranelift",
  "ir-eval",
+ "ir-index",
  "ir-passes",
+ "ir-report",
  "ir-sat",
  "object 0.41.0",
  "serde",
@@ -978,13 +982,11 @@ dependencies = [
  "arch-gba",
  "arch-mips",
  "arch-x86",
- "flate2",
  "ir-core",
  "ir-eval",
  "ir-passes",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -1038,6 +1040,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-index"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "arch-mips",
+ "flate2",
+ "ir-analysis",
+ "ir-core",
+ "ir-eval",
+ "ir-passes",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ir-lean"
 version = "0.1.0"
 dependencies = [
@@ -1059,6 +1078,20 @@ dependencies = [
  "ir-core",
  "ir-eval",
  "object 0.41.0",
+]
+
+[[package]]
+name = "ir-report"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "arch-mips",
+ "ir-analysis",
+ "ir-core",
+ "ir-index",
+ "ir-passes",
+ "serde_json",
 ]
 
 [[package]]

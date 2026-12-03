@@ -1,0 +1,533 @@
+//! Compact human-readable analysis and annotated mnemonic L1 for the supplied view.
+mod discovery;
+mod indexed;
+mod ir;
+mod objects;
+#[cfg(test)]
+mod tests;
+
+pub use indexed::CalleeIndex;
+
+use crate::dossier::{Focus, Input, RegNameFn, SliceDirection};
+use ir_analysis::view::IrView;
+use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
+use arch_common::{PointerDisplacement, ReturnAddress};
+use ir_core::{
+    ast::{BlockId, RegId, Width},
+    memory::MemoryContract,
+    provenance::{Address, Provenance, Site},
+};
+use std::{borrow::Cow, collections::BTreeSet, fmt, io::{self, Write}};
+
+/// Write the evidence and annotated L1, optionally restricted to the requested slices.
+pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    indexed::validate(input)?;
+    let focus = compute_focus(input, None);
+    let effects = effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
+        .map_err(io::Error::other)?;
+    let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
+    let globals = globals::aggregate(input.analysis, input.functions, &effects);
+    header(out, input)?;
+    if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
+    indexed::write_contracts(out, input)?;
+    discovery::write(out, input)?;
+    objects::write(out, input, &layout, &globals)?;
+    if let Some(project) = input.supplements.project {
+        crate::render::write_brief(out, project, &globals, input.analysis)?;
+    }
+    let restricted = slice_only(out, input, &focus)?;
+    for (&function, body) in input.functions {
+        let marks = SliceMarks::for_function(&focus, function);
+        if restricted && marks.is_none() { continue; }
+        writeln!(out)?;
+        ir::header(out, input, function, body)?;
+        function_summary(out, input, &layout, function, &effects[&function])?;
+        ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)?;
+    }
+    write_focus_results(out, input, &focus)
+}
+
+/// Write just one annotated function from the supplied L1 (not a fresh lift).
+pub fn write_ir(out: &mut impl Write, input: &Input<'_>, function: Address) -> io::Result<()> {
+    let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
+    let body = ir_function(input, function)?;
+    let focus = compute_focus(input, Some(function));
+    let restricted = slice_only(out, input, &focus)?;
+    let marks = SliceMarks::for_function(&focus, function);
+    ir::header(out, input, function, body)?;
+    ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)
+}
+
+/// Write annotated L1 for all analyzed functions using a shared module layout.
+pub fn write_all_ir(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
+    for (index, (&function, body)) in input.functions.iter().enumerate() {
+        if index != 0 { writeln!(out)?; }
+        ir::header(out, input, function, body)?;
+        ir::body(out, input, function, body, &layout, None, false)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_ir_with_layout(
+    out: &mut impl Write, input: &Input<'_>, function: Address, layout: &Layout<'_>,
+) -> io::Result<()> {
+    let body = ir_function(input, function)?;
+    ir::header(out, input, function, body)?;
+    ir::body(out, input, function, body, layout, None, false)
+}
+
+fn ir_function<'a>(input: &Input<'a>, function: Address) -> io::Result<&'a ir_core::ast::Function> {
+    input.functions.get(&function).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("function {} is not in the analyzed L1", Addr(function)))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Addr(Address);
+impl fmt::Display for Addr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}/{}", self.0.pc, self.0.context.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct At(Site);
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Site::Inst(block, index) => write!(f, "bb{}.{index}", block.0),
+            Site::Term(block) => write!(f, "bb{}.term", block.0),
+        }
+    }
+}
+
+struct Reg<'a>(Option<&'a RegNameFn<'a>>, RegId);
+impl fmt::Display for Reg<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.and_then(|name| name(self.1)) {
+            Some(name) => f.write_str(name),
+            None => write!(f, "r#{}", self.1.0),
+        }
+    }
+}
+
+fn regs(out: &mut impl Write, input: &Input<'_>, items: impl IntoIterator<Item = RegId>) -> io::Result<()> {
+    list(out, items, ",", |out, reg| write!(out, "{}", Reg(input.supplements.reg_names, reg)))
+}
+
+fn list<W: Write, T>(out: &mut W, items: impl IntoIterator<Item = T>, sep: &str,
+    mut item: impl FnMut(&mut W, T) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut items = items.into_iter();
+    if let Some(first) = items.next() {
+        item(out, first)?;
+        for next in items {
+            out.write_all(sep.as_bytes())?;
+            item(out, next)?;
+        }
+    }
+    Ok(())
+}
+
+fn provenance(out: &mut impl Write, map: Option<&Provenance>, site: Site) -> io::Result<()> {
+    if let Some(bundle) = map.and_then(|map| map.get(&site)).filter(|bundle| !bundle.is_empty()) {
+        write!(out, " @")?;
+        list(out, bundle.iter(), "+", |out, src| write!(out, "{}", Addr(src.address)))?;
+    }
+    Ok(())
+}
+
+fn location(out: &mut impl Write, input: &Input<'_>, function: Address, site: Site) -> io::Result<()> {
+    write!(out, "{}:{}", Addr(function), At(site))?;
+    provenance(out, input.provenance.get(&function), site)
+}
+
+fn frame_name(frame: FrameContract) -> &'static str {
+    match frame {
+        FrameContract::AbiPrivateLocals => "ABI-private-locals",
+        FrameContract::StrictFlatMemory => "strict-flat-memory",
+    }
+}
+
+fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    let abi = input.abi;
+    let view = match input.view {
+        IrView::Canonical => "canonical discovery L1",
+        IrView::Unconditional => "unconditional L1",
+        IrView::FactGuided => "fact-guided L1",
+        IrView::Clean { private_stack: false, .. } => "clean L1",
+        IrView::Clean { private_stack: true, .. } => "clean private-stack mem2reg L1",
+    };
+    let memory = match input.memory {
+        MemoryContract::Normal => "normal (no fault register snapshots)",
+        MemoryContract::PreciseFaults => "precise-faults (fault register snapshots)",
+    };
+    let frame_scope = match input.frame {
+        FrameContract::AbiPrivateLocals => "conforming calls/unrelated stores cannot clobber proved private allocated bytes outside call home; no unmodeled call-accessible stack storage",
+        FrameContract::StrictFlatMemory => "no private frame isolation; native-width affine recovery only",
+    };
+    let prefix=if input.supplements.summary.is_some() { "L3 projected from " } else { "" };
+    writeln!(out, "Brief {:?} — {prefix}{view}; {} analyzed / {} discovered functions", input.module,
+        input.functions.len(), input.discovery.functions.len())?;
+    writeln!(out, "Contracts: memory={memory}; assume-aligned-loads={}; frame={} ({frame_scope})",
+        input.supplements.assume_aligned_loads, frame_name(input.frame))?;
+    if let IrView::Clean { packs, private_stack } = input.view {
+        write!(out, "Presentation only: rule-packs=")?;
+        list(out, packs.names(), "+", |out, pack| write!(out, "{pack}"))?;
+        write!(out, "; entry-SP alignment seeded={}", input.frame == FrameContract::AbiPrivateLocals)?;
+        if private_stack { write!(out, "; {}", ir_analysis::view::PRIVATE_STACK_CONTRACT)?; }
+        writeln!(out, "; lossless lift and canonical discovery unchanged")?;
+    }
+    write!(out, "ABI {:?}: SP={} align={}B home={}B return-adjust={}B pointer={}",
+        input.abi_name, Reg(input.supplements.reg_names, abi.stack_pointer), abi.stack_alignment,
+        abi.call_stack_home, abi.call_return_stack_adjust, abi.pointer_width)?;
+    match abi.pointer_displacement {
+        PointerDisplacement::Native => write!(out, " native")?,
+        PointerDisplacement::SignExtended(word) => write!(out, " sext({word})")?,
+    }
+    write!(out, "; return=")?;
+    match abi.return_address {
+        ReturnAddress::None => write!(out, "unspecified")?,
+        ReturnAddress::Stack { context, endian } => write!(out, "[entry SP]/{}/{endian:?}", context.0)?,
+        ReturnAddress::Link { reg, contexts } => {
+            write!(out, "{}@context(", Reg(input.supplements.reg_names, reg))?;
+            list(out, contexts, ",", |out, context| write!(out, "{}", context.0))?;
+            write!(out, ")")?;
+        }
+        ReturnAddress::Interwork { reg } => write!(out, "{} (mode selector)", Reg(input.supplements.reg_names, reg))?,
+    }
+    for (name, items) in [("args", abi.args), ("results", abi.results), ("callee-saved", abi.callee_saved)] {
+        write!(out, "; {name}=[")?;
+        regs(out, input, items.iter().copied())?;
+        write!(out, "]")?;
+    }
+    writeln!(out)?;
+    write!(out, "Image {:?}", input.image.origin)?;
+    if let Some(digest) = input.image.digest { write!(out, " digest={digest:?}")?; }
+    let mappings = input.image.mappings;
+    write!(out, "; {} image mappings", mappings.len())?;
+    // A symbol query may admit a whole ELF's code extents. Show the ranges
+    // containing analyzed entries, not thousands of unrelated literal pools.
+    let mut relevant: Vec<_> = mappings.iter().filter(|map| {
+        input.functions.range(map.guest..).next().is_some_and(|(entry, _)| {
+            entry.context == map.guest.context && entry.pc - map.guest.pc < map.len
+        })
+    }).collect();
+    relevant.sort_unstable();
+    for map in relevant.iter().take(4) {
+        write!(out, "; file+{:#x} -> {} +{:#x}B", map.file_offset, Addr(map.guest), map.len)?;
+    }
+    let omitted = mappings.len() - relevant.len().min(4);
+    if omitted != 0 { write!(out, "; {omitted} mappings not shown")?; }
+    let mut readonly: Vec<_> = input.image.readonly.iter().collect();
+    readonly.sort_unstable_by_key(|&&(start, bytes)| (start, bytes.len()));
+    for &(start, bytes) in readonly {
+        write!(out, "; caller-readonly [{start:#x},{:#x})", u128::from(start) + bytes.len() as u128)?;
+    }
+    writeln!(out)?;
+    writeln!(out, "Limits: {} functions, {} blocks/function, {} indirect targets/exit",
+        input.limits.max_functions, input.limits.max_blocks_per_function, input.limits.max_indirect_targets)?;
+    writeln!(out, "Notation: pc/context; bbN.i is a zero-based IR site; @ lists exact source PCs in order. \
+        Shapes/signatures are candidates, not source declarations; bounds are inclusive unless marked [start,end).")
+}
+
+
+fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>, function: Address, e: &Effects) -> io::Result<()> {
+    if let Some(signature) = input.analysis.signatures.get(&function) {
+        write!(out, "  ABI live-in (")?;
+        list(out, &signature.inputs, ", ", |out, (&reg, &node)| {
+            write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
+        })?;
+        write!(out, ") -> possible results (")?;
+        list(out, &signature.outputs, ", ", |out, (&reg, &node)| {
+            write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
+        })?;
+        write!(out, ")")?;
+        if !signature.returns.is_empty() {
+            write!(out, "; SSA result evidence (")?;
+            list(out, &signature.returns, ", ", |out, &node| write!(out, "{}", objects::node(layout, node)))?;
+            write!(out, ")")?;
+        }
+        writeln!(out)?;
+    }
+    write!(out, "  May effects (incl. modeled calls): read [")?;
+    regs(out, input, e.register_inputs.iter().copied())?;
+    write!(out, "] write [")?;
+    regs(out, input, e.register_outputs.iter().copied())?;
+    write!(out, "]; preserved at normal exits [")?;
+    regs(out, input, e.preserved_registers.iter().copied())?;
+    write!(out, "]")?;
+    let opaque = e.device_read || e.device_write || e.barrier || e.trap;
+    let unknown = e.unknown_call || e.unresolved_indirect || opaque;
+    for (text, present) in [("device-read", e.device_read), ("device-write", e.device_write),
+        ("trap", e.trap), ("barrier", e.barrier), ("input", e.read_input), ("unknown-call", e.unknown_call),
+        ("unresolved-indirect", e.unresolved_indirect), ("unknown regs", unknown),
+        ("unknown memory reads", unknown || e.unknown_memory_read),
+        ("unknown memory writes", unknown || e.unknown_memory_write)] {
+        if present { write!(out, "; {text}")?; }
+    }
+    if !e.immutable_reads.is_empty() { write!(out, "; {} ordered immutable reads", e.immutable_reads.len())?; }
+    writeln!(out)?;
+    for (tag, regions) in [("R", &e.memory_reads), ("W", &e.memory_writes)] {
+        if !regions.is_empty() {
+            write!(out, "    {tag} ")?;
+            list(out, regions, ", ", |out, region| memory_region(out, input, region))?;
+            writeln!(out)?;
+        }
+    }
+    let indirect_callees = e.transitive_callees.difference(&e.direct_callees);
+    if indirect_callees.clone().next().is_some() {
+        write!(out, "    via modeled calls: ")?;
+        list(out, indirect_callees, ", ", |out, &callee| write!(out, "{}", Addr(callee)))?;
+        writeln!(out)?;
+    }
+    if let Some(counts) = input.supplements.saturation.and_then(|results| results.get(&function)) {
+        writeln!(out, "  L1 ops (before terminators): {} canonical -> {} unconditional / {} guided",
+            counts.canonical, counts.unconditional, counts.guided)?;
+    }
+    if let Some(frame) = input.analysis.frames.get(&function) {
+        for web in &frame.scoped {
+            write!(out, "  local#{} entry-SP{:+}:{}", web.web_id, web.offset, web.width)?;
+            if let Some(&node) = input.analysis.scoped_nodes.get(&(function, web.web_id)) {
+                write!(out, " {}", objects::node(layout, node))?;
+            }
+            if web.has_entry { write!(out, " (entry memory reaches read)")?; }
+            for (tag, sites) in [("W", &web.writes), ("R", &web.reads)] {
+                if sites.is_empty() { continue; }
+                write!(out, " {tag}=")?;
+                list(out, sites, ",", |out, &site| write!(out, "{}", At(site)))?;
+            }
+            write!(out, " live=")?;
+            let mut blocks = web.live_blocks.iter().map(|b| b.0).peekable();
+            let spans = std::iter::from_fn(|| {
+                let first = blocks.next()?;
+                let mut last = first;
+                while let Some(n) = blocks.next_if(|&n| Some(n) == last.checked_add(1)) {
+                    last = n;
+                }
+                Some((first, last))
+            });
+            list(out, spans, ",", |out, (first, last)| {
+                write!(out, "bb{first}")?;
+                if last != first { write!(out, "..=bb{last}")?; }
+                Ok(())
+            })?;
+            writeln!(out)?;
+        }
+        for slot in frame.slots.values().filter(|slot| matches!(slot.lifetime, ir_analysis::frame::SlotLifetime::Escaping)) {
+            writeln!(out, "  potentially aliased {:?} slot entry-SP{:+}:{} ({} R/{} W)",
+                slot.kind, slot.offset, slot.width, slot.reads.len(), slot.writes.len())?;
+        }
+    }
+    Ok(())
+}
+
+fn memory_region(out: &mut impl Write, input: &Input<'_>, region: &MemoryRegion) -> io::Result<()> {
+    write!(out, "[")?;
+    arithmetic_start(out, region.arithmetic)?;
+    match region.base {
+        RegionBase::Global(base) => write!(out, "{base:#x}")?,
+        RegionBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg))?,
+        RegionBase::Parameter(index) => write!(out, "arg#{index}")?,
+        RegionBase::Stack => write!(out, "entry SP")?,
+    }
+    if region.offset != 0 { write!(out, "{:+}", region.offset)?; }
+    if let Some(stride) = region.stride {
+        write!(out, "{:+}*i", stride.step)?;
+    }
+    arithmetic_end(out, region.arithmetic, Some(region.address_width))?;
+    write!(out, "]:{}", region.width)?;
+    if let Some((lo, hi)) = region.stride.and_then(|stride| stride.index_bounds) {
+        write!(out, " i={lo}..{hi}")?;
+    }
+    Ok(())
+}
+
+fn arithmetic_start(out: &mut impl Write, arithmetic: AddressArithmetic) -> io::Result<()> {
+    if let AddressArithmetic::SignExtended { word, .. } = arithmetic { write!(out, "sext{word}(")?; }
+    Ok(())
+}
+
+fn arithmetic_end(out: &mut impl Write, arithmetic: AddressArithmetic, width: Option<Width>) -> io::Result<()> {
+    if let AddressArithmetic::SignExtended { outer_offset, .. } = arithmetic {
+        write!(out, ")")?;
+        if outer_offset != 0 { write!(out, "{outer_offset:+}")?; }
+    }
+    if let Some(width) = width { write!(out, " mod {width}")?; }
+    Ok(())
+}
+
+fn relation(relation: Relation) -> &'static str {
+    match relation { Relation::Ult => "<u", Relation::Ule => "<=u", Relation::Slt => "<s",
+        Relation::Sle => "<=s", Relation::Eq => "==", Relation::Ne => "!=" }
+}
+
+struct Fact(AbsVal);
+impl fmt::Display for Fact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = self.0;
+        let top = AbsVal::top(value.width());
+        if value == top { return f.write_str("top"); }
+        let (Some((lo, hi)), Some((slo, shi)), Some((zero, one))) =
+            (value.unsigned(), value.signed(), value.known_bits()) else { return f.write_str("top"); };
+        if lo == hi { return write!(f, "={lo:#x}"); }
+        let unsigned = value.unsigned() != top.unsigned();
+        if unsigned { write!(f, "u{lo:#x}..{hi:#x}")?; }
+        let shift = 64 - value.width().bits();
+        let signed_value = |u: u64| ((u << shift) as i64) >> shift;
+        let signed = value.signed() != top.signed() && (signed_value(lo), signed_value(hi)) != (slo, shi);
+        if signed {
+            if unsigned { f.write_str(" ")?; }
+            write!(f, "s{slo}..{shi}")?;
+        }
+        // The interval already fixes its longest common high-bit prefix.
+        let varying = u64::BITS - (lo ^ hi).leading_zeros();
+        let remaining = u64::MAX >> (u64::BITS - varying);
+        let (zero, one) = (zero & remaining, one & remaining);
+        if zero | one != 0 {
+            if signed || unsigned { f.write_str(" ")?; }
+            write!(f, "bits(z={zero:#x},o={one:#x})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Write only the requested may-dependence slices, in the analyzed site namespace.
+pub fn write_focus(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    write_focus_results(out, input, &compute_focus(input, None))
+}
+
+type FocusResult<'a> = (Focus<'a>, Result<Slice, String>);
+
+fn focus_policy(policy: MemoryPolicy<'_>) -> &'static str {
+    match policy {
+        MemoryPolicy::Generic => "generic shared bus",
+        MemoryPolicy::PlainRam { .. } => "plain byte RAM",
+    }
+}
+
+fn focus_frame(policy: MemoryPolicy<'_>) -> Option<&ir_analysis::frame::Frame> {
+    match policy {
+        MemoryPolicy::Generic => None,
+        MemoryPolicy::PlainRam { frame } => frame,
+    }
+}
+
+fn compute_focus<'a>(input: &Input<'a>, function: Option<Address>) -> Vec<FocusResult<'a>> {
+    let mut requests: Vec<_> = input.supplements.focus.iter().copied()
+        .filter(|request| function.is_none_or(|function| function == request.function))
+        .collect();
+    requests.sort_by_key(|request| {
+        (request.function, focus_policy(request.policy), request.seed, request.direction, request.label)
+    });
+    let mut cached = None;
+    let mut results = Vec::with_capacity(requests.len());
+    for request in requests {
+        let key = (request.function, focus_policy(request.policy), focus_frame(request.policy).map(std::ptr::from_ref));
+        if cached.as_ref().is_none_or(|(last, _)| *last != key) {
+            let graph = input.functions.get(&request.function).ok_or_else(|| "focus function is not analyzed".to_owned())
+                .and_then(|body| SliceGraph::with_policy(body, request.policy));
+            cached = Some((key, graph));
+        }
+        let graph = &cached.as_ref().expect("focus graph entry installed").1;
+        let slice = graph.as_ref().map_err(Clone::clone).and_then(|graph| match request.direction {
+            SliceDirection::Backward => graph.backward(Seed::Site(request.seed)),
+            SliceDirection::Forward => graph.forward(Seed::Site(request.seed)),
+        });
+        results.push((request, slice));
+    }
+    results
+}
+
+struct SliceMarks<'a> {
+    blocks: Cow<'a, BTreeSet<BlockId>>,
+    sites: Cow<'a, BTreeSet<Site>>,
+}
+
+impl<'a> SliceMarks<'a> {
+    fn for_function(results: &'a [FocusResult<'_>], function: Address) -> Option<Self> {
+        let start = results.partition_point(|(request, _)| request.function < function);
+        let mut slices = results[start..].iter().take_while(|(request, _)| request.function == function)
+            .filter_map(|(_, result)| result.as_ref().ok());
+        let first = slices.next()?;
+        let mut marks = Self { blocks: Cow::Borrowed(&first.blocks), sites: Cow::Borrowed(&first.sites) };
+        for slice in slices {
+            marks.blocks.to_mut().extend(slice.blocks.iter().copied());
+            marks.sites.to_mut().extend(slice.sites.iter().copied());
+        }
+        Some(marks)
+    }
+}
+
+fn slice_only(out: &mut impl Write, input: &Input<'_>, focus: &[FocusResult<'_>]) -> io::Result<bool> {
+    if !input.supplements.slice_only { return Ok(false); }
+    let restricted = focus.iter().any(|(_, result)| result.is_ok());
+    if restricted {
+        writeln!(out, "\nSlice-only L1 excerpts (may-dependence, not executable IR; operands or targets may refer to omitted lines):")?;
+    } else {
+        writeln!(out, "\nSlice-only selection has no available slice; showing full L1.")?;
+    }
+    Ok(restricted)
+}
+
+fn write_focus_results(out: &mut impl Write, input: &Input<'_>, results: &[FocusResult<'_>]) -> io::Result<()> {
+    if results.is_empty() { return Ok(()); }
+    writeln!(out, "\nFocused may-dependence (conditional on reaching/succeeding at the seed):")?;
+    for (request, result) in results {
+        let direction = match request.direction { SliceDirection::Backward => "backward", SliceDirection::Forward => "forward" };
+        write!(out, "  {direction} {:?} [{}",
+            request.label, focus_policy(request.policy))?;
+        if let Some(frame) = focus_frame(request.policy) { write!(out, ", {}", frame_name(frame.contract()))?; }
+        write!(out, "] ")?;
+        location(out, input, request.function, request.seed)?;
+        let slice = match result {
+            Ok(slice) => slice,
+            Err(error) => { writeln!(out, ": unknown ({error:?})")?; continue; }
+        };
+        if input.supplements.slice_only {
+            // Sites and PCs already appear beside the excerpt. Report input kinds
+            // and dependencies per seed instead of repeating every site ID.
+            let ops = slice.sites.iter().filter(|s| matches!(s, Site::Inst(..))).count();
+            writeln!(out, ": {} blocks, {ops} ops, {} terminators; entry params={}, phi={}, regs={}{}; entry memory={}, host={}; reads: memory={}, input={}, opaque={}",
+                slice.blocks.len(), slice.sites.len() - ops, slice.params.len(), slice.block_params.len(),
+                slice.input_regs.len(), if slice.other_input_regs { "+unknown" } else { "" },
+                slice.entry_memory, slice.entry_host_state, slice.memory_reads.len(), slice.input_reads.len(), slice.opaque_sites.len())?;
+            continue;
+        }
+        write!(out, ": {} sites", slice.sites.len())?;
+        for (text, present) in [("entry memory", slice.entry_memory), ("entry host state", slice.entry_host_state),
+            ("other input regs", slice.other_input_regs)] {
+            if present { write!(out, "; {text}")?; }
+        }
+        if !slice.input_regs.is_empty() {
+            write!(out, "; regs=")?;
+            regs(out, input, slice.input_regs.iter().copied())?;
+        }
+        if !slice.params.is_empty() {
+            write!(out, "; params=")?;
+            list(out, &slice.params, ",", |out, value| write!(out, "%{}", value.0))?;
+        }
+        if !slice.block_params.is_empty() {
+            write!(out, "; phi=")?;
+            list(out, &slice.block_params, ",", |out, (block, value)| write!(out, "bb{}:%{}", block.0, value.0))?;
+        }
+        if !slice.blocks.is_empty() {
+            write!(out, "; blocks=")?;
+            list(out, &slice.blocks, ",", |out, block| write!(out, "bb{}", block.0))?;
+        }
+        writeln!(out)?;
+        if !slice.sites.is_empty() {
+            write!(out, "    ")?;
+            list(out, &slice.sites, ", ", |out, &site| {
+                write!(out, "{}", At(site))?;
+                if slice.memory_reads.contains(&site) { write!(out, ":read")?; }
+                if slice.input_reads.contains(&site) { write!(out, ":input")?; }
+                if slice.opaque_sites.contains(&site) { write!(out, ":opaque")?; }
+                provenance(out, input.provenance.get(&request.function), site)
+            })?;
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}

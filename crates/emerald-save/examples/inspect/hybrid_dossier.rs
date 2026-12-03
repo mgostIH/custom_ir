@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use ir_analysis::dossier::write_row;
+use ir_report::dossier::write_row;
 use serde_json::{Value, json};
 
 use super::{

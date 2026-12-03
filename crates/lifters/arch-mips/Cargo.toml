@@ -12,6 +12,8 @@ ir-eval = { path = "../../ir-eval" }
 ir-passes = { path = "../../ir-passes" }
 ir-sat = { path = "../../ir-sat" }
 ir-analysis = { path = "../../ir-analysis" }
+ir-index = { path = "../../ir-index" }
+ir-report = { path = "../../ir-report" }
 ir-cranelift = { path = "../../ir-cranelift" }
 serde_json = "1.0"
 

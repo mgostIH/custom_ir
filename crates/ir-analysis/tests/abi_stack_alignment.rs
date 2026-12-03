@@ -2,13 +2,7 @@ use std::collections::BTreeMap;
 
 use arch_common::{Lifter, Window};
 use arch_gba::{AAPCS, Gba, THUMB};
-use ir_analysis::{
-    AccessKind, Field, analyze_with_provenance,
-    discover::{Limits, discover},
-    dossier::IrView,
-    frame::FrameContract,
-    view::prepare,
-};
+use ir_analysis::{AccessKind, Field, analyze_with_provenance, discover::{Limits, discover}, view::IrView, frame::FrameContract, view::prepare};
 use ir_core::{
     ast::{BarrierReason, Binary, Function, Inst, Op, Operand, RegId, Term, ValueId, Width},
     provenance::{Address, Provenance, Site},

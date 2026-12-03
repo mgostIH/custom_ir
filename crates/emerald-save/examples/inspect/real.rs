@@ -11,8 +11,8 @@ use emerald_save::cartridge::{
     Elf, ExecutableRom, HEADER_END, Images, Mappings, ROM, ROM_END,
     allocated, parse_elf, read_images, read_mappings, rom_bytes, verified_rom,
 };
-use ir_analysis::brief::CalleeIndex;
-use ir_analysis::dossier::{Image, ImageMapping};
+use ir_report::brief::CalleeIndex;
+use ir_report::{dossier::Image, dossier::ImageMapping};
 use ir_analysis::frame::FrameContract;
 use ir_core::provenance::Address;
 use object::{

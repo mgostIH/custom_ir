@@ -2,13 +2,8 @@
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 use arch_common::{Abi, Lifted};
-use ir_analysis::{
-    brief::CalleeIndex,
-    discover::discover,
-    dossier::{Image, Input, IrView, Supplements},
-    frame::FrameContract,
-    view::prepare_module,
-};
+use ir_report::{brief::CalleeIndex, dossier::Image, dossier::Input, dossier::Supplements};
+use ir_analysis::{discover::discover, view::IrView, frame::FrameContract, view::prepare_module};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
@@ -162,7 +157,7 @@ fn emit(
     let mut queried = Vec::new();
     let mut unmatched = Vec::new();
     for seed in &options.slices {
-        let requests = ir_analysis::dossier::query_focus(&input, roots, seed)?;
+        let requests = ir_report::dossier::query_focus(&input, roots, seed)?;
         if requests.is_empty() { unmatched.push(seed); }
         queried.extend(requests);
     }
@@ -171,7 +166,7 @@ fn emit(
         Format::Dossier => {
             dossier::write(out, input)?;
             for seed in unmatched {
-                ir_analysis::dossier::write_row(out, &serde_json::json!({
+                ir_report::dossier::write_row(out, &serde_json::json!({
                     "kind": "focus_no_match", "seed": seed,
                     "reason": "no_matching_site_in_reported_view",
                 })).map_err(|error| error.to_string())?;
@@ -179,13 +174,13 @@ fn emit(
         }
         Format::Brief | Format::Text => {
             if options.format == Format::Brief {
-                ir_analysis::brief::write(out, &input).map_err(|error| error.to_string())?;
+                ir_report::brief::write(out, &input).map_err(|error| error.to_string())?;
             } else {
                 report::show_text(out, &input, target)?;
                 if options.emit_ir {
-                    ir_analysis::brief::write_all_ir(out, &input).map_err(|error| error.to_string())?;
+                    ir_report::brief::write_all_ir(out, &input).map_err(|error| error.to_string())?;
                 }
-                ir_analysis::brief::write_focus(out, &input).map_err(|error| error.to_string())?;
+                ir_report::brief::write_focus(out, &input).map_err(|error| error.to_string())?;
             }
             for seed in unmatched {
                 writeln!(out, "Focus {seed}: no matching site in the reported L1").map_err(|error| error.to_string())?;
@@ -197,13 +192,13 @@ fn emit(
 
 #[cfg(not(test))]
 fn main() -> Result<(), String> {
-    ir_analysis::index::driver::CliOutput::run(std::io::stdout().lock(), |out| {
+    ir_index::driver::CliOutput::run(std::io::stdout().lock(), |out| {
         run_to(std::env::args().skip(1), out)
     })
 }
 
 pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
-    use ir_analysis::index::driver::{IndexOptions, USAGE as INDEX_USAGE};
+    use ir_index::driver::{IndexOptions, USAGE as INDEX_USAGE};
     let (index, rest) = IndexOptions::peel(args)?;
     if index.run_query_with_names(out, dossier::indexed_hardware)? { return Ok(()); }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;

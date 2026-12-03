@@ -1,10 +1,10 @@
 use crate::{
     Analysis,
     discover::{Discovery, Limits},
-    dossier::IrView,
     frame::FrameContract,
     l3::{self, Application, RetainedCall, StatefulDisposition},
     project::BoundSummaries,
+    view::IrView,
 };
 use arch_common::Abi;
 use ir_core::{
@@ -202,7 +202,7 @@ impl SummaryLog<'_> {
     }
 
     /// Count local inlines, admitted stateful call interfaces, and remaining executable calls separately.
-    pub(crate) fn counts(&self, analysis: &Analysis) -> BTreeMap<Address, (usize, usize, usize)> {
+    pub fn counts(&self, analysis: &Analysis) -> BTreeMap<Address, (usize, usize, usize)> {
         let mut counts = BTreeMap::<Address, (usize, usize, usize)>::new();
         for (_, a) in &self.applied {
             counts.entry(a.callee).or_default().0 += 1;

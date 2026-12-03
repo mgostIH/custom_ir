@@ -4,7 +4,7 @@ use arch_common::{Abi, Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::ContextId, provenance::Address};
-use ir_analysis::dossier::{Image, ImageMapping};
+use ir_report::{dossier::Image, dossier::ImageMapping};
 
 use super::target::{Target, hex_digest};
 

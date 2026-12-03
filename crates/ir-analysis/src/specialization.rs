@@ -15,18 +15,18 @@ const MAX_KEYS: usize = 24;
 const MAX_CANDIDATES: usize = 4 * MAX_KEYS;
 const MAX_BLOCKS: usize = 768;
 const MAX_OPS: usize = 12_000;
-const MAX_HELD_NODES: usize = 24_000;
+pub const MAX_HELD_NODES: usize = 24_000;
 const MAX_SOLVE_NODES: usize = 12_000;
 const MAX_WITNESSES: usize = 128;
 
 #[derive(Clone, Copy)]
-pub(crate) struct RegisterContext<'a, 'image> {
+pub struct RegisterContext<'a, 'image> {
     pub abi: &'a Abi<'a>,
     pub image: Option<&'a ReadOnlyImage<'image>>,
 }
 
 impl RegisterContext<'_, '_> {
-    pub(crate) fn analyze(self, f: &Function, key: Option<Key>, frame: Option<&Frame>) -> Result<ValueAnalysis, String> {
+    pub fn analyze(self, f: &Function, key: Option<Key>, frame: Option<&Frame>) -> Result<ValueAnalysis, String> {
         let entry = key.map(|Key(reg, width, value)| (reg, width, value));
         if let Some(frame) = frame {
             value::analyze_guarded_registers(f, self.image, self.abi, entry, frame)
@@ -39,17 +39,17 @@ impl RegisterContext<'_, '_> {
 /// One exact bitvector at the callee's external entry, not a path predicate that
 /// can be reused at another call, or naming metadata that implies a parameter.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct Key(pub RegId, pub Width, pub u64);
+pub struct Key(pub RegId, pub Width, pub u64);
 
 impl Key {
-    pub(crate) fn at(ranges: &ValueAnalysis, block: BlockId, reg: RegId) -> Option<Self> {
+    pub fn at(ranges: &ValueAnalysis, block: BlockId, reg: RegId) -> Option<Self> {
         let (width, bits) = ranges.register_constant(block, reg)?;
         Some(Self(reg, width, bits))
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Counts {
+pub struct Counts {
     pub built: usize,
     pub used: usize,
     pub fallback: usize,
@@ -59,7 +59,7 @@ pub(crate) struct Counts {
     pub witnesses: Vec<Applied>,
 }
 
-pub(crate) struct Applied {
+pub struct Applied {
     pub caller: Address,
     pub callee: Address,
     pub source: Address,
@@ -67,7 +67,7 @@ pub(crate) struct Applied {
 }
 
 impl Counts {
-    pub(crate) fn witness(&mut self, caller: Address, callee: Address, source: Option<Address>, key: Key) {
+    pub fn witness(&mut self, caller: Address, callee: Address, source: Option<Address>, key: Key) {
         if self.witnesses.len() < MAX_WITNESSES && let Some(source) = source {
             self.witnesses.push(Applied { caller, callee, source, key });
         }
@@ -168,7 +168,7 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) {
 }
 
 #[derive(Default)]
-pub(crate) struct Catalog {
+pub struct Catalog {
     branches: Mask,
     calls: Vec<Call>,
     seeds: Vec<(usize, Key)>,
@@ -176,7 +176,7 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn inspect(f: &Function, abi: &Abi<'_>) -> Self {
+    pub fn inspect(f: &Function, abi: &Abi<'_>) -> Self {
         let mut out = Self::default();
         if abi.args.is_empty() || f.blocks.len() > MAX_BLOCKS
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_OPS
@@ -271,14 +271,14 @@ impl Catalog {
         }
     }
 
-    pub(crate) fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &[Mask]) {
+    pub fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &[Mask]) {
         let sites = self.calls.iter_mut().zip(masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
         Self::scan(f, context, sites, &mut self.seeds);
     }
 
     /// There is no body to borrow later when the canonical cache is disabled
     /// or rejects this artifact. Capture seeds while the verified body is live.
-    pub(crate) fn capture_uncached(&mut self, f: &Function, context: RegisterContext<'_, '_>) -> usize {
+    pub fn capture_uncached(&mut self, f: &Function, context: RegisterContext<'_, '_>) -> usize {
         self.captured = true;
         let lanes = self.calls.iter().map(|call| call.possible_constants.count_ones() as usize).sum();
         if lanes != 0 {
@@ -303,17 +303,17 @@ impl Catalog {
 }
 
 #[derive(Default)]
-pub(crate) struct Demand {
+pub struct Demand {
     interested: Mask,
     counts: BTreeMap<Key, usize>,
 }
 
 impl Demand {
-    pub(crate) fn candidate(&self) -> bool { self.interested != 0 }
+    pub fn candidate(&self) -> bool { self.interested != 0 }
 
-    pub(crate) fn requested(&self) -> bool { !self.counts.is_empty() }
+    pub fn requested(&self) -> bool { !self.counts.is_empty() }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = Key> {
+    pub fn keys(&self) -> impl Iterator<Item = Key> {
         let mut keys: Vec<_> = self.counts.iter().map(|(&key, &n)| (std::cmp::Reverse(n), key)).collect();
         keys.sort_unstable();
         keys.into_iter().take(MAX_KEYS).map(|(_, key)| key)
@@ -329,7 +329,7 @@ impl Demand {
     }
 }
 
-pub(crate) fn plan(
+pub fn plan(
     catalog: &mut [Catalog],
     addresses: &BTreeMap<Address, usize>,
     components: &[Vec<usize>],
@@ -401,7 +401,7 @@ pub(crate) fn plan(
     demands
 }
 
-pub(crate) struct Slice {
+pub struct Slice {
     pub function: Function,
     pub provenance: Provenance,
     pub canonical_blocks: Vec<BlockId>,
@@ -409,7 +409,7 @@ pub(crate) struct Slice {
 
 /// Same operations/SSA names as canonical L1, with only proven-impossible CFG
 /// edges removed. No branch targets are decoded or inferred by this operation.
-pub(crate) fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -> Option<Slice> {
+pub fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -> Option<Slice> {
     let mut mapped = vec![None; f.blocks.len()];
     let mut reachable = vec![[false; 2]; f.blocks.len()];
     let mut pending = vec![0];
@@ -458,7 +458,7 @@ pub(crate) fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -
     Some(Slice { function, provenance, canonical_blocks })
 }
 
-pub(crate) fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis) -> bool {
+pub fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis) -> bool {
     f.blocks.iter().enumerate().any(|(i, block)| {
         let id = BlockId(i as u32);
         matches!(block.term, Term::BranchIf { .. }) && guarded.reachable(id)
@@ -466,7 +466,7 @@ pub(crate) fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueA
     })
 }
 
-pub(crate) struct Build<'a, 'image> {
+pub struct Build<'a, 'image> {
     pub addr: Address,
     pub function: &'a Function,
     pub source: &'a Provenance,
@@ -479,7 +479,7 @@ pub(crate) struct Build<'a, 'image> {
 
 /// Build only against already retained child schemes. Variants are attached to
 /// their generic scheme so the regular cross-region use count releases both.
-pub(crate) fn build(
+pub fn build(
     Build { addr, function: f, source, context, frame, private_stack_values, demand, imports }: Build<'_, '_>,
     export: &mut Scheme,
     times: &mut AnalysisTimes,

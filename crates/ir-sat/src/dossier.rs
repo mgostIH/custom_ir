@@ -1,6 +1,6 @@
 //! Optional SAT evidence for the neutral, read-only analysis dossier. Rendering a
 //! saved dossier does not run this sampler. No ABI-private memory is assumed here.
-use ir_analysis::{Analysis, dossier::{SatSample, SatStatus}, stride::IndexKind};
+use ir_analysis::{Analysis, value::SatSample, value::SatStatus, stride::IndexKind};
 use ir_core::{ast::{BlockId, Function, Operand, Term}, provenance::{Address, Site}};
 use ir_passes::ReadOnlyImage;
 use crate::{path::Limits, symabs::{self, Status}};

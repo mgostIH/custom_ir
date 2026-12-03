@@ -181,7 +181,7 @@ fn bytes(start: u64, width: Width) -> Range<u128> {
 }
 
 /// Connected overlaps of distinct field coordinates/widths, not unions or storage types.
-pub(crate) fn overlapping_fields<O: Copy + Into<i128>, P>(fields: &Fields<O, P>) -> Vec<Range<i128>> {
+pub fn overlapping_fields<O: Copy + Into<i128>, P>(fields: &Fields<O, P>) -> Vec<Range<i128>> {
     let mut result = Vec::new();
     let mut active: Option<(Range<i128>, bool)> = None;
     for &(offset, width) in fields.keys() {

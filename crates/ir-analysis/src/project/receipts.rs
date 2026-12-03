@@ -5,7 +5,7 @@ use ir_core::{ast::{Function, Op, RegId, Term}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 use super::{Manifest, label};
-use crate::index::Pc;
+use crate::Pc;
 
 /// A verification claim tied to a particular image, entry extent, spec and
 /// projection. The seal detects drift, not forgery. Only issue a receipt after

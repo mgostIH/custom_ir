@@ -49,7 +49,7 @@ pub(crate) struct Interface {
     pub inputs: Regs,
     pub outputs: Regs,
 }
-pub(crate) fn destination(term: &Term) -> Option<Address> {
+pub fn destination(term: &Term) -> Option<Address> {
     if let Term::Call {
         context: Operand::Imm(c),
         target: Operand::Imm(t),

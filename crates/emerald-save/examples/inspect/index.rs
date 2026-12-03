@@ -1,13 +1,8 @@
 use super::{Options, Target};
 use arch_common::{Abi, Lifted};
-use ir_analysis::{
-    discover::{Limits, discover},
-    dossier::Image,
-    frame::FrameContract,
-    index::{Header, Index, ObjectName, driver::DriverTiming},
-    project::Project,
-    whole,
-};
+use ir_analysis::{discover::{Limits, discover}, frame::FrameContract, project::Project};
+use ir_report::dossier::Image;
+use ir_index::{Header, Index, ObjectName, driver::DriverTiming, whole};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use std::{
@@ -80,7 +75,7 @@ pub(super) fn build(
     };
     let mut contracts=vec![image.origin.to_owned(),format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional"),
         "canonical L1; no egglog packs, entry-SP specialization, private-stack promotion or summary substitution; indirect closure only where statically established".into(),
-        ir_analysis::index::CALL_FACT_SCOPE.into()];
+        ir_index::CALL_FACT_SCOPE.into()];
     if let Some(p) = project {
         contracts.extend(
             p.manifest
@@ -135,7 +130,7 @@ pub(super) fn build(
         },
         functions,
         objects,
-        annotations: ir_analysis::index::driver::annotations(project),
+        annotations: ir_index::driver::annotations(project),
     };
     options.index.publish(
         &index,

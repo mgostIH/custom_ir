@@ -1,14 +1,7 @@
 use arch_common::Lifter;
 use arch_mips::{O32, Vr4300};
-use ir_analysis::{
-    Node,
-    dossier::{Input, IrView},
-    effects::{self, MemoryRegion, RegionBase},
-    frame::{FrameContract, SlotLifetime},
-    globals,
-    layout::Layout,
-    slice::{Seed, SliceGraph},
-};
+use ir_analysis::{Node, view::IrView, effects::{self, MemoryRegion, RegionBase}, frame::{FrameContract, SlotLifetime}, globals, layout::Layout, slice::{Seed, SliceGraph}};
+use ir_report::dossier::Input;
 use ir_core::{
     ast::{BlockId, Function, Op, RegId},
     provenance::{Address, Site},

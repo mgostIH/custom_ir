@@ -1,0 +1,342 @@
+use super::*;
+use ir_analysis::{Analysis, discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets}};
+use crate::dossier::{Focus, Image, Supplements};
+use ir_analysis::value::{SatSample, SatStatus};
+use arch_common::{Lifter, Window};
+use arch_gba::{AAPCS, Gba, THUMB};
+use ir_core::{ast::{BlockId, Operand}, provenance::SourceInst, text::parse};
+use std::collections::BTreeMap;
+
+mod discovery_fixture;
+mod indexed_fixture;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+const ENTRY: Address = Address { context: THUMB, pc: 0x0800_0000 };
+
+fn at(offset: u64) -> Address { Address { pc: ENTRY.pc + offset, ..ENTRY } }
+
+fn source(offset: u64) -> SourceInst {
+    SourceInst { address: at(offset), bytes: Box::new([]) }
+}
+
+fn input<'a>(discovery: &'a Discovery, analysis: &'a Analysis) -> Input<'a> {
+    Input {
+        module: "fixture", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
+        image: Image { origin: "offline", digest: None, mappings: &[], readonly: &[] },
+        discovery, view: IrView::Canonical, functions: &discovery.functions,
+        provenance: &discovery.provenance, analysis, memory: MemoryContract::Normal,
+        frame: FrameContract::AbiPrivateLocals, limits: Limits::default(), supplements: Supplements::default(),
+    }
+}
+
+#[test]
+fn rendering_rechecks_index_identity_after_binding() -> TestResult {
+    use ir_index::{Header, Index};
+    let sha1 = "1234567890abcdef1234567890abcdef12345678";
+    let source = Index {
+        header: Header {
+            isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.into(), view: "canonical".into(),
+            ..Header::default()
+        },
+        ..Index::default()
+    };
+    let mut bytes = Vec::new();
+    source.write(&mut bytes)?;
+    let index = CalleeIndex::read(bytes.as_slice(), sha1, "gba", "aapcs")?;
+    let discovery = Discovery::default();
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let mut live = input(&discovery, &analysis);
+    live.image.digest = Some(sha1);
+    live.supplements.index = Some(&index);
+    indexed::validate(&live)?;
+    live.abi_name = "o32";
+    assert!(indexed::validate(&live).expect_err("wrong ABI").to_string().contains("ABI mismatch"));
+    live.abi_name = "aapcs";
+    live.isa = "mips";
+    assert!(indexed::validate(&live).expect_err("wrong ISA").to_string().contains("ISA mismatch"));
+    Ok(())
+}
+
+#[test]
+fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
+    let body = parse("fn @sample(%raw: bv32, %len: bv32) -> bv32 {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 4:bv32
+            %saved: bv32 = read_reg[4, bv32]
+            write_mem[bv32, le, align=4] %slot, %saved
+            write_reg[4, bv32] 42:bv32
+            %restored: bv32 = read_mem[bv32, le, align=4] %slot
+            write_reg[4, bv32] %restored
+            %literal: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+            write_mem[bv32, le, align=4] 12288:bv32, %literal
+            %idx: bv32 = and %raw, 15:bv32
+            %fits: bv1 = slt %idx, %len
+            br_if %fits, small(%literal, %idx), large
+        small(%x: bv32, %y: bv32):
+            %scale: bv32 = mul %idx, 4:bv32
+            %addr: bv32 = add 4096:bv32, %scale
+            %load: bv32 = read_mem[bv32, le, align=4] %addr
+            br_if 1:bv1, sum(%load, %y), sum(%x, %y)
+        sum(%a: bv32, %b: bv32):
+            %result: bv32 = add %a, %b
+            ret %result
+        large:
+            ret %literal
+    }")?;
+    let idx = body.blocks[0].insts[9].results[0].id;
+    let len = body.params[1].id;
+    let indexed = Site::Inst(BlockId(1), 2);
+    let literal_site = Site::Inst(BlockId(0), 7);
+    let optimized_pure = Site::Inst(BlockId(0), 9);
+    let term = Site::Term(BlockId(1));
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, body);
+    discovery.provenance.insert(ENTRY, [(optimized_pure, vec![source(0x99)].into())].into());
+    let exact = BTreeMap::from([(ENTRY, BTreeMap::from([
+        (literal_site, vec![source(0x40)].into()),
+        (indexed, vec![source(0x6a), source(0x7e)].into()),
+        (term, vec![source(0x80)].into()),
+    ]))]);
+    let bytes = 0x1234_5678u32.to_le_bytes();
+    let readonly: &[(u64, &[u8])] = &[(8192, &bytes)];
+    let analysis = ir_analysis::analyze_with_readonly(
+        &discovery.functions, &AAPCS, 100_000, &exact, FrameContract::AbiPrivateLocals, readonly,
+    )?;
+    let baseline = analysis.ranges[&ENTRY].operand(BlockId(1), &Operand::Value(idx));
+    let sat = [SatSample {
+        function: ENTRY, block: BlockId(1), operand: Operand::Value(idx),
+        baseline, outer: baseline, status: SatStatus::Partial,
+        calls: 2, projection_exact: true, witnesses: vec![3],
+    }];
+    let focus = [Focus {
+        function: ENTRY, seed: indexed, label: "indexed read", direction: SliceDirection::Backward,
+        policy: MemoryPolicy::Generic,
+    }];
+    let reg = |RegId(reg)| match reg { 4 => Some("r4"), 13 => Some("sp"), _ => None };
+    let input = Input {
+        view: IrView::FactGuided, provenance: &exact,
+        image: Image { origin: "offline", digest: None, mappings: &[], readonly },
+        supplements: Supplements { reg_names: Some(&reg), assume_aligned_loads: true, focus: &focus, sat: &sat, ..Supplements::default() },
+        ..input(&discovery, &analysis)
+    };
+    let mut full = Vec::new();
+    let mut repeated = Vec::new();
+    write(&mut full, &input)?;
+    write(&mut repeated, &input)?;
+    assert_eq!(full, repeated);
+    let full = String::from_utf8(full)?;
+    for evidence in ["fact-guided L1", "assume-aligned-loads=true", "preserved at normal exits [r4]",
+        "local#0 entry-SP-4:bv32", "0x3000:bv32 W=1", "generic shared bus",
+        "backward \"indexed read\"", "bb1.2 @0x800006a/", "SAT %",
+        "table origin=0x1000 stride=+4B (zero-index coordinates)", "address:bv32 = 0x1000+0+4*"] {
+        assert!(full.contains(evidence), "missing {evidence:?}:\n{full}");
+    }
+    let region = full.lines().find(|line| line.contains("stride=+4B index")).ok_or("missing strided region")?;
+    assert!(region.contains("+0:bv32 R=") && region.contains(" at "), "{region}");
+    let mut ir = Vec::new();
+    let mut all = Vec::new();
+    write_ir(&mut ir, &input, ENTRY)?;
+    write_all_ir(&mut all, &input)?;
+    assert!(std::str::from_utf8(&all)?.contains("read_reg[sp, bv32]"));
+    assert!(!std::str::from_utf8(&all)?.contains("in-slice"));
+    let ir = String::from_utf8(ir)?;
+    assert!(ir.contains("in-slice bb1.2") && full.contains("in-slice bb1.2"));
+    assert!(!ir.contains("Global accesses"));
+    assert!(!ir.contains("0x8000099"), "canonical-only source leaked into guided IR");
+    assert!(ir.contains("read_reg[sp, bv32]"));
+    assert!(ir.contains("immutable [0x2000] => 0x12345678 (successful read)"));
+    assert!(ir.contains("index-bounds=0..15"), "{ir}");
+    let bound = analysis.strided[&(ENTRY, indexed)].symbolic_bound.ok_or("missing symbolic bound")?;
+    assert_eq!(bound.rhs, len);
+    assert!(ir.contains(&format!("index {} %{}", relation(bound.relation), len.0)), "{ir}");
+    assert!(ir.contains(&format!("term %{} <s %{}", idx.0, len.0)), "{ir}");
+    let bundle = format!("@{}+{}", Addr(at(0x6a)), Addr(at(0x7e)));
+    let pure = ir.lines().find(|line| line.contains(" = and ")).ok_or("missing index definition")?;
+    assert!(pure.contains("u0x0..0xf") && !pure.contains('@'), "{pure}");
+    let strided = ir.lines().find(|line| line.contains("; strided ")).ok_or("missing indexed IR annotation")?;
+    assert!(strided.contains(&bundle), "{strided}");
+    assert_eq!(full.matches("immutable [0x2000] =>").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn term_relations_show_new_guarantees_and_local_uses_not_unrelated_inheritance() -> TestResult {
+    let body = parse("fn @guards(%i: bv32, %n: bv32, %other: bv1) -> bv32 {
+        entry:
+            %fits: bv1 = ult %i, %n
+            br_if %fits, bounded, unbounded
+        bounded:
+            jump bridge
+        bridge:
+            br_if %other, touch, exit
+        touch:
+            %used: bv32 = add %i, 1:bv32
+            ret %used
+        exit:
+            ret 0:bv32
+        unbounded:
+            ret 1:bv32
+    }")?;
+    let (i, n) = (body.params[0].id, body.params[1].id);
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, body);
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let input = input(&discovery, &analysis);
+    let mut bytes = Vec::new();
+    write_ir(&mut bytes, &input, ENTRY)?;
+    let text = String::from_utf8(bytes)?;
+    let bound = format!("term %{} <u %{}", i.0, n.0);
+    let terms = |block| text.lines().skip_while(move |line| !line.starts_with(block)).skip(1)
+        .take_while(|line| line.starts_with("    "));
+    assert!(terms("  bb1:").any(|line| line.contains(&bound)), "{text}");
+    assert!(analysis.ranges[&ENTRY].relation(BlockId(2), i, n, Relation::Ult));
+    assert!(!terms("  bb2:").any(|line| line.contains(&bound)), "{text}");
+    assert!(terms("  bb3:").any(|line| line.contains(&bound)), "{text}");
+    assert!(!terms("  bb4:").any(|line| line.contains(&bound)), "{text}");
+    Ok(())
+}
+
+#[test]
+fn slice_only_keeps_loop_phi_uses_but_not_the_disjoint_return_arm() -> TestResult {
+    let body = parse("fn @arms(%choose: bv1, %again: bv1) -> bv32 {
+        entry:
+            %base: bv32 = read_reg[3, bv32]
+            br_if %choose, loop(%base), right
+        loop(%p: bv32):
+            br_if %again, step, left
+        step:
+            %next: bv32 = add %p, 4:bv32
+            jump loop(%next)
+        left:
+            %unused: bv32 = xor %p, 42:bv32
+            %loaded: bv32 = read_mem[bv32, le, align=4] %p
+            ret %loaded
+        right:
+            %different: bv32 = sub %base, 37:bv32
+            ret %different
+    }")?;
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, body);
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let render = |seed, slice_only| -> Result<String, Box<dyn std::error::Error>> {
+        let focus = [Focus { function: ENTRY, seed, label: "return arm", direction: SliceDirection::Backward,
+            policy: MemoryPolicy::Generic }];
+        let input = Input {
+            supplements: Supplements { focus: &focus, slice_only, ..Default::default() },
+            ..input(&discovery, &analysis)
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &input)?;
+        Ok(String::from_utf8(bytes)?)
+    };
+    let left = Site::Term(BlockId(3));
+    let full = render(left, false)?;
+    let only = render(left, true)?;
+    for text in [&full, &only] {
+        for evidence in ["in-slice bb0.term", "in-slice bb1.term", "in-slice bb2.0", "in-slice bb3.1",
+            "in-slice bb3.term"] {
+            assert!(text.contains(evidence), "missing {evidence:?}: {text}");
+        }
+        assert!(!text.contains("in-slice bb3.0") && !text.contains("in-slice bb4"));
+    }
+    let (_, summary) = only.split_once("Focused may-dependence").ok_or("missing slice summary")?;
+    assert!(summary.contains("phi=1, regs=1") && summary.contains("entry memory=true"));
+    assert!(!summary.contains("bb3.1") && full.contains("phi=bb1:"), "slice-only enumerated its contributors twice");
+    assert!(full.contains("  bb4:") && full.contains(" = xor "));
+    assert!(!only.contains("  bb4:") && !only.contains(" = xor "));
+    assert!(only.contains("not executable IR"));
+    let right = render(Site::Term(BlockId(4)), true)?;
+    assert!(right.contains("in-slice bb4.0") && right.contains("in-slice bb4.term"));
+    assert!(!right.contains("  bb1(") && !right.contains("  bb3:") && !right.contains("read_mem["));
+    Ok(())
+}
+
+#[test]
+fn shape_witnesses_and_parallel_phi_bindings_are_not_flattened() -> TestResult {
+    let mut discovery = Discovery::default();
+    discovery.functions = BTreeMap::from([
+        (ENTRY, parse("fn @list(%head: bv32, %value: bv32) -> bv32 {
+            entry:
+                jump loop(%head, %value)
+            loop(%current: bv32, %payload: bv32):
+                %done: bv1 = eq %current, 0:bv32
+                br_if %done, exit, step
+            step:
+                %next: bv32 = read_mem[bv32, le, align=4] %current
+                jump loop(%next, %payload)
+            exit:
+                ret %payload
+        }")?),
+        (at(0x100), parse("fn @views(%base: bv32, %replacement: bv32) -> (bv1, bv16) {
+            entry:
+                %word: bv32 = read_mem[bv32, le, align=4] %base
+                write_mem[bv32, le, align=4] %base, %replacement
+                %interior: bv32 = add %base, 2:bv32
+                %half: bv16 = read_mem[bv16, le, align=2] %interior
+                %negative: bv1 = slt %word, 0:bv32
+                %value: bv32 = read_mem[bv32, le, align=4] %word
+                ret %negative, %half
+        }")?),
+    ]);
+    discovery.provenance.insert(at(0x100), BTreeMap::from([
+        (Site::Inst(BlockId(0), 3), vec![source(0x102)].into()),
+        (Site::Inst(BlockId(0), 4), vec![source(0x104)].into()),
+        (Site::Inst(BlockId(0), 5), vec![source(0x106)].into()),
+    ]));
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let input = input(&discovery, &analysis);
+    let mut brief = Vec::new();
+    write(&mut brief, &input)?;
+    let brief = String::from_utf8(brief)?;
+    for evidence in [" recursive;", "overlap[0,4)", "ptr<Shape#", "+2>", "conflict(signed|ptr)",
+        "needs signed at bb0.4@0x8000104/", "bb0.3@0x8000102/"] {
+        assert!(brief.contains(evidence), "missing {evidence:?}:\n{brief}");
+    }
+    for (&addr, body) in input.functions {
+        let mut annotated = Vec::new();
+        write_ir(&mut annotated, &input, addr)?;
+        let annotated = String::from_utf8(annotated)?;
+        // The annotated body is exactly core mnemonic IR with comments. Recover
+        // the canonical parser's function header to verify the whole SSA graph.
+        let plain = body.to_string();
+        let (header, _) = plain.split_once('\n').ok_or("missing mnemonic header")?;
+        let (_, text) = annotated.split_once('\n').ok_or("missing annotated header")?;
+        assert_eq!(parse(&format!("{header}\n{text}"))?, *body);
+    }
+    Ok(())
+}
+
+#[test]
+fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestResult {
+    let mut observed = ObservedTargets::default();
+    observed.insert(at(4), at(0x18), ObservedTargetKind::SameFunction);
+    observed.insert(at(4), at(0x20), ObservedTargetKind::ExternalEntry);
+    observed.insert_witness(at(0x20), at(0x40));
+    let discovery = ir_analysis::discover::discover_with_observed(
+        &[ENTRY], &AAPCS, &[], Limits::default(), |address| {
+            let bytes: &[u8] = match address.pc - ENTRY.pc {
+                0 => &[0x00, 0xf0, 0x10, 0xf8],
+                4 => &[0x00, 0x47],
+                0x18 | 0x20 => &[0x70, 0x47],
+                _ => return Ok(None),
+            };
+            Gba.lift(Window { address, bytes }).map(Some)
+        }, None, &observed,
+    )?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let mut brief = Vec::new();
+    write(&mut brief, &input(&discovery, &analysis))?;
+    let brief = String::from_utf8(brief)?;
+    let direct = brief.lines().find(|line| line.starts_with("  target 0x8000024/1")).ok_or("missing direct target")?;
+    for evidence in ["body unavailable", "direct-call", "unavailable", "0x8000000/1", "@0x8000002/1"] {
+        assert!(direct.contains(evidence), "{direct}");
+    }
+    for evidence in [
+        "target 0x8000018/1: observed-guard", "target 0x8000020/1: observed-entry",
+        "target 0x8000040/1: observed-return", "residual-indirect (unresolved)", "machine-return (proved under ABI)",
+    ] {
+        assert!(brief.contains(evidence), "missing {evidence:?}:\n{brief}");
+    }
+    Ok(())
+}

@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) mod components;
+pub mod components;
 mod summary;
 
 fn rebase(n: Node, offset: usize) -> Node {
@@ -124,7 +124,7 @@ fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
 }
 
 /// An ABI interface and its projected, freshenable constraints; no SSA metadata.
-pub(crate) struct Scheme {
+pub struct Scheme {
     interface: Interface,
     constraints: summary::Summary,
     candidate: bool,
@@ -132,19 +132,19 @@ pub(crate) struct Scheme {
 }
 
 impl Scheme {
-    pub(crate) fn mark_candidate(&mut self, candidate: bool) {
+    pub fn mark_candidate(&mut self, candidate: bool) {
         self.candidate = candidate;
     }
 
-    pub(crate) fn held_nodes(&self) -> usize {
+    pub fn held_nodes(&self) -> usize {
         self.guarded.values().map(|s| s.graph.count).sum()
     }
 
-    pub(crate) fn guard<'a>(&'a self, key: Key, canonical_blocks: &'a [BlockId], private_stack_values: bool) -> Guard<'a> {
+    pub fn guard<'a>(&'a self, key: Key, canonical_blocks: &'a [BlockId], private_stack_values: bool) -> Guard<'a> {
         Guard { key, canonical_blocks, interface: &self.interface, private_stack_values }
     }
 
-    pub(crate) fn install(&mut self, key: Key, variant: Scheme) -> usize {
+    pub fn install(&mut self, key: Key, variant: Scheme) -> usize {
         let nodes = variant.constraints.graph.count;
         self.guarded.insert(key, variant.constraints);
         nodes
@@ -164,13 +164,13 @@ impl Scheme {
         None
     }
 
-    pub(crate) fn applies(&self, values: &crate::value::ValueAnalysis, block: BlockId) -> bool {
+    pub fn applies(&self, values: &crate::value::ValueAnalysis, block: BlockId) -> bool {
         self.select(values, block).is_some()
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Guard<'a> {
+pub struct Guard<'a> {
     key: Key,
     canonical_blocks: &'a [BlockId],
     interface: &'a Interface,
@@ -178,13 +178,13 @@ pub(crate) struct Guard<'a> {
 }
 
 #[derive(Default)]
-pub(crate) struct PhaseTimes {
+pub struct PhaseTimes {
     pub abstract_analysis: Duration,
     pub retypd: Duration,
 }
 
 #[derive(Default)]
-pub(crate) struct AnalysisTimes {
+pub struct AnalysisTimes {
     /// Nested subsets of shared Retypd time, not additional wall-clock stages.
     pub kernel_solve: Duration,
     pub phases: KernelPhases,
@@ -214,7 +214,7 @@ pub(super) fn analyze(
     analyze_impl(fs, abi, limit, provenance, frame_contract, image, Context::default())
 }
 
-pub(crate) fn analyze_stateful(
+pub fn analyze_stateful(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
     limit: usize,
@@ -264,7 +264,7 @@ fn stateful_scheme(
     summary::project(&local.graph, &solved, &interface, |n| local.widths.get(&n).copied(), limit)
 }
 
-pub(crate) struct Region<'a> {
+pub struct Region<'a> {
     pub imports: &'a BTreeMap<Address, Scheme>,
     pub wanted: &'a BTreeSet<Address>,
     pub exports: &'a mut BTreeMap<Address, Scheme>,
@@ -274,7 +274,7 @@ pub(crate) struct Region<'a> {
     pub counts: &'a mut Counts,
 }
 
-pub(crate) fn analyze_region(
+pub fn analyze_region(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
     limit: usize,

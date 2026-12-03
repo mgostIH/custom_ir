@@ -129,7 +129,7 @@ impl ValueAnalysis {
         self.exits.get(block.0 as usize).is_some_and(Option::is_some)
     }
 
-    pub(crate) fn reachable_edge(&self, f: &Function, from: BlockId, index: usize) -> bool {
+    pub fn reachable_edge(&self, f: &Function, from: BlockId, index: usize) -> bool {
         let block = from.0 as usize;
         self.exits[block].as_ref().is_some_and(|env| {
             self.outgoing(f, &f.blocks[block], env).nth(index).is_some_and(|(_, guard)| guard.is_some())
@@ -210,11 +210,11 @@ impl ValueAnalysis {
         }
     }
 
-    pub(crate) fn dominates(&self, from: usize, to: usize) -> bool {
+    pub fn dominates(&self, from: usize, to: usize) -> bool {
         self.dominance[from].contains(&self.dominance[to].start)
     }
 
-    pub(crate) fn rpo(&self) -> &[usize] {
+    pub fn rpo(&self) -> &[usize] {
         &self.order
     }
 
@@ -1200,6 +1200,34 @@ fn meet_exit(mut env: State, old: &State, work: &mut RelationWork) -> Option<Sta
     env.relations.meet(&old.relations, work);
     env.preserves_entry_sp |= old.preserves_entry_sp;
     Some(env)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SatStatus {
+    /// A sound proof of no reachable observation, not a missing or timed-out result.
+    Unreachable,
+    /// No solver projection was built; the baseline is not strengthened.
+    NotProjected,
+    /// Only some proof objectives were completed; the outer facts remain sound.
+    Partial,
+    /// The reported facts are optimal for the completed projection, which need not
+    /// be exact for the real executions.
+    Complete,
+}
+
+/// Caller-supplied SAT evidence for a scalar at a terminator. Witnesses are distinct
+/// reachable bit patterns from exact projections; they do not enumerate all values.
+#[derive(Clone, Debug)]
+pub struct SatSample {
+    pub function: ir_core::provenance::Address,
+    pub block: BlockId,
+    pub operand: Operand,
+    pub baseline: Option<AbsVal>,
+    pub outer: Option<AbsVal>,
+    pub status: SatStatus,
+    pub calls: usize,
+    pub projection_exact: bool,
+    pub witnesses: Vec<u64>,
 }
 
 #[cfg(test)]

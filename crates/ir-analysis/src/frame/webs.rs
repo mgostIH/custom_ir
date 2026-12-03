@@ -22,7 +22,7 @@ pub struct ScopedSlot {
     pub writes: Vec<Site>,
     pub reads: Vec<Site>,
     /// The implicit entry memory definition reaches at least one read in this web.
-    pub(crate) has_entry: bool,
+    pub has_entry: bool,
     /// Access blocks and blocks on a CFG path from a reaching store (or entry) to a load.
     pub live_blocks: BTreeSet<BlockId>,
 }

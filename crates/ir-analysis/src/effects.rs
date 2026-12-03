@@ -1,6 +1,6 @@
 //! Register and may-memory effects over verified L1. Regions describe addresses
 //! touched by observed operations, not object bounds or alias classes.
-pub(crate) mod registers;
+pub mod registers;
 use crate::{
     Analysis,
     globals::{self, CellGround, CellKey, Globals},
@@ -80,34 +80,34 @@ impl MemoryRegion {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct LeafAccess {
-    pub(crate) function: Address,
-    pub(crate) site: (u32, u32),
-    pub(crate) source: Option<Address>,
-    pub(crate) width: Width,
-    pub(crate) write: bool,
+pub struct LeafAccess {
+    pub function: Address,
+    pub site: (u32, u32),
+    pub source: Option<Address>,
+    pub width: Width,
+    pub write: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct ParameterAccess {
+pub struct ParameterAccess {
     reg: RegId,
     offset: i64,
     leaf: LeafAccess,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct GroundedAccess {
-    pub(crate) cell: CellKey,
-    pub(crate) offset: i64,
-    pub(crate) block: BlockId,
-    pub(crate) callee: Address,
-    pub(crate) leaf: LeafAccess,
+pub struct GroundedAccess {
+    pub cell: CellKey,
+    pub offset: i64,
+    pub block: BlockId,
+    pub callee: Address,
+    pub leaf: LeafAccess,
 }
 
-pub(crate) struct RegionEffects {
-    pub(crate) effects: BTreeMap<Address, Effects>,
-    pub(crate) globals: Globals,
-    pub(crate) delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
+pub struct RegionEffects {
+    pub effects: BTreeMap<Address, Effects>,
+    pub globals: Globals,
+    pub delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -147,17 +147,17 @@ pub struct Effects {
     /// There may be memory writes in addition to the reported regions.
     pub unknown_memory_write: bool,
     /// Opaque register observation in the streamed analysis, including through callees.
-    pub(crate) register_observer: bool,
+    pub register_observer: bool,
     /// Proof inputs include recognized frame saves, unlike the public may-input set.
-    pub(crate) raw_register_inputs: BTreeSet<RegId>,
+    pub raw_register_inputs: BTreeSet<RegId>,
     /// There is a finite modeled normal-return path (or the proof was budgeted out).
-    pub(crate) can_return: bool,
+    pub can_return: bool,
     /// Additional exact SSA constants from local register/SSA propagation.
     /// Not populated from transitive effects or inferred pointee types.
-    pub(crate) exact_values: BTreeMap<ValueId, u64>,
+    pub exact_values: BTreeMap<ValueId, u64>,
     // Site-bearing proofs, separate from the may-region lattice and its widening.
     // Values are the shortest known simple forwarding distances to the leaf.
-    pub(crate) parameter_accesses: BTreeMap<ParameterAccess, u8>,
+    pub parameter_accesses: BTreeMap<ParameterAccess, u8>,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -175,13 +175,13 @@ const PROPAGATED_PARAMETER_ACCESSES: usize = 256;
 const DELEGATED_HOPS: usize = 8;
 
 impl Effects {
-    pub(crate) fn register_transfer_safe(&self) -> bool {
+    pub fn register_transfer_safe(&self) -> bool {
         !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
     /// not SSA values or the transitive closure of call edges.
-    pub(crate) fn for_import(self) -> Self {
+    pub fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
@@ -219,10 +219,10 @@ fn bounded_parameter_accesses(accesses: BTreeMap<ParameterAccess, u8>) -> BTreeM
     ranked.into_iter().collect()
 }
 
-pub(crate) struct Budget(usize);
+pub struct Budget(usize);
 
 impl Budget {
-    pub(crate) fn spend(&mut self, work: usize) -> Result<(), String> {
+    pub fn spend(&mut self, work: usize) -> Result<(), String> {
         self.0 = self
             .0
             .checked_sub(work)
@@ -1134,7 +1134,7 @@ pub fn summarize_with_memory(
         .map(|run| run.effects)
 }
 
-pub(crate) fn summarize_region(
+pub fn summarize_region(
     functions: &BTreeMap<Address, Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,

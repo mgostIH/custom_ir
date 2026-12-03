@@ -82,21 +82,6 @@ fn folded_reads_distinguish_pc_relative_pool_loads_from_external_data() -> Resul
     assert!(addresses.contains(&0x2004), "external ROM word remains a data read");
     assert_eq!(addresses.iter().filter(|&&a| a == 0x3000).count(), 2);
 
-    use ir_analysis::{discover::{Discovery, Limits}, index::Index, whole};
-    let (functions, profile) = whole::build(&BTreeMap::from([(entry, "consumer".into())]), &AAPCS,
-        &readonly, Limits::default(), |_| {
-            let mut d = Discovery::default();
-            d.functions.clone_from(&fns);
-            d.provenance.clone_from(&provenance);
-            Ok(d)
-        })?;
-    assert_eq!(profile.failed_functions, 0);
-    let index = Index { functions, ..Index::default() };
-    for (selector, found) in [("0x1010", false), ("0x2004", true)] {
-        let mut output = Vec::new();
-        index.query("--who-touches", Some(selector), &mut output)?;
-        assert_eq!(String::from_utf8_lossy(&output).contains("observed direct access"), found);
-    }
     Ok(())
 }
 

@@ -53,7 +53,7 @@ pub(super) struct Options {
     pub emit_ir: bool,
     pub slices: Vec<String>,
     pub slice_only: bool,
-    pub index: ir_analysis::index::driver::IndexOptions,
+    pub index: ir_index::driver::IndexOptions,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
     pub use_summaries: bool,

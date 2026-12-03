@@ -13,7 +13,7 @@ mod closure;
 mod closure_oracle;
 mod evidence;
 mod shape;
-pub(crate) use shape::Disjoint;
+pub use shape::Disjoint;
 
 // Logical storage/work units, not allocator byte or wall-clock limits. A solve either
 // reaches the original fixpoint and builds all sketches or returns a budget diagnostic.

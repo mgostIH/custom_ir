@@ -7,13 +7,34 @@ use ir_core::{
 };
 use std::collections::BTreeMap;
 
-use crate::{dossier::IrView, frame::FrameContract};
+use crate::frame::FrameContract;
 
 mod module;
 pub use module::{PreparedModule, SummaryLog, SupportInputs, prepare_module, support_inputs};
 
 /// In addition to the ABI frame contract, required by any client observing the promoted IR.
 pub const PRIVATE_STACK_CONTRACT: &str = "private stack bytes are mapped, nonfaulting, plain RAM; only their exact slot accesses observe them (no bus trace, aliases, host/interrupt inspection, or post-exit observations of these bytes)";
+
+/// The exact L1 view used for the function analysis and its separate provenance table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IrView {
+    Canonical,
+    Unconditional,
+    FactGuided,
+    Clean { packs: ir_passes::saturate::RulePacks, private_stack: bool },
+}
+
+impl IrView {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical_discovery_l1",
+            Self::Unconditional => "unconditional_l1",
+            Self::FactGuided => "fact_guided_l1",
+            Self::Clean { private_stack: false, .. } => "clean_l1",
+            Self::Clean { private_stack: true, .. } => "clean_private_stack_l1",
+        }
+    }
+}
 
 /// Build an independent presentation IR and its site map. Neither changes the discovery
 /// graph. Simplify guards first (including ABI-aligned stack-address guards) before
