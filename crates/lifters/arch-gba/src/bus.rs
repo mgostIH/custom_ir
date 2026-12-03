@@ -44,7 +44,10 @@ pub fn region(address: u32) -> Region {
 /// Wrap the physical bus host when replaying IR from the GBA lifter.
 ///
 /// CPU memory events carry the original effective address, the CPU transfer width,
-/// and `align=1` (the CPU accepts unaligned addresses). The physical host sees one
+/// and either `align=1` (the CPU accepts unaligned addresses) or, for reads from
+/// [`crate::checked_assume_aligned_loads`], the natural alignment of the transfer.
+/// A naturally aligned event at a misaligned address violates that view's
+/// precondition and is rejected before reaching the host. The physical host sees one
 /// naturally aligned transaction per event on the normal bus. On the 8-bit Game Pak
 /// save bus it sees one byte transaction at the original address: reads replicate the
 /// byte across the CPU result, and writes select the lane named by the low address bits.
@@ -94,16 +97,19 @@ impl<E: MachineEnv> MachineEnv for GbaBus<E> {
 
 fn physical_access(address: u64, cpu: Access) -> Result<(u64, Access), String> {
     let cpu_address = u32::try_from(address).map_err(|_| "GBA address exceeds 32 bits")?;
-    if cpu.endian != Endian::Little
-        || cpu.align != 1
-        || !matches!(cpu.width, Width::B8 | Width::B16 | Width::B32)
-    {
+    if cpu.endian != Endian::Little || !matches!(cpu.width, Width::B8 | Width::B16 | Width::B32) {
         return Err("invalid GBA CPU memory access".into());
+    }
+    let natural = cpu.width.bits() / 8;
+    if cpu.align != 1 && cpu.align != natural {
+        return Err("invalid GBA CPU memory access".into());
+    }
+    if !address.is_multiple_of(u64::from(cpu.align)) {
+        return Err(format!("misaligned access at {address:#x}"));
     }
     // Select the bus before alignment: the save chip sees the original low address bits.
     if region(cpu_address) == Region::GamePakSave {
         return Ok((address, BYTE));
     }
-    let align = cpu.width.bits() / 8;
-    Ok((address & !u64::from(align - 1), Access { align, ..cpu }))
+    Ok((address & !u64::from(natural - 1), Access { align: natural, ..cpu }))
 }

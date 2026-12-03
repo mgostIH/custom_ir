@@ -164,6 +164,12 @@ const MAX_WORK: usize = 2_000_000;
 // A recursive call with a nonzero argument displacement can generate an entire address
 // space. Keep the local observations and only this many additional regions per direction.
 const PROPAGATED_REGIONS: usize = 128;
+// Site-bearing parameter-access proofs exported per imported callee summary.
+// They are positive evidence (witnessed fields), not may-effects: truncation loses
+// witnesses but never soundness, so no `unknown_*` flag is raised. Deep SCCs can
+// otherwise multiply them along every forwarding path. The kept subset is
+// deterministic: shortest forwarding distance first, then `ParameterAccess` order.
+const PROPAGATED_PARAMETER_ACCESSES: usize = 256;
 // Bound exported wrapper paths independently of the size and call order of the
 // image. Recursive repetitions are deliberately not part of this evidence.
 const DELEGATED_HOPS: usize = 8;
@@ -197,10 +203,20 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            parameter_accesses,
+            parameter_accesses: bounded_parameter_accesses(parameter_accesses),
             ..Self::default()
         }
     }
+}
+
+fn bounded_parameter_accesses(accesses: BTreeMap<ParameterAccess, u8>) -> BTreeMap<ParameterAccess, u8> {
+    if accesses.len() <= PROPAGATED_PARAMETER_ACCESSES {
+        return accesses;
+    }
+    let mut ranked: Vec<_> = accesses.into_iter().collect();
+    ranked.sort_unstable_by_key(|&(access, distance)| (distance, access));
+    ranked.truncate(PROPAGATED_PARAMETER_ACCESSES);
+    ranked.into_iter().collect()
 }
 
 pub(crate) struct Budget(usize);
@@ -1391,4 +1407,48 @@ fn summarize_impl<'a>(
         if !e.register_transfer_safe() { e.must_write_regs.clear(); }
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component, budget })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn access(n: u64) -> ParameterAccess {
+        ParameterAccess {
+            reg: RegId(0),
+            offset: i64::try_from(n).expect("small offset"),
+            leaf: LeafAccess {
+                function: Address { context: ContextId(0), pc: 0x1000 },
+                site: (0, 0),
+                source: None,
+                width: Width::B32,
+                write: false,
+            },
+        }
+    }
+
+    #[test]
+    fn imported_parameter_accesses_are_capped_by_distance_then_order() {
+        let total = PROPAGATED_PARAMETER_ACCESSES as u64 + 40;
+        // Distances descend with the key, so key order alone would keep the farthest.
+        let accesses: BTreeMap<_, _> = (0..total)
+            .map(|n| (access(n), u8::try_from((total - 1 - n) % 8).expect("bounded distance")))
+            .collect();
+        let effects = Effects { parameter_accesses: accesses.clone(), ..Effects::default() };
+        let imported = effects.for_import();
+        assert_eq!(imported.parameter_accesses.len(), PROPAGATED_PARAMETER_ACCESSES);
+        assert!(!imported.unknown_memory_read && !imported.unknown_memory_write);
+        let worst_kept = imported.parameter_accesses.values().max().copied().expect("nonempty");
+        for (access, distance) in &accesses {
+            if *distance < worst_kept {
+                assert_eq!(imported.parameter_accesses.get(access), Some(distance), "closer witness dropped");
+            }
+        }
+        // Deterministic and idempotent on an already bounded summary.
+        let again = Effects { parameter_accesses: accesses, ..Effects::default() }.for_import();
+        assert_eq!(again.parameter_accesses, imported.parameter_accesses);
+        let small: BTreeMap<_, _> = (0..4).map(|n| (access(n), 3)).collect();
+        let kept = Effects { parameter_accesses: small.clone(), ..Effects::default() }.for_import();
+        assert_eq!(kept.parameter_accesses, small);
+    }
 }

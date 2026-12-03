@@ -111,8 +111,17 @@ impl Machine<'_, '_> {
             host,
             scratch: &mut self.scratch,
             outcome: None,
+            caught_panic: None,
         };
         let code = invoke(self.native, &mut ctx, start, windows);
+        if let Some(payload) = ctx.caught_panic.take() {
+            // Dropped here, outside the `extern "C"` frame: a panicking payload
+            // destructor unwinds through Rust frames only. Its own payload is
+            // leaked rather than dropped to bound the recursion.
+            if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(nested);
+            }
+        }
         if let Some(result) = ctx.outcome {
             return result;
         }
@@ -159,6 +168,9 @@ struct Callback<'a, H> {
     host: &'a mut H,
     scratch: &'a mut Vec<Bits>,
     outcome: Option<Result<Exit, String>>,
+    /// Payload of a host panic caught inside `dispatch`; dropping it there could
+    /// run a panicking destructor across the C ABI boundary and abort.
+    caught_panic: Option<Box<dyn std::any::Any + Send>>,
 }
 impl<H: MachineEnv> Callback<'_, H> {
     fn execute(&mut self, block: u32, index: u32) -> Result<ControlFlow<TrapReason>, String> {
@@ -203,7 +215,10 @@ extern "C" fn dispatch<H: MachineEnv>(ctx: &mut Callback<'_, H>, block: u32, ind
         Ok(Ok(ControlFlow::Continue(()))) => return 0,
         Ok(Ok(ControlFlow::Break(reason))) => Some(Ok(Exit::Trap(reason))),
         Ok(Err(message)) => Some(Err(message)),
-        Err(_) => Some(Err("host panicked during native callback".into())),
+        Err(payload) => {
+            ctx.caught_panic = Some(payload);
+            Some(Err("host panicked during native callback".into()))
+        }
     };
     FAILED
 }

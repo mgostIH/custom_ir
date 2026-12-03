@@ -55,3 +55,37 @@ impl RulePacks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The registry, `names`, and `rules/*.egg` must agree exactly; the Z3 checker
+    /// (`tools/verify_rules.py`) derives its pack list from the same registry.
+    #[test]
+    fn registry_matches_rule_files_on_disk() -> Result<(), String> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/saturate/rules");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                Some(name.strip_suffix(".egg")?.to_owned())
+            })
+            .collect();
+        on_disk.sort();
+        let names: Vec<_> = RulePacks::ALL.names().collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, on_disk);
+        let read = |name: &str| std::fs::read_to_string(format!("{dir}/{name}.egg")).map_err(|e| e.to_string());
+        let joined = names.iter().map(|n| read(n)).collect::<Result<Vec<_>, _>>()?.join("\n");
+        assert_eq!(RULES, joined, "RULES concatenates every pack in names() order");
+        assert_eq!(OPTIONAL.len() + 1, names.len());
+        for (bit, name) in names[1..].iter().enumerate() {
+            let single = RulePacks(1 << bit);
+            assert_eq!(single.names().collect::<Vec<_>>(), ["core", name]);
+            assert_eq!(single.source(), format!("{}\n{}", read("core")?, read(name)?));
+        }
+        Ok(())
+    }
+}

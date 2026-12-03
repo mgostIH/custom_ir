@@ -14,19 +14,20 @@ const TABLE: u64 = 0x0200_2000;
 const SP: u64 = 0x0300_7f00;
 const SENTINEL: u64 = 0x080f_f000;
 
-fn real(dir: &Path) -> Result<Option<Image>, String> {
-    let read = |name| {
+fn real(dir: &Path) -> Result<Image, String> {
+    let read = |name: &str| {
         let path = dir.join(name);
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        fs::read(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                format!("missing {name} in {}", dir.display())
+            } else {
+                format!("{}: {e}", path.display())
+            }
+        })
     };
-    let (Some(elf), Some(rom)) = (read("pokeemerald.elf")?, read("pokeemerald.gba")?) else {
-        return Ok(None);
-    };
-    Image::real(&elf, rom).map(Some)
+    let elf = read("pokeemerald.elf")?;
+    let rom = read("pokeemerald.gba")?;
+    Image::real(&elf, rom)
 }
 
 fn main() -> Result<(), String> {
@@ -69,14 +70,7 @@ fn main() -> Result<(), String> {
         }
     }
     let (image, name) = if let Some(dir) = dir {
-        let Some(image) = real(&dir)? else {
-            println!(
-                "SKIP: missing pokeemerald.elf or pokeemerald.gba in {}",
-                dir.display()
-            );
-            return Ok(());
-        };
-        (image, "pokeemerald")
+        (real(&dir)?, "pokeemerald")
     } else {
         (Image::fixture()?, "offline fixture")
     };

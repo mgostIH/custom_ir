@@ -120,9 +120,13 @@ def main():
     p.add_argument("--case", action="append", choices=[c[0] for c in CASES])
     p.add_argument("--output-dir", type=Path, help="retain local traces; files must not already exist")
     args = p.parse_args()
-    if not args.real or not all((args.checkout / f).is_file() for f in ("pokeemerald.gba", "pokeemerald.elf")):
+    if not args.real:
         print("SKIP: pass --real with the local pokeemerald ROM and ELF")
         return 0
+    missing = [f for f in ("pokeemerald.gba", "pokeemerald.elf") if not (args.checkout / f).is_file()]
+    if missing:
+        print(f"error: --real requires {', '.join(missing)} in {args.checkout}", file=sys.stderr)
+        return 2
     args.checkout = args.checkout.resolve()
     if args.mgba_build:
         args.mgba_build = args.mgba_build.resolve()

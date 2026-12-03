@@ -12,14 +12,14 @@ use emerald_save::cartridge::{
     allocated, parse_elf, read_images, read_mappings, rom_bytes, verified_rom,
 };
 use ir_analysis::brief::CalleeIndex;
-use ir_analysis::dossier::{FORMAT, Image, ImageMapping, write_row};
+use ir_analysis::dossier::{Image, ImageMapping};
 use ir_analysis::frame::FrameContract;
 use ir_core::provenance::Address;
 use object::{
     Object, ObjectSection, ObjectSymbol, SectionIndex, SectionKind, elf::STT_FUNC,
 };
 
-use super::{Inspection, options::{Format, Options}, target::{Target, hex_digest}};
+use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
 const SAVE_ROOTS: &[&str] = &["GetSaveValidStatus"];
 const SAVE_HELPERS: &[&str] = &["CalculateChecksum", "ReadFlashSector"];
@@ -46,15 +46,7 @@ pub(super) fn bind_summaries(
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
-        let message = format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display());
-        if options.queries_elf() || options.index.index_out.is_some() || options.index_file.is_some() || options.project.is_some() {
-            return Err(message);
-        }
-        return if options.format == Format::Dossier {
-            write_row(out, &serde_json::json!({ "format": FORMAT, "kind": "input_unavailable", "message": message }))
-        } else {
-            writeln!(out, "SKIP: {message}")
-        }.map_err(|error| error.to_string());
+        return Err(format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()));
     };
     let elf = parse_elf(&elf_bytes)?;
     let query = options.index.index_out.is_some() || options.queries_elf()

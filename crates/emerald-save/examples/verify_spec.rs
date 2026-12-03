@@ -17,14 +17,14 @@ mod load;
 use cli::{Check, Guest, Input, Real};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome { Success, Counterexample, Skipped }
+enum Outcome { Success, Counterexample }
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match run_to(&args, &mut io::stdout().lock()) {
-        Ok(Outcome::Success | Outcome::Skipped) => ExitCode::SUCCESS,
+        Ok(Outcome::Success) => ExitCode::SUCCESS,
         Ok(Outcome::Counterexample) => ExitCode::from(1),
         Err(error) => {
             eprintln!("verify_spec: {error}");
@@ -56,22 +56,11 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
         }
         Input::Demo { name, real, mutant } => {
             let (domain, layer) = demo::domain(name, aligned)?;
+            // An explicit real checkout must exist; the embedded fixture is never substituted.
             let checkout = match real {
                 None => None,
                 Some(Real::Checkout(path)) => Some(path),
-                Some(Real::DefaultCheckout) => {
-                    let path = Path::new(cli::DEFAULT_REAL);
-                    for image in ["pokeemerald.elf", "pokeemerald.gba"] {
-                        if !path.join(image).try_exists()? {
-                            if options.export_summary.is_some() {
-                                return Err(format!("cannot export {name}: missing {image} in {}", path.display()).into());
-                            }
-                            writeln!(out, "SKIPPED {name}: missing {image} in {}; no fixture substituted", path.display())?;
-                            return Ok(Outcome::Skipped);
-                        }
-                    }
-                    Some(path)
-                }
+                Some(Real::DefaultCheckout) => Some(Path::new(cli::DEFAULT_REAL)),
             };
             let demo::Loaded { binary, spec, contract, samples, export } = demo::load(
                 name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(),

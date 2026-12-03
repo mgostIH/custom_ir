@@ -20,8 +20,9 @@ from pathlib import Path
 
 import z3
 
-RULE_DIR = Path(__file__).resolve().parents[1] / "crates/ir-passes/src/saturate/rules"
-PACKS = ("core.egg", "idioms.egg", "arch_arm.egg", "arch_mips.egg", "arch_x86.egg")
+ROOT = Path(__file__).resolve().parents[1]
+RULE_DIR = ROOT / "crates/ir-passes/src/saturate/rules"
+PACKS_RS = ROOT / "crates/ir-passes/src/saturate/packs.rs"
 WIDTHS = (1, 2, 8, 32, 64, 128, 512, 513, 514, 515)
 FACT_MAX_WIDTH = 64
 FACT_RELATIONS = {
@@ -888,11 +889,34 @@ def controls():
         raise ValueError(f"{rule.name} control was not rejected")
 
 
+def registry_packs() -> tuple[str, ...]:
+    """The executable pack order, read from the Rust `RULES` registry itself.
+
+    Fails if it disagrees with `RulePacks::names` or with the `.egg` files on
+    disk, so adding, renaming or dropping a pack cannot silently skip proofs.
+    """
+    source = PACKS_RS.read_text(encoding="utf-8")
+    registry = re.search(r"pub const RULES: &str = concat!\((.*?)\);", source, re.S)
+    names = re.search(r"pub fn names\(self\).*?\[(.*?)\]", source, re.S)
+    if not registry or not names:
+        raise ValueError(f"{PACKS_RS}: cannot locate the RULES registry or RulePacks::names")
+    order = tuple(re.findall(r'pack!\("([a-z0-9_]+)"\)', registry[1]))
+    selectable = ("core", *re.findall(r'"([a-z0-9_]+)"', names[1]))
+    on_disk = tuple(sorted(path.stem for path in RULE_DIR.glob("*.egg")))
+    if len(set(order)) != len(order) or order != selectable or tuple(sorted(order)) != on_disk:
+        raise ValueError(
+            f"rule pack registry drift: RULES={order}, RulePacks::names={selectable}, {RULE_DIR}={on_disk}"
+        )
+    return tuple(f"{name}.egg" for name in order)
+
+
 def main() -> int:
     try:
         controls()
         print("controls: counterexamples and infeasible index/fact domains detected")
-        source = "\n".join((RULE_DIR / pack).read_text(encoding="utf-8") for pack in PACKS)
+        packs = registry_packs()
+        print(f"registry: {len(packs)} packs match RULES, RulePacks::names and rules/*.egg: {', '.join(packs)}")
+        source = "\n".join((RULE_DIR / pack).read_text(encoding="utf-8") for pack in packs)
         for rule in rules(source):
             try:
                 cases, algebra = prove(rule)

@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
 };
 
-use arch_common::{Lifted, Lifter, Window};
+use arch_common::{Abi, Lifted, Lifter, ReturnAddress, Window};
 use arch_gba::{ARM, Gba, THUMB};
 use arch_mips::{MIPS, Vr4300};
 use arch_x86::{LONG, X86, assume_canonical_memory_and_control_targets};
@@ -83,6 +83,14 @@ impl Mode {
             Self::Mips => MIPS,
         };
         Address { context, pc }
+    }
+
+    fn abi(self) -> &'static Abi<'static> {
+        match self {
+            Self::Arm | Self::Thumb => &arch_gba::AAPCS,
+            Self::X86 => &arch_x86::SYSV,
+            Self::Mips => &arch_mips::O32,
+        }
     }
 
     fn name(self) -> &'static str {
@@ -334,7 +342,74 @@ fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Fun
             .into());
         }
     }
+    residual_register_branch(&canonicalize(&l0)?, mode.abi()).map_or(Ok(()), |block| {
+        Err(format!("{name}: register-targeted branch in canonical bb{block} is not an ABI return; refusing partial metrics"))
+    })?;
     Ok(l0)
+}
+
+/// The first canonical block whose `indirect_jump` target derives from anything
+/// but the ABI entry return address: the link register, or a word loaded from an
+/// SP-relative slot. Jump tables, tail calls through registers, and computed
+/// branches leave the intraprocedural CFG partial.
+fn residual_register_branch(f: &Function, abi: &Abi<'_>) -> Option<usize> {
+    let link = match abi.return_address {
+        ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
+        ReturnAddress::Stack { .. } | ReturnAddress::None => None,
+    };
+    let mut defs = HashMap::new();
+    let mut incoming: HashMap<ValueId, Vec<&Operand>> = HashMap::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            defs.extend(inst.results.iter().map(|binding| (binding.id, inst)));
+        }
+        for edge in block.term.edges() {
+            let params = &f.blocks[edge.block.0 as usize].params;
+            for (param, arg) in params.iter().zip(&edge.args) {
+                incoming.entry(param.id).or_default().push(arg);
+            }
+        }
+    }
+    // `stack` restricts roots to SP and literals (a return slot address).
+    let derives = |target: &Operand| {
+        let mut work = vec![(target, false)];
+        let mut seen = BTreeSet::new();
+        while let Some((operand, stack)) = work.pop() {
+            let Operand::Value(id) = operand else { continue };
+            if !seen.insert((*id, stack)) {
+                continue;
+            }
+            if let Some(args) = incoming.get(id) {
+                work.extend(args.iter().map(|&arg| (arg, stack)));
+                continue;
+            }
+            let Some(inst) = defs.get(id) else { return false };
+            let root = match inst.op {
+                Op::ReadReg(reg, _) => (stack && reg == abi.stack_pointer) || (!stack && Some(reg) == link),
+                Op::ReadMem(_) if !stack => {
+                    work.extend(inst.args.iter().map(|arg| (arg, true)));
+                    true
+                }
+                ref op if op.is_total_pure() => {
+                    work.extend(inst.args.iter().map(|arg| (arg, stack)));
+                    true
+                }
+                Op::ReadMem(_) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
+                | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..)
+                | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_)
+                | Op::DeviceRead(..) | Op::DeviceWrite(..) => false,
+            };
+            if !root {
+                return false;
+            }
+        }
+        true
+    };
+    f.blocks.iter().position(|block| match &block.term {
+        Term::IndirectJump { target, .. } => !derives(target),
+        Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => false,
+    })
 }
 
 fn measure(
@@ -441,6 +516,28 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn residual_register_branch_is_not_a_complete_function() -> Result<()> {
+        let pc = 0x0800_0000;
+        let link = |halfwords: &[u16]| -> Result<Result<Function>> {
+            let code: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let mut units = Windows::new();
+            lift_region(&mut units, Mode::Thumb, pc, &code)?;
+            Ok(link_complete("case", Mode::Thumb, pc, &units))
+        };
+        // movs r0,#1; bx lr
+        assert!(link(&[0x2001, 0x4770])?.is_ok());
+        // push {lr}; movs r0,#1; pop {r1}; bx r1: return token restored from the stack.
+        assert!(link(&[0xb500, 0x2001, 0xbc02, 0x4708])?.is_ok());
+        // movs r0,#1; bx r1: a register tail call, not a return.
+        // ldr r1,[r0]; bx r1: a loaded (table) target, not a stack return slot.
+        for case in [[0x2001, 0x4708], [0x6801, 0x4708]] {
+            let error = link(&case)?.expect_err("register-targeted branch rejected").to_string();
+            assert!(error.contains("register-targeted branch"), "{error}");
+        }
         Ok(())
     }
 }

@@ -317,8 +317,7 @@ fn run(
         if has_inspection_args || index.project.is_some() || index.index_out.is_some() {
             return Err(USAGE.into());
         }
-        writeln!(out, "SKIP: pass --rom PATH or --fixture")?;
-        return Ok(());
+        return Err("pass --rom PATH or --fixture".into());
     };
     let fixture_readonly;
     let fixture_code = fixture::TEXT.map(|range| CodeRange {

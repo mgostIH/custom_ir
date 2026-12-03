@@ -44,10 +44,8 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
         return Err("differential comparison requires at least one case".into());
     }
     let start = Instant::now();
-    let binary_windows = window_count(binary, Side::Binary.bus(c), c)
-        .map_err(|error| format!("binary: {error}"))?;
-    let spec_windows = window_count(spec, Side::Spec.bus(c), c)
-        .map_err(|error| format!("spec: {error}"))?;
+    let binary_windows = window_count(binary, Side::Binary.bus(c), c);
+    let spec_windows = window_count(spec, Side::Spec.bus(c), c);
     let binary = Native::compile_with(
         binary,
         CompileOptions { fast_regions: binary_windows },
@@ -160,24 +158,29 @@ fn interpret(
     Err("interpreter block budget exhausted".into())
 }
 
-fn window_count(function: &Function, bus: Bus, c: &Contract) -> Result<usize, String> {
+/// Number of fast memory windows to enable. The fast-path guard checks bounds,
+/// endianness and alignment, not bus transfer legality, so a single statically
+/// present op the bus rejects disables windows altogether. That op may be
+/// unreachable under the contract; executed ops are still checked exactly by
+/// the slow-path host.
+fn window_count(function: &Function, bus: Bus, c: &Contract) -> usize {
     let mut eligible = false;
     for inst in function.blocks.iter().flat_map(|block| &block.insts) {
         if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
-            // All eligible shapes must obey the bus: the fast-path guard
-            // checks bounds, endianness and alignment, not GBA transfer legality.
-            bus.physical(0, access)?;
+            if bus.physical(0, access).is_err() {
+                return 0;
+            }
             eligible |= matches!(access.width.bits(), 8 | 16 | 32 | 64);
         }
     }
     if !eligible {
-        return Ok(0);
+        return 0;
     }
-    Ok(c.regions
+    c.regions
         .iter()
         .filter(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ReadOnly))
         .take(MAX_FAST_REGIONS)
-        .count())
+        .count()
 }
 
 #[derive(Clone, Copy)]

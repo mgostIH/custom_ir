@@ -109,8 +109,8 @@ def main():
                "--iterations", "1", "--oracle-out", temp]
         if checkout is not None:
             if not all((checkout / f"pokeemerald.{ext}").is_file() for ext in ("elf", "gba")):
-                print(f"SKIP: missing pokeemerald.elf or pokeemerald.gba in {checkout}")
-                return 0
+                print(f"error: missing pokeemerald.elf or pokeemerald.gba in {checkout}", file=sys.stderr)
+                return 2
             cmd.extend(["--checkout", str(checkout.resolve())])
         subprocess.run(cmd, check=True, cwd=ROOT)
         entry = Entry(*(int(v, 16) for v in (out / "entry.txt").read_text().split()))

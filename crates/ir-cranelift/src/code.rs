@@ -20,6 +20,14 @@ fn host() -> Result<OwnedTargetIsa, String> {
     flags
         .set("enable_verifier", "true")
         .map_err(|e| e.to_string())?;
+    // Large native frames touch every guard page in order; inline probes keep
+    // the JIT body free of a `__cranelift_probestack` relocation.
+    flags
+        .set("enable_probestack", "true")
+        .map_err(|e| e.to_string())?;
+    flags
+        .set("probestack_strategy", "inline")
+        .map_err(|e| e.to_string())?;
     cranelift_native::builder()
         .map_err(str::to_owned)?
         .finish(settings::Flags::new(flags))

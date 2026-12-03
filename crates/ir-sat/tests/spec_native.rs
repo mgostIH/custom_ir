@@ -251,6 +251,38 @@ fn rejects_unsupported_gba_access_before_inline_and_faults_never_pass() -> Resul
 }
 
 #[test]
+fn unreachable_unsupported_access_disables_windows_instead_of_failing() -> Result<(), String> {
+    let source = "
+fn @guarded() -> bv32 {
+  entry:
+    %mode: bv8 = read_reg[9, bv8]
+    %wide: bv1 = eq %mode, 1:bv8
+    br_if %wide, bad, good
+  bad:
+    %v: bv64 = read_mem[bv64, be, align=1] 0x100:bv32
+    %t: bv32 = trunc[bv32] %v
+    ret %t
+  good:
+    %w: bv32 = read_mem[bv32, le, align=1] 0x104:bv32
+    ret %w
+}";
+    let f = parse(source)?;
+    let c = Contract {
+        registers: BTreeMap::from([(RegId(9), WordInit::Fixed(bits(Width::B8, 0)))]),
+        regions: vec![region(0x100, vec![Byte::ANY; 8], RegionKind::Ram)],
+        binary_bus: Bus::Gba,
+        spec_bus: Bus::Gba,
+        outputs: vec![returned()],
+        ..Contract::default()
+    };
+    assert!(matches!(differential(&f, &f, &c, options(8))?, Verdict::DifferentialPassed { cases: 8, .. }));
+    // Reaching the op still fails through the exact slow-path bus.
+    let reached = Contract { registers: BTreeMap::from([(RegId(9), WordInit::Fixed(bits(Width::B8, 1)))]), ..c };
+    assert!(differential(&f, &f, &reached, options(1)).is_err_and(|e| e.contains("unsupported GBA")));
+    Ok(())
+}
+
+#[test]
 fn register_written_only_by_binary_does_not_initialize_spec() -> Result<(), String> {
     let binary = parse("fn @write() -> bv8 { entry:\n write_reg[9, bv8] 1:bv8\n ret 1:bv8\n}")?;
     let spec = parse("fn @read() -> bv8 { entry:\n %v: bv8 = read_reg[9, bv8]\n ret %v\n}")?;

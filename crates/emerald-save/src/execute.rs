@@ -504,7 +504,8 @@ mod tests {
                 endian: Endian::Big,
                 ..word
             },
-            Access { align: 4, ..word },
+            // Neither the CPU's unaligned contract (1) nor checked natural alignment (4).
+            Access { align: 2, ..word },
         ] {
             let function = Function {
                 name: "non_gba_store".into(),

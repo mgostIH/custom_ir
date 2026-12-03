@@ -573,6 +573,39 @@ fn checked_load_view_marks_only_dynamic_specialized_reads() -> Result<(), String
 }
 
 #[test]
+fn checked_load_view_replays_through_gba_bus_and_rejects_misaligned_addresses() -> Result<(), String> {
+    let checked = checked_assume_aligned_loads();
+    for (opcode, width) in [
+        (0xe591_0000u32, 4u32), // LDR r0,[r1]
+        (0xe1d1_00b0, 2),       // LDRH r0,[r1]
+        (0xe1d1_00f0, 2),       // LDRSH r0,[r1]
+    ] {
+        let function = checked
+            .lift(Window {
+                address: Address { context: ARM, pc: PC.into() },
+                bytes: &opcode.to_le_bytes(),
+            })?
+            .function;
+        let mut bus = GbaBus { inner: state() };
+        put_word(&mut bus.inner, 8, 0x0000_1234);
+        put(&mut bus.inner, 1, BASE + 8);
+        Executable::new(&function)?.start(&[])?.run(&mut bus, 64)?;
+        assert_eq!(get(&bus.inner, 0), 0x1234, "aligned {opcode:#x}");
+
+        let mut bus = GbaBus { inner: state() };
+        put(&mut bus.inner, 0, 0xdead_beef);
+        put(&mut bus.inner, 1, BASE + 8 + width / 2);
+        let error = Executable::new(&function)?
+            .start(&[])?
+            .run(&mut bus, 64)
+            .expect_err("misaligned checked load violates the view precondition");
+        assert_eq!(error, format!("misaligned access at {:#x}", BASE + 8 + width / 2));
+        assert_eq!(get(&bus.inner, 0), 0xdead_beef, "no write after rejection");
+    }
+    Ok(())
+}
+
+#[test]
 fn aligned_load_view_preserves_host_faults_before_writeback() -> Result<(), String> {
     let aligned = assume_aligned_loads();
     let window = Window {
