@@ -417,3 +417,45 @@ theorem event_search_accepted :
         &["event_search_accepted"],
     )
 }
+
+#[test]
+#[ignore = "requires Lean 4.35.0"]
+fn guarded_immediate_initializes_a_strict_loop_bound() -> Result<(), String> {
+    let f = parse(
+        "fn @guarded_immediate(%raw: bv3) -> bv32 {
+        entry:
+            %limit: bv32 = zext[bv32] %raw
+            %empty: bv1 = ule %limit, 0:bv32
+            br_if %empty, reject, header(0:bv32)
+        header(%i: bv32):
+            %next: bv32 = add %i, 1:bv32
+            %more: bv1 = ult %next, %limit
+            br_if %more, header(%next), done
+        done:
+            ret %i
+        reject:
+            ret 0:bv32
+        }",
+    )?;
+    let analysis = analyze(&f)?;
+    let limit = f.blocks[0].insts[0].results[0].id;
+    let i = f.blocks[1].params[0].id;
+    assert!(analysis.relation(BlockId(1), i, limit, Relation::Ult));
+    check_export(
+        &f,
+        &analysis,
+        &format!(
+            r#"
+theorem guarded_literal_bound_accepted :
+    checkCertificate exportedFunction exportedCertificate = true ∧
+    atBlock 1 (fun b => b.reachable && b.relations.any (fun r =>
+      r.lhs == {i} && r.rhs == {limit} &&
+      (match r.rel with | .ult => true | _ => false))) = true :=
+  ⟨exportedCertificate_valid, by decide⟩
+"#,
+            i = i.0,
+            limit = limit.0,
+        ),
+        &["guarded_literal_bound_accepted"],
+    )
+}

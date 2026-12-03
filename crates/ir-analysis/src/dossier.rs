@@ -80,6 +80,7 @@ pub struct Supplements<'a> {
 /// view unless it is being analyzed unchanged. `frame` is the contract used by `analysis`.
 /// `memory` identifies the boundary register-visibility assumption of the supplied L1;
 /// focused slices additionally label their independently selected bus/RAM policy.
+/// The immutable literals in `analysis` must use the same readonly ranges as `image`.
 pub struct Input<'a> {
     pub module: &'a str,
     pub abi_name: &'a str,
@@ -270,6 +271,7 @@ fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) ->
         EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => {
             ("dynamic", "observed_function_entry", "observed", "one_witness", None)
         }
+        EdgeEvidence::ObservedReturn => ("dynamic", "machine_return", "observed", "one_witness", None),
     };
     write_row(out, &json!({
         "kind": "edge",
@@ -287,7 +289,7 @@ fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) ->
         "certainty": certainty,
         "scope": scope,
         "residual_exhaustive": exhaustive,
-        "witness": matches!(edge.evidence, EdgeEvidence::Dynamic(_)).then(|| json!({
+        "witness": edge.evidence.is_observed().then(|| json!({
             "source": address(edge.source),
             "target": address(edge.target),
         })),
@@ -308,6 +310,7 @@ fn write_diagnostic(out: &mut impl Write, diagnostic: &Diagnostic) -> io::Result
         DiagnosticKind::ReadOnlyBytesUnavailable => ("readonly_bytes_unavailable", None, "unknown"),
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value_analysis_failed", Some(msg), "unknown"),
         DiagnosticKind::ResolverFailed(msg) => ("resolver_failed", Some(msg), "unknown"),
+        DiagnosticKind::MachineReturn => ("machine_return", None, "proved_under_abi"),
         DiagnosticKind::ResidualIndirect => ("residual_indirect", None, "unknown"),
         DiagnosticKind::ObservedGuard => ("observed_guard", None, "observed"),
         DiagnosticKind::ObservedExternalEntry => ("observed_external_entry", None, "observed"),

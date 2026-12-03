@@ -79,11 +79,16 @@ impl MemoryRegion {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Effects {
-    /// Explicit reads that may observe the entry value, including through known calls.
+    /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
     pub register_inputs: BTreeSet<RegId>,
-    /// Explicit may-writes, including non-ABI-result registers and writes before traps.
+    /// Explicit may-writes other than proved entry-value restorations.
     pub register_outputs: BTreeSet<RegId>,
+    /// Touched ABI callee-saved registers proved preserved at every normal exit of this function.
+    pub preserved_registers: BTreeSet<RegId>,
     pub memory_reads: BTreeSet<MemoryRegion>,
+    /// Originating sites of ordered immutable reads, including known callees.
+    /// These reads are not also included in `memory_reads`.
+    pub immutable_reads: BTreeSet<(Address, Site)>,
     pub memory_writes: BTreeSet<MemoryRegion>,
     /// Statically identified destinations, including destinations outside the module.
     pub direct_callees: BTreeSet<Address>,
@@ -661,6 +666,7 @@ fn local(
             .collect()
     };
     let mut effects = Effects::default();
+    effects.preserved_registers.clone_from(&frame.preserved_registers);
     let mut calls = Vec::new();
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
         let Some(Entry { mut state, .. }) = entry else {
@@ -669,15 +675,22 @@ fn local(
         let block = BlockId(n as u32);
         for (i, inst) in body.insts.iter().enumerate() {
             state.apply(inst, &values);
+            let site = Site::Inst(block, i);
             let (access, regions, unknown) = match inst.op {
                 Op::ReadReg(reg, _) => {
-                    if !state.overwritten.contains(&reg) {
+                    if !state.overwritten.contains(&reg) && !frame.save_reads.contains(&site) {
                         effects.register_inputs.insert(reg);
                     }
                     continue;
                 }
                 Op::WriteReg(reg, _) => {
-                    effects.register_outputs.insert(reg);
+                    if !frame.restore_writes.contains(&site) {
+                        effects.register_outputs.insert(reg);
+                    }
+                    continue;
+                }
+                Op::ReadMem(_) if analysis.immutable_literals.contains_key(&(key, site)) => {
+                    effects.immutable_reads.insert((key, site));
                     continue;
                 }
                 Op::ReadMem(access) => (
@@ -715,7 +728,6 @@ fn local(
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) => continue,
             };
             let arg = &inst.args[0];
-            let site = Site::Inst(block, i);
             let input = ranges
                 .operand(block, arg)
                 .ok_or("missing operand in effect value analysis")?;
@@ -780,7 +792,8 @@ fn local(
                 }
             }
             Term::IndirectJump { context, target } => {
-                effects.unresolved_indirect |= destination(context, target).is_none();
+                effects.unresolved_indirect |= !frame.machine_returns.contains_key(&block)
+                    && destination(context, target).is_none();
             }
             Term::TrapExit(_) => effects.trap = true,
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
@@ -829,12 +842,14 @@ fn transfer(
             + from.register_outputs.len()
             + from.transitive_callees.len()
             + from.memory_reads.len()
+            + from.immutable_reads.len()
             + from.memory_writes.len(),
     )?;
     let before = (
         into.register_inputs.len(),
         into.register_outputs.len(),
         into.transitive_callees.len(),
+        into.immutable_reads.len(),
     );
     into.register_inputs.extend(
         from.register_inputs
@@ -843,11 +858,13 @@ fn transfer(
     );
     into.register_outputs.extend(&from.register_outputs);
     into.transitive_callees.extend(&from.transitive_callees);
+    into.immutable_reads.extend(&from.immutable_reads);
     let mut changed = before
         != (
             into.register_inputs.len(),
             into.register_outputs.len(),
             into.transitive_callees.len(),
+            into.immutable_reads.len(),
         );
     changed |= add_flag(&mut into.unresolved_indirect, from.unresolved_indirect);
     changed |= add_flag(&mut into.device_read, from.device_read);

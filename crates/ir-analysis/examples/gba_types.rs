@@ -6,7 +6,7 @@
 //! the literal pool at 0x08088b90 is read from the ROM, not lifted as instructions.
 use arch_common::{Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use ir_analysis::{Analysis, Node, analyze, view::link_calls};
+use ir_analysis::{Analysis, Node, analyze, analyze_with_readonly, frame::FrameContract, view::link_calls};
 use ir_core::provenance::Address;
 use std::{
     collections::BTreeMap,
@@ -91,7 +91,10 @@ fn main() -> Result<(), String> {
             .get(ROM_HEADER..)
             .map(|bytes| (u64::from(ROM_BASE) + ROM_HEADER as u64, bytes));
         let folded = ir_passes::fold_readonly_memory(&functions[&entry], range.as_slice())?;
-        let result = analyze(&BTreeMap::from([(entry, folded)]), &AAPCS)?;
+        let result = analyze_with_readonly(
+            &BTreeMap::from([(entry, folded)]), &AAPCS, 100_000, &BTreeMap::new(),
+            FrameContract::default(), range.as_slice(),
+        )?;
         show(entry, "ROM-folded L2", &result);
     }
     Ok(())
@@ -106,6 +109,16 @@ fn show(entry: Address, label: &str, result: &Analysis) {
         result.values.len(),
         result.constant_accesses.len(),
     );
+    if !result.immutable_literals.is_empty() {
+        println!("  Immutable literals ({} ordered read sites):", result.immutable_literals.len());
+        for (&(_, site), literal) in &result.immutable_literals {
+            println!(
+                "    [{:#x}] {} {:?} (align {}) = {} at {site:?}",
+                literal.address, literal.access.width, literal.access.endian,
+                literal.access.align, literal.value_hex(),
+            );
+        }
+    }
     let name = |r| Gba.register(r).map_or("?", |d| d.name);
     let show = |role: &str, r, n: Node| {
         let ty = &result.types[n.0];

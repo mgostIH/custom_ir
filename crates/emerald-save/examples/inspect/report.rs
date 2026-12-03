@@ -109,6 +109,7 @@ fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
         DiagnosticKind::ReadOnlyBytesUnavailable => ("read-only bytes unavailable", None),
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value analysis failed", Some(msg)),
         DiagnosticKind::ResolverFailed(msg) => ("resolver failed", Some(msg)),
+        DiagnosticKind::MachineReturn => ("machine return (ABI)", None),
         DiagnosticKind::ResidualIndirect => ("residual indirect transfer", None),
         DiagnosticKind::ObservedGuard => ("observed local target guarded", None),
         DiagnosticKind::ObservedExternalEntry => ("observed independent entry", None),
@@ -233,7 +234,7 @@ impl Report<'_> {
             });
         }
         println!(
-            "Unresolved sites / discovery diagnostics ({}):",
+            "Discovery diagnostics ({}):",
             self.module.diagnostics.len()
         );
         let mut diagnostics = BTreeMap::<_, Vec<_>>::new();
@@ -555,6 +556,18 @@ impl Report<'_> {
         })
     }
 
+    fn immutable_literals(&self) {
+        let literals = &self.analysis.immutable_literals;
+        println!("Immutable literals ({} ordered read sites):", literals.len());
+        rows(literals, ROWS, "  ", |(&(function, site), literal)| {
+            println!(
+                "  [{:#x}] {} {:?} (align {}) = {} at {}",
+                literal.address, literal.access.width, literal.access.endian,
+                literal.access.align, literal.value_hex(), self.at(function, site)
+            );
+        });
+    }
+
     fn globals(&self, globals: &globals::Globals) {
         println!(
             "Global objects ({} observation clusters; half-open byte ranges, not allocations):",
@@ -826,8 +839,15 @@ fn show_effects(e: &Effects) {
         preview(e.register_inputs.iter().copied(), ITEMS, reg),
         preview(e.register_outputs.iter().copied(), ITEMS, reg)
     );
+    if !e.preserved_registers.is_empty() {
+        println!("    Preserved entry registers (ABI): [{}]",
+            preview(e.preserved_registers.iter().copied(), ITEMS, reg));
+    }
     memory_effects("reads", &e.memory_reads, e.unknown_memory_read);
     memory_effects("writes", &e.memory_writes, e.unknown_memory_write);
+    if !e.immutable_reads.is_empty() {
+        println!("    Immutable reads: {} originating L1 sites", e.immutable_reads.len());
+    }
     let flags = [
         (e.device_read, "device R"),
         (e.device_write, "device W"),
@@ -903,6 +923,7 @@ pub(super) fn show_module(
         report.slices(function, body, abi);
     }
     println!();
+    report.immutable_literals();
     report.globals(&globals::aggregate(
         analysis,
         report.module.functions,

@@ -93,7 +93,7 @@ mod tests {
     use arch_gba::{AAPCS, Gba, THUMB};
     use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
     use ir_analysis::{
-        analyze_with_provenance,
+        analyze_with_readonly,
         discover::{Limits, discover},
         dossier::{FORMAT, Image, ImageMapping},
         frame::FrameContract,
@@ -115,7 +115,10 @@ mod tests {
             }
             lifter.lift(Window { address, bytes }).map(Some)
         }, None)?;
-        let analysis = analyze_with_provenance(&discovery.functions, abi, &discovery.provenance)?;
+        let analysis = analyze_with_readonly(
+            &discovery.functions, abi, 100_000, &discovery.provenance,
+            FrameContract::AbiPrivateLocals, readonly,
+        )?;
         assert!(analysis.constant_accesses.values().any(|access| access.address == 0x0400_0130));
         let mut output = Vec::new();
         write(&mut output, target, Input {
@@ -167,7 +170,7 @@ mod tests {
         assert_eq!(location["site"]["kind"], "inst");
         assert_eq!(location["pcs"], serde_json::json!([{"pc": "0x8000002", "context": THUMB.0}]));
         assert!(rows.iter().any(|r| r["kind"] == "function" && r["l1_ops"]["guided"].is_u64()));
-        assert!(rows.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "residual_indirect" && r["certainty"] == "unknown"));
+        assert!(rows.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "machine_return" && r["certainty"] == "proved_under_abi"));
         assert!(rows.iter().any(|r| r["kind"] == "sat_sample"));
         Ok(())
     }

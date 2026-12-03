@@ -2,7 +2,7 @@ use arch_common::{Abi, Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use arch_mips::{MIPS, O32};
 use ir_analysis::{
-    analyze_with_provenance,
+    analyze_with_readonly,
     discover::{Discovery, Limits, discover},
     dossier::{self, HardwareLookup, Image, Input, IrView, Supplements},
     frame::FrameContract,
@@ -34,7 +34,10 @@ fn emit_with_abi(
     hardware: Option<&HardwareLookup<'_>>,
     (abi_name, abi): (&str, &Abi<'_>),
 ) -> TestResult<Vec<u8>> {
-    let analysis = analyze_with_provenance(&discovery.functions, abi, &discovery.provenance)?;
+    let analysis = analyze_with_readonly(
+        &discovery.functions, abi, 100_000, &discovery.provenance,
+        FrameContract::AbiPrivateLocals, readonly,
+    )?;
     let mut out = Vec::new();
     dossier::write(&mut out, &Input {
         module: "object-evidence",
@@ -333,6 +336,18 @@ fn exact_mmio_touches_have_lifted_thumb_sites_and_machine_pcs() -> TestResult {
     let out = emit(&discovery, &readonly, Some(&device))?;
     assert_eq!(out, emit(&discovery, &readonly, Some(&device))?);
     let rows = parse_lines(out)?;
+    let literals: Vec<_> = self::rows(&rows, "immutable_literal").collect();
+    assert_eq!(literals.len(), 1);
+    let literal = literals[0];
+    assert_eq!(literal["address"], "0x800000c");
+    assert_eq!(literal["pc"], json!({"context": THUMB.0, "pc": "0x8000000"}));
+    assert_eq!(literal["value"], "0x4000000");
+    assert_eq!(literal["width_bits"], 32);
+    assert_eq!(literal["endian"], "little");
+    let function = self::rows(&rows, "function").next().expect("function");
+    assert_eq!(function["effects"]["immutable_read_count"], 1);
+    let immutable_site = &function["effects"]["immutable_read_sites"][0];
+    assert_eq!(immutable_site["site"], literal["at"]["location"]["site"]);
     let touches: Vec<_> = self::rows(&rows, "mmio_touch").collect();
     assert_eq!(touches.len(), 2);
     for (row, label, addr, direction, pc) in [

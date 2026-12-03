@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Summary {
     pub graph: Graph,
     pub signature: Signature,
+    /// Definition widths of projected ports, including instantiated callee ports.
+    pub widths: BTreeMap<Node, Width>,
 }
 
 /// Eliminate body-local transit nodes. Field witnesses and affine edges are kept as
@@ -19,6 +21,7 @@ pub(super) fn project(
     g: &Graph,
     solved: &Saturation<'_>,
     interface: &Signature,
+    width: impl Fn(Node) -> Option<Width>,
     limit: usize,
 ) -> Result<Summary, String> {
     // Machine call sites can only bind ABI registers. Explicit SSA parameters and
@@ -34,6 +37,7 @@ pub(super) fn project(
         return Ok(Summary {
             graph: out,
             signature: Signature::default(),
+            widths: BTreeMap::new(),
         });
     }
 
@@ -120,7 +124,13 @@ pub(super) fn project(
     }
     project_subtypes(g, &ports, &mut out, limit)?;
     let pinned: Vec<_> = roots.iter().filter_map(|n| ports[n.0]).collect();
-    let colors = share_witnesses(&out, &pinned);
+    let mut port_widths = vec![None; out.count];
+    for (n, &port) in ports.iter().enumerate() {
+        if let Some(port) = port {
+            port_widths[port.0] = width(Node(n));
+        }
+    }
+    let colors = share_witnesses(&out, &pinned, &port_widths);
     let map = |n: Node| {
         ports[n.0]
             .map(|p| colors[p.0])
@@ -140,7 +150,10 @@ pub(super) fn project(
         ..Signature::default()
     };
     let graph = remap(out, &colors);
-    Ok(Summary { graph, signature })
+    let widths = colors.into_iter().zip(port_widths)
+        .filter_map(|(node, width)| Some((node, width?)))
+        .collect();
+    Ok(Summary { graph, signature, widths })
 }
 
 fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Vec<bool> {
@@ -307,7 +320,7 @@ enum Link<'a> {
 /// Equivalent anonymous witnesses may be shared inside a scheme. Both directions of
 /// every relation and distinct interface colors matter: e.g. equally typed fields of
 /// disconnected arguments are not equivalent. Each separate instantiation is fresh.
-fn share_witnesses(g: &Graph, roots: &[Node]) -> Vec<Node> {
+fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<Node> {
     let mut relations = vec![Vec::new(); g.count];
     let mut values = vec![Vec::new(); g.count];
     let mut add_edge = |a: Node, b: Node, forward, backward| {
@@ -370,6 +383,7 @@ fn share_witnesses(g: &Graph, roots: &[Node]) -> Vec<Node> {
     let mut colors: Vec<_> = pins
         .into_iter()
         .zip(evidence)
+        .zip(widths)
         .map(|key| {
             let next = Node(initial.len());
             *initial.entry(key).or_insert(next)
@@ -473,7 +487,8 @@ mod tests {
             let Summary {
                 mut graph,
                 signature,
-            } = project(&raw, &solve::saturate(&raw)?, &interface, 20)?;
+                ..
+            } = project(&raw, &solve::saturate(&raw)?, &interface, |_| None, 20)?;
             assert_eq!(graph.count, 3);
             let a = signature.outputs[&RegId(0)];
             let b = signature.outputs[&RegId(1)];

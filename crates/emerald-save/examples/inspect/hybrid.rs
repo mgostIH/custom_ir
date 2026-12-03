@@ -14,7 +14,7 @@ use arch_gba::{
 };
 use emerald_save::trace_replay::{Stats, verify};
 use ir_analysis::{
-    AccessKind, Analysis, analyze_with_options,
+    AccessKind, Analysis, analyze_with_readonly,
     discover::{
         DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind, ObservedTargets,
         discover_with_observed,
@@ -186,6 +186,7 @@ fn observations(
                 None
             };
             if let Some(reason) = reason {
+                report.targets.insert_witness(step.address, target);
                 report.unused.entry((step.address, target, reason)).or_default().push(hit);
                 continue;
             }
@@ -227,7 +228,8 @@ fn named(names: &BTreeMap<Address, String>, address: Address) -> String {
     }
 }
 
-fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, transfers: &Transfers) {
+fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, observations: &Observations) {
+    let transfers = &observations.transfers;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut admitted = BTreeSet::new();
     for edge in discovery.edges() {
@@ -240,8 +242,9 @@ fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, transf
             EdgeEvidence::ExternallyResolved { exhaustive: true } => "external resolver complete",
             EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => "dynamic guarded target",
             EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => "dynamic independent entry (not a call)",
+            EdgeEvidence::ObservedReturn => "dynamic machine return",
         };
-        if matches!(edge.evidence, EdgeEvidence::Dynamic(_)) {
+        if edge.evidence.is_observed() {
             admitted.insert((edge.source, edge.target));
         }
         groups.entry(label).or_default().push(edge);
@@ -251,8 +254,14 @@ fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, transf
         println!("  {label}: {}", edges.len());
         rows(edges, ROWS, "    ", |edge| {
             let witness = transfers.get(&(edge.source, edge.target))
-                .filter(|_| matches!(edge.evidence, EdgeEvidence::Dynamic(_)))
-                .map_or_else(String::new, |hits| format!("; {}", preview(hits, WITNESSES, |hit| hit.label(names))));
+                .filter(|_| edge.evidence.is_observed())
+                .map_or_else(|| {
+                    if edge.evidence != EdgeEvidence::ObservedReturn { return String::new(); }
+                    let hits = observations.unused.iter().filter(|((from, to, _), _)| {
+                        (*from, *to) == (edge.source, edge.target)
+                    }).flat_map(|(_, hits)| hits);
+                    format!("; {}", preview(hits, WITNESSES, |hit| hit.label()))
+                }, |hits| format!("; {}", preview(hits, WITNESSES, |hit| hit.label(names))));
             println!(
                 "    {} in {} -> {}; original window {} {}{witness}",
                 named(names, edge.source), named(names, edge.function), named(names, edge.target),
@@ -597,7 +606,7 @@ pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>, dossier:
         |address| program.decode(address), Some(&mut PathSatResolver::default()), &observations.targets,
     )?;
     if !dossier {
-        report_edges(&discovered, &program.names, &observations.transfers);
+        report_edges(&discovered, &program.names, &observations);
     }
     // Preserve the canonical artifact for dossier edge sites and saturation
     // counts. The final L1 copy gets its own surviving-site map.
@@ -612,7 +621,7 @@ pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>, dossier:
             .map_err(|err| format!("optimize {}: {err}", named(&program.names, address)))?);
     }
     let frame = if dossier { FrameContract::StrictFlatMemory } else { FrameContract::default() };
-    let analysis = analyze_with_options(&functions, &AAPCS, 100_000, &provenance, frame)?;
+    let analysis = analyze_with_readonly(&functions, &AAPCS, 100_000, &provenance, frame, &readonly)?;
     let module = Module { names: &program.names, functions: &functions, provenance: &provenance, diagnostics: &discovered.diagnostics };
     let memory = MemoryReport::collect(&captures, &module, |address| program.entry_containing(address).is_some());
     if dossier {
@@ -768,8 +777,9 @@ mod tests {
             provenance.insert(function, optimize_with_fact_sources(body, &discovery.provenance[&function])?);
         }
         let frame = FrameContract::StrictFlatMemory;
-        let analysis = analyze_with_options(&functions, &AAPCS, 100_000, &provenance, frame)?;
+        let analysis = analyze_with_readonly(&functions, &AAPCS, 100_000, &provenance, frame, &[])?;
         assert!(analysis.constant_accesses.is_empty(), "capture addresses must not become static facts");
+        assert!(analysis.immutable_literals.is_empty(), "capture bytes are not a readonly declaration");
         let module = Module { names: &names, functions: &functions, provenance: &provenance, diagnostics: &discovery.diagnostics };
         let memory = MemoryReport::collect(&captures, &module, |addr| entry_containing(addr).is_some());
         let digest = hex_digest(digest);
@@ -802,8 +812,14 @@ mod tests {
         assert_eq!(admitted["source"], edge["source"]);
         assert_eq!(admitted["target"], edge["target"]);
         assert_eq!(admitted["asserts_call"], false);
+        let ret = records.iter().find(|r| r["kind"] == "edge" && r["transfer"] == "machine_return")
+            .expect("observed return edge");
+        assert_eq!(ret["source"]["pc"], "0x8000006");
+        assert_eq!(ret["target"]["pc"], "0x8000008");
+        assert_eq!(ret["certainty"], "observed");
         assert!(records.iter().any(|r| r["kind"] == "gba_observed_transfer"
-            && r["admission"] == "observation_only" && r["source"]["pc"] == "0x8000006"));
+            && r["admission"] == "machine_return_witness" && r["source"] == ret["source"]
+            && r["asserts_call"] == false && r["witnesses"]["items"][0]["occurrence"]["step"] == 4));
         let read = find("gba_cpu_bus");
         assert_eq!(read["event"]["bus"]["label"], "KEYINPUT");
         assert_eq!(read["cpu_memory_site"]["pcs"][0]["pc"], "0x8000002");

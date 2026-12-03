@@ -4,7 +4,7 @@ use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use arch_x86::{LONG, SYSV, X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
-    Analysis, analyze,
+    Analysis, analyze, analyze_with_readonly,
     frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract},
     model::{AccessKind, Field, Inferred, Tag},
     view::link_calls,
@@ -397,12 +397,14 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
         }]
             .contains(&before_pointer)
     );
-    let after = analyze(&after_funcs, &AAPCS)?;
-    assert_eq!(after.constant_accesses.len(), 2);
-    assert_eq!(
-        after.constant_accesses[&(entry, after_sites[0].0)].address,
-        literal,
-    );
+    let after = analyze_with_readonly(
+        &after_funcs, &AAPCS, 100_000, &BTreeMap::new(), FrameContract::default(),
+        &[(literal, &global.to_le_bytes())],
+    )?;
+    assert_eq!(after.constant_accesses.len(), 1);
+    let observed = &after.immutable_literals[&(entry, after_sites[0].0)];
+    assert_eq!(observed.address, literal);
+    assert_eq!(observed.value.low_u64(), u64::from(global));
     let (site, load) = after_sites[1];
     let access = &after.constant_accesses[&(entry, site)];
     assert_eq!(access.address, u64::from(global));

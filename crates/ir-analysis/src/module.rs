@@ -2,11 +2,13 @@ use crate::{
     Analysis, CallInfo, Signature,
     extract::{destination, extract, interfaces},
     frame,
+    literal,
     model::{Affine, Graph, Node},
     solve,
 };
 use arch_common::Abi;
 use ir_core::{ast::Function, provenance::Address, verify::verify};
+use ir_passes::ReadOnlyImage;
 use std::collections::BTreeMap;
 
 pub(crate) mod components;
@@ -83,6 +85,7 @@ pub(super) fn analyze(
     limit: usize,
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
+    image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, String> {
     for (a, f) in fs {
         verify(f).map_err(|e| format!("{a:?}: {e}"))?;
@@ -99,8 +102,12 @@ pub(super) fn analyze(
         })
         .collect();
     let components = components::callee_first(&edges);
+    let frames = fs.iter().map(|(&addr, f)| {
+        Ok((addr, frame::recover_verified(f, abi, frame_contract, Some(addr.context))?))
+    }).collect::<Result<BTreeMap<_, _>, String>>()?;
     let known = interfaces(
         fs,
+        &frames,
         abi,
         components
             .iter()
@@ -127,10 +134,11 @@ pub(super) fn analyze(
         widths: BTreeMap::new(),
         facts: BTreeMap::new(),
         signatures: BTreeMap::new(),
-        frames: BTreeMap::new(),
+        frames,
         scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),
         constant_accesses: BTreeMap::new(),
+        immutable_literals: BTreeMap::new(),
         ranges: BTreeMap::new(),
         inductions: BTreeMap::new(),
         strided: BTreeMap::new(),
@@ -146,15 +154,21 @@ pub(super) fn analyze(
         for &i in &members {
             let addr = addresses[i];
             let f = &fs[&addr];
-            let frame = frame::recover_verified(f, abi, frame_contract)?;
-            let ranges = crate::value::analyze_verified(f)?;
-            let (ivs, indexed) = crate::stride::recover_verified(f, &ranges, abi);
+            let frame = &result.frames[&addr];
+            let ranges = crate::value::analyze_verified_with_image(f, image)?;
+            let literals = literal::collect(f, &ranges, image, provenance.get(&addr));
+            let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi);
+            indexed.retain(|a| !literals.contains_key(&a.access.site));
             result.inductions.insert(addr, ivs);
             let context = crate::extract::ExtractContext {
                 indexed,
                 ranges: &ranges,
+                immutable_literals: &literals,
             };
-            let local = extract(addr, f, abi, &known, &frame, context, provenance.get(&addr));
+            let local = extract(addr, f, abi, &known, frame, context, provenance.get(&addr));
+            result.immutable_literals.extend(
+                literals.into_iter().map(|(site, literal)| ((addr, site), literal)),
+            );
             result.ranges.insert(addr, ranges);
             let offset = if region.count == 0 {
                 if local.graph.count > remaining {
@@ -167,7 +181,6 @@ pub(super) fn analyze(
             };
             local_offsets[i] = offset;
             local_positions[i] = locals.len();
-            result.frames.insert(addr, frame);
             result.widths.extend(
                 local
                     .widths
@@ -227,6 +240,8 @@ pub(super) fn analyze(
                         let scheme = summaries[j].as_ref().ok_or("missing callee summary")?;
                         let fresh = append(&mut region, &scheme.graph, remaining)?;
                         connect(&mut region, &site, &scheme.signature, fresh);
+                        result.widths.extend(scheme.widths.iter()
+                            .map(|(&n, &w)| (rebase(n, base + fresh), w)));
                         uses[j] -= 1;
                         if uses[j] == 0 {
                             summaries[j] = None;
@@ -247,7 +262,8 @@ pub(super) fn analyze(
             for (&i, (signature, _)) in members.iter().zip(&locals) {
                 if uses[i] != 0 {
                     let interface = remap_signature(signature, |n| rebase(n, local_offsets[i]));
-                    summaries[i] = Some(summary::project(&region, &solved, &interface, limit)?);
+                    let width = |n| result.widths.get(&rebase(n, base)).copied();
+                    summaries[i] = Some(summary::project(&region, &solved, &interface, width, limit)?);
                 }
             }
             solved.types

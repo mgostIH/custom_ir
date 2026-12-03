@@ -9,7 +9,8 @@ pub use domain::{AbsVal, transfer};
 pub use relations::Relation;
 
 use ir_core::{ast::*, verify::verify};
-use relations::{Comparison, Relations, Work as RelationWork};
+use ir_passes::ReadOnlyImage;
+use relations::{Comparison, Phi, Relations, Work as RelationWork};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -32,6 +33,7 @@ struct State {
 struct Guard {
     values: Refinements,
     relation: Option<Comparison>,
+    tested: [Option<ValueId>; 4],
 }
 
 struct Budget(usize);
@@ -221,12 +223,17 @@ impl ValueAnalysis {
 
     fn branch(&self, f: &Function, env: &State, cond: &Operand, truth: bool) -> Option<Guard> {
         let State { values, relations } = env;
+        let id = |operand: &Operand| match operand {
+            Operand::Value(id) => Some(*id),
+            Operand::Imm(_) => None,
+        };
         let bit = u64::from(truth);
         let prior = self.value(values, cond);
         let value = prior.restrict_unsigned(bit, bit)?;
         let mut guard = Guard {
             values: [fact(cond, prior, value), None, None, None],
             relation: None,
+            tested: [None, None, id(cond), None],
         };
         let Some(test) = self.instruction(f, cond) else {
             return Some(guard);
@@ -235,6 +242,7 @@ impl ValueAnalysis {
             let prior = self.value(values, widened);
             let bit = u64::from(set);
             guard.values[3] = fact(widened, prior, prior.restrict_unsigned(bit, bit)?);
+            guard.tested[3] = id(widened);
             (self.instruction(f, flag), set)
         } else {
             (Some(test), truth)
@@ -257,6 +265,8 @@ impl ValueAnalysis {
                     Relation::Ne | Relation::Ult | Relation::Slt => None,
                 };
             }
+            guard.tested[0] = id(lhs);
+            guard.tested[1] = id(rhs);
             if let (Operand::Value(a), Operand::Value(b)) = (lhs, rhs) {
                 guard.relation = Some((*a, *b, rel));
             }
@@ -310,6 +320,7 @@ impl ValueAnalysis {
         state: &mut State,
         scratch: &mut Scratch,
         budget: &mut Budget,
+        image: Option<&ReadOnlyImage<'_>>,
     ) -> Result<(), String> {
         budget.spend(1)?;
         let State { values, relations } = state;
@@ -327,6 +338,14 @@ impl ValueAnalysis {
                 } else {
                     track = false;
                 }
+            }
+            if let Some(image) = image
+                && let Op::ReadMem(access) = inst.op
+                && access.width.bits() <= 64
+                && let Some((_, bits)) = crate::literal::exact_read(image, scratch.args[0], access)
+            {
+                values.insert(inst.results[0].id, AbsVal::constant(access.width, bits.low_u64()));
+                continue;
             }
             transfer_into(&inst.op, &scratch.args, &inst.results, &mut scratch.results);
             for (result, &value) in inst.results.iter().zip(&scratch.results) {
@@ -361,7 +380,13 @@ impl ValueAnalysis {
         let State { values: env, relations } = state;
         let facts = &guard.values;
         let next_relations = |work: &mut RelationWork| {
-            relations.on_edge(guard.relation, args, params, |id| self.live_in(id, to), work)
+            relations.on_edge(
+                guard.relation,
+                Phi { args, params, guarded: guard.tested },
+                |id| self.live_in(id, to),
+                |arg| self.refined(env, arg, facts),
+                work,
+            )
         };
         if let Some(old) = entry {
             // Top is absorbing for join, so only existing non-top facts can change.
@@ -389,7 +414,9 @@ impl ValueAnalysis {
                 *previous = joined;
                 !is_top(joined)
             });
-            let relations_changed = if (widen && values_changed) || work.exhausted() {
+            // The order already has finite height: intersect with this
+            // predecessor even when the independent scalar bounds widen.
+            let relations_changed = if work.exhausted() {
                 old.relations.clear()
             } else if old.relations.is_empty() {
                 false
@@ -674,10 +701,21 @@ pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
 
 /// Analyze a function already checked by the IR verifier.
 pub(crate) fn analyze_verified(f: &Function) -> Result<ValueAnalysis, String> {
-    analyze_with_budget(f, Budget(MAX_WORK))
+    analyze_verified_with_image(f, None)
 }
 
-fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis, String> {
+pub(crate) fn analyze_verified_with_image(
+    f: &Function,
+    image: Option<&ReadOnlyImage<'_>>,
+) -> Result<ValueAnalysis, String> {
+    analyze_with_budget(f, Budget(MAX_WORK), image)
+}
+
+fn analyze_with_budget(
+    f: &Function,
+    mut budget: Budget,
+    image: Option<&ReadOnlyImage<'_>>,
+) -> Result<ValueAnalysis, String> {
     let Cfg {
         order,
         rank,
@@ -724,7 +762,7 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
         budget.spend(entry.values.capacity())?;
         let mut env = entry.clone();
         let body = &f.blocks[block];
-        analysis.evaluate(body, &mut env, &mut scratch, &mut budget)?;
+        analysis.evaluate(body, &mut env, &mut scratch, &mut budget, image)?;
 
         for (edge, guard) in analysis.outgoing(f, body, &env) {
             budget.spend(1)?;
@@ -772,6 +810,7 @@ fn analyze_with_budget(f: &Function, mut budget: Budget) -> Result<ValueAnalysis
                 &mut entries,
                 &mut scratch,
                 &mut budget,
+                image,
             )?;
         }
     }
@@ -793,6 +832,7 @@ fn narrow(
     entries: &mut [Option<State>],
     scratch: &mut Scratch,
     budget: &mut Budget,
+    image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<(), String> {
     // Collect every predecessor using the same snapshot. In particular, a later
     // backedge must not be missing when we replace a loop header's old facts.
@@ -836,7 +876,7 @@ fn narrow(
             analysis.exits[block] = None;
             continue;
         };
-        analysis.evaluate(&f.blocks[block], &mut env, scratch, budget)?;
+        analysis.evaluate(&f.blocks[block], &mut env, scratch, budget, image)?;
         budget.spend(old.values.capacity())?;
         analysis.exits[block] = meet_exit(env, old, &mut scratch.relations);
     }
@@ -1303,7 +1343,7 @@ mod tests {
         )?;
         verify(&f)?;
         assert_eq!(
-            analyze_with_budget(&f, Budget(5)).expect_err("insufficient work budget"),
+            analyze_with_budget(&f, Budget(5), None).expect_err("insufficient work budget"),
             "value analysis exceeds work budget",
         );
         Ok(())
@@ -1330,6 +1370,7 @@ mod tests {
                 &mut entries,
                 &mut Scratch::default(),
                 &mut Budget(2 * f.blocks.len()),
+                None,
             )
             .expect_err("no budget remains for narrowing the edge"),
             "value analysis exceeds work budget",

@@ -3,7 +3,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, C, Gba, N, T, THUMB, V, Z, bus::GbaBus};
+use arch_gba::{ARM, C, Gba, N, T, THUMB, V, Z, assume_aligned_loads, bus::GbaBus};
 use common::{run, state};
 use ir_core::{
     ast::{Access, Binary, Bits, ContextId, Endian, Function, Op, RegId, TrapReason, Width},
@@ -206,11 +206,24 @@ fn byte_literal_fold_reports_the_executed_site_before_zero_extension() -> Result
 
 #[test]
 fn thumb_literal_aligns_pipeline_pc_and_never_uses_ldr_rotation() {
+    let aligned = assume_aligned_loads();
+    let bytes = 0x4b01u16.to_le_bytes(); // LDR r3,[pc,#4]
     let mut ram = state();
     put_word(&mut ram, 8, 0x1122_3344);
     put_word(&mut ram, 12, 0x8877_6655);
     for pc in [BASE, BASE + 2] {
-        let exit = run(&0x4b01u16.to_le_bytes(), THUMB, pc, &mut ram).expect("Thumb literal"); // LDR r3,[pc,#4]
+        let window = Window {
+            address: Address {
+                context: THUMB,
+                pc: pc.into(),
+            },
+            bytes: &bytes,
+        };
+        assert_eq!(
+            Gba.lift(window).expect("Thumb literal").function,
+            aligned.lift(window).expect("aligned Thumb literal").function,
+        );
+        let exit = run(&bytes, THUMB, pc, &mut ram).expect("Thumb literal");
         assert_eq!(exit, jump(THUMB, pc + 2));
         assert_eq!(get(&ram, 3), 0x1122_3344);
     }
@@ -339,7 +352,7 @@ fn empty_block_lists_transfer_only_pc_and_count_sixteen_registers() {
     assert_eq!(get(&ram, 13), BASE + 192);
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Observed {
     Read(u32, Width),
     Write(u32, Width, u32),
@@ -353,6 +366,24 @@ fn trace_arm(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>) {
 }
 
 fn trace_arm_buses(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>, Vec<Observed>) {
+    trace_buses(
+        &Gba,
+        Window {
+            address: Address {
+                context: ARM,
+                pc: PC.into(),
+            },
+            bytes: &opcode.to_le_bytes(),
+        },
+        ram,
+    )
+}
+
+fn trace_buses(
+    lifter: &dyn Lifter,
+    window: Window<'_>,
+    ram: &mut Ram,
+) -> (Exit, Vec<Observed>, Vec<Observed>) {
     fn memory_event(event: Event<'_>, physical: bool) -> Option<Observed> {
         let width = |access: Access| {
             assert_eq!(access.endian, Endian::Little);
@@ -407,16 +438,8 @@ fn trace_arm_buses(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>, Vec<Obse
         }
     }
 
-    put(ram, 15, PC);
-    let lifted = Gba
-        .lift(Window {
-            address: Address {
-                context: ARM,
-                pc: PC.into(),
-            },
-            bytes: &opcode.to_le_bytes(),
-        })
-        .expect("ARM transfer lifts");
+    put(ram, 15, window.address.pc as u32);
+    let lifted = lifter.lift(window).expect("transfer lifts");
     let executable = Executable::new(&lifted.function).expect("transfer IR verifies");
     let mut bus = Cpu {
         physical: GbaBus {
@@ -433,6 +456,112 @@ fn trace_arm_buses(opcode: u32, ram: &mut Ram) -> (Exit, Vec<Observed>, Vec<Obse
         .run(&mut bus, 64)
         .expect("transfer replays");
     (exit, bus.memory, bus.physical.inner.trace)
+}
+
+#[test]
+fn aligned_load_view_retains_aligned_events_and_omits_dynamic_misalignment_quirks() {
+    use Observed::{Read, Reg};
+    let aligned = assume_aligned_loads();
+    let (b8, b16, b32) = (Width::B8, Width::B16, Width::B32);
+    for (arm, thumb, width, even, odd) in [
+        (0xe591_0000u32, 0x5888u16, b32, 0x7f85_81a5, (b32, 0xa57f_8581, 0x7f85_81a5)), // LDR
+        (0xe1d1_00b0, 0x5a88, b16, 0x81a5, (b16, 0xa500_0081, 0x81a5)), // LDRH
+        (0xe1d1_00f0, 0x5e88, b16, 0xffff_81a5, (b8, 0xffff_ff81, 0xffff_81a5)), // LDRSH
+        (0xe5d1_0000, 0x5c88, b8, 0xa5, (b8, 0x81, 0x81)), // LDRB
+        (0xe1d1_00d0, 0x5688, b8, 0xffff_ffa5, (b8, 0xffff_ff81, 0xffff_ff81)), // LDRSB
+    ] {
+        let arm = arm.to_le_bytes();
+        let thumb = thumb.to_le_bytes();
+        for (context, bytes) in [(ARM, arm.as_slice()), (THUMB, thumb.as_slice())] {
+            let window = Window {
+                address: Address {
+                    context,
+                    pc: PC.into(),
+                },
+                bytes,
+            };
+            for (low, exact, view) in [
+                (0, (width, even), (width, even)),
+                (1, (odd.0, odd.1), (width, odd.2)),
+            ] {
+                let address = BASE + low;
+                let next = PC + bytes.len() as u32;
+                for (lifter, (width, expected)) in [(&Gba as &dyn Lifter, exact), (&aligned, view)] {
+                    let mut ram = state();
+                    put_word(&mut ram, 0, 0x7f85_81a5);
+                    put(&mut ram, 1, address);
+                    let (exit, cpu, physical) = trace_buses(lifter, window, &mut ram);
+                    let physical_address = address & !u32::from(width.bits() / 8 - 1);
+                    assert_eq!(exit, jump(context, next));
+                    assert_eq!(cpu, [Read(address, width)]);
+                    assert_eq!(
+                        physical,
+                        [Read(physical_address, width), Reg(0, expected), Reg(15, next)],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aligned_load_view_keeps_statically_misaligned_arm_loads_exact() -> Result<(), String> {
+    use Observed::{Read, Reg};
+    let aligned = assume_aligned_loads();
+    for (opcode, width, physical_offset, expected) in [
+        (0xe59f_0001u32, Width::B32, 0, 0xa57f_8581), // LDR r0,[pc,#1]
+        (0xe1df_00b1, Width::B16, 0, 0xa500_0081), // LDRH r0,[pc,#1]
+        (0xe1df_00f1, Width::B8, 1, 0xffff_ff81), // LDRSH r0,[pc,#1]
+    ] {
+        let window = Window {
+            address: Address {
+                context: ARM,
+                pc: PC.into(),
+            },
+            bytes: &opcode.to_le_bytes(),
+        };
+        let exact = Gba.lift(window)?;
+        let view = aligned.lift(window)?;
+        assert_eq!(view.function, exact.function);
+        assert_eq!(view.provenance, exact.provenance);
+        let mut ram = state();
+        ram.base = u64::from(PC + 8);
+        put_word(&mut ram, 0, 0x7f85_81a5);
+        let (exit, cpu, physical) = trace_buses(&aligned, window, &mut ram);
+        assert_eq!(exit, jump(ARM, PC + 4));
+        assert_eq!(cpu, [Read(PC + 9, width)]);
+        assert_eq!(
+            physical,
+            [Read(PC + 8 + physical_offset, width), Reg(0, expected), Reg(15, PC + 4)],
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn aligned_load_view_preserves_host_faults_before_writeback() -> Result<(), String> {
+    let aligned = assume_aligned_loads();
+    let window = Window {
+        address: Address {
+            context: ARM,
+            pc: PC.into(),
+        },
+        bytes: &0xe1f1_00f2u32.to_le_bytes(), // LDRSH r0,[r1,#2]!
+    };
+    for lifter in [&Gba as &dyn Lifter, &aligned] {
+        let mut bus = GbaBus { inner: state() };
+        put(&mut bus.inner, 0, 0xdead_beef);
+        put(&mut bus.inner, 1, 0x0400_0120); // MMIO is not mapped by this host.
+        let function = lifter.lift(window)?.function;
+        let error = Executable::new(&function)?
+            .start(&[])?
+            .run(&mut bus, 64)
+            .expect_err("aligned MMIO read still faults");
+        assert_eq!(error, "unmapped access at 0x4000122");
+        assert_eq!(get(&bus.inner, 1), 0x0400_0120);
+        assert_eq!(get(&bus.inner, 0), 0xdead_beef);
+    }
+    Ok(())
 }
 
 #[test]
@@ -478,35 +607,57 @@ fn swaps_read_before_write_and_handle_unaligned_words_and_aliased_registers() {
 #[test]
 fn word_swap_preserves_cpu_address_and_orders_physical_save_byte_transactions() {
     use Observed::{Read, Reg, Write};
-    for (base, read, write, previous) in [
+    let aligned = assume_aligned_loads();
+    let window = Window {
+        address: Address {
+            context: ARM,
+            pc: PC.into(),
+        },
+        bytes: &0xe101_0092u32.to_le_bytes(), // SWP r0,r2,[r1]
+    };
+    for (base, low, read, write, previous, assumed_previous) in [
         (
             BASE,
+            0,
+            Read(BASE, Width::B32),
+            Write(BASE, Width::B32, 0xdead_beef),
+            0x4433_2211,
+            0x4433_2211,
+        ),
+        (
+            BASE,
+            3,
             Read(BASE, Width::B32),
             Write(BASE, Width::B32, 0xdead_beef),
             0x3322_1144,
+            0x4433_2211,
         ),
         (
             0x0f00_0000,
+            3,
             Read(0x0f00_0003, Width::B8),
             Write(0x0f00_0003, Width::B8, 0xde),
             0x4444_4444,
+            0x4444_4444,
         ),
     ] {
-        let mut ram = state();
-        ram.base = base.into();
-        put_word(&mut ram, 0, 0x4433_2211);
-        put(&mut ram, 1, base + 3);
-        put(&mut ram, 2, 0xdead_beef);
-        let (exit, cpu, physical) = trace_arm_buses(0xe101_0092, &mut ram); // SWP r0,r2,[r1]
-        assert_eq!(exit, jump(ARM, PC + 4));
-        assert_eq!(
-            cpu,
-            [
-                Read(base + 3, Width::B32),
-                Write(base + 3, Width::B32, 0xdead_beef),
-            ]
-        );
-        assert_eq!(physical, [read, write, Reg(0, previous), Reg(15, PC + 4)]);
+        for (lifter, previous) in [(&Gba as &dyn Lifter, previous), (&aligned, assumed_previous)] {
+            let mut ram = state();
+            ram.base = base.into();
+            put_word(&mut ram, 0, 0x4433_2211);
+            put(&mut ram, 1, base + low);
+            put(&mut ram, 2, 0xdead_beef);
+            let (exit, cpu, physical) = trace_buses(lifter, window, &mut ram);
+            assert_eq!(exit, jump(ARM, PC + 4));
+            assert_eq!(
+                cpu,
+                [
+                    Read(base + low, Width::B32),
+                    Write(base + low, Width::B32, 0xdead_beef),
+                ],
+            );
+            assert_eq!(physical, [read, write, Reg(0, previous), Reg(15, PC + 4)]);
+        }
     }
 }
 

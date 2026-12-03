@@ -82,15 +82,17 @@ impl Captures<'_> {
     }
 
     fn write_transfers(&self, out: &mut impl Write, discovery: &Discovery, observed: &Observations) -> io::Result<()> {
-        let admitted: BTreeSet<_> = discovery.edges().iter().filter_map(|edge| {
-            matches!(edge.evidence, EdgeEvidence::Dynamic(_)).then_some((edge.source, edge.target))
+        let admitted: BTreeMap<_, _> = discovery.edges().iter().filter_map(|edge| {
+            let admission = match edge.evidence {
+                EdgeEvidence::Dynamic(_) => "independently_identified_external_entry",
+                EdgeEvidence::ObservedReturn => "machine_return_witness",
+                EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } | EdgeEvidence::SatExhaustive
+                | EdgeEvidence::ExternallyResolved { .. } => return None,
+            };
+            Some(((edge.source, edge.target), admission))
         }).collect();
         for (&(source, target), witnesses) in &observed.transfers {
-            let admission = if admitted.contains(&(source, target)) {
-                "independently_identified_external_entry"
-            } else {
-                "external_entry_hint_not_admitted"
-            };
+            let admission = admitted.get(&(source, target)).copied().unwrap_or("external_entry_hint_not_admitted");
             write_row(out, &json!({
                 "kind": "gba_observed_transfer",
                 "certainty": "observed",
@@ -116,8 +118,8 @@ impl Captures<'_> {
                 "scope": "sampled_indirect_transfers_not_exhaustive",
                 "source": address(source),
                 "target": address(target),
-                "admission": "observation_only",
-                "reason": reason,
+                "admission": admitted.get(&(source, target)).copied().unwrap_or("observation_only"),
+                "reason": (!admitted.contains_key(&(source, target))).then_some(reason),
                 "asserts_call": false,
                 "witnesses": sample(hits, |&hit| json!({"occurrence": self.occurrence(hit)})),
             }))?;
@@ -126,8 +128,11 @@ impl Captures<'_> {
             "kind": "gba_observed_transfer_summary",
             "hinted_pairs": observed.transfers.len(),
             "admitted_pairs": admitted.len(),
-            "observation_only_occurrences": observed.unused.values().map(Vec::len).sum::<usize>(),
-            "observation_only_groups_omitted": observed.unused.len().saturating_sub(ROWS),
+            "observation_only_occurrences": observed.unused.iter()
+                .filter(|&(&(source, target, _), _)| !admitted.contains_key(&(source, target)))
+                .map(|(_, hits)| hits.len()).sum::<usize>(),
+            "observation_only_groups_omitted": observed.unused.iter().skip(ROWS)
+                .filter(|&(&(source, target, _), _)| !admitted.contains_key(&(source, target))).count(),
         }))
     }
 

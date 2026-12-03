@@ -267,11 +267,14 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
             %load: bv32 = read_mem[bv32, be, align=4] %addr
             ret
     }")?);
-    let analysis = crate::analyze(&discovery.functions, &O32)?;
     let bytes = [0; 4];
+    let readonly = [(entry.pc, bytes.as_slice())];
+    let analysis = crate::analyze_with_readonly(
+        &discovery.functions, &O32, 100_000, &discovery.provenance, FrameContract::default(), &readonly,
+    )?;
     let input = Input {
         abi_name: "O32",
-        image: Image { origin: "offline O32", digest: Some("fixture"), mappings: &[ImageMapping { guest: entry, file_offset: 0x1000, len: 4 }], readonly: &[(entry.pc, &bytes)] },
+        image: Image { origin: "offline O32", digest: Some("fixture"), mappings: &[ImageMapping { guest: entry, file_offset: 0x1000, len: 4 }], readonly: &readonly },
         memory: MemoryContract::PreciseFaults,
         ..make_input(&discovery, &analysis, &O32)
     };

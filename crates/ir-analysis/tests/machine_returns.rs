@@ -1,0 +1,219 @@
+use std::collections::BTreeMap;
+
+use arch_common::{Abi, Lifter, ReturnAddress, Window};
+use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_mips::{MIPS, MIPS_FR1, O32};
+use arch_x86::{LONG, SYSV, X86};
+use ir_analysis::{
+    analyze,
+    discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectTargets, Limits, ObservedTargetKind, ObservedTargets, discover_with_observed},
+    effects::summarize,
+    frame::{FrameContract, recover, recover_with_contract},
+};
+use ir_core::{ast::{BlockId, RegId, Term}, provenance::Address, text::parse};
+
+#[test]
+fn return_witnesses_survive_without_solver_queries_or_guards() -> Result<(), String> {
+    let source = Address { context: THUMB, pc: 0x0800_0100 };
+    let thumb_target = Address { context: THUMB, pc: 0x0800_0024 };
+    let arm_target = Address { context: ARM, pc: 0x0800_0040 };
+    let mut observed = ObservedTargets::default();
+    observed.insert_witness(source, arm_target);
+    observed.insert(source, thumb_target, ObservedTargetKind::ExternalEntry);
+    let mut resolver = |request: IndirectRequest<'_>| -> Result<IndirectTargets, String> {
+        panic!("solver queried for the known return at {:?}", request.source)
+    };
+    let found = discover_with_observed(&[source], &AAPCS, &[], Limits::default(), |address| {
+        assert_eq!(address, source, "return witnesses are not independent roots");
+        Gba.lift(Window { address, bytes: &[0x70, 0x47] }).map(Some) // bx lr
+    }, Some(&mut resolver), &observed)?;
+    assert_eq!(found.functions.len(), 1);
+    assert!(matches!(found.functions[&source].blocks[0].term, Term::IndirectJump { .. }));
+    let [diag] = found.diagnostics.as_slice() else { panic!("{:?}", found.diagnostics) };
+    assert_eq!((diag.source, diag.target, &diag.kind), (source, None, &DiagnosticKind::MachineReturn));
+    assert_eq!(found.edges().len(), 2);
+    for edge in found.edges() {
+        assert!(edge.evidence.is_observed());
+        assert_eq!(edge.evidence, EdgeEvidence::ObservedReturn);
+        assert!([arm_target, thumb_target].contains(&edge.target));
+        let site = edge.analysis_site.expect("the original indirect jump survives");
+        assert_eq!(found.provenance[&source][&site][0].address, source);
+    }
+    let analysis = analyze(&found.functions, &AAPCS)?;
+    let effects = summarize(&found.functions, &analysis, &AAPCS)?;
+    assert!(!effects[&source].unresolved_indirect);
+    assert!(effects[&source].direct_callees.is_empty());
+    Ok(())
+}
+
+#[test]
+fn linked_bx_from_modified_lr_still_reaches_the_resolver() -> Result<(), String> {
+    let entry = Address { context: THUMB, pc: 0x0800_0100 };
+    let bx = Address { pc: entry.pc + 2, ..entry };
+    let mut queries = Vec::new();
+    let mut resolver = |request: IndirectRequest<'_>| -> Result<IndirectTargets, String> {
+        queries.push(request.source);
+        Ok(IndirectTargets::default())
+    };
+    let found = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), |address| {
+        let halfword: u16 = match address {
+            a if a == entry => 0x4686, // mov lr, r0
+            a if a == bx => 0x4770,    // bx lr
+            _ => panic!("unexpected decode: {address:?}"),
+        };
+        Gba.lift(Window { address, bytes: &halfword.to_le_bytes() }).map(Some)
+    }, Some(&mut resolver), &ObservedTargets::default())?;
+    assert_eq!(queries, [bx]);
+    assert!(found.diagnostics.iter().any(|d| d.source == bx && d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(!found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::MachineReturn));
+    Ok(())
+}
+
+fn gba_return(save: &str, load_opcode: &str, mode: &str, masks: &str) -> String {
+    format!("fn @gba(%other: bv32) -> () {{
+        entry:
+          %sp: bv32 = read_reg[13, bv32]
+          %lr: bv32 = read_reg[14, bv32]
+          %slot: bv32 = sub %sp, 4:bv32
+          {save}
+          {load_opcode}
+          write_reg[1, bv32] %raw
+          %bit: bv1 = extract[0, bv1] %raw
+          %ctx: bv32 = zext[bv32] %bit
+          %mask: bv32 = select {masks}
+          %target: bv32 = and %raw, %mask
+          indirect_jump {mode}, %target
+    }}")
+}
+
+#[test]
+fn interwork_requires_preserved_link_payload_and_the_matching_mode_mask() -> Result<(), String> {
+    const SAVE: &str = "write_mem[bv32, le, align=4] %slot, %lr";
+    const LOAD: &str = "%raw: bv32 = read_mem[bv32, le, align=4] %slot";
+    const MASKS: &str = "%bit, 0xfffffffe:bv32, 0xfffffffc:bv32";
+    let f = parse(&gba_return(SAVE, LOAD, "%ctx", MASKS))?;
+    assert_eq!(recover(&f, &AAPCS)?.machine_returns[&BlockId(0)].scratch, Some(RegId(1)));
+    assert!(recover(&f, &Abi { return_address: ReturnAddress::None, ..AAPCS })?.machine_returns.is_empty());
+    for (save, load, mode, masks) in [
+        ("", LOAD, "%ctx", MASKS), // The local slot is not initialized with the entry value.
+        ("write_mem[bv32, le, align=4] %slot, %other", LOAD, "%ctx", MASKS),
+        ("write_mem[bv32, le, align=4] %slot, %lr\nwrite_mem[bv8, le, align=1] %slot, 1:bv8", LOAD, "%ctx", MASKS),
+        ("write_mem[bv32, le, align=4] %slot, %lr\nwrite_mem[bv32, le, align=4] %other, %slot", LOAD, "%ctx", MASKS),
+        (SAVE, "%raw: bv32 = read_mem[bv32, be, align=4] %slot", "%ctx", MASKS),
+        (SAVE, LOAD, "1:bv32", MASKS),
+        (SAVE, LOAD, "%ctx", "%bit, 0xfffffffc:bv32, 0xfffffffe:bv32"),
+        ("write_reg[14, bv32] %other", "%raw: bv32 = read_reg[14, bv32]", "%ctx", MASKS),
+        ("barrier[fence]", "%raw: bv32 = read_reg[14, bv32]", "%ctx", MASKS),
+        ("", "%raw: bv32 = read_reg[0, bv32]", "%ctx", MASKS),
+    ] {
+        let f = parse(&gba_return(save, load, mode, masks))?;
+        assert!(recover(&f, &AAPCS)?.machine_returns.is_empty(), "{f}");
+    }
+    let f = parse(&gba_return(&format!("{SAVE}\nwrite_mem[bv32, le, align=4] %other, 6:bv32"), LOAD, "%ctx", MASKS))?;
+    assert!(recover_with_contract(&f, &AAPCS, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
+    let address = Address { context: LONG, pc: 0x1000 };
+    let lifted = X86.lift(Window { address, bytes: &[0xc3] })?;
+    assert_eq!(recover(&lifted.function, &SYSV)?.machine_returns.len(), 1);
+    for (delta, written, advance, context) in [
+        (8, "", 8, 0),
+        (0, "write_mem[bv64, le, align=8] %slot, 1:bv64", 8, 0),
+        (0, "write_mem[bv64, le, align=8] %unknown, 1:bv64", 8, 0),
+        (0, "", 0, 0),
+        (0, "", 8, 1),
+    ] {
+        let f = parse(&format!("fn @not_ret(%unknown: bv64) -> () {{
+            entry:
+              %sp: bv64 = read_reg[4, bv64]
+              %slot: bv64 = add %sp, {delta}:bv64
+              {written}
+              %target: bv64 = read_mem[bv64, le, align=8] %slot
+              %next: bv64 = add %sp, {advance}:bv64
+              write_reg[4, bv64] %next
+              indirect_jump {context}:bv32, %target
+        }}"))?;
+        assert!(recover(&f, &SYSV)?.machine_returns.is_empty(), "{f}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_link_return_requires_entry_value_and_current_mode() -> Result<(), String> {
+    for (context, reg, altered, expected) in [(MIPS, 31, false, true), (MIPS, 25, false, false),
+        (MIPS_FR1, 31, false, false), (MIPS, 31, true, false)] {
+        let update = if altered { "write_reg[31, bv64] %other" } else { "" };
+        let f = parse(&format!("fn @link(%other: bv64) -> () {{
+          entry:
+            {update}
+            %target: bv64 = read_reg[{reg}, bv64]
+            indirect_jump {}:bv32, %target
+        }}", context.0))?;
+        let addr = Address { context: MIPS, pc: 0x1000 };
+        let analysis = analyze(&BTreeMap::from([(addr, f)]), &O32)?;
+        assert_eq!(analysis.frames[&addr].machine_returns.contains_key(&BlockId(0)), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn preserved_register_reporting_keeps_real_reads_and_nonrestoring_writes() -> Result<(), String> {
+    let addr = Address { context: ARM, pc: 0x1000 };
+    for (body, read, write, preserved) in [
+        ("", false, false, true),
+        ("write_reg[4, bv32] 55:bv32", false, true, true),
+        ("write_mem[bv32, le, align=4] 100:bv32, %entry", true, false, true),
+        ("write_mem[bv32, le, align=4] %slot, 55:bv32", true, true, false),
+    ] {
+        let f = parse(&format!("fn @save() -> () {{
+          entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 4:bv32
+            %entry: bv32 = read_reg[4, bv32]
+            write_mem[bv32, le, align=4] %slot, %entry
+            {body}
+            %value: bv32 = read_mem[bv32, le, align=4] %slot
+            write_reg[4, bv32] %value
+            ret
+        }}"))?;
+        let fs = BTreeMap::from([(addr, f)]);
+        let analysis = analyze(&fs, &AAPCS)?;
+        let summary = summarize(&fs, &analysis, &AAPCS)?;
+        let effect = &summary[&addr];
+        assert_eq!(effect.preserved_registers.contains(&RegId(4)), preserved, "{body}");
+        assert_eq!(effect.register_inputs.contains(&RegId(4)), read, "{body}");
+        assert_eq!(effect.register_outputs.contains(&RegId(4)), write, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn return_scratch_filter_is_specific_to_the_proved_exit() -> Result<(), String> {
+    let f = parse("fn @two_results(%cond: bv1) -> () {
+        entry:
+          br_if %cond, saved, normal
+        saved:
+          %sp: bv32 = read_reg[13, bv32]
+          %lr: bv32 = read_reg[14, bv32]
+          %slot: bv32 = sub %sp, 4:bv32
+          write_mem[bv32, le, align=4] %slot, %lr
+          %raw: bv32 = read_mem[bv32, le, align=4] %slot
+          write_reg[1, bv32] %raw
+          %bit: bv1 = extract[0, bv1] %raw
+          %ctx: bv32 = zext[bv32] %bit
+          %mask: bv32 = select %bit, 0xfffffffe:bv32, 0xfffffffc:bv32
+          %target: bv32 = and %raw, %mask
+          indirect_jump %ctx, %target
+        normal:
+          write_reg[1, bv32] 55:bv32
+          ret
+    }")?;
+    let addr = Address { context: THUMB, pc: 0x1000 };
+    let result = analyze(&BTreeMap::from([(addr, f)]), &AAPCS)?;
+    assert_eq!(result.frames[&addr].machine_returns[&BlockId(1)].scratch, Some(RegId(1)));
+    assert!(result.signatures[&addr].outputs.contains_key(&RegId(1)));
+    Ok(())
+}

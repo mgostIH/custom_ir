@@ -7,7 +7,7 @@ use crate::{
     value::Relation,
 };
 use ir_core::{
-    ast::Width,
+    ast::{Endian, Width},
     provenance::{Address, Site},
 };
 use serde_json::{Value, json};
@@ -360,6 +360,18 @@ pub(super) fn write(
     let regions = rows(out, layout.regions().iter().enumerate(), |(id, item)| region(input, layout, id, item))?;
     let clusters = rows(out, globals.clusters.iter().enumerate(), |(id, item)| cluster(input, layout, id, item))?;
     let cells = rows(out, &globals.pointer_cells, |(key, item)| pointer_cell(input, layout, key.address, key.width, item))?;
+    let literals = rows(out, &input.analysis.immutable_literals, |(&location, literal)| json!({
+        "kind": "immutable_literal",
+        "certainty": "exact_under_declared_readonly_image",
+        "scope": "successful_value_of_ordered_read",
+        "at": at(input, location),
+        "pc": literal.pc.map(address),
+        "address": hex(literal.address),
+        "width_bits": literal.access.width.bits(),
+        "alignment_bytes": literal.access.align,
+        "endian": match literal.access.endian { Endian::Little => "little", Endian::Big => "big" },
+        "value": literal.value_hex(),
+    }))?;
     let mmio = input.supplements.hardware.map(|mapper| {
         let touches = input.analysis.constant_accesses.iter().filter_map(|(&location, access)| {
             mapper(access.address, access.field.width).map(|label| (location, access, label))
@@ -384,6 +396,7 @@ pub(super) fn write(
         "strided_region": regions,
         "global_cluster": clusters,
         "pointer_cell": cells,
+        "immutable_literal": literals,
         "mmio_touch": mmio,
     }))
 }

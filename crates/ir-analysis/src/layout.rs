@@ -348,9 +348,9 @@ impl<'a> Layout<'a> {
         // the arithmetic width of an address from which it was loaded.
         let mut projections = interior::candidates(analysis, &scalars, check)?;
 
-        // Instantiated summaries retain their field widths, but not definition widths.
-        // Width-known bits can share a structural color without identifying their values.
-        // An actual pointer with no observed structure (or a wholly unknown leaf) stays opaque.
+        // A shape describes a pointee, not every scalar use of its address. Leaf
+        // widths and strong interpretations still describe *field payloads*;
+        // opaque leaves carry no evidence of structural equivalence.
         let keys = scalars.iter_mut().zip(payload_widths).enumerate().map(
             |(i, (scalar, payload_width))| {
                 scalar.width = scalar.width.or_else(|| payload_width.width());
@@ -359,8 +359,7 @@ impl<'a> Layout<'a> {
                         || (scalar.kind == ScalarKind::Unknown && scalar.width.is_none()));
                 (
                     scalar.width,
-                    // Weak evidence stays on each payload; it is not a structural kind.
-                    scalar.strong.interpretations(),
+                    edges[i].is_empty().then(|| scalar.strong.interpretations()),
                     opaque.then_some(Node(i)),
                 )
             },

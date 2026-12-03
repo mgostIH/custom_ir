@@ -54,6 +54,7 @@ fn from_graph(graph: Graph) -> Result<Analysis, String> {
         scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),
         constant_accesses: BTreeMap::new(),
+        immutable_literals: BTreeMap::new(),
         ranges: BTreeMap::new(),
         inductions: BTreeMap::new(),
         strided: BTreeMap::new(),
@@ -225,6 +226,28 @@ fn width_known_bit_leaves_share_layouts_without_aliasing_payloads() -> Result<()
     );
     assert_eq!(layout.render_node(a), "bits16");
     assert_eq!(layout.render_node(b), "bits16 const 0x002a");
+    Ok(())
+}
+
+#[test]
+fn structural_identity_does_not_conflate_pointer_claims_or_widths() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [base, also_signed, wide, element] = std::array::from_fn(|_| g.fresh());
+    for pointer in [base, also_signed, wide] {
+        g.field(pointer, field(12, Width::B32, AccessKind::Load), element);
+    }
+    g.require(also_signed, Tag::Signed);
+    let mut analysis = from_graph(g)?;
+    analysis.widths.insert(wide, Width::B64);
+    let layout = Layout::build(&analysis)?;
+    let id = |n| layout.shape(n).expect("pointee shape").id;
+    assert_eq!(id(base), id(also_signed));
+    assert_ne!(id(base), id(wide));
+    assert_eq!(layout.scalar(base).expect("base").kind, ScalarKind::Pointer);
+    assert_eq!(
+        layout.scalar(also_signed).expect("conflicting scalar").conflicts().collect::<Vec<_>>(),
+        [Tag::Pointer, Tag::Signed],
+    );
     Ok(())
 }
 

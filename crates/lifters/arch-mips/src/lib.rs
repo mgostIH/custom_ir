@@ -34,6 +34,7 @@ pub const O32: Abi<'static> = Abi {
     pointer_width: Width::B64,
     pointer_displacement: arch_common::PointerDisplacement::SignExtended(Width::B32),
     call_stack_home: 16,
+    return_address: arch_common::ReturnAddress::Link { reg: RegId(31), contexts: &[MIPS, MIPS_FR1] },
     args: &[RegId(4), RegId(5), RegId(6), RegId(7)],
     results: &[RegId(2), RegId(3)],
     callee_saved: &[

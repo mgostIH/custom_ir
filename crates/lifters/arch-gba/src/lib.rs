@@ -25,7 +25,31 @@ pub const Z: RegId = RegId(17);
 pub const C: RegId = RegId(18);
 pub const V: RegId = RegId(19);
 pub const T: RegId = RegId(20);
+/// Lossless ARM7TDMI lifter. Use this to retain the original L0 and byte provenance.
 pub struct Gba;
+
+/// Lift a separate analysis view under the precondition that dynamic `LDR`,
+/// `LDRH`, `LDRSH`, and word `SWP` effective addresses are naturally aligned
+/// (four bytes for words, two for halfwords).
+///
+/// Only word and unsigned halfword load rotations and the odd-address `LDRSH`
+/// byte fallback are omitted. Loads with literal effective addresses retain
+/// their exact behavior, even when misaligned. Signed loads still sign-extend.
+/// Memory events still carry the original CPU address to the host; this does not
+/// assume mapping or permissions, bypass MMIO, or preserve behavior outside the
+/// alignment precondition.
+///
+/// Keep the original lift and byte provenance from [`Gba`] as L0; lift the same
+/// source windows with this lifter to obtain the specialized analysis view.
+pub fn assume_aligned_loads() -> impl Lifter {
+    GbaLifter {
+        assume_aligned_loads: true,
+    }
+}
+
+struct GbaLifter {
+    assume_aligned_loads: bool,
+}
 
 pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: SP,
@@ -34,6 +58,7 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     call_stack_home: 0,
     pointer_width: Width::B32,
     pointer_displacement: arch_common::PointerDisplacement::Native,
+    return_address: arch_common::ReturnAddress::Interwork { reg: LR },
     args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
     results: &[RegId(0), RegId(1)],
     callee_saved: &[
@@ -164,6 +189,20 @@ impl Lifter for Gba {
             name: NAMES.get(usize::from(id.0))?,
         })
     }
+
+    fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
+        GbaLifter {
+            assume_aligned_loads: false,
+        }
+        .lift(w)
+    }
+}
+
+impl Lifter for GbaLifter {
+    fn register(&self, id: RegId) -> Option<RegDesc> {
+        Gba.register(id)
+    }
+
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         let thumb = match w.address.context {
             ARM => false,
@@ -201,7 +240,7 @@ impl Lifter for Gba {
             let raw = u32::from_le_bytes([w.bytes[0], w.bytes[1], w.bytes[2], w.bytes[3]]);
             (raw, unarm::parse_arm(raw, pc, &options), 4)
         };
-        let mut b = Builder::new(pc, thumb, raw);
+        let mut b = Builder::new(pc, thumb, raw, self.assume_aligned_loads);
         // Unlike the decoded Illegal variant, the raw ARM predicate still exists on an unknown opcode.
         let cond = if thumb {
             Some(ins.cond())

@@ -249,20 +249,85 @@ impl<'a> Predecessors<'a> {
     }
 }
 
-struct Definition {
+struct Definition<'a> {
     block: Option<usize>,
     affine: Affine,
+    inst: Option<(usize, &'a Inst)>,
 }
 
 #[derive(Default)]
-struct Values(HashMap<ValueId, Definition>);
+struct Values<'a>(HashMap<ValueId, Definition<'a>>);
 
-impl Values {
+impl Values<'_> {
     fn affine(&self, operand: &Operand) -> Option<Affine> {
         match operand {
             Operand::Imm(bits) => Affine::literal(bits),
             Operand::Value(id) => self.0.get(id).map(|d| d.affine),
         }
+    }
+
+    fn definition(&self, operand: &Operand) -> Option<&Definition<'_>> {
+        let Operand::Value(id) = operand else {
+            return None;
+        };
+        self.0.get(id)
+    }
+
+    /// Peel an exact low-bit projection only when scalar facts say it discards
+    /// nothing. Keep this local to recurrence recognition: the address expression
+    /// of an ordinary scaled access should retain its actual SSA index.
+    fn redundant_projection(&self, ranges: &ValueAnalysis, affine: Affine) -> Option<Affine> {
+        let [Some(TermValue { id, coeff: 1 }), None] = affine.terms else {
+            return None;
+        };
+        if affine.constant != 0 {
+            return None;
+        }
+        let def = self.0.get(&id)?;
+        let (_, inst) = def.inst?;
+        let constant = |arg: &Operand| self.affine(arg)?.as_constant();
+        let (source, kept) = match inst.op {
+            Op::Binary(Binary::And) => {
+                let [lhs, rhs] = inst.args.as_slice() else { return None };
+                if let Some(kept) = constant(rhs) {
+                    (lhs, kept)
+                } else {
+                    (rhs, constant(lhs)?)
+                }
+            }
+            Op::Binary(Binary::LShr) => {
+                let [shifted, count] = inst.args.as_slice() else { return None };
+                let count = constant(count)?;
+                let (_, left) = self.definition(shifted)?.inst?;
+                let [source, other_count] = left.args.as_slice() else { return None };
+                if left.op != Op::Binary(Binary::Shl)
+                    || constant(other_count)? != count
+                    || count >= u64::from(affine.width.bits())
+                {
+                    return None;
+                }
+                (source, mask(affine.width) >> count)
+            }
+            Op::ZExt(_) => {
+                let narrow = self.definition(&inst.args[0])?;
+                let (_, low) = narrow.inst?;
+                if !matches!(low.op, Op::Trunc(_) | Op::Extract { lo: 0, .. }) {
+                    return None;
+                }
+                (&low.args[0], mask(narrow.affine.width))
+            }
+            Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+            | Op::Extract { .. } | Op::Concat | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. }
+            | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_)
+            | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_)
+            | Op::DeviceRead(..) | Op::DeviceWrite(..) => return None,
+        };
+        let source_affine = self.affine(source)?;
+        let (zero, _) = ranges
+            .operand(BlockId(def.block? as u32), source)?
+            .known_bits()?;
+        let discarded = mask(affine.width) & !kept;
+        (source_affine.width == affine.width && discarded & !zero == 0).then_some(source_affine)
     }
 
     fn invariant(&self, ranges: &ValueAnalysis, header: usize, operand: &Operand) -> bool {
@@ -388,22 +453,27 @@ struct Recurrence {
     width: Width,
     initial: Initial,
     step: u64,
+    nonwrapping_ordinal: bool,
 }
 
 impl Recurrence {
     fn recognize(
         preds: &Predecessors<'_>,
         ranges: &ValueAnalysis,
-        values: &Values,
+        values: &Values<'_>,
         header: usize,
         index: usize,
         param: Binding,
     ) -> Option<Self> {
         let (mut initial, mut step) = (None, None);
+        let mut no_wrap = true;
         for pred in preds.incoming(header) {
             let arg = &pred.edge.args[index];
-            let affine = values.affine(arg)?;
+            let mut affine = values.affine(arg)?;
             if ranges.dominates(header, pred.source) {
+                while let Some(unprojected) = values.redundant_projection(ranges, affine) {
+                    affine = unprojected;
+                }
                 let [Some(term), None] = affine.terms else {
                     return None;
                 };
@@ -412,6 +482,14 @@ impl Recurrence {
                     return None;
                 }
                 step = Some(delta);
+                if delta == 1 && no_wrap {
+                    // Modulo `i + 1` is not an ordinal increment if this edge
+                    // can execute after the largest representable value.
+                    no_wrap = ranges
+                        .operand(BlockId(pred.source as u32), &Operand::Value(param.id))
+                        .and_then(|v| v.unsigned())
+                        .is_some_and(|(_, hi)| hi < mask(param.width));
+                }
             } else {
                 let init = if let Some(word) = affine.as_constant() {
                     Initial {
@@ -439,17 +517,24 @@ impl Recurrence {
                 initial = Some(init);
             }
         }
+        let (initial, step) = (initial?, step?);
+        let nonwrapping_ordinal = step == 1
+            && no_wrap
+            && initial.offset == 0
+            && matches!(&initial.base, Operand::Imm(bits) if bits.low_u64() == 0);
         Some(Self {
             header,
             width: param.width,
-            initial: initial?,
-            step: step?,
+            initial,
+            step,
+            nonwrapping_ordinal,
         })
     }
 }
 
 struct Recovery<'a> {
-    values: Values,
+    function: &'a Function,
+    values: Values<'a>,
     ranges: &'a ValueAnalysis,
     recurrences: HashMap<ValueId, Recurrence>,
     sign_extensions: HashMap<ValueId, Affine>,
@@ -457,7 +542,7 @@ struct Recovery<'a> {
 }
 
 impl<'a> Recovery<'a> {
-    fn new(f: &Function, ranges: &'a ValueAnalysis, abi: Option<&Abi<'_>>) -> Self {
+    fn new(f: &'a Function, ranges: &'a ValueAnalysis, abi: Option<&Abi<'_>>) -> Self {
         let preds = Predecessors::new(f);
         let mut values = Values::default();
         let word_pointer = abi.and_then(|abi| match abi.pointer_displacement {
@@ -473,6 +558,7 @@ impl<'a> Recovery<'a> {
                     Definition {
                         block: None,
                         affine: Affine::atom(p.width, p.id),
+                        inst: None,
                     },
                 );
             }
@@ -491,11 +577,12 @@ impl<'a> Recovery<'a> {
                         Definition {
                             block: Some(block),
                             affine,
+                            inst: None,
                         },
                     );
                 }
             }
-            for inst in &body.insts {
+            for (position, inst) in body.insts.iter().enumerate() {
                 for &r in &inst.results {
                     if r.width.bits() <= 64 {
                         let mut affine = values.inst(inst);
@@ -528,6 +615,7 @@ impl<'a> Recovery<'a> {
                             Definition {
                                 block: Some(block),
                                 affine,
+                                inst: Some((position, inst)),
                             },
                         );
                     }
@@ -552,6 +640,7 @@ impl<'a> Recovery<'a> {
             }
         }
         Self {
+            function: f,
             values,
             sign_extensions,
             narrow_bases,
@@ -576,8 +665,83 @@ impl<'a> Recovery<'a> {
         })
     }
 
+    fn invariant_limit(&self, header: usize, rhs: ValueId) -> bool {
+        let outside_loop = |id| {
+            self.values
+                .invariant(self.ranges, header, &Operand::Value(id))
+        };
+        outside_loop(rhs)
+            || self.carried_base(rhs).is_some_and(|r| r.header == header)
+            || self.values.0.get(&rhs).is_some_and(|def| {
+                // A header phi may already have been normalized to its
+                // dominating input instead of recognized as a zero-step IV.
+                def.block == Some(header)
+                    && def.inst.is_none()
+                    && def.affine.terms.iter().flatten().all(|t| outside_loop(t.id))
+            })
+    }
+
+    fn symbolic_bound(
+        &self,
+        block: BlockId,
+        inst: usize,
+        index: ValueId,
+        inferred_ordinal: bool,
+    ) -> Option<SymbolicBound> {
+        let mut bounds = self.ranges.upper_bounds(block, index).filter(|&(_, rhs)| {
+            self.values.0.get(&rhs).is_some_and(|def| {
+                def.block != Some(block.0 as usize)
+                    || def.inst.is_none_or(|(position, _)| position < inst)
+            })
+        });
+        let first = bounds.next()?;
+        let phi_block = self.values.0.get(&index)
+            .filter(|def| def.inst.is_none())
+            .and_then(|def| def.block);
+        let invariant = phi_block.and_then(|header| {
+            let mut limits = std::iter::once(first).chain(bounds)
+                .filter(|&(_, rhs)| self.invariant_limit(header, rhs));
+            let best = limits.next()?;
+            let header_param = |rhs| self.values.0.get(&rhs).is_some_and(|def| {
+                def.block == Some(header) && def.inst.is_none()
+            });
+            if header_param(best.1) {
+                return Some(best);
+            }
+            // Preserve the loop-carried operand used by the guard when it
+            // and its dominating input both have the same ordering evidence.
+            limits.take_while(|&(relation, _)| relation == best.0)
+                .find(|&(_, rhs)| header_param(rhs))
+                .or(Some(best))
+        });
+        // For a strength-reduced pointer we want evidence of a loop limit,
+        // not an incidental arithmetic ordering such as `i < i + 1`.
+        invariant.or((!inferred_ordinal).then_some(first))
+            .map(|(relation, rhs)| SymbolicBound { relation, rhs })
+    }
+
+    fn ordinal(&self, iv: &Recurrence, pointer: ValueId) -> Option<ValueId> {
+        // Every incoming edge initializes or advances both recurrences together.
+        // Prefer a sibling with a bound at the header; the choice must not vary
+        // with the access site, since the index also identifies the region.
+        let mut candidates = self.function.blocks[iv.header].params.iter().filter_map(|p| {
+            (p.id != pointer
+                && p.width == iv.width
+                && self.recurrences.get(&p.id).is_some_and(|sibling| sibling.nonwrapping_ordinal))
+                .then_some(p.id)
+        });
+        let first = candidates.next()?;
+        let header = BlockId(iv.header as u32);
+        std::iter::once(first)
+            .chain(candidates)
+            .find(|&id| {
+                self.ranges.upper_bounds(header, id)
+                    .any(|(_, rhs)| self.invariant_limit(iv.header, rhs))
+            })
+            .or(Some(first))
+    }
+
     fn access(&self, address: &Operand, block: BlockId, inst: usize) -> Option<IndexedObservation> {
-        let site = Site::Inst(block, inst);
         let affine = self.values.affine(address)?;
         if let [Some(TermValue { id, coeff: 1 }), None] = affine.terms
             && let Some(&word_affine) = self.sign_extensions.get(&id)
@@ -586,7 +750,7 @@ impl<'a> Recovery<'a> {
                 word: word_affine.width,
                 outer_offset: signed(affine.width, affine.constant),
             };
-            let mut access = self.decompose(word_affine, site, block, arithmetic)?;
+            let mut access = self.decompose(word_affine, block, inst, arithmetic)?;
             arithmetic.object_offset(access.access.offset)?;
             if let Operand::Value(id) = access.access.base
                 && let Some(&base) = self.narrow_bases.get(&id)
@@ -602,18 +766,19 @@ impl<'a> Recovery<'a> {
             }
             return Some(access);
         }
-        self.decompose(affine, site, block, AddressArithmetic::Native)
+        self.decompose(affine, block, inst, AddressArithmetic::Native)
     }
 
     fn decompose(
         &self,
         affine: Affine,
-        site: Site,
         block: BlockId,
+        inst: usize,
         arithmetic: AddressArithmetic,
     ) -> Option<IndexedObservation> {
         let width = affine.width;
-        let (base, offset, stride, index, projection_barrier) = match affine.terms {
+        let mut inferred_ordinal = false;
+        let (base, offset, stride, index, index_kind, projection_barrier) = match affine.terms {
             [Some(a), Some(b)] => {
                 let a_base = a.coeff == 1 && (b.coeff != 1 || self.unit_index(a.id, b.id));
                 let b_base = b.coeff == 1 && (a.coeff != 1 || self.unit_index(b.id, a.id));
@@ -630,55 +795,59 @@ impl<'a> Recovery<'a> {
                 } else {
                     (Operand::Value(base.id), affine.constant)
                 };
-                (base, offset, index.coeff, index.id, None)
+                (base, offset, index.coeff, index.id, IndexKind::Value, None)
             }
             [Some(term), None] => {
                 if term.coeff == 1 {
                     let iv = self.recurrences.get(&term.id).filter(|iv| iv.step != 0)?;
-                    return Some(IndexedObservation {
-                        access: IndexedAccess {
-                            site,
-                            base: iv.initial.base.clone(),
-                            offset: signed(width, affine.constant.wrapping_add(iv.initial.offset)),
-                            arithmetic,
-                            stride: signed(width, iv.step),
-                            index: term.id,
-                            index_kind: IndexKind::Iteration,
-                            count_bound: None,
-                            // The induction variable here is a pointer, not the iteration counter.
-                            symbolic_bound: None,
-                        },
-                        projection_barrier: None,
-                    });
+                    let (index, kind) = self.ordinal(iv, term.id)
+                        .map_or((term.id, IndexKind::Iteration), |id| (id, IndexKind::Value));
+                    inferred_ordinal = kind == IndexKind::Value;
+                    (
+                        iv.initial.base.clone(),
+                        affine.constant.wrapping_add(iv.initial.offset),
+                        iv.step,
+                        index,
+                        kind,
+                        None,
+                    )
+                } else {
+                    let base = affine.anchor?;
+                    (
+                        Operand::Imm(Bits::from_u64(width, base)),
+                        affine.constant.wrapping_sub(base),
+                        term.coeff,
+                        term.id,
+                        IndexKind::Value,
+                        affine.projection_barrier,
+                    )
                 }
-                let base = affine.anchor?;
-                (
-                    Operand::Imm(Bits::from_u64(width, base)),
-                    affine.constant.wrapping_sub(base),
-                    term.coeff,
-                    term.id,
-                    affine.projection_barrier,
-                )
             }
             [None, Some(_)] | [None, None] => return None,
         };
-        let count_bound = self
-            .ranges
-            .operand(block, &Operand::Value(index))
-            .and_then(|v| v.unsigned())
-            .filter(|&bound| bound != (0, mask(width)));
+        let (count_bound, symbolic_bound) = if index_kind == IndexKind::Value {
+            let numeric = self
+                .ranges
+                .operand(block, &Operand::Value(index))
+                .and_then(|v| v.unsigned())
+                .filter(|&bound| bound != (0, mask(width)));
+            let symbolic = self.symbolic_bound(block, inst, index, inferred_ordinal);
+            (numeric, symbolic)
+        } else {
+            // The SSA witness here is a pointer, not the ordinal.
+            (None, None)
+        };
         Some(IndexedObservation {
             access: IndexedAccess {
-                site,
+                site: Site::Inst(block, inst),
                 base,
                 offset: signed(width, offset),
                 arithmetic,
                 stride: signed(width, stride),
                 index,
-                index_kind: IndexKind::Value,
+                index_kind,
                 count_bound,
-                symbolic_bound: self.ranges.upper_bounds(block, index).next()
-                    .map(|(relation, rhs)| SymbolicBound { relation, rhs }),
+                symbolic_bound,
             },
             projection_barrier,
         })

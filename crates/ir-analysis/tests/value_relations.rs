@@ -277,15 +277,21 @@ impl MachineEnv for NoEvents {
 
 fn concrete_relation(a: &Bits, b: &Bits, rel: Relation) -> bool {
     assert_eq!(a.width(), b.width());
-    let shift = 64 - a.width().bits();
-    let (a, b) = (a.low_u64(), b.low_u64());
-    let sa = ((a << shift) as i64) >> shift;
-    let sb = ((b << shift) as i64) >> shift;
+    let msb = a.width().bits() - 1;
+    let (unsigned, a_negative, b_negative) = match (a.as_biguint(), b.as_biguint()) {
+        (Some(a), Some(b)) => (a.cmp(b), a.bit(msb.into()), b.bit(msb.into())),
+        (None, None) => {
+            let (a, b) = (a.low_u64(), b.low_u64());
+            (a.cmp(&b), a >> msb != 0, b >> msb != 0)
+        }
+        _ => unreachable!("equal widths have equal representation"),
+    };
+    let signed = b_negative.cmp(&a_negative).then(unsigned);
     match rel {
-        Ult => a < b,
-        Ule => a <= b,
-        Slt => sa < sb,
-        Sle => sa <= sb,
+        Ult => unsigned.is_lt(),
+        Ule => unsigned.is_le(),
+        Slt => signed.is_lt(),
+        Sle => signed.is_le(),
         Eq => a == b,
         Ne => a != b,
     }
@@ -419,4 +425,142 @@ fn self_edge_swap_never_preserves_a_relation_between_stale_parameters() -> Resul
         (0..8).map(move |b| vec![Bits::from_u64(Width::B3, a), Bits::from_u64(Width::B3, b)])
     });
     check_concrete(&f, inputs, 16)
+}
+
+#[test]
+fn phi_literals_use_guarded_live_ins_and_parallel_arguments() -> Result<(), String> {
+    for (guard, literal, forward, reverse) in [
+        ("ult 1:bv3, %x", 1, &[Ult, Ule][..], &[][..]),
+        ("ule 1:bv3, %x", 1, &[Ule], &[]),
+        ("ult %x, 6:bv3", 6, &[], &[Ult, Ule]),
+        ("ule %x, 6:bv3", 6, &[], &[Ule]),
+        ("slt 6:bv3, %x", 6, &[Slt, Sle], &[]),
+        ("sle 6:bv3, %x", 6, &[Sle], &[]),
+        ("slt %x, 5:bv3", 5, &[], &[Slt, Sle]),
+        ("sle %x, 5:bv3", 5, &[], &[Sle]),
+        ("ule %x, 1:bv3", 7, &[Slt, Sle], &[Ult, Ule]),
+    ] {
+        for parallel in [false, true] {
+            let args = format!("{literal}:bv3, 5:bv4, 1:bv128, 0x10000000000000001:bv128");
+            let (target, pass, params) = if parallel {
+                ("pass".into(), format!("pass:\n jump bound({args}, %x)"), ", %copy: bv3")
+            } else {
+                (format!("bound({args})"), String::new(), "")
+            };
+            let f = parse(&format!(
+                "fn @immediate(%x: bv3) -> () {{
+                entry:
+                    %check: bv1 = {guard}
+                    br_if %check, {target}, reject
+                {pass}
+                bound(%k: bv3, %wrong_width: bv4, %wide: bv128, %other_wide: bv128{params}):
+                    ret
+                reject:
+                    ret
+                }}"
+            ))?;
+            let index = 1 + usize::from(parallel);
+            let block = BlockId(index as u32);
+            let params = &f.blocks[index].params;
+            let k = params[0].id;
+            let x = if parallel { params[4].id } else { f.params[0].id };
+            let analysis = analyze(&f)?;
+            let signed = guard.starts_with('s');
+            let relations = |a, b| {
+                [Ult, Ule, Slt, Sle]
+                    .into_iter()
+                    .filter(|&rel| (literal == 7 || signed == matches!(rel, Slt | Sle)) && analysis.relation(block, a, b, rel))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(relations(k, x), forward, "{guard}");
+            assert_eq!(relations(x, k), reverse, "{guard}");
+            assert!(analysis.relations(block).all(|(a, b, _)| {
+                !params[1..4].iter().any(|p| p.id == a || p.id == b)
+            }));
+            check_concrete(
+                &f,
+                (0..8).map(|x| vec![Bits::from_u64(Width::B3, x)]),
+                16,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrapping_self_edge_compares_a_literal_to_the_old_parameter() -> Result<(), String> {
+    let f = parse(
+        "fn @wrap_parallel() -> () {
+        entry:
+            jump header(7:bv3, 0:bv3)
+        header(%a: bv3, %b: bv3):
+            %inc: bv3 = add %a, 1:bv3
+            %wrapped: bv1 = ult %inc, %a
+            br_if %wrapped, header(0:bv3, %a), done
+        done:
+            ret
+        }",
+    )?;
+    let analysis = analyze(&f)?;
+    let a = f.blocks[1].params[0].id;
+    let b = f.blocks[1].params[1].id;
+    // Arrivals are (7, 0) and (0, 7). Reading the newly bound %a
+    // when binding %b would instead publish the false relation b <= a.
+    assert!(!analysis.relation(BlockId(1), b, a, Ule));
+    assert!(!analysis.relation(BlockId(1), a, b, Ule));
+    check_concrete(&f, [vec![]], 16)
+}
+
+#[test]
+fn scalar_widening_keeps_an_inductive_bound_in_dominated_blocks() -> Result<(), String> {
+    let f = parse(
+        "fn @scan(%limit: bv8) -> () {
+        entry:
+            %empty: bv1 = ule %limit, 0:bv8
+            br_if %empty, done, header(0:bv8, %limit)
+        header(%i: bv8, %n: bv8):
+            jump first
+        first:
+            jump second
+        second:
+            %next: bv8 = add %i, 1:bv8
+            %more: bv1 = ult %next, %n
+            br_if %more, header(%next, %n), done
+        done:
+            ret
+        }",
+    )?;
+    let facts = analyze(&f)?;
+    let i = f.blocks[1].params[0].id;
+    let n = f.blocks[1].params[1].id;
+    for block in [1, 2, 3] {
+        assert!(facts.relation(BlockId(block), i, n, Ult), "block {block}");
+    }
+    // Include a bound large enough to trigger widening and the unsigned
+    // maximum, where an erroneously wrapping index would not terminate.
+    check_concrete(
+        &f,
+        [0, 1, 9, 255].map(|n| vec![Bits::from_u64(Width::B8, n)]),
+        1600,
+    )
+}
+
+#[test]
+fn guarded_branch_bit_can_order_an_immediate_phi() -> Result<(), String> {
+    let f = parse(
+        "fn @branch_bit(%set: bv1) -> () {
+        entry:
+            br_if %set, yes(0:bv1), no
+        yes(%zero: bv1):
+            ret
+        no:
+            ret
+        }",
+    )?;
+    let set = f.params[0].id;
+    let zero = f.blocks[1].params[0].id;
+    let facts = analyze(&f)?;
+    assert!(facts.relation(BlockId(1), zero, set, Ult));
+    assert!(facts.relation(BlockId(1), set, zero, Slt));
+    check_concrete(&f, [0, 1].map(|b| vec![Bits::from_u64(Width::B1, b)]), 8)
 }

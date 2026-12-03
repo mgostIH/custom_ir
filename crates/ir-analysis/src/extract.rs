@@ -1,5 +1,5 @@
 use crate::{
-    CallInfo, Signature,
+    CallInfo, ImmutableLiteral, Signature,
     frame::Frame,
     model::{
         Direction::{Produces, Requires},
@@ -32,6 +32,7 @@ pub(crate) struct Local {
 pub(crate) struct ExtractContext<'a> {
     pub indexed: Vec<IndexedObservation>,
     pub ranges: &'a ValueAnalysis,
+    pub immutable_literals: &'a BTreeMap<Site, ImmutableLiteral>,
 }
 
 type Regs = BTreeSet<RegId>;
@@ -78,6 +79,7 @@ fn liveness(
     outputs: &Regs,
     known: &BTreeMap<Address, Interface>,
     abi: &Abi<'_>,
+    frame: &Frame,
 ) -> Vec<Regs> {
     let mut before = vec![Regs::new(); f.blocks.len()];
     loop {
@@ -92,7 +94,8 @@ fn liveness(
                 live.extend(call_regs(&b.term, known, abi).inputs);
             }
             if ordinary_exit(&b.term) {
-                live.extend(outputs);
+                let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
+                live.extend(outputs.iter().copied().filter(|r| Some(*r) != scratch));
             }
             for i in b.insts.iter().rev() {
                 if let Op::ReadReg(r, _) = i.op {
@@ -117,7 +120,7 @@ fn liveness(
 /// May-definitions of ABI result registers, restricted to paths reaching a normal exit.
 /// A callee can produce a new return or clobber a caller-saved value; neither a dead-end
 /// trap branch nor a pre-call value killed on every path contributes a return register.
-fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>) -> Regs {
+fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>, frame: &Frame) -> Regs {
     let mut before = vec![None; f.blocks.len()];
     before[0] = Some(Regs::new());
     let mut work = VecDeque::from([0]);
@@ -141,7 +144,8 @@ fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>) -
             state.extend(call_regs(&b.term, known, abi).outputs);
         }
         if ordinary_exit(&b.term) {
-            results.extend(&state);
+            let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
+            results.extend(state.iter().copied().filter(|r| Some(*r) != scratch));
         }
         for e in b.term.edges() {
             let idx = e.block.0 as usize;
@@ -163,6 +167,7 @@ fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>) -
 }
 pub(crate) fn interfaces(
     fs: &BTreeMap<Address, Function>,
+    frames: &BTreeMap<Address, Frame>,
     abi: &Abi<'_>,
     components: impl IntoIterator<Item = impl IntoIterator<Item = Address>>,
 ) -> BTreeMap<Address, Interface> {
@@ -173,8 +178,8 @@ pub(crate) fn interfaces(
             let mut changed = false;
             for &a in &members {
                 let f = &fs[&a];
-                let outputs = returned(f, abi, &known);
-                let live = liveness(f, &outputs, &known, abi);
+                let outputs = returned(f, abi, &known, &frames[&a]);
+                let live = liveness(f, &outputs, &known, abi, &frames[&a]);
                 let inputs = abi
                     .args
                     .iter()
@@ -675,7 +680,7 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    ExtractContext { indexed, ranges }: ExtractContext<'_>,
+    ExtractContext { indexed, ranges, immutable_literals }: ExtractContext<'_>,
     provenance: Option<&Provenance>,
 ) -> Local {
     let mut x = Extract {
@@ -722,7 +727,7 @@ pub(crate) fn extract(
         .entry(abi.stack_pointer)
         .or_insert(abi.pointer_width);
     let interface = &known[&key];
-    let live = liveness(f, &interface.outputs, known, abi);
+    let live = liveness(f, &interface.outputs, known, abi, frame);
     let entries: Vec<BTreeMap<_, _>> = live
         .iter()
         .map(|rs| rs.iter().map(|&r| (r, x.register(r))).collect())
@@ -773,7 +778,7 @@ pub(crate) fn extract(
                     x.require(val, Tag::Pointer, Weak, &origins);
                 }
                 regs.insert(r, val);
-            } else {
+            } else if !immutable_literals.contains_key(&site) {
                 x.ordinary(i, site);
                 if opaque(&i.op) {
                     regs.clear();
@@ -829,8 +834,9 @@ pub(crate) fn extract(
             Term::IndirectJump { .. } | Term::Jump(_) | Term::TrapExit(_) => {}
         }
         if ordinary_exit(&bb.term) {
+            let scratch = frame.machine_returns.get(&block).and_then(|ret| ret.scratch);
             for (&r, &v) in &signature.outputs {
-                if let Some(&src) = regs.get(&r) {
+                if Some(r) != scratch && let Some(&src) = regs.get(&r) {
                     x.g.flow(src, v);
                 }
             }

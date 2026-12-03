@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 use arch_mips::{MIPS_FR1, O32};
 use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};
 use ir_analysis::{
-    AccessKind, Analysis, Field, Tag, analyze_with_provenance,
+    AccessKind, Analysis, Field, Tag, analyze_with_readonly,
     discover::{DiagnosticKind, Discovery, Limits, discover},
     dossier::ImageMapping,
     effects::{MemoryRegion, RegionBase, Stride, summarize},
-    frame::{SlotKind, SlotLifetime},
+    frame::{FrameContract, SlotKind, SlotLifetime},
     globals::{StrideKey, aggregate},
     layout::Layout,
     slice::{MemoryPolicy, Seed, SliceGraph},
@@ -65,8 +65,11 @@ fn inspect(
 
 fn analyzed_fixture() -> Result<(Discovery, Analysis), String> {
     let bytes = image();
-    let (result, _) = inspect(&bytes, &[(CODE, &bytes)])?;
-    let analysis = analyze_with_provenance(&result.functions, &O32, &result.provenance)?;
+    let readonly = [(CODE, bytes.as_slice())];
+    let (result, _) = inspect(&bytes, &readonly)?;
+    let analysis = analyze_with_readonly(
+        &result.functions, &O32, 100_000, &result.provenance, FrameContract::default(), &readonly,
+    )?;
     Ok((result, analysis))
 }
 
@@ -191,7 +194,7 @@ fn readonly_bytes_bound_discovered_switch_cases() -> Result<(), String> {
         assert!(
             full.diagnostics.iter().any(|d| {
                 (d.function, d.source, &d.kind)
-                    == (function, source, &DiagnosticKind::ResidualIndirect)
+                    == (function, source, &DiagnosticKind::MachineReturn)
             }),
             "{:?}",
             full.diagnostics
@@ -328,6 +331,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
         align: 4,
     };
     let table = mem_site(&result, ENTRY, at(0x68), Op::ReadMem(word));
+    assert!(!a.immutable_literals.contains_key(&(ENTRY, table)), "indexed ROM table is not one literal");
     let array = mem_site(&result, ENTRY, at(0x3c), Op::ReadMem(word));
     let output = mem_site(&result, ENTRY, at(0x90), Op::WriteMem(word));
     let layout = Layout::build(&a)?;
@@ -378,7 +382,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
     assert_eq!(e.direct_callees, BTreeSet::from([HELPER]));
     assert_eq!(e.transitive_callees, BTreeSet::from([HELPER]));
     assert!(!e.unknown_call);
-    assert!(e.unresolved_indirect); // Both functions return through machine $ra.
+    assert!(!e.unresolved_indirect); // Both functions return through machine $ra.
     let arg = |offset, width, stride| MemoryRegion {
         base: RegionBase::Register(A0),
         offset,
@@ -474,7 +478,9 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
     let hash = dossier::sha1_hex(arch_common::image_sha1(&bytes));
     let emit = || {
         let (discovery, _) = inspect(&bytes, &ro)?;
-        let analysis = analyze_with_provenance(&discovery.functions, &O32, &discovery.provenance)?;
+        let analysis = analyze_with_readonly(
+            &discovery.functions, &O32, 100_000, &discovery.provenance, FrameContract::default(), &ro,
+        )?;
         let mut output = Vec::new();
         dossier::write(
             &mut output,
@@ -556,7 +562,7 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
     }
     for ret in [at(0x9c), at(0x110)] {
         assert!(kind("diagnostic").any(|r| {
-            r["source"] == pc(ret) && r["code"] == "residual_indirect" && r["certainty"] == "unknown"
+            r["source"] == pc(ret) && r["code"] == "machine_return" && r["certainty"] == "proved_under_abi"
         }));
     }
 

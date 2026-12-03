@@ -10,7 +10,7 @@ use arch_common::{Abi, Lifted};
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}};
 use ir_passes::{ReadOnlyImage, cfg};
 
-use crate::{value, view::{self, Linked, Location}};
+use crate::{frame, value, view::{self, Linked, Location}};
 use dispatch::{Dispatch, GUARD_BLOCKS, ValueIds};
 use targets::Definitions;
 
@@ -88,6 +88,8 @@ pub enum DiagnosticKind {
     ReadOnlyBytesUnavailable,
     ValueAnalysisFailed(String),
     ResolverFailed(String),
+    /// Proven transfer to the entry return address under the selected ABI.
+    MachineReturn,
     ResidualIndirect,
     ObservedGuard,
     ObservedExternalEntry,
@@ -113,12 +115,15 @@ pub enum ObservedTargetKind {
 
 /// Observed machine transfers, keyed by complete source and target addresses.
 #[derive(Default)]
-pub struct ObservedTargets(BTreeMap<Address, BTreeMap<Address, ObservedTargetKind>>);
+pub struct ObservedTargets {
+    targets: BTreeMap<Address, BTreeMap<Address, ObservedTargetKind>>,
+    witnesses: BTreeMap<Address, BTreeSet<Address>>,
+}
 
 impl ObservedTargets {
     /// An independent entry witness takes precedence over local guard permission.
     pub fn insert(&mut self, source: Address, target: Address, kind: ObservedTargetKind) {
-        let targets = self.0.entry(source).or_default();
+        let targets = self.targets.entry(source).or_default();
         match kind {
             ObservedTargetKind::SameFunction => { targets.entry(target).or_insert(kind); }
             ObservedTargetKind::ExternalEntry => { targets.insert(target, kind); }
@@ -126,11 +131,21 @@ impl ObservedTargets {
     }
 
     pub fn targets(&self, source: Address) -> impl Iterator<Item = (Address, ObservedTargetKind)> + '_ {
-        self.0.get(&source).into_iter().flatten().map(|(&target, &kind)| (target, kind))
+        self.targets.get(&source).into_iter().flatten().map(|(&target, &kind)| (target, kind))
+    }
+
+    /// Keep a sample for a proved return without permitting any form of exploration.
+    pub fn insert_witness(&mut self, source: Address, target: Address) {
+        self.witnesses.entry(source).or_default().insert(target);
+    }
+
+    fn return_witnesses(&self, source: Address) -> impl Iterator<Item = Address> + '_ {
+        self.targets(source).map(|(target, _)| target)
+            .chain(self.witnesses.get(&source).into_iter().flatten().copied())
     }
 
     fn is_external(&self, source: Address, target: Address) -> bool {
-        self.0.get(&source).and_then(|targets| targets.get(&target))
+        self.targets.get(&source).and_then(|targets| targets.get(&target))
             == Some(&ObservedTargetKind::ExternalEntry)
     }
 }
@@ -146,6 +161,14 @@ pub enum EdgeEvidence {
     SatExhaustive,
     ExternallyResolved { exhaustive: bool },
     Dynamic(ObservedTargetKind),
+    /// One observed machine return; it does not admit a guard or a function entry.
+    ObservedReturn,
+}
+
+impl EdgeEvidence {
+    pub fn is_observed(self) -> bool {
+        matches!(self, Self::Dynamic(_) | Self::ObservedReturn)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -213,6 +236,7 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
 /// responsible for any mode or executable-range restrictions. Supply only genuinely
 /// immutable data ranges, under the contract of [`ir_passes::fold_readonly_memory`].
 /// Machine returns, traps and unresolved transfers never imply a next window.
+/// Return diagnostics use [`frame::FrameContract::AbiPrivateLocals`] and do not rewrite the IR.
 pub fn discover(
     entries: &[Address],
     abi: &Abi<'_>,
@@ -227,6 +251,7 @@ pub fn discover(
 /// Discover under the same decoder and resource bounds as [`discover`], allowing
 /// witnessed indirect destinations to be guarded or explored as independent roots.
 /// A witness never serves as a proof that a residual transfer is unreachable.
+/// Witnesses for proved returns remain evidence without admitting an edge into the CFG.
 pub fn discover_with_observed(
     entries: &[Address],
     abi: &Abi<'_>,
@@ -356,7 +381,8 @@ impl Local {
             EdgeEvidence::ExternallyResolved { .. } => (
                 EdgeEvidence::ExternallyResolved { exhaustive: false }, EdgeEvidence::ExternallyResolved { exhaustive: true },
             ),
-            EdgeEvidence::Direct | EdgeEvidence::SatExhaustive | EdgeEvidence::Dynamic(_) => {
+            EdgeEvidence::Direct | EdgeEvidence::SatExhaustive | EdgeEvidence::Dynamic(_)
+            | EdgeEvidence::ObservedReturn => {
                 kinds.insert(evidence);
                 return;
             }
@@ -442,6 +468,7 @@ impl Local {
             let mut round = Round::default();
             let mut analysis = None;
             let mut definitions = None;
+            let mut returns = None;
             for (index, block) in linked.function.blocks.iter().enumerate() {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
@@ -462,6 +489,15 @@ impl Local {
                 };
                 if let Some((target, kind)) = self.blocked_static.get(&site) {
                     round.issues.push((source, Some(*target), kind.clone()));
+                    continue;
+                }
+                if input.abi.return_address != arch_common::ReturnAddress::None
+                    && returns.get_or_insert_with(|| frame::recover_verified(
+                        &linked.function, &input.abi, frame::FrameContract::default(), Some(self.entry.context),
+                    ).ok()).as_ref().is_some_and(|frame| frame.machine_returns.contains_key(&id))
+                {
+                    round.issues.push((source, None, DiagnosticKind::MachineReturn));
+                    round.returns.push((site, source));
                     continue;
                 }
                 let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
@@ -536,6 +572,11 @@ impl Local {
                 }
             }
             if round.grew { continue; }
+            for (site, source) in round.returns {
+                for target in input.observed.return_witnesses(source) {
+                    self.record(site, source, target, EdgeEvidence::ObservedReturn);
+                }
+            }
             for (source, target, kind) in round.issues { self.report(source, target, kind); }
             if round.close.is_empty() { return Ok(linked); }
             for (window, guard) in round.close {
@@ -639,5 +680,6 @@ struct Exit {
 struct Round {
     grew: bool,
     close: Vec<Location>,
+    returns: Vec<(Location, Address)>,
     issues: Vec<(Address, Option<Address>, DiagnosticKind)>,
 }

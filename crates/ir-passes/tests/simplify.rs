@@ -1,6 +1,11 @@
-use ir_core::{ast::*, text::parse, verify::verify};
+use ir_core::{
+    ast::*,
+    provenance::{Address, Bundle, Provenance, Site, SourceInst},
+    text::parse,
+    verify::verify,
+};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::simplify::simplify;
+use ir_passes::{ReadOnlyImage, canonicalize_with_sources, simplify::simplify};
 
 fn bits(w: Width, n: u64) -> Bits {
     Bits::from_u64(w, n)
@@ -144,6 +149,191 @@ fn parallel_edges_and_the_call_continuation_drop_only_dead_arguments() -> Result
         assert_eq!(second, Exit::Return(vec![args[1].clone()]));
         assert_eq!(second, b.run(&mut Ram::default(), 30)?);
     }
+    Ok(())
+}
+
+#[test]
+fn forwarding_composes_parallel_edges_and_call_resume_with_exact_sources() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @forward(%call: bv1, %split: bv1, %take: bv1, %a: bv8, %b: bv8)
+             -> (bv8, bv8, bv8, bv8) {
+         entry:
+            br_if %call, invoke, route
+         tail(%out: bv8, %tag: bv8, %value: bv8, %ambient: bv8):
+            %dead: bv8 = add %out, %tag
+            write_mem[bv8, le, align=1] 0:bv32, %out
+            device_write[7, bv8] %tag
+            ret %out, %tag, %value, %ambient
+         relay1(%p: bv8, %q: bv8):
+            jump relay2(%q, %p)
+         choose:
+            br_if %take, relay1(%a, %b), relay1(%b, %a)
+         relay2(%r: bv8, %s: bv8):
+            jump tail(%s, %r, 9:bv8, %a)
+         invoke:
+            barrier[3]
+            call 1:bv32, 0x8000000:bv32, relay2(%b, %a)
+         route:
+            br_if %split, choose, tail(%a, %a, 6:bv8, %b)
+        }",
+    )?;
+    let [_, tail, choose, invoke, _] = after.blocks.as_slice() else {
+        panic!("expected both empty jumps to be forwarded");
+    };
+    assert_eq!(tail.params.len(), 4);
+    let Term::BranchIf { yes, no, .. } = &choose.term else {
+        panic!("lost parallel branch");
+    };
+    let Term::Call { continuation, .. } = &invoke.term else {
+        panic!("lost call");
+    };
+    let a = Operand::Value(after.params[3].id);
+    let b = Operand::Value(after.params[4].id);
+    for (edge, args) in [
+        (yes, [a.clone(), b.clone(), imm(Width::B8, 9), a.clone()]),
+        (no, [b.clone(), a.clone(), imm(Width::B8, 9), a.clone()]),
+        (continuation, [a.clone(), b, imm(Width::B8, 9), a]),
+    ] {
+        assert_eq!(edge.block, BlockId(1));
+        assert_eq!(edge.args, args);
+    }
+
+    let mut source = Provenance::new();
+    let mut pc = 0;
+    for (b, block) in before.blocks.iter().enumerate() {
+        let b = BlockId(b as u32);
+        for site in (0..block.insts.len())
+            .map(|i| Site::Inst(b, i))
+            .chain([Site::Term(b)])
+        {
+            let bundle: Bundle = vec![SourceInst {
+                address: Address {
+                    context: ContextId(1),
+                    pc,
+                },
+                bytes: Box::new([pc as u8; 2]),
+            }]
+            .into();
+            source.insert(site, bundle);
+            pc += 2;
+        }
+    }
+    let mut tracked = before.clone();
+    let origins = canonicalize_with_sources(&mut tracked, &source, &ReadOnlyImage::new(&[])?)?;
+    assert_eq!(tracked, after);
+    assert_eq!(origins.terminators, [0, 1, 3, 5, 6].map(BlockId));
+    let mut expected = Provenance::new();
+    for (b, &origin) in origins.terminators.iter().enumerate() {
+        expected.insert(
+            Site::Term(BlockId(b as u32)),
+            source[&Site::Term(origin)].clone(),
+        );
+    }
+    for (b, i, origin_b, origin_i) in [(1, 0, 1, 1), (1, 1, 1, 2), (3, 0, 5, 0)] {
+        expected.insert(
+            Site::Inst(BlockId(b), i),
+            source[&Site::Inst(BlockId(origin_b), origin_i)].clone(),
+        );
+    }
+    assert_eq!(origins.provenance, expected);
+
+    let original = Executable::new(&before)?;
+    let forwarded = Executable::new(&after)?;
+    for (call, split, take) in [(0, 0, 0), (0, 1, 0), (0, 1, 1), (1, 0, 0)] {
+        let args = [
+            bits(Width::B1, call),
+            bits(Width::B1, split),
+            bits(Width::B1, take),
+            bits(Width::B8, 12),
+            bits(Width::B8, 34),
+        ];
+        let host = || Host {
+            ram: Ram {
+                bytes: vec![0],
+                ..Ram::default()
+            },
+            ..Host::default()
+        };
+        let (mut original_host, mut forwarded_host) = (host(), host());
+        let mut a = original.start(&args)?;
+        let mut b = forwarded.start(&args)?;
+        if call == 1 {
+            let expected = a.run(&mut original_host, 30)?;
+            assert!(matches!(expected, Exit::Call(_)));
+            assert_eq!(b.run(&mut forwarded_host, 30)?, expected);
+            assert_eq!(forwarded_host.trace, original_host.trace);
+        }
+        assert_eq!(
+            b.run(&mut forwarded_host, 30)?,
+            a.run(&mut original_host, 30)?,
+        );
+        assert_eq!(forwarded_host.trace, original_host.trace);
+        assert_eq!(forwarded_host.ram.bytes, original_host.ram.bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn forwarding_retains_parameters_that_escape_and_avoids_new_self_edges() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @escaping(%take: bv1, %a: bv8, %b: bv8) -> bv8 {
+         entry:
+            br_if %take, relay(%a), relay(%b)
+         relay(%p: bv8):
+            jump header(1:bv1)
+         header(%again: bv1):
+            br_if %again, back, done
+         back:
+            jump header(0:bv1)
+         done:
+            ret %p
+        }",
+    )?;
+    assert_eq!(before, after);
+    pure_parity(
+        &before,
+        &after,
+        [0, 1].map(|take| [bits(Width::B1, take), bits(Width::B8, 41), bits(Width::B8, 52)]),
+    )
+}
+
+#[test]
+fn forwarding_does_not_remove_an_empty_loop_header() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @header(%repeat: bv1) -> bv1 {
+         entry:
+            jump header(1:bv1)
+         header(%flag: bv1):
+            jump body(%flag)
+         body(%more: bv1):
+            br_if %more, update, done
+         update:
+            br_if %repeat, header(0:bv1), body(0:bv1)
+         done:
+            ret %repeat
+        }",
+    )?;
+    assert_eq!(before, after);
+    pure_parity(&before, &after, [0, 1].map(|repeat| [bits(Width::B1, repeat)]))
+}
+
+#[test]
+fn forwarding_does_not_duplicate_a_join_tuple() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @join(%side: bv1, %finish: bv1, %arg: bv8) -> bv8 {
+         entry:
+            br_if %side, left, right
+         left:
+            br_if %finish, tail(0:bv8), relay
+         right:
+            br_if %finish, tail(1:bv8), relay
+         relay:
+            jump tail(%arg)
+         tail(%out: bv8):
+            ret %out
+        }",
+    )?;
+    assert_eq!(before, after);
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 //! Recover stack accesses as side-table metadata over verified IR.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use arch_common::{Abi, PointerDisplacement};
 use ir_core::{
@@ -9,7 +9,9 @@ use ir_core::{
     verify::verify,
 };
 
+mod returns;
 mod webs;
+pub use returns::MachineReturn;
 pub use webs::ScopedSlot;
 
 /// Memory and call assumptions used to recover stack def-use webs.
@@ -37,6 +39,12 @@ pub struct Frame {
     pub slots: BTreeMap<(i64, Width), Slot>,
     /// Def-use webs for slots that can be tracked without ambiguous aliases.
     pub scoped: Vec<ScopedSlot>,
+    /// Proofs for indirect terminators, without rewriting the executable IR.
+    pub machine_returns: BTreeMap<BlockId, MachineReturn>,
+    /// Touched callee-saved registers proved to carry their entry value at all normal exits.
+    pub preserved_registers: BTreeSet<RegId>,
+    pub(crate) save_reads: BTreeSet<Site>,
+    pub(crate) restore_writes: BTreeSet<Site>,
     pub(crate) contract: FrameContract,
     entry_stack: Option<EntryStack>,
     /// Unclassified ordinary stores proved disjoint from all non-escaping slots.
@@ -502,7 +510,14 @@ fn result(inst: &Inst, values: &Values, regs: &Registers, abi: &Abi<'_>) -> Fact
         match arg(0) {
             Fact::Const(0) => arg(2),
             Fact::Const(_) => arg(1),
-            Fact::Unknown | Fact::Stack(_) | Fact::StackUnknown => arg(1).join(arg(2)),
+            cond @ (Fact::Unknown | Fact::Stack(_) | Fact::StackUnknown) => {
+                let (yes, no) = (arg(1), arg(2));
+                if cond.stack_derived() && (yes != no || yes.exact().is_none()) {
+                    Fact::StackUnknown
+                } else {
+                    yes.join(no)
+                }
+            }
         }
     } else if inst.op.is_pure() {
         exact_result(inst, values, abi).unwrap_or_else(|| stack_taint(inst, values))
@@ -639,13 +654,14 @@ pub fn recover_with_contract(
     contract: FrameContract,
 ) -> Result<Frame, String> {
     verify(f)?;
-    recover_verified(f, abi, contract)
+    recover_verified(f, abi, contract, None)
 }
 
 pub(crate) fn recover_verified(
     f: &Function,
     abi: &Abi<'_>,
     contract: FrameContract,
+    context: Option<ContextId>,
 ) -> Result<Frame, String> {
     if abi.pointer_width.bits() > 64 {
         return Err("stack pointer width exceeds 64 bits".into());
@@ -786,6 +802,7 @@ pub(crate) fn recover_verified(
             .iter()
             .any(|reg| regs.get(reg).is_some_and(|fact| fact.stack_derived()))
     };
+    let mut stack_at_exit = vec![None; f.blocks.len()];
     for (block, (body, input)) in f.blocks.iter().zip(&inputs).enumerate() {
         let Some(input) = input else { continue };
         regs.clear();
@@ -824,13 +841,8 @@ pub(crate) fn recover_verified(
                 | Op::LaneMap { .. }
                 | Op::ByteSelect
                 | Op::Fp(_) => {
-                    exposure.all |= inst
-                        .results
-                        .first()
-                        .is_some_and(|b| values[&b.id].fact == Fact::StackUnknown)
-                        || inst.op == Op::Select
-                            && abi.pointer_width == Width::B1
-                            && publishes(&inst.args[0]);
+                    // Computing with a stack address is not an alias by itself.
+                    // Its taint follows the result to an address or publication sink.
                     continue;
                 }
                 Op::ReadReg(..) | Op::ReadInput(..) => continue,
@@ -877,6 +889,9 @@ pub(crate) fn recover_verified(
             };
             sites.push(site);
         }
+        if let Some(Fact::Stack(address)) = regs.get(&abi.stack_pointer) {
+            stack_at_exit[block] = address.displacement(abi, contract);
+        }
         match &body.term {
             Term::Call {
                 context, target, ..
@@ -894,8 +909,15 @@ pub(crate) fn recover_verified(
                     || publishes(target)
                     || registers_publish(&regs, abi.results);
             }
-            Term::BranchIf { cond, .. } => {
-                exposure.all |= abi.pointer_width == Width::B1 && publishes(cond);
+            Term::BranchIf { cond, yes, no } => {
+                let terminal_trap = |edge: &Edge| {
+                    let target = &f.blocks[edge.block.0 as usize];
+                    matches!(target.term, Term::TrapExit(_))
+                        && target.insts.iter().all(|i| i.op.is_pure() || matches!(i.op, Op::Trap(_)))
+                };
+                // A guard for a terminal fault does not publish an address along
+                // the continuing path. Other stack-dependent control may conceal it.
+                exposure.all |= publishes(cond) && !terminal_trap(yes) && !terminal_trap(no);
             }
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
@@ -914,5 +936,6 @@ pub(crate) fn recover_verified(
         mark_overlaps(&mut frame.slots, width);
     }
     frame.scoped = webs::split(f, &frame.slots)?;
+    returns::classify(f, abi, context, &stack_at_exit, &mut frame);
     Ok(frame)
 }

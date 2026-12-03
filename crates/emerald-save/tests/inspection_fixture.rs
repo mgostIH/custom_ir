@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, Lifted};
 use ir_analysis::{
-    AccessKind, Analysis, Tag, analyze_with_provenance,
+    AccessKind, Analysis, Tag, analyze_with_readonly,
     discover::{DiagnosticKind, Discovery, Limits, discover},
-    frame::{SlotKind, SlotLifetime},
+    frame::{FrameContract, SlotKind, SlotLifetime},
     globals::aggregate,
 };
 use ir_core::{
@@ -110,7 +110,26 @@ fn inspect(
         result.diagnostics
     );
 
-    let analysis = analyze_with_provenance(&result.functions, abi, &result.provenance)?;
+    let analysis = analyze_with_readonly(
+        &result.functions, abi, 100_000, &result.provenance, FrameContract::default(), readonly,
+    )?;
+    for function in [scan, read] {
+        assert!(result.diagnostics.iter().any(|d| d.function == function
+            && d.kind == DiagnosticKind::MachineReturn), "{label}: {:?}", result.diagnostics);
+        assert!(!analysis.frames[&function].machine_returns.is_empty());
+    }
+    if label == "thumb" {
+        // The compiled scanner pops the saved LR into r1, an AAPCS result register.
+        let frame = &analysis.frames[&scan];
+        assert!(frame.machine_returns.values().any(|r| r.scratch == Some(abi.results[1])));
+        assert!(!analysis.signatures[&scan].outputs.contains_key(&abi.results[1]));
+    }
+    if abi.pointer_width == Width::B32 {
+        assert!(!analysis.immutable_literals.is_empty(), "{label}: expected literal pools");
+    }
+    assert!(analysis.immutable_literals.values().all(|literal| {
+        literal.address < shared.pc || literal.address >= shared.pc + 8
+    }), "{label}: mutable shared RAM is not immutable");
     for (offset, width) in [(0, Width::B32), (4, Width::B16)] {
         let access = analysis
             .strided
@@ -141,6 +160,7 @@ fn inspect(
     assert_reuse(&analysis, abi, reuse, &result);
 
     let effects = ir_analysis::effects::summarize(&result.functions, &analysis, abi)?;
+    assert!(!effects[&read].unresolved_indirect);
     let globals = aggregate(&analysis, &result.functions, &effects);
     let shared_cluster = globals
         .clusters

@@ -44,8 +44,12 @@ pub(super) fn simplify_tracked(
         }
         if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests {
             let merged = merge_jumps(f, &cfg, origins.as_deref_mut());
-            sink_trap_only(f, &cfg, &defs, merged);
-            return Ok(());
+            let rebuilt = merged.then(|| Cfg::new(f));
+            let cfg = rebuilt.as_ref().unwrap_or(&cfg);
+            sink_trap_only(f, cfg, &defs, merged);
+            if !forward_jumps(f, cfg, origins.as_deref_mut()) {
+                return Ok(());
+            }
         }
     }
 }
@@ -1010,14 +1014,12 @@ fn sink_trap_only(f: &mut Function, cfg: &Cfg, defs: &Defs, merged: bool) {
     if uses.is_empty() {
         return;
     }
-    let rebuilt = merged.then(|| Cfg::new(f));
-    let order = &rebuilt.as_ref().unwrap_or(cfg).order;
 
     // Find the potential cold dependency slice first, so hot uses need not be stored
     // for unrelated values. Reverse RPO followed by reverse instruction order visits
     // every ordinary use before its definition by SSA dominance.
     let mut candidates = false;
-    for &block in order.iter().rev() {
+    for &block in cfg.order.iter().rev() {
         let b = &f.blocks[block];
         if matches!(b.term, Term::TrapExit(_)) {
             continue;
@@ -1048,7 +1050,7 @@ fn sink_trap_only(f: &mut Function, cfg: &Cfg, defs: &Defs, merged: bool) {
         }
     };
     let mut moves = Vec::new();
-    for &block in order.iter().rev() {
+    for &block in cfg.order.iter().rev() {
         let b = &f.blocks[block];
         let here = match b.term {
             Term::TrapExit(_) => SinkUse::Trap(block),
@@ -1149,6 +1151,116 @@ fn merge_jumps(f: &mut Function, cfg: &Cfg, mut origins: Option<&mut Vec<BlockOr
         compact_blocks(f, &keep, origins);
     }
     changed
+}
+
+fn forward_jumps(f: &mut Function, cfg: &Cfg, origins: Option<&mut Vec<BlockOrigin>>) -> bool {
+    let len = f.blocks.len();
+    if len < 2 {
+        return false;
+    }
+    let mut candidates = None;
+    let mut params = HashMap::new();
+    for &block in cfg.order.iter().skip(1) {
+        let b = &f.blocks[block];
+        if !b.insts.is_empty()
+            || !matches!(&b.term, Term::Jump(edge) if edge.block.0 as usize != block)
+            || cfg.incoming(block).any(|p| cfg.rank[p.source] >= cfg.rank[block])
+        {
+            continue;
+        }
+        candidates.get_or_insert_with(|| vec![false; len])[block] = true;
+        for (index, p) in b.params.iter().enumerate() {
+            params.insert(p.id, (block, index));
+        }
+    }
+    let Some(mut candidates) = candidates else {
+        return false;
+    };
+
+    // Removing a parameter definition is only sound if every use can be
+    // substituted on incoming edges: even a downstream edge operand can escape.
+    if !params.is_empty() {
+        for (block, b) in f.blocks.iter().enumerate() {
+            let mut record = |o: &Operand, own_jump: bool| {
+                if let Operand::Value(id) = o
+                    && let Some(&(owner, _)) = params.get(id)
+                    && !(own_jump && owner == block)
+                {
+                    candidates[owner] = false;
+                }
+            };
+            for o in b.insts.iter().flat_map(|i| &i.args) {
+                record(o, false);
+            }
+            b.term.visit_operands(|o| record(o, matches!(b.term, Term::Jump(_))));
+        }
+    }
+
+    let mut keep = None;
+    // Targets of backward edges in RPO are not candidates. Processing in
+    // reverse RPO therefore composes the successor's jump first if it will
+    // also be removed, and each original incoming edge is rewritten once.
+    for &block in cfg.order.iter().rev() {
+        if !candidates[block] {
+            continue;
+        }
+        let b = &mut f.blocks[block];
+        let Term::Jump(out) = &mut b.term else {
+            unreachable!("only empty jumps can be forwarded");
+        };
+        let to = out.block;
+        let incoming = cfg.incoming(block);
+        if incoming.clone().any(|p| p.source == to.0 as usize) {
+            continue;
+        }
+        let count = incoming.clone().count();
+        // Do not grow the total number of edge arguments. In particular a
+        // wide outgoing tuple joined from many narrow edges cannot multiply.
+        if out.args.len().saturating_mul(count - 1) > b.params.len() * count {
+            continue;
+        }
+        let mut args = std::mem::take(&mut out.args);
+        let has_params = !b.params.is_empty();
+        let mut incoming = incoming.peekable();
+        while let Some(p) = incoming.next() {
+            let edge = f.blocks[p.source]
+                .term
+                .edges_mut()
+                .nth(p.edge)
+                .expect("CFG matches terminators");
+            let substitute = |o: &Operand| {
+                let id = value_id(o)?;
+                let &(owner, index) = params.get(&id)?;
+                (owner == block).then(|| &edge.args[index])
+            };
+            let forwarded = if incoming.peek().is_none() {
+                // Propagation has already removed all parameters if there was
+                // only one incoming edge, so even a wide tuple just moves.
+                if has_params {
+                    for o in &mut args {
+                        if let Some(value) = substitute(o) {
+                            *o = value.clone();
+                        }
+                    }
+                }
+                std::mem::take(&mut args)
+            } else {
+                args.iter()
+                    .map(|o| substitute(o).unwrap_or(o).clone())
+                    .collect()
+            };
+            edge.block = to;
+            edge.args = forwarded;
+        }
+        // No instructions or events belong to the deleted block. The incoming
+        // terminators still execute at their original sites, including calls.
+        keep.get_or_insert_with(|| vec![true; len])[block] = false;
+    }
+    if let Some(keep) = keep {
+        compact_blocks(f, &keep, origins);
+        return true;
+    }
+    false
 }
 
 fn compact_blocks(f: &mut Function, keep: &[bool], origins: Option<&mut Vec<BlockOrigin>>) {

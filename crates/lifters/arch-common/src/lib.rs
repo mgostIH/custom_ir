@@ -1,6 +1,6 @@
 //! A lifter consumes one architectural instruction or ordered instruction bundle.
 use ir_core::{
-    ast::{Function, RegId, Width},
+    ast::{ContextId, Endian, Function, RegId, Width},
     provenance::{Address, Provenance},
 };
 mod fingerprint;
@@ -65,6 +65,19 @@ impl PointerDisplacement {
     }
 }
 
+/// Entry token and transfer encoding used by an ABI-conforming machine return.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReturnAddress<'a> {
+    #[default]
+    None,
+    /// Full pointer at entry SP; the return consumes it and advances SP by one word.
+    Stack { context: ContextId, endian: Endian },
+    /// A link register passed through unchanged as a target in the current mode.
+    Link { reg: RegId, contexts: &'a [ContextId] },
+    /// ARMv4T: bit zero selects the mode; align the target to 2 or 4 bytes accordingly.
+    Interwork { reg: RegId },
+}
+
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
@@ -79,6 +92,7 @@ pub struct Abi<'a> {
     /// Width used by the lifter for pointer registers and machine addresses.
     pub pointer_width: Width,
     pub pointer_displacement: PointerDisplacement,
+    pub return_address: ReturnAddress<'a>,
     pub args: &'a [RegId],
     pub results: &'a [RegId],
     pub callee_saved: &'a [RegId],

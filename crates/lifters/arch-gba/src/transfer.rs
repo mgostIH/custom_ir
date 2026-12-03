@@ -236,6 +236,7 @@ fn read(b: &mut Builder, address: Val, data: Data) -> Val {
             };
             match address {
                 Val::Lit(_, n) => signed_read(b, if n & 1 == 0 { Width::B16 } else { Width::B8 }),
+                Val::Ssa(_) if b.assume_aligned_loads => signed_read(b, Width::B16),
                 Val::Ssa(_) => {
                     let odd = b.bit(address, 0);
                     b.choose(
@@ -266,6 +267,7 @@ fn read_rotated(b: &mut Builder, address: Val, width: Width) -> Val {
             }
             word(bits)
         }
+        Val::Ssa(_) if b.assume_aligned_loads => return value,
         Val::Ssa(_) => {
             let low = b.bin(Binary::And, address, word(mask));
             b.bin(Binary::Shl, low, word(3))

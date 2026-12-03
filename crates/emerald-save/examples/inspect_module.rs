@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use arch_common::{Abi, Lifted};
 use ir_analysis::{
-    analyze_with_options,
+    analyze_with_readonly,
     discover::{Limits, discover},
     dossier::{Image, Input, IrView, Supplements},
     frame::FrameContract,
@@ -44,7 +44,9 @@ fn inspect(
         decode,
         Some(&mut PathSatResolver::default()),
     )?;
-    let analysis = analyze_with_options(&discovered.functions, abi, 100_000, &discovered.provenance, frame)?;
+    let analysis = analyze_with_readonly(
+        &discovered.functions, abi, 100_000, &discovered.provenance, frame, readonly,
+    )?;
     if let Some((target, image)) = dossier {
         return dossier::write(
             &mut std::io::stdout().lock(),

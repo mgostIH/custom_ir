@@ -19,6 +19,8 @@ pub struct ScopedSlot {
     pub web_id: usize,
     pub writes: Vec<Site>,
     pub reads: Vec<Site>,
+    /// The implicit entry memory definition reaches at least one read in this web.
+    pub(crate) has_entry: bool,
     /// Access blocks and blocks on a CFG path from a reaching store (or entry) to a load.
     pub live_blocks: BTreeSet<BlockId>,
 }
@@ -136,6 +138,7 @@ fn web_for<'a>(
             web_id: id,
             writes: Vec::new(),
             reads: Vec::new(),
+            has_entry: false,
             live_blocks: BTreeSet::new(),
         });
         id
@@ -247,6 +250,7 @@ fn split_slot(
             return Err("stack read has no reaching definition".into());
         };
         let web = web_for(result, &mut ids, slot, components.root(def));
+        web.has_entry |= components.root(def) == components.root(0);
         web.reads.push(read);
         if local.is_some() {
             web.live_blocks.insert(block);

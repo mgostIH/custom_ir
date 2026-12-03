@@ -1,6 +1,6 @@
 use ir_core::ast::{Binary, Binding, Inst, Op, Operand, ValueId};
 
-use super::{AbsVal, singleton};
+use super::{AbsVal, is_top, singleton};
 
 /// An ordering or equality between equally sized SSA bitvectors.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -35,6 +35,11 @@ const REFLEXIVE: u8 = WEAK | EQ;
 const MAX_IDS: usize = 32;
 const MAX_PAIRS: usize = MAX_IDS * (MAX_IDS - 1);
 const MAX_WORK: usize = 2_000_000;
+// Literal guards augment the sparse order; they must not consume the work
+// reserved for projecting existing relations or for closing arithmetic edges.
+const MAX_PHI_WORK: usize = 250_000;
+const MAX_PHI_PROBES: usize = 64;
+const MAX_PHI_IDS: usize = MAX_IDS / 2;
 
 pub(super) type Comparison = (ValueId, ValueId, Relation);
 
@@ -68,8 +73,15 @@ pub(super) fn negate<T>((lhs, rhs, rel): (T, T, Relation)) -> (T, T, Relation) {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Relations(Vec<((ValueId, ValueId), u8)>);
 
+pub(super) struct Phi<'a> {
+    pub(super) args: &'a [Operand],
+    pub(super) params: &'a [Binding],
+    pub(super) guarded: [Option<ValueId>; 4],
+}
+
 pub(super) struct Work {
     remaining: usize,
+    phi_remaining: usize,
     aliases: Vec<(ValueId, ValueId)>,
 }
 
@@ -77,6 +89,7 @@ impl Default for Work {
     fn default() -> Self {
         Self {
             remaining: MAX_WORK,
+            phi_remaining: MAX_PHI_WORK,
             aliases: Vec::new(),
         }
     }
@@ -88,9 +101,13 @@ impl Work {
     }
 
     pub(super) fn spend(&mut self, work: usize) -> bool {
-        self.remaining = self.remaining.saturating_sub(work);
-        !self.exhausted()
+        spend(&mut self.remaining, work)
     }
+}
+
+fn spend(remaining: &mut usize, work: usize) -> bool {
+    *remaining = remaining.saturating_sub(work);
+    *remaining != 0
 }
 
 impl Relations {
@@ -257,11 +274,12 @@ impl Relations {
     pub(super) fn on_edge(
         &self,
         fact: Option<Comparison>,
-        args: &[Operand],
-        params: &[Binding],
+        phi: Phi<'_>,
         live_in: impl Fn(ValueId) -> bool,
+        refined_value: impl Fn(&Operand) -> AbsVal,
         work: &mut Work,
     ) -> Self {
+        let Phi { args, params, .. } = phi;
         if self.is_empty() && args.is_empty() && fact.is_none() {
             return Self::default();
         }
@@ -320,35 +338,119 @@ impl Relations {
             }
         }
         work.remaining = remaining;
+        if aliases.len() != args.len() {
+            result.add_phi_bounds(phi, live_in, refined_value, &mut work.phi_remaining);
+        }
         result
+    }
+
+    fn add_phi_bounds(
+        &mut self,
+        Phi { args, params, guarded }: Phi<'_>,
+        live_in: impl Fn(ValueId) -> bool,
+        refined_value: impl Fn(&Operand) -> AbsVal,
+        remaining: &mut usize,
+    ) {
+        if args.len() > MAX_IDS || !spend(remaining, self.0.len() + args.len()) {
+            return;
+        }
+        let mut ids = [ValueId(0); MAX_IDS];
+        let Some(mut n) = self.collect_ids(&mut ids) else { return };
+        // Index in destination parameter order, but always read from the
+        // guard-refined *source* state, even on a self edge.
+        let mut indices = [0; MAX_IDS];
+        let mut front = 0;
+        let mut back = args.len();
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(arg, Operand::Imm(_)) {
+                indices[front] = i;
+                front += 1;
+            } else {
+                back -= 1;
+                indices[back] = i;
+            }
+        }
+        let (literals, values) = indices[..args.len()].split_at(front);
+        let guarded = guarded.map(|id| {
+            let id = id.filter(|&id| live_in(id))?;
+            Some((id, refined_value(&Operand::Value(id))))
+        });
+        let guarded_pairs = literals.iter().flat_map(|&i| {
+            guarded.iter().flatten().map(move |&(id, value)| (i, id, value))
+        });
+        let refined_value = &refined_value;
+        let param_pair = |i, j: usize| (i, params[j].id, refined_value(&args[j]));
+        let variable_pairs = literals.iter().flat_map(|&i| {
+            values.iter().rev().map(move |&j| param_pair(i, j))
+        });
+        let literal_pairs = literals.iter().enumerate().flat_map(|(p, &i)| {
+            literals[p + 1..].iter().map(move |&j| param_pair(i, j))
+        });
+        let mut candidate = None;
+        let probes = MAX_PHI_PROBES.min(remaining.saturating_sub(1));
+        for (i, b, rhs) in guarded_pairs.chain(variable_pairs).chain(literal_pairs).take(probes) {
+            *remaining -= 1;
+            let a = params[i].id;
+            // In particular, do not add `0 ≤ x` for every unconstrained
+            // register carried on an edge.
+            if a == b || is_top(rhs) {
+                continue;
+            }
+            let (ab, ba) = separated(refined_value(&args[i]), rhs);
+            let known = candidate.as_ref().unwrap_or(self);
+            if ab & !known.mask(a, b) == 0 && ba & !known.mask(b, a) == 0 {
+                continue;
+            }
+            let new_ids = [a, b].into_iter().filter(|id| ids[..n].binary_search(id).is_err()).count();
+            if new_ids != 0 && n + new_ids > MAX_PHI_IDS {
+                continue;
+            }
+            remember_id(&mut ids, &mut n, a);
+            remember_id(&mut ids, &mut n, b);
+            let candidate = candidate.get_or_insert_with(|| self.clone());
+            if (ab != 0 && !candidate.insert(a, b, ab)) || (ba != 0 && !candidate.insert(b, a, ba)) {
+                return;
+            }
+        }
+        // A failed optional closure is Top for the synthesized facts only;
+        // preserve the already-transferred guard, aliases, and arithmetic.
+        if let Some(mut candidate) = candidate
+            && candidate.close_with(remaining)
+        {
+            *self = candidate;
+        }
+    }
+
+    fn collect_ids(&self, ids: &mut [ValueId; MAX_IDS]) -> Option<usize> {
+        let mut n = 0;
+        for &((a, b), _) in &self.0 {
+            if !remember_id(ids, &mut n, a) || !remember_id(ids, &mut n, b) {
+                return None;
+            }
+        }
+        Some(n)
     }
 
     /// Saturate two separate orders with shared equality and disequality.
     /// A sparse sorted representation keeps environments small; dense closure
     /// is bounded independently of the size of the function.
     pub(super) fn close(&mut self, work: &mut Work) -> bool {
+        self.close_with(&mut work.remaining)
+    }
+
+    fn close_with(&mut self, remaining: &mut usize) -> bool {
         if self.is_empty() {
             return true;
         }
-        if !work.spend(self.0.len()) {
+        if !spend(remaining, self.0.len()) {
             self.clear();
             return false;
         }
         let mut ids = [ValueId(0); MAX_IDS];
-        let mut n = 0;
-        for &((a, b), _) in &self.0 {
-            for id in [a, b] {
-                if let Err(i) = ids[..n].binary_search(&id) {
-                    if n == MAX_IDS {
-                        self.clear();
-                        return false;
-                    }
-                    ids.copy_within(i..n, i + 1);
-                    ids[i] = id;
-                    n += 1;
-                }
-            }
-        }
+        let Some(n) = self.collect_ids(&mut ids) else {
+            self.clear();
+            return false;
+        };
         let ids = &ids[..n];
         let mut matrix = [[0u8; MAX_IDS]; MAX_IDS];
         for (i, row) in matrix.iter_mut().take(n).enumerate() {
@@ -360,7 +462,7 @@ impl Relations {
             matrix[i][j] = mask;
         }
         loop {
-            if !work.spend(n * n) {
+            if !spend(remaining, n * n) {
                 self.clear();
                 return false;
             }
@@ -397,7 +499,7 @@ impl Relations {
                     if i == k || (left == 0 && left_step == 0) {
                         continue;
                     }
-                    if !work.spend(n) {
+                    if !spend(remaining, n) {
                         self.clear();
                         return false;
                     }
@@ -442,6 +544,34 @@ impl Relations {
         }
         true
     }
+}
+
+fn remember_id(ids: &mut [ValueId; MAX_IDS], n: &mut usize, id: ValueId) -> bool {
+    if let Err(i) = ids[..*n].binary_search(&id) {
+        if *n == MAX_IDS {
+            return false;
+        }
+        ids.copy_within(i..*n, i + 1);
+        ids[i] = id;
+        *n += 1;
+    }
+    true
+}
+
+fn separated(lhs: AbsVal, rhs: AbsVal) -> (u8, u8) {
+    fn order<T: Ord>(x: T, y: T, strict: u8, weak: u8) -> u8 {
+        match x.cmp(&y) {
+            std::cmp::Ordering::Less => strict | weak,
+            std::cmp::Ordering::Equal => weak,
+            std::cmp::Ordering::Greater => 0,
+        }
+    }
+    if lhs.width() != rhs.width() {
+        return (0, 0);
+    }
+    let (Some((a, b)), Some((c, d))) = (lhs.unsigned(), rhs.unsigned()) else { return (0, 0) };
+    let (Some((sa, sb)), Some((sc, sd))) = (lhs.signed(), rhs.signed()) else { return (0, 0) };
+    (order(b, c, ULT, ULE) | order(sb, sc, SLT, SLE), order(d, a, ULT, ULE) | order(sd, sa, SLT, SLE))
 }
 
 fn step_order(mask: u8) -> u8 {
@@ -489,16 +619,43 @@ mod tests {
         assert!(relations.close(&mut work));
         let renaming = relations.on_edge(
             None,
-            &[Operand::Value(b), Operand::Value(a)],
-            &[
-                Binding { id: a, width: ir_core::ast::Width::B8 },
-                Binding { id: b, width: ir_core::ast::Width::B8 },
-            ],
+            Phi {
+                args: &[Operand::Value(b), Operand::Value(a)],
+                params: &[
+                    Binding { id: a, width: ir_core::ast::Width::B8 },
+                    Binding { id: b, width: ir_core::ast::Width::B8 },
+                ],
+                guarded: [None; 4],
+            },
             |_| false,
+            |_| unreachable!("no immediate operands"),
             &mut work,
         );
         assert!(renaming.contains((b, a, Relation::Ult)));
         assert!(!renaming.contains((a, b, Relation::Ult)));
         assert_eq!(renaming.iter().collect::<Vec<_>>(), vec![(b, a, Relation::Ult)]);
+    }
+
+    #[test]
+    fn exhausted_phi_closure_keeps_projected_relations() {
+        use ir_core::ast::{Bits, Width};
+
+        let [a, b, literal, bound] = [ValueId(0), ValueId(1), ValueId(2), ValueId(3)];
+        let mut work = Work { phi_remaining: 12, ..Work::default() };
+        let projected = Relations::default().on_edge(
+            Some((a, b, Relation::Ult)),
+            Phi {
+                args: &[Operand::Imm(Bits::from_u64(Width::B8, 0)), Operand::Value(b)],
+                params: &[Binding { id: literal, width: Width::B8 }, Binding { id: bound, width: Width::B8 }],
+                guarded: [None; 4],
+            },
+            |_| true,
+            |arg| AbsVal::constant(Width::B8, u64::from(matches!(arg, Operand::Value(_)))),
+            &mut work,
+        );
+        assert_eq!(work.phi_remaining, 0);
+        assert!(!work.exhausted());
+        assert!(projected.contains((a, bound, Relation::Ult)));
+        assert!(!projected.contains((literal, bound, Relation::Ult)));
     }
 }

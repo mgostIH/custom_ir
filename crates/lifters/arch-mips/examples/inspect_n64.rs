@@ -3,9 +3,10 @@
 use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_analysis::{
-    analyze_with_provenance,
+    analyze_with_readonly,
     dossier::{Image, ImageMapping},
     discover::{Limits, discover},
+    frame::FrameContract,
 };
 use ir_core::provenance::Address;
 use std::{env, fs, path::PathBuf};
@@ -53,7 +54,9 @@ fn inspect(
         );
     }
     let d = discover(&[entry], &O32, ro, limits, decode, None)?;
-    let analysis = analyze_with_provenance(&d.functions, &O32, &d.provenance)?;
+    let analysis = analyze_with_readonly(
+        &d.functions, &O32, 100_000, &d.provenance, FrameContract::default(), ro,
+    )?;
     match dossier_source {
         Some(source) => dossier::write(
             &mut std::io::stdout().lock(),

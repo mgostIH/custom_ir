@@ -449,13 +449,13 @@ fn offline_fixture_runs_from_entry_through_real_returns_on_both_backends() -> Re
                 function: ENTRY,
                 source: at(CODE + 0x9c),
                 target: None,
-                kind: DiagnosticKind::ResidualIndirect
+                kind: DiagnosticKind::MachineReturn
             },
             Diagnostic {
                 function: HELPER,
                 source: at(CODE + 0x110),
                 target: None,
-                kind: DiagnosticKind::ResidualIndirect
+                kind: DiagnosticKind::MachineReturn
             },
         ],
         "only the genuine returns should remain indirect; no region may be truncated"

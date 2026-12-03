@@ -41,6 +41,7 @@ pub(crate) struct Builder {
     pub(crate) pc: u32,
     pub(crate) thumb: bool,
     pub(crate) raw: u32,
+    pub(crate) assume_aligned_loads: bool,
     next_id: u32,
     insts: Vec<Inst>,
     flow: Flow,
@@ -50,11 +51,12 @@ pub(crate) struct Builder {
     params: Vec<Binding>,
 }
 impl Builder {
-    pub(crate) fn new(pc: u32, thumb: bool, raw: u32) -> Self {
+    pub(crate) fn new(pc: u32, thumb: bool, raw: u32, assume_aligned_loads: bool) -> Self {
         Self {
             pc,
             thumb,
             raw,
+            assume_aligned_loads,
             next_id: 0,
             insts: vec![],
             flow: Flow::Next,

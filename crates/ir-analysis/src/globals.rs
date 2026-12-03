@@ -274,6 +274,7 @@ fn collect<'a>(
                     }
                 };
                 match &inst.op {
+                    Op::ReadMem(_) if analysis.immutable_literals.contains_key(&site) => {}
                     Op::ReadMem(access) => observe(&anchors, access.width, AccessKind::Load),
                     Op::WriteMem(access) => observe(&anchors, access.width, AccessKind::Store),
                     Op::Const(bits) => {
@@ -594,10 +595,10 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
 
 /// Aggregate reachable memory operations in the exact verified functions used for both
 /// `analysis` and `effects`, using the additional local SSA constants proved by the latter.
-/// Numeric addresses share one guest address space, even across code modes. No cell is
-/// treated as writable merely because it supplies a pointer. A ROM literal and a RAM cell
-/// remain observations at their respective addresses; only a proven L1 value can ground
-/// a further absolute access. Pointer cells pool observations, not the values of their loads.
+/// Numeric addresses share one guest address space, even across code modes. Exact
+/// immutable literal sites are reported separately by `analysis`. Other pointer cells
+/// pool observations, not the values of their loads; only a proven L1 value can ground
+/// a further absolute access.
 pub fn aggregate(
     analysis: &Analysis,
     functions: &BTreeMap<Address, Function>,

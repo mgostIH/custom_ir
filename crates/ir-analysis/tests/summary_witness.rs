@@ -110,6 +110,7 @@ fn repeated_calls_preserve_field_sites_without_sharing_caller_stores() -> Result
         assert_eq!(ty.fields[&load].len(), 1);
         let loaded = *ty.fields[&load].first().expect("instantiated load target");
         assert_ne!(loaded, original_load);
+        assert_eq!(r.widths.get(&loaded), Some(&Width::B32));
         assert_eq!(field_origins(ty, load, loaded), [expected_load]);
         loads.push(loaded);
     }

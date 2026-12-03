@@ -103,6 +103,9 @@ pub(super) fn show(d: &Discovery, a: &Analysis) -> Result<(), String> {
             regs(&e.register_inputs),
             regs(&e.register_outputs)
         );
+        if !e.preserved_registers.is_empty() {
+            println!("  Preserved entry registers (ABI): [{}]", regs(&e.preserved_registers));
+        }
         let flags = [
             (e.trap, "trap"),
             (e.read_input, "host input"),
@@ -122,6 +125,9 @@ pub(super) fn show(d: &Discovery, a: &Analysis) -> Result<(), String> {
         );
         regions("Reads", &e.memory_reads, e.unknown_memory_read);
         regions("Writes", &e.memory_writes, e.unknown_memory_write);
+        if !e.immutable_reads.is_empty() {
+            println!("  Immutable reads: {} originating L1 sites", e.immutable_reads.len());
+        }
         let frame = &a.frames[&entry];
         let coarse: Vec<_> = frame
             .slots
@@ -181,6 +187,21 @@ pub(super) fn show(d: &Discovery, a: &Analysis) -> Result<(), String> {
                 regs(&slice.input_regs)
             );
         }
+    }
+    println!("Immutable literals ({} ordered read sites):", a.immutable_literals.len());
+    for (&(function, site), literal) in a.immutable_literals.iter().take(12) {
+        print!(
+            "  [{:#018x}] {} {:?} (align {}) = {} at {:#018x} {site:?}",
+            literal.address, literal.access.width, literal.access.endian,
+            literal.access.align, literal.value_hex(), function.pc,
+        );
+        if let Some(pc) = literal.pc {
+            print!(" (PC {:#018x})", pc.pc);
+        }
+        println!();
+    }
+    if a.immutable_literals.len() > 12 {
+        println!("  ... {} more read sites", a.immutable_literals.len() - 12);
     }
     println!(
         "Consolidated layouts: {} top-level shapes",

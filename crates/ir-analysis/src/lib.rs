@@ -9,6 +9,7 @@ use ir_core::{
     ast::*,
     provenance::{Address, Provenance, Site},
 };
+use ir_passes::ReadOnlyImage;
 use std::collections::BTreeMap;
 pub mod discover;
 pub mod dossier;
@@ -17,6 +18,7 @@ mod extract;
 pub mod frame;
 pub mod globals;
 pub mod layout;
+mod literal;
 pub mod model;
 mod module;
 pub mod slice;
@@ -24,6 +26,7 @@ pub mod solve;
 pub mod stride;
 pub mod value;
 pub mod view;
+pub use literal::ImmutableLiteral;
 pub use model::{
     AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
     StridedAccess, Tag, Witnesses,
@@ -50,9 +53,11 @@ pub struct Analysis {
     /// Content type of each non-escaping def-use web, indexed by `ScopedSlot::web_id`.
     pub scoped_nodes: BTreeMap<(Address, usize), Node>,
     pub calls: BTreeMap<(Address, BlockId), CallInfo>,
-    /// Constant effective addresses in the analyzed IR, keyed by function and IR site.
+    /// Other constant effective addresses in the analyzed IR, keyed by function and IR site.
     /// Sites are not source-machine provenance and are not stable across IR transforms.
     pub constant_accesses: BTreeMap<(Address, Site), ConstantAccess>,
+    /// Ordered reads with exact addresses and successful values in the caller's image.
+    pub immutable_literals: BTreeMap<(Address, Site), ImmutableLiteral>,
     pub ranges: BTreeMap<Address, value::ValueAnalysis>,
     pub inductions: BTreeMap<Address, Vec<stride::Induction>>,
     pub strided: BTreeMap<(Address, Site), StridedAccess>,
@@ -109,5 +114,21 @@ pub fn analyze_with_options(
     provenance: &BTreeMap<Address, Provenance>,
     frame_contract: frame::FrameContract,
 ) -> Result<Analysis, String> {
-    module::analyze(functions, abi, max_nodes, provenance, frame_contract)
+    analyze_with_readonly(functions, abi, max_nodes, provenance, frame_contract, &[])
+}
+
+/// Analyze the supplied IR without changing its operations or site identities. Only
+/// naturally aligned reads that satisfy IR alignment and fit within a single declared
+/// immutable slice have a literal value. See [`ReadOnlyImage`] for range validation.
+pub fn analyze_with_readonly(
+    functions: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    max_nodes: usize,
+    provenance: &BTreeMap<Address, Provenance>,
+    frame_contract: frame::FrameContract,
+    readonly: &[(u64, &[u8])],
+) -> Result<Analysis, String> {
+    let image = ReadOnlyImage::new(readonly)?;
+    let image = (!image.is_empty()).then_some(&image);
+    module::analyze(functions, abi, max_nodes, provenance, frame_contract, image)
 }

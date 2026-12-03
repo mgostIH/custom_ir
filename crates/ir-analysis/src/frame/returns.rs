@@ -1,0 +1,548 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use arch_common::{Abi, PointerDisplacement, ReturnAddress};
+use ir_core::{
+    ast::*,
+    memory::{MemoryContract, RegisterEffect},
+    provenance::Site,
+};
+
+use super::Frame;
+
+/// The indirect L1 exit transfers to the ABI's actual entry return address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MachineReturn {
+    /// A result register carrying the restored link token, not a result at this exit.
+    pub scratch: Option<RegId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Entry {
+    Register(RegId),
+    ReturnSlot,
+    LinkWord(RegId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fact {
+    Pending,
+    Exact { entry: Entry, load: Option<Site> },
+    Unknown,
+}
+
+impl Fact {
+    fn entry(entry: Entry) -> Self {
+        Self::Exact { entry, load: None }
+    }
+
+    fn is(self, origin: Entry) -> bool {
+        matches!(self, Self::Exact { entry, .. } if entry == origin)
+    }
+
+    fn join(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Pending, x) | (x, Self::Pending) => x,
+            (x, y) if x == y => x,
+            (Self::Exact { entry, .. }, Self::Exact { entry: next, .. }) if entry == next => {
+                Self::entry(entry)
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+type Id = usize;
+const UNKNOWN: Id = 0;
+// Bound the sparse register-version graph even for synthetic IR with huge register banks.
+const MAX_REGISTER_FLOW: usize = 1 << 20;
+
+#[derive(Default)]
+enum Rule {
+    #[default]
+    Unknown,
+    Entry(Entry),
+    Copy(Id),
+    Write(Id, Site),
+    Select([Id; 3]),
+    Join(Vec<Id>),
+    Load(Id, Site),
+    Convert(Id, Entry, Entry),
+    // These operands may have real uses, but they do not prove an entry value.
+    Other(Vec<Id>),
+}
+
+impl Rule {
+    fn inputs(&self) -> &[Id] {
+        match self {
+            Self::Join(ids) | Self::Other(ids) => ids,
+            Self::Select(ids) => ids,
+            Self::Copy(id) | Self::Write(id, _) | Self::Load(id, _) | Self::Convert(id, ..) => std::slice::from_ref(id),
+            Self::Entry(_) | Self::Unknown => &[],
+        }
+    }
+
+    fn fact(&self, facts: &[Fact]) -> Fact {
+        match self {
+            Self::Entry(entry) => Fact::entry(*entry),
+            Self::Unknown | Self::Other(_) => Fact::Unknown,
+            Self::Copy(id) | Self::Write(id, _) => facts[*id],
+            Self::Select([_, yes, no]) => facts[*yes].join(facts[*no]),
+            Self::Join(ids) => ids.iter().fold(Fact::Pending, |a, &b| a.join(facts[b])),
+            Self::Load(id, site) => match facts[*id] {
+                Fact::Exact { entry, .. } => Fact::Exact { entry, load: Some(*site) },
+                f @ (Fact::Pending | Fact::Unknown) => f,
+            },
+            Self::Convert(id, from, to) => match facts[*id] {
+                Fact::Exact { entry, load } if entry == *from => Fact::Exact { entry: *to, load },
+                Fact::Pending => Fact::Pending,
+                Fact::Exact { .. } | Fact::Unknown => Fact::Unknown,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExitRegs {
+    last: HashMap<RegId, Id>,
+    opaque: bool,
+}
+
+struct Definition<'a> {
+    id: Id,
+    width: Width,
+    inst: Option<&'a Inst>,
+}
+
+struct Flow<'a> {
+    rules: Vec<Rule>,
+    values: HashMap<ValueId, Definition<'a>>,
+    regs: HashMap<(usize, RegId), Id>,
+    requested: Vec<(usize, RegId)>,
+}
+
+impl<'a> Flow<'a> {
+    fn new(f: &'a Function) -> Self {
+        let mut flow = Self {
+            rules: vec![Rule::Unknown],
+            values: HashMap::new(),
+            regs: HashMap::new(),
+            requested: Vec::new(),
+        };
+        let mut define = |binding: &Binding, inst| {
+            let id = flow.push(Rule::Unknown);
+            flow.values.insert(binding.id, Definition { id, width: binding.width, inst });
+        };
+        for p in &f.params { define(p, None); }
+        for block in &f.blocks {
+            for p in &block.params { define(p, None); }
+            for inst in &block.insts {
+                for binding in &inst.results { define(binding, Some(inst)); }
+            }
+        }
+        flow
+    }
+
+    fn push(&mut self, rule: Rule) -> Id {
+        let id = self.rules.len();
+        self.rules.push(rule);
+        id
+    }
+
+    fn operand(&self, arg: &Operand) -> Id {
+        match arg {
+            Operand::Imm(_) => UNKNOWN,
+            Operand::Value(id) => self.values[id].id,
+        }
+    }
+
+    fn inst(&self, arg: &Operand) -> Option<&'a Inst> {
+        let Operand::Value(id) = arg else { return None };
+        self.values[id].inst
+    }
+
+    fn width(&self, arg: &Operand) -> Width {
+        match arg {
+            Operand::Imm(bits) => bits.width(),
+            Operand::Value(id) => self.values[id].width,
+        }
+    }
+
+    fn imm(&self, arg: &Operand, width: Width) -> Option<u64> {
+        let bits = match arg {
+            Operand::Imm(bits) => bits,
+            Operand::Value(_) => {
+                let Op::Const(bits) = &self.inst(arg)?.op else { return None };
+                bits
+            }
+        };
+        (bits.width() == width).then(|| bits.low_u64())
+    }
+
+    fn reg(&mut self, n: usize, state: &ExitRegs, reg: RegId) -> Id {
+        if let Some(&id) = state.last.get(&reg) { return id; }
+        if state.opaque { return UNKNOWN; }
+        if let Some(&id) = self.regs.get(&(n, reg)) { return id; }
+        let id = self.push(Rule::Unknown);
+        self.regs.insert((n, reg), id);
+        self.requested.push((n, reg));
+        id
+    }
+
+    fn solve(&self) -> Vec<Fact> {
+        let mut users = vec![Vec::new(); self.rules.len()];
+        for (i, rule) in self.rules.iter().enumerate() {
+            if !matches!(rule, Rule::Other(_)) {
+                for &dep in rule.inputs() { users[dep].push(i); }
+            }
+        }
+        // Pending is bottom, not unknown. Cycles with an entry dependency can prove
+        // equality; cycles with no source never prove anything.
+        let mut facts = vec![Fact::Pending; self.rules.len()];
+        let mut queued = vec![true; self.rules.len()];
+        let mut work: VecDeque<_> = (0..self.rules.len()).collect();
+        while let Some(i) = work.pop_front() {
+            queued[i] = false;
+            let next = self.rules[i].fact(&facts);
+            if next != facts[i] {
+                facts[i] = next;
+                for &user in &users[i] {
+                    if !std::mem::replace(&mut queued[user], true) { work.push_back(user); }
+                }
+            }
+        }
+        facts
+    }
+}
+
+fn at(f: &Function, site: Site) -> &Inst {
+    let Site::Inst(block, index) = site else { unreachable!("stack access is an instruction") };
+    &f.blocks[block.0 as usize].insts[index]
+}
+
+fn read_endian(inst: &Inst) -> Endian {
+    let (Op::ReadMem(access) | Op::WriteMem(access)) = inst.op else {
+        unreachable!("recovered stack access")
+    };
+    access.endian
+}
+
+fn return_raw<'a>(flow: &Flow<'a>, context: &Operand, target: &Operand, width: Width) -> Option<&'a Operand> {
+    let context = flow.inst(context)?;
+    if context.op != Op::ZExt(Width::B32) { return None; }
+    let mode = &context.args[0];
+    let bit = flow.inst(mode)?;
+    if !matches!(bit.op, Op::Extract { lo: 0, width: Width::B1 } | Op::Trunc(Width::B1)) {
+        return None;
+    }
+    let raw = &bit.args[0];
+    if flow.width(raw) != width || width != Width::B32 { return None; }
+    let and = flow.inst(target)?;
+    if and.op != Op::Binary(Binary::And) { return None; }
+    let mask = if &and.args[0] == raw { &and.args[1] } else if &and.args[1] == raw { &and.args[0] } else {
+        return None;
+    };
+    let select = flow.inst(mask)?;
+    (select.op == Op::Select
+        && &select.args[0] == mode
+        && flow.imm(&select.args[1], width) == Some(u64::from(!1u32))
+        && flow.imm(&select.args[2], width) == Some(u64::from(!3u32)))
+        .then_some(raw)
+}
+
+pub(super) fn classify(
+    f: &Function,
+    abi: &Abi<'_>,
+    context: Option<ContextId>,
+    stack_at_exit: &[Option<i64>],
+    frame: &mut Frame,
+) {
+    let link = match abi.return_address {
+        ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
+        ReturnAddress::None | ReturnAddress::Stack { .. } => None,
+    };
+    let mut widths = HashMap::new();
+    let mut writes = BTreeSet::new();
+    let mut restores_stack = false;
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op {
+            widths.insert(reg, width);
+            if matches!(inst.op, Op::WriteReg(..)) && abi.callee_saved.contains(&reg) {
+                if reg == abi.stack_pointer {
+                    restores_stack = true;
+                } else {
+                    writes.insert(reg);
+                }
+            }
+        }
+    }
+    if writes.is_empty() && !restores_stack && (abi.return_address == ReturnAddress::None
+        || !f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))) {
+        return;
+    }
+    let register_demand = widths.len().saturating_add(abi.args.len())
+        .saturating_add(abi.results.len()).saturating_add(abi.callee_saved.len());
+    if register_demand.saturating_mul(f.blocks.len()) > MAX_REGISTER_FLOW {
+        return;
+    }
+    let entry = |reg| (reg != abi.stack_pointer && abi.callee_saved.contains(&reg)
+        || Some(reg) == link && widths.get(&reg) == Some(&abi.pointer_width)).then_some(Entry::Register(reg));
+    // Only the ABI's entry code pointer, not arbitrary 64-bit entry register data,
+    // may be reconstructed from a sign-extended pointer word.
+    let code_word = match (link, abi.pointer_displacement) {
+        (Some(reg), PointerDisplacement::SignExtended(word)) => Some((reg, word)),
+        _ => None,
+    };
+    let mut flow = Flow::new(f);
+    let mut memory = BTreeMap::new();
+    let mut stores = BTreeMap::new();
+    for web in &frame.scoped {
+        let stores_of_web = web.writes.iter().map(|&site| at(f, site));
+        let deps: Vec<_> = stores_of_web.clone().map(|i| flow.operand(&i.args[1])).collect();
+        let saved = flow.push(Rule::Join(deps));
+        let stored_endian = web.writes.first().map(|&site| read_endian(at(f, site)))
+            .filter(|&e| stores_of_web.clone().all(|i| read_endian(i) == e));
+        // An implicit entry version is unknown except for the exact ABI return slot.
+        for &read in &web.reads {
+            let endian = read_endian(at(f, read));
+            let id = if web.has_entry {
+                if web.writes.is_empty() && web.offset == 0 && web.width == abi.pointer_width
+                    && matches!(abi.return_address, ReturnAddress::Stack { endian: e, .. } if e == endian)
+                {
+                    flow.push(Rule::Entry(Entry::ReturnSlot))
+                } else {
+                    UNKNOWN
+                }
+            } else if stored_endian == Some(endian) {
+                saved
+            } else {
+                UNKNOWN
+            };
+            memory.insert(read, id);
+        }
+        if !web.has_entry && web.offset < 0 && !web.reads.is_empty()
+            && web.reads.iter().all(|&read| Some(read_endian(at(f, read))) == stored_endian)
+        {
+            for &site in &web.writes { stores.insert(site, saved); }
+        }
+    }
+    let mut predecessors = vec![Vec::new(); f.blocks.len()];
+    let mut states = Vec::with_capacity(f.blocks.len());
+    let mut return_exits = Vec::new();
+    let mut read_sites = Vec::new();
+    for (n, b) in f.blocks.iter().enumerate() {
+        let mut state = ExitRegs::default();
+        for (i, inst) in b.insts.iter().enumerate() {
+            let site = Site::Inst(BlockId(n as u32), i);
+            if let Op::WriteReg(reg, _) = inst.op {
+                let value = flow.operand(&inst.args[0]);
+                state.last.insert(reg, flow.push(Rule::Write(value, site)));
+            } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                state.last.clear();
+                state.opaque = true;
+            } else if let Some(binding) = inst.results.first() {
+                let rule = match inst.op {
+                    Op::ReadReg(reg, _) => {
+                        let source = flow.reg(n, &state, reg);
+                        read_sites.push((site, reg, flow.values[&binding.id].id));
+                        Rule::Copy(source)
+                    }
+                    Op::ReadMem(_) => Rule::Load(memory.get(&site).copied().unwrap_or(UNKNOWN), site),
+                    Op::Select => Rule::Select(std::array::from_fn(|i| flow.operand(&inst.args[i]))),
+                    Op::Extract { lo: 0, .. } | Op::Trunc(_) | Op::SExt(_) | Op::ZExt(_)
+                        if flow.width(&inst.args[0]) == binding.width => Rule::Copy(flow.operand(&inst.args[0])),
+                    Op::Extract { lo: 0, .. } | Op::Trunc(_) | Op::SExt(_) if code_word.is_some() => {
+                        let (reg, word) = code_word.expect("matched code word");
+                        let input = flow.width(&inst.args[0]);
+                        let id = flow.operand(&inst.args[0]);
+                        if inst.op == Op::SExt(abi.pointer_width) && input == word {
+                            Rule::Convert(id, Entry::LinkWord(reg), Entry::Register(reg))
+                        } else if !matches!(inst.op, Op::SExt(_)) && input == abi.pointer_width && binding.width == word {
+                            Rule::Convert(id, Entry::Register(reg), Entry::LinkWord(reg))
+                        } else {
+                            Rule::Other(vec![id])
+                        }
+                    }
+                    Op::Const(_) | Op::ReadInput(..) | Op::DeviceRead(..) => Rule::Unknown,
+                    Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Extract { .. }
+                    | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. }
+                    | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..) | Op::WriteMem(_)
+                    | Op::Trap(_) | Op::Barrier(_) | Op::DeviceWrite(..) => {
+                        Rule::Other(inst.args.iter().map(|arg| flow.operand(arg)).collect())
+                    }
+                };
+                flow.rules[flow.values[&binding.id].id] = rule;
+                for result in &inst.results[1..] {
+                    flow.rules[flow.values[&result.id].id] = Rule::Other(inst.args.iter().map(|arg| flow.operand(arg)).collect());
+                }
+            }
+        }
+        for edge in b.term.edges() {
+            predecessors[edge.block.0 as usize].push((n, edge));
+        }
+        states.push(state);
+    }
+    for (n, b) in f.blocks.iter().enumerate() {
+        for (i, param) in b.params.iter().enumerate() {
+            flow.rules[flow.values[&param.id].id] = Rule::Join(predecessors[n].iter()
+                .map(|&(_, edge)| flow.operand(&edge.args[i])).collect());
+        }
+        if matches!(b.term, Term::Return(_) | Term::IndirectJump { .. }) {
+            for &reg in &writes { flow.reg(n, &states[n], reg); }
+            for &reg in abi.results { flow.reg(n, &states[n], reg); }
+            if matches!(abi.return_address, ReturnAddress::Interwork { .. }) {
+                for &reg in widths.keys() { flow.reg(n, &states[n], reg); }
+            }
+        } else if matches!(b.term, Term::Call { .. }) {
+            for &reg in abi.args.iter().chain(abi.callee_saved) { flow.reg(n, &states[n], reg); }
+        }
+    }
+    let mut initial = HashMap::new();
+    let mut i = 0;
+    while let Some(&(n, reg)) = flow.requested.get(i) {
+        i += 1;
+        let mut deps = Vec::with_capacity(predecessors[n].len() + usize::from(n == 0));
+        if n == 0 {
+            let id = *initial.entry(reg).or_insert_with(|| entry(reg).map_or(UNKNOWN, |e| flow.push(Rule::Entry(e))));
+            deps.push(id);
+        }
+        for &(from, _) in &predecessors[n] {
+            let preserved = reg == abi.stack_pointer || abi.callee_saved.contains(&reg);
+            deps.push(if !preserved && matches!(f.blocks[from].term, Term::Call { .. }) {
+                UNKNOWN
+            } else {
+                flow.reg(from, &states[from], reg)
+            });
+        }
+        let id = flow.regs[&(n, reg)];
+        flow.rules[id] = Rule::Join(deps);
+    }
+    let facts = flow.solve();
+    let reg_at_exit = |n: usize, reg| {
+        let state = &states[n];
+        state.last.get(&reg).copied().unwrap_or_else(|| {
+            if state.opaque { UNKNOWN } else { *flow.regs.get(&(n, reg)).unwrap_or(&UNKNOWN) }
+        })
+    };
+    let mut all_exits_known = true;
+    let fact_at_exit = |n, reg| facts[reg_at_exit(n, reg)];
+    for (n, b) in f.blocks.iter().enumerate() {
+        let block = BlockId(n as u32);
+        if let Term::IndirectJump { context: mode, target } = &b.term {
+            let matched = match abi.return_address {
+                ReturnAddress::None => None,
+                ReturnAddress::Stack { context: fixed, .. } => (context.is_none_or(|c| c == fixed)
+                    && flow.imm(mode, Width::B32) == Some(u64::from(fixed.0))
+                    && flow.width(target) == abi.pointer_width
+                    && stack_at_exit[n] == Some(i64::from(abi.pointer_width.bits() / 8))
+                    && facts[flow.operand(target)].is(Entry::ReturnSlot)).then_some(None),
+                ReturnAddress::Link { reg, contexts } => (contexts.iter().any(|&c| context.is_none_or(|source| source == c)
+                    && flow.imm(mode, Width::B32) == Some(u64::from(c.0)))
+                    && flow.width(target) == abi.pointer_width
+                    && facts[flow.operand(target)].is(Entry::Register(reg))).then_some(None),
+                ReturnAddress::Interwork { reg } => return_raw(&flow, mode, target, abi.pointer_width).and_then(|raw| {
+                    let fact = facts[flow.operand(raw)];
+                    if !fact.is(Entry::Register(reg)) { return None; }
+                    let mut carriers = widths.keys().copied().filter(|&r| fact_at_exit(n, r) == fact);
+                    let scratch = if matches!(fact, Fact::Exact { load: Some(_), .. }) {
+                        carriers.next().filter(|&r| r != reg && abi.results.contains(&r) && carriers.next().is_none())
+                    } else {
+                        None
+                    };
+                    Some(scratch)
+                }),
+            };
+            if let Some(scratch) = matched {
+                frame.machine_returns.insert(block, MachineReturn { scratch });
+            } else {
+                all_exits_known = false;
+            }
+        }
+        if matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&block) {
+            return_exits.push(n);
+            writes.retain(|&r| fact_at_exit(n, r).is(Entry::Register(r)));
+            restores_stack &= stack_at_exit[n] == Some(0);
+        }
+    }
+    if !all_exits_known || return_exits.is_empty() { return; }
+    if restores_stack {
+        // SP reads and writes still participate in actual address computation.
+        frame.preserved_registers.insert(abi.stack_pointer);
+    }
+    if writes.is_empty() { return; }
+    frame.preserved_registers.extend(&writes);
+    let mut restoring = BTreeMap::new();
+    let mut seen = vec![false; facts.len()];
+    let mut pending = Vec::new();
+    for n in return_exits {
+        pending.extend(writes.iter().map(|&r| reg_at_exit(n, r)));
+    }
+    // Only the writes actually reaching a normal exit are restoration candidates.
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut seen[id], true) { continue; }
+        match &flow.rules[id] {
+            Rule::Join(ids) => pending.extend(ids),
+            Rule::Write(value, site) => { restoring.insert(*site, (id, *value)); }
+            Rule::Unknown | Rule::Entry(_) | Rule::Copy(_) | Rule::Select(_)
+            | Rule::Load(..) | Rule::Convert(..) | Rule::Other(_) => {}
+        }
+    }
+    // A real payload use of any load in a save web walks back to its stores. As
+    // a result, a save may also be a real entry-register input on the same path.
+    let terminal_host = f.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(_))
+        && b.insts.iter().any(|i| matches!(i.op, Op::Trap(_))));
+    let save_only = |site| !terminal_host && stores.get(&site).is_some_and(|&id| {
+        matches!(facts[id], Fact::Exact { entry: Entry::Register(reg), .. } if frame.preserved_registers.contains(&reg))
+    });
+    let mut bookkeeping = Vec::new();
+    for (n, b) in f.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            let site = Site::Inst(BlockId(n as u32), i);
+            if let Some(&(_, value)) = restoring.get(&site) {
+                bookkeeping.push(value);
+                continue;
+            }
+            if inst.op.is_pure() || matches!(inst.op, Op::ReadReg(..)) {
+                continue;
+            }
+            let args = if matches!(inst.op, Op::WriteMem(_)) && save_only(site) {
+                bookkeeping.push(flow.operand(&inst.args[1]));
+                &inst.args[..1]
+            } else {
+                &inst.args
+            };
+            pending.extend(args.iter().map(|arg| flow.operand(arg)));
+        }
+        if matches!(b.term, Term::Return(_) | Term::IndirectJump { .. }) {
+            let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
+            pending.extend(abi.results.iter().filter(|&&reg| Some(reg) != scratch).map(|&r| reg_at_exit(n, r)));
+        } else if matches!(b.term, Term::Call { .. }) {
+            // Explicit and implicit register arguments can make a restored value a real use.
+            pending.extend(abi.args.iter().chain(abi.callee_saved).map(|&r| reg_at_exit(n, r)));
+        }
+        match &b.term {
+            Term::Jump(_) => (),
+            Term::BranchIf { cond, .. } => pending.push(flow.operand(cond)),
+            Term::Call { target, context, .. } | Term::IndirectJump { target, context } => {
+                pending.extend([flow.operand(target), flow.operand(context)]);
+            }
+            Term::Return(args) => pending.extend(args.iter().map(|arg| flow.operand(arg))),
+            Term::TrapExit(_) => (),
+        }
+    }
+    let trace = |mut pending: Vec<Id>| {
+        let mut visited = vec![false; facts.len()];
+        while let Some(id) = pending.pop() {
+            if id == UNKNOWN || std::mem::replace(&mut visited[id], true) { continue; }
+            pending.extend(flow.rules[id].inputs());
+        }
+        visited
+    };
+    let real = trace(pending);
+    let bookkeeping = trace(bookkeeping);
+    frame.restore_writes.extend(restoring.into_iter().filter_map(|(site, (id, _))| (!real[id]).then_some(site)));
+    for (site, reg, id) in read_sites {
+        if frame.preserved_registers.contains(&reg) && bookkeeping[id] && !real[id] {
+            frame.save_reads.insert(site);
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use super::{
     Focus, Input, SatSample, SatStatus, SliceDirection, address, analyzed_site, frame_contract, hex,
-    objects, regs, write_row,
+    objects, regs, site, write_row,
 };
 use crate::{
     Node, Signature,
@@ -150,8 +150,14 @@ fn present_effects(effects: &Effects) -> Value {
         "read_regs": regs(&effects.register_inputs),
         "register_scope": "explicit_accesses_not_implicit_fault_snapshots",
         "write_regs": regs(&effects.register_outputs),
+        "preserved_entry_regs": regs(&effects.preserved_registers),
         "register_coverage": coverage(extra_state),
         "memory_read_count": effects.memory_reads.len(),
+        "immutable_read_count": effects.immutable_reads.len(),
+        "immutable_read_sites": effects.immutable_reads.iter().take(MAX_SAMPLES).map(|&(function, where_)| {
+            json!({"function": address(function), "site": site(where_)})
+        }).collect::<Vec<_>>(),
+        "immutable_read_sites_omitted": effects.immutable_reads.len().saturating_sub(MAX_SAMPLES),
         "memory_write_count": effects.memory_writes.len(),
         "memory_read_coverage": coverage(unknown_memory_read),
         "memory_write_coverage": coverage(unknown_memory_write),
