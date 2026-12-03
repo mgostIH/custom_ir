@@ -2,13 +2,17 @@
 mod domain;
 mod facts;
 mod relations;
-pub use facts::{SaturationCounts, compare_saturation, optimize_with_fact_sources, optimize_with_facts};
+pub use facts::{
+    SaturationCounts, compare_saturation, optimize_with_fact_sources, optimize_with_facts,
+    optimize_with_rule_packs,
+};
 
 pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
 pub use relations::Relation;
 
-use ir_core::{ast::*, verify::verify};
+use arch_common::Abi;
+use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, verify::verify};
 use ir_passes::ReadOnlyImage;
 use relations::{Comparison, Phi, Relations, Work as RelationWork};
 use std::{
@@ -28,6 +32,25 @@ type Refinements = [Option<(ValueId, AbsVal)>; 4];
 struct State {
     values: Env,
     relations: Relations,
+    preserves_entry_sp: bool,
+}
+
+/// This bitvector is available only while the register still holds its entry value.
+struct EntryStackPointer {
+    reg: RegId,
+    value: AbsVal,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Assumptions<'a, 'image> {
+    image: Option<&'a ReadOnlyImage<'image>>,
+    entry_sp: Option<&'a EntryStackPointer>,
+}
+
+impl Assumptions<'_, '_> {
+    fn entry(self) -> State {
+        State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() }
+    }
 }
 
 #[derive(Default)]
@@ -223,7 +246,7 @@ impl ValueAnalysis {
     }
 
     fn branch(&self, f: &Function, env: &State, cond: &Operand, truth: bool) -> Option<Guard> {
-        let State { values, relations } = env;
+        let State { values, relations, .. } = env;
         let id = |operand: &Operand| match operand {
             Operand::Value(id) => Some(*id),
             Operand::Imm(_) => None,
@@ -321,14 +344,25 @@ impl ValueAnalysis {
         state: &mut State,
         scratch: &mut Scratch,
         budget: &mut Budget,
-        image: Option<&ReadOnlyImage<'_>>,
+        assumptions: Assumptions<'_, '_>,
     ) -> Result<(), String> {
         budget.spend(1)?;
-        let State { values, relations } = state;
+        let State { values, relations, preserves_entry_sp } = state;
         let mut track = !scratch.relations.exhausted();
         let mut dirty = false;
         for inst in &body.insts {
             budget.spend(1 + inst.args.len() + inst.results.len())?;
+            if *preserves_entry_sp && let Some(sp) = assumptions.entry_sp {
+                if inst.op == Op::ReadReg(sp.reg, sp.value.width()) {
+                    values.insert(inst.results[0].id, sp.value);
+                    continue;
+                }
+                if matches!(inst.op, Op::WriteReg(reg, _) if reg == sp.reg)
+                    || MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
+                {
+                    *preserves_entry_sp = false;
+                }
+            }
             scratch.args.clear();
             scratch
                 .args
@@ -340,7 +374,7 @@ impl ValueAnalysis {
                     track = false;
                 }
             }
-            if let Some(image) = image
+            if let Some(image) = assumptions.image
                 && let Op::ReadMem(access) = inst.op
                 && access.width.bits() <= 64
                 && let Some((_, bits)) = crate::literal::exact_read(image, scratch.args[0], access)
@@ -354,6 +388,10 @@ impl ValueAnalysis {
                     values.insert(result.id, value);
                 }
             }
+        }
+        // The continuation may observe registers changed by the callee.
+        if matches!(body.term, Term::Call { .. }) {
+            *preserves_entry_sp = false;
         }
         if !track {
             relations.clear();
@@ -378,7 +416,7 @@ impl ValueAnalysis {
             params,
             widen,
         } = incoming;
-        let State { values: env, relations } = state;
+        let State { values: env, relations, preserves_entry_sp } = state;
         let facts = &guard.values;
         let next_relations = |work: &mut RelationWork| {
             relations.on_edge(
@@ -390,6 +428,11 @@ impl ValueAnalysis {
             )
         };
         if let Some(old) = entry {
+            // Every incoming path (including reentry) must preserve the initial SP.
+            let sp_changed = old.preserves_entry_sp && !*preserves_entry_sp;
+            if sp_changed {
+                old.preserves_entry_sp = false;
+            }
             // Top is absorbing for join, so only existing non-top facts can change.
             budget.spend(old.values.capacity())?;
             let mut values_changed = false;
@@ -426,7 +469,7 @@ impl ValueAnalysis {
                 old.relations.join(&next, work)
             };
             Ok(Changed {
-                values: values_changed,
+                values: values_changed || sp_changed,
                 relations: relations_changed,
             })
         } else {
@@ -453,6 +496,7 @@ impl ValueAnalysis {
             *entry = Some(State {
                 values: first,
                 relations: next_relations(work),
+                preserves_entry_sp: *preserves_entry_sp,
             });
             Ok(Changed {
                 values: true,
@@ -700,6 +744,27 @@ pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
     analyze_verified(f)
 }
 
+/// Analyze with the explicit assumption that the ABI's architectural stack
+/// pointer is aligned at external function entry. This assumption does not
+/// constrain function parameters, replacement register values, or calls.
+/// Results, including definition known bits, are conditional on this contract.
+pub fn analyze_with_entry_stack_alignment(f: &Function, abi: &Abi<'_>) -> Result<ValueAnalysis, String> {
+    verify(f)?;
+    if abi.pointer_width.bits() > 64 {
+        return Err("stack pointer width exceeds 64 bits".into());
+    }
+    if !abi.stack_alignment.is_power_of_two() {
+        return Err("entry stack alignment must be a power of two".into());
+    }
+    let entry_sp = (abi.stack_alignment > 1).then(|| EntryStackPointer {
+        reg: abi.stack_pointer,
+        value: AbsVal::top(abi.pointer_width)
+            .restrict_known_bits(u64::from(abi.stack_alignment - 1), 0)
+            .expect("an aligned pointer always has a witness"),
+    });
+    analyze_verified_with(f, Assumptions { image: None, entry_sp: entry_sp.as_ref() })
+}
+
 /// Analyze a function already checked by the IR verifier.
 pub(crate) fn analyze_verified(f: &Function) -> Result<ValueAnalysis, String> {
     analyze_verified_with_image(f, None)
@@ -709,6 +774,13 @@ pub(crate) fn analyze_verified_with_image(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<ValueAnalysis, String> {
+    analyze_verified_with(f, Assumptions { image, entry_sp: None })
+}
+
+fn analyze_verified_with(
+    f: &Function,
+    assumptions: Assumptions<'_, '_>,
+) -> Result<ValueAnalysis, String> {
     // A snapshot may contain every dominating definition. A fixed allowance
     // for the whole graph used to reject ordinary, branch-heavy functions
     // just for copying/joining their environments. Allow several complete
@@ -717,13 +789,13 @@ pub(crate) fn analyze_verified_with_image(
         n.saturating_add(b.params.len()).saturating_add(b.insts.len())
     });
     let work = f.blocks.len().saturating_mul(size).saturating_mul(12).clamp(MIN_WORK, MAX_WORK);
-    analyze_with_budget(f, Budget(work), image)
+    analyze_with_budget(f, Budget(work), assumptions)
 }
 
 fn analyze_with_budget(
     f: &Function,
     mut budget: Budget,
-    image: Option<&ReadOnlyImage<'_>>,
+    assumptions: Assumptions<'_, '_>,
 ) -> Result<ValueAnalysis, String> {
     let Cfg {
         order,
@@ -756,7 +828,7 @@ fn analyze_with_budget(
         exits: vec![None; n],
     };
     let mut entries = vec![None; n];
-    entries[0] = Some(State::default());
+    entries[0] = Some(assumptions.entry());
     let mut pending = BinaryHeap::from([Reverse(0)]);
     let mut queued = vec![false; n];
     let mut backedge_updates = vec![0; n];
@@ -771,7 +843,7 @@ fn analyze_with_budget(
         budget.spend(entry.values.capacity())?;
         let mut env = entry.clone();
         let body = &f.blocks[block];
-        analysis.evaluate(body, &mut env, &mut scratch, &mut budget, image)?;
+        analysis.evaluate(body, &mut env, &mut scratch, &mut budget, assumptions)?;
 
         for (edge, guard) in analysis.outgoing(f, body, &env) {
             budget.spend(1)?;
@@ -819,7 +891,7 @@ fn analyze_with_budget(
                 &mut entries,
                 &mut scratch,
                 &mut budget,
-                image,
+                assumptions,
             )?;
         }
     }
@@ -841,13 +913,13 @@ fn narrow(
     entries: &mut [Option<State>],
     scratch: &mut Scratch,
     budget: &mut Budget,
-    image: Option<&ReadOnlyImage<'_>>,
+    assumptions: Assumptions<'_, '_>,
 ) -> Result<(), String> {
     // Collect every predecessor using the same snapshot. In particular, a later
     // backedge must not be missing when we replace a loop header's old facts.
     budget.spend(entries.len() + order.len())?;
     entries.fill_with(|| None);
-    entries[0] = Some(State::default());
+    entries[0] = Some(assumptions.entry());
     for &block in order {
         let Some(env) = &analysis.exits[block] else {
             continue;
@@ -885,7 +957,7 @@ fn narrow(
             analysis.exits[block] = None;
             continue;
         };
-        analysis.evaluate(&f.blocks[block], &mut env, scratch, budget, image)?;
+        analysis.evaluate(&f.blocks[block], &mut env, scratch, budget, assumptions)?;
         budget.spend(old.values.capacity())?;
         analysis.exits[block] = meet_exit(env, old, &mut scratch.relations);
     }
@@ -904,6 +976,7 @@ fn meet_exit(mut env: State, old: &State, work: &mut RelationWork) -> Option<Sta
         }
     }
     env.relations.meet(&old.relations, work);
+    env.preserves_entry_sp |= old.preserves_entry_sp;
     Some(env)
 }
 
@@ -1352,7 +1425,7 @@ mod tests {
         )?;
         verify(&f)?;
         assert_eq!(
-            analyze_with_budget(&f, Budget(5), None).expect_err("insufficient work budget"),
+            analyze_with_budget(&f, Budget(5), Assumptions::default()).expect_err("insufficient work budget"),
             "value analysis exceeds work budget",
         );
         Ok(())
@@ -1379,7 +1452,7 @@ mod tests {
                 &mut entries,
                 &mut Scratch::default(),
                 &mut Budget(2 * f.blocks.len()),
-                None,
+                Assumptions::default(),
             )
             .expect_err("no budget remains for narrowing the edge"),
             "value analysis exceeds work budget",

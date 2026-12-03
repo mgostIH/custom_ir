@@ -8,11 +8,18 @@
   ; Derived literals, not IR operations: allOnes(w) >> k and 2^k.
   (OnesLshr i64 i64 :cost 0)
   (Pow2 i64 i64 :cost 0)
+  ; Width-modular calculations on two small, exact literal operands.
+  (KAdd i64 i64 i64 :cost 0)
+  (KAnd i64 i64 i64 :cost 0)
+  (KOr i64 i64 i64 :cost 0)
+  (KShl i64 i64 i64 :cost 0)
   (Not i64 E)
   (Neg i64 E)
   (Add i64 E E)
   (Sub i64 E E)
   (Mul i64 E E)
+  (Sdiv i64 E E)
+  (Concat i64 i64 i64 E E)
   (And i64 E E)
   (Or i64 E E)
   (Xor i64 E E)

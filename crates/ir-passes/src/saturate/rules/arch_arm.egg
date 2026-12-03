@@ -1,0 +1,23 @@
+; ARM7TDMI LDR/LDRH rotate by eight times the low address bits. The
+; fact belongs to the masked count, not to the memory value or its address.
+; rule: arm-aligned-load-rotate
+(rewrite (Rotr 32 value (Shl 32 count (K 32 3))) value :when ((FactZero 32 count)))
+; rule: arm-word-rotate-multiple
+(rewrite (Rotr 32 value (Shl 32 count (K 32 5))) value)
+
+; Project the Thumb C flag from expanded arithmetic. On subtraction C is
+; the complement of the borrow bit, including for equal operands.
+; rule: thumb-add-carry
+(rewrite (Sign 33 (Add 33 (Zext 33 32 a) (Zext 33 32 b))) (Ult 32 (Not 32 a) b))
+; rule: thumb-sub-no-borrow
+(rewrite (Not 1 (Sign 33 (Sub 33 (Zext 33 32 a) (Zext 33 32 b)))) (Ule 32 b a))
+; rule: thumb-invert-borrow
+(rewrite (Not 1 (Ult 32 a b)) (Ule 32 b a))
+
+; Thumb/agbcc frequently narrows a word to a halfword and then to a byte.
+; rule: thumb-half-byte-mask
+(rewrite (And 32 (And 32 x (K 32 65535)) (K 32 255)) (And 32 x (K 32 255)))
+; rule: thumb-half-cast-byte-mask
+(rewrite (And 32 (Zext 32 16 (Low 16 32 x)) (K 32 255)) (And 32 x (K 32 255)))
+; rule: thumb-byte-cast-half-mask
+(rewrite (And 32 (Zext 32 8 x) (K 32 65535)) (Zext 32 8 x))

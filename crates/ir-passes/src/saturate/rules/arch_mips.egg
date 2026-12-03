@@ -1,0 +1,21 @@
+; Word pointer arithmetic in 64-bit GPRs is observable only in the low word
+; when it feeds a word operation. Leave the outer sign extension, if any.
+; rule: mips-word-add
+(rewrite (Low 32 64 (Add 64 (Sext 64 32 a) (Sext 64 32 b))) (Add 32 a b))
+; rule: mips-word-sub
+(rewrite (Low 32 64 (Sub 64 (Sext 64 32 a) (Sext 64 32 b))) (Sub 32 a b))
+; rule: mips-word-add-immediate
+(rewrite (Low 32 64 (Add 64 (Sext 64 32 a) (K 64 c))) (Add 32 a (K 32 c)))
+
+; SLT/SLTIU writes 0/1 to the full 64-bit GPR. Later tests need not
+; materialize that widened boolean.
+; rule: mips-wide-flag-eq-zero
+(rewrite (Eq 64 (Zext 64 1 flag) (K 64 0)) (Not 1 flag))
+; rule: mips-wide-flag-ne-zero
+(rewrite (Ne 64 (Zext 64 1 flag) (K 64 0)) flag)
+; rule: mips-wide-flag-eq-one
+(rewrite (Eq 64 (Zext 64 1 flag) (K 64 1)) flag)
+; rule: mips-wide-flag-ne-one
+(rewrite (Ne 64 (Zext 64 1 flag) (K 64 1)) (Not 1 flag))
+; rule: mips-sltiu-wide-flag-one
+(rewrite (Ult 64 (Zext 64 1 flag) (K 64 1)) (Not 1 flag))

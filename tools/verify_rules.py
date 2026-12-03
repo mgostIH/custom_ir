@@ -20,7 +20,8 @@ from pathlib import Path
 
 import z3
 
-REGISTRY = Path(__file__).resolve().parents[1] / "crates/ir-passes/src/saturate.egg"
+RULE_DIR = Path(__file__).resolve().parents[1] / "crates/ir-passes/src/saturate/rules"
+PACKS = ("core.egg", "idioms.egg", "arch_arm.egg", "arch_mips.egg", "arch_x86.egg")
 WIDTHS = (1, 2, 8, 32, 64, 128, 512, 513, 514, 515)
 FACT_MAX_WIDTH = 64
 FACT_RELATIONS = {
@@ -68,6 +69,7 @@ def rules(source: str, *, fragment: bool = False) -> list[Rule]:
     result = []
     names = set()
     declarations = set()
+    has_datatype = has_root = False
     has_mask_bridge = False
     name = None
     for token in re.findall(r";[^\n]*|[()]|[^\s();]+", source):
@@ -84,9 +86,16 @@ def rules(source: str, *, fragment: bool = False) -> list[Rule]:
             form = tuple(stack.pop())
             if stack:
                 stack[-1].append(form)
-            elif name is None and (form[:1] == ("datatype",) or form == ("function", "Root", ("i64",), "E", ":no-merge")):
-                continue
-            elif name is None and len(form) == 3 and form[0] == "relation":
+            elif name is None and not has_datatype and form[:2] == ("datatype", "E"):
+                fields = form[2:]
+                if (len(fields) != len(CONSTRUCTOR_SIGNATURES)
+                        or set(fields) != CONSTRUCTOR_SIGNATURES):
+                    raise ValueError(f"unsupported constructor signatures in datatype E: {fields}")
+                has_datatype = True
+            elif (name is None and has_datatype and not has_root
+                  and form == ("function", "Root", ("i64",), "E", ":no-merge")):
+                has_root = True
+            elif name is None and has_root and len(form) == 3 and form[0] == "relation":
                 _, relation, signature = form
                 if (not isinstance(relation, str) or relation not in RELATION_SIGNATURES
                         or signature != RELATION_SIGNATURES[relation] or relation in declarations):
@@ -119,6 +128,8 @@ def rules(source: str, *, fragment: bool = False) -> list[Rule]:
             raise ValueError(f"unexpected token: {token}")
     if stack or name or not result:
         raise ValueError("unclosed, unlabelled, or empty rule registry")
+    if not fragment and not has_root:
+        raise ValueError("missing datatype E or Root declaration")
     if not has_mask_bridge and (not fragment or declarations):
         raise ValueError("missing known-bits-zero bridge")
     return result
@@ -128,6 +139,8 @@ BINARY = {
     "Add": operator.add,
     "Sub": operator.sub,
     "Mul": operator.mul,
+    # BitVecRef division is SMT-LIB bvsdiv, including the total cases.
+    "Sdiv": operator.truediv,
     "And": operator.and_,
     "Or": operator.or_,
     "Xor": operator.xor,
@@ -147,6 +160,19 @@ COMPARE = {
     "Slt": operator.lt,
     "Sle": operator.le,
 }
+LITERAL_OPS = {"KAdd": "Add", "KAnd": "And", "KOr": "Or", "KShl": "Shl"}
+CONSTRUCTOR_SIGNATURES = {
+    *((op, "i64", "E", "E") for op in BINARY.keys() | COMPARE.keys()),
+    *((op, "i64", "E") for op in UNARY.keys() | {"Sign"}),
+    *((op, "i64", "i64", "E") for op in ("Zext", "Sext", "Low")),
+    *((op, "i64", "i64", ":cost", "0") for op in ("Leaf", "K", "OnesLshr", "Pow2")),
+    *((op, "i64", "i64", "i64", ":cost", "0") for op in LITERAL_OPS),
+    ("Ones", "i64", ":cost", "0"),
+    ("Concat", "i64", "i64", "i64", "E", "E"),
+    ("Slice", "i64", "i64", "i64", "E"),
+    ("Select", "i64", "E", "E", "E"),
+}
+META = re.compile(r"[a-z][a-z0-9_]*")
 
 
 @dataclass(frozen=True)
@@ -238,28 +264,29 @@ class Model:
         self.well_sorted = z3.simplify(z3.And(*self.constraints))
 
     def integer(self, expr, bind=False):
-        if isinstance(expr, str) and re.fullmatch(r"-?\d+", expr):
-            return z3.IntVal(int(expr))
-        if isinstance(expr, str) and re.fullmatch(r"[a-z][a-z0-9_]*", expr):
+        if isinstance(expr, str) and re.fullmatch(r"[0-9]+", expr):
+            number = int(expr)
+            if number <= MAX_LITERAL:
+                return z3.IntVal(number)
+            raise ValueError(f"integer outside the host u16 domain: {expr}")
+        if isinstance(expr, str) and META.fullmatch(expr) and expr not in self.values:
             if expr not in self.ints:
                 if not bind:
                     raise ValueError(f"unbound integer metavariable: {expr}")
                 self.ints[expr] = z3.Int(f"integer:{expr}")
             return self.ints[expr]
-        match expr:
-            case ("+", a, b):
-                return self.integer(a) + self.integer(b)
-            case ("-", a, b):
-                return self.integer(a) - self.integer(b)
-            case _:
-                raise ValueError(f"unsupported integer expression: {expr}")
+        raise ValueError(f"unsupported integer index: {expr}")
+
+    def guard_arg(self, expr):
+        if isinstance(expr, tuple) and len(expr) == 3 and expr[0] == "+":
+            return self.integer(expr[1]) + self.integer(expr[2])
+        return self.integer(expr)
 
     def guard(self, form):
-        operators = {"=": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
-                     ">": operator.gt, ">=": operator.ge}
+        operators = {"=": operator.eq, "<": operator.lt, "<=": operator.le}
         match form:
             case (op, a, b) if op in operators:
-                return operators[op](self.integer(a), self.integer(b))
+                return operators[op](self.guard_arg(a), self.guard_arg(b))
             case _:
                 raise ValueError(f"unsupported rewrite guard: {form}")
 
@@ -300,7 +327,7 @@ class Model:
         match form:
             case str(name):
                 if name not in self.values:
-                    if rhs or expected is None:
+                    if rhs or expected is None or not META.fullmatch(name) or name in self.ints:
                         raise ValueError(f"unbound value metavariable: {name}")
                     self.values[name] = expected
                 t = Term("Var", self.values[name], payload=name)
@@ -311,11 +338,25 @@ class Model:
                 # No exponentiation of symbolic widths: u16 K already fits at >=16.
                 self.constraints.extend(z3.Implies(w == n, k < 2**n) for n in range(1, 16))
                 t = Term("K", w, payload=k)
+            case (op, bits, a, b) if op in LITERAL_OPS:
+                w = self.width(bits, rhs)
+                # Derived literals accept the whole u16 domain, unlike K:
+                # it is the result of the operation that wraps to width w.
+                immediates = [self.integer(x, not rhs) for x in (a, b)]
+                for k in immediates:
+                    self.constraints.extend((k >= 0, k <= MAX_LITERAL))
+                t = Term(op, w, tuple(Term("K", w, payload=k) for k in immediates))
             case ("Ones", bits):
                 t = Term("Ones", self.width(bits, rhs))
             case (op, bits, literal) if op in ("OnesLshr", "Pow2"):
                 w = self.width(bits, rhs)
-                k = self.integer(literal, not rhs)
+                if op == "Pow2" and isinstance(literal, tuple) and len(literal) == 3:
+                    sub, base, one = literal
+                    if sub != "-" or one != "1":
+                        raise ValueError(f"unsupported power exponent: {literal}")
+                    k = self.integer(base) - 1
+                else:
+                    k = self.integer(literal, not rhs)
                 self.constraints.extend((k >= 0, k <= MAX_LITERAL if op == "OnesLshr" else k < w))
                 t = Term(op, w, payload=k)
             case (op, bits, a, b) if op in BINARY or op in COMPARE:
@@ -335,8 +376,14 @@ class Model:
             case ("Slice", out, orig, low, a):
                 w, src = self.width(out, rhs), self.width(orig, rhs)
                 lo = self.integer(low, not rhs)
-                self.constraints.extend((lo >= 0, lo + w <= src))
+                self.constraints.extend((lo >= 0, lo <= MAX_LITERAL, lo + w <= src))
                 t = Term("Slice", w, (child(a, src),), lo)
+            case ("Concat", out, high_width, low_width, high, low):
+                w = self.width(out, rhs)
+                hi = self.width(high_width, rhs)
+                lo = self.width(low_width, rhs)
+                self.constraints.append(w == hi + lo)
+                t = Term("Concat", w, (child(high, hi), child(low, lo)))
             case ("Select", bits, c, a, b):
                 w = self.width(bits, rhs)
                 t = Term("Select", w, (child(c, z3.IntVal(1)), child(a, w), child(b, w)))
@@ -347,8 +394,10 @@ class Model:
         return t
 
 
-def solver_for(*clauses):
-    solver = z3.Solver()
+def solver_for(*clauses, finite_indices=False):
+    # QF_FD lowers bounded integer indices before mixing them with bitvectors,
+    # avoiding the expense of reasoning through symbolic Int2BV conversions.
+    solver = z3.SolverFor("QF_FD") if finite_indices else z3.Solver()
     solver.set(timeout=2_000)
     solver.add(*clauses)
     return solver
@@ -387,6 +436,12 @@ def bitvector(term, replacements, amounts):
         # the truncated BV count, which is exact on the non-saturating branch.
         return z3.If(k >= w, z3.BitVecVal(0, w), z3.LShR(z3.BitVecVal(-1, w), amount))
     args = [bitvector(a, replacements, amounts) for a in term.args]
+    if op == "KShl":
+        k = ground(term.args[1].payload, replacements)
+        # Compare the natural count before using its truncated BV encoding.
+        return z3.If(k >= w, z3.BitVecVal(0, w), args[0] << args[1])
+    if op in LITERAL_OPS:
+        return BINARY[LITERAL_OPS[op]](*args)
     if op in BINARY:
         return BINARY[op](*args)
     if op in UNARY:
@@ -405,6 +460,8 @@ def bitvector(term, replacements, amounts):
             return z3.Extract(a.size() - 1, a.size() - 1, a)
         case "Select":
             return z3.If(a != 0, args[1], args[2])
+        case "Concat":
+            return z3.Concat(*args)
         case "Slice":
             lo = ground(term.payload, replacements)
             if z3.is_int_value(lo):
@@ -429,6 +486,19 @@ def integer_value(term):
             return z3.IntVal(-1)
         case "Add" | "Sub" | "Mul":
             return BINARY[term.op](*(integer_value(a) for a in term.args))
+        case "KAdd":
+            return sum(integer_value(a) for a in term.args)
+        case "Shl" | "KShl" if term.args[1].op == "K":
+            a, b = term.args
+            k = b.payload
+            # For a non-saturating shift multiplication by 2**k is exact
+            # modulo 2**w. Every actual power function embeds in this model.
+            if z3.is_int_value(k) and k.as_long() <= 64:
+                power = z3.IntVal(1 << k.as_long())
+            else:
+                pow2 = z3.Function("integer-power-of-two", z3.IntSort(), z3.IntSort())
+                power = pow2(k)
+            return z3.If(k < term.width, integer_value(a) * power, 0)
         case "Neg":
             return -integer_value(term.args[0])
         case "Not":
@@ -450,6 +520,12 @@ class IndexedBits:
     def count(self, term):
         if term.op == "K":
             return term.payload
+        if term.op == "KAdd":
+            total = sum(a.payload for a in term.args)
+            result = total  # Above 16 bits the sum of two u16s cannot wrap.
+            for w in range(1, 17):
+                result = z3.If(term.width == w, total % 2**w, result)
+            return result
         if term.op == "Var":
             n = self.counts.setdefault(term.payload, z3.Int(f"unsigned:{term.payload}"))
             # Overapproximate unsigned counts; even if this variable is also used
@@ -492,8 +568,8 @@ class IndexedBits:
                 return self.bit(a, i + term.payload)
             case "Not":
                 return z3.Not(self.bit(a, i))
-            case "And" | "Or" | "Xor":
-                combine = {"And": z3.And, "Or": z3.Or, "Xor": z3.Xor}[op]
+            case "And" | "Or" | "Xor" | "KAnd" | "KOr":
+                combine = {"And": z3.And, "Or": z3.Or, "Xor": z3.Xor}[LITERAL_OPS.get(op, op)]
                 return combine(self.bit(a, i), self.bit(rest[0], i))
             case "Low":
                 return self.bit(a, i)
@@ -503,12 +579,15 @@ class IndexedBits:
                 return z3.And(i < a.width, self.bit(a, i))
             case "Sext":
                 return self.bit(a, z3.If(i < a.width, i, a.width - 1))
-            case "Shl" | "Lshr" | "Ashr" | "Rotl" | "Rotr":
+            case "Concat":
+                b, = rest
+                return z3.If(i < b.width, self.bit(b, i), self.bit(a, i - b.width))
+            case "Shl" | "Lshr" | "Ashr" | "Rotl" | "Rotr" | "KShl":
                 n = self.count(rest[0])
                 if op in ("Rotl", "Rotr"):
                     n = self.rotation(n, w)
                 match op:
-                    case "Shl":
+                    case "Shl" | "KShl":
                         return z3.And(i >= n, self.bit(a, i - n))
                     case "Lshr":
                         return z3.And(i + n < w, self.bit(a, i + n))
@@ -652,7 +731,7 @@ def parametric(model):
     return "symbolic powers and unsigned values" if query.check() == z3.unsat else None
 
 
-def check_instance(model, replacements, premise, algebra):
+def check_instance(model, replacements, premise, algebra, *, finite_indices=False):
     # Expensive wide symbolic barrel shifts are already covered by the bit-index
     # proof. Cross-check actual bitvectors at endpoints and around saturation,
     # preserving all other operand bits as symbolic. Narrow counts stay symbolic.
@@ -667,7 +746,8 @@ def check_instance(model, replacements, premise, algebra):
         amounts = dict(zip(boundary, selected, strict=True))
         left, right = (bitvector(term, replacements, amounts) for term in (model.left, model.right))
         if model.facts:
-            solver = solver_for(premise, *(fact.concrete(replacements, amounts) for fact in model.facts))
+            facts = [fact.concrete(replacements, amounts) for fact in model.facts]
+            solver = solver_for(premise, *facts, finite_indices=finite_indices)
             if checked(solver) == z3.unsat:
                 continue
         applicable = True
@@ -676,7 +756,7 @@ def check_instance(model, replacements, premise, algebra):
             if model.facts:
                 solver.add(disequality)
             else:
-                solver = solver_for(premise, disequality)
+                solver = solver_for(premise, disequality, finite_indices=finite_indices)
             if checked(solver) == z3.sat:
                 assignment = solver.model()
                 widths = ", ".join(f"{var}={value}" for var, value in replacements)
@@ -696,6 +776,13 @@ def prove(rule: Rule) -> tuple[int, str]:
         raise ValueError(f"rewrite is not sort-preserving: {ill_sorted.model()}")
 
     dimensions = [model.ints[w] for w in sorted(model.widths)]
+    if not dimensions:
+        # All BV sorts are fixed. Keep every input and literal index symbolic;
+        # this is exhaustive, with no sampling or width-generic lemma needed.
+        if not check_instance(model, [], model.match, None, finite_indices=bool(model.ints)):
+            raise Infeasible("no well-typed input satisfies the fact guard")
+        return 1, "exhaustive symbolic bitvectors"
+
     instances = 0
     algebra = parametric(model)
     extra = [v for k, v in model.ints.items() if k not in model.widths]
@@ -732,7 +819,7 @@ def prove(rule: Rule) -> tuple[int, str]:
 
 
 def controls():
-    wrong, infeasible, wrong_bias, wrong_shift, wrong_mask, wrong_sext, wrong_zext, impossible_fact = rules("""
+    specimens = rules("""
         ; rule: wrong
         (rewrite (Add w a (K w 1)) a)
         ; rule: infeasible
@@ -751,15 +838,52 @@ def controls():
         (rewrite (Zext w k (Low k w a)) a :when ((FactSignExt w k a)))
         ; rule: infeasible-fact-width
         (rewrite (And w a b) a :when ((FactAndIdentity w a b) (< 64 w)))
+        ; rule: wrong-divide-bias
+        (rewrite (Sdiv 32 a (K 32 2)) (Ashr 32 a (K 32 1)))
+        ; rule: wrong-derived-shift
+        (rewrite (Shl w (Mul w a (K w c)) (K w k))
+                 (Mul w a (KShl w k c)))
+        ; rule: wrong-derived-mask
+        (rewrite (And w (And w a (K w c)) (K w d)) (And w a (KOr w c d)))
+        ; rule: wrong-fixed-symbolic-count
+        (rewrite (Select 32 (Eq 32 b (K 32 7)) (Shl 32 a b) a) a)
+        ; rule: wrong-concat-order
+        (rewrite (Concat 16 8 8 a b) (Concat 16 8 8 b a))
+        ; rule: wrong-concat-width
+        (rewrite (Concat 16 8 8 a b) (Concat 16 8 7 a (Low 7 8 b)))
+        ; rule: wrong-fixed-symbolic-overflow
+        (rewrite (KAdd 8 c k) (K 8 0) :when ((= (+ c k) 65535)))
+        ; rule: fixed-saturated-count
+        (rewrite (KShl 3 1 8) (K 3 0))
+        ; rule: fixed-wide-shift
+        (rewrite (KShl 80 1 70) (Pow2 80 70))
+        ; rule: fixed-modular-literal
+        (rewrite (KAdd 8 c k) (K 8 0) :when ((= (+ c k) 256)))
+        ; rule: fixed-signed-divide-by-zero
+        (rewrite (Sdiv 8 (K 8 128) (K 8 0)) (K 8 1))
+        ; rule: fixed-signed-divide-overflow
+        (rewrite (Sdiv 8 (K 8 128) (K 8 255)) (K 8 128))
+        ; rule: generic-division-not-sampled
+        (rewrite (Sdiv w a (K w 1)) a :when ((< 1 w)))
     """, fragment=True)
-    for rule, expected in (
-        (wrong, Counterexample), (infeasible, Infeasible), (wrong_bias, Counterexample),
-        (wrong_shift, Counterexample), (wrong_mask, Counterexample),
-        (wrong_sext, Counterexample), (wrong_zext, Counterexample), (impossible_fact, Infeasible),
-    ):
+    checks = {
+        "infeasible": (Infeasible, "no well-typed match"),
+        "infeasible-fact-width": (Infeasible, "no well-typed match"),
+        "wrong-concat-width": (ValueError, "rewrite is not sort-preserving"),
+        "generic-division-not-sampled": (
+            ValueError, "bounded BV checks passed but no width-parametric proof was established"
+        ),
+    }
+    for rule in specimens:
+        if rule.name.startswith("fixed-"):
+            prove(rule)
+            continue
+        expected, prefix = checks.get(rule.name, (Counterexample, ""))
         try:
             prove(rule)
-        except expected:
+        except expected as error:
+            if not str(error).startswith(prefix):
+                raise
             continue
         raise ValueError(f"{rule.name} control was not rejected")
 
@@ -768,7 +892,8 @@ def main() -> int:
     try:
         controls()
         print("controls: counterexamples and infeasible index/fact domains detected")
-        for rule in rules(REGISTRY.read_text(encoding="utf-8")):
+        source = "\n".join((RULE_DIR / pack).read_text(encoding="utf-8") for pack in PACKS)
+        for rule in rules(source):
             try:
                 cases, algebra = prove(rule)
             except ValueError as error:

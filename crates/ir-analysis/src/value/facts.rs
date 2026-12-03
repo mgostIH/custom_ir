@@ -1,13 +1,14 @@
 //! The point at which a path-sensitive analysis may safely specialize *all* uses of SSA.
 use super::{ValueAnalysis, analyze};
 use ir_core::{ast::{Function, ValueId}, verify::verify};
-use ir_passes::{saturate::{self, KnownBits}, simplify::simplify};
+use ir_passes::{saturate::{self, KnownBits, RulePacks}, simplify::simplify};
 use std::{collections::HashMap, fmt};
 
 impl ValueAnalysis {
     /// Facts valid on every execution of the defining instruction or block parameter.
     /// Successor refinements must not be used here: rewriting the defining expression
-    /// changes its value for every successor. Function arguments start unconstrained.
+    /// changes its value for every successor. Facts are conditional on any opt-in
+    /// assumptions used to construct this analysis. Function arguments start unconstrained.
     pub fn definition_known_bits(&self) -> HashMap<ValueId, KnownBits> {
         self.definitions.iter().filter_map(|(&id, &(_, site))| {
             let env = self.exits[site.block()?].as_ref()?;
@@ -20,9 +21,15 @@ impl ValueAnalysis {
 /// Saturate and clean up an independent, canonical L1 artifact. No calling-convention,
 /// alignment, memory-content or dynamic execution assumptions enter the fact producer.
 /// Instruction indices in the result are not indices into the input provenance map.
-pub fn optimize_with_facts(mut canonical: Function) -> Result<Function, String> {
+pub fn optimize_with_facts(canonical: Function) -> Result<Function, String> {
+    optimize_with_rule_packs(canonical, RulePacks::CORE)
+}
+
+/// Like [`optimize_with_facts`], with caller-selected rule packs.
+/// Pack selection does not impose any ABI assumptions on execution.
+pub fn optimize_with_rule_packs(mut canonical: Function, packs: RulePacks) -> Result<Function, String> {
     let facts = analyze(&canonical)?.definition_known_bits();
-    saturate::saturate_with_facts(&mut canonical, &facts)?;
+    saturate::saturate_with_packs(&mut canonical, &facts, packs)?;
     simplify(&mut canonical)?;
     verify(&canonical)?;
     Ok(canonical)

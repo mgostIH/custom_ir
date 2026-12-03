@@ -5,7 +5,7 @@
 //! Access: bundle-index:kind:address:width:value. Bundle indices are zero-based.
 use arch_common::{Lifter, Window};
 use arch_mips::{HI, LO, MIPS, PC, Vr4300};
-use ir_analysis::value::optimize_with_facts;
+use ir_analysis::value::optimize_with_rule_packs;
 use ir_core::{
     ast::{Bits, Endian, Function, RegId, TrapReason, Width},
     provenance::Address,
@@ -153,7 +153,8 @@ impl Request {
                     &artifact
                 }
                 Pipeline::Egglog => {
-                    artifact = optimize_with_facts(canonicalize_with_contract(l0, CONTRACT).map_err(at_pc)?)
+                    artifact = optimize_with_rule_packs(canonicalize_with_contract(l0, CONTRACT).map_err(at_pc)?,
+                        ir_passes::saturate::RulePacks::for_mips())
                         .map_err(at_pc)?;
                     &artifact
                 }

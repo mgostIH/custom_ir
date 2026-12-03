@@ -11,8 +11,8 @@ use ir_core::ast::{Binary, Binding, Bits, Function, Inst, Op, Operand, Unary, Va
 
 pub mod registry;
 
-/// The executable egglog registry, also used to publish rewrite proof obligations.
-pub const RULES: &str = include_str!("saturate.egg");
+mod packs;
+pub use packs::{RULES, RulePacks};
 const REGION_LIMIT: usize = 128;
 const ITERATION_LIMIT: usize = 6;
 const TUPLE_LIMIT: usize = 8192;
@@ -39,7 +39,17 @@ pub fn saturate_with_facts(
     f: &mut Function,
     facts: &HashMap<ValueId, KnownBits>,
 ) -> Result<(), String> {
-    saturate_impl(f, facts, None)
+    saturate_with_packs(f, facts, RulePacks::CORE)
+}
+
+/// Run only the selected compiler/ISA rewrites. Facts have the same contract as
+/// [`saturate_with_facts`]; selecting a rule pack implies no ABI assumption.
+pub fn saturate_with_packs(
+    f: &mut Function,
+    facts: &HashMap<ValueId, KnownBits>,
+    packs: RulePacks,
+) -> Result<(), String> {
+    saturate_impl(f, facts, packs, None)
 }
 
 /// Egglog match counts for a single saturation pass.
@@ -60,8 +70,16 @@ pub fn saturate_with_facts_profiled(
     f: &mut Function,
     facts: &HashMap<ValueId, KnownBits>,
 ) -> Result<SaturationStats, String> {
-    let mut profile = Profile::new()?;
-    saturate_impl(f, facts, Some(&mut profile))?;
+    saturate_with_packs_profiled(f, facts, RulePacks::CORE)
+}
+
+pub fn saturate_with_packs_profiled(
+    f: &mut Function,
+    facts: &HashMap<ValueId, KnownBits>,
+    packs: RulePacks,
+) -> Result<SaturationStats, String> {
+    let mut profile = Profile::new(packs.source())?;
+    saturate_impl(f, facts, packs, Some(&mut profile))?;
     Ok(SaturationStats {
         matches: profile.matches,
     })
@@ -73,12 +91,12 @@ struct Profile {
 }
 
 impl Profile {
-    fn new() -> Result<Self, String> {
+    fn new(source: &'static str) -> Result<Self, String> {
         // Desugaring supplies the exact names used by the engine's reports.
         // Its source spans link those names to the labels the proofs use.
         let commands = EGraph::default()
             .with_num_threads(1)
-            .resolve_program(Some("saturate.egg".into()), RULES)
+            .resolve_program(Some("rewrites.egg".into()), source)
             .map_err(egg_error)?;
         let mut slugs = HashMap::new();
         let mut matches = BTreeMap::new();
@@ -96,7 +114,7 @@ impl Profile {
                 return Err("missing egglog registry source span".into());
             };
             if let Some(name) = name {
-                let mut labels = RULES[end..span.i].lines().filter_map(|line| {
+                let mut labels = source[end..span.i].lines().filter_map(|line| {
                     line.trim_start()
                         .strip_prefix(';')?
                         .trim_start()
@@ -135,6 +153,7 @@ impl Profile {
 fn saturate_impl(
     f: &mut Function,
     facts: &HashMap<ValueId, KnownBits>,
+    packs: RulePacks,
     mut profile: Option<&mut Profile>,
 ) -> Result<(), String> {
     let mut widths = Widths::new();
@@ -188,7 +207,7 @@ fn saturate_impl(
 
     let mut fresh = 0;
     let mut aliases = HashMap::new();
-    let mut template = None;
+    let mut template = Template { packs, graph: None };
     let mut local_uses = HashMap::new();
     let mut edits = Vec::new();
     for (block_id, block) in f.blocks.iter().enumerate() {
@@ -197,12 +216,12 @@ fn saturate_impl(
         while end < block.insts.len() {
             let start = end;
             end += 1;
-            if !supported(&block.insts[start].op) {
+            if !supported(&block.insts[start].op, packs) {
                 continue;
             }
             while end < block.insts.len()
                 && end - start < REGION_LIMIT
-                && supported(&block.insts[end].op)
+                && supported(&block.insts[end].op, packs)
             {
                 end += 1;
             }
@@ -299,7 +318,7 @@ macro_rules! binary_heads {
         fn binary_head(op: Binary) -> Option<&'static str> {
             match op {
                 $(Binary::$op => Some($head),)+
-                Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem => None,
+                Binary::UDiv | Binary::URem | Binary::SRem => None,
             }
         }
 
@@ -313,13 +332,15 @@ macro_rules! binary_heads {
 }
 
 binary_heads! {
-    Add => "Add", Sub => "Sub", Mul => "Mul", And => "And", Or => "Or", Xor => "Xor",
+    Add => "Add", Sub => "Sub", Mul => "Mul", SDiv => "Sdiv", And => "And", Or => "Or", Xor => "Xor",
     Shl => "Shl", LShr => "Lshr", AShr => "Ashr", Rol => "Rotl", Ror => "Rotr",
     Eq => "Eq", Ne => "Ne", ULt => "Ult", ULe => "Ule", SLt => "Slt", SLe => "Sle",
 }
 
-fn supported(op: &Op) -> bool {
+fn supported(op: &Op, packs: RulePacks) -> bool {
     match op {
+        Op::Binary(Binary::SDiv) => packs.includes_idioms(),
+        Op::Concat => packs.includes_x86(),
         Op::Binary(b) => binary_head(*b).is_some(),
         Op::Const(_)
         | Op::Unary(Unary::Not | Unary::Neg)
@@ -331,7 +352,6 @@ fn supported(op: &Op) -> bool {
         Op::Unary(Unary::Clz | Unary::Ctz | Unary::Popcnt)
         | Op::Adc
         | Op::Sbb
-        | Op::Concat
         | Op::LaneMap { .. }
         | Op::ByteSelect
         | Op::Fp(_)
@@ -612,6 +632,13 @@ impl<'a> Inputs<'a> {
                     (i64::from(width), ea, eb),
                 )?
             }
+            (Op::Concat, [a, b]) => {
+                let hi = i64::from(operand_width(a, self.widths).bits());
+                let lo = i64::from(operand_width(b, self.widths).bits());
+                let a = self.arg(state, a)?;
+                let b = self.arg(state, b)?;
+                state.add("Concat", (w, hi, lo, a, b))?
+            }
             (Op::Select, [cond, a, b]) => {
                 let cond = self.arg(state, cond)?;
                 let a = self.arg(state, a)?;
@@ -667,8 +694,13 @@ impl<'a> Inputs<'a> {
 
 type RegionRewrite = (Vec<Inst>, Vec<(ValueId, Operand)>, u64);
 
+struct Template {
+    packs: RulePacks,
+    graph: Option<EGraph>,
+}
+
 fn rewrite_region(
-    template: &mut Option<EGraph>,
+    template: &mut Template,
     region: &[Inst],
     roots: impl Iterator<Item = Binding>,
     widths: &Widths,
@@ -680,14 +712,14 @@ fn rewrite_region(
     if roots.is_empty() {
         return Ok(Some((Vec::new(), Vec::new(), fresh)));
     }
-    let template = match template {
+    let template = match &mut template.graph {
         Some(template) => template,
         None => {
             let mut graph = EGraph::default().with_num_threads(1);
             graph
-                .parse_and_run_program(Some("saturate.egg".into()), RULES)
+                .parse_and_run_program(Some("rewrites.egg".into()), template.packs.source())
                 .map_err(egg_error)?;
-            template.insert(graph)
+            template.graph.insert(graph)
         }
     };
     let mut graph = template.clone();
@@ -853,6 +885,33 @@ impl Output<'_> {
                     return Err("egglog small literal does not fit its width".into());
                 }
                 Ok((w, Operand::Imm(Bits::from_u64(w, k.into()))))
+            }
+            (op @ ("KAdd" | "KAnd" | "KOr" | "KShl"), [w, c, k]) => {
+                let w = self.width(*w)?;
+                let small = |term| u16::try_from(self.int(term)?)
+                    .map(u64::from).map_err(|_| "invalid literal operand".to_string());
+                let (c, k) = (small(*c)?, small(*k)?);
+                let bits = match op {
+                    "KAdd" => Bits::from_u64(w, c + k),
+                    "KAnd" => Bits::from_u64(w, c & k),
+                    "KOr" => Bits::from_u64(w, c | k),
+                    _ if k >= u64::from(w.bits()) => Bits::from_u64(w, 0),
+                    _ if k <= 48 || w.bits() <= 64 => Bits::from_u64(w, c << k),
+                    _ => {
+                        let mut wide = c.into();
+                        wide <<= k;
+                        Bits::from_biguint(w, wide)
+                    }
+                };
+                Ok((w, Operand::Imm(bits)))
+            }
+            ("Concat", [w, hi, lo, a, b]) => {
+                let (w, hi, lo) = (self.width(*w)?, self.width(*hi)?, self.width(*lo)?);
+                if hi.bits().checked_add(lo.bits()) != Some(w.bits()) {
+                    return Err("invalid concatenation widths in egglog extraction".into());
+                }
+                let args = vec![self.arg(*a, hi)?, self.arg(*b, lo)?];
+                self.emit(w, Op::Concat, args)
             }
             ("Ones", [w]) => {
                 let w = self.width(*w)?;

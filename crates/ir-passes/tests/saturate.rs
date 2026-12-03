@@ -9,8 +9,8 @@ use ir_eval::{Executable, Exit, memory::Ram};
 use ir_passes::{
     canonicalize, cfg,
     saturate::{
-        KnownBits, RULES, registry, saturate, saturate_profiled, saturate_with_facts,
-        saturate_with_facts_profiled,
+        KnownBits, RULES, RulePacks, registry, saturate, saturate_profiled, saturate_with_facts,
+        saturate_with_facts_profiled, saturate_with_packs, saturate_with_packs_profiled,
     },
 };
 
@@ -714,6 +714,76 @@ fn the_same_rules_simplify_real_arm_and_x86_lifts() -> Result<(), String> {
                 expected = Some((exit, ram.regs));
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn clean_packs_recover_cast_stride_and_signed_division() -> Result<(), String> {
+    let before = parse("fn @compiled(%x: bv32) -> (bv32, bv32, bv32) {
+        entry:
+          %l: bv32 = shl %x, 24:bv32
+          %cast: bv32 = ashr %l, 24:bv32
+          %twice: bv32 = shl %x, 1:bv32
+          %three: bv32 = add %twice, %x
+          %stride: bv32 = shl %three, 2:bv32
+          %sign: bv32 = ashr %x, 31:bv32
+          %bias: bv32 = lshr %sign, 30:bv32
+          %biased: bv32 = add %x, %bias
+          %div: bv32 = ashr %biased, 2:bv32
+          ret %cast, %stride, %div
+        }")?;
+    let mut after = before.clone();
+    saturate_with_packs(&mut after, &HashMap::new(), RulePacks::for_gba())?;
+    verify(&after)?;
+    let ops = &after.blocks[0].insts;
+    assert_eq!(ops.len(), 4, "{after}");
+    assert!(ops.iter().any(|i| i.op == Op::SExt(Width::B32)));
+    assert!(ops.iter().any(|i| i.op == Op::Binary(Binary::SDiv)));
+    assert!(ops.iter().any(|i| i.op == Op::Binary(Binary::Mul) &&
+        i.args.contains(&Operand::Imm(Bits::from_u64(Width::B32, 12)))));
+    assert_parity(&before, &after, [-128i32, -127, -4, -3, -1, 0, 7, 127, 128, i32::MIN, i32::MAX]
+        .map(|x| [Bits::from_u64(Width::B32, x as u64)]))
+}
+
+#[test]
+fn x86_pack_reads_high_byte_without_rebuilding_rax() -> Result<(), String> {
+    let before = parse("fn @ah(%high: bv48, %ah: bv8, %al: bv8) -> bv8 {
+        entry:
+          %upper: bv56 = concat %high, %ah
+          %rax: bv64 = concat %upper, %al
+          %read: bv8 = extract[8, bv8] %rax
+          ret %read
+        }")?;
+    let mut arm = before.clone();
+    let arm_stats = saturate_with_packs_profiled(&mut arm, &HashMap::new(), RulePacks::for_gba())?;
+    assert_eq!(arm, before);
+    assert!(!arm_stats.matches.contains_key("x86-read-written-high-byte"));
+    let mut after = before.clone();
+    let stats = saturate_with_packs_profiled(&mut after, &HashMap::new(), RulePacks::for_x86())?;
+    assert!(stats.matches["x86-read-written-high-byte"] > 0);
+    assert!(after.blocks[0].insts.is_empty());
+    assert_eq!(after.blocks[0].term, Term::Return(vec![Operand::Value(after.params[1].id)]));
+    verify(&after)
+}
+
+#[test]
+fn derived_literals_use_guest_width_not_host_width() -> Result<(), String> {
+    for (width, c, k) in [(7, 70, 5), (9, 499, 10), (64, 65534, 63), (129, 65534, 119)] {
+        let w = Width::new(width).expect("positive width");
+        let source = format!("fn @wide(%x: {w}) -> {w} {{
+            entry:
+              %n: {w} = mul %x, {c}:{w}
+              %s: {w} = shl %n, {k}:{w}
+              ret %s
+            }}");
+        let before = parse(&source)?;
+        let mut after = before.clone();
+        saturate_with_packs(&mut after, &HashMap::new(), RulePacks::IDIOMS)?;
+        verify(&after)?;
+        assert!(after.blocks[0].insts.len() <= 1, "{after}");
+        assert_parity(&before, &after, [0, 1, 3, 0x8000_0001, u64::MAX]
+            .map(|x| [Bits::from_u64(w, x)]))?;
     }
     Ok(())
 }

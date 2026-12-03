@@ -90,6 +90,7 @@ macro_rules! constructors {
 
 const IMM: &[&str] = &["i64", ":cost", "0"];
 const IMM2: &[&str] = &["i64", "i64", ":cost", "0"];
+const IMM3: &[&str] = &["i64", "i64", "i64", ":cost", "0"];
 const UNARY: &[&str] = &["i64", "E"];
 const BINARY: &[&str] = &["i64", "E", "E"];
 const CONVERSION: &[&str] = &["i64", "i64", "E"];
@@ -113,11 +114,17 @@ constructors! {
     Ones => IMM,
     OnesLshr => IMM2,
     Pow2 => IMM2,
+    KAdd => IMM3,
+    KAnd => IMM3,
+    KOr => IMM3,
+    KShl => IMM3,
     Not => UNARY,
     Neg => UNARY,
     Add => BINARY,
     Sub => BINARY,
     Mul => BINARY,
+    Sdiv => BINARY,
+    Concat => &["i64", "i64", "i64", "E", "E"],
     And => BINARY,
     Or => BINARY,
     Xor => BINARY,

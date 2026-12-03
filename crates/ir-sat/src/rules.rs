@@ -374,6 +374,32 @@ impl Literal {
     }
 }
 
+enum LiteralOp {
+    Add,
+    And,
+    Or,
+    Shl,
+}
+
+impl LiteralOp {
+    fn word(&self, width: Width, c: u16, k: u16) -> Word {
+        let (value, offset) = match self {
+            Self::Add => (u32::from(c) + u32::from(k), 0),
+            Self::And => (u32::from(c & k), 0),
+            Self::Or => (u32::from(c | k), 0),
+            Self::Shl => (u32::from(c), k),
+        };
+        let w = usize::from(width.bits());
+        let offset = usize::from(offset).min(w);
+        let count = (u32::BITS - value.leading_zeros()) as usize;
+        let mut word = Vec::with_capacity(w);
+        word.resize(offset, Lit::FALSE);
+        word.extend((0..count.min(w - offset)).map(|i| Lit::constant(value >> i & 1 != 0)));
+        word.resize(w, Lit::FALSE);
+        word
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Conversion {
     ZeroExtend,
@@ -415,8 +441,10 @@ impl UnaryOp {
 enum Term {
     Value(usize),
     Literal(Index, Literal),
+    DerivedLiteral(Index, LiteralOp, [Index; 2]),
     Unary(UnaryOp, Box<Term>),
     Binary(Binary, Box<[Term; 2]>),
+    Concat(Box<[Term; 2]>),
     Select(Box<[Term; 3]>),
 }
 
@@ -434,6 +462,13 @@ impl Term {
                     &lit.bits(w.width(indices), indices),
                 )));
             }
+            Self::DerivedLiteral(w, op, [c, k]) => {
+                return Ok(Cow::Owned(op.word(
+                    w.width(indices),
+                    c.get(indices),
+                    k.get(indices),
+                )));
+            }
             Self::Unary(op, a) => {
                 let a = a.word(aig, indices, inputs)?;
                 blast(aig, &op.op(indices), &[&a])?
@@ -442,6 +477,11 @@ impl Term {
                 let a = pair[0].word(aig, indices, inputs)?;
                 let b = pair[1].word(aig, indices, inputs)?;
                 blast(aig, &Op::Binary(*op), &[&a, &b])?
+            }
+            Self::Concat(parts) => {
+                let hi = parts[0].word(aig, indices, inputs)?;
+                let lo = parts[1].word(aig, indices, inputs)?;
+                return Ok(Cow::Owned(lo.iter().chain(hi.iter()).copied().collect()));
             }
             Self::Select(terms) => {
                 let c = terms[0].word(aig, indices, inputs)?;
@@ -640,6 +680,11 @@ impl<'a> Scope<'a> {
         self.term(form, Some(width)).map(|(term, _)| term)
     }
 
+    fn derived_literal(&mut self, w: Index, args: &[Form<'a>], op: LiteralOp) -> Result<Term, String> {
+        let [c, k] = args else { return Err("derived literal requires two indices".into()); };
+        Ok(Term::DerivedLiteral(w, op, [self.index(c, true)?, self.index(k, true)?]))
+    }
+
     fn application(&mut self, fields: &[Form<'a>]) -> Result<(Term, Index), String> {
         let [Atom(head), width, args @ ..] = fields else {
             return Err(format!("unsupported expression: {fields:?}"));
@@ -657,6 +702,10 @@ impl<'a> Scope<'a> {
                 self.require(Domain::LiteralFits { value, width: w });
                 Term::Literal(w, Literal::Small(value))
             }
+            C::KAdd => self.derived_literal(w, args, LiteralOp::Add)?,
+            C::KAnd => self.derived_literal(w, args, LiteralOp::And)?,
+            C::KOr => self.derived_literal(w, args, LiteralOp::Or)?,
+            C::KShl => self.derived_literal(w, args, LiteralOp::Shl)?,
             C::Ones => {
                 if !args.is_empty() {
                     return Err(malformed());
@@ -689,6 +738,7 @@ impl<'a> Scope<'a> {
             C::Add => return self.binary(args, w, Binary::Add),
             C::Sub => return self.binary(args, w, Binary::Sub),
             C::Mul => return self.binary(args, w, Binary::Mul),
+            C::Sdiv => return self.binary(args, w, Binary::SDiv),
             C::And => return self.binary(args, w, Binary::And),
             C::Or => return self.binary(args, w, Binary::Or),
             C::Xor => return self.binary(args, w, Binary::Xor),
@@ -714,6 +764,18 @@ impl<'a> Scope<'a> {
                 let lo = self.index(lo, true)?;
                 self.require(Domain::SliceFits { lo, out: w, input });
                 Term::Unary(UnaryOp::Slice { out: w, lo }, Box::new(self.arg(a, input)?))
+            }
+            C::Concat => {
+                let [hi, lo, a, b] = args else {
+                    return Err(malformed());
+                };
+                let (hi, lo) = (self.width(hi)?, self.width(lo)?);
+                self.require(Domain::Guard(
+                    GuardArg::Sum(hi, lo),
+                    Comparison::Equal,
+                    GuardArg::Index(w),
+                ));
+                Term::Concat(Box::new([self.arg(a, hi)?, self.arg(b, lo)?]))
             }
             C::Select => {
                 let [c, a, b] = args else {

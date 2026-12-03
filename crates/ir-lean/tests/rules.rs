@@ -43,6 +43,23 @@ example : ((BitVec.allOnes 64).truncate 1).signExtend 64 = BitVec.allOnes 64 := 
   unfold IRRewrite.KnownOne
   decide
 
+-- A folded constant addition may wrap at the original width.
+example (x : BitVec 8) : (x + 250) + 10 = x + 4 := by
+  apply IRRewrite.all_valid.idiom_add_constants 8 250 10 x <;> decide
+
+-- The literal shift count is not reduced modulo the operand width.
+example (x : BitVec 8) : (x * 7) <<< (8 : BitVec 8) = x * 0 := by
+  apply IRRewrite.all_valid.idiom_shift_mul 8 7 8 x <;> decide
+
+-- The signed division idiom rounds a negative, non-exact quotient toward zero.
+example :
+    BitVec.sshiftRight'
+      ((-7 : BitVec 32) + (BitVec.sshiftRight' (-7 : BitVec 32) (31 : BitVec 32) >>> (30 : BitVec 32)))
+      (2 : BitVec 32) = (-1 : BitVec 32) := by
+  calc
+    _ = BitVec.smtSDiv (-7 : BitVec 32) 4 := IRRewrite.all_valid.idiom_sdiv4_32 (-7)
+    _ = _ := by decide
+
 #print axioms IRRewrite.all_valid
 "#,
     );

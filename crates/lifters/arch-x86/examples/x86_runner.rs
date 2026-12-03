@@ -131,7 +131,14 @@ impl Request {
             let function = if optimized {
                 cached
                     .optimized
-                    .get_or_insert_with(|| ir_passes::optimize(&cached.l0))
+                    .get_or_insert_with(|| {
+                        let mut f = ir_passes::canonicalize(&cached.l0)?;
+                        ir_passes::saturate::saturate_with_packs(&mut f, &HashMap::new(),
+                            ir_passes::saturate::RulePacks::for_x86())?;
+                        ir_passes::simplify::simplify(&mut f)?;
+                        ir_core::verify::verify(&f)?;
+                        Ok(f)
+                    })
                     .as_ref()
                     .map_err(|error| format!("{pc:#x}: {error}"))?
             } else {

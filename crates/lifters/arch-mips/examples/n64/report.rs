@@ -84,6 +84,10 @@ pub(super) fn show(out: &mut impl Write, d: &Discovery, a: &Analysis) -> io::Res
                 .join(", ")
         )?;
         writeln!(out, "  {}", ir_analysis::value::compare_saturation(f).map_err(io::Error::other)?)?;
+        let packed = ir_analysis::value::optimize_with_rule_packs(f.clone(),
+            ir_passes::saturate::RulePacks::for_mips()).map_err(io::Error::other)?;
+        writeln!(out, "  ISA + compiler-idiom packs, definition facts only: {} ops",
+            packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>())?;
         let instructions = f.blocks.iter().flat_map(|b| &b.insts);
         let fp = instructions.clone().filter(|i| matches!(i.op, Op::Fp(_))).count();
         let cop1 = instructions.filter(|i| {

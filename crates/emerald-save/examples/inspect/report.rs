@@ -927,6 +927,11 @@ pub(super) fn show_module(
         );
         if compare_saturation {
             println!("  {}", ir_analysis::value::compare_saturation(body)?);
+            use ir_passes::saturate::RulePacks;
+            let packs = match target { Target::Gba => RulePacks::for_gba(), Target::X86 => RulePacks::for_x86() };
+            let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), packs)?;
+            println!("  ISA + compiler-idiom packs, definition facts only: {} ops",
+                packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>());
         }
         show_effects(target, &effects[&function]);
         report.signature(function);

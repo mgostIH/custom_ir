@@ -29,6 +29,7 @@ pub fn proved_registry() -> Result<String, String> {
 enum LeanConstructor {
     Leaf,
     Literal,
+    LiteralOp(&'static str),
     Ones,
     OnesLshr,
     Pow2,
@@ -39,6 +40,7 @@ enum LeanConstructor {
     Equality(&'static str),
     Compare(&'static str),
     Extend(&'static str),
+    Concat,
     Low,
     Slice,
     Sign,
@@ -51,6 +53,10 @@ fn constructor(head: &str) -> Option<LeanConstructor> {
     Some(match C::parse(head)? {
         C::Leaf => Leaf,
         C::K => Literal,
+        C::KAdd => LiteralOp("+"),
+        C::KAnd => LiteralOp("&&&"),
+        C::KOr => LiteralOp("|||"),
+        C::KShl => LiteralOp("<<<"),
         C::Ones => Ones,
         C::OnesLshr => OnesLshr,
         C::Pow2 => Pow2,
@@ -59,6 +65,7 @@ fn constructor(head: &str) -> Option<LeanConstructor> {
         C::Add => Infix("+"),
         C::Sub => Infix("-"),
         C::Mul => Infix("*"),
+        C::Sdiv => Call2("BitVec.smtSDiv"),
         C::And => Infix("&&&"),
         C::Or => Infix("|||"),
         C::Xor => Infix("^^^"),
@@ -75,6 +82,7 @@ fn constructor(head: &str) -> Option<LeanConstructor> {
         C::Sle => Compare("BitVec.sle"),
         C::Zext => Extend("BitVec.zeroExtend"),
         C::Sext => Extend("BitVec.signExtend"),
+        C::Concat => Concat,
         C::Low => Low,
         C::Slice => Slice,
         C::Sign => Sign,
@@ -112,6 +120,10 @@ fn append_proofs<'a>(out: &mut String, rules: impl Iterator<Item = &'a str>) {
         include_str!("proofs/widths.lean"),
         include_str!("proofs/flags.lean"),
         include_str!("proofs/conditional.lean"),
+        include_str!("proofs/idioms.lean"),
+        include_str!("proofs/arch_arm.lean"),
+        include_str!("proofs/arch_mips.lean"),
+        include_str!("proofs/arch_x86.lean"),
         "\nnamespace IRRewrite\n\nstructure RegistryValid : Prop where\n",
     ));
     // Generate the certificate from the parsed registry, not the proof files. A
@@ -337,6 +349,18 @@ impl<'a> Scope<'a> {
                 write!(out, "BitVec.ofNat {w} {k}").expect("String write");
                 w
             }
+            (LiteralOp(op), [a, b]) => {
+                let a = self.index(a, true)?;
+                let b = self.index(b, true)?;
+                // Both inputs are exact u16 indices, not E operands. Truncate
+                // the result to w; the natural shift count is never truncated.
+                if op == "<<<" {
+                    write!(out, "BitVec.ofNat {w} {a} <<< ({b} : Nat)").expect("String write");
+                } else {
+                    write!(out, "BitVec.ofNat {w} ({a} {op} {b})").expect("String write");
+                }
+                w
+            }
             (Ones, []) => {
                 write!(out, "BitVec.allOnes {w}").expect("String write");
                 w
@@ -411,6 +435,21 @@ impl<'a> Scope<'a> {
                 self.le(src, w);
                 write!(out, "{op} {w} ").expect("String write");
                 self.arg(a, src, out)?;
+                w
+            }
+            (Concat, [high, low, a, b]) => {
+                let high = self.width(high)?;
+                let low = self.width(low)?;
+                if !matches!((high, low, w), (Index::Num(h), Index::Num(l), Index::Num(w))
+                    if u32::from(h) + u32::from(l) == u32::from(w))
+                {
+                    self.require(format!("{high} + {low} = {w}"));
+                }
+                write!(out, "BitVec.zeroExtend {w} (BitVec.append ").expect("String write");
+                self.arg(a, high, out)?;
+                out.push(' ');
+                self.arg(b, low, out)?;
+                out.push(')');
                 w
             }
             (Low, [src, a]) => {
@@ -520,6 +559,10 @@ mod tests {
             ("(FactZero w b)", "(FactZero w (K w 0))"),
             ("(FactZero w b)", "(FactZero 1 b)"),
             ("(FactZeroExt w k a)", "(FactZeroExt w fresh a)"),
+            ("(KAdd w c d)", "(KAdd w c x)"),
+            ("(KAnd w c d)", "(KAnd w c 65536)"),
+            ("(KOr w c d)", "(KOr w c -1)"),
+            ("(KShl w c k)", "(KShl w c (+ k 1))"),
         ] {
             assert!(
                 RULES.contains(from),

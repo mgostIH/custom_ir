@@ -1,0 +1,55 @@
+; Signed casts done in a 16-, 32-, or 64-bit register.
+; rule: idiom-signed-byte-16
+(rewrite (Ashr 16 (Shl 16 x (K 16 8)) (K 16 8)) (Sext 16 8 (Low 8 16 x)))
+; rule: idiom-signed-byte-32
+(rewrite (Ashr 32 (Shl 32 x (K 32 24)) (K 32 24)) (Sext 32 8 (Low 8 32 x)))
+; rule: idiom-signed-half-32
+(rewrite (Ashr 32 (Shl 32 x (K 32 16)) (K 32 16)) (Sext 32 16 (Low 16 32 x)))
+; rule: idiom-signed-byte-64
+(rewrite (Ashr 64 (Shl 64 x (K 64 56)) (K 64 56)) (Sext 64 8 (Low 8 64 x)))
+; rule: idiom-signed-half-64
+(rewrite (Ashr 64 (Shl 64 x (K 64 48)) (K 64 48)) (Sext 64 16 (Low 16 64 x)))
+
+; Small scales fit K whenever the associated shift is strictly below the width.
+; rule: idiom-shift-add-3
+(rewrite (Add w (Shl w x (K w 1)) x) (Mul w x (K w 3)) :when ((< 1 w)))
+; rule: idiom-shift-add-5
+(rewrite (Add w (Shl w x (K w 2)) x) (Mul w x (K w 5)) :when ((< 2 w)))
+; rule: idiom-shift-add-9
+(rewrite (Add w (Shl w x (K w 3)) x) (Mul w x (K w 9)) :when ((< 3 w)))
+; rule: idiom-shift-add-11
+(rewrite (Add w (Shl w (Mul w x (K w 5)) (K w 1)) x) (Mul w x (K w 11)) :when ((< 3 w)))
+; rule: idiom-shift-sub-11
+(rewrite (Sub w (Shl w (Mul w x (K w 3)) (K w 2)) x) (Mul w x (K w 11)) :when ((< 3 w)))
+; rule: idiom-shift-chain
+(rewrite (Shl w (Shl w x (K w k)) (K w j)) (Shl w x (KAdd w k j))
+ :when ((< (+ k j) w)))
+; rule: idiom-shift-mul
+(rewrite (Shl w (Mul w x (K w c)) (K w k)) (Mul w x (KShl w c k)))
+
+; Correct the negative remainder before an arithmetic right shift. For /2,
+; the bias can be taken directly from the sign bit without forming a sign mask.
+; rule: idiom-sdiv2-sign-32
+(rewrite (Ashr 32 (Add 32 x (Lshr 32 x (K 32 31))) (K 32 1)) (Sdiv 32 x (K 32 2)))
+; rule: idiom-sdiv2-32
+(rewrite (Ashr 32 (Add 32 x (Lshr 32 (Ashr 32 x (K 32 31)) (K 32 31))) (K 32 1)) (Sdiv 32 x (K 32 2)))
+; rule: idiom-sdiv4-32
+(rewrite (Ashr 32 (Add 32 x (Lshr 32 (Ashr 32 x (K 32 31)) (K 32 30))) (K 32 2)) (Sdiv 32 x (K 32 4)))
+; rule: idiom-sdiv8-32
+(rewrite (Ashr 32 (Add 32 x (Lshr 32 (Ashr 32 x (K 32 31)) (K 32 29))) (K 32 3)) (Sdiv 32 x (K 32 8)))
+; rule: idiom-sdiv2-sign-64
+(rewrite (Ashr 64 (Add 64 x (Lshr 64 x (K 64 63))) (K 64 1)) (Sdiv 64 x (K 64 2)))
+; rule: idiom-sdiv2-64
+(rewrite (Ashr 64 (Add 64 x (Lshr 64 (Ashr 64 x (K 64 63)) (K 64 63))) (K 64 1)) (Sdiv 64 x (K 64 2)))
+; rule: idiom-sdiv4-64
+(rewrite (Ashr 64 (Add 64 x (Lshr 64 (Ashr 64 x (K 64 63)) (K 64 62))) (K 64 2)) (Sdiv 64 x (K 64 4)))
+; rule: idiom-sdiv8-64
+(rewrite (Ashr 64 (Add 64 x (Lshr 64 (Ashr 64 x (K 64 63)) (K 64 61))) (K 64 3)) (Sdiv 64 x (K 64 8)))
+
+; Never reassociate arbitrary expressions: both constants must already exist.
+; rule: idiom-add-constants
+(rewrite (Add w (Add w x (K w c)) (K w d)) (Add w x (KAdd w c d)))
+; rule: idiom-and-constants
+(rewrite (And w (And w x (K w c)) (K w d)) (And w x (KAnd w c d)))
+; rule: idiom-or-constants
+(rewrite (Or w (Or w x (K w c)) (K w d)) (Or w x (KOr w c d)))

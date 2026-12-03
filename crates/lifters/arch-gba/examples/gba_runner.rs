@@ -5,7 +5,7 @@
 //! `--fold-readonly` appends an executed literal-fold count before any error.
 use arch_common::{Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, bus::GbaBus, cpu::RegisterFile};
-use ir_analysis::value::optimize_with_facts;
+use ir_analysis::value::optimize_with_rule_packs;
 use ir_core::{
     ast::{Bits, RegId, Width},
     provenance::Address,
@@ -151,7 +151,8 @@ impl Env {
                             }
                         }
                         Pipeline::Egglog => (
-                            optimize_with_facts(canonicalize_with_contract(&f, contract).map_err(failed_at)?)
+                            optimize_with_rule_packs(canonicalize_with_contract(&f, contract).map_err(failed_at)?,
+                                ir_passes::saturate::RulePacks::for_gba())
                                 .map_err(failed_at)?,
                             Vec::new(),
                         ),

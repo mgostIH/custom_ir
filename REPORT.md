@@ -16,6 +16,30 @@ The executable pipeline is L0 lift/replay → L1 canonicalization and equality s
 
 Later fixes address post-commit review findings; the hashes above identify the feature introductions, not isolated versions to use instead of HEAD.
 
+## Compiler-idiom and ISA rule packs
+
+`saturate` and `saturate_with_facts` still use only `core`. The opt-in `RulePacks`
+presets add `idioms` and one architecture pack; each matcher runs only on pure
+SSA, not on memory events. `analyze_with_entry_stack_alignment` is a separate
+ABI assumption, not a side effect of selecting ARM rules. The differential
+runners do **not** make that assumption.
+
+Release inspector instruction counts (excluding terminators, same canonical
+input, no assumption on incoming SP):
+
+| Input | Canonical | Core + definition facts | ISA + idioms + definition facts |
+|---|---:|---:|---:|
+| CalculateBaseDamage | 2751 | 2624 | 2604 |
+| GetBackgroundEventAtPosition | 102 | 98 | 96 |
+| CalculateChecksum | 47 | 42 | 42 |
+| ReadKeys | 95 | 89 | 89 |
+| SM64 boot, 16 functions combined | 1468 | 1456 | 1456 |
+
+Reproduce with `inspect_module --real --symbol NAME --max-functions 1 --format text`
+or `inspect_n64 --rom "$SM64_ROM" --max-functions 16 --format text`.
+No additional op-count reduction was observed on the checksum, keypad, or SM64
+boot sample. A match count by itself does not demonstrate a smaller extracted DAG.
+
 ## Checked analysis, queryable machine code and spec verification
 
 **What is certified.** `c737117108` checks the actual Rust analyzer at each concrete terminator, not just individual transfer formulas: all `Binary`/`Unary` operations at bv1–bv4, widened Boolean guards, self-operands, parallel phis, and 288 seeded CFGs (216 with loops). Independent SAT miters compare fact-guided and canonical branching DAGs at bv1–bv8. Executable register, arithmetic, and comparison dispatch now makes the operation class explicit. The audit also fixed lost constant stack displacements through extract/trunc/zero-extension.

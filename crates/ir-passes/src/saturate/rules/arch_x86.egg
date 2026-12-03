@@ -1,0 +1,20 @@
+; AL/AX writes preserve the high register bits. AH writes also preserve AL.
+; rule: x86-read-written-low-byte
+(rewrite (Low 8 64 (Concat 64 56 8 high value)) value)
+; rule: x86-read-written-low-word
+(rewrite (Low 16 64 (Concat 64 48 16 high value)) value)
+; rule: x86-read-written-low-byte-from-word
+(rewrite (Low 8 64 (Concat 64 48 16 high value)) (Low 8 16 value))
+; rule: x86-read-written-high-byte
+(rewrite (Slice 8 64 8 (Concat 64 56 8 (Concat 56 48 8 high value) low)) value)
+; rule: x86-read-high-byte-after-low-byte-write
+(rewrite (Slice 8 64 8 (Concat 64 56 8 (Slice 56 64 8 old) value)) (Slice 8 64 8 old))
+
+; A 32-bit LEA destination observes the low word of a 64-bit effective
+; address. Collapse its scale/offset when the index is itself 32-bit.
+; rule: x86-lea-word-scale
+(rewrite (Low 32 64 (Add 64 base (Shl 64 (Zext 64 32 index) (K 64 k))))
+         (Add 32 (Low 32 64 base) (Shl 32 index (K 32 k))) :when ((< k 4)))
+; rule: x86-lea-scale-offsets
+(rewrite (Add 64 (Add 64 (Add 64 base (K 64 c)) (Shl 64 index (K 64 k))) (K 64 d))
+         (Add 64 (Add 64 base (Shl 64 index (K 64 k))) (KAdd 64 c d)) :when ((< k 4)))

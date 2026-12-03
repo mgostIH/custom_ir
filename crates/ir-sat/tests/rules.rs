@@ -1,5 +1,5 @@
 use ir_passes::saturate::RULES;
-use ir_sat::rules::{Rule, RuleRegistry, RuleValidation};
+use ir_sat::rules::{Rule, RuleCounterexample, RuleRegistry, RuleValidation};
 
 fn sweep<'a>(rule: &Rule<'_>, bindings: &mut Vec<(&'a str, u16)>, remaining: &[&'a str]) -> usize {
     if let Some((&name, tail)) = remaining.split_first() {
@@ -196,6 +196,10 @@ fn rejects_unsupported_syntax_and_incomplete_assignments() {
         ("; rule: xor-commute", "; unlabelled"),
         ("; rule: xor-cancel", "; rule: xor-zero"),
         ("(Shl i64 E E)", "(Shl E E E)"),
+        ("(Sdiv i64 E E)", "(Sdiv i64 i64 E)"),
+        ("(Concat i64 i64 i64 E E)", "(Concat i64 i64 E E)"),
+        ("(KShl i64 i64 i64 :cost 0)", "(KShl i64 i64 i64 :cost 1)"),
+        ("(KShl w c k)", "(KShl w (+ c k) k)"),
         ("(Xor w b a)", "(Unknown w b a)"),
         ("(Xor w b a)", "(Xor w b)"),
         ("(Xor w b a)", "(Xor w b free)"),
@@ -256,6 +260,12 @@ fn an_applicable_match_cannot_hide_an_illegal_rhs() {
             "(Low out in a)",
             &[("out", 5), ("mid", 3), ("in", 2)],
         ),
+        (
+            "x86-read-written-low-byte",
+            "(Concat 64 56 8 high value)) value)",
+            "(Concat 64 56 8 high value)) (Low 8 64 (Concat 64 48 8 (K 48 0) value)))",
+            &[],
+        ),
     ] {
         assert!(
             RULES.contains(from),
@@ -273,45 +283,33 @@ fn an_applicable_match_cannot_hide_an_illegal_rhs() {
     }
 }
 
+fn mutant(name: &str, from: &str, to: &str, indices: &[(&str, u16)]) -> RuleCounterexample {
+    assert!(RULES.contains(from), "mutant does not change source: {from}");
+    let source = RULES.replacen(from, to, 1);
+    let registry = RuleRegistry::parse(&source).expect("mutant parses");
+    let result = registry.validate(name, indices).expect("solver result");
+    let RuleValidation::Counterexample(model) = result else {
+        panic!("expected SAT for {name}, got {result:?}");
+    };
+    assert_ne!(model.lhs, model.rhs);
+    model
+}
+
 #[test]
 fn mutated_rule_has_a_replayable_counterexample() {
     let good = "(rewrite (Xor w (Xor w a b) b) a)";
     let bad = "(rewrite (Xor w (Xor w a b) b) b)";
-    assert!(RULES.contains(good));
-    let source = RULES.replacen(good, bad, 1);
-    let registry = RuleRegistry::parse(&source).expect("mutant parses");
-    let result = registry
-        .validate("xor-cancel", &[("w", 5)])
-        .expect("solver result");
-    let RuleValidation::Counterexample(model) = result else {
-        panic!("expected SAT for the mutant, got {result:?}");
-    };
+    let model = mutant("xor-cancel", good, bad, &[("w", 5)]);
     let a = model.inputs["a"].low_u64();
     let b = model.inputs["b"].low_u64();
     assert_eq!(model.lhs.width().bits(), 5);
     assert_eq!(model.rhs.width().bits(), 5);
     assert_eq!(model.lhs.low_u64(), (a ^ b) ^ b);
     assert_eq!(model.rhs.low_u64(), b);
-    assert_ne!(model.lhs, model.rhs);
 }
 
 #[test]
 fn fact_guard_controls_have_replayable_counterexamples() {
-    let mutant = |name, from, to, indices: &[(&str, u16)]| {
-        assert!(
-            RULES.contains(from),
-            "control no longer changes registry: {from}"
-        );
-        let source = RULES.replacen(from, to, 1);
-        let registry = RuleRegistry::parse(&source).expect("mutant parses");
-        let result = registry.validate(name, indices).expect("solver result");
-        let RuleValidation::Counterexample(model) = result else {
-            panic!("expected SAT for {name}, got {result:?}");
-        };
-        assert_ne!(model.lhs, model.rhs);
-        model
-    };
-
     let model = mutant(
         "shl-fact-zero-amount",
         "(Shl w a b) a :when ((FactZero w b))",
@@ -356,4 +354,66 @@ fn fact_guard_controls_have_replayable_counterexamples() {
     assert_eq!(a >> 2, 0b111, "counterexample must satisfy mutated guard");
     assert_eq!(model.lhs.low_u64(), a & 0b00111);
     assert_eq!(model.rhs.low_u64(), a);
+}
+
+#[test]
+fn evaluates_modular_literals_and_total_division() {
+    let controls = "
+        ; rule: literal-add-overflow
+        (rewrite (KAdd 8 65535 1) (K 8 0))
+        ; rule: literal-and-wrap
+        (rewrite (KAnd 4 65529 4091) (K 4 9))
+        ; rule: literal-or-wrap
+        (rewrite (KOr 4 256 521) (K 4 9))
+        ; rule: literal-shift-saturates
+        (rewrite (KShl 3 1 8) (K 3 0))
+        ; rule: literal-shift-wide
+        (rewrite (KShl 80 1 70) (Pow2 80 70))
+        ; rule: sdiv-overflow
+        (rewrite (Sdiv 8 (K 8 128) (K 8 255)) (K 8 128))
+        ; rule: sdiv-zero-negative
+        (rewrite (Sdiv 8 (K 8 128) (K 8 0)) (K 8 1))
+        ; rule: sdiv-zero-nonnegative
+        (rewrite (Sdiv 8 (K 8 3) (K 8 0)) (Ones 8))
+        ";
+    let source = format!("{RULES}\n{controls}");
+    let registry = RuleRegistry::parse(&source).expect("constructor controls parse");
+    for name in controls
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("; rule: "))
+    {
+        assert_eq!(registry.validate(name, &[]), Ok(RuleValidation::Equivalent));
+    }
+}
+
+#[test]
+fn mutants_in_packs_have_replayable_counterexamples() {
+    let divide = mutant(
+        "idiom-sdiv2-sign-32",
+        "(Ashr 32 (Add 32 x (Lshr 32 x (K 32 31))) (K 32 1))",
+        "(Ashr 32 x (K 32 1))",
+        &[],
+    );
+    let x = divide.inputs["x"].low_u64() as i32;
+    assert_eq!(divide.lhs.low_u64() as i32, x >> 1);
+    assert_eq!(divide.rhs.low_u64() as i32, x / 2);
+
+    let shift = mutant(
+        "idiom-shift-mul",
+        "(KShl w c k)",
+        "(KShl w k c)",
+        &[("w", 8), ("c", 3), ("k", 1)],
+    );
+    let x = shift.inputs["x"].low_u64() as u8;
+    assert_eq!(shift.lhs.low_u64(), u64::from(x.wrapping_mul(6)));
+    assert_eq!(shift.rhs.low_u64(), u64::from(x.wrapping_mul(8)));
+
+    let concat = mutant(
+        "x86-read-written-high-byte",
+        "(Slice 8 64 8 (Concat 64 56 8 (Concat 56 48 8 high value) low)) value)",
+        "(Slice 8 64 8 (Concat 64 56 8 (Concat 56 48 8 high low) value)) value)",
+        &[],
+    );
+    assert_eq!(concat.lhs, concat.inputs["low"]);
+    assert_eq!(concat.rhs, concat.inputs["value"]);
 }

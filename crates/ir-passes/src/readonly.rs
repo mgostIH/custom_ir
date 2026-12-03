@@ -158,7 +158,17 @@ pub fn saturate_with_fact_sources(
     source: &Provenance,
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
 ) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |f| super::saturate_with_facts(f, facts), |_, _| None)
+    saturate_with_pack_sources(f, source, facts, super::saturate::RulePacks::CORE)
+}
+
+/// Preserve the same event/exit witnesses when using an opt-in rewrite pack.
+pub fn saturate_with_pack_sources(
+    f: &mut Function,
+    source: &Provenance,
+    facts: &std::collections::HashMap<ValueId, super::KnownBits>,
+    packs: super::saturate::RulePacks,
+) -> Result<ViewSources, String> {
+    transform_with_sources(f, source, |f| super::saturate::saturate_with_packs(f, facts, packs), |_, _| None)
 }
 
 fn transform_with_sources(
