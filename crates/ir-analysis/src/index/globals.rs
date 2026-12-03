@@ -270,14 +270,6 @@ impl<'a> Layout<'a> {
             || self.extent.is_some_and(|extent| intersects(&extent.bytes(), range))
             || self.cell.is_some_and(|cell| intersects(&cell.storage(), range))
             || self.direct_bytes.iter().any(|bytes| intersects(bytes, range))
-            || self.observations().any(|site| match site.coordinate {
-                Coordinate::Table { zero, table, .. } => {
-                    range.contains(&u128::from(zero))
-                        || range.contains(&u128::from(table))
-                        || site.progression().is_some_and(|p| p.intersects(range))
-                }
-                Coordinate::Cell(_) | Coordinate::Direct { .. } => false,
-            })
     }
 }
 

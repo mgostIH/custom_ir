@@ -1,54 +1,68 @@
-//! Compact human-readable analysis and lossless mnemonic L1 for the supplied view.
+//! Compact human-readable analysis and annotated mnemonic L1 for the supplied view.
+mod discovery;
+mod indexed;
 mod ir;
 mod objects;
 #[cfg(test)]
 mod tests;
 
+pub use indexed::CalleeIndex;
+
 use crate::{
-    discover::{DiagnosticKind, EdgeEvidence, ObservedTargetKind},
-    dossier::{Input, IrView, RegNameFn, SliceDirection},
+    dossier::{Focus, Input, IrView, RegNameFn, SliceDirection},
     effects::{self, Effects, MemoryRegion, RegionBase},
     frame::FrameContract,
     globals,
     layout::Layout,
-    slice::{MemoryPolicy, Seed, SliceGraph},
+    slice::{MemoryPolicy, Seed, Slice, SliceGraph},
     stride::AddressArithmetic,
     value::{AbsVal, Relation},
 };
 use arch_common::{PointerDisplacement, ReturnAddress};
 use ir_core::{
-    ast::{RegId, Width},
+    ast::{BlockId, RegId, Width},
     memory::MemoryContract,
     provenance::{Address, Provenance, Site},
 };
-use std::{fmt, io::{self, Write}};
+use std::{borrow::Cow, collections::BTreeSet, fmt, io::{self, Write}};
 
-/// Write the evidence and every instruction and terminator of the analyzed L1.
+/// Write the evidence and annotated L1, optionally restricted to the requested slices.
 pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    indexed::validate(input)?;
+    let focus = compute_focus(input, None);
     let effects = effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
         .map_err(io::Error::other)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     header(out, input)?;
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
-    discovery(out, input)?;
+    indexed::write_contracts(out, input)?;
+    discovery::write(out, input)?;
     objects::write(out, input, &layout, &globals)?;
     if let Some(project) = input.supplements.project {
         crate::project::render::write_brief(out, project, &globals, input.analysis)?;
     }
+    let restricted = slice_only(out, input, &focus)?;
     for (&function, body) in input.functions {
+        let marks = SliceMarks::for_function(&focus, function);
+        if restricted && marks.is_none() { continue; }
         writeln!(out)?;
         ir::header(out, input, function, body)?;
         function_summary(out, input, &layout, function, &effects[&function])?;
-        ir::body(out, input, function, body, &layout)?;
+        ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)?;
     }
-    write_focus(out, input)
+    write_focus_results(out, input, &focus)
 }
 
 /// Write just one annotated function from the supplied L1 (not a fresh lift).
 pub fn write_ir(out: &mut impl Write, input: &Input<'_>, function: Address) -> io::Result<()> {
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
-    write_ir_with_layout(out, input, function, &layout)
+    let body = ir_function(input, function)?;
+    let focus = compute_focus(input, Some(function));
+    let restricted = slice_only(out, input, &focus)?;
+    let marks = SliceMarks::for_function(&focus, function);
+    ir::header(out, input, function, body)?;
+    ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)
 }
 
 /// Write annotated L1 for all analyzed functions using a shared module layout.
@@ -57,7 +71,7 @@ pub fn write_all_ir(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     for (index, (&function, body)) in input.functions.iter().enumerate() {
         if index != 0 { writeln!(out)?; }
         ir::header(out, input, function, body)?;
-        ir::body(out, input, function, body, &layout)?;
+        ir::body(out, input, function, body, &layout, None, false)?;
     }
     Ok(())
 }
@@ -65,11 +79,15 @@ pub fn write_all_ir(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
 pub(crate) fn write_ir_with_layout(
     out: &mut impl Write, input: &Input<'_>, function: Address, layout: &Layout<'_>,
 ) -> io::Result<()> {
-    let body = input.functions.get(&function).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, format!("function {} is not in the analyzed L1", Addr(function)))
-    })?;
+    let body = ir_function(input, function)?;
     ir::header(out, input, function, body)?;
-    ir::body(out, input, function, body, layout)
+    ir::body(out, input, function, body, layout, None, false)
+}
+
+fn ir_function<'a>(input: &Input<'a>, function: Address) -> io::Result<&'a ir_core::ast::Function> {
+    input.functions.get(&function).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("function {} is not in the analyzed L1", Addr(function)))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -221,73 +239,6 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         Shapes/signatures are candidates, not source declarations; bounds are inclusive unless marked [start,end).")
 }
 
-fn discovery(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
-    if input.discovery.edges().is_empty() && input.discovery.diagnostics.is_empty() { return Ok(()); }
-    writeln!(out, "\nDiscovery (observed = individual witnesses; exhaustiveness applies only to the resolver round):")?;
-    let mut last_source = None;
-    for edge in input.discovery.edges() {
-        let source = (edge.function, edge.source, edge.window, edge.site, edge.analysis_site);
-        if last_source == Some(source) {
-            write!(out, "; ")?;
-        } else {
-            if last_source.is_some() { writeln!(out)?; }
-            write!(out, "  {} @{}", Addr(edge.function), Addr(edge.source))?;
-            if edge.window != edge.source { write!(out, " (window {})", Addr(edge.window))?; }
-            if let Some(site) = edge.analysis_site { write!(out, " canonical:{}", At(site))?; }
-            write!(out, ": ")?;
-            last_source = Some(source);
-        }
-        let evidence = match edge.evidence {
-            EdgeEvidence::Direct => "direct-call",
-            EdgeEvidence::RomStatic { exhaustive: true } => "ROM-candidate/exhaustive",
-            EdgeEvidence::RomStatic { exhaustive: false } => "ROM-candidate/partial",
-            EdgeEvidence::SatExhaustive => "SAT-exhaustive",
-            EdgeEvidence::ExternallyResolved { exhaustive: true } => "external-resolver/exhaustive",
-            EdgeEvidence::ExternallyResolved { exhaustive: false } => "external-resolver/partial",
-            EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => "observed-guard",
-            EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => "observed-entry",
-            EdgeEvidence::ObservedReturn => "observed-return",
-            EdgeEvidence::ProjectHint { origin, kind } => {
-                write!(out, "project-{}/{} (candidate) -> {}", crate::project::render::origin(origin),
-                    crate::project::render::transfer(kind), Addr(edge.target))?;
-                continue;
-            }
-        };
-        write!(out, "{evidence} -> {}", Addr(edge.target))?;
-        if edge.evidence == EdgeEvidence::Direct && !input.discovery.functions.contains_key(&edge.target) {
-            write!(out, " (body unavailable)")?;
-        }
-    }
-    if last_source.is_some() { writeln!(out)?; }
-    let mut diagnostics: Vec<_> = input.discovery.diagnostics.iter().collect();
-    diagnostics.sort_unstable();
-    diagnostics.dedup();
-    for diag in diagnostics {
-        let (kind, message) = match &diag.kind {
-            DiagnosticKind::Unavailable => ("unavailable", None),
-            DiagnosticKind::DecodeFailed(msg) => ("decode failed", Some(msg)),
-            DiagnosticKind::InvalidLift(msg) => ("invalid lift", Some(msg)),
-            DiagnosticKind::UnsupportedInstruction => ("unsupported instruction", None),
-            DiagnosticKind::InvalidTarget => ("invalid target", None),
-            DiagnosticKind::FunctionLimit => ("function limit", None),
-            DiagnosticKind::BlockLimit => ("block limit", None),
-            DiagnosticKind::IndirectLimit => ("indirect target limit", None),
-            DiagnosticKind::IndirectAnalysisLimit => ("indirect analysis limit", None),
-            DiagnosticKind::ReadOnlyBytesUnavailable => ("immutable bytes unavailable", None),
-            DiagnosticKind::ValueAnalysisFailed(msg) => ("value analysis failed", Some(msg)),
-            DiagnosticKind::ResolverFailed(msg) => ("resolver failed", Some(msg)),
-            DiagnosticKind::MachineReturn => ("machine-return (proved under ABI)", None),
-            DiagnosticKind::ResidualIndirect => ("residual-indirect (unresolved)", None),
-            // These have their own edge witnesses above.
-            DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry => continue,
-        };
-        write!(out, "  {} @{}: {kind}", Addr(diag.function), Addr(diag.source))?;
-        if let Some(target) = diag.target { write!(out, " -> {}", Addr(target))?; }
-        if let Some(message) = message { write!(out, " {message:?}")?; }
-        writeln!(out)?;
-    }
-    Ok(())
-}
 
 fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>, function: Address, e: &Effects) -> io::Result<()> {
     if let Some(signature) = input.analysis.signatures.get(&function) {
@@ -451,34 +402,93 @@ impl fmt::Display for Fact {
 
 /// Write only the requested may-dependence slices, in the analyzed site namespace.
 pub fn write_focus(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
-    if input.supplements.focus.is_empty() { return Ok(()); }
-    writeln!(out, "\nFocused may-dependence (conditional on reaching/succeeding at the seed):")?;
-    let mut requests: Vec<_> = input.supplements.focus.iter().collect();
-    let policy = |policy| match policy {
+    write_focus_results(out, input, &compute_focus(input, None))
+}
+
+type FocusResult<'a> = (Focus<'a>, Result<Slice, String>);
+
+fn focus_policy(policy: MemoryPolicy<'_>) -> &'static str {
+    match policy {
         MemoryPolicy::Generic => "generic shared bus",
         MemoryPolicy::PlainRam { .. } => "plain byte RAM",
-    };
-    requests.sort_by_key(|request| (request.function, policy(request.policy), request.seed, request.direction, request.label));
+    }
+}
+
+fn focus_frame(policy: MemoryPolicy<'_>) -> Option<&crate::frame::Frame> {
+    match policy {
+        MemoryPolicy::Generic => None,
+        MemoryPolicy::PlainRam { frame } => frame,
+    }
+}
+
+fn compute_focus<'a>(input: &Input<'a>, function: Option<Address>) -> Vec<FocusResult<'a>> {
+    let mut requests: Vec<_> = input.supplements.focus.iter().copied()
+        .filter(|request| function.is_none_or(|function| function == request.function))
+        .collect();
+    requests.sort_by_key(|request| {
+        (request.function, focus_policy(request.policy), request.seed, request.direction, request.label)
+    });
     let mut cached = None;
+    let mut results = Vec::with_capacity(requests.len());
     for request in requests {
-        let direction = match request.direction { SliceDirection::Backward => "backward", SliceDirection::Forward => "forward" };
-        let frame = match request.policy { MemoryPolicy::Generic => None, MemoryPolicy::PlainRam { frame } => frame };
-        write!(out, "  {direction} {:?} [{}",
-            request.label, policy(request.policy))?;
-        if let Some(frame) = frame { write!(out, ", {}", frame_name(frame.contract()))?; }
-        write!(out, "] ")?;
-        location(out, input, request.function, request.seed)?;
-        let key = (request.function, policy(request.policy), frame.map(std::ptr::from_ref));
+        let key = (request.function, focus_policy(request.policy), focus_frame(request.policy).map(std::ptr::from_ref));
         if cached.as_ref().is_none_or(|(last, _)| *last != key) {
             let graph = input.functions.get(&request.function).ok_or_else(|| "focus function is not analyzed".to_owned())
                 .and_then(|body| SliceGraph::with_policy(body, request.policy));
             cached = Some((key, graph));
         }
         let graph = &cached.as_ref().expect("focus graph entry installed").1;
-        let slice = match graph.as_ref().map_err(Clone::clone).and_then(|graph| match request.direction {
+        let slice = graph.as_ref().map_err(Clone::clone).and_then(|graph| match request.direction {
             SliceDirection::Backward => graph.backward(Seed::Site(request.seed)),
             SliceDirection::Forward => graph.forward(Seed::Site(request.seed)),
-        }) {
+        });
+        results.push((request, slice));
+    }
+    results
+}
+
+struct SliceMarks<'a> {
+    blocks: Cow<'a, BTreeSet<BlockId>>,
+    sites: Cow<'a, BTreeSet<Site>>,
+}
+
+impl<'a> SliceMarks<'a> {
+    fn for_function(results: &'a [FocusResult<'_>], function: Address) -> Option<Self> {
+        let start = results.partition_point(|(request, _)| request.function < function);
+        let mut slices = results[start..].iter().take_while(|(request, _)| request.function == function)
+            .filter_map(|(_, result)| result.as_ref().ok());
+        let first = slices.next()?;
+        let mut marks = Self { blocks: Cow::Borrowed(&first.blocks), sites: Cow::Borrowed(&first.sites) };
+        for slice in slices {
+            marks.blocks.to_mut().extend(slice.blocks.iter().copied());
+            marks.sites.to_mut().extend(slice.sites.iter().copied());
+        }
+        Some(marks)
+    }
+}
+
+fn slice_only(out: &mut impl Write, input: &Input<'_>, focus: &[FocusResult<'_>]) -> io::Result<bool> {
+    if !input.supplements.slice_only { return Ok(false); }
+    let restricted = focus.iter().any(|(_, result)| result.is_ok());
+    if restricted {
+        writeln!(out, "\nSlice-only L1 excerpts (may-dependence, not executable IR; operands or targets may refer to omitted lines):")?;
+    } else {
+        writeln!(out, "\nSlice-only selection has no available slice; showing full L1.")?;
+    }
+    Ok(restricted)
+}
+
+fn write_focus_results(out: &mut impl Write, input: &Input<'_>, results: &[FocusResult<'_>]) -> io::Result<()> {
+    if results.is_empty() { return Ok(()); }
+    writeln!(out, "\nFocused may-dependence (conditional on reaching/succeeding at the seed):")?;
+    for (request, result) in results {
+        let direction = match request.direction { SliceDirection::Backward => "backward", SliceDirection::Forward => "forward" };
+        write!(out, "  {direction} {:?} [{}",
+            request.label, focus_policy(request.policy))?;
+        if let Some(frame) = focus_frame(request.policy) { write!(out, ", {}", frame_name(frame.contract()))?; }
+        write!(out, "] ")?;
+        location(out, input, request.function, request.seed)?;
+        let slice = match result {
             Ok(slice) => slice,
             Err(error) => { writeln!(out, ": unknown ({error:?})")?; continue; }
         };

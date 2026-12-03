@@ -27,6 +27,17 @@ pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'st
     }
 }
 
+pub(super) fn indexed_hardware(isa: &str) -> Option<ir_analysis::index::driver::HardwareNames<'static>> {
+    fn register(name: &str) -> Option<(u64, u64)> {
+        arch_gba::hardware::REGISTERS.iter()
+            .find(|r| r.name == name || r.name.split('/').any(|alias| alias == name))
+            .map(|r| (u64::from(r.address), u64::from(r.bytes)))
+    }
+    (isa == "gba").then_some(ir_analysis::index::driver::HardwareNames {
+        label: &gba_label, resolve_register: &register,
+    })
+}
+
 fn fact_guided_counts(canonical: &Function, guided: &Function) -> Result<SaturationCounts, String> {
     // The reported body already has exact sources; derive only the missing
     // unconditional alternative from the canonical artifact.

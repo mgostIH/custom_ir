@@ -11,6 +11,7 @@ use emerald_save::cartridge::{
     Elf, ExecutableRom, HEADER_END, Images, Mappings, ROM, ROM_END,
     allocated, parse_elf, read_images, read_mappings, rom_bytes, verified_rom,
 };
+use ir_analysis::brief::CalleeIndex;
 use ir_analysis::dossier::{FORMAT, Image, ImageMapping, write_row};
 use ir_analysis::frame::FrameContract;
 use ir_core::provenance::Address;
@@ -33,7 +34,9 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
         let message = format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display());
-        if options.queries_elf() || options.index.index_out.is_some() || options.project.is_some() { return Err(message); }
+        if options.queries_elf() || options.index.index_out.is_some() || options.index_file.is_some() || options.project.is_some() {
+            return Err(message);
+        }
         return if options.format == Format::Dossier {
             write_row(out, &serde_json::json!({ "format": FORMAT, "kind": "input_unavailable", "message": message }))
         } else {
@@ -55,6 +58,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         })?);
         project.manifest.sha1.clone()
     } else { hex_digest(image_sha1(&rom)) };
+    let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;
     if query {
         let cartridge = cartridge.as_ref().expect("queried matched image");
         let project_entries = options.project.as_ref().map(|p| &p.entries);
@@ -100,6 +104,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
             },
             frame: FrameContract::AbiPrivateLocals,
+            index: callee_index.as_ref(),
         }, |address| cartridge.decode(address, lifter), true);
     }
     let validated;
@@ -108,8 +113,9 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let save = Program::new(&elf, &rom, &symbols, SAVE_ROOTS, SAVE_HELPERS, &[SAVE_EXTERNAL])?;
     let field = Program::new(&elf, &rom, &symbols, FIELD_ROOTS, &[], &[])?;
     let origin = "pokeemerald.gba; code restricted to selected ELF symbol extents and ARM/Thumb mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
-    save.inspect(out, options, "Emerald save", readonly, &digest, origin)?;
-    field.inspect(out, options, "Emerald camera/field", readonly, &digest, origin)
+    let index = callee_index.as_ref();
+    save.inspect(out, options, "Emerald save", Image { origin, digest: Some(&digest), mappings: &[], readonly }, index)?;
+    field.inspect(out, options, "Emerald camera/field", Image { origin, digest: Some(&digest), mappings: &[], readonly }, index)
 }
 
 #[derive(Clone, Copy)]
@@ -352,15 +358,16 @@ impl<'a> Program<'a> {
 
     fn inspect(
         &self, out: &mut impl Write, options: &Options, label: &str,
-        readonly: &[(u64, &[u8])], digest: &str, origin: &str,
+        image: Image<'_>, index: Option<&CalleeIndex>,
     ) -> Result<(), String> {
         let mappings = self.mappings();
         let aligned = assume_aligned_loads();
         let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
         super::inspect(out, options, Inspection {
             label, target: Target::Gba, abi: &AAPCS, names: &self.names, roots: &self.roots,
-            image: Image { origin, digest: Some(digest), mappings: &mappings, readonly },
+            image: Image { mappings: &mappings, ..image },
             frame: FrameContract::AbiPrivateLocals,
+            index,
         }, |address| self.decode(address, lifter), true)
     }
 }

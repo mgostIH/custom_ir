@@ -5,6 +5,7 @@ use ir_analysis::discover::Limits;
 use ir_core::ast::ContextId;
 
 pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb|x86] | --real [CHECKOUT] | --rom PATH | --hardware CHECKOUT TRACE...]
+  --help                        Print this help; -- ends option parsing after a source selector
   --format text|brief|dossier    Output format (default: text; --dossier is an alias)
   --symbol NAME                 ELF function or code label (--real; repeatable)
   --entry HEX                   Absolute GBA guest entry, not a file offset (repeatable)
@@ -16,8 +17,10 @@ pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb
   --view canonical|guided|clean L1 for analysis; canonical by default (not available with --hardware)
   --mem2reg                     Promote proved private stack locals; implies clean (not available with --hardware)
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
+  --index FILE                  Enrich brief with matched GBA index facts for unavailable direct callees (report only)
   --emit-ir                     Include annotated L1 (always included by brief)
-  --slice return|reg:r0|mmio|site:bN:I   Focus a slice in the reported L1 (repeatable)";
+  --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
+  --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Format {
@@ -46,7 +49,9 @@ pub(super) struct Options {
     pub assume_aligned_loads: bool,
     pub emit_ir: bool,
     pub slices: Vec<String>,
+    pub slice_only: bool,
     pub index: ir_analysis::index::driver::IndexOptions,
+    pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
     pub use_summaries: bool,
     pub bound: Option<ir_analysis::project::BoundSummaries>,
@@ -132,8 +137,14 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--assume-aligned-loads" => options.assume_aligned_loads = true,
             "--use-summaries" => options.use_summaries = true,
+            "--index" => {
+                if options.index_file.replace(value()?.into()).is_some() {
+                    return Err("specify --index only once".into());
+                }
+            }
             "--emit-ir" => options.emit_ir = true,
             "--slice" => options.slices.push(value()?),
+            "--slice-only" => options.slice_only = true,
             "--" if source.is_some() => {
                 positional.extend(args);
                 break;
@@ -141,6 +152,20 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg:?}\n{USAGE}")),
             _ if source.is_some() => positional.push(arg),
             _ => return Err(format!("unexpected argument {arg:?}\n{USAGE}")),
+        }
+    }
+    if options.slice_only && (options.format != Format::Brief || options.slices.is_empty()) {
+        return Err("--slice-only requires --format brief and an explicit --slice".into());
+    }
+    if options.index_file.is_some() {
+        if options.index.index_out.is_some() {
+            return Err("--index cannot be combined with --index-all/--index-out".into());
+        }
+        if matches!(source.as_deref(), Some("--hardware" | "--help")) {
+            return Err("--index requires live GBA inspection (--real, --rom or a GBA fixture); not available with --hardware or --help".into());
+        }
+        if options.format != Format::Brief {
+            return Err("--index requires --format brief".into());
         }
     }
     if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some() || source.as_deref() == Some("--hardware")) {
@@ -174,6 +199,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             if options.assume_aligned_loads && fixture.as_deref() == Some("x86") {
                 return Err("--assume-aligned-loads is a GBA-only contract, not available for the x86 fixture".into());
+            }
+            if options.index_file.is_some() && !matches!(fixture.as_deref(), Some("arm" | "thumb")) {
+                return Err("--index requires one GBA fixture (--fixture arm|thumb)".into());
             }
             Source::Fixture(fixture)
         }

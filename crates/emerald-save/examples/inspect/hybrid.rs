@@ -682,6 +682,7 @@ pub(super) fn run(
                 ..image
             },
             frame,
+            index: None,
         }, |address| program.decode(address, &lifter), true)?;
     }
     Ok(())

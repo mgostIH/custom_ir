@@ -111,8 +111,10 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
             decoder.decode(at,lifter)
         });
     }
+    let callee_index = super::load_index(options, Target::Gba, image.digest)?;
     super::inspect(out, options, Inspection {
         label: &format!("raw GBA ROM {}", path.display()), target: Target::Gba,
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
+        index: callee_index.as_ref(),
     }, |address| decoder.decode(address, lifter), false)
 }

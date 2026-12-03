@@ -1,9 +1,11 @@
 use super::*;
-use crate::{Analysis, discover::{Discovery, Limits, ObservedTargets}, dossier::{Focus, Image, SatSample, SatStatus, Supplements}};
+use crate::{Analysis, discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets}, dossier::{Focus, Image, SatSample, SatStatus, Supplements}};
 use arch_common::{Lifter, Window};
 use arch_gba::{AAPCS, Gba, THUMB};
 use ir_core::{ast::{BlockId, Operand}, provenance::SourceInst, text::parse};
 use std::collections::BTreeMap;
+
+mod discovery_fixture;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const ENTRY: Address = Address { context: THUMB, pc: 0x0800_0000 };
@@ -105,8 +107,10 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let mut all = Vec::new();
     write_ir(&mut ir, &input, ENTRY)?;
     write_all_ir(&mut all, &input)?;
-    assert_eq!(ir, all);
+    assert!(std::str::from_utf8(&all)?.contains("read_reg[sp, bv32]"));
+    assert!(!std::str::from_utf8(&all)?.contains("in-slice"));
     let ir = String::from_utf8(ir)?;
+    assert!(ir.contains("in-slice bb1.2") && full.contains("in-slice bb1.2"));
     assert!(!ir.contains("Non-literal globals"));
     assert!(!ir.contains("0x8000099"), "canonical-only source leaked into guided IR");
     assert!(ir.contains("read_reg[sp, bv32]"));
@@ -122,6 +126,95 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let strided = ir.lines().find(|line| line.contains("; strided ")).ok_or("missing indexed IR annotation")?;
     assert!(strided.contains(&bundle), "{strided}");
     assert_eq!(full.matches("immutable [0x2000] =>").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn term_relations_show_new_guarantees_and_local_uses_not_unrelated_inheritance() -> TestResult {
+    let body = parse("fn @guards(%i: bv32, %n: bv32, %other: bv1) -> bv32 {
+        entry:
+            %fits: bv1 = ult %i, %n
+            br_if %fits, bounded, unbounded
+        bounded:
+            jump bridge
+        bridge:
+            br_if %other, touch, exit
+        touch:
+            %used: bv32 = add %i, 1:bv32
+            ret %used
+        exit:
+            ret 0:bv32
+        unbounded:
+            ret 1:bv32
+    }")?;
+    let (i, n) = (body.params[0].id, body.params[1].id);
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, body);
+    let analysis = crate::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let input = input(&discovery, &analysis);
+    let mut bytes = Vec::new();
+    write_ir(&mut bytes, &input, ENTRY)?;
+    let text = String::from_utf8(bytes)?;
+    let bound = format!("term %{} <u %{}", i.0, n.0);
+    let terms = |block| text.lines().skip_while(move |line| !line.starts_with(block)).skip(1)
+        .take_while(|line| line.starts_with("    "));
+    assert!(terms("  bb1:").any(|line| line.contains(&bound)), "{text}");
+    assert!(analysis.ranges[&ENTRY].relation(BlockId(2), i, n, Relation::Ult));
+    assert!(!terms("  bb2:").any(|line| line.contains(&bound)), "{text}");
+    assert!(terms("  bb3:").any(|line| line.contains(&bound)), "{text}");
+    assert!(!terms("  bb4:").any(|line| line.contains(&bound)), "{text}");
+    Ok(())
+}
+
+#[test]
+fn slice_only_keeps_loop_phi_uses_but_not_the_disjoint_return_arm() -> TestResult {
+    let body = parse("fn @arms(%choose: bv1, %again: bv1) -> bv32 {
+        entry:
+            %base: bv32 = read_reg[3, bv32]
+            br_if %choose, loop(%base), right
+        loop(%p: bv32):
+            br_if %again, step, left
+        step:
+            %next: bv32 = add %p, 4:bv32
+            jump loop(%next)
+        left:
+            %unused: bv32 = xor %p, 42:bv32
+            %loaded: bv32 = read_mem[bv32, le, align=4] %p
+            ret %loaded
+        right:
+            %different: bv32 = sub %base, 37:bv32
+            ret %different
+    }")?;
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, body);
+    let analysis = crate::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let render = |seed, slice_only| -> Result<String, Box<dyn std::error::Error>> {
+        let focus = [Focus { function: ENTRY, seed, label: "return arm", direction: SliceDirection::Backward,
+            policy: MemoryPolicy::Generic }];
+        let input = Input {
+            supplements: Supplements { focus: &focus, slice_only, ..Default::default() },
+            ..input(&discovery, &analysis)
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, &input)?;
+        Ok(String::from_utf8(bytes)?)
+    };
+    let left = Site::Term(BlockId(3));
+    let full = render(left, false)?;
+    let only = render(left, true)?;
+    for text in [&full, &only] {
+        for evidence in ["in-slice bb0.term", "in-slice bb1.term", "in-slice bb2.0", "in-slice bb3.1",
+            "in-slice bb3.term", "phi=bb1:", "entry memory", "regs=r#3"] {
+            assert!(text.contains(evidence), "missing {evidence:?}: {text}");
+        }
+        assert!(!text.contains("in-slice bb3.0") && !text.contains("in-slice bb4"));
+    }
+    assert!(full.contains("  bb4:") && full.contains(" = xor "));
+    assert!(!only.contains("  bb4:") && !only.contains(" = xor "));
+    assert!(only.contains("not executable IR"));
+    let right = render(Site::Term(BlockId(4)), true)?;
+    assert!(right.contains("in-slice bb4.0") && right.contains("in-slice bb4.term"));
+    assert!(!right.contains("  bb1(") && !right.contains("  bb3:") && !right.contains("read_mem["));
     Ok(())
 }
 
@@ -201,8 +294,11 @@ fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestRe
     let mut brief = Vec::new();
     write(&mut brief, &input(&discovery, &analysis))?;
     let brief = String::from_utf8(brief)?;
-    for evidence in ["direct-call -> 0x8000024/", "observed-guard -> 0x8000018/", "observed-entry -> 0x8000020/",
-        "residual-indirect (unresolved)", "machine-return (proved under ABI)", "observed-return -> 0x8000040/"] {
+    for evidence in [
+        "target 0x8000024/1 (body unavailable): direct-call from 0x8000000/1 @0x8000002/1; unavailable from ",
+        "target 0x8000018/1: observed-guard from ", "target 0x8000020/1: observed-entry from ",
+        "target 0x8000040/1: observed-return from ", "residual-indirect (unresolved)", "machine-return (proved under ABI)",
+    ] {
         assert!(brief.contains(evidence), "missing {evidence:?}:\n{brief}");
     }
     Ok(())

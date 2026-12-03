@@ -1,4 +1,4 @@
-use super::{Addr, Fact, Reg, arithmetic_end, arithmetic_start, list, relation};
+use super::{Addr, At, Fact, Reg, SliceMarks, arithmetic_end, arithmetic_start, list, relation};
 use crate::{
     Node,
     dossier::{Input, SatSample, SatStatus},
@@ -24,11 +24,14 @@ pub(super) fn header(out: &mut impl Write, input: &Input<'_>, function: Address,
     writeln!(out, ") {{")
 }
 
-pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, body: &Function, layout: &Layout<'_>) -> io::Result<()> {
+pub(super) fn body(
+    out: &mut impl Write, input: &Input<'_>, function: Address, body: &Function, layout: &Layout<'_>,
+    marks: Option<&SliceMarks<'_>>, restricted: bool,
+) -> io::Result<()> {
     let p = input.provenance.get(&function);
     let ranges = input.analysis.ranges.get(&function);
     let frame = input.analysis.frames.get(&function);
-    let mut return_proofs = frame.into_iter().flat_map(|frame| &frame.machine_returns).peekable();
+    let in_slice = |site| marks.is_some_and(|marks| marks.sites.contains(&site));
     let inductions = input.analysis.inductions.get(&function).map(Vec::as_slice).unwrap_or_default();
     let mut induction_vars = BTreeMap::new();
     for induction in inductions { induction_vars.insert(induction.variable, induction); }
@@ -42,6 +45,9 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
             _ => None,
         }).collect();
     let mut relevant = Vec::new();
+    let mut relation_values = Vec::new();
+    let mut predecessors = None;
+    let mut live_predecessors = Vec::new();
     // Only calculate SSA aliases for bases actually described in an indexed access.
     let mut bases: BTreeMap<Node, Option<ValueId>> = input.analysis.strided.range(
         (function, Site::Inst(BlockId(0), 0))..=(function, Site::Term(BlockId(u32::MAX))),
@@ -58,6 +64,8 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
     }
     for (index, block) in body.blocks.iter().enumerate() {
         let block_id = BlockId(index as u32);
+        if restricted && !marks.is_some_and(|marks| marks.blocks.contains(&block_id)) { continue; }
+        let reachable = ranges.is_some_and(|ranges| ranges.reachable(block_id));
         write!(out, "  bb{index}")?;
         if !block.params.is_empty() {
             write!(out, "(")?;
@@ -69,14 +77,17 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
         for param in &block.params {
             binding(&mut notes, input, layout, function, param, true, induction_vars.get(&param.id).copied())?;
         }
-        if ranges.is_some_and(|ranges| !ranges.reachable(block_id)) { write!(notes.next()?, "unreachable")?; }
+        if ranges.is_some() && !reachable { write!(notes.next()?, "unreachable")?; }
         writeln!(out)?;
         for (index, inst) in block.insts.iter().enumerate() {
             let site = Site::Inst(block_id, index);
+            let selected = in_slice(site);
+            if restricted && !selected { continue; }
             let location = (function, site);
             let literal = input.analysis.immutable_literals.get(&location);
             write!(out, "    {}", display_inst(inst, input.supplements.reg_names))?;
             let mut notes = Notes::new(out);
+            if selected { write!(notes.next()?, "in-slice {}", At(site))?; }
             note_provenance(&mut notes, p, site)?;
             if let Some(literal) = literal {
                 let out = notes.next()?;
@@ -107,11 +118,13 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
             writeln!(out)?;
         }
         let site = Site::Term(block_id);
+        let selected = in_slice(site);
+        if restricted && !selected { continue; }
         write!(out, "    {}", block.term)?;
         let mut notes = Notes::new(out);
+        if selected { write!(notes.next()?, "in-slice {}", At(site))?; }
         note_provenance(&mut notes, p, site)?;
-        if let Some((&id, proof)) = return_proofs.peek().copied() && id == block_id {
-            return_proofs.next();
+        if let Some(proof) = frame.and_then(|frame| frame.machine_returns.get(&block_id)) {
             write!(notes.next()?, "machine-return (proved under ABI)")?;
             if let Some(reg) = proof.scratch {
                 write!(notes.out, "; return scratch={}", Reg(input.supplements.reg_names, reg))?;
@@ -125,8 +138,7 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
                 if let Some(name) = name { write!(notes.out, " {name:?}")?; }
             }
         }
-        if ranges.is_some_and(|ranges| ranges.reachable(block_id)) {
-            let ranges = ranges.expect("reachable implies range table");
+        if let Some(ranges) = ranges.filter(|_| reachable) {
             relevant.clear();
             block.term.visit_operands(|arg| {
                 if let Operand::Value(value) = *arg { relevant.push(value); }
@@ -143,11 +155,37 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
                     write!(notes.next()?, "term %{id_num} {fact}", id_num = id.0, fact = Fact(fact))?;
                 }
             }
+            let mut have_live_predecessors = false;
+            let mut have_local_values = false;
             for (lhs, rhs, cmp) in ranges.relations(block_id) {
-                // A branch gives the previous guard facts new context. For other
-                // terms avoid repeating relations unrelated to values they use.
-                if matches!(block.term, Term::BranchIf { .. }) || relevant.binary_search(&lhs).is_ok()
-                    || relevant.binary_search(&rhs).is_ok() {
+                // Keep relations that explain this block, or that first become
+                // guaranteed here. Compare to predecessor terminators, not
+                // output order: incomparable branches can each add evidence.
+                if !have_local_values {
+                    relation_values.clear();
+                    relation_values.extend(&relevant);
+                    relation_values.extend(block.params.iter().map(|param| param.id));
+                    for (i, inst) in block.insts.iter().enumerate() {
+                        if !restricted || in_slice(Site::Inst(block_id, i)) {
+                            relation_values.extend(inst.results.iter().map(|result| result.id));
+                            relation_values.extend(inst.args.iter().filter_map(value_id));
+                        }
+                    }
+                    relation_values.sort_unstable();
+                    have_local_values = true;
+                }
+                let local = relation_values.binary_search(&lhs).is_ok() || relation_values.binary_search(&rhs).is_ok();
+                if !local && index != 0 && !have_live_predecessors {
+                    let predecessors = predecessors.get_or_insert_with(|| cfg_predecessors(body));
+                    live_predecessors.clear();
+                    live_predecessors.extend(predecessors[index].iter().filter_map(|&(from, edge)| {
+                        ranges.reachable_edge(body, from, edge).then_some(from)
+                    }));
+                    have_live_predecessors = true;
+                }
+                let inherited = !local && have_live_predecessors && !live_predecessors.is_empty()
+                    && live_predecessors.iter().all(|&from| ranges.relation(from, lhs, rhs, cmp));
+                if !inherited {
                     write!(notes.next()?, "term %{} {} %{}", lhs.0, relation(cmp), rhs.0)?;
                 }
             }
@@ -158,6 +196,20 @@ pub(super) fn body(out: &mut impl Write, input: &Input<'_>, function: Address, b
         writeln!(out)?;
     }
     writeln!(out, "}}")
+}
+
+fn value_id(operand: &Operand) -> Option<ValueId> {
+    match operand { Operand::Value(id) => Some(*id), Operand::Imm(_) => None }
+}
+
+fn cfg_predecessors(body: &Function) -> Vec<Vec<(BlockId, usize)>> {
+    let mut predecessors = vec![Vec::new(); body.blocks.len()];
+    for (from, block) in body.blocks.iter().enumerate() {
+        for (index, edge) in block.term.edges().enumerate() {
+            predecessors[edge.block.0 as usize].push((BlockId(from as u32), index));
+        }
+    }
+    predecessors
 }
 
 struct Notes<'a, W> {

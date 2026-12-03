@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 use arch_common::{Abi, Lifted};
 use ir_analysis::{
+    brief::CalleeIndex,
     discover::discover,
     dossier::{Image, Input, IrView, Supplements},
     frame::FrameContract,
@@ -49,6 +50,17 @@ struct Inspection<'a> {
     roots: &'a [Address],
     image: Image<'a>,
     frame: FrameContract,
+    index: Option<&'a CalleeIndex>,
+}
+
+fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
+    let Some(path) = &options.index_file else { return Ok(None); };
+    let (isa, abi) = index::identity(target);
+    let digest = digest.ok_or("--index requires an image SHA-1")?;
+    let result = std::fs::File::open(path)
+        .map_err(|error| error.to_string())
+        .and_then(|file| CalleeIndex::read(std::io::BufReader::new(file), digest, isa, abi));
+    result.map(Some).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn inspect(
@@ -58,7 +70,7 @@ fn inspect(
     mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolve_indirect: bool,
 ) -> Result<(), String> {
-    let Inspection { label, target, abi, names, roots, image, frame } = module;
+    let Inspection { label, target, abi, names, roots, image, frame, index: callee_index } = module;
     let restricted;
     let mut image = image;
     let mut frame = frame;
@@ -106,7 +118,7 @@ fn inspect(
         frame,
         limits: options.limits,
         supplements: Supplements { names: Some(names), project: options.project.as_ref(),
-            summary:prepared.summary.as_ref(), ..Default::default() },
+            index: callee_index, summary:prepared.summary.as_ref(), ..Default::default() },
     })
 }
 
@@ -118,6 +130,7 @@ fn emit(
         reg_names: Some(target.reg_names()),
         assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         emit_ir: options.emit_ir,
+        slice_only: options.slice_only,
         ..input.supplements
     };
     let input = Input { supplements, ..input };
@@ -159,13 +172,15 @@ fn emit(
 
 #[cfg(not(test))]
 fn main() -> Result<(), String> {
-    run_to(std::env::args().skip(1), &mut std::io::stdout())
+    ir_analysis::index::driver::CliOutput::run(std::io::stdout().lock(), |out| {
+        run_to(std::env::args().skip(1), out)
+    })
 }
 
 pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
     use ir_analysis::index::driver::{IndexOptions, USAGE as INDEX_USAGE};
     let (index, rest) = IndexOptions::peel(args)?;
-    if index.run_query(out)? { return Ok(()); }
+    if index.run_query_with_names(out, dossier::indexed_hardware)? { return Ok(()); }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
     let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
     if matches!(source, Source::Hardware { .. }) && (options.project.is_some() || options.index.index_out.is_some()) {
@@ -202,6 +217,7 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
                     image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now()},
                     |_, a| fixture.decode(a, lifter));
             }
+            let callee_index = load_index(&options, fixture.target, image.digest)?;
             inspect(out, &options, Inspection {
                 label: &format!("fixture {}", fixture.mode),
                 target: fixture.target,
@@ -215,6 +231,7 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
                     ..image
                 },
                 frame: FrameContract::AbiPrivateLocals,
+                index: callee_index.as_ref(),
             }, |address| fixture.decode(address, lifter), true)
         }),
         Source::Real(dir) => real::run(

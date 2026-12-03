@@ -1,5 +1,6 @@
 use super::*;
 use crate::project::{FieldAnnotation, FieldDirection, FunctionAnnotation, ObjectAnnotation, ObjectKind, Project, StructAnnotation};
+use super::{driver::{HardwareNames, IndexOptions}, query::{Direction, WitnessOptions}};
 use std::{io::Cursor, path::Path};
 
 fn make_index() -> Index {
@@ -25,6 +26,12 @@ fn query(index: &Index, option: &str, arg: Option<&str>) -> Result<String, Strin
     let mut buffer = Vec::new();
     index.query(option, arg, &mut buffer)?;
     Ok(String::from_utf8(buffer).expect("UTF-8 index records"))
+}
+
+fn witnesses(index: &Index, option: &str, arg: &str, filters: WitnessOptions) -> Result<String, String> {
+    let mut buffer = Vec::new();
+    index.query_with_options(option, Some(arg), &mut buffer, None, None, filters)?;
+    Ok(String::from_utf8(buffer).expect("UTF-8 witnesses"))
 }
 
 fn access(base: u64, offset: i64, width: u16, write: bool, source: Option<Pc>) -> Access {
@@ -86,10 +93,14 @@ fn cold_snapshot_merges_site_fields_and_keeps_real_witnesses() -> Result<(), Str
     assert!(rows.contains("index [0..3]"), "{rows}");
     assert!(rows.contains("not every byte necessarily accessed"), "{rows}");
 
-    let touches = query(&cold, "--who-touches", Some("0x804c"))?;
+    let default_touches = query(&cold, "--who-touches", Some("0x804c"))?;
+    assert!(default_touches.contains("Strided observations withheld: R1 W1"), "{default_touches}");
+    assert!(!default_touches.contains("witness="), "{default_touches}");
+    let possible = WitnessOptions { include_possible: true, ..Default::default() };
+    let touches = witnesses(&cold, "--who-touches", "0x804c", possible)?;
     assert!(touches.contains("R bv16 possible strided access"), "{touches}");
     assert!(touches.contains("W bv16 possible strided access"), "{touches}");
-    let hole = query(&cold, "--who-touches", Some("0x804e"))?;
+    let hole = witnesses(&cold, "--who-touches", "0x804e", possible)?;
     assert!(hole.contains("no matching observed access"), "{hole}");
     let cell_accesses = query(&cold, "--who-touches", Some("gPointer"))?;
     assert!(cell_accesses.contains("not a touch of the cell's bytes"), "{cell_accesses}");
@@ -193,10 +204,11 @@ fn signed_and_wrapping_addresses_preserve_access_certainty() -> Result<(), Strin
     };
     index.functions.push(function(Pc(0, 0xffff_ffff_8000_1000), "Sub", vec![finite, wrapped]));
     let cold = Index::read(Cursor::new(wire(&index)))?;
-    let strided = query(&cold, "--who-touches", Some("0x8000200b"))?;
+    let possible = WitnessOptions { include_possible: true, ..Default::default() };
+    let strided = witnesses(&cold, "--who-touches", "0x8000200b", possible)?;
     assert!(strided.contains("possible strided access"), "{strided}");
     assert!(strided.contains("[0xffffffff80002002, 0xffffffff80002014)"), "{strided}");
-    let max = query(&cold, "--who-touches", Some("0xffffffffffffffff"))?;
+    let max = witnesses(&cold, "--who-touches", "0xffffffffffffffff", possible)?;
     assert!(max.contains("address relation unknown"), "{max}");
     assert!(max.contains("no single linear byte envelope"), "{max}");
     assert!(query(&cold, "--callees", Some("0x80001000"))?.contains("Sub@0xffffffff80001000/ctx0"));
@@ -243,4 +255,125 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     assert!(failure.contains("total record limit"), "{failure}");
     index.functions.push(index.functions[0].clone());
     assert!(index.write(Vec::new()).expect_err("invalid or ambiguous request").contains("duplicate index function entry"));
+}
+
+#[test]
+fn groups_keep_exact_counts_and_sample_each_field() -> Result<(), String> {
+    let mut index = make_index();
+    index.objects.push(object(0x500, 4, "Pointer"));
+    index.annotations.objects.push(ObjectAnnotation { base: 0x500, kind: ObjectKind::Cell, name: "CellHint".into() });
+    let mut sites: Vec<_> = (0..5).map(|i| access(0x500, 0, 32, false, Some(Pc(0, 0x110 + i)))).collect();
+    sites.extend([
+        access(0x500, 2, 8, true, Some(Pc(0, 0x120))),
+        Access { cell: true, ..access(0x500, 0, 16, false, Some(Pc(0, 0x124))) },
+        Access { cell: true, stride: 8, field_offset: Some(2), ..access(0x500, 0x12, 16, true, Some(Pc(0, 0x128))) },
+        Access { stride: 8, bounds: Some((0, 3)), ..access(0x500, 2, 16, true, Some(Pc(0, 0x12c))) },
+        Access { cell: true, ..access(0x900, 0, 16, false, Some(Pc(0, 0x130))) },
+        Access { stride: 8, bounds: Some((1, 1)), ..access(0x600, 0, 16, false, Some(Pc(0, 0x134))) },
+    ]);
+    let mut owner = function(Pc(0, 0x100), "Owner", sites);
+    owner.effects.unknown_write = true;
+    index.functions.push(owner);
+
+    let default = query(&index, "--who-touches", Some("Pointer"))?;
+    assert!(default.contains("field +0x0 bv32 R5 W0") && default.contains("2 more witnesses omitted"), "{default}");
+    assert!(default.contains("Strided observations withheld: R0 W1") && !default.contains("witness=0x12c"), "{default}");
+    assert!(default.contains("witness=0x120") && default.contains("witness=0x128"), "{default}");
+    assert!(!default.contains("witness=0x113") && !default.contains("witness=0x130"), "{default}");
+
+    let all = WitnessOptions { all: true, include_possible: true, ..Default::default() };
+    let output = witnesses(&index, "--who-touches", "Pointer", all)?;
+    let direct = output.find("Direct byte observations").expect("direct group");
+    let pointee = output.find("Pointer cells and pointee observations").expect("pointee group");
+    let strided = output.find("Strided observations").expect("strided group");
+    assert!(direct < pointee && pointee < strided, "{output}");
+    assert!(output.contains("witness=0x114") && output.contains("witness=0x12c"), "{output}");
+    assert!(!output.contains("omitted"), "{output}");
+
+    let counts_only = WitnessOptions { limit: Some(0), all: false, ..all };
+    let counts = witnesses(&index, "--who-touches", "Pointer", counts_only)?;
+    assert!(counts.contains("field +0x0 bv32 R5 W0") && !counts.contains("witness="), "{counts}");
+
+    let writes = WitnessOptions { direction: Direction::Writes, offset: Some(2), limit: Some(1), ..Default::default() };
+    for (option, selector) in [("--who-touches", "Pointer"), ("--global-struct", "Pointer"), ("--who-touches", "CellHint")] {
+        let output = witnesses(&index, option, selector, writes)?;
+        assert!(output.contains("field +0x2 bv8 R0 W1") && output.contains("field +0x2 bv16 R0 W1 stride=8"), "{output}");
+        assert!(output.contains("at 0x502 bytes=") && output.contains("pointee(loaded from 0x500)+0x12"), "{output}");
+        assert!(!output.contains("witness=0x110") && !output.contains("witness=0x124"), "{output}");
+        assert!(!output.contains("observed direct bytes ["), "{output}");
+    }
+    let read = WitnessOptions { direction: Direction::Reads, offset: Some(2), ..Default::default() };
+    let output = witnesses(&index, "--who-touches", "Pointer", read)?;
+    assert!(output.contains("no matching observed access") && !output.contains("witness="), "{output}");
+    let output = witnesses(&index, "--who-touches", "Pointer", WitnessOptions { offset: Some(0x20), ..all })?;
+    assert!(!output.contains("witness="), "{output}");
+
+    let crossing = witnesses(&index, "--who-touches", "0x503..0x504", all)?;
+    assert!(crossing.contains("at 0x500 bytes=") && crossing.contains("witness=0x12c"), "{crossing}");
+    assert!(!crossing.contains("witness=0x120") && !crossing.contains("witness=0x130"), "{crossing}");
+    for (option, span) in [
+        ("--who-touches", "0x504..0x505"),
+        ("--global-struct", "0x522..0x524"),
+        ("--global-struct", "0x600..0x601"),
+    ] {
+        let missing = witnesses(&index, option, span, all)?;
+        assert!(!missing.contains("witness="), "{missing}");
+    }
+    Ok(())
+}
+
+#[test]
+fn driver_applies_witness_options_to_relevant_queries_only() {
+    let peel = |args: &[&str]| IndexOptions::peel(args.iter().map(|arg| (*arg).to_owned()));
+    assert!(peel(&["--reads-only"]).is_err());
+    assert!(peel(&["--query-index", "file", "--stats", "--all-witnesses"]).is_err());
+    for filters in [
+        &["--reads-only", "--writes-only"][..],
+        &["--all-witnesses", "--witness-limit", "1"],
+        &["--witness-limit", "-1"],
+        &["--offset", "+0x"],
+        &["--offset", "+0x+1"],
+        &["--offset", "4"],
+    ] {
+        let mut args = vec!["--query-index", "file", "--who-touches", "0x500"];
+        args.extend_from_slice(filters);
+        assert!(peel(&args).is_err(), "{args:?}");
+    }
+    assert!(peel(&["--query-index", "file", "--stats", "--who-touches", "Name", "--offset", "-0x4", "--witness-limit", "0"]).is_ok());
+}
+
+#[test]
+fn cold_hardware_lookup_labels_spans_without_fabricating_accesses() -> Result<(), String> {
+    use arch_gba::hardware::{Label, REGISTERS};
+
+    let mut index = make_index();
+    index.functions.push(function(Pc(0, 0x100), "Io", vec![
+        access(0x0400_012f, 0, 32, false, Some(Pc(0, 0x104))),
+        access(0x0400_0132, 0, 16, true, Some(Pc(0, 0x108))),
+    ]));
+    let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    index.write(file.as_file())?;
+    let path = file.path().to_str().ok_or("expected UTF-8 test path")?;
+    let label = |addr, width: ir_core::ast::Width| Some(Label(u32::try_from(addr).ok()?, width.bits().div_ceil(8)).to_string());
+    let resolve = |name: &str| REGISTERS.iter().find(|r| r.name == name).map(|r| (r.address.into(), r.bytes.into()));
+    let render = |args: &[&str]| -> Result<String, String> {
+        let (options, _) = IndexOptions::peel(["--query-index", path].into_iter().chain(args.iter().copied()).map(str::to_owned))?;
+        let mut out = Vec::new();
+        assert!(options.run_query_with_names(&mut out, |isa| {
+            assert_eq!(isa, "gba");
+            Some(HardwareNames { label: &label, resolve_register: &resolve })
+        })?);
+        Ok(String::from_utf8(out).expect("UTF-8 hardware output"))
+    };
+    let touches = render(&["--who-touches", "KEYINPUT..KEYCNT"])?;
+    assert!(touches.contains("KEYINPUT/KEYCNT [hardware]") && touches.contains("witness=0x104"), "{touches}");
+    assert!(!touches.contains("witness=0x108") && !touches.contains("[ELF]"), "{touches}");
+    let layout = render(&["--global-struct", "KEYINPUT..=KEYCNT", "--writes-only"])?;
+    assert!(layout.contains("KEYCNT [hardware]") && layout.contains("witness=0x108"), "{layout}");
+    assert!(!layout.contains("witness=0x104"), "{layout}");
+    let missing = render(&["--who-touches", "KEYINPUT", "--writes-only"])?;
+    assert!(missing.contains("no matching observed access") && !missing.contains("witness="), "{missing}");
+    let top = render(&["--top-globals", "1"])?;
+    assert!(top.contains("KEYINPUT/KEYCNT [hardware]") && !top.contains("[ELF]"), "{top}");
+    Ok(())
 }

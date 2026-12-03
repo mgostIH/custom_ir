@@ -44,6 +44,29 @@ impl Drop for TestDir {
 }
 
 #[test]
+fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), String> {
+    let text = String::from_utf8(run(&["--help"])?).map_err(|e| e.to_string())?;
+    let words: std::collections::BTreeSet<_> = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|s| s.starts_with("--")).collect();
+    for option in [
+        "--help", "--", "--fixture", "--hardware", "--real", "--rom", "--arm", "--thumb",
+        "--format", "--dossier", "--emit-ir", "--view", "--mem2reg", "--use-summaries",
+        "--symbol", "--entry", "--max-functions", "--assume-aligned-loads", "--slice", "--slice-only",
+        "--index", "--project", "--index-all", "--index-out", "--index-private-stack-values",
+        "--profile-out", "--query-index", "--who-touches", "--global-struct", "--callers",
+        "--callees", "--stats", "--top-globals", "--witness-limit", "--all-witnesses",
+        "--include-possible", "--reads-only", "--writes-only", "--offset",
+    ] {
+        assert!(words.contains(option), "undocumented option {option}: {text}");
+    }
+    for syntax in ["START..END", "NAME", "site:bN:I", "+0x", "canonical|guided|clean", "text|brief|dossier"] {
+        assert!(text.contains(syntax), "undocumented syntax {syntax}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn dossier_cli_rejects_missing_hardware_inputs() {
     for args in [["--dossier", "--hardware", ""], ["--dossier", "--hardware", "checkout"]] {
         let result = run(&args.into_iter().filter(|arg| !arg.is_empty()).collect::<Vec<_>>());
@@ -73,6 +96,10 @@ fn option_diagnostics_are_specific() {
         (&["--hardware", "checkout", "trace", "--mem2reg"], "correlation view are fixed"),
         (&["--rom", "missing.gba", "--entry", "8000100"], "explicit"),
         (&["--rom", "missing.gba", "--symbol", "entry"], "no symbol table"),
+        (&["--fixture", "thumb", "--format", "brief", "--slice-only"], "explicit --slice"),
+        (&["--fixture", "thumb", "--dossier", "--slice", "return", "--slice-only"], "requires --format brief"),
+        (&["--fixture", "thumb", "--index-all", "--index-out", "unused", "--format", "brief", "--slice", "return", "--slice-only"], "require a separate inspection"),
+        (&["--query-index", "unused", "--slice-only"], "cannot be combined"),
     ] {
         let error = run(args).expect_err("invalid query options");
         assert!(error.contains(reason), "{args:?}: {error}");
@@ -108,6 +135,20 @@ fn embedded_fixture_uses_selected_output_contract_and_focus() -> Result<(), Stri
     assert!(brief.contains("inspect_fixture"));
     let text = String::from_utf8(run(&["--fixture", "thumb", "--format", "text", "--max-functions", "1", "--emit-ir"])?).map_err(|e| e.to_string())?;
     assert!(text.contains("inspect_fixture"));
+    Ok(())
+}
+
+#[test]
+fn brief_slice_only_preserves_reported_sites_and_handles_no_matches() -> Result<(), String> {
+    let args = ["--fixture", "thumb", "--max-functions", "1", "--format", "brief", "--slice-only"];
+    let render = |seed| {
+        String::from_utf8(run(&[args.as_slice(), &["--slice", seed]].concat())?).map_err(|e| e.to_string())
+    };
+    let only = render("site:b0:term")?;
+    assert!(only.contains("not executable IR") && only.contains("in-slice bb0.term"), "{only}");
+    let unmatched = render("reg:65535")?;
+    assert!(unmatched.contains("Focus reg:65535: no matching site"), "{unmatched}");
+    assert!(unmatched.contains("showing full L1") && unmatched.contains("  bb0:"), "{unmatched}");
     Ok(())
 }
 
@@ -260,6 +301,34 @@ fn cartridge_fixture(dir: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn cold_queries_resolve_hardware_on_the_stored_isa_without_a_rom() -> Result<(), String> {
+    let dir = TestDir::new();
+    let rom_path = dir.0.join("keys.gba");
+    let index = dir.0.join("keys.index");
+    let mut rom = vec![0; 0x100];
+    // ldr r0, [pc, #4]; ldrh r0, [r0]; bx lr; padding; .word REG_KEYINPUT
+    rom.extend([1, 0x48, 0, 0x88, 0x70, 0x47, 0, 0, 0x30, 1, 0, 4]);
+    fs::write(&rom_path, rom).map_err(|e| e.to_string())?;
+    let live = String::from_utf8(run(&["--rom", rom_path.to_str().ok_or("non-UTF8 ROM")?, "--entry", "08000100",
+        "--thumb", "--format", "brief"])?).map_err(|e| e.to_string())?;
+    assert!(live.lines().any(|line| line.contains("0x4000130:bv16") && line.contains("KEYINPUT")), "{live}");
+    let file = index.to_str().ok_or("non-UTF8 index")?;
+    run(&["--rom", rom_path.to_str().ok_or("non-UTF8 ROM")?, "--entry", "08000100", "--thumb",
+        "--index-all", "--index-out", file])?;
+    fs::remove_file(rom_path).map_err(|e| e.to_string())?;
+    for (flag, selector) in [("--who-touches", "KEYINPUT..KEYCNT"), ("--global-struct", "KEYINPUT"), ("--top-globals", "10")] {
+        let text = String::from_utf8(run(&["--query-index", file, flag, selector])?).map_err(|e| e.to_string())?;
+        assert!(text.contains("KEYINPUT"), "{text}");
+    }
+    let query = |direction| String::from_utf8(run(&["--query-index", file, "--who-touches",
+        "0x04000130..0x04000132", direction, "--witness-limit", "1"])?).map_err(|e| e.to_string());
+    let reads = query("--reads-only")?;
+    assert!(reads.contains("8000102"), "{reads}");
+    assert!(!query("--writes-only")?.contains("8000102"));
+    Ok(())
+}
+
+#[test]
 fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
     let dir = TestDir::new();
     cartridge_fixture(&dir.0);
@@ -285,6 +354,10 @@ fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
     assert!(entry.iter().any(|r| r["kind"] == "function" && r["name"] == "odd_load"));
     let limited = rows(&run(&["--real", dir.path(), "--dossier", "--symbol", "arbitrary_root", "--max-functions", "1"])?);
     assert!(limited.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "function_limit"));
+    let brief = String::from_utf8(run(&["--real", dir.path(), "--format", "brief", "--symbol",
+        "arbitrary_root", "--max-functions", "1"])?).map_err(|e| e.to_string())?;
+    assert!(brief.lines().any(|line| line.starts_with("  target 0x800010c/1 \"odd_load\" (body unavailable):")
+        && line.contains("direct-call from 0x8000100/1 \"arbitrary_root\"")), "{brief}");
     let raw = dir.0.join("pokeemerald.gba");
     let raw = rows(&run(&["--rom", raw.to_str().ok_or("non-UTF-8 path")?, "--entry", "8000100", "--thumb", "--dossier"])?);
     assert_eq!(raw.iter().filter(|r| r["kind"] == "function").count(), 2);
@@ -313,6 +386,119 @@ fn elf_index_still_answers_calls_without_the_rom_or_elf() -> Result<(),String> {
     *broken.last_mut().ok_or("empty snapshot")? ^= 1;
     fs::write(&index, broken).map_err(|e| e.to_string())?;
     assert!(run(&["--query-index",path,"--stats"]).is_err(), "damaged gzip trailer accepted");
+    Ok(())
+}
+
+#[test]
+fn live_index_enriches_unavailable_direct_callees_without_replacing_live_ir() -> Result<(), String> {
+    use arch_gba::THUMB;
+    use ir_analysis::index::{Access, Index, Pc};
+
+    let dir = TestDir::new();
+    cartridge_fixture(&dir.0);
+    let file = dir.0.join("live.index");
+    let path = file.to_str().ok_or("non-UTF8 path")?;
+    run(&["--real", dir.path(), "--index-all", "--index-out", path, "--index-private-stack-values"])?;
+    let mut snapshot = Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
+    let entry = Pc(THUMB.0, u64::from(LOAD));
+    let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
+    callee.name = "index_load".into();
+    callee.unknown_callers = true;
+    callee.caller_dead = vec![0];
+    callee.preserved = vec![4];
+    callee.must_write_regs = vec![1];
+    callee.effects.unknown_write = true;
+    let global = Access { base: 0x0400_012e, offset: 2, width: 16, address_bits: 32, arithmetic: "native".into(), ..Access::default() };
+    let cell = Access { base: 0x0200_0004, offset: 8, write: true, cell: true, cell_width: Some(32),
+        ..global.clone() };
+    callee.accesses = vec![global.clone(), cell.clone(), Access { write: true, ..global }, Access { write: false, ..cell }];
+    let save = |index: &Index| index.write(fs::File::create(&file).map_err(|e| e.to_string())?);
+    save(&snapshot)?;
+
+    let real = ["--real", dir.path(), "--symbol", "arbitrary_root", "--format", "brief",
+        "--max-functions", "1", "--view", "clean"];
+    let text = |args: &[&str]| String::from_utf8(run(args)?).map_err(|e| e.to_string());
+    let before = text(&real)?;
+    let with_index = [&real[..], &["--index", path]].concat();
+    let after = text(&with_index)?;
+    assert_eq!(text(&with_index)?, after);
+    assert_eq!(before.split_once("\nL1 @").map(|(_, l1)| l1), after.split_once("\nL1 @").map(|(_, l1)| l1));
+    assert!(after.contains("1 analyzed / 1 discovered functions"), "{after}");
+    for evidence in [
+        "snapshot view=\"canonical\"", ir_analysis::whole::PRIVATE_STACK_VALUE_CONTRACT,
+        "indexed callee 0x800010c", "\"odd_load\"", "unknown-write", "preserved=[r4]",
+        "must-write before read=[r1]", "open world; unknown callers possible", ": [r0]",
+        "globals R=1 W=1; through pointer cells R=1 W=1",
+        "global 0x4000130:bv16", "KEYINPUT", "pointer-cell 0x2000004:bv32 (referent accesses) R=1 W=1",
+    ] {
+        assert!(after.contains(evidence), "missing {evidence:?} in {after}");
+    }
+    assert_eq!(after.matches("indexed callee 0x800010c").count(), 1);
+
+    let rom = dir.0.join("pokeemerald.gba");
+    let rom = rom.to_str().ok_or("non-UTF8 path")?;
+    let raw = ["--rom", rom, "--thumb", "--entry", "8000100", "--format", "brief",
+        "--max-functions", "1", "--index", path];
+    let after = text(&raw)?;
+    assert!(after.contains("\"index_load\""), "{after}");
+    let mut both = raw;
+    both[8] = "2";
+    let after = text(&both)?;
+    assert!(after.contains("2 analyzed / 2 discovered functions") && !after.contains("    indexed callee "), "{after}");
+
+    let header = snapshot.header.clone();
+    for (field, value) in [("SHA-1", "0000000000000000000000000000000000000000"), ("ISA", "mips"), ("ABI", "eabi")] {
+        match field {
+            "SHA-1" => snapshot.header.sha1 = value.into(),
+            "ISA" => snapshot.header.isa = value.into(),
+            _ => snapshot.header.abi = value.into(),
+        }
+        save(&snapshot)?;
+        let mut out = Vec::new();
+        let error = inspect_driver::run_to(with_index.iter().copied().map(str::to_owned), &mut out)
+            .expect_err("mismatched snapshot was accepted");
+        assert!(out.is_empty() && error.contains(field), "{field}: {error}");
+        snapshot.header = header.clone();
+    }
+
+    let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
+    callee.failure = Some("unavailable body".into());
+    callee.calls.clear();
+    save(&snapshot)?;
+    let after = text(&raw)?;
+    assert!(after.contains("summary failed") && after.contains("caller-dead outputs unknown"), "{after}");
+    assert!(!after.contains("preserved=[r4]") && !after.contains("pointer-cell 0x2000004"));
+
+    let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
+    callee.entry.0 = arch_gba::ARM.0;
+    save(&snapshot)?;
+    let after = text(&raw)?;
+    assert!(after.contains("not recorded; effects, register facts and caller-dead outputs unknown"), "{after}");
+    assert!(!after.contains("index_load") && !after.contains("summary failed"), "{after}");
+    Ok(())
+}
+
+#[test]
+fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> Result<(), String> {
+    let dir = TestDir::new();
+    let file = dir.0.join("fixture.index");
+    let path = file.to_str().ok_or("non-UTF8 path")?;
+    run(&["--fixture", "thumb", "--index-all", "--index-out", path])?;
+    let args = ["--fixture", "thumb", "--index", path, "--format", "brief", "--max-functions", "2"];
+    let output = String::from_utf8(run(&args)?).map_err(|e| e.to_string())?;
+    assert!(output.contains("2 analyzed / 2 discovered functions"), "{output}");
+    assert!(output.matches("    indexed callee ").count() >= 2, "{output}");
+
+    for (args, reason) in [
+        (&["--index", path, "--fixture", "thumb"][..], "requires --format brief"),
+        (&["--index", path, "--fixture", "x86", "--format", "brief"], "requires one GBA fixture"),
+        (&["--index", path, "--format", "brief"], "requires one GBA fixture"),
+        (&["--index", path, "--hardware", "checkout", "trace", "--format", "brief"], "not available with --hardware"),
+        (&["--index", path, "--query-index", path, "--stats"], "--query-index cannot be combined"),
+        (&["--index", path, "--index-all", "--index-out", path], "--index cannot be combined"),
+    ] {
+        assert!(run(args).expect_err("ignored live index option").contains(reason), "{args:?}");
+    }
     Ok(())
 }
 
@@ -358,6 +544,55 @@ fn offline_project_receipt_replays_its_thumb_machine_return() -> Result<(),Strin
     let Verification::CraneliftDifferential {cases,seed}=bound.record.verification else {return Err("expected differential fixture evidence".into());};
     assert!(matches!(differential(&binary,&bound.spec,&c,DifferentialOptions {cases,seed,block_budget:8})?,
         Verdict::DifferentialPassed {cases:n,..} if n==cases));
+    Ok(())
+}
+
+#[test]
+fn live_project_brief_counts_actual_inline_and_retained_call_sites() -> Result<(), String> {
+    use arch_gba::AAPCS;
+    use ir_analysis::project::VerifiedSummary;
+
+    let dir = TestDir::new();
+    let mut rom = vec![0; 0x122];
+    rom[0x100..0x106].copy_from_slice(&[0x00, 0xf0, 0x0e, 0xf8, 0xfe, 0xe7]); // bl helper; b .
+    rom[0x110..0x116].copy_from_slice(&[0x00, 0xf0, 0x06, 0xf8, 0x00, 0x47]); // bl helper; bx r0
+    rom[0x120..].copy_from_slice(&[0x70, 0x47]); // helper: bx lr
+    let spec = include_str!("../../ir-analysis/tests/fixtures/project/facts/specs/fixture.ir");
+    let receipt: VerifiedSummary = serde_json::from_str(include_str!(
+        "../../ir-analysis/tests/fixtures/project/facts/summaries.jsonl"
+    )).map_err(|e| e.to_string())?;
+    // The test callee is exactly bx lr: it preserves all callee-saved
+    // registers without producing any modeled result.
+    let mut contract = receipt.contract;
+    contract.preserved.extend(AAPCS.callee_saved.iter().map(|reg| reg.0));
+    contract.preserved.sort_unstable();
+    contract.preserved.dedup();
+    let receipt = VerifiedSummary::seal(
+        ir_analysis::index::Pc(1, 0x0800_0120), &rom, &rom[0x120..], receipt.spec, spec,
+        contract, receipt.verification, receipt.footprint, &AAPCS,
+    )?;
+    let manifest = serde_json::json!({
+        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
+        "contracts": ["abi-private-locals", "normal"],
+        "code": [{"context": 1, "start": 0x0800_0100, "end": 0x0800_0122}],
+    });
+    fs::create_dir_all(dir.0.join("facts/specs")).map_err(|e| e.to_string())?;
+    let save = |path, text: &str| fs::write(dir.0.join(path), text).map_err(|e| e.to_string());
+    save("manifest.json", &manifest.to_string())?;
+    save("facts/specs/fixture.ir", spec)?;
+    save("facts/summaries.jsonl", &serde_json::to_string(&receipt).map_err(|e| e.to_string())?)?;
+    save("facts/annotations.jsonl", &serde_json::json!({
+        "type": "fn", "address": [1, 0x0800_0120], "name": "fixture_helper",
+    }).to_string())?;
+    let image = dir.0.join("projection.gba");
+    fs::write(&image, rom).map_err(|e| e.to_string())?;
+    let brief = String::from_utf8(run(&["--rom", image.to_str().ok_or("non-UTF8 ROM")?,
+        "--entry", "08000100", "--entry", "08000110", "--thumb", "--project", dir.path(),
+        "--use-summaries", "--max-functions", "2", "--format", "brief"])?).map_err(|e| e.to_string())?;
+    let target = brief.lines().find(|line| line.starts_with("  target 0x8000120/1"))
+        .ok_or_else(|| format!("missing discovery target: {brief}"))?;
+    assert!(target.contains("\"fixture_helper\" [project] (body unavailable) (L3: 1 inlined, 1 retained)"),
+        "{brief}");
     Ok(())
 }
 

@@ -1,13 +1,67 @@
-use super::{CallEdge, FunctionSummary, Index, Pc, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
-use crate::project::{Annotations, FieldAnnotation, ObjectKind, Project};
-use std::{collections::{BTreeMap, BTreeSet}, fmt, io::{self, Write}, ops::Range};
+use super::{CallEdge, FunctionSummary, Index, Pc, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
+use crate::{display::HexRange, project::{Annotations, FieldAnnotation, ObjectKind, Project}};
+use ir_core::ast::Width;
+use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Direction {
+    #[default]
+    Any,
+    Reads,
+    Writes,
+}
+
+impl Direction {
+    fn accepts(self, write: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Reads => !write,
+            Self::Writes => write,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Any => "reads and writes",
+            Self::Reads => "reads only",
+            Self::Writes => "writes only",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WitnessOptions {
+    pub(super) all: bool,
+    pub(super) include_possible: bool,
+    pub(super) limit: Option<usize>,
+    pub(super) direction: Direction,
+    pub(super) offset: Option<i128>,
+}
+
+impl WitnessOptions {
+    fn limit(self) -> usize {
+        if self.all { usize::MAX } else { self.limit.unwrap_or(3) }
+    }
+}
 
 impl Index {
     pub fn query(&self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_project(option, arg, out, None)
     }
 
-    pub fn query_with_project(&self, option: &str, arg: Option<&str>, mut out: impl Write, project: Option<&Project>) -> Result<(), String> {
+    pub fn query_with_project(&self, option: &str, arg: Option<&str>, out: impl Write, project: Option<&Project>) -> Result<(), String> {
+        self.query_with_options(option, arg, out, project, None, WitnessOptions::default())
+    }
+
+    pub(super) fn query_with_options(
+        &self,
+        option: &str,
+        arg: Option<&str>,
+        mut out: impl Write,
+        project: Option<&Project>,
+        hardware: Option<HardwareNames<'_>>,
+        witnesses: WitnessOptions,
+    ) -> Result<(), String> {
         if let Some(project) = project {
             project.check_image(&self.header.sha1, &self.header.isa, &self.header.abi)?;
         }
@@ -15,19 +69,18 @@ impl Index {
             stored: &self.annotations,
             overlay: project.map(|p| &p.annotations),
             project,
+            hardware,
         };
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
         let result = match option {
             "--callers" | "--callees" => self.query_calls(&names, option, required()?, &mut out),
             "--who-touches" | "--global-struct" => {
-                let selector = self.select_global(&names, required()?)?;
+                let value = required()?;
+                let selector = self.select_global(&names, value)?;
                 let layouts = globals::synthesize(self)?;
                 let symbols = self.symbol_names();
-                if option == "--who-touches" {
-                    who_touches(&names, &symbols, &layouts, &selector, &mut out)
-                } else {
-                    global_struct(&names, &symbols, &layouts, &selector, &mut out)
-                }
+                let layout_query = option == "--global-struct";
+                WitnessQuery::new(selector, witnesses, layout_query, &layouts).render(&names, &symbols, &layouts, value, &mut out)
             }
             "--top-globals" => {
                 let count = arg.map_or(Ok(20), str::parse::<usize>).map_err(|_| "--top-globals expects a nonnegative decimal limit")?;
@@ -168,14 +221,21 @@ impl Index {
 
     fn select_global(&self, names: &Names<'_>, value: &str) -> Result<Selector, String> {
         if let Some((lo, hi)) = value.split_once("..") {
-            let (inclusive,hi) = hi.strip_prefix('=').map_or((false,hi), |hi|(true,hi));
-            let start=self.address(lo).ok_or("invalid hexadecimal range start")?;
-            let end=u128::from(self.address(hi).ok_or("invalid hexadecimal range end")?)+u128::from(inclusive);
-            if u128::from(start)>=end { return Err("empty or inverted query range".into()); }
-            return Ok(Selector::Range(start,end));
+            let (inclusive, hi) = hi.strip_prefix('=').map_or((false, hi), |hi| (true, hi));
+            let start = self.select_global_point(names, lo)?.start();
+            let last = self.select_global_point(names, hi)?;
+            let end = if inclusive { last.bytes().end } else { u128::from(last.start()) };
+            if u128::from(start) >= end {
+                return Err("empty or inverted query range".into());
+            }
+            return Ok(Selector::Range(start, end));
         }
+        self.select_global_point(names, value)
+    }
+
+    fn select_global_point(&self, names: &Names<'_>, value: &str) -> Result<Selector, String> {
         let mut matches: BTreeSet<_> = self.objects.iter().filter(|o| o.name == value).map(|o| Selector::Symbol(Extent(o.base, o.size))).collect();
-        for (base, kind) in names.object_coordinates() {
+        for (base, kind) in names.object_coordinates(value) {
             if names.object(base, kind) == Some(value) || names.structure(base, kind) == Some(value) {
                 let mut elf = self.objects.iter().filter(|o| o.base == base && kind == ObjectKind::Global).map(|o| Extent(o.base, o.size));
                 let first = elf.next();
@@ -184,6 +244,12 @@ impl Index {
                 } else {
                     Selector::Human(base, kind)
                 });
+            }
+        }
+        if let Some((base, size)) = names.hardware.and_then(|map| (map.resolve_register)(value)) {
+            let extent = Extent(base, size);
+            if !matches.contains(&Selector::Symbol(extent)) {
+                matches.insert(Selector::Hardware(extent));
             }
         }
         if matches.len() == 1 {
@@ -285,6 +351,7 @@ struct Names<'a> {
     stored: &'a Annotations,
     overlay: Option<&'a Annotations>,
     project: Option<&'a Project>,
+    hardware: Option<HardwareNames<'a>>,
 }
 
 impl<'a> Names<'a> {
@@ -306,10 +373,11 @@ impl<'a> Names<'a> {
         self.overlay.and_then(|a| a.struct_name(base, kind)).or_else(|| self.stored.struct_name(base, kind))
     }
 
-    fn object_coordinates(&self) -> BTreeSet<(u64, ObjectKind)> {
-        self.overlay.into_iter().chain([self.stored]).flat_map(|a| {
-            a.objects.iter().map(|obj| (obj.base, obj.kind)).chain(a.structs.iter().map(|item| (item.base, item.kind)))
-        }).collect()
+    fn object_coordinates<'b>(&'b self, name: &'b str) -> impl Iterator<Item = (u64, ObjectKind)> + 'b {
+        self.overlay.into_iter().chain([self.stored]).flat_map(move |a| {
+            a.objects.iter().filter(move |obj| obj.name == name).map(|obj| (obj.base, obj.kind))
+                .chain(a.structs.iter().filter(move |item| item.name == name).map(|item| (item.base, item.kind)))
+        })
     }
 
     fn fields(&self, base: u64, kind: ObjectKind) -> impl Iterator<Item = &'a FieldAnnotation> + '_ {
@@ -342,6 +410,7 @@ enum Selector {
     Address(u64),
     Range(u64,u128),
     Symbol(Extent),
+    Hardware(Extent),
     Human(u64, ObjectKind),
 }
 
@@ -349,9 +418,10 @@ impl fmt::Display for Selector {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Address(base) => write!(out, "{base:#x}"),
-            Self::Range(lo,hi) => write!(out, "[{lo:#x},{hi:#x})"),
+            Self::Range(lo, hi) => write!(out, "{}", HexRange(u128::from(*lo), *hi)),
             Self::Symbol(Extent(base, 0)) => write!(out, "{base:#x} (label only)"),
-            Self::Symbol(extent) => write!(out, "{}", Bytes(&extent.bytes())),
+            Self::Symbol(extent) => write!(out, "{:#}", bytes(extent.bytes())),
+            Self::Hardware(extent) => write!(out, "{:#} [hardware]", bytes(extent.bytes())),
             Self::Human(base, ObjectKind::Global) => write!(out, "{base:#x} [human global]"),
             Self::Human(base, ObjectKind::Cell) => write!(out, "{base:#x} [human pointer-cell]"),
         }
@@ -359,33 +429,34 @@ impl fmt::Display for Selector {
 }
 
 impl Selector {
+    fn start(self) -> u64 {
+        match self {
+            Self::Range(base, _) | Self::Address(base) | Self::Human(base, _)
+            | Self::Hardware(Extent(base, _)) | Self::Symbol(Extent(base, _)) => base,
+        }
+    }
+
     fn bytes(self) -> Range<u128> {
         match self {
-            Self::Symbol(extent) => extent.bytes(),
-            Self::Range(start,end) => u128::from(start)..end,
+            Self::Symbol(extent) | Self::Hardware(extent) => extent.bytes(),
+            Self::Range(start, end) => u128::from(start)..end,
             Self::Address(base) | Self::Human(base, _) => Extent(base, 0).bytes(),
         }
     }
 
-    fn selects(self, layout: &Layout<'_>) -> bool {
+    fn selects_layout(self, layout: &Layout<'_>, range: &Range<u128>) -> bool {
         match self {
-            Self::Address(_) | Self::Range(..) => layout.coordinate_matches(&self.bytes()),
-            Self::Symbol(extent) => layout.extent == Some(extent),
+            Self::Address(_) => layout.coordinate_matches(range),
+            Self::Symbol(extent) => layout.extent == Some(extent)
+                || (layout.extent.is_none() || extent.1 == 0) && layout.coordinate_matches(range),
             Self::Human(base, kind) => (layout.base == base || layout.anchors.contains(&base)) && kind == layout_kind(layout),
+            Self::Range(..) | Self::Hardware(_) => false,
         }
-    }
-
-    fn considers(self, layout: &Layout<'_>) -> bool {
-        !matches!(self, Self::Human(_, kind) if kind != layout_kind(layout))
     }
 }
 
-struct Bytes<'a>(&'a Range<u128>);
-
-impl fmt::Display for Bytes<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "[{:#x}, {:#x})", self.0.start, self.0.end)
-    }
+fn bytes(range: Range<u128>) -> HexRange {
+    HexRange(range.start, range.end)
 }
 
 struct Offset(i128);
@@ -402,9 +473,16 @@ fn layout_kind(layout: &Layout<'_>) -> ObjectKind {
 
 type Symbols<'a> = BTreeMap<Extent, BTreeSet<&'a str>>;
 
-fn layout_title(names: &Names<'_>, symbols: &Symbols<'_>, layout: &Layout<'_>, out: &mut impl Write) -> io::Result<()> {
+fn layout_title(
+    names: &Names<'_>,
+    symbols: &Symbols<'_>,
+    layout: &Layout<'_>,
+    label_direct_spans: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     if let Some(cell) = layout.cell {
-        write!(out, "pointer-cell {:#x} bv{}; storage {} (pointee address unknown)", cell.0, cell.1, Bytes(&cell.storage()))?;
+        write!(out, "pointer-cell {:#x} bv{}; storage {:#} (pointee address unknown)", cell.0, cell.1, bytes(cell.storage()))?;
+        write_hardware(names, cell.0, cell.1, out)?;
     } else {
         write!(out, "global {:#x}", layout.base)?;
     }
@@ -415,7 +493,24 @@ fn layout_title(names: &Names<'_>, symbols: &Symbols<'_>, layout: &Layout<'_>, o
             }
         }
         if extent.1 != 0 {
-            write!(out, " object-bytes={}", Bytes(&extent.bytes()))?;
+            write!(out, " object-bytes={:#}", bytes(extent.bytes()))?;
+        }
+    }
+    if label_direct_spans && names.hardware.is_some() && layout.cell.is_none() {
+        if layout.direct_bytes.is_empty()
+            && let Some(label) = hardware_label(names, layout.base, 8)
+        {
+            write!(out, " {label} [hardware; zero-index coordinate]")?;
+        }
+        // The label API uses a u16 bit width. Split only if an observed merged
+        // span is too wide to express in one lookup.
+        for span in &layout.direct_bytes {
+            let mut start = span.start;
+            while start < span.end {
+                let len = (span.end - start).min(u128::from(u16::MAX / 8));
+                write_hardware(names, start as u64, len as u16 * 8, out)?;
+                start += len;
+            }
         }
     }
     let kind = layout_kind(layout);
@@ -430,14 +525,26 @@ fn layout_title(names: &Names<'_>, symbols: &Symbols<'_>, layout: &Layout<'_>, o
     writeln!(out)
 }
 
+fn hardware_label(names: &Names<'_>, address: u64, bits: u16) -> Option<String> {
+    let map = names.hardware?;
+    (map.label)(address, Width::new(bits)?)
+}
+
+fn write_hardware(names: &Names<'_>, address: u64, bits: u16, out: &mut impl Write) -> io::Result<()> {
+    if let Some(label) = hardware_label(names, address, bits) {
+        write!(out, " {label} [hardware]")?;
+    }
+    Ok(())
+}
+
 fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &mut impl Write) -> io::Result<()> {
     let a = site.access;
     let function = site.function;
     write!(out, "    {} bv{} {}", if a.write { 'W' } else { 'R' }, a.width, certainty)?;
     match site.coordinate {
-        Coordinate::Cell(cell) => write!(out, " through pointer-cell {:#x}{}", cell.0, Offset(i128::from(a.offset)))?,
-        Coordinate::Direct { start } => write!(out, " at {start:#x} bytes={}", Bytes(&site.bytes().expect("direct bytes")))?,
-        Coordinate::Table { .. } => write!(out, " at {:#x}{}", a.base, Offset(i128::from(a.offset)))?,
+        Coordinate::Cell(cell) => write!(out, " at pointee(loaded from {:#x}){}", cell.0, Offset(i128::from(a.offset)))?,
+        Coordinate::Direct { start } => write!(out, " at {start:#x} bytes={:#}", bytes(site.bytes().expect("direct bytes")))?,
+        Coordinate::Table { zero, .. } => write!(out, " at {:#x}{} (zero-index {zero:#x})", a.base, Offset(i128::from(a.offset)))?,
     }
     if a.stride != 0 {
         write!(out, "{:+}*i [{}; bv{}; {} index", a.stride, a.arithmetic, a.address_bits, a.index_kind.as_deref().unwrap_or("unknown kind"))?;
@@ -447,7 +554,7 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
             write!(out, " bounds unknown")?;
         }
         if let Some(p) = site.progression() {
-            write!(out, "; possible byte envelope {} (not every byte necessarily accessed)", Bytes(&p.envelope()))?;
+            write!(out, "; possible byte envelope {:#} (not every byte necessarily accessed)", bytes(p.envelope()))?;
         } else if !a.cell && a.bounds.is_some() {
             write!(out, "; no single linear byte envelope")?;
         }
@@ -461,37 +568,268 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
     }
 }
 
-fn who_touches(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], selector: &Selector, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "Readers and writers for {selector} (static observations; unknown effects are not excluded)")?;
-    let range = selector.bytes();
-    let mut found = false;
-    for layout in layouts.iter().filter(|l| selector.considers(l)) {
-        let mut titled = false;
-        let associated = selector.selects(layout);
-        let human_layout = associated && matches!(selector, Selector::Human(..));
-        for site in layout.observations() {
-            let label = match site.coordinate {
-                Coordinate::Cell(cell) if globals::intersects(&cell.storage(), &range) || (associated && matches!(selector, Selector::Human(..) | Selector::Symbol(_))) => "observed pointee access (not a touch of the cell's bytes)",
-                Coordinate::Direct { .. } if site.bytes().is_some_and(|bytes| globals::intersects(&bytes, &range)) => "observed direct access",
-                Coordinate::Direct { .. } if human_layout => "observed direct access (layout association)",
-                Coordinate::Table { .. } => match site.progression() {
-                    Some(p) if p.intersects(&range) => "possible strided access",
-                    None if associated => "anchored strided observation (address relation unknown)",
-                    Some(_) if human_layout => "observed strided access (layout association)",
-                    _ => continue,
-                },
-                Coordinate::Cell(_) | Coordinate::Direct { .. } => continue,
-            };
-            if !titled {
-                layout_title(names, symbols, layout, out)?;
-                titled = true;
-                found = true;
-            }
-            site_line(names, site, label, out)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Direct,
+    Pointee,
+    Strided,
+}
+
+impl Group {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct byte observations",
+            Self::Pointee => "Pointer cells and pointee observations (offsets from the loaded pointer, not from cell storage)",
+            Self::Strided => "Strided observations (possible overlap does not prove a touch)",
         }
     }
-    if !found {
-        writeln!(out, "  no matching observed access")?;
+
+    fn of(layout: &Layout<'_>, field: Field) -> Self {
+        if layout.cell.is_some() { Self::Pointee }
+        else if field.stride == 0 { Self::Direct }
+        else { Self::Strided }
+    }
+
+    fn accepts_layout(self, layout: &Layout<'_>) -> bool {
+        match self {
+            Self::Direct => layout.cell.is_none() && (layout.fields.is_empty() || !layout.direct_bytes.is_empty()),
+            Self::Pointee => layout.cell.is_some(),
+            Self::Strided => layout.cell.is_none() && (layout.fields.first_key_value().is_some_and(|(f, _)| f.stride < 0)
+                || layout.fields.last_key_value().is_some_and(|(f, _)| f.stride > 0)),
+        }
+    }
+
+    fn primary(layout: &Layout<'_>) -> Self {
+        if layout.cell.is_some() { Self::Pointee }
+        else if layout.fields.is_empty() || !layout.direct_bytes.is_empty() { Self::Direct }
+        else { Self::Strided }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Evidence {
+    Direct,
+    AssociatedDirect,
+    Pointee,
+    StridedField,
+    PossibleOverlap,
+    UnknownRelation,
+}
+
+impl Evidence {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "observed direct access",
+            Self::AssociatedDirect => "observed direct access (layout association)",
+            Self::Pointee => "observed pointee access (not a touch of the cell's bytes)",
+            Self::StridedField => "observed strided field (layout coordinate, not a byte claim)",
+            Self::PossibleOverlap => "possible strided access",
+            Self::UnknownRelation => "anchored strided observation (address relation unknown)",
+        }
+    }
+
+    fn shown(self, options: WitnessOptions) -> bool {
+        options.include_possible || !matches!(self, Self::PossibleOverlap | Self::UnknownRelation)
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    reads: usize,
+    writes: usize,
+}
+
+impl Counts {
+    fn add(&mut self, write: bool) {
+        if write { self.writes += 1; } else { self.reads += 1; }
+    }
+
+    fn total(&self) -> usize {
+        self.reads + self.writes
+    }
+}
+
+struct WitnessQuery {
+    selector: Selector,
+    range: Range<u128>,
+    options: WitnessOptions,
+    layout_query: bool,
+}
+
+impl WitnessQuery {
+    fn new(selector: Selector, options: WitnessOptions, layout_query: bool, layouts: &[Layout<'_>]) -> Self {
+        let mut range = selector.bytes();
+        if let Selector::Human(base, ObjectKind::Cell) = selector {
+            // A pointer-cell name describes storage, not a one-byte absolute
+            // pointee. Recover the storage span only from actual cell layouts.
+            for cell in layouts.iter().filter_map(|layout| layout.cell).filter(|cell| cell.0 == base) {
+                range.end = range.end.max(cell.storage().end);
+            }
+        }
+        Self { selector, range, options, layout_query }
+    }
+
+    fn classify(&self, site: &Observation<'_>, structural: bool) -> Option<Evidence> {
+        if !self.options.direction.accepts(site.access.write) {
+            return None;
+        }
+        match site.coordinate {
+            Coordinate::Direct { .. } => {
+                let layout_fields = structural && (self.layout_query
+                    || self.options.offset.is_some() && matches!(self.selector, Selector::Address(_) | Selector::Human(_, ObjectKind::Global)));
+                if layout_fields || globals::intersects(&site.bytes().expect("direct bytes"), &self.range) {
+                    Some(Evidence::Direct)
+                } else if structural && matches!(self.selector, Selector::Human(_, ObjectKind::Global)) {
+                    Some(Evidence::AssociatedDirect)
+                } else {
+                    None
+                }
+            }
+            Coordinate::Cell(cell) => {
+                let same_cell = match self.selector {
+                    Selector::Human(base, ObjectKind::Cell) => cell.0 == base,
+                    Selector::Human(_, ObjectKind::Global) => false,
+                    Selector::Address(_) | Selector::Range(..) | Selector::Symbol(_) | Selector::Hardware(_) =>
+                        globals::intersects(&cell.storage(), &self.range),
+                };
+                same_cell.then_some(Evidence::Pointee)
+            }
+            Coordinate::Table { zero, table, .. } => {
+                let anchored = self.range.contains(&u128::from(zero)) || self.range.contains(&u128::from(table));
+                if self.layout_query && (structural || anchored && matches!(self.selector, Selector::Address(_))) {
+                    return Some(Evidence::StridedField);
+                }
+                match site.progression() {
+                    Some(p) if p.intersects(&self.range) => Some(Evidence::PossibleOverlap),
+                    None if anchored || structural && matches!(self.selector, Selector::Human(..) | Selector::Symbol(_)) => Some(Evidence::UnknownRelation),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn render(
+        &self, names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], value: &str, out: &mut impl Write,
+    ) -> io::Result<()> {
+        let title = if self.layout_query { "Global layouts" } else { "Access witnesses" };
+        write!(out, "{title} for {}", self.selector)?;
+        if matches!(self.selector, Selector::Hardware(_) | Selector::Range(..)) {
+            write!(out, " ({value})")?;
+        }
+        if matches!(self.selector, Selector::Address(_) | Selector::Range(..))
+            && let Ok(bits) = u16::try_from((self.range.end - self.range.start) * 8)
+        {
+            write_hardware(names, self.selector.start(), bits, out)?;
+        }
+        write!(out, ": {}; static observations, unknown effects are not excluded", self.options.direction.description())?;
+        if let Some(offset) = self.options.offset {
+            write!(out, "; field offset {}", Offset(offset))?;
+        }
+        writeln!(out)?;
+        let unfiltered_layout = self.layout_query && self.options.direction == Direction::Any && self.options.offset.is_none();
+        let mut found = false;
+        let mut hidden = Counts::default();
+        for group in [Group::Direct, Group::Pointee, Group::Strided] {
+            let mut group_titled = false;
+            for layout in layouts {
+                if !group.accepts_layout(layout) {
+                    continue;
+                }
+                let structural = (self.layout_query || self.options.offset.is_some() || matches!(self.selector, Selector::Human(..) | Selector::Symbol(_)))
+                    && self.selector.selects_layout(layout, &self.range);
+                let primary_layout = unfiltered_layout && structural && Group::primary(layout) == group;
+                let mut titled = false;
+                if primary_layout && layout.fields.is_empty() {
+                    group_title(group, &mut group_titled, out)?;
+                    layout_title(names, symbols, layout, false, out)?;
+                    render_layout_notes(names, layout, out)?;
+                    writeln!(out, "  no observed fields")?;
+                    found = true;
+                }
+                for (&field, sites) in layout.fields.iter().filter(|(field, _)| Group::of(layout, **field) == group) {
+                    if self.options.offset.is_some_and(|offset| field_offset(layout, field, self.selector.start()) != offset) {
+                        continue;
+                    }
+                    // Borrow the recorded sites. Keep no parallel witness list;
+                    // the second pass stops after the requested sample.
+                    let classified = || sites.iter().filter_map(|site| self.classify(site, structural).map(|evidence| (site, evidence)));
+                    let mut counts = Counts::default();
+                    for (site, evidence) in classified() {
+                        if evidence.shown(self.options) { counts.add(site.access.write); }
+                        else { hidden.add(site.access.write); }
+                    }
+                    if counts.total() == 0 {
+                        continue;
+                    }
+                    if !titled {
+                        group_title(group, &mut group_titled, out)?;
+                        layout_title(names, symbols, layout, false, out)?;
+                        if primary_layout {
+                            render_layout_notes(names, layout, out)?;
+                        }
+                        titled = true;
+                        found = true;
+                    }
+                    self.render_field(names, layout, field, &counts, out)?;
+                    let limit = self.options.limit();
+                    for (site, evidence) in classified().filter(|(_, evidence)| evidence.shown(self.options)).take(limit) {
+                        site_line(names, site, evidence.label(), out)?;
+                    }
+                    if counts.total() > limit {
+                        writeln!(out, "    {} more witnesses omitted", counts.total() - limit)?;
+                    }
+                }
+            }
+        }
+        if !found {
+            if let Selector::Human(base, kind) = self.selector && unfiltered_layout {
+                for label in [names.object(base, kind), names.structure(base, kind)].into_iter().flatten() {
+                    writeln!(out, "  {label} [human; no matching evidence]")?;
+                }
+            }
+            let result = if self.layout_query { "layout" } else { "access" };
+            let scope = if hidden.total() == 0 { "" } else { " in shown groups" };
+            writeln!(out, "  no matching observed {result}{scope}")?;
+        }
+        if hidden.total() > 0 {
+            writeln!(out, "  Strided observations withheld: R{} W{} (possible overlap or unknown address; use --include-possible)", hidden.reads, hidden.writes)?;
+        }
+        Ok(())
+    }
+
+    fn render_field(&self, names: &Names<'_>, layout: &Layout<'_>, field: Field, counts: &Counts, out: &mut impl Write) -> io::Result<()> {
+        let offset = self.options.offset.unwrap_or(field.offset);
+        write!(out, "  field {} bv{} R{} W{}", Offset(offset), field.width, counts.reads, counts.writes)?;
+        if field.stride != 0 {
+            write!(out, " stride={}", field.stride)?;
+            if let Some(table) = field.table {
+                write!(out, " table={table:#x} (zero-index coordinate)")?;
+            }
+        }
+        if Group::of(layout, field) == Group::Direct {
+            let address = (i128::from(layout.base) + field.offset) as u64;
+            write_hardware(names, address, field.width, out)?;
+        }
+        let kind = layout_kind(layout);
+        for (base, hint) in field_hints(names, layout, kind) {
+            if field_offset(layout, field, base) == i128::from(hint.offset) {
+                write!(out, " {} [human field", hint.name)?;
+                if counts.reads > 0 && hint.conflicts(field.width, false)
+                    || counts.writes > 0 && hint.conflicts(field.width, true)
+                {
+                    write!(out, "; conflict with observed width or direction")?;
+                }
+                write!(out, "]")?;
+            }
+        }
+        writeln!(out)
+    }
+}
+
+fn group_title(group: Group, titled: &mut bool, out: &mut impl Write) -> io::Result<()> {
+    if !*titled {
+        writeln!(out, "{}:", group.title())?;
+        *titled = true;
     }
     Ok(())
 }
@@ -504,90 +842,48 @@ fn field_offset(layout: &Layout<'_>, field: Field, base: u64) -> i128 {
     }
 }
 
-fn global_struct(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], selector: &Selector, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "Global layouts for {selector} (observations, not declarations)")?;
-    let mut found = false;
-    let range = selector.bytes();
-    for layout in layouts {
-        let selected = selector.selects(layout);
-        let unassigned = matches!(selector, Selector::Symbol(extent) if extent.1 == 0 || layout.extent.is_none())
-            && layout.coordinate_matches(&range);
-        if !selected && !unassigned {
-            continue;
-        }
-        found = true;
-        layout_title(names, symbols, layout, out)?;
-        if !selected {
-            writeln!(out, "  intersects the requested coordinates; ELF ownership not assigned")?;
-        }
-        for span in &layout.direct_bytes {
-            writeln!(out, "  observed direct bytes {}", Bytes(span))?;
-        }
-        let kind = layout_kind(layout);
-        let hints: Vec<_> = layout.anchors.iter().flat_map(|&base| names.fields(base, kind).map(move |field| (base, field))).collect();
-        for (&field, sites) in &layout.fields {
-            let writes = sites.iter().filter(|site| site.access.write).count();
-            let reads = sites.len() - writes;
-            write!(out, "  field {} bv{} R{reads} W{writes}", Offset(field.offset), field.width)?;
-            if field.stride != 0 {
-                write!(out, " stride={}", field.stride)?;
-                if let Some(table) = field.table {
-                    write!(out, " table={table:#x} (zero-index coordinate)")?;
-                }
-            }
-            for &(base, hint) in &hints {
-                if field_offset(layout, field, base) == i128::from(hint.offset) {
-                    write!(out, " {} [human field", hint.name)?;
-                    if sites.iter().any(|site| hint.conflicts(site.access.width, site.access.write)) {
-                        write!(out, "; conflict with observed width or direction")?;
-                    }
-                    write!(out, "]")?;
-                }
-            }
-            writeln!(out)?;
-            for site in sites {
-                site_line(names, site, "observed", out)?;
-            }
-        }
-        for (base, hint) in hints {
-            if !layout.fields.keys().any(|&field| field_offset(layout, field, base) == i128::from(hint.offset)) {
-                writeln!(out, "  {} at {base:#x}{} [human field; unobserved]", hint.name, Offset(i128::from(hint.offset)))?;
-            }
-        }
-        if layout.fields.is_empty() {
-            writeln!(out, "  no observed fields")?;
-        }
+fn field_hints<'a, 'b>(names: &'b Names<'a>, layout: &'b Layout<'_>, kind: ObjectKind) -> impl Iterator<Item = (u64, &'a FieldAnnotation)> + 'b {
+    layout.anchors.iter().flat_map(move |&base| names.fields(base, kind).map(move |field| (base, field)))
+}
+
+fn render_layout_notes(names: &Names<'_>, layout: &Layout<'_>, out: &mut impl Write) -> io::Result<()> {
+    for span in &layout.direct_bytes {
+        writeln!(out, "  observed direct bytes {:#}", HexRange(span.start, span.end))?;
     }
-    if !found {
-        if let Selector::Human(base, kind) = *selector {
-            for label in [names.object(base, kind), names.structure(base, kind)].into_iter().flatten() {
-                writeln!(out, "  {label} [human; unobserved]")?;
-            }
+    for (base, hint) in field_hints(names, layout, layout_kind(layout)) {
+        if !layout.fields.keys().any(|&field| field_offset(layout, field, base) == i128::from(hint.offset)) {
+            writeln!(out, "  {} at {base:#x}{} [human field; unobserved]", hint.name, Offset(i128::from(hint.offset)))?;
         }
-        writeln!(out, "  no matching observed layout")?;
     }
     Ok(())
 }
 
 fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], count: usize, out: &mut impl Write) -> io::Result<()> {
-    let mut ranked = Vec::new();
-    for layout in layouts {
-        let mut writes = 0;
-        let mut reads = 0;
+    writeln!(out, "Top globals by observation count")?;
+    if count == 0 {
+        return Ok(());
+    }
+    let mut ranked = BinaryHeap::new();
+    for (n, layout) in layouts.iter().enumerate() {
+        let mut totals = Counts::default();
         let mut functions = BTreeSet::new();
         for site in layout.observations() {
             functions.insert(site.function.entry);
-            if site.access.write { writes += 1; } else { reads += 1; }
+            totals.add(site.access.write);
         }
-        if reads + writes != 0 {
-            ranked.push((reads, writes, functions.len(), layout));
+        if totals.total() != 0 {
+            // Layouts are already ordered by coordinate. Keep only the best N.
+            let candidate = (Reverse(totals.total()), Reverse(functions.len()), n, totals.reads, totals.writes);
+            if ranked.len() < count {
+                ranked.push(candidate);
+            } else if let Some(mut worst) = ranked.peek_mut() && candidate < *worst {
+                *worst = candidate;
+            }
         }
     }
-    ranked.sort_by_key(|&(reads, writes, functions, layout)| (std::cmp::Reverse(reads + writes), std::cmp::Reverse(functions), layout.base));
-    writeln!(out, "Top globals by observation count")?;
-    for (reads, writes, functions, layout) in ranked.into_iter().take(count) {
+    for (_, Reverse(functions), n, reads, writes) in ranked.into_sorted_vec() {
         write!(out, "  R{reads} W{writes} ({functions} functions) ")?;
-        layout_title(names, symbols, layout, out)?;
+        layout_title(names, symbols, &layouts[n], true, out)?;
     }
     Ok(())
 }

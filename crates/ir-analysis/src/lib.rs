@@ -13,6 +13,7 @@ use ir_passes::ReadOnlyImage;
 use std::collections::BTreeMap;
 pub mod brief;
 pub mod discover;
+mod display;
 pub mod dossier;
 pub mod effects;
 mod extract;

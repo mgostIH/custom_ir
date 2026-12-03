@@ -1,6 +1,10 @@
 //! Shared file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
-use super::Index;
+mod terminal;
+pub use terminal::CliOutput;
+
+use super::{Index, query::{Direction, WitnessOptions}};
 use crate::{
+    dossier::HardwareLookup,
     project::{Annotations, FunctionAnnotation, Project},
     whole::RunProfile,
 };
@@ -15,7 +19,7 @@ use std::{
     time::Instant,
 };
 
-pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches HEX | --global-struct HEX | --callers NAME_OR_HEX | --callees NAME_OR_HEX | --top-globals N | --stats";
+pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n    --callers TARGET | --callees TARGET\n      TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n    Witness filters (only for --who-touches / --global-struct):\n      --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      --all-witnesses            Show every matching witness instead of limiting samples\n      --include-possible         Show possible strided overlaps and anchored unknown addresses\n      --reads-only | --writes-only\n      --offset +0xN              Match exact field starts: from the selector base for direct\n                                bytes, from the loaded pointer for pointee fields";
 
 /// Persist entry names as project assertions even when an ELF name is also present.
 pub fn annotations(project: Option<&Project>) -> Annotations {
@@ -38,6 +42,14 @@ pub fn annotations(project: Option<&Project>) -> Annotations {
     annotations
 }
 
+/// Optional architecture names. Neither callback contributes analysis facts.
+#[derive(Clone, Copy)]
+pub struct HardwareNames<'a> {
+    pub label: &'a HardwareLookup<'a>,
+    /// Resolve an exact register name to its absolute start address and byte width.
+    pub resolve_register: &'a dyn Fn(&str) -> Option<(u64, u64)>,
+}
+
 #[derive(Default)]
 pub struct IndexOptions {
     pub project: Option<PathBuf>,
@@ -47,6 +59,7 @@ pub struct IndexOptions {
     pub max_functions_explicit: bool,
     private_stack_values: bool,
     queries: Vec<(String, Option<String>)>,
+    witnesses: WitnessOptions,
 }
 
 /// Microseconds in image admission, per-instruction lifting and linking/canonicalization.
@@ -122,6 +135,40 @@ impl IndexOptions {
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
                     result.queries.push((flag.into(), Some(query)));
                 }
+                "--all-witnesses" | "--include-possible" => {
+                    let slot = if flag == "--all-witnesses" {
+                        &mut result.witnesses.all
+                    } else {
+                        &mut result.witnesses.include_possible
+                    };
+                    if std::mem::replace(slot, true) {
+                        return Err(format!("repeated {flag}"));
+                    }
+                }
+                "--reads-only" | "--writes-only" => {
+                    let direction = if flag == "--reads-only" { Direction::Reads } else { Direction::Writes };
+                    if result.witnesses.direction == direction {
+                        return Err(format!("repeated {flag}"));
+                    }
+                    if result.witnesses.direction != Direction::Any {
+                        return Err("--reads-only and --writes-only are mutually exclusive".into());
+                    }
+                    result.witnesses.direction = direction;
+                }
+                "--witness-limit" => {
+                    let limit = value()?.to_str().and_then(|s| s.parse().ok())
+                        .ok_or("--witness-limit expects a nonnegative decimal limit")?;
+                    if result.witnesses.limit.replace(limit).is_some() {
+                        return Err(format!("repeated {flag}"));
+                    }
+                }
+                "--offset" => {
+                    let offset = value()?.to_str().and_then(parse_offset)
+                        .ok_or("--offset expects a signed hexadecimal field offset such as +0x4")?;
+                    if result.witnesses.offset.replace(offset).is_some() {
+                        return Err(format!("repeated {flag}"));
+                    }
+                }
                 _ => {
                     result.max_functions_explicit |= flag == "--max-functions";
                     rest.push(arg);
@@ -143,6 +190,14 @@ impl IndexOptions {
         if result.query_index.is_none() && !result.queries.is_empty() {
             return Err("index queries require --query-index FILE".into());
         }
+        if result.witnesses != WitnessOptions::default()
+            && !result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"))
+        {
+            return Err("witness filters require --who-touches or --global-struct".into());
+        }
+        if result.witnesses.all && result.witnesses.limit.is_some() {
+            return Err("--all-witnesses and --witness-limit are mutually exclusive".into());
+        }
         Ok((result, rest))
     }
 
@@ -157,17 +212,27 @@ impl IndexOptions {
     }
 
     pub fn run_query(&self, out: &mut impl Write) -> Result<bool, String> {
+        self.run_query_with_names(out, |_| None)
+    }
+
+    /// Choose an optional label adapter from the ISA recorded in the snapshot.
+    pub fn run_query_with_names<'a>(
+        &self,
+        out: &mut impl Write,
+        names_for_isa: impl FnOnce(&str) -> Option<HardwareNames<'a>>,
+    ) -> Result<bool, String> {
         let Some(file) = &self.query_index else {
             return Ok(false);
         };
         let reader = BufReader::new(File::open(file).map_err(|e| format!("{}: {e}", file.display()))?);
         let index = Index::read(reader)?;
         let project = self.project.as_deref().map(Project::load).transpose()?;
+        let hardware = names_for_isa(&index.header.isa);
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
         for (flag, value) in &self.queries {
-            index.query_with_project(flag, value.as_deref(), &mut *out, project.as_ref())?;
+            index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, self.witnesses)?;
         }
         Ok(true)
     }
@@ -243,6 +308,19 @@ impl IndexOptions {
         )
         .map_err(|e| e.to_string())
     }
+}
+
+fn parse_offset(text: &str) -> Option<i128> {
+    let (sign, value) = match text.as_bytes().first()? {
+        b'+' => (1, &text[1..]),
+        b'-' => (-1, &text[1..]),
+        _ => return None,
+    };
+    let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(sign * i128::from(u64::from_str_radix(digits, 16).ok()?))
 }
 
 fn output_path(path: &Path) -> Result<PathBuf, String> {

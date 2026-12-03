@@ -4,7 +4,7 @@ use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_analysis::{
     brief,
-    dossier::{Image, ImageMapping, Input, IrView},
+    dossier::{Image, ImageMapping, Input, IrView, query_focus},
     discover::{Discovery, Limits, discover},
     frame::FrameContract,
     index::{Header, Index, driver::{self, DriverTiming, IndexOptions}},
@@ -32,7 +32,10 @@ mod report;
 const USAGE: &str = "inspect_n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
+                     --help, -h: print usage.\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
+                     --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
+                     --slice-only: non-executable L1 excerpt; requires --format brief and --slice.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
 fn usage(out: &mut impl Write) -> io::Result<()> {
@@ -83,11 +86,12 @@ enum Format {
     Dossier,
 }
 
-#[derive(Clone, Copy)]
 struct Output {
     format: Format,
     view: IrView,
     emit_ir: bool,
+    slices: Vec<String>,
+    slice_only: bool,
 }
 
 fn address(s: &str) -> Result<Address, String> {
@@ -145,9 +149,23 @@ fn inspect(
             }
         }
         Format::Brief => {
-            let focus = dossier::root_focus(&input, entry);
-            input.supplements.focus = focus.as_slice();
+            let mut focus = Vec::new();
+            let mut unmatched = Vec::new();
+            if output.slices.is_empty() {
+                focus.extend(dossier::root_focus(&input, entry));
+            } else {
+                for seed in &output.slices {
+                    let requests = query_focus(&input, &[entry], seed)?;
+                    if requests.is_empty() { unmatched.push(seed); }
+                    focus.extend(requests);
+                }
+            }
+            input.supplements.focus = &focus;
+            input.supplements.slice_only = output.slice_only;
             brief::write(out, &input)?;
+            for seed in unmatched {
+                writeln!(out, "Focus {seed}: no matching site in the reported L1")?;
+            }
         }
         Format::Dossier => {
             let header = scan.rom.map(|rom| {
@@ -167,12 +185,10 @@ fn inspect(
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    run(
-        env::args_os().skip(1),
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    )
+fn main() -> Result<(), String> {
+    driver::CliOutput::run(io::stdout().lock(), |out| {
+        run(env::args_os().skip(1), out, &mut io::stderr().lock())
+    })
 }
 
 fn run(
@@ -190,6 +206,8 @@ fn run(
     let mut fixture = false;
     let mut format = None;
     let mut emit_ir = false;
+    let mut slices = Vec::new();
+    let mut slice_only = false;
     let mut view = None;
     let mut mem2reg = false;
     let mut use_summaries=false;
@@ -211,6 +229,9 @@ fn run(
                 });
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
+            Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
+                .filter(|seed| !seed.starts_with("--")).ok_or("--slice requires a selector")?),
+            Some("--slice-only") => slice_only = true,
             Some("--view") if view.is_none() => {
                 view = Some(match args.next().as_deref().and_then(|value| value.to_str()) {
                     Some("canonical") => IrView::Canonical,
@@ -270,9 +291,18 @@ fn run(
             (selected, false) => selected.unwrap_or(IrView::Canonical),
         },
         emit_ir,
+        slices,
+        slice_only,
     };
-    if index.index_out.is_some() && (format.is_some() || emit_ir || output.view != IrView::Canonical) {
-        return Err("--index-all uses the canonical L1 view and cannot emit inspection formats or IR".into());
+    if index.index_out.is_some() && (format.is_some() || emit_ir || output.view != IrView::Canonical
+        || !output.slices.is_empty() || output.slice_only) {
+        return Err("--index-all uses the canonical L1 view and cannot emit inspection formats, IR or slices".into());
+    }
+    if output.slice_only && (output.format != Format::Brief || output.slices.is_empty()) {
+        return Err("--slice-only requires --format brief and an explicit --slice".into());
+    }
+    if !output.slices.is_empty() && output.format != Format::Brief {
+        return Err("--slice is supported only with --format brief".into());
     }
     if use_summaries && (index.project.is_none() || index.index_out.is_some()) {
         return Err("--use-summaries requires --project and an inspection, not canonical indexing".into());
@@ -502,6 +532,22 @@ mod tests {
         Ok((String::from_utf8(out)?, String::from_utf8(err)?))
     }
 
+    #[test]
+    fn help_and_short_alias_cover_boot_and_query_selectors() -> Result<(), Box<dyn Error>> {
+        let (text, _) = cli(&["--help"])?;
+        assert_eq!(cli(&["-h"])?.0, text);
+        for token in ["--rom", "--entry", "--fixture", "--format", "--dossier", "--emit-ir",
+            "--view", "--mem2reg", "--use-summaries", "--slice", "--slice-only", "--max-functions",
+            "--index-private-stack-values", "--query-index", "--who-touches", "--global-struct",
+            "--callers", "--callees", "--reads-only", "--writes-only", "--offset", "--include-possible",
+            "--all-witnesses", "--witness-limit", "--project", "--index-out", "--index-all",
+            "--top-globals", "--stats", "--profile-out", "START..END", "NAME", "+0x",
+        ] {
+            assert!(text.contains(token), "missing {token}: {text}");
+        }
+        Ok(())
+    }
+
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -636,6 +682,41 @@ mod tests {
         }));
         assert!(brief.contains("machine-return (proved under ABI)"));
         Ok(())
+    }
+
+    #[test]
+    fn fixture_explicit_slice_marks_the_seed_and_limits_only_the_l1() -> Result<(), Box<dyn Error>> {
+        let args = ["--fixture", "--max-functions", "2", "--format", "brief", "--slice", "site:b0:term"];
+        let (full, _) = cli(&args)?;
+        let (only, _) = cli(&[args.as_slice(), &["--slice-only"]].concat())?;
+        for text in [&full, &only] {
+            assert!(text.contains("backward \"queried L1 site\""), "{text}");
+            assert!(text.lines().any(|line| line.starts_with("    ") && line.contains("in-slice bb0.term")), "{text}");
+        }
+        assert!(only.contains("not executable IR"), "{only}");
+        let helper_load = |text: &str| text.lines().any(|line| {
+            line.contains("read_mem[") && line.contains("@0xffffffff80001104")
+        });
+        assert!(helper_load(&full) && !helper_load(&only));
+        assert!(only.contains("0xffffffff80001100"), "the helper remains in discovery evidence");
+
+        let (unmatched, _) = cli(&["--fixture", "--format", "brief", "--slice-only", "--slice", "reg:65535"])?;
+        assert!(unmatched.contains("Focus reg:65535: no matching site"), "{unmatched}");
+        assert!(unmatched.contains("showing full L1") && helper_load(&unmatched), "{unmatched}");
+        Ok(())
+    }
+
+    #[test]
+    fn slice_flags_reject_incompatible_formats_and_index_modes() {
+        for (args, reason) in [
+            (&["--fixture", "--format", "brief", "--slice-only"][..], "explicit --slice"),
+            (&["--fixture", "--dossier", "--slice", "return"], "only with --format brief"),
+            (&["--fixture", "--slice", "--format", "brief"], "requires a selector"),
+            (&["--fixture", "--index-all", "--index-out", "unused", "--slice", "return"], "cannot emit inspection formats, IR or slices"),
+            (&["--query-index", "unused", "--slice-only"], "cannot be combined"),
+        ] {
+            assert!(cli(args).expect_err("incompatible slice flags").to_string().contains(reason), "{args:?}");
+        }
     }
 
     #[test]

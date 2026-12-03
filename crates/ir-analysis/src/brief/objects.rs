@@ -1,13 +1,14 @@
 use super::{Addr, At, list, provenance};
 use crate::{
     Direction, Node, Origin, Strength, Tag, Witnesses,
+    display::HexRange,
     dossier::Input,
     globals::{Accesses, Fields, Globals, Sites, overlapping_fields},
     layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId},
     stride::{AddressArithmetic, IndexKind},
 };
 use ir_core::{ast::Width, provenance::Address};
-use std::{collections::BTreeMap, fmt, io::{self, Write}};
+use std::{collections::BTreeMap, fmt, io::{self, Write}, ops::Range};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Type {
@@ -194,24 +195,29 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
         writeln!(out, "\nNon-literal globals (connected accesses, not object extents; R-only does not imply immutable):")?;
         for (id, cluster) in globals.clusters.iter().enumerate() {
             write!(out, "  global#{id}")?;
-            for bytes in &cluster.direct_bytes { write!(out, " [{:#x},{:#x})", bytes.start, bytes.end)?; }
+            for bytes in &cluster.direct_bytes { write!(out, " {}", HexRange(bytes.start, bytes.end))?; }
             writeln!(out)?;
-            memory_fields(out, input, &cluster.direct, |out, addr| write!(out, "{addr:#x}"), |_, _| Ok(()))?;
+            memory_fields(out, input, &cluster.direct, |out, addr, width| {
+                write!(out, "{addr:#x}:{width}")?;
+                hardware_label(out, input, addr, width)
+            }, |out, bytes| write!(out, "{}", HexRange(bytes.start as u128, bytes.end as u128)),
+                |_, _| Ok(()))?;
             for (key, fields) in &cluster.strided {
                 writeln!(out, "    table origin={:#x} stride={:+}B (zero-index coordinates)", key.base, key.stride)?;
-                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"), |out, access| {
+                memory_fields(out, input, fields, offset_field, relative_bytes, |out, access| {
                     indexed_expression(out, &access.observation, access.address_width)
                 })?;
             }
         }
         for (key, cell) in &globals.pointer_cells {
             write!(out, "  pointer-cell {:#x}:{} (loaded pointer use)", key.address, key.width)?;
+            hardware_label(out, input, key.address, key.width)?;
             accesses(out, input, "R", &cell.loads, |_, _| Ok(()))?;
             writeln!(out)?;
-            memory_fields(out, input, &cell.fields, |out, offset| write!(out, "{offset:+}"), |_, _| Ok(()))?;
+            memory_fields(out, input, &cell.fields, offset_field, relative_bytes, |_, _| Ok(()))?;
             for (stride, fields) in &cell.strided {
                 writeln!(out, "    referent stride={stride:+}B")?;
-                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"), |out, access| {
+                memory_fields(out, input, fields, offset_field, relative_bytes, |out, access| {
                     indexed_expression(out, access, key.width)
                 })?;
             }
@@ -247,20 +253,37 @@ fn indexed_expression(out: &mut impl Write, access: &crate::StridedAccess, addre
     Ok(())
 }
 
+fn hardware_label(out: &mut impl Write, input: &Input<'_>, addr: u64, width: Width) -> io::Result<()> {
+    if let Some(label) = input.supplements.hardware.and_then(|lookup| lookup(addr, width)) {
+        write!(out, " ({label})")?;
+    }
+    Ok(())
+}
+
+fn offset_field(out: &mut impl Write, offset: i64, width: Width) -> io::Result<()> {
+    write!(out, "{offset:+}:{width}")
+}
+
+fn relative_bytes(out: &mut impl Write, bytes: Range<i128>) -> io::Result<()> {
+    write!(out, "[{}, {})", bytes.start, bytes.end)
+}
+
 fn memory_fields<W: Write, O: Copy + Into<i128>, P>(out: &mut W, input: &Input<'_>, fields: &Fields<O, P>,
-    coord: impl Fn(&mut W, O) -> io::Result<()>,
+    field: impl Fn(&mut W, O, Width) -> io::Result<()>,
+    span: impl Fn(&mut W, Range<i128>) -> io::Result<()>,
     evidence: impl Fn(&mut W, &P) -> io::Result<()>,
 ) -> io::Result<()> {
     for (&(offset, width), Accesses { reads, writes }) in fields {
         write!(out, "    ")?;
-        coord(out, offset)?;
-        write!(out, ":{width}")?;
+        field(out, offset, width)?;
         accesses(out, input, "R", reads, &evidence)?;
         accesses(out, input, "W", writes, &evidence)?;
         writeln!(out)?;
     }
     for bytes in overlapping_fields(fields) {
-        writeln!(out, "    coordinate overlap [{}, {})", bytes.start, bytes.end)?;
+        write!(out, "    coordinate overlap ")?;
+        span(out, bytes)?;
+        writeln!(out)?;
     }
     Ok(())
 }

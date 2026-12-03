@@ -79,11 +79,15 @@ pub struct Supplements<'a> {
     pub names: Option<&'a BTreeMap<Address, String>>,
     /// Validated image-bound human overlay; does not change analysis results.
     pub project: Option<&'a crate::project::Project>,
+    /// Matched snapshot for report-only callee evidence in brief output.
+    pub index: Option<&'a crate::brief::CalleeIndex>,
     /// Explicit L3 analysis projection. Receipt evidence is not an implicit runtime replacement.
     pub summary: Option<&'a crate::view::SummaryLog<'a>>,
     pub saturation: Option<&'a BTreeMap<Address, SaturationCounts>>,
     pub sat: &'a [SatSample],
     pub focus: &'a [Focus<'a>],
+    /// Restrict brief's L1 listing to the union of successful focus slices.
+    pub slice_only: bool,
     pub hardware: Option<&'a HardwareLookup<'a>>,
     pub reg_names: Option<&'a RegNameFn<'a>>,
     /// Analysis-view precondition, not an assertion about the lossless lift.
