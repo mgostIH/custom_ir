@@ -97,6 +97,11 @@ impl<'a> ReadOnlyImage<'a> {
         Ok(Self { ranges: ordered })
     }
 
+    /// Whether there are no immutable bytes in this image.
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
     pub fn read(&self, addr: u64, access: Access) -> Option<Bits> {
         let count = u64::from(access.width.bits() / 8);
         if count == 0 || !addr.is_multiple_of(count) || !addr.is_multiple_of(u64::from(access.align)) {

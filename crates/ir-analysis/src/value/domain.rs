@@ -67,6 +67,16 @@ impl AbsVal {
         (self.width.bits() <= 64).then_some((self.zero, self.one))
     }
 
+    /// Intersect with additional certified bit constraints. Bits above the word
+    /// are zero; contradictory constraints give bottom. Wide values retain Top.
+    pub fn restrict_known_bits(self, zero: u64, one: u64) -> Option<Self> {
+        if zero & one != 0 { return None; }
+        if self.width.bits() > 64 { return Some(self); }
+        let mask = low_mask(self.width.bits());
+        if one & !mask != 0 { return None; }
+        Self { zero: self.zero | (zero & mask), one: self.one | one, ..self }.reduce()
+    }
+
     pub(crate) fn may_be_sign_extended(self, word: Width) -> bool {
         let Some((zeros, ones)) = self.known_bits() else {
             return true;

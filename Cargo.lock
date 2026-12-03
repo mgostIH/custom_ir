@@ -753,6 +753,7 @@ version = "0.1.0"
 dependencies = [
  "arch-common",
  "arch-gba",
+ "arch-mips",
  "arch-x86",
  "ir-analysis",
  "ir-core",
@@ -1028,6 +1029,8 @@ dependencies = [
 name = "ir-sat"
 version = "0.1.0"
 dependencies = [
+ "arch-common",
+ "ir-analysis",
  "ir-core",
  "ir-eval",
  "ir-passes",

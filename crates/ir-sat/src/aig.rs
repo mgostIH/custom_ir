@@ -7,6 +7,8 @@ use ir_core::ast::{Bits, Width};
 
 use crate::{Cdcl, SatSolver};
 
+pub(crate) mod query;
+
 /// An edge in its originating AIG. Node zero is false; bit zero of the
 /// encoding complements the edge (including the two constants).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -50,17 +52,45 @@ enum Node {
     And(Lit, Lit),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Aig {
     nodes: Vec<Node>,
     gates: HashMap<(Lit, Lit), Lit>,
+    limit: usize,
+    exhausted: bool,
+}
+
+impl Default for Aig {
+    fn default() -> Self {
+        Self::bounded(i32::MAX as usize)
+    }
 }
 
 impl Aig {
+    pub(crate) fn bounded(max_nodes: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            gates: HashMap::new(),
+            limit: max_nodes.min(i32::MAX as usize),
+            exhausted: false,
+        }
+    }
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+    fn complete(&self) -> Result<(), String> {
+        if self.exhausted { Err("AIG construction budget exhausted".into()) } else { Ok(()) }
+    }
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
     pub fn input(&mut self) -> Lit {
+        if self.nodes.len() == self.limit {
+            self.exhausted = true;
+            // Invalid edge. An exhausted graph cannot be evaluated or encoded,
+            // even if later constant folding appears to settle the query.
+            return Lit(u32::MAX);
+        }
         let id = Lit::node(self.nodes.len());
         self.nodes.push(Node::Input);
         id
@@ -88,6 +118,10 @@ impl Aig {
         match self.gates.entry((a, b)) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
+                if self.nodes.len() == self.limit {
+                    self.exhausted = true;
+                    return Lit(u32::MAX);
+                }
                 let lit = Lit::node(self.nodes.len());
                 self.nodes.push(Node::And(a, b));
                 *e.insert(lit)
@@ -115,6 +149,7 @@ impl Aig {
     }
     /// Evaluate the graph without using its CNF. Inputs are in creation order.
     pub fn evaluate(&self, inputs: &[bool]) -> Result<Model, String> {
+        self.complete()?;
         let mut model = Model(Vec::with_capacity(self.nodes.len()));
         let mut inputs = inputs.iter().copied();
         for node in &self.nodes {
@@ -132,8 +167,12 @@ impl Aig {
     /// Tseitin's three clauses per structurally distinct AND. Inputs are free;
     /// negations and constants need no variables and no clauses.
     pub fn encode<S: SatSolver>(&self) -> Result<Encoded<S>, String> {
+        self.encode_with(S::new)
+    }
+    fn encode_with<S: SatSolver>(&self, make: impl FnOnce(u32) -> Result<S, String>) -> Result<Encoded<S>, String> {
+        self.complete()?;
         let variables = self.nodes.len() as u32;
-        let mut solver = S::new(variables)?;
+        let mut solver = make(variables)?;
         for (i, node) in self.nodes.iter().enumerate() {
             if let Node::And(a, b) = *node {
                 let z = Lit::node(i).dimacs();
@@ -150,6 +189,7 @@ impl Aig {
         })
     }
     pub fn solve(&self, assertions: &[Lit]) -> Result<Option<Model>, String> {
+        self.complete()?;
         if assertions.contains(&Lit::FALSE) {
             return Ok(None);
         }

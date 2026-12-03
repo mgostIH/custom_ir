@@ -1,0 +1,183 @@
+use ir_analysis::discover::{IndirectRequest, IndirectResolver};
+use ir_core::{
+    ast::{BlockId, ContextId, Function, Term},
+    provenance::Address,
+    text::parse,
+};
+use ir_sat::{
+    path::Limits,
+    resolve::{PathSatResolver, Resolution},
+};
+
+const fn at(context: u32, pc: u64) -> Address {
+    Address {
+        context: ContextId(context),
+        pc,
+    }
+}
+
+fn request<'a>(
+    f: &'a Function,
+    block: u32,
+    readonly: &'a [(u64, &'a [u8])],
+    max_targets: usize,
+) -> Result<IndirectRequest<'a>, String> {
+    let Term::IndirectJump { context, target } =
+        &f.blocks.get(block as usize).ok_or("missing exit block")?.term
+    else {
+        return Err("expected an indirect jump".into());
+    };
+    Ok(IndirectRequest {
+        function: f,
+        block: BlockId(block),
+        source: at(0, 0),
+        context,
+        target,
+        readonly,
+        max_targets,
+    })
+}
+
+#[test]
+fn model_blocking_keeps_mode_and_pc_correlated_and_rejects_partial_answers() -> Result<(), String> {
+    let straight = parse(
+        "fn @jump(%x: bv32) -> () { entry:
+            %bit: bv1 = trunc[bv1] %x
+            %mode: bv32 = zext[bv32] %bit
+            %target: bv32 = select %bit, 8192:bv32, 4096:bv32
+            indirect_jump %mode, %target
+        }",
+    )?;
+    let f = parse(
+        "fn @jump(%x: bv32) -> () { entry:
+            %bit: bv1 = trunc[bv1] %x
+            br_if %bit, arm, thumb
+        arm:
+            jump exit(1:bv32, 8192:bv32)
+        thumb:
+            jump exit(0:bv32, 4096:bv32)
+        exit(%mode: bv32, %target: bv32):
+            indirect_jump %mode, %target
+        }",
+    )?;
+    for (f, block) in [(&straight, 0), (&f, 3)] {
+        let query = |cap| request(f, block, &[], cap);
+        let mut resolver = PathSatResolver::default();
+        let found = resolver.resolve(query(2)?)?;
+        assert!(found.exhaustive);
+        assert_eq!(found.targets, [at(0, 4096), at(1, 8192)]);
+
+        assert_eq!(
+            resolver.resolve_with_status(query(1)?)?,
+            Resolution::TargetLimit,
+        );
+        let unknown = resolver.resolve(query(1)?)?;
+        assert!(!unknown.exhaustive);
+        assert!(unknown.targets.is_empty());
+
+        let mut budget = PathSatResolver::new(Limits {
+            max_calls: 2,
+            ..Limits::default()
+        });
+        assert_eq!(
+            budget.resolve_with_status(query(2)?)?,
+            Resolution::BudgetExhausted,
+            "finding both witnesses is not a completeness proof",
+        );
+        let unknown = budget.resolve(query(2)?)?;
+        assert!(!unknown.exhaustive);
+        assert!(unknown.targets.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_missing_bytes_on_reaching_paths_keep_the_exit_unknown() -> Result<(), String> {
+    let f = parse(
+        "fn @guarded_table(%x: bv32) -> () { entry:
+            %idx: bv32 = and %x, 3:bv32
+            %odd: bv1 = trunc[bv1] %idx
+            br_if %odd, default, lookup
+        lookup:
+            %offset: bv32 = shl %idx, 2:bv32
+            %addr: bv32 = add 8192:bv32, %offset
+            %target: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %target
+        default:
+            ret
+        }",
+    )?;
+    let case0 = 0x3000u32.to_le_bytes();
+    let case2 = 0x5000u32.to_le_bytes();
+    let table = [(8192, &case0[..]), (8200, &case2[..])];
+    let mut resolver = PathSatResolver::default();
+    assert_eq!(
+        resolver.resolve_with_status(request(&f, 1, &table, 2)?)?,
+        Resolution::Complete(vec![at(0, 0x3000), at(0, 0x5000)]),
+    );
+    assert_eq!(
+        resolver.resolve_with_status(request(&f, 1, &table[..1], 2)?)?,
+        Resolution::Unsupported,
+    );
+    let unknown = resolver.resolve(request(&f, 1, &table[..1], 2)?)?;
+    assert!(!unknown.exhaustive);
+    assert!(unknown.targets.is_empty());
+    Ok(())
+}
+
+#[test]
+fn arbitrary_targets_and_cycles_do_not_produce_candidates() -> Result<(), String> {
+    let dynamic = parse("fn @jump(%x: bv32) -> () { entry: indirect_jump 0:bv32, %x }")?;
+    let looping = parse(
+        "fn @jump(%x: bv32, %repeat: bv1) -> () { entry:
+            jump loop(%x)
+        loop(%idx: bv32):
+            %next: bv32 = add %idx, 1:bv32
+            br_if %repeat, loop(%next), exit
+        exit:
+            indirect_jump 0:bv32, %idx
+        }",
+    )?;
+    let mut resolver = PathSatResolver::default();
+    for (f, block, status) in [
+        (&dynamic, 0, Resolution::TargetLimit),
+        (&looping, 2, Resolution::Unsupported),
+    ] {
+        assert_eq!(resolver.resolve_with_status(request(f, block, &[], 2)?)?, status);
+        let unknown = resolver.resolve(request(f, block, &[], 2)?)?;
+        assert!(!unknown.exhaustive);
+        assert!(unknown.targets.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn depth_limit_never_closes_a_reachable_exit() -> Result<(), String> {
+    let f = parse(
+        "fn @jump() -> () { entry:
+            jump setup
+        setup:
+            jump middle
+        middle:
+            jump exit
+        exit:
+            indirect_jump 0:bv32, 4096:bv32
+        }",
+    )?;
+    assert_eq!(
+        PathSatResolver::default().resolve_with_status(request(&f, 3, &[], 1)?)?,
+        Resolution::Complete(vec![at(0, 4096)]),
+    );
+    let mut budget = PathSatResolver::new(Limits {
+        max_blocks: 2,
+        ..Limits::default()
+    });
+    assert_eq!(
+        budget.resolve_with_status(request(&f, 3, &[], 1)?)?,
+        Resolution::BudgetExhausted,
+    );
+    let unknown = budget.resolve(request(&f, 3, &[], 1)?)?;
+    assert!(!unknown.exhaustive);
+    assert!(unknown.targets.is_empty());
+    Ok(())
+}

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+arch-common = { path = "../lifters/arch-common" }
+ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
 ir-eval = { path = "../ir-eval" }
 ir-passes = { path = "../ir-passes" }

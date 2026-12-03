@@ -38,8 +38,44 @@ pub struct Frame {
     /// Def-use webs for slots that can be tracked without ambiguous aliases.
     pub scoped: Vec<ScopedSlot>,
     pub(crate) contract: FrameContract,
+    entry_stack: Option<EntryStack>,
     /// Unclassified ordinary stores proved disjoint from all non-escaping slots.
     pub(crate) disjoint_writes: Vec<Site>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EntryStack {
+    reg: RegId,
+    alignment: u16,
+    word_width: Option<Width>,
+}
+
+impl Frame {
+    /// Alias and ABI assumptions used to recover this function's frame.
+    pub fn contract(&self) -> FrameContract {
+        self.contract
+    }
+
+    /// ABI stack register used for recovery; absent in a default, unrecovered frame.
+    pub fn stack_pointer(&self) -> Option<RegId> {
+        self.entry_stack.map(|entry| entry.reg)
+    }
+
+    /// Entry stack-pointer alignment in bytes for the ABI used for recovery.
+    pub fn stack_alignment(&self) -> Option<u16> {
+        self.entry_stack.map(|entry| entry.alignment)
+    }
+
+    /// Width of the narrower sign-extended entry pointer word, if any.
+    pub fn stack_word_width(&self) -> Option<Width> {
+        self.entry_stack.and_then(|entry| entry.word_width)
+    }
+
+    /// Whether this function's ordinary store at `site` was proved disjoint
+    /// from every non-escaping slot under the frame's recovery contract.
+    pub fn is_disjoint_write(&self, site: Site) -> bool {
+        self.disjoint_writes.binary_search(&site).is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -722,6 +758,11 @@ pub(crate) fn recover_verified(
     // Emit only fixed-point facts, not provisional offsets seen on the first pass through a loop.
     let mut frame = Frame {
         contract,
+        entry_stack: Some(EntryStack {
+            reg: abi.stack_pointer,
+            alignment: abi.stack_alignment,
+            word_width: (word < abi.pointer_width).then_some(word),
+        }),
         ..Frame::default()
     };
     let mut exposure = Exposure::default();

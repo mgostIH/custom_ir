@@ -2,12 +2,12 @@
 use std::{collections::BTreeMap, path::Path};
 
 use arch_common::{Abi, Lifted};
-use emerald_save::SatResolver;
 use ir_analysis::{
     analyze_with_provenance,
     discover::{Limits, discover},
 };
 use ir_core::provenance::Address;
+use ir_sat::resolve::PathSatResolver;
 
 #[path = "inspect/fixture.rs"]
 mod fixture;
@@ -30,7 +30,7 @@ fn inspect(
         readonly,
         Limits::default(),
         decode,
-        Some(&mut SatResolver),
+        Some(&mut PathSatResolver::default()),
     )?;
     let analysis = analyze_with_provenance(&discovered.functions, abi, &discovered.provenance)?;
     report::show(label, abi, names, &discovered, &analysis)

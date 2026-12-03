@@ -16,6 +16,7 @@ ir-sat = { path = "../ir-sat" }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 
 [dev-dependencies]
+arch-mips = { path = "../lifters/arch-mips" }
 arch-x86 = { path = "../lifters/arch-x86" }
 
 [lints]
