@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use arch_common::{Abi, ReturnAddress};
-use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, provenance::{Provenance, Site}};
+use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, provenance::Provenance};
 
 use crate::{extract::destination, frame::{self, FrameContract}, project::{BoundSummaries, BoundSummary}};
 
@@ -198,7 +198,7 @@ pub(super) fn reject(
 
 /// Remove dead architectural assignments from the projected copy, including
 /// commits of SSA values that promotion had to spill at a call or machine exit.
-/// Keep every explicit register read, even if its SSA result is unused.
+/// The following SSA cleanup may remove now-unused infallible register reads.
 pub(super) fn trim_writes(
     f: &mut Function, source: &mut Provenance, calls: &Calls<'_>,
     origins: &[BlockId], covered: &[Option<&BoundSummary>],
@@ -223,21 +223,8 @@ pub(super) fn trim_writes(
         }));
         if dead.is_empty() { continue; }
         trimmed = true;
-        let mut old = 0;
-        let mut new = 0;
-        let id = BlockId(n as u32);
-        b.insts.retain(|_| {
-            let keep = dead.last() != Some(&old);
-            if !keep { dead.pop(); }
-            if !keep || old != new {
-                let bundle = source.remove(&Site::Inst(id, old));
-                if keep && let Some(bundle) = bundle {
-                    source.insert(Site::Inst(id, new), bundle);
-                }
-            }
-            old += 1;
-            new += usize::from(keep);
-            keep
+        super::tidy::retain_insts(b, BlockId(n as u32), source, |i, _| {
+            if dead.last() == Some(&i) { dead.pop(); false } else { true }
         });
     }
     Ok(trimmed)

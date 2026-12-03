@@ -4,7 +4,7 @@ use crate::{
     dossier::Input,
     project::{TargetKind, render},
 };
-use ir_core::{ast::ContextId, provenance::Address};
+use ir_core::provenance::Address;
 use std::{collections::BTreeMap, fmt, io::{self, Write}};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -55,8 +55,7 @@ impl fmt::Display for Evidence<'_> {
 
 #[derive(Default)]
 struct Target<'a> {
-    // Keep distinct caller functions, execution contexts and evidence classes.
-    groups: BTreeMap<(Address, ContextId, Evidence<'a>), (Address, usize)>,
+    sites: BTreeMap<(Address, Address), Vec<Evidence<'a>>>,
     direct: bool,
     entry_requested: bool,
     inlined: usize,
@@ -66,9 +65,7 @@ struct Target<'a> {
 
 impl<'a> Target<'a> {
     fn record(&mut self, function: Address, source: Address, evidence: Evidence<'a>) {
-        let (first, count) = self.groups.entry((function, source.context, evidence)).or_insert((source, 0));
-        *first = (*first).min(source);
-        *count += 1;
+        self.sites.entry((function, source)).or_default().push(evidence);
     }
 }
 
@@ -141,15 +138,27 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             write!(out, ")")?;
         }
         write!(out, ": ")?;
-        list(out, target.groups, "; ", |out, ((function, _, evidence), (first, count))| {
-            write!(out, "{evidence} from ")?;
+        // Render coincident call/diagnostic witnesses together, but retain
+        // different evidence at different sites, including non-call transfers.
+        let mut groups = BTreeMap::<_, (Address, usize)>::new();
+        for ((function, source), mut evidence) in target.sites {
+            evidence.sort_unstable();
+            evidence.dedup();
+            let (_, count) = groups.entry((function, source.context, evidence)).or_insert((source, 0));
+            *count += 1;
+        }
+        list(out, groups, "; ", |out, ((function, _, evidence), (first, count))| {
+            list(out, evidence, ", ", |out, kind| write!(out, "{kind}"))?;
+            write!(out, " from ")?;
             named(out, input, function)?;
             write!(out, " @{}", Addr(first))?;
             if count > 1 { write!(out, " ({count} sites)")?; }
             Ok(())
         })?;
         writeln!(out)?;
-        if unavailable && target.direct { indexed::write_target(out, input, address)?; }
+        if unavailable && target.direct && (target.inlined == 0 || target.retained != 0) {
+            indexed::write_target(out, input, address)?;
+        }
     }
     for diag in diagnostics.into_iter().filter(|diag| diag.target.is_none()) {
         write!(out, "  ")?;

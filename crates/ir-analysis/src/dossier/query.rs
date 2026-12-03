@@ -32,9 +32,11 @@ impl Query {
     fn parse(input: &Input<'_>, seed: &str) -> Result<Self, String> {
         if let Some(name) = seed.strip_prefix("reg:") {
             if let Ok(id) = name.parse::<u16>() { return Ok(Self::Register(RegId(id))) }
-            let names = register_names(input);
-            let mut ids = names.iter().filter(|(_, s)| s.eq_ignore_ascii_case(name));
-            let (&id, _) = ids.next().ok_or_else(|| format!("unknown register in this module: {name}"))?;
+            let lookup = input.supplements.reg_names.ok_or("no ISA register names supplied; use reg:<numeric ID>")?;
+            // A register bank can be sparse; absence from the body (or a hole
+            // in the numbering) is not evidence that a name is invalid.
+            let mut ids = (0..=u16::MAX).filter(|&id| lookup(RegId(id)).is_some_and(|s| s.eq_ignore_ascii_case(name)));
+            let id = ids.next().ok_or_else(|| format!("unknown register in this ISA: {name}"))?;
             if ids.next().is_some() { return Err(format!("ambiguous register name: {name}; use reg:<numeric ID>")) }
             return Ok(Self::Register(RegId(id)));
         }

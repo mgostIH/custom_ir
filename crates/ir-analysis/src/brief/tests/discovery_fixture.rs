@@ -28,13 +28,16 @@ fn limited_target_groups_sites_but_preserves_each_caller_and_raw_witness() -> Te
     assert_eq!(brief, repeated);
     let brief = String::from_utf8(brief)?;
     let mut targets = brief.lines().filter(|line| line.starts_with("  target "));
-    assert_eq!(targets.next(), Some(concat!(
-        "  target 0x8000024/1 \"callee\" (body unavailable): ",
-        "direct-call from 0x8000000/1 \"first\" @0x8000002/1 (2 sites); ",
-        "function limit from 0x8000000/1 \"first\" @0x8000002/1 (2 sites); ",
-        "direct-call from 0x8000010/1 \"second\" @0x8000012/1; ",
-        "function limit from 0x8000010/1 \"second\" @0x8000012/1",
-    )), "{brief}");
+    let target = targets.next().ok_or("missing limited target")?;
+    for witness in [
+        "0x8000024/1 \"callee\" (body unavailable)",
+        "\"first\" @0x8000002/1", "\"second\" @0x8000012/1",
+    ] {
+        assert!(target.contains(witness), "{target}");
+    }
+    assert_eq!(target.matches("(2 sites)").count(), 1, "{target}");
+    assert_eq!(target.matches("direct-call").count(), 2, "{target}");
+    assert_eq!(target.matches("function limit").count(), 2, "{target}");
     assert_eq!(targets.next(), None);
     let mut raw = Vec::new();
     crate::dossier::write(&mut raw, &input)?;
@@ -80,13 +83,12 @@ fn compact_target_keeps_static_sat_and_dynamic_evidence_separate() -> TestResult
     discovery::write(&mut brief, &input(&discovery, &analysis))?;
     let brief = String::from_utf8(brief)?;
     let target = brief.lines().find(|line| line.starts_with("  target 0x8000020/1:")).ok_or("missing shared target")?;
-    for evidence in [
-        "ROM-candidate/exhaustive from 0x8000000/1 @0x8000002/1",
-        "observed-guard from 0x8000000/1 @0x8000002/1",
-        "SAT-exhaustive from 0x8000010/1 @0x8000010/1",
-        "observed-guard from 0x8000010/1 @0x8000010/1",
+    for (source, evidence) in [
+        ("@0x8000002/1", "ROM-candidate/exhaustive"),
+        ("@0x8000010/1", "SAT-exhaustive"),
     ] {
-        assert!(target.contains(evidence), "missing {evidence:?}: {target}");
+        let group = target.split(';').find(|group| group.contains(source)).ok_or("missing evidence group")?;
+        assert!(group.contains(evidence) && group.contains("observed-guard"), "{group}");
     }
     assert!(!target.contains("body unavailable"), "{target}");
     Ok(())

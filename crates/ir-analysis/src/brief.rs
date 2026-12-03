@@ -492,6 +492,16 @@ fn write_focus_results(out: &mut impl Write, input: &Input<'_>, results: &[Focus
             Ok(slice) => slice,
             Err(error) => { writeln!(out, ": unknown ({error:?})")?; continue; }
         };
+        if input.supplements.slice_only {
+            // Sites and PCs already appear beside the excerpt. Report input kinds
+            // and dependencies per seed instead of repeating every site ID.
+            let ops = slice.sites.iter().filter(|s| matches!(s, Site::Inst(..))).count();
+            writeln!(out, ": {} blocks, {ops} ops, {} terminators; entry params={}, phi={}, regs={}{}; entry memory={}, host={}; reads: memory={}, input={}, opaque={}",
+                slice.blocks.len(), slice.sites.len() - ops, slice.params.len(), slice.block_params.len(),
+                slice.input_regs.len(), if slice.other_input_regs { "+unknown" } else { "" },
+                slice.entry_memory, slice.entry_host_state, slice.memory_reads.len(), slice.input_reads.len(), slice.opaque_sites.len())?;
+            continue;
+        }
         write!(out, ": {} sites", slice.sites.len())?;
         for (text, present) in [("entry memory", slice.entry_memory), ("entry host state", slice.entry_host_state),
             ("other input regs", slice.other_input_regs)] {

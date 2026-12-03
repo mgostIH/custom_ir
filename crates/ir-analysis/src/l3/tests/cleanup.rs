@@ -311,3 +311,23 @@ fn residual_call_only_removes_writes_when_the_canonical_body_proves_a_kill() -> 
     }
     Ok(())
 }
+
+#[test]
+fn private_cleanup_removes_unused_reads_but_keeps_live_and_observable_reads() -> Result<(), String> {
+    let mut f = parse("fn @reads() -> bv32 {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %dead: bv32 = add %sp, 0:bv32
+            %ptr: bv32 = read_reg[0, bv32]
+            %unused: bv8 = read_mem[bv8, le, align=1] %ptr
+            %device: bv32 = device_read[7, bv32]
+            ret %ptr
+    }")?;
+    let source = provenance(Site::Inst(BlockId(0), 3), GBA_CALLER);
+    let projected = substitute_with_projection(&mut f, &source, &arch_gba::AAPCS,
+        &BoundSummaries::default(), Projection::AbiPrivate)?;
+    let ops: Vec<_> = f.blocks[0].insts.iter().map(|inst| &inst.op).collect();
+    assert!(matches!(ops.as_slice(), [Op::ReadReg(RegId(0), _), Op::ReadMem(_), Op::DeviceRead(..)]));
+    assert_eq!(projected.provenance[&Site::Inst(BlockId(0), 1)], source[&Site::Inst(BlockId(0), 3)]);
+    Ok(())
+}

@@ -6,6 +6,7 @@ use ir_core::{ast::{BlockId, Operand}, provenance::SourceInst, text::parse};
 use std::collections::BTreeMap;
 
 mod discovery_fixture;
+mod indexed_fixture;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const ENTRY: Address = Address { context: THUMB, pc: 0x0800_0000 };
@@ -232,11 +233,14 @@ fn slice_only_keeps_loop_phi_uses_but_not_the_disjoint_return_arm() -> TestResul
     let only = render(left, true)?;
     for text in [&full, &only] {
         for evidence in ["in-slice bb0.term", "in-slice bb1.term", "in-slice bb2.0", "in-slice bb3.1",
-            "in-slice bb3.term", "phi=bb1:", "entry memory", "regs=r#3"] {
+            "in-slice bb3.term"] {
             assert!(text.contains(evidence), "missing {evidence:?}: {text}");
         }
         assert!(!text.contains("in-slice bb3.0") && !text.contains("in-slice bb4"));
     }
+    let (_, summary) = only.split_once("Focused may-dependence").ok_or("missing slice summary")?;
+    assert!(summary.contains("phi=1, regs=1") && summary.contains("entry memory=true"));
+    assert!(!summary.contains("bb3.1") && full.contains("phi=bb1:"), "slice-only enumerated its contributors twice");
     assert!(full.contains("  bb4:") && full.contains(" = xor "));
     assert!(!only.contains("  bb4:") && !only.contains(" = xor "));
     assert!(only.contains("not executable IR"));
@@ -322,10 +326,13 @@ fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestRe
     let mut brief = Vec::new();
     write(&mut brief, &input(&discovery, &analysis))?;
     let brief = String::from_utf8(brief)?;
+    let direct = brief.lines().find(|line| line.starts_with("  target 0x8000024/1")).ok_or("missing direct target")?;
+    for evidence in ["body unavailable", "direct-call", "unavailable", "0x8000000/1", "@0x8000002/1"] {
+        assert!(direct.contains(evidence), "{direct}");
+    }
     for evidence in [
-        "target 0x8000024/1 (body unavailable): direct-call from 0x8000000/1 @0x8000002/1; unavailable from ",
-        "target 0x8000018/1: observed-guard from ", "target 0x8000020/1: observed-entry from ",
-        "target 0x8000040/1: observed-return from ", "residual-indirect (unresolved)", "machine-return (proved under ABI)",
+        "target 0x8000018/1: observed-guard", "target 0x8000020/1: observed-entry",
+        "target 0x8000040/1: observed-return", "residual-indirect (unresolved)", "machine-return (proved under ABI)",
     ] {
         assert!(brief.contains(evidence), "missing {evidence:?}:\n{brief}");
     }

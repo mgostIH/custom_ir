@@ -44,13 +44,19 @@ impl WitnessOptions {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct QueryOptions {
+    pub(super) witnesses: WitnessOptions,
+    pub(super) include_local: bool,
+}
+
 impl Index {
     pub fn query(&self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_project(option, arg, out, None)
     }
 
     pub fn query_with_project(&self, option: &str, arg: Option<&str>, out: impl Write, project: Option<&Project>) -> Result<(), String> {
-        self.query_with_options(option, arg, out, project, None, WitnessOptions::default())
+        self.query_with_options(option, arg, out, project, None, QueryOptions::default())
     }
 
     pub(super) fn query_with_options(
@@ -60,7 +66,7 @@ impl Index {
         mut out: impl Write,
         project: Option<&Project>,
         hardware: Option<HardwareNames<'_>>,
-        witnesses: WitnessOptions,
+        options: QueryOptions,
     ) -> Result<(), String> {
         if let Some(project) = project {
             project.check_image(&self.header.sha1, &self.header.isa, &self.header.abi)?;
@@ -75,14 +81,14 @@ impl Index {
         };
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
         let result = match option {
-            "--callers" | "--callees" => self.query_calls(&names, option, required()?, &mut out),
+            "--callers" | "--callees" => self.query_calls(&names, option, required()?, options.include_local, &mut out),
             "--who-touches" | "--global-struct" => {
                 let value = required()?;
                 let selector = self.select_global(&names, value)?;
                 let layouts = globals::synthesize(self)?;
                 let symbols = self.symbol_names();
                 let layout_query = option == "--global-struct";
-                WitnessQuery::new(selector, witnesses, layout_query, &layouts).render(&names, &symbols, &layouts, value, &mut out)
+                WitnessQuery::new(selector, options.witnesses, layout_query, &layouts).render(&names, &symbols, &layouts, value, &mut out)
             }
             "--top-globals" => {
                 let count = arg.map_or(Ok(20), str::parse::<usize>).map_err(|_| "--top-globals expects a nonnegative decimal limit")?;
@@ -138,7 +144,7 @@ impl Index {
         }
     }
 
-    fn query_calls(&self, names: &Names<'_>, option: &str, value: &str, out: &mut impl Write) -> io::Result<()> {
+    fn query_calls(&self, names: &Names<'_>, option: &str, value: &str, include_local: bool, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
         let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
         let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
@@ -177,17 +183,25 @@ impl Index {
             let Some(focus) = focus else {
                 return writeln!(out, "  no indexed body; outgoing transfers unknown");
             };
-            let mut edges: Vec<_> = focus.calls.iter().collect();
+            let mut edges: Vec<_> = focus.calls.iter().filter(|edge| include_local || is_call(edge)).collect();
+            if edges.is_empty() {
+                let kind = if include_local { "transfers" } else { "calls" };
+                writeln!(out, "  no recorded {kind}")?;
+            }
+            let hidden = focus.calls.len() - edges.len();
+            if hidden != 0 {
+                let plural = if hidden == 1 { "" } else { "s" };
+                writeln!(out, "  {hidden} non-call transfer{plural} omitted (use --include-local)")?;
+            }
             edges.sort_unstable();
             for edge in edges {
-                write!(out, "  {} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
-                if is_call(edge) {
+                let call = is_call(edge);
+                let category = if call { "" } else { " (not a call)" };
+                write!(out, "  {}{category} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
+                if call {
                     write!(out, " continuation-reads={}", Reads(&edge.reads))?;
                 }
                 writeln!(out)?;
-            }
-            if focus.calls.is_empty() {
-                writeln!(out, "  no recorded transfers")?;
             }
             if focus.local_unresolved {
                 writeln!(out, "  unresolved local transfers; outgoing list is not exhaustive")?;
@@ -343,11 +357,16 @@ fn edge_label(edge: &CallEdge) -> &str {
     match edge.kind.as_str() {
         "direct" => "direct (proved)",
         "direct_external" => "direct external (proved target, unavailable body)",
-        "static_local" => "static local transfer (not a call)",
-        "sat_local" => "SAT local transfer (not a call)",
-        "resolver_local" => "resolver local transfer (not a call)",
+        "static_local" => "static local transfer",
+        "sat_local" => "SAT local transfer",
+        "resolver_local" => "resolver local transfer",
         "human:call" => "human:call (hint, not proved)",
+        "human:branch" => "human:branch (hint, not proved)",
+        "human:entry" => "human:entry (hint, not proved)",
         "trace:call" => "trace:call (observed, not exhaustive)",
+        "trace:branch" => "trace:branch (observed, not exhaustive)",
+        "trace:entry" => "trace:entry (observed, not exhaustive)",
+        "trace:return" => "trace:return (observed return witness)",
         "trace:project_call" => "trace:project_call (project-reported observation, not proved)",
         "trace:project_entry" => "trace:project_entry (project-reported observation, not proved)",
         "trace:project_branch" => "trace:project_branch (project-reported observation, not proved)",

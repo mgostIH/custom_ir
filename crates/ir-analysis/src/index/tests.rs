@@ -1,6 +1,6 @@
 use super::*;
 use crate::project::{FieldAnnotation, FieldDirection, FunctionAnnotation, ObjectAnnotation, ObjectKind, Project, StructAnnotation};
-use super::{driver::{HardwareNames, IndexOptions}, query::{Direction, WitnessOptions}};
+use super::{driver::{HardwareNames, IndexOptions}, query::{Direction, QueryOptions, WitnessOptions}};
 use std::{io::Cursor, path::Path};
 
 fn make_index() -> Index {
@@ -30,7 +30,7 @@ fn query(index: &Index, option: &str, arg: Option<&str>) -> Result<String, Strin
 
 fn witnesses(index: &Index, option: &str, arg: &str, filters: WitnessOptions) -> Result<String, String> {
     let mut buffer = Vec::new();
-    index.query_with_options(option, Some(arg), &mut buffer, None, None, filters)?;
+    index.query_with_options(option, Some(arg), &mut buffer, None, None, QueryOptions { witnesses: filters, ..Default::default() })?;
     Ok(String::from_utf8(buffer).expect("UTF-8 witnesses"))
 }
 
@@ -141,7 +141,7 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     assert!(stats.contains("proved direct calls: 1"), "{stats}");
     assert!(stats.contains("caller-dead outputs: 0 (plus 1 among known callers only)"), "{stats}");
     let callees = query(&index, "--callees", Some("0x100/ctx1"))?;
-    assert!(callees.contains("static local transfer (not a call)"), "{callees}");
+    assert!(callees.contains("1 non-call transfer") && !callees.contains("0x10a"), "{callees}");
     let layout = query(&index, "--global-struct", Some("0x204"))?;
     assert!(layout.contains("global 0x200 shared [ELF]"), "{layout}");
     assert!(layout.contains("global 0x204 nested [ELF]"), "{layout}");
@@ -462,6 +462,69 @@ fn driver_applies_witness_options_to_relevant_queries_only() {
         assert!(peel(&args).is_err(), "{args:?}");
     }
     assert!(peel(&["--query-index", "file", "--stats", "--who-touches", "Name", "--offset", "-0x4", "--witness-limit", "0"]).is_ok());
+}
+
+#[test]
+fn driver_only_expands_non_call_transfers_for_callees() -> Result<(), String> {
+    let peel = |args: &[&str]| IndexOptions::peel(args.iter().copied().map(str::to_owned));
+    for args in [
+        &["--include-local"][..],
+        &["--query-index", "file", "--include-local"],
+        &["--query-index", "file", "--callers", "Root", "--include-local"],
+        &["--query-index", "file", "--stats", "--include-local"],
+        &["--query-index", "file", "--callees", "Root", "--include-local", "--include-local"],
+    ] {
+        assert!(peel(args).is_err(), "{args:?}");
+    }
+
+    let non_calls = [
+        "static_local", "sat_local", "resolver_local", "human:branch", "human:entry",
+        "trace:branch", "trace:entry", "trace:return", "trace:project_branch", "trace:project_entry",
+        "future_kind",
+    ];
+    let calls = ["direct", "direct_external", "human:call", "trace:call", "trace:project_call"];
+    let mut index = make_index();
+    let target = Pc(0, 0x300);
+    let edge = |source, kind: &str| CallEdge { target, source: Pc(0, source), kind: kind.into(), reads: None };
+    let mut root = function(Pc(0, 0x100), "Root", vec![]);
+    root.calls.extend(calls.into_iter().zip(0x100..).map(|(kind, source)| edge(source, kind)));
+    root.calls.extend(non_calls.into_iter().zip(0x180..).map(|(kind, source)| edge(source, kind)));
+    root.local_unresolved = true;
+    root.machine_returns = 1;
+    root.diagnostics.push("discovery diagnostic".into());
+    let mut branch = function(Pc(0, 0x200), "BranchOnly", vec![]);
+    branch.calls.push(edge(0x220, "static_local"));
+    index.functions = vec![root, branch, function(target, "Target", vec![])];
+    let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    index.write(file.as_file())?;
+    let path = file.path().to_str().ok_or("expected UTF-8 test path")?;
+    let render = |args: &[&str]| -> Result<String, String> {
+        let args = ["--query-index", path].into_iter().chain(args.iter().copied());
+        let (options, rest) = IndexOptions::peel(args.map(str::to_owned))?;
+        assert!(rest.is_empty());
+        let mut out = Vec::new();
+        assert!(options.run_query(&mut out)?);
+        Ok(String::from_utf8(out).expect("UTF-8 call query output"))
+    };
+    let default = render(&["--callees", "Root"])?;
+    assert!(default.contains("11 non-call transfers") && default.contains("--include-local"), "{default}");
+    assert_eq!(default.matches("continuation-reads=").count(), calls.len(), "{default}");
+    assert!(!default.contains("0x180/ctx0"), "{default}");
+    for diagnostic in ["not exhaustive", "machine returns: 1", "discovery diagnostic"] {
+        assert!(default.contains(diagnostic), "{default}");
+    }
+    let expanded = render(&["--callers", "Target", "--include-local", "--callees", "Root"])?;
+    let (incoming, outgoing) = expanded.split_once("Callees of").ok_or("missing outgoing query")?;
+    assert_eq!(incoming.matches("continuation-reads=").count(), calls.len(), "{incoming}");
+    assert!(!incoming.contains("not a call"), "{incoming}");
+    for source in 0x180..0x180 + non_calls.len() {
+        assert!(outgoing.lines().any(|line| line.ends_with(&format!("at {source:#x}/ctx0"))
+            && line.contains("(not a call)") && !line.contains("continuation-reads=")), "{outgoing}");
+    }
+    assert!(!outgoing.contains("omitted"), "{outgoing}");
+    let branch_only = render(&["--callees", "BranchOnly"])?;
+    assert!(branch_only.contains("no recorded calls") && branch_only.contains("1 non-call transfer"), "{branch_only}");
+    Ok(())
 }
 
 #[test]

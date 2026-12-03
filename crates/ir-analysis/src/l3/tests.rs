@@ -374,7 +374,7 @@ fn actual_native_leaf_can_narrow_call_inputs_but_not_passthrough() -> Result<(),
     assert_eq!(inputs.get(&external), Some(&BTreeSet::new()));
     let summaries = bound(abi, GBA_HELPER, THUMB_SWAP,
         "fn @swap(%a: bv32, %b: bv32) -> (bv32, bv32) { entry: ret %b, %a }", contract(abi, 2, 2), vec![])?;
-    for (after, expected) in [("", true), ("%old: bv32 = read_reg[2, bv32]", false)] {
+    for (after, expected) in [("", true), ("%old: bv32 = read_reg[2, bv32]\nwrite_mem[bv32, le, align=4] 0x02000000:bv32, %old", false)] {
         let mut f = parse(&format!("fn @chain() -> () {{
             entry:
                 call 1:bv32, 0x08000120:bv32, second

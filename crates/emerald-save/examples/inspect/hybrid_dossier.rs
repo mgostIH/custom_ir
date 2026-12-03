@@ -26,7 +26,8 @@ fn location(module: &Module<'_>, located: LocatedSite) -> Value {
             .into_iter().map(address).collect::<Vec<_>>());
     json!({
         "function": address(located.function), "site": site(located.site), "pcs": pcs,
-        "ir_view": "fact_guided_l1", "aligned_dynamic_loads_assumed": false,
+        "ir_view": "canonical_discovery_l1", "aligned_dynamic_loads_assumed": false,
+        "scope": "capture_correlation_not_selected_report",
     })
 }
 
@@ -69,6 +70,7 @@ impl Captures<'_> {
                 "mapped_entry_root": data.root.map(address),
                 "verification": {
                     "scope": "recorded_execution_only_not_static_assumptions",
+                    "not_validated": ["aligned_dynamic_loads", "private_stack_mem2reg", "summary_substitutions"],
                     "exit_cpu_ram_and_ordered_bus": ["original_l0", "canonical_precise_faults", "fact_guided_l1", "native_audit"],
                     "exit_cpu_ram_and_ordered_fallbacks": ["native_fast"],
                     "rom_opcodes_checked": data.rom_steps,
@@ -162,6 +164,7 @@ impl Captures<'_> {
             "irq_enter": memory.irq_enter,
             "irq_return": memory.irq_return,
             "slice_selection": "first correlated occurrence per site, address and width for KEYINPUT reads and hardware writes",
+            "correlation_view": "capture_correlated_canonical_discovery_l1",
             "slice_rows_omitted": memory.slices.len().saturating_sub(ROWS),
         }))?;
         for event in &memory.cpu_rows {

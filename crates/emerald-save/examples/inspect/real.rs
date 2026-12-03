@@ -30,6 +30,19 @@ const FIELD_ROOTS: &[&str] = &[
     "GetBackgroundEventAtPosition",
 ];
 
+pub(super) fn bind_summaries(
+    project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
+) -> Result<ir_analysis::project::BoundSummaries, String> {
+    let catalog = cartridge.function_catalog();
+    let (isa, abi) = Target::Gba.identity();
+    project.bind_summaries(rom, isa, abi, &AAPCS, |entry, len| {
+        if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
+            return Err(format!("summary extent does not match executable ELF function {entry:?}"));
+        }
+        rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
+    })
+}
+
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
@@ -49,13 +62,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let cartridge = (query || options.use_summaries).then(||ExecutableRom::new(&elf,&rom)).transpose()?;
     let digest = if options.use_summaries {
         let project=options.project.as_ref().ok_or("--use-summaries requires --project")?;
-        let catalog=cartridge.as_ref().expect("requested matched image").function_catalog();
-        options.bound=Some(project.bind_summaries(&rom,"gba","aapcs",&AAPCS,|entry,len| {
-            if catalog.get(&entry).is_none_or(|(_,size)|*size!=len || len==0) {
-                return Err(format!("summary extent does not match executable ELF function {entry:?}"));
-            }
-            emerald_save::cartridge::rom_bytes(&rom,entry.pc,usize::try_from(len).map_err(|e|e.to_string())?)
-        })?);
+        options.bound = Some(bind_summaries(project, &rom, cartridge.as_ref().expect("requested matched image"))?);
         project.manifest.sha1.clone()
     } else { hex_digest(image_sha1(&rom)) };
     let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;

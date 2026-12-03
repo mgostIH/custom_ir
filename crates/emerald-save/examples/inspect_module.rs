@@ -42,6 +42,7 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Inspection<'a> {
     label: &'a str,
     target: Target,
@@ -67,10 +68,21 @@ fn inspect(
     out: &mut impl Write,
     options: &Options,
     module: Inspection<'_>,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolve_indirect: bool,
 ) -> Result<(), String> {
-    let Inspection { label, target, abi, names, roots, image, frame, index: callee_index } = module;
+    inspect_static(out, options, module, decode, resolve_indirect, options.assume_aligned_loads)
+}
+
+fn inspect_static(
+    out: &mut impl Write,
+    options: &Options,
+    module: Inspection<'_>,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    resolve_indirect: bool,
+    aligned: bool,
+) -> Result<(), String> {
+    let Inspection { target, abi, roots, image, frame, .. } = module;
     let restricted;
     let mut image = image;
     let mut frame = frame;
@@ -88,6 +100,18 @@ fn inspect(
     } else {
         discover(roots, abi, image.readonly, options.limits, &mut decode, resolver)?
     };
+    report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, decode, aligned)
+}
+
+fn report_discovery(
+    out: &mut impl Write,
+    options: &Options,
+    module: Inspection<'_>,
+    discovered: &ir_analysis::discover::Discovery,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    aligned: bool,
+) -> Result<(), String> {
+    let Inspection { label, target, abi, names, roots, image, frame, index: callee_index } = module;
     let view = match options.view {
         View::Canonical => IrView::Canonical,
         View::Guided => IrView::FactGuided,
@@ -95,14 +119,14 @@ fn inspect(
             packs: options.project.as_ref().and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
     };
     let bound=options.bound.as_ref();
-    let support=ir_analysis::view::support_inputs(&discovered,abi,frame,bound,|entries,limits| {
+    let support=ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
         let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
         discover(entries,abi,image.readonly,limits,|at| {
             if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
             Ok(decode(at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
         },None)
     });
-    let prepared = prepare_module(&discovered,abi,frame,view,bound,support)?;
+    let prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
     let analysis = prepared.analyze(abi,100_000,frame,image.readonly)?;
     emit(out, options, target, roots, Input {
         module: label,
@@ -110,7 +134,7 @@ fn inspect(
         abi_name: target.identity().1,
         abi,
         image,
-        discovery: &discovered,
+        discovery: discovered,
         view,
         functions:&prepared.functions,
         provenance:&prepared.provenance,
@@ -119,7 +143,8 @@ fn inspect(
         frame,
         limits: options.limits,
         supplements: Supplements { names: Some(names), project: options.project.as_ref(),
-            index: callee_index, summary:prepared.summary.as_ref(), ..Default::default() },
+            index: callee_index, summary:prepared.summary.as_ref(),
+            assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() },
     })
 }
 
@@ -129,7 +154,6 @@ fn emit(
     let supplements = Supplements {
         hardware: dossier::hardware_map(target),
         reg_names: Some(target.reg_names()),
-        assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         emit_ir: options.emit_ir,
         slice_only: options.slice_only,
         ..input.supplements
@@ -184,8 +208,8 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
     if index.run_query_with_names(out, dossier::indexed_hardware)? { return Ok(()); }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
     let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
-    if matches!(source, Source::Hardware { .. }) && (options.project.is_some() || options.index.index_out.is_some()) {
-        return Err("hardware replay is image/trace-bound; use --real or --rom for project and index views".into());
+    if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
+        return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
     }
     if options.index.index_out.is_some() && (!matches!(options.view, View::Canonical)
         || options.assume_aligned_loads || options.emit_ir || !options.slices.is_empty() || options.format != Format::Text) {
@@ -241,6 +265,6 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
             out,
         ),
         Source::Rom(path) => rom::run(&path, &mut options, out),
-        Source::Hardware { checkout, traces } => hybrid::run(&checkout, traces, &options, out),
+        Source::Hardware { checkout, traces } => hybrid::run(&checkout, traces, &mut options, out),
     }
 }

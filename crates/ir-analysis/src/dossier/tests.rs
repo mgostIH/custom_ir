@@ -280,7 +280,14 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
         memory: MemoryContract::PreciseFaults,
         ..make_input(&discovery, &analysis, &O32)
     };
-    let all = emit(&input)?;
+    let reg_input = Input {
+        supplements: Supplements { reg_names: Some(&|reg| arch_mips::Vr4300.register(reg).map(|d| d.name)), ..Default::default() },
+        ..input
+    };
+    assert!(query_focus(&reg_input, &[entry], "reg:$f31")?.is_empty());
+    assert_eq!(query_focus(&reg_input, &[entry], "reg:$a0")?.len(), 1);
+    assert!(query_focus(&reg_input, &[entry], "reg:$f32").is_err());
+    let all = emit(&reg_input)?;
     let header = &all[0];
     assert_eq!(header["image"]["mappings"][0]["guest_start"], address(entry));
     assert_eq!(header["image"]["readonly_ranges"][0]["end_exclusive"], "0xffffffff80001004");

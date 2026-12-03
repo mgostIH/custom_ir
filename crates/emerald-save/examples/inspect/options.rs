@@ -14,13 +14,16 @@ pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb
                                 Raw ROM requires --entry and an explicit mode, at base 0x08000000
   --max-functions N             Positive discovery function limit (default: 256)
   --assume-aligned-loads         Separate GBA L1 view; dynamic load alignment is a precondition
-  --view canonical|guided|clean L1 for analysis; canonical by default (not available with --hardware)
-  --mem2reg                     Promote proved private stack locals; implies clean (not available with --hardware)
+  --view canonical|guided|clean L1 for analysis; canonical by default
+  --mem2reg                     Promote proved private stack locals in report views; implies clean
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
-  --index FILE                  Enrich brief with matched GBA index facts for unavailable direct callees (report only)
+  --index FILE                  Enrich brief with image/ISA/ABI-matched GBA index facts (report only)
   --emit-ir                     Include annotated L1 (always included by brief)
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
-  --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice";
+  --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
+  With --hardware, capture replay and bus correlation are separate from selected report views.
+  A project can restrict report code/readonly bytes, not replay or the choice of trace roots.";
+
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Format {
@@ -161,18 +164,15 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         if options.index.index_out.is_some() {
             return Err("--index cannot be combined with --index-all/--index-out".into());
         }
-        if matches!(source.as_deref(), Some("--hardware" | "--help")) {
-            return Err("--index requires live GBA inspection (--real, --rom or a GBA fixture); not available with --hardware or --help".into());
+        if source.as_deref() == Some("--help") {
+            return Err("--index requires live GBA inspection; not available with --help".into());
         }
         if options.format != Format::Brief {
             return Err("--index requires --format brief".into());
         }
     }
-    if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some() || source.as_deref() == Some("--hardware")) {
-        return Err("--use-summaries requires --project and a separate inspection, not canonical indexing or hardware replay".into());
-    }
-    if source.as_deref() == Some("--hardware") && (view.is_some() || mem2reg) {
-        return Err("--hardware does not support --view or --mem2reg; capture replay and its correlation view are fixed. Use --real for opt-in analysis views".into());
+    if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some()) {
+        return Err("--use-summaries requires --project and a separate inspection, not canonical indexing".into());
     }
     options.view = match (view, mem2reg) {
         (Some(View::Canonical | View::Guided), true) => {

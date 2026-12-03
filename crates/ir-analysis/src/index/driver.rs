@@ -2,7 +2,7 @@
 mod terminal;
 pub use terminal::CliOutput;
 
-use super::{Index, query::{Direction, WitnessOptions}};
+use super::{Index, query::{Direction, QueryOptions, WitnessOptions}};
 use crate::{
     dossier::HardwareLookup,
     project::{Annotations, FunctionAnnotation, Project},
@@ -19,7 +19,7 @@ use std::{
     time::Instant,
 };
 
-pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n    --callers TARGET | --callees TARGET\n      TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n    Witness filters (only for --who-touches / --global-struct):\n      --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      --all-witnesses            Show every matching witness instead of limiting samples\n      --include-possible         Show possible strided overlaps and anchored unknown addresses\n      --reads-only | --writes-only\n      --offset +0xN              Match exact field starts: from the selector base for direct\n                                bytes, from the loaded pointer for pointee fields";
+pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n    --callers TARGET | --callees TARGET\n      TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      --include-local            Show non-call transfers (only with --callees)\n    Witness filters (only for --who-touches / --global-struct):\n      --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      --all-witnesses            Show every matching witness instead of limiting samples\n      --include-possible         Show possible strided overlaps and anchored unknown addresses\n      --reads-only | --writes-only\n      --offset +0xN              Match exact field starts: from the selector base for direct\n                                bytes, from the loaded pointer for pointee fields";
 
 /// Persist entry names as project assertions even when an ELF name is also present.
 pub fn annotations(project: Option<&Project>) -> Annotations {
@@ -59,6 +59,7 @@ pub struct IndexOptions {
     pub max_functions_explicit: bool,
     private_stack_values: bool,
     queries: Vec<(String, Option<String>)>,
+    include_local: bool,
     witnesses: WitnessOptions,
 }
 
@@ -135,6 +136,11 @@ impl IndexOptions {
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
                     result.queries.push((flag.into(), Some(query)));
                 }
+                "--include-local" => {
+                    if std::mem::replace(&mut result.include_local, true) {
+                        return Err("repeated --include-local".into());
+                    }
+                }
                 "--all-witnesses" | "--include-possible" => {
                     let slot = if flag == "--all-witnesses" {
                         &mut result.witnesses.all
@@ -190,6 +196,9 @@ impl IndexOptions {
         if result.query_index.is_none() && !result.queries.is_empty() {
             return Err("index queries require --query-index FILE".into());
         }
+        if result.include_local && !result.queries.iter().any(|(flag, _)| flag == "--callees") {
+            return Err("--include-local requires --callees".into());
+        }
         if result.witnesses != WitnessOptions::default()
             && !result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"))
         {
@@ -231,8 +240,9 @@ impl IndexOptions {
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
+        let options = QueryOptions { witnesses: self.witnesses, include_local: self.include_local };
         for (flag, value) in &self.queries {
-            index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, self.witnesses)?;
+            index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }
         Ok(true)
     }

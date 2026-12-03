@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet}, io::Write};
+use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use arch_common::Abi;
 use ir_analysis::{
@@ -42,18 +42,22 @@ pub(super) fn preview<T>(
     }
 }
 
-pub(super) fn rows<T>(
+pub(super) fn rows<T, W: Write>(
+    out: &mut W,
     items: impl IntoIterator<Item = T>,
     limit: usize,
     indent: &str,
-    show: impl FnMut(T),
-) {
+    mut show: impl FnMut(&mut W, T) -> io::Result<()>,
+) -> io::Result<()> {
     let mut items = items.into_iter();
-    items.by_ref().take(limit).for_each(show);
+    for item in items.by_ref().take(limit) {
+        show(out, item)?;
+    }
     let omitted = items.count();
     if omitted != 0 {
-        println!("{indent}… ({omitted} more rows)");
+        writeln!(out, "{indent}… ({omitted} more rows)")?;
     }
+    Ok(())
 }
 
 pub(super) fn pc(address: Address) -> String {
@@ -186,11 +190,11 @@ impl Report<'_> {
         preview(sources, WITNESSES, |source| source)
     }
 
-    fn graph(&self) {
-        println!(
+    fn graph(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out,
             "Call graph ({} functions; names and PCs are from this module):",
             self.module.functions.len()
-        );
+        )?;
         for &function in self.module.functions.keys() {
             let mut calls = BTreeMap::<Option<Address>, Vec<BlockId>>::new();
             for (&(_, block), call) in self
@@ -217,11 +221,11 @@ impl Report<'_> {
                 });
                 calls.entry(target).or_default().push(block);
             }
-            println!("  {}", self.function_label(function));
+            writeln!(out, "  {}", self.function_label(function))?;
             if calls.is_empty() {
-                println!("    no call sites");
+                writeln!(out, "    no call sites")?;
             }
-            rows(calls, ROWS, "    ", |(target, blocks)| {
+            rows(out, calls, ROWS, "    ", |out, (target, blocks)| {
                 let label = match target {
                     Some(target) if self.module.functions.contains_key(&target) => {
                         self.function_label(target)
@@ -229,25 +233,25 @@ impl Report<'_> {
                     Some(target) => format!("{} [body unavailable]", self.function_label(target)),
                     None => "unresolved indirect call".into(),
                 };
-                println!(
+                writeln!(out,
                     "    -> {label} ({} sites: {})",
                     blocks.len(),
                     preview(blocks, WITNESSES, |block| self
                         .at(function, Site::Term(block)))
-                );
-            });
+                )
+            })?;
         }
-        println!(
+        writeln!(out,
             "Discovery diagnostics ({}):",
             self.module.diagnostics.len()
-        );
+        )?;
         let mut diagnostics = BTreeMap::<_, Vec<_>>::new();
         for d in self.module.diagnostics {
             let (kind, detail) = diagnostic_kind(&d.kind);
             diagnostics.entry(kind).or_default().push((d, detail));
         }
         for (kind, sites) in diagnostics {
-            println!(
+            writeln!(out,
                 "  {kind} ({}): {}",
                 sites.len(),
                 preview(sites, ITEMS, |(d, detail)| {
@@ -261,11 +265,12 @@ impl Report<'_> {
                         self.function_label(d.function)
                     )
                 })
-            );
+            )?;
         }
+        Ok(())
     }
 
-    fn signature(&self, function: Address) {
+    fn signature(&self, out: &mut impl Write, function: Address) -> io::Result<()> {
         let sig = &self.analysis.signatures[&function];
         let registers = |regs: &BTreeMap<RegId, Node>| {
             preview(regs, ITEMS, |(&r, &node)| {
@@ -277,32 +282,33 @@ impl Report<'_> {
                 format!("#{i}: {}", self.layout.render_node(node))
             })
         };
-        println!(
+        writeln!(out,
             "  Signature evidence: live-in [{}] -> possible result [{}]",
             registers(&sig.inputs),
             registers(&sig.outputs)
-        );
+        )?;
         if !(sig.params.is_empty() && sig.returns.is_empty()) {
-            println!(
+            writeln!(out,
                 "    explicit IR params [{}] -> results [{}]",
                 args(&sig.params),
                 args(&sig.returns)
-            );
+            )?;
         }
+        Ok(())
     }
 
-    fn frame(&self, function: Address) {
+    fn frame(&self, out: &mut impl Write, function: Address) -> io::Result<()> {
         let frame = &self.analysis.frames[&function];
         let locals = self.layout.locals(function);
         let coarse = |slot: &&ir_analysis::frame::Slot| slot.lifetime == SlotLifetime::Escaping;
         let coarse_count = frame.slots.values().filter(coarse).count();
-        println!(
+        writeln!(out,
             "  Stack (entry SP): {} scoped webs, {coarse_count} coarse slots",
             locals.len()
-        );
-        rows(locals, ROWS, "    ", |local| {
+        )?;
+        rows(out, locals, ROWS, "    ", |out, local| {
             let slot = local.slot;
-            println!(
+            writeln!(out,
                 "    SP{} {} web#{}: {}; R{} W{}; live {}",
                 off(slot.offset),
                 slot.width,
@@ -311,24 +317,24 @@ impl Report<'_> {
                 slot.reads.len(),
                 slot.writes.len(),
                 preview(&slot.live_blocks, ITEMS, |b| format!("b{}", b.0))
-            );
-        });
-        rows(frame.slots.values().filter(coarse), ITEMS, "    ", |slot| {
+            )
+        })?;
+        rows(out, frame.slots.values().filter(coarse), ITEMS, "    ", |out, slot| {
             let kind = match slot.kind {
                 SlotKind::Local => "local",
                 SlotKind::Incoming => "incoming",
             };
-            println!(
+            writeln!(out,
                 "    SP{} {} coarse {kind} (escape/overlap/opaque alias possible): R{} W{}",
                 off(slot.offset),
                 slot.width,
                 slot.reads.len(),
                 slot.writes.len()
-            );
-        });
+            )
+        })
     }
 
-    fn ranges(&self, function: Address) {
+    fn ranges(&self, out: &mut impl Write, function: Address) -> io::Result<()> {
         let facts = self
             .analysis
             .values
@@ -360,7 +366,7 @@ impl Report<'_> {
         });
         let total = ranges.len();
         ranges.dedup_by_key(|(_, fact)| *fact);
-        println!(
+        writeln!(out,
             "  Value ranges ({total} nonconstant definitions; {} distinct facts): {}",
             ranges.len(),
             preview(ranges, 3, |(id, fact)| {
@@ -373,13 +379,13 @@ impl Report<'_> {
                     fact.width()
                 )
             })
-        );
+        )?;
         let ivs = self
             .analysis
             .inductions
             .get(&function)
             .map_or(&[][..], Vec::as_slice);
-        println!(
+        writeln!(out,
             "    Inductions ({}; k counts backedges; arithmetic wraps): {}",
             ivs.len(),
             preview(ivs, ITEMS, |iv| {
@@ -392,26 +398,24 @@ impl Report<'_> {
                     iv.step
                 )
             })
-        );
+        )?;
         let regions = self.layout.regions();
         let start = regions.partition_point(|region| region.key.function < function);
         let end = regions.partition_point(|region| region.key.function <= function);
-        println!(
+        writeln!(out,
             "    Strided arrays ({} observed regions; index bounds are not lengths):",
             end - start
-        );
-        rows(&regions[start..end], ITEMS, "      ", |region| {
-            self.region(region)
-        });
+        )?;
+        rows(out, &regions[start..end], ITEMS, "      ", |out, region| self.region(out, region))
     }
 
-    fn region(&self, region: &Region) {
+    fn region(&self, out: &mut impl Write, region: &Region) -> io::Result<()> {
         let key = region.key;
         let base = key.constant_base.map_or_else(
             || format!("n{} ({})", key.base.0, self.layout.render_node(key.base)),
             |base| format!("{base:#x}"),
         );
-        println!(
+        writeln!(out,
             "      {base} {:+}*{} ({} accesses): {}",
             key.stride,
             index_name(key.index_kind, key.index),
@@ -431,10 +435,10 @@ impl Report<'_> {
                     self.at(key.function, a.site)
                 )
             })
-        );
+        )
     }
 
-    fn shape_field(&self, indent: &str, field: &LayoutField) {
+    fn shape_field(&self, out: &mut impl Write, indent: &str, field: &LayoutField) -> io::Result<()> {
         let access = |nodes: &BTreeMap<Node, Witnesses>| {
             if nodes.is_empty() {
                 return None;
@@ -451,9 +455,9 @@ impl Report<'_> {
         };
         let loc = format!("{indent}{} {}", off(field.offset), field.width);
         match (access(&field.reads), access(&field.writes)) {
-            (Some(read), Some(write)) => println!("{loc} R/W: read {read}; write {write}"),
-            (Some(read), None) => println!("{loc} R: {read}"),
-            (None, Some(write)) => println!("{loc} W: {write}"),
+            (Some(read), Some(write)) => writeln!(out, "{loc} R/W: read {read}; write {write}")?,
+            (Some(read), None) => writeln!(out, "{loc} R: {read}")?,
+            (None, Some(write)) => writeln!(out, "{loc} W: {write}")?,
             (None, None) => {}
         }
         let mut claims = BTreeMap::<_, BTreeSet<_>>::new();
@@ -467,7 +471,7 @@ impl Report<'_> {
             }
         }
         if !claims.is_empty() {
-            println!(
+            writeln!(out,
                 "{indent}  payload evidence: {}",
                 preview(claims, 2, |(claim, witnesses)| {
                     let direction = match claim.direction {
@@ -480,16 +484,17 @@ impl Report<'_> {
                         self.witness_labels(witnesses)
                     )
                 })
-            );
+            )?;
         }
+        Ok(())
     }
 
-    fn shapes(&self) {
+    fn shapes(&self, out: &mut impl Write) -> io::Result<()> {
         let shapes = self.layout.shapes();
-        println!(
+        writeln!(out,
             "Consolidated layouts ({} shapes; field witnesses are bounded evidence, not declarations):",
             shapes.len()
-        );
+        )?;
         // Prefer richer shapes over the many one-field views of derived addresses.
         let mut shapes: Vec<_> = shapes.iter().collect();
         shapes.sort_unstable_by_key(|shape| {
@@ -498,7 +503,7 @@ impl Report<'_> {
                 shape.id,
             )
         });
-        rows(shapes, 2 * ROWS, "  ", |shape| {
+        rows(out, shapes, 2 * ROWS, "  ", |out, shape| {
             let regions = preview(&shape.regions, ITEMS, |&i| {
                 let key = self.layout.regions()[i].key;
                 format!(
@@ -508,22 +513,20 @@ impl Report<'_> {
                     self.function_label(key.function)
                 )
             });
-            println!(
+            writeln!(out,
                 "  {}{} ({} field groups; strided: {regions})",
                 shape.id,
                 if shape.recursive { " (recursive)" } else { "" },
                 shape.fields.len()
-            );
-            rows(&shape.fields, ROWS, "    ", |group| match group {
-                FieldGroup::Field(field) => self.shape_field("    ", field),
+            )?;
+            rows(out, &shape.fields, ROWS, "    ", |out, group| match group {
+                FieldGroup::Field(field) => self.shape_field(out, "    ", field),
                 FieldGroup::Overlap { bytes, fields } => {
-                    println!("    Overlap [{}..{})", off(bytes.start), off(bytes.end));
-                    rows(fields, ITEMS, "      ", |field| {
-                        self.shape_field("      ", field)
-                    });
+                    writeln!(out, "    Overlap [{}..{})", off(bytes.start), off(bytes.end))?;
+                    rows(out, fields, ITEMS, "      ", |out, field| self.shape_field(out, "      ", field))
                 }
-            });
-        });
+            })
+        })
     }
 
     fn payload(&self, payload: &Payload) -> String {
@@ -544,16 +547,17 @@ impl Report<'_> {
         format!("{}; {expression}; {}", self.layout.render_node(access.payload), bounds(access.count_bound))
     }
 
-    fn global_access<P>(&self, field: &str, access: &Accesses<P>, payload: impl Fn(&P) -> String) {
+    fn global_access<P>(&self, out: &mut impl Write, field: &str, access: &Accesses<P>, payload: impl Fn(&P) -> String) -> io::Result<()> {
         for (mode, sites) in [("R", &access.reads), ("W", &access.writes)] {
             if !sites.is_empty() {
-                println!(
+                writeln!(out,
                     "    {field} {mode}{}: {}",
                     sites.len(),
                     self.global_sites(sites, &payload)
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     fn global_sites<P>(&self, sites: &Sites<P>, payload: impl Fn(&P) -> String) -> String {
@@ -562,95 +566,104 @@ impl Report<'_> {
         })
     }
 
-    fn immutable_literals(&self) {
+    fn hardware_constants(&self, out: &mut impl Write) -> io::Result<()> {
+        let sites = self.analysis.constant_accesses.iter().filter_map(|(&(function, site), access)| {
+            let address = u32::try_from(access.address).ok().filter(|&address| super::dossier::hardware(address))?;
+            Some((function, site, address, access.field.access, access.field.width.bits().div_ceil(8)))
+        });
+        writeln!(out, "Hardware constants in reported IR (static effective addresses, not inferred from bus samples): {}", sites.clone().count())?;
+        rows(out, sites, ROWS, "  ", |out, (function, site, address, kind, bytes)| {
+            let mode = if kind == AccessKind::Store { "W" } else { "R" };
+            let label = arch_gba::hardware::Label(address, bytes);
+            writeln!(out, "  {mode}{} {label} [{address:#010x}] at {}", bytes * 8, self.at(function, site))
+        })
+    }
+
+    fn immutable_literals(&self, out: &mut impl Write) -> io::Result<()> {
         let literals = &self.analysis.immutable_literals;
-        println!("Immutable literals ({} ordered read sites):", literals.len());
-        rows(literals, ROWS, "  ", |(&(function, site), literal)| {
-            println!(
+        writeln!(out, "Immutable literals ({} ordered read sites):", literals.len())?;
+        rows(out, literals, ROWS, "  ", |out, (&(function, site), literal)| {
+            writeln!(out,
                 "  [{:#x}] {} {:?} (align {}) = {} at {}",
                 literal.address, literal.access.width, literal.access.endian,
                 literal.access.align, literal.value_hex(), self.at(function, site)
-            );
-        });
+            )
+        })
     }
 
-    fn globals(&self, globals: &globals::Globals) {
-        println!(
+    fn globals(&self, out: &mut impl Write, globals: &globals::Globals) -> io::Result<()> {
+        writeln!(out,
             "Global objects ({} observation clusters; half-open byte ranges, not allocations):",
             globals.clusters.len()
-        );
-        rows(
+        )?;
+        rows(out,
             globals.clusters.iter().enumerate(),
             ROWS,
             "  ",
-            |(i, cluster)| {
-                println!(
+            |out, (i, cluster)| {
+                writeln!(out,
                     "  cluster #{i}: direct bytes {}; {} indexed coordinate groups",
                     preview(&cluster.direct_bytes, ITEMS, |r| format!(
                         "[{:#x}..{:#x})",
                         r.start, r.end
                     )),
                     cluster.strided.len()
-                );
-                rows(&cluster.direct, ROWS, "    ", |(&(addr, width), access)| {
-                    self.global_access(&format!("{addr:#x} {width}"), access, |p| {
+                )?;
+                rows(out, &cluster.direct, ROWS, "    ", |out, (&(addr, width), access)| {
+                    self.global_access(out, &format!("{addr:#x} {width}"), access, |p| {
                         let value = self.payload(&p.payload);
                         if let Some(anchor) = p.anchor.filter(|&anchor| anchor != addr) {
                             format!("{value}; base {anchor:#x}")
                         } else {
                             value
                         }
-                    });
-                });
-                rows(&cluster.strided, ITEMS, "    ", |(key, fields)| {
-                    println!("    table origin {:#x} stride {:+} (zero-index coordinates)", key.base, key.stride);
-                    rows(fields, ITEMS, "    ", |(&(offset, width), access)| {
-                        self.global_access(&format!("{} {width}", off(offset)), access, |p| {
+                    })
+                })?;
+                rows(out, &cluster.strided, ITEMS, "    ", |out, (key, fields)| {
+                    writeln!(out, "    table origin {:#x} stride {:+} (zero-index coordinates)", key.base, key.stride)?;
+                    rows(out, fields, ITEMS, "    ", |out, (&(offset, width), access)| {
+                        self.global_access(out, &format!("{} {width}", off(offset)), access, |p| {
                             let value = self.strided_payload(&p.observation);
                             if let Some(r) = &p.byte_envelope {
                                 format!("{value}; address {}; envelope [{:#x}..{:#x})", p.address_width, r.start, r.end)
                             } else {
                                 format!("{value}; address {}", p.address_width)
                             }
-                        });
-                    });
-                });
+                        })
+                    })
+                })
             },
-        );
-        println!(
+        )?;
+        writeln!(out,
             "Global pointer cells ({}; loaded pointees are not assumed equal or immutable):",
             globals.pointer_cells.len()
-        );
-        rows(&globals.pointer_cells, ROWS, "  ", |(cell, fields)| {
-            println!(
+        )?;
+        rows(out, &globals.pointer_cells, ROWS, "  ", |out, (cell, fields)| {
+            writeln!(out,
                 "  [{:#x}] {} R{}: {}",
                 cell.address,
                 cell.width,
                 fields.loads.len(),
                 self.global_sites(&fields.loads, |&node| self.layout.render_node(node))
-            );
-            rows(
+            )?;
+            rows(out,
                 &fields.fields,
                 ROWS,
                 "    ",
-                |(&(offset, width), access)| {
-                    self.global_access(&format!("{} {width}", off(offset)), access, |p| {
-                        self.payload(p)
-                    });
+                |out, (&(offset, width), access)| {
+                    self.global_access(out, &format!("{} {width}", off(offset)), access, |p| self.payload(p))
                 },
-            );
-            rows(&fields.strided, ITEMS, "    ", |(&stride, fields)| {
-                println!("    pointee stride {stride:+}");
-                rows(fields, ITEMS, "    ", |(&(offset, width), access)| {
-                    self.global_access(&format!("{} {width}", off(offset)), access, |p| {
-                        self.strided_payload(p)
-                    });
-                });
-            });
-        });
+            )?;
+            rows(out, &fields.strided, ITEMS, "    ", |out, (&stride, fields)| {
+                writeln!(out, "    pointee stride {stride:+}")?;
+                rows(out, fields, ITEMS, "    ", |out, (&(offset, width), access)| {
+                    self.global_access(out, &format!("{} {width}", off(offset)), access, |p| self.strided_payload(p))
+                })
+            })
+        })
     }
 
-    fn slices(&self, function: Address, body: &Function, abi: &Abi<'_>) {
+    fn slices(&self, out: &mut impl Write, function: Address, body: &Function, abi: &Abi<'_>) -> io::Result<()> {
         let validator = matches!(self.name(function), "GetSaveValidStatus" | "validator");
         let computed: BTreeSet<_> = if validator {
             body.blocks
@@ -700,24 +713,20 @@ impl Report<'_> {
             } else {
                 "explicit return, ABI-result WriteReg, or memory/device write"
             };
-            println!("  Backward slice: no {sought} seed in this analyzed IR");
-            return;
+            return writeln!(out, "  Backward slice: no {sought} seed in this analyzed IR");
         }
         let graph = match SliceGraph::new(body) {
             Ok(graph) => graph,
-            Err(err) => {
-                println!("  Backward slice unavailable (generic bus): {err}");
-                return;
-            }
+            Err(err) => return writeln!(out, "  Backward slice unavailable (generic bus): {err}"),
         };
         // A representative late result/store is often more informative than setup.
         candidates
             .sort_unstable_by_key(|(priority, site, _)| (*priority, std::cmp::Reverse(*site)));
         let total: usize = body.blocks.iter().map(|block| block.insts.len() + 1).sum();
-        println!(
+        writeln!(out,
             "  Backward slice (generic bus, may-dependence on seed success; {} candidate sites):",
             candidates.len()
-        );
+        )?;
         // A conditional comparison, not a claim that arbitrary cartridge I/O is byte RAM.
         let private = validator.then(|| {
             SliceGraph::with_policy(
@@ -727,11 +736,11 @@ impl Report<'_> {
                 },
             )
         });
-        rows(
+        rows(out,
             candidates,
             if validator { ITEMS } else { 1 },
             "    ",
-            |(_, site, output)| {
+            |out, (_, site, output)| {
                 let where_ = self.at(function, site);
                 match graph.backward(Seed::Site(site)) {
                     Ok(slice) => {
@@ -752,13 +761,13 @@ impl Report<'_> {
                             ITEMS,
                             str::to_owned,
                         );
-                        println!(
+                        writeln!(out,
                             "    {output} at {where_}: {}/{total} IR ops ({insts} instructions + {terms} terminators), {}/{} blocks",
                             slice.sites.len(),
                             slice.blocks.len(),
                             body.blocks.len()
-                        );
-                        println!(
+                        )?;
+                        writeln!(out,
                             "      entry regs [{}], explicit params [{}], other entry state [{}]; memory reads {}, input reads {}, opaque sites {}",
                             preview(slice.input_regs, ITEMS, |r| reg(self.target, r)),
                             preview(slice.params, ITEMS, |id| format!("%{}", id.0)),
@@ -766,37 +775,38 @@ impl Report<'_> {
                             slice.memory_reads.len(),
                             slice.input_reads.len(),
                             slice.opaque_sites.len()
-                        );
+                        )?;
                         if let Some(graph) = &private {
                             match graph
                                 .as_ref()
                                 .map_err(Clone::clone)
                                 .and_then(|graph| graph.backward(Seed::Site(site)))
                             {
-                                Ok(other) => println!(
+                                Ok(other) => writeln!(out,
                                     "      if ordinary memory is plain RAM and the ABI protects private slots: {}/{total} IR ops",
                                     other.sites.len()
                                 ),
-                                Err(e) => println!("      plain RAM comparison unavailable: {e}"),
-                            }
+                                Err(e) => writeln!(out, "      plain RAM comparison unavailable: {e}"),
+                            }?;
                         }
+                        Ok(())
                     }
-                    Err(err) => println!("    {output} at {where_}: unavailable: {err}"),
+                    Err(err) => writeln!(out, "    {output} at {where_}: unavailable: {err}"),
                 }
             },
-        );
+        )
     }
 }
 
-fn memory_effects(target: Target, direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
+fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) -> io::Result<()> {
     use ir_analysis::stride::AddressArithmetic;
     use std::fmt::Write as _;
 
-    println!(
+    writeln!(out,
         "    Memory {direction}: {} known regions; unknown additional regions: {}",
         regions.len(),
         if unknown { "yes" } else { "no" }
-    );
+    )?;
     let kind = |base| match base {
         RegionBase::Global(_) => "absolute/global",
         RegionBase::Stack => "stack-relative",
@@ -808,7 +818,7 @@ fn memory_effects(target: Target, direction: &str, regions: &BTreeSet<MemoryRegi
         grouped.entry(kind(r.base)).or_default().push(r);
     }
     for (kind, regions) in grouped {
-        println!(
+        writeln!(out,
             "      {kind} ({}): {}",
             regions.len(),
             preview(regions, ITEMS, |r| {
@@ -835,25 +845,26 @@ fn memory_effects(target: Target, direction: &str, regions: &BTreeSet<MemoryRegi
                 }
                 expression
             })
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn show_effects(target: Target, e: &Effects) {
+fn show_effects(out: &mut impl Write, target: Target, e: &Effects) -> io::Result<()> {
     let reg = |id| reg(target, id);
-    println!(
+    writeln!(out,
         "  May-effects (including resolved callees): entry register reads [{}]; register writes [{}]",
         preview(e.register_inputs.iter().copied(), ITEMS, reg),
         preview(e.register_outputs.iter().copied(), ITEMS, reg)
-    );
+    )?;
     if !e.preserved_registers.is_empty() {
-        println!("    Preserved entry registers (ABI): [{}]",
-            preview(e.preserved_registers.iter().copied(), ITEMS, reg));
+        writeln!(out, "    Preserved entry registers (ABI): [{}]",
+            preview(e.preserved_registers.iter().copied(), ITEMS, reg))?;
     }
-    memory_effects(target, "reads", &e.memory_reads, e.unknown_memory_read);
-    memory_effects(target, "writes", &e.memory_writes, e.unknown_memory_write);
+    memory_effects(out, target, "reads", &e.memory_reads, e.unknown_memory_read)?;
+    memory_effects(out, target, "writes", &e.memory_writes, e.unknown_memory_write)?;
     if !e.immutable_reads.is_empty() {
-        println!("    Immutable reads: {} originating L1 sites", e.immutable_reads.len());
+        writeln!(out, "    Immutable reads: {} originating L1 sites", e.immutable_reads.len())?;
     }
     let flags = [
         (e.device_read, "device R"),
@@ -864,7 +875,7 @@ fn show_effects(target: Target, e: &Effects) {
         (e.unresolved_indirect, "unresolved indirect jump"),
         (e.unknown_call, "unknown callee effects"),
     ];
-    println!(
+    writeln!(out,
         "    Other effects: {}; direct/transitive callee targets: {}/{}",
         preview(
             flags
@@ -875,7 +886,7 @@ fn show_effects(target: Target, e: &Effects) {
         ),
         e.direct_callees.len(),
         e.transitive_callees.len()
-    );
+    )
 }
 
 pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target) -> Result<(), String> {
@@ -912,6 +923,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
     }
     let empty_names = BTreeMap::new();
     show_module(
+        out,
         input.module,
         input.abi,
         Module {
@@ -926,7 +938,8 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
     )
 }
 
-pub(super) fn show_module(
+fn show_module(
+    out: &mut impl Write,
     label: &str,
     abi: &Abi<'_>,
     module: Module<'_>,
@@ -941,33 +954,36 @@ pub(super) fn show_module(
         layout: Layout::build(analysis)?,
     };
     let effects = effects::summarize(report.module.functions, analysis, abi)?;
-    println!("\n=== {label} — L2 module inspection ===");
-    report.graph();
+    let io_err = |error: io::Error| error.to_string();
+    writeln!(out, "\n=== {label} — L2 module inspection ===").map_err(io_err)?;
+    report.graph(out).map_err(io_err)?;
     for (&function, body) in report.module.functions {
-        println!(
+        writeln!(out,
             "\n{} ({} IR blocks)",
             report.function_label(function),
             body.blocks.len()
-        );
+        ).map_err(io_err)?;
         if compare_saturation {
-            println!("  {}", ir_analysis::value::compare_saturation(body)?);
+            writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), target.rule_packs())?;
-            println!("  ISA + compiler-idiom packs, definition facts only: {} ops",
-                packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>());
+            writeln!(out, "  ISA + compiler-idiom packs, definition facts only: {} ops",
+                packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>()).map_err(io_err)?;
         }
-        show_effects(target, &effects[&function]);
-        report.signature(function);
-        report.frame(function);
-        report.ranges(function);
-        report.slices(function, body, abi);
+        show_effects(out, target, &effects[&function]).map_err(io_err)?;
+        report.signature(out, function).map_err(io_err)?;
+        report.frame(out, function).map_err(io_err)?;
+        report.ranges(out, function).map_err(io_err)?;
+        report.slices(out, function, body, abi).map_err(io_err)?;
     }
-    println!();
-    report.immutable_literals();
-    report.globals(&globals::aggregate(
+    writeln!(out).map_err(io_err)?;
+    if matches!(target, Target::Gba) {
+        report.hardware_constants(out).map_err(io_err)?;
+    }
+    report.immutable_literals(out).map_err(io_err)?;
+    report.globals(out, &globals::aggregate(
         analysis,
         report.module.functions,
         &effects,
-    ));
-    report.shapes();
-    Ok(())
+    )).map_err(io_err)?;
+    report.shapes(out).map_err(io_err)
 }

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufReader, Write},
+    io::{self, BufReader, Write},
     path::{Path, PathBuf},
 };
 
@@ -13,17 +13,16 @@ use arch_gba::{
     trace::{Boundary, Bus, Step, Trace},
 };
 use emerald_save::trace_replay::{Stats, verify};
-use emerald_save::cartridge::{Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
+use emerald_save::cartridge::{ExecutableRom, Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
 use ir_analysis::{
-    AccessKind, Analysis, analyze_with_readonly,
+    AccessKind,
     discover::{
         DiagnosticKind, Discovery, EdgeEvidence, ObservedTargetKind, ObservedTargets,
         discover_with_observed,
     },
-    dossier::{Image, Input, IrView, Supplements},
+    dossier::Image,
     frame::FrameContract,
     slice::{Seed, Slice, SliceGraph},
-    value::optimize_with_fact_sources,
 };
 use ir_core::{
     ast::{BlockId, Function, Inst, Op, Operand, Term, ValueId},
@@ -33,10 +32,10 @@ use ir_sat::resolve::PathSatResolver;
 
 use super::{
     dossier::hardware,
-    emit, Inspection,
-    options::{Format, Options},
+    Inspection, inspect_static, load_index, report_discovery,
+    options::{Format, Options, View},
     target::{Target, hex_digest},
-    real::Program,
+    real::{self, Program},
     report::{Module, ir_site, operand, pc, preview, reg, rows},
 };
 
@@ -209,20 +208,20 @@ fn observations(
     report
 }
 
-fn show_observation_hints(report: &Observations, program: &Program<'_>) {
+fn show_observation_hints(out: &mut impl Write, report: &Observations, program: &Program<'_>) -> io::Result<()> {
     let not_used = report.unused.values().map(Vec::len).sum::<usize>();
-    println!("Thunk hints: {} distinct transfers; {not_used} observations not used as hints", report.transfers.len());
-    rows(&report.unused, ROWS, "  ", |(&(source, target, reason), hits)| {
+    writeln!(out, "Thunk hints: {} distinct transfers; {not_used} observations not used as hints", report.transfers.len())?;
+    rows(out, &report.unused, ROWS, "  ", |out, (&(source, target, reason), hits)| {
         let destination = match program.entry_containing(target) {
             Some(entry) if entry == target => named(&program.names, target),
             Some(entry) => format!("{} inside {}", pc(target), named(&program.names, entry)),
             None => format!("{} (outside mapped executable ROM)", pc(target)),
         };
-        println!(
+        writeln!(out,
             "  observation only: {} -> {destination}; {reason}; {}",
             named(&program.names, source), preview(hits, WITNESSES, |hit| hit.label()),
-        );
-    });
+        )
+    })
 }
 
 fn named(names: &BTreeMap<Address, String>, address: Address) -> String {
@@ -232,7 +231,7 @@ fn named(names: &BTreeMap<Address, String>, address: Address) -> String {
     }
 }
 
-fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, observations: &Observations) {
+fn report_edges(out: &mut impl Write, discovery: &Discovery, names: &BTreeMap<Address, String>, observations: &Observations) -> io::Result<()> {
     let transfers = &observations.transfers;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut admitted = BTreeSet::new();
@@ -254,10 +253,10 @@ fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, observ
         }
         groups.entry(label).or_default().push(edge);
     }
-    println!("Machine-edge evidence (dynamic observations are not exhaustive):");
+    writeln!(out, "Machine-edge evidence from capture correlation (dynamic observations are not exhaustive):")?;
     for (label, edges) in groups {
-        println!("  {label}: {}", edges.len());
-        rows(edges, ROWS, "    ", |edge| {
+        writeln!(out, "  {label}: {}", edges.len())?;
+        rows(out, edges, ROWS, "    ", |out, edge| {
             let witness = transfers.get(&(edge.source, edge.target))
                 .filter(|_| edge.evidence.is_observed())
                 .map_or_else(|| {
@@ -267,27 +266,27 @@ fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, observ
                     }).flat_map(|(_, hits)| hits);
                     format!("; {}", preview(hits, WITNESSES, |hit| hit.label()))
                 }, |hits| format!("; {}", preview(hits, WITNESSES, |hit| hit.label(names))));
-            println!(
+            writeln!(out,
                 "    {} in {} -> {}; original window {} {}{witness}",
                 named(names, edge.source), named(names, edge.function), named(names, edge.target),
                 pc(edge.window), ir_site(edge.site),
-            );
-        });
+            )
+        })?;
     }
     let omitted: Vec<_> = transfers.iter().filter(|(edge, _)| !admitted.contains(edge)).collect();
-    println!("  {} hinted transfers not admitted during discovery", omitted.len());
-    rows(omitted, ROWS, "    ", |(&(source, target), hits)| {
-        println!("    {} -> {}: {}", pc(source), pc(target), preview(hits, WITNESSES, |hit| hit.label(names)));
-    });
+    writeln!(out, "  {} hinted transfers not admitted during discovery", omitted.len())?;
+    rows(out, omitted, ROWS, "    ", |out, (&(source, target), hits)| {
+        writeln!(out, "    {} -> {}: {}", pc(source), pc(target), preview(hits, WITNESSES, |hit| hit.label(names)))
+    })?;
     let mut residuals: Vec<_> = discovery.diagnostics.iter()
         .filter(|d| d.kind == DiagnosticKind::ResidualIndirect).collect();
     let dynamic_sources: BTreeSet<_> = admitted.into_iter().map(|(source, _)| source).collect();
     residuals.sort_by_key(|d| !dynamic_sources.contains(&d.source));
-    println!("  {} residual indirect transfer diagnostics", residuals.len());
-    rows(residuals, ROWS, "    ", |d| {
+    writeln!(out, "  {} residual indirect transfer diagnostics", residuals.len())?;
+    rows(out, residuals, ROWS, "    ", |out, d| {
         let note = if dynamic_sources.contains(&d.source) { " despite sampled targets" } else { "" };
-        println!("    {} in {}: still indirect{note}", named(names, d.source), named(names, d.function));
-    });
+        writeln!(out, "    {} in {}: still indirect{note}", named(names, d.source), named(names, d.function))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -372,17 +371,6 @@ fn correlate(index: &MemorySites, step: &Step, bus: &Bus) -> Result<LocatedSite,
     }
 }
 
-fn show_constants(module: &Module<'_>, analysis: &Analysis) {
-    let sites = analysis.constant_accesses.iter().filter_map(|(&(function, site), access)| {
-        let address = u32::try_from(access.address).ok().filter(|&value| hardware(value))?;
-        Some((LocatedSite { function, site }, address, access.field.access, access.field.width.bits().div_ceil(8)))
-    });
-    println!("\nHardware constants in final L1 (static effective addresses, not inferred from bus samples): {}", sites.clone().count());
-    rows(sites, ROWS, "  ", |(site, addr, kind, bytes)| {
-        println!("  {}{} {} [{addr:#010x}] at {}", rw(kind), bytes * 8, Label(addr, bytes), site.label(module));
-    });
-}
-
 fn slice_sites(module: &Module<'_>, function: Address, sites: impl IntoIterator<Item = Site>) -> String {
     preview(sites, WITNESSES, |site| LocatedSite { function, site }.label(module))
 }
@@ -427,29 +415,28 @@ fn hardware_slice<'a>(body: &'a Function, site: Site, graph: &SliceGraph) -> Res
     }
 }
 
-fn show_slice(module: &Module<'_>, location: LocatedSite, graph: &SliceGraph, bus: &Bus) -> Result<(), String> {
-    let LocatedSite { function, site } = location;
+fn show_slice(module: &Module<'_>, out: &mut impl Write, location: LocatedSite, result: HardwareSlice<'_>, bus: &Bus) -> io::Result<()> {
+    let function = location.function;
     let body = &module.functions[&function];
     let label = Label(bus.address, u16::from(bus.bytes));
-    let HardwareSlice { primary: slice, operands, .. } = hardware_slice(body, site, graph)?;
+    let HardwareSlice { primary: slice, operands, .. } = result;
     if let Some(operands) = operands {
-        println!("  {label} backward from store at {}: {} may-dependence sites", location.label(module), slice.sites.len());
+        writeln!(out, "  {label} backward from store at {}: {} may-dependence sites", location.label(module), slice.sites.len())?;
         for (kind, arg, data) in operands {
-            println!("    {kind} operand {}, entry registers [{}]; memory reads: {}", operand(arg),
+            writeln!(out, "    {kind} operand {}, entry registers [{}]; memory reads: {}", operand(arg),
                 preview(data.input_regs.iter().copied(), WITNESSES, |id| reg(Target::Gba, id)),
-                slice_sites(module, function, data.memory_reads));
+                slice_sites(module, function, data.memory_reads))?;
         }
-        println!("    branch decisions in store slice: {}", slice_sites(module, function, branch_sites(body, &slice)));
-        println!("    generic entry memory={}, host state={}; neither the trace nor a label implies plain RAM", slice.entry_memory, slice.entry_host_state);
+        writeln!(out, "    branch decisions in store slice: {}", slice_sites(module, function, branch_sites(body, &slice)))?;
+        writeln!(out, "    generic entry memory={}, host state={}; neither the trace nor a label implies plain RAM", slice.entry_memory, slice.entry_host_state)
     } else {
         let writes = slice.sites.iter().copied().filter(|&s| {
             instruction(body, s).is_some_and(|inst| matches!(inst.op, Op::WriteMem(_)))
         });
-        println!("  {label} forward from read result at {}: {} may-dependence sites", location.label(module), slice.sites.len());
-        println!("    branch conditions reached: {}", slice_sites(module, function, branch_sites(body, &slice)));
-        println!("    downstream memory writes (may include control/host dependencies): {}", slice_sites(module, function, writes));
+        writeln!(out, "  {label} forward from read result at {}: {} may-dependence sites", location.label(module), slice.sites.len())?;
+        writeln!(out, "    branch conditions reached: {}", slice_sites(module, function, branch_sites(body, &slice)))?;
+        writeln!(out, "    downstream memory writes (may include control/host dependencies): {}", slice_sites(module, function, writes))
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -533,67 +520,76 @@ impl MemoryReport {
     }
 }
 
-fn report_memory(memory: MemoryReport, module: &Module<'_>) {
-    println!("\nObserved CPU hardware bus events (physical addresses, not static facts):");
+fn report_memory(out: &mut impl Write, memory: MemoryReport, module: &Module<'_>) -> io::Result<()> {
+    writeln!(out, "\nObserved CPU hardware bus events (physical addresses, not static facts; sites refer to capture-correlated canonical L1):")?;
     for event in &memory.cpu_rows {
         let CpuEvent { hit, address, bus, location, .. } = *event;
         let bytes = u16::from(bus.bytes);
         let evidence = location.map_or_else(|reason| format!("uncertain: {reason}"), |site| site.label(module));
-        println!("  {} {} {}{} {} [{:#010x}] = {:#x}; {evidence}", hit.label(), pc(address),
-            rw(bus_kind(&bus)), bytes * 8, Label(bus.address, bytes), bus.address, bus.value);
+        writeln!(out, "  {} {} {}{} {} [{:#010x}] = {:#x}; {evidence}", hit.label(), pc(address),
+            rw(bus_kind(&bus)), bytes * 8, Label(bus.address, bytes), bus.address, bus.value)?;
     }
-    println!("  {} events; {} correlated, {} without a site, {} display rows omitted",
-        memory.cpu_total, memory.correlated, memory.cpu_total - memory.correlated, memory.cpu_total - memory.cpu_rows.len());
+    writeln!(out, "  {} events; {} correlated, {} without a site, {} display rows omitted",
+        memory.cpu_total, memory.correlated, memory.cpu_total - memory.correlated, memory.cpu_total - memory.cpu_rows.len())?;
     for (reason, count) in memory.correlation_reasons {
-        println!("    {count}: {reason}");
+        writeln!(out, "    {count}: {reason}")?;
     }
-    println!("External boundaries (no CPU memory site): DMA transactions {}, IRQ enter/return {}/{}",
-        memory.dma.values().map(|entry| entry.0).sum::<usize>(), memory.irq_enter, memory.irq_return);
+    writeln!(out, "External boundaries (no CPU memory site): DMA transactions {}, IRQ enter/return {}/{}",
+        memory.dma.values().map(|entry| entry.0).sum::<usize>(), memory.irq_enter, memory.irq_return)?;
     for ((channel, _, _), (count, event)) in memory.dma {
         let DmaEvent { capture, after, bus, .. } = event;
         let point = after.map_or_else(|| format!("T{} initial boundary", capture + 1), |(hit, at)| format!("{} boundary after {}", hit.label(), pc(at)));
         let bytes = u16::from(bus.bytes);
-        println!("  DMA{channel} {}{} x{count}: first {} [{:#010x}] at {point} (external device transaction)",
-            rw(bus_kind(&bus)), bytes * 8, Label(bus.address, bytes), bus.address);
+        writeln!(out, "  DMA{channel} {}{} x{count}: first {} [{:#010x}] at {point} (external device transaction)",
+            rw(bus_kind(&bus)), bytes * 8, Label(bus.address, bytes), bus.address)?;
     }
-    println!("\nSlices seeded by correlated hardware observations (generic bus; may-dependence on seed success):");
+    writeln!(out, "\nSlices seeded by correlated hardware observations (generic bus; may-dependence on seed success):")?;
     let mut graphs = BTreeMap::new();
-    rows(memory.slices, ROWS, "  ", |((_, location, _, _), event)| {
+    rows(out, memory.slices, ROWS, "  ", |out, ((_, location, _, _), event)| {
         let CpuEvent { bus, hit, .. } = event;
-        let graph = graphs.entry(location.function).or_insert_with(|| SliceGraph::new(&module.functions[&location.function]));
-        println!("  {} {} [{:#010x}] = {:#x}", hit.label(), Label(bus.address, u16::from(bus.bytes)), bus.address, bus.value);
-        match graph {
-            Ok(graph) => {
-                if let Err(e) = show_slice(module, location, graph, &bus) {
-                    println!("    slice unavailable: {e}");
-                }
-            }
-            Err(e) => println!("    slice unavailable: {e}"),
+        let body = &module.functions[&location.function];
+        let graph = graphs.entry(location.function).or_insert_with(|| SliceGraph::new(body));
+        writeln!(out, "  {} {} [{:#010x}] = {:#x}", hit.label(), Label(bus.address, u16::from(bus.bytes)), bus.address, bus.value)?;
+        match graph.as_ref().map_err(Clone::clone).and_then(|graph| hardware_slice(body, location.site, graph)) {
+            Ok(slice) => show_slice(module, out, location, slice, &bus),
+            Err(error) => writeln!(out, "    slice unavailable: {error}"),
         }
-    });
+    })
 }
 
 pub(super) fn run(
-    dir: &Path, paths: impl IntoIterator<Item = PathBuf>, options: &Options, out: &mut impl Write,
+    dir: &Path, paths: impl IntoIterator<Item = PathBuf>, options: &mut Options, out: &mut impl Write,
 ) -> Result<(), String> {
     let Images { elf: elf_bytes, rom } = read_images(dir)?
         .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&elf_bytes)?;
-    let readonly = verified_rom(&elf, &rom)?;
-    let digest = image_sha1(&rom);
-    let mut captures = paths.into_iter().map(|path| Capture::load(path, &rom, digest, &readonly))
-        .collect::<Result<Vec<_>, _>>()?;
-    let digest = hex_digest(digest);
-    if options.format != Format::Dossier {
-        writeln!(out, "=== Emerald hardware inspection — validated ROM SHA-1 {digest} ===")
-            .map_err(|error| error.to_string())?;
-        for (i, data) in captures.iter().enumerate() {
-            writeln!(out, "T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified {}",
-                i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
-                data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay)
-                .map_err(|error| error.to_string())?;
+    let cartridge = options.use_summaries.then(|| ExecutableRom::new(&elf, &rom)).transpose()?;
+    let validated;
+    let readonly = if let Some(cartridge) = &cartridge { cartridge.readonly() } else {
+        validated = verified_rom(&elf, &rom)?;
+        &validated
+    };
+    let digest_bytes = image_sha1(&rom);
+    let digest = hex_digest(digest_bytes);
+    let callee_index = load_index(options, Target::Gba, Some(&digest))?;
+    let frame = if matches!(options.view, View::Clean { private_stack: true }) {
+        FrameContract::AbiPrivateLocals
+    } else {
+        FrameContract::StrictFlatMemory
+    };
+    if let Some(project) = &options.project {
+        let (isa, abi) = Target::Gba.identity();
+        project.check_image(&digest, isa, abi)?;
+        let project_frame = super::index::project_contract(project, frame)?;
+        if matches!(options.view, View::Clean { private_stack: true }) && project_frame != FrameContract::AbiPrivateLocals {
+            return Err("private-stack mem2reg requires AbiPrivateLocals; project requires strict flat memory".into());
+        }
+        if let Some(cartridge) = &cartridge {
+            options.bound = Some(real::bind_summaries(project, &rom, cartridge)?);
         }
     }
+    let mut captures = paths.into_iter().map(|path| Capture::load(path, &rom, digest_bytes, readonly))
+        .collect::<Result<Vec<_>, _>>()?;
     let addresses: BTreeSet<_> = captures.iter().flat_map(|data| &data.trace.steps)
         .flat_map(|step| std::iter::once(step.address).chain(step.indirect)).collect();
     let program = Program::for_hardware(&elf, &rom, &addresses)?;
@@ -603,88 +599,76 @@ pub(super) fn run(
     let roots: Vec<_> = captures.iter().filter_map(|data| data.root).collect::<BTreeSet<_>>()
         .into_iter().collect();
     let observations = observations(&captures, &program.names, |addr| program.entry_containing(addr));
-    if options.format == Format::Text {
-        let no_root = captures.iter().filter(|data| data.root.is_none()).count();
-        println!("{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len());
-        show_observation_hints(&observations, &program);
+    let io_err = |error: io::Error| error.to_string();
+    if options.format != Format::Dossier {
+        writeln!(out, "=== Emerald hardware inspection — validated ROM SHA-1 {digest} ===").map_err(io_err)?;
+        for (i, data) in captures.iter().enumerate() {
+            writeln!(out, "T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified recorded execution only: {}",
+                i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
+                data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay).map_err(io_err)?;
+        }
+        writeln!(out, "Replay does not validate aligned loads, promoted stack accesses or summary substitutions.").map_err(io_err)?;
+        if options.format == Format::Text {
+            let no_root = captures.iter().filter(|data| data.root.is_none()).count();
+            writeln!(out, "{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len()).map_err(io_err)?;
+            show_observation_hints(out, &observations, &program).map_err(io_err)?;
+        }
     }
     let discovered = discover_with_observed(
-        &roots, &AAPCS, &readonly, options.limits,
+        &roots, &AAPCS, readonly, options.limits,
         |address| program.decode(address, &Gba), Some(&mut PathSatResolver::default()), &observations.targets,
     )?;
-    if options.format == Format::Text {
-        report_edges(&discovered, &program.names, &observations);
-    }
-    // Preserve the canonical artifact for dossier edge sites and saturation
-    // counts. The final L1 copy gets its own surviving-site map.
-    let mut functions = discovered.functions.clone();
-    let mut provenance = BTreeMap::new();
-    for (&address, body) in &mut functions {
-        provenance.insert(address, optimize_with_fact_sources(body, &discovered.provenance[&address])
-            .map_err(|err| format!("optimize {}: {err}", named(&program.names, address)))?);
-    }
-    let frame = if options.format == Format::Text { FrameContract::default() } else { FrameContract::StrictFlatMemory };
-    let module = Module { names: &program.names, functions: &functions, provenance: &provenance, diagnostics: &discovered.diagnostics };
+    // Recorded evidence always refers to this exact, unprojected discovery
+    // with its own PC provenance, regardless of report options or frame assumptions.
+    let module = Module { names: &program.names, functions: &discovered.functions, provenance: &discovered.provenance, diagnostics: &discovered.diagnostics };
     let memory = MemoryReport::collect(&captures, &module, |address| program.entry_containing(address).is_some());
     let mappings = program.mappings();
     let image = Image {
         origin: "pokeemerald.gba matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
         digest: Some(&digest),
         mappings: &mappings,
-        readonly: &readonly,
+        readonly,
     };
-    let analysis = analyze_with_readonly(&functions, &AAPCS, 100_000, &provenance, frame, &readonly)?;
-    if options.format == Format::Text {
-        show_constants(&module, &analysis);
+    let exact = Inspection {
+        label: "Emerald hardware — exact-load report (trace target hints are non-exhaustive)",
+        target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
+        image, frame, index: callee_index.as_ref(),
+    };
+    if options.project.is_some() {
+        // The project restricts an independent report, not what the capture
+        // recorded. Don't mix trace target hints with project evidence.
+        inspect_static(out, options, Inspection {
+            label: "Emerald hardware — independent project exact-load report",
+            image: Image { origin: "matched cartridge bytes; project-restricted view of sampled ELF function extents without trace target hints", ..image },
+            ..exact
+        }, |address| program.decode(address, &Gba), true, false)?;
+    } else {
+        report_discovery(out, options, exact, &discovered, |address| program.decode(address, &Gba), false)?;
     }
-    let exact_options = Options {
-        format: options.format,
-        limits: options.limits,
-        emit_ir: options.emit_ir,
-        ..Default::default()
-    };
-    emit(out, if options.assume_aligned_loads { &exact_options } else { options }, Target::Gba, &roots, Input {
-        module: "Emerald hardware",
-        isa: Target::Gba.identity().0,
-        abi_name: Target::Gba.identity().1,
-        abi: &AAPCS,
-        image,
-        discovery: &discovered,
-        view: IrView::FactGuided,
-        functions: &functions,
-        provenance: &provenance,
-        analysis: &analysis,
-        memory: ir_passes::MemoryContract::Normal,
-        frame,
-        limits: options.limits,
-        supplements: Supplements { names: Some(&program.names), ..Default::default() },
-    })?;
     match options.format {
         Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
-            .map_err(|error| error.to_string()),
-        Format::Brief => writeln!(out, "Recorded hardware evidence (unmodified GBA lift): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
+            .map_err(io_err),
+        Format::Brief => writeln!(out, "Recorded hardware evidence (capture-correlated canonical GBA L1): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
                 memory.cpu_total, memory.correlated, memory.dma.values().map(|entry| entry.0).sum::<usize>(),
                 memory.irq_enter, memory.irq_return)
-            .map_err(|error| error.to_string()),
+            .map_err(io_err),
         Format::Text => {
-            report_memory(memory, &module);
-            Ok(())
+            report_edges(out, &discovered, &program.names, &observations).map_err(io_err)?;
+            report_memory(out, memory, &module).map_err(io_err)
         }
     }?;
     if options.assume_aligned_loads {
         // The capture does not prove the alignment precondition. Do not feed
         // replay observations into the independent static aligned-load query.
         let lifter = assume_aligned_loads();
-        super::inspect(out, options, Inspection {
+        inspect_static(out, options, Inspection {
             label: "Emerald hardware — independent aligned-load query",
-            target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
             image: Image {
-                origin: "pokeemerald.gba matched to capture; static aligned-load query over sampled ELF function extents without trace target hints; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+                origin: "matched cartridge bytes; static aligned-load query over sampled ELF function extents without trace target hints; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
                 ..image
             },
-            frame,
-            index: None,
-        }, |address| program.decode(address, &lifter), true)?;
+            ..exact
+        }, |address| program.decode(address, &lifter), true, true)?;
     }
     Ok(())
 }
@@ -694,15 +678,16 @@ mod tests {
     use super::*;
     use arch_common::{Lifter, Window};
     use ir_analysis::discover::{Limits, discover};
+    use ir_analysis::{analyze_with_readonly, dossier::{Input, IrView, Supplements}};
 
     #[test]
-    fn correlates_only_unique_memory_sites_after_fact_optimization() -> Result<(), String> {
+    fn correlates_only_unique_canonical_memory_sites() -> Result<(), String> {
         // ldrh r1, [r0]; strh r1, [r0]; bx lr
         let code = [0x01, 0x88, 0x01, 0x80, 0x70, 0x47];
         let entry = Address { context: THUMB, pc: ROM };
         assert!(check_opcode(&code, entry, 0x8801)?);
         assert!(check_opcode(&code, entry, 0x8001).is_err());
-        let mut discovered = discover(&[entry], &AAPCS, &[], Limits::default(), |address| {
+        let discovered = discover(&[entry], &AAPCS, &[], Limits::default(), |address| {
             let Some(offset) = address.pc.checked_sub(entry.pc) else { return Ok(None); };
             let offset = offset as usize;
             if address.context != THUMB || offset >= code.len() || !offset.is_multiple_of(2) {
@@ -710,11 +695,8 @@ mod tests {
             }
             Gba.lift(Window { address, bytes: &code[offset..] }).map(Some)
         }, None)?;
-        let body = discovered.functions.get_mut(&entry).ok_or("missing fixture function")?;
-        let before = discovered.provenance.get(&entry).ok_or("missing fixture provenance")?;
-        let after = optimize_with_fact_sources(body, before)?;
         let module = Module { names: &BTreeMap::new(), functions: &discovered.functions,
-            provenance: &BTreeMap::from([(entry, after)]), diagnostics: &[] };
+            provenance: &discovered.provenance, diagnostics: &[] };
         let mut index = memory_index(&module);
         let bus = Bus { write: true, bytes: 2, address: 0x0400_0016, value: 0 };
         let mut step = Step { address: Address { pc: ROM + 2, ..entry }, opcode: 0x8001,
@@ -722,7 +704,7 @@ mod tests {
             indirect: None, after: Vec::new() };
         let location = correlate(&index, &step, &bus)?;
         assert_eq!(location.function, entry);
-        let body = module.functions.get(&entry).ok_or("missing optimized fixture function")?;
+        let body = module.functions.get(&entry).ok_or("missing fixture function")?;
         assert_eq!(instruction(body, location.site).and_then(memory_kind), Some((AccessKind::Store, 2)));
         assert!(correlate(&index, &step, &Bus { bytes: 4, ..bus }).is_err());
         assert!(correlate(&index, &step, &Bus { write: false, ..bus }).is_err());
@@ -801,16 +783,12 @@ mod tests {
             }
             Gba.lift(Window { address, bytes: &code[(address.pc - ROM) as usize..] }).map(Some)
         }, None, &observations.targets)?;
-        let mut functions = discovery.functions.clone();
-        let mut provenance = BTreeMap::new();
-        for (&function, body) in &mut functions {
-            provenance.insert(function, optimize_with_fact_sources(body, &discovery.provenance[&function])?);
-        }
+        let Discovery { ref functions, ref provenance, .. } = discovery;
         let frame = FrameContract::StrictFlatMemory;
-        let analysis = analyze_with_readonly(&functions, &AAPCS, 100_000, &provenance, frame, &[])?;
+        let analysis = analyze_with_readonly(functions, &AAPCS, 100_000, provenance, frame, &[])?;
         assert!(analysis.constant_accesses.is_empty(), "capture addresses must not become static facts");
         assert!(analysis.immutable_literals.is_empty(), "capture bytes are not a readonly declaration");
-        let module = Module { names: &names, functions: &functions, provenance: &provenance, diagnostics: &discovery.diagnostics };
+        let module = Module { names: &names, functions, provenance, diagnostics: &discovery.diagnostics };
         let memory = MemoryReport::collect(&captures, &module, |addr| entry_containing(addr).is_some());
         let digest = hex_digest(digest);
         let generate = || -> Result<Vec<u8>, String> {
@@ -818,7 +796,7 @@ mod tests {
             dossier::write(&mut out, Input {
                 module: "replayed Thumb", isa: Target::Gba.identity().0, abi_name: Target::Gba.identity().1, abi: &AAPCS,
                 image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[] },
-                discovery: &discovery, view: IrView::FactGuided, functions: &functions, provenance: &provenance,
+                discovery: &discovery, view: IrView::Canonical, functions, provenance,
                 analysis: &analysis, memory: ir_passes::MemoryContract::Normal, frame, limits,
                 supplements: Supplements { names: Some(&names), hardware: dossier::hardware_map(Target::Gba), ..Default::default() },
             })?;
