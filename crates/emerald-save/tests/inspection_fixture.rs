@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use arch_common::{Abi, Lifted};
+use arch_common::Abi;
 use ir_analysis::{
     AccessKind, Analysis, Tag, analyze_with_readonly,
     discover::{DiagnosticKind, Discovery, Limits, discover},
@@ -19,28 +19,32 @@ mod target;
 
 #[test]
 fn arm() -> Result<(), String> {
-    fixture::run(Some("arm"), false)
+    fixture::visit(Some("arm"), inspect)
 }
 
 #[test]
 fn thumb() -> Result<(), String> {
-    fixture::run(Some("thumb"), false)
+    fixture::visit(Some("thumb"), inspect)
 }
 
 #[test]
 fn x86() -> Result<(), String> {
-    fixture::run(Some("x86"), false)
+    fixture::visit(Some("x86"), inspect)
 }
 
-fn inspect(
-    label: &str,
-    abi: &Abi<'_>,
-    names: &BTreeMap<Address, String>,
-    roots: &[Address],
-    readonly: &[(u64, &[u8])],
-    _dossier: Option<(target::Target, ir_analysis::dossier::Image<'_>)>,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
-) -> Result<(), String> {
+fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
+    let label = fixture.mode;
+    let abi = fixture.abi;
+    let names = &fixture.names;
+    let roots = fixture.roots.as_slice();
+    let image = fixture.image();
+    let (abi_name, sp) = if label == "x86" { ("SysV", "rsp") } else { ("AAPCS", "sp") };
+    assert!(fixture.target.abi_name().starts_with(abi_name));
+    assert_eq!(fixture.target.reg_names()(abi.stack_pointer), Some(sp));
+    assert!(image.digest.is_some());
+    assert!(!image.origin.is_empty());
+    let readonly = image.readonly;
+    let decode = |address| fixture.decode(address, fixture.lifter);
     let symbol = |name| {
         names
             .iter()

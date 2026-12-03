@@ -1,0 +1,242 @@
+use super::{Addr, At, list, provenance};
+use crate::{
+    Direction, Node, Origin, Strength, Tag, Witnesses,
+    dossier::Input,
+    globals::{Accesses, Fields, Globals, Sites},
+    layout::{FieldAccess, FieldGroup, Layout, LayoutField, ScalarKind, ShapeId},
+    stride::IndexKind,
+};
+use ir_core::{ast::Width, provenance::Address};
+use std::{collections::BTreeMap, fmt, io::{self, Write}};
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Type {
+    kind: ScalarKind,
+    width: Option<Width>,
+    view: Option<(ShapeId, i64)>,
+    conflicts: u8,
+}
+
+const TAGS: [(Tag, &str); 7] = [
+    (Tag::Integer, "int"), (Tag::Signed, "signed"), (Tag::Unsigned, "unsigned"),
+    (Tag::Pointer, "ptr"), (Tag::Float32, "f32"), (Tag::Float64, "f64"), (Tag::Boolean, "bool"),
+];
+
+fn tag_name(tag: Tag) -> &'static str {
+    TAGS.iter().find(|&&(known, _)| tag == known).expect("all tags have names").1
+}
+
+impl Type {
+    fn of(layout: &Layout<'_>, node: Node) -> Self {
+        let scalar = layout.scalar(node);
+        let view = layout.interior_view(node).map(|view| (view.root, view.offset))
+            .or_else(|| layout.shape(node).map(|shape| (shape.id, 0)));
+        let conflicts = scalar.filter(|s| s.kind == ScalarKind::Conflict).map_or(0, |scalar| {
+            scalar.conflicts().fold(0, |bits, tag| {
+                bits | (1 << TAGS.iter().position(|&(known, _)| known == tag).expect("known tag"))
+            })
+        });
+        Self { kind: scalar.map_or(ScalarKind::Unknown, |s| s.kind), width: scalar.and_then(|s| s.width), view, conflicts }
+    }
+
+    fn write(self, f: &mut fmt::Formatter<'_>, with_width: bool) -> fmt::Result {
+        if self.kind == ScalarKind::Conflict {
+            f.write_str("conflict(")?;
+            let mut first = true;
+            for (i, &(_, name)) in TAGS.iter().enumerate() {
+                if self.conflicts & (1 << i) == 0 { continue; }
+                if !first { f.write_str("|")?; }
+                f.write_str(name)?;
+                first = false;
+            }
+            f.write_str(")")?;
+            if self.view.is_some() { f.write_str("/")?; }
+        }
+        if let Some((shape, offset)) = self.view {
+            write!(f, "ptr<{shape}")?;
+            if offset != 0 { write!(f, "{offset:+}")?; }
+            f.write_str(">")?;
+        } else if self.kind != ScalarKind::Conflict {
+            f.write_str(match self.kind {
+                ScalarKind::Unknown => "?", ScalarKind::Integer => "int", ScalarKind::Signed => "signed",
+                ScalarKind::Unsigned => "unsigned", ScalarKind::Pointer => "ptr", ScalarKind::Float32 => "f32",
+                ScalarKind::Float64 => "f64", ScalarKind::Boolean => "bool", ScalarKind::Conflict => unreachable!(),
+            })?;
+        }
+        if with_width && let Some(width) = self.width { write!(f, ":{width}")?; }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.write(f, true) }
+}
+
+pub(super) fn node(layout: &Layout<'_>, node: Node) -> impl fmt::Display + use<> {
+    Type::of(layout, node)
+}
+
+pub(super) fn annotation(layout: &Layout<'_>, node: Node) -> Option<impl fmt::Display + use<>> {
+    struct Inline(Type);
+    impl fmt::Display for Inline {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.write(f, false) }
+    }
+    let ty = Type::of(layout, node);
+    (ty.view.is_some() || !matches!(ty.kind, ScalarKind::Unknown | ScalarKind::Integer | ScalarKind::Boolean)).then_some(Inline(ty))
+}
+
+pub(super) fn conflicts(out: &mut impl Write, layout: &Layout<'_>, node: Node, function: Address) -> io::Result<()> {
+    let Some(scalar) = layout.scalar(node).filter(|s| s.kind == ScalarKind::Conflict) else { return Ok(()); };
+    write!(out, " [")?;
+    list(out, scalar.evidence.iter().filter(|(claim, _)| claim.strength == Strength::Strong
+        && scalar.conflicts().any(|tag| tag == claim.tag)), "; ", |out, (claim, witnesses)| {
+        let direction = match claim.direction { Direction::Requires => "needs", Direction::Produces => "produces" };
+        write!(out, "{direction} {}", tag_name(claim.tag))?;
+        if let Some(origin) = witnesses.iter().next() {
+            write!(out, " at ")?;
+            witness(out, origin, Some(function))?;
+        }
+        Ok(())
+    })?;
+    write!(out, "]")
+}
+
+fn witness(out: &mut (impl Write + ?Sized), origin: &Origin, same_function: Option<Address>) -> io::Result<()> {
+    if same_function != Some(origin.function) { write!(out, "{}:", Addr(origin.function))?; }
+    write!(out, "{}", At(origin.site))?;
+    if let Some(pc) = origin.address { write!(out, "@{}", Addr(pc))?; }
+    Ok(())
+}
+
+fn field_group(out: &mut impl Write, group: &FieldGroup,
+    mut field: impl FnMut(&mut dyn Write, &LayoutField) -> io::Result<()>,
+) -> io::Result<()> {
+    match group {
+        FieldGroup::Field(layout) => field(out, layout),
+        FieldGroup::Overlap { bytes, fields } => {
+            write!(out, "overlap[{},{})(", bytes.start, bytes.end)?;
+            for (i, layout) in fields.iter().enumerate() {
+                if i != 0 { write!(out, ", ")?; }
+                field(out, layout)?;
+            }
+            write!(out, ")")
+        }
+    }
+}
+
+fn field_tag(access: FieldAccess) -> &'static str {
+    match access { FieldAccess::ReadOnly => "R", FieldAccess::WriteOnly => "W", FieldAccess::ReadWrite => "RW" }
+}
+
+fn payload_types(out: &mut dyn Write, layout: &Layout<'_>, payloads: &BTreeMap<Node, Witnesses>) -> io::Result<()> {
+    // Many accesses can produce identical scalar evidence or point at the same
+    // shape. One representative per displayed type is enough for the sketch.
+    let mut types: BTreeMap<Type, Option<&Origin>> = BTreeMap::new();
+    for (&node, witnesses) in payloads {
+        let origin = witnesses.iter().next();
+        types.entry(Type::of(layout, node)).and_modify(|previous| {
+            if let Some(origin) = origin && previous.is_none_or(|current| origin < current) {
+                *previous = Some(origin);
+            }
+        }).or_insert(origin);
+    }
+    for (i, (ty, origin)) in types.into_iter().enumerate() {
+        if i != 0 { write!(out, "|")?; }
+        write!(out, "{ty}")?;
+        if let Some(origin) = origin {
+            write!(out, " at ")?;
+            witness(out, origin, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>, globals: &Globals) -> io::Result<()> {
+    if !layout.shapes().is_empty() {
+        writeln!(out, "\nCandidate shapes (access capabilities, not alias classes):")?;
+        for shape in layout.shapes() {
+            write!(out, "  {}{}", shape.id, if shape.recursive { " recursive" } else { "" })?;
+            for group in &shape.fields {
+                write!(out, "; ")?;
+                field_group(out, group, |out, field| {
+                    write!(out, "{:+}:{}", field.offset, field.width)?;
+                    for (tag, payloads) in [("R", &field.reads), ("W", &field.writes)] {
+                        if !payloads.is_empty() {
+                            write!(out, " {tag}=")?;
+                            payload_types(out, layout, payloads)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            if !shape.regions.is_empty() {
+                write!(out, "; indexed region(s) ")?;
+                list(out, &shape.regions, ",", |out, &id| write!(out, "#{id}"))?;
+            }
+            writeln!(out)?;
+        }
+    }
+    if !layout.regions().is_empty() {
+        writeln!(out, "\nStrided regions (indexed accesses, not extents or trip counts; bounds next to each access):")?;
+        for (id, region) in layout.regions().iter().enumerate() {
+            let key = region.key;
+            write!(out, "  #{id} {} base=", Addr(key.function))?;
+            if let Some(base) = key.constant_base { write!(out, "{base:#x}")?; }
+            else { write!(out, "node#{} {}", key.base.0, node(layout, key.base))?; }
+            let index = match key.index_kind { IndexKind::Value => "index", IndexKind::Iteration => "iteration via" };
+            write!(out, " stride={:+}B {index} %{}", key.stride, key.index.0)?;
+            for group in &region.fields {
+                write!(out, "; ")?;
+                field_group(out, group, |out, field| write!(out, "{:+}:{} {}", field.offset, field.width, field_tag(field.access())))?;
+            }
+            writeln!(out)?;
+        }
+    }
+    if !globals.clusters.is_empty() || !globals.pointer_cells.is_empty() {
+        writeln!(out, "\nNon-literal globals (connected accesses, not object extents; R-only does not imply immutable):")?;
+        for (id, cluster) in globals.clusters.iter().enumerate() {
+            write!(out, "  global#{id}")?;
+            for bytes in &cluster.direct_bytes { write!(out, " [{:#x},{:#x})", bytes.start, bytes.end)?; }
+            writeln!(out)?;
+            memory_fields(out, input, &cluster.direct, |out, addr| write!(out, "{addr:#x}"))?;
+            for (key, fields) in &cluster.strided {
+                writeln!(out, "    base={:#x} stride={:+}B", key.base, key.stride)?;
+                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"))?;
+            }
+        }
+        for (key, cell) in &globals.pointer_cells {
+            write!(out, "  pointer-cell {:#x}:{} (loaded pointer use)", key.address, key.width)?;
+            accesses(out, input, "R", &cell.loads)?;
+            writeln!(out)?;
+            memory_fields(out, input, &cell.fields, |out, offset| write!(out, "{offset:+}"))?;
+            for (stride, fields) in &cell.strided {
+                writeln!(out, "    referent stride={stride:+}B")?;
+                memory_fields(out, input, fields, |out, offset| write!(out, "{offset:+}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn memory_fields<W: Write, O: Copy, P>(out: &mut W, input: &Input<'_>, fields: &Fields<O, P>,
+    coord: impl Fn(&mut W, O) -> io::Result<()>,
+) -> io::Result<()> {
+    for (&(offset, width), Accesses { reads, writes }) in fields {
+        write!(out, "    ")?;
+        coord(out, offset)?;
+        write!(out, ":{width}")?;
+        accesses(out, input, "R", reads)?;
+        accesses(out, input, "W", writes)?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn accesses<P>(out: &mut impl Write, input: &Input<'_>, direction: &str, sites: &Sites<P>) -> io::Result<()> {
+    if let Some((&(function, site), _)) = sites.first_key_value() {
+        write!(out, " {direction}={} ({}:{}", sites.len(), Addr(function), At(site))?;
+        provenance(out, input.provenance.get(&function), site)?;
+        write!(out, ")")?;
+    }
+    Ok(())
+}

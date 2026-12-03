@@ -292,3 +292,45 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
     assert_eq!(region["arithmetic"], json!({"kind":"sign_extended_word_modulo","word_bits":32,"outer_byte_offset":4,"outer_modulus_bits":64}));
     Ok(())
 }
+
+#[test]
+fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() -> TestResult {
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @sample() -> () {
+        entry:
+            write_reg[0, bv32] 42:bv32
+            %keys: bv16 = read_mem[bv16, le, align=2] 0x04000130:bv32
+            %wide: bv32 = zext[bv32] %keys
+            write_reg[0, bv32] %wide
+            write_mem[bv16, le, align=2] 0x04000010:bv32, %keys
+            %lr: bv32 = read_reg[14, bv32]
+            %t: bv1 = extract[0, bv1] %lr
+            %ctx: bv32 = zext[bv32] %t
+            %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
+            %target: bv32 = and %lr, %mask
+            indirect_jump %ctx, %target
+        }")?);
+    let analysis = crate::analyze(&discovery.functions, &AAPCS)?;
+    let mut input = make_input(&discovery, &analysis, &AAPCS);
+    input.supplements.reg_names = Some(&|reg| Gba.register(reg).map(|d| d.name));
+    input.supplements.hardware = Some(&|addr, _| match addr {
+        0x04000130 => Some("KEYINPUT".into()),
+        0x04000010 => Some("BG0HOFS".into()),
+        _ => None,
+    });
+    let seeds = |s| -> Result<Vec<_>, String> {
+        Ok(query_focus(&input, &[ENTRY], s)?.into_iter().map(|f| (f.seed, f.direction)).collect())
+    };
+    use SliceDirection::{Backward, Forward};
+    let at = |i| Site::Inst(BlockId(0), i);
+    assert_eq!(seeds("reg:r0")?, [(at(0), Backward), (at(3), Backward)]);
+    assert_eq!(seeds("return")?, [(at(3), Backward), (Site::Term(BlockId(0)), Backward)]);
+    assert_eq!(seeds("mmio")?, [(at(1), Forward), (at(4), Backward)]);
+    assert_eq!(seeds("reg:lr")?, [(at(5), Forward)]);
+    assert!(seeds("site:b0:10").is_err());
+    assert_eq!(seeds("site:b0:2")?, [(at(2), Backward)]);
+    let records = emit(&input)?;
+    assert_eq!(records[0]["reg_names"]["14"], "lr");
+    assert_eq!(records[0]["contracts"]["aligned_dynamic_loads_assumed"], false);
+    Ok(())
+}

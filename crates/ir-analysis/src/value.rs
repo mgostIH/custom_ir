@@ -17,7 +17,8 @@ use std::{
     ops::Range,
 };
 
-const MAX_WORK: usize = 2_000_000;
+const MIN_WORK: usize = 2_000_000;
+const MAX_WORK: usize = 32_000_000;
 const WIDEN_AFTER: u8 = 2;
 const NARROW_PASSES: usize = 2;
 type Env = HashMap<ValueId, AbsVal>;
@@ -708,7 +709,15 @@ pub(crate) fn analyze_verified_with_image(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<ValueAnalysis, String> {
-    analyze_with_budget(f, Budget(MAX_WORK), image)
+    // A snapshot may contain every dominating definition. A fixed allowance
+    // for the whole graph used to reject ordinary, branch-heavy functions
+    // just for copying/joining their environments. Allow several complete
+    // sweeps proportional to the input, with an absolute denial-of-work cap.
+    let size = f.blocks.iter().fold(f.params.len(), |n, b| {
+        n.saturating_add(b.params.len()).saturating_add(b.insts.len())
+    });
+    let work = f.blocks.len().saturating_mul(size).saturating_mul(12).clamp(MIN_WORK, MAX_WORK);
+    analyze_with_budget(f, Budget(work), image)
 }
 
 fn analyze_with_budget(

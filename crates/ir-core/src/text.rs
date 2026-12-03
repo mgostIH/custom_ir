@@ -831,7 +831,7 @@ impl Display for Function {
             writeln!(f, ":")?;
             for inst in &block.insts {
                 f.write_str("    ")?;
-                instruction(f, inst)?;
+                instruction(f, inst, None)?;
                 writeln!(f)?;
             }
             f.write_str("    ")?;
@@ -859,6 +859,50 @@ fn name(f: &mut Formatter<'_>, name: &str) -> fmt::Result {
         }
     }
     f.write_char('"')
+}
+
+impl Display for Binding {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        binding(f, self)
+    }
+}
+
+impl Display for Operand {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        operand(f, self)
+    }
+}
+
+impl Display for Term {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        term(f, self)
+    }
+}
+
+impl Display for Inst {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        instruction(f, self, None)
+    }
+}
+
+/// Render a mnemonic instruction, substituting names only for known registers.
+/// With names, the result is for display, not for the numeric-register parser.
+pub fn display_inst<'a>(
+    inst: &'a Inst,
+    reg_name: Option<&'a (dyn Fn(RegId) -> Option<&'static str> + 'a)>,
+) -> impl Display + 'a {
+    struct Named<'a> {
+        inst: &'a Inst,
+        reg_name: Option<&'a (dyn Fn(RegId) -> Option<&'static str> + 'a)>,
+    }
+
+    impl Display for Named<'_> {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            instruction(f, self.inst, self.reg_name)
+        }
+    }
+
+    Named { inst, reg_name }
 }
 
 fn binding(f: &mut Formatter<'_>, binding: &Binding) -> fmt::Result {
@@ -980,7 +1024,11 @@ fn fp(f: &mut Formatter<'_>, inst: FpInst) -> fmt::Result {
     f.write_char(']')
 }
 
-fn instruction(f: &mut Formatter<'_>, inst: &Inst) -> fmt::Result {
+fn instruction(
+    f: &mut Formatter<'_>,
+    inst: &Inst,
+    reg_name: Option<&dyn Fn(RegId) -> Option<&'static str>>,
+) -> fmt::Result {
     if !inst.results.is_empty() {
         list(f, &inst.results, binding)?;
         f.write_str(" = ")?;
@@ -1014,8 +1062,14 @@ fn instruction(f: &mut Formatter<'_>, inst: &Inst) -> fmt::Result {
         Op::LaneMap { lane, op } => write!(f, "lane_map[{lane}, {}]", op.name())?,
         Op::ByteSelect => f.write_str("byte_select")?,
         Op::Fp(inst) => fp(f, *inst)?,
-        Op::ReadReg(reg, width) => write!(f, "read_reg[{}, {width}]", reg.0)?,
-        Op::WriteReg(reg, width) => write!(f, "write_reg[{}, {width}]", reg.0)?,
+        Op::ReadReg(reg, width) | Op::WriteReg(reg, width) => {
+            f.write_str(if matches!(inst.op, Op::ReadReg(..)) { "read_reg[" } else { "write_reg[" })?;
+            if let Some(name) = reg_name.and_then(|lookup| lookup(*reg)) {
+                write!(f, "{name}, {width}]")?;
+            } else {
+                write!(f, "{}, {width}]", reg.0)?;
+            }
+        }
         Op::ReadMem(attrs) => {
             f.write_str("read_mem")?;
             access(f, attrs)?;

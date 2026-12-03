@@ -2,10 +2,279 @@
 #[path = "../examples/inspect_module.rs"]
 mod inspect_driver;
 
+use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering}};
+use serde_json::Value;
+
+fn run(args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    inspect_driver::run_to(args.iter().copied().map(str::to_owned), &mut out)?;
+    Ok(out)
+}
+
+fn rows(out: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(out).expect("UTF-8 dossier").lines()
+        .map(|line| serde_json::from_str(line).expect("JSON record")).collect()
+}
+
+fn row<'a>(items: &'a [Value], kind: &str) -> &'a Value {
+    items.iter().find(|r| r["kind"] == kind).unwrap_or_else(|| panic!("missing {kind} record"))
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("inspect-module-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &str { self.0.to_str().expect("UTF-8 fixture path") }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
 #[test]
 fn dossier_cli_rejects_missing_hardware_inputs() {
     for args in [["--dossier", "--hardware", ""], ["--dossier", "--hardware", "checkout"]] {
-        let result = inspect_driver::run(args.into_iter().filter(|arg| !arg.is_empty()).map(str::to_owned));
+        let result = run(&args.into_iter().filter(|arg| !arg.is_empty()).collect::<Vec<_>>());
         assert!(result.expect_err("incomplete hardware arguments").starts_with("inspect_module [--dossier]"));
     }
+}
+
+#[test]
+fn option_diagnostics_are_specific() {
+    for (args, reason) in [
+        (&["--format", "yaml"][..], "unknown output format"),
+        (&["--format", "text", "--dossier"], "conflicting"),
+        (&["--real", "--entry", "0x100000000"], "32-bit hexadecimal"),
+        (&["--real", "--entry", "--thumb"], "requires a value"),
+        (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
+        (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),
+        (&["--fixture", "thumb", "--max-functions", "0"], "positive integer"),
+        (&["--fixture", "thumb", "--symbol", "entry"], "select roots only"),
+        (&["--hardware", "checkout", "trace", "--entry", "8000100"], "trace entry roots"),
+        (&["--rom", "missing.gba", "--entry", "8000100"], "explicit"),
+        (&["--rom", "missing.gba", "--symbol", "entry"], "no symbol table"),
+    ] {
+        let error = run(args).expect_err("invalid query options");
+        assert!(error.contains(reason), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn embedded_fixture_uses_selected_output_contract_and_focus() -> Result<(), String> {
+    let baseline = run(&["--dossier", "--fixture", "thumb", "--max-functions", "1", "--emit-ir"])?;
+    let aligned = run(&[
+        "--fixture", "thumb", "--format", "dossier", "--assume-aligned-loads", "--emit-ir",
+        "--max-functions", "1", "--slice", "return", "--slice", "reg:r0", "--slice", "site:b0:0",
+    ])?;
+    let baseline = rows(&baseline);
+    let aligned = rows(&aligned);
+    assert_eq!(baseline[0]["contracts"]["aligned_dynamic_loads_assumed"], false);
+    assert_eq!(aligned[0]["contracts"]["aligned_dynamic_loads_assumed"], true);
+    assert_eq!(aligned[0]["reg_names"]["13"], "sp");
+    assert_eq!(aligned[0]["reg_names"]["14"], "lr");
+    assert_eq!(aligned.iter().filter(|row| row["kind"] == "function").count(), 1);
+    assert!(aligned.iter().any(|row| row["kind"] == "diagnostic" && row["code"] == "function_limit"));
+    assert!(row(&aligned, "annotated_l1")["ir"].as_str().expect("mnemonic IR").contains("inspect_fixture"));
+    let slices: Vec<_> = aligned.iter().filter(|row| row["kind"] == "focus_slice").collect();
+    assert!(slices.iter().any(|row| row["label"] == "queried L1 site"));
+    assert!(slices.iter().any(|row| row["label"] == "register read" || row["label"] == "register write"));
+    assert!(slices.iter().any(|row| row["label"] == "ABI return control/target"));
+    assert!(run(&["--fixture", "thumb", "--slice", "site:b999:0"]).expect_err("absent site").contains("does not exist"));
+
+    let brief = String::from_utf8(run(&["--fixture", "x86", "--format", "brief", "--max-functions", "1", "--slice", "reg:rax"])?).map_err(|e| e.to_string())?;
+    assert!(brief.contains("SysV AMD64"));
+    assert!(brief.contains("rsp"));
+    assert!(brief.contains("Focused may-dependence"));
+    assert!(brief.contains("inspect_fixture"));
+    let text = String::from_utf8(run(&["--fixture", "thumb", "--format", "text", "--max-functions", "1", "--emit-ir"])?).map_err(|e| e.to_string())?;
+    assert!(text.contains("inspect_fixture"));
+    Ok(())
+}
+
+// Linked ARM/Thumb ELF plus matching cartridge: main calls a non-default
+// symbol, then returns. An explicit data mapping separates them.
+const ROOT: u32 = 0x0800_0100;
+const POOL: u32 = ROOT + 8;
+const LOAD: u32 = ROOT + 12;
+
+fn cartridge_fixture(dir: &Path) -> Vec<u8> {
+    const TEXT: [u8; 16] = [
+        0x00, 0xb5, 0x00, 0xf0, 0x03, 0xf8, 0x00, 0xbd, // push {lr}; bl LOAD; pop {pc}
+        0x30, 0x01, 0x00, 0x04, // $d literal
+        0x00, 0x88, 0x70, 0x47, // ldrh r0,[r0]; bx lr
+    ];
+    let strings = b"\0$t\0$d\0$t.2\0arbitrary_root\0odd_load\0pool_name\0";
+    let section_names = b"\0.text\0.strtab\0.symtab\0.shstrtab\0";
+    let offset = |buf: &[u8], name: &str| buf.split_inclusive(|&byte| byte == 0)
+        .scan(0usize, |offset, word| { let n = *offset; *offset += word.len(); Some((n, word)) })
+        .find_map(|(offset, word)| (word.strip_suffix(&[0]) == Some(name.as_bytes())).then_some(offset as u32))
+        .expect("fixture symbol is in string table");
+    let u16 = |data: &mut [u8], at: usize, n: u16| data[at..at + 2].copy_from_slice(&n.to_le_bytes());
+    let u32 = |data: &mut [u8], at: usize, n: u32| data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    let mut elf = vec![0; 52];
+    elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    u16(&mut elf, 16, 2); // ET_EXEC
+    u16(&mut elf, 18, 40); // EM_ARM
+    u32(&mut elf, 20, 1);
+    u32(&mut elf, 24, ROOT | 1);
+    u16(&mut elf, 40, 52);
+    u16(&mut elf, 46, 40);
+    u16(&mut elf, 48, 5);
+    u16(&mut elf, 50, 4);
+    let text = elf.len() as u32;
+    elf.extend_from_slice(&TEXT);
+    let strtab = elf.len() as u32;
+    elf.extend_from_slice(strings);
+    elf.resize(elf.len().next_multiple_of(4), 0);
+    let symtab = elf.len() as u32;
+    elf.extend_from_slice(&[0; 16]);
+    for (name, value, size, info) in [
+        ("$t", ROOT, 0, 0),
+        ("$d", POOL, 0, 0),
+        ("$t.2", LOAD, 0, 0),
+        ("arbitrary_root", ROOT | 1, 8, 0x12),
+        ("odd_load", LOAD | 1, 4, 0x12),
+        ("pool_name", POOL, 4, 0x11),
+    ] {
+        let mut sym = [0; 16];
+        u32(&mut sym, 0, offset(strings, name));
+        u32(&mut sym, 4, value);
+        u32(&mut sym, 8, size);
+        sym[12] = info;
+        u16(&mut sym, 14, 1);
+        elf.extend_from_slice(&sym);
+    }
+    let shstr = elf.len() as u32;
+    elf.extend_from_slice(section_names);
+    elf.resize(elf.len().next_multiple_of(4), 0);
+    let section_headers = elf.len() as u32;
+    u32(&mut elf, 32, section_headers);
+    elf.extend_from_slice(&[0; 40]);
+    for (name, ty, flags, address, at, size, link, info, align, entsize) in [
+        (".text", 1, 6, ROOT, text, TEXT.len() as u32, 0, 0, 4, 0),
+        (".strtab", 3, 0, 0, strtab, strings.len() as u32, 0, 0, 1, 0),
+        (".symtab", 2, 0, 0, symtab, shstr - symtab, 2, 4, 4, 16),
+        (".shstrtab", 3, 0, 0, shstr, section_names.len() as u32, 0, 0, 1, 0),
+    ] {
+        let mut section = [0; 40];
+        for (i, n) in [offset(section_names, name), ty, flags, address, at, size, link, info, align, entsize].into_iter().enumerate() {
+            u32(&mut section, i * 4, n);
+        }
+        elf.extend_from_slice(&section);
+    }
+    let mut rom = vec![0; 0x100];
+    rom.extend_from_slice(&TEXT);
+    fs::write(dir.join("pokeemerald.elf"), elf).expect("write fixture ELF");
+    fs::write(dir.join("pokeemerald.gba"), &rom).expect("write fixture cartridge");
+    rom
+}
+
+#[test]
+fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
+    let dir = TestDir::new();
+    cartridge_fixture(&dir.0);
+    let out = rows(&run(&[
+        "--real", dir.path(), "--format", "dossier", "--symbol", "arbitrary_root",
+        "--symbol", "arbitrary_root", "--entry", "0x08000101", "--thumb",
+    ])?);
+    let names: Vec<_> = out.iter().filter(|r| r["kind"] == "function").map(|r| r["name"].as_str().expect("function name")).collect();
+    assert_eq!(names, ["arbitrary_root", "odd_load"]);
+    let mappings = out[0]["image"]["mappings"].as_array().expect("image mappings");
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0]["guest_start"]["pc"], "0x8000000");
+    for (flag, value, reason) in [
+        ("--symbol", "pool_name", "not mapped executable"),
+        ("--entry", "08000108", "not in an executable ELF"),
+        ("--entry", "08000102", "alignment"),
+    ] {
+        let mut args = vec!["--real", dir.path(), flag, value];
+        if reason == "alignment" { args.push("--arm"); }
+        assert!(run(&args).expect_err("invalid ELF entry").contains(reason));
+    }
+    let entry = rows(&run(&["--dossier", "--real", dir.path(), "--entry", "800010c", "--max-functions", "1"])?);
+    assert!(entry.iter().any(|r| r["kind"] == "function" && r["name"] == "odd_load"));
+    let limited = rows(&run(&["--real", dir.path(), "--dossier", "--symbol", "arbitrary_root", "--max-functions", "1"])?);
+    assert!(limited.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "function_limit"));
+    let raw = dir.0.join("pokeemerald.gba");
+    let raw = rows(&run(&["--rom", raw.to_str().ok_or("non-UTF-8 path")?, "--entry", "8000100", "--thumb", "--dossier"])?);
+    assert_eq!(raw.iter().filter(|r| r["kind"] == "function").count(), 2);
+    assert!(raw.iter().any(|r| r["kind"] == "function" && r["function"]["pc"] == "0x800010c"));
+    Ok(())
+}
+
+#[test]
+fn rom_does_not_authorize_an_inferred_indirect_target() -> Result<(), String> {
+    // ldr r0, literal; bx r0; readonly Thumb pointer; then a valid Thumb opcode
+    // at its destination. The file alone doesn't make that destination code.
+    let dir = TestDir::new();
+    let path = dir.0.join("raw.gba");
+    let mut rom = vec![0; 0x100];
+    rom.extend_from_slice(&[
+        0x00, 0x48, 0x00, 0x47, 0x09, 0x01, 0x00, 0x08, 0x70, 0x47, 0x00, 0x00,
+        // A separate entry: ldr r0, 0x8000114; ldrh r0,[r0]; bx lr; pad; literal.
+        0x01, 0x48, 0x00, 0x88, 0x70, 0x47, 0x00, 0x00, 0x30, 0x01, 0x00, 0x04,
+    ]);
+    fs::write(&path, rom).map_err(|e| e.to_string())?;
+    let path = path.to_str().ok_or("non-UTF-8 path")?;
+    let out = rows(&run(&["--rom", path, "--thumb", "--entry", "8000101", "--format", "dossier", "--emit-ir"])?);
+    assert!(out.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "residual_indirect"));
+    let ir = row(&out, "annotated_l1")["ir"].as_str().ok_or("missing IR text")?;
+    assert!(!ir.contains("@0x8000108/"), "raw pointer target did not authorize a decode: {ir}");
+    assert!(run(&["--rom", path, "--thumb", "--entry", "100"]).expect_err("relative entry").contains("absolute Game Pak"));
+    assert!(run(&["--rom", path, "--arm", "--entry", "8000101"]).expect_err("wrong mode").contains("Thumb tag"));
+    let mmio = rows(&run(&["--rom", path, "--thumb", "--entry", "800010c", "--dossier", "--slice", "mmio"])?);
+    assert!(mmio.iter().any(|r| r["kind"] == "mmio_touch" && r["label"] == "KEYINPUT"));
+    let seed = mmio.iter().find(|r| r["kind"] == "focus_slice" && r["label"] == "hardware read").ok_or("missing hardware slice")?;
+    assert_eq!(seed["direction"], "forward");
+    assert_eq!(seed["seed"]["pcs"][0]["pc"], "0x800010e");
+    Ok(())
+}
+
+#[test]
+fn hardware_replays_unaligned_access_independently_of_opt_in_query() -> Result<(), String> {
+    let dir = TestDir::new();
+    let rom = cartridge_fixture(&dir.0);
+    let trace = dir.0.join("offline.trace");
+    let digest: String = arch_common::image_sha1(&rom).iter().map(|byte| format!("{byte:02x}")).collect();
+    // The odd LDRH rotates 0x03fe to 0xfe000003. Replay with an aligned-only
+    // model would reject the recorded result even though the static query is opt-in.
+    fs::write(&trace, format!("\
+mgba-trace 1 gba-le\n\
+meta offline {digest} 1 1\n\
+initial 3f 04000131 0 0 0 0 0 0 0 0 0 0 0 0 03000080 08000111 0800010c\n\
+ram 02000000 00\n\
+step 0800010c t 8800\n\
+read 2 04000130 03fe\n\
+state 3f fe000003 0 0 0 0 0 0 0 0 0 0 0 0 03000080 08000111 0800010e\n\
+final 3f fe000003 0 0 0 0 0 0 0 0 0 0 0 0 03000080 08000111 0800010e\n\
+endram 02000000 00\n\
+end\n")).map_err(|e| e.to_string())?;
+    let out = rows(&run(&[
+        "--hardware", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?, "--format", "dossier",
+        "--assume-aligned-loads", "--max-functions", "1", "--emit-ir", "--slice", "reg:r0",
+    ])?);
+    let headers: Vec<_> = out.iter().filter(|r| r["kind"] == "header").collect();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0]["contracts"]["aligned_dynamic_loads_assumed"], false);
+    assert_eq!(headers[1]["contracts"]["aligned_dynamic_loads_assumed"], true);
+    assert!(out.iter().any(|r| r["kind"] == "annotated_l1"));
+    assert!(out.iter().any(|r| r["kind"] == "focus_slice"));
+    let capture = row(&out, "gba_capture");
+    assert_eq!(capture["verification"]["steps"], 1);
+    let bus = row(&out, "gba_cpu_bus");
+    assert_eq!(bus["event"]["bus"]["label"], "KEYINPUT");
+    assert_eq!(bus["cpu_memory_site"]["aligned_dynamic_loads_assumed"], false);
+    Ok(())
 }

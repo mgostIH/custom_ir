@@ -482,17 +482,13 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
             &discovery.functions, &O32, 100_000, &discovery.provenance, FrameContract::default(), &ro,
         )?;
         let mut output = Vec::new();
-        dossier::write(
-            &mut output,
+        let input = dossier::input(
             &discovery,
             &analysis,
-            ENTRY,
             Limits::default(),
-            dossier::Source {
-                image: dossier::fixture_image(&mappings, &ro, &hash),
-                rom_order: None,
-            },
-        )?;
+            dossier::fixture_image(&mappings, &ro, Some(&hash)),
+        );
+        dossier::write(&mut output, input, ENTRY, None)?;
         String::from_utf8(output)
             .map(|output| (output, discovery))
             .map_err(|error| error.to_string())

@@ -11,6 +11,7 @@ use ir_core::{
 };
 use ir_passes::ReadOnlyImage;
 use std::collections::BTreeMap;
+pub mod brief;
 pub mod discover;
 pub mod dossier;
 pub mod effects;

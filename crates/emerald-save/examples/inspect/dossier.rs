@@ -11,17 +11,6 @@ use ir_sat::dossier::sample_facts;
 
 use super::target::Target;
 
-impl Target {
-    pub(super) const fn abi_name(self) -> &'static str {
-        match self {
-            Self::Gba => "AAPCS (GBA ARMv4T)",
-            Self::X86 => "SysV AMD64 (integer and pointer registers)",
-        }
-    }
-
-}
-
-
 pub(super) fn hardware(address: u32) -> bool {
     matches!(region(address), Region::Io | Region::Palette | Region::Vram | Region::Oam | Region::GamePakSave)
 }
@@ -31,7 +20,7 @@ fn gba_label(address: u64, width: Width) -> Option<String> {
     Some(Label(address, width.bits().div_ceil(8)).to_string())
 }
 
-fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'static>> {
+pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'static>> {
     match target {
         Target::Gba => Some(&gba_label),
         Target::X86 => None,
@@ -53,7 +42,7 @@ fn fact_guided_counts(canonical: &Function, guided: &Function) -> Result<Saturat
     })
 }
 
-pub(super) fn write(out: &mut impl Write, target: Target, input: Input<'_>) -> Result<(), String> {
+pub(super) fn write(out: &mut impl Write, input: Input<'_>) -> Result<(), String> {
     let mut saturation = BTreeMap::new();
     let mut sat = Vec::new();
     let image = ReadOnlyImage::new(input.image.readonly)?;
@@ -70,7 +59,6 @@ pub(super) fn write(out: &mut impl Write, target: Target, input: Input<'_>) -> R
     let supplements = Supplements {
         saturation: Some(&saturation),
         sat: &sat,
-        hardware: hardware_map(target),
         ..input.supplements
     };
     dossier::write(out, &Input { supplements, ..input }).map_err(|error| error.to_string())
@@ -121,7 +109,7 @@ mod tests {
         )?;
         assert!(analysis.constant_accesses.values().any(|access| access.address == 0x0400_0130));
         let mut output = Vec::new();
-        write(&mut output, target, Input {
+        write(&mut output, Input {
             module: "offline \"MMIO\"\nfixture",
             abi_name: target.abi_name(),
             abi,
@@ -139,7 +127,7 @@ mod tests {
             memory: MemoryContract::Normal,
             frame: FrameContract::AbiPrivateLocals,
             limits,
-            supplements: Supplements::default(),
+            supplements: Supplements { hardware: hardware_map(target), ..Default::default() },
         })?;
         Ok(output)
     }

@@ -1,4 +1,5 @@
-use arch_mips::O32;
+use arch_common::Lifter;
+use arch_mips::{O32, Vr4300};
 use ir_analysis::{
     Analysis,
     discover::{Discovery, Limits},
@@ -8,17 +9,16 @@ use ir_analysis::{
     value::compare_saturation,
 };
 use ir_core::{
-    ast::{BlockId, Term},
+    ast::{BlockId, RegId, Term},
     memory::MemoryContract,
     provenance::{Address, Site},
 };
 use ir_passes::ReadOnlyImage;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write};
 
-pub(super) struct Source<'a> {
-    pub image: Image<'a>,
-    pub rom_order: Option<&'a str>,
+fn reg_name(reg: RegId) -> Option<&'static str> {
+    Vr4300.register(reg).map(|desc| desc.name)
 }
 
 pub(super) fn sha1_hex(digest: [u8; 20]) -> String {
@@ -34,89 +34,106 @@ pub(super) fn sha1_hex(digest: [u8; 20]) -> String {
 pub(super) fn fixture_image<'a>(
     mappings: &'a [ImageMapping],
     readonly: &'a [(u64, &'a [u8])],
-    digest: &'a str,
+    digest: Option<&'a str>,
 ) -> Image<'a> {
     Image {
         origin: "n64_linked_fixture_image",
-        digest: Some(digest),
+        digest,
         mappings,
         readonly,
     }
 }
 
+pub(super) fn input<'a>(
+    discovery: &'a Discovery,
+    analysis: &'a Analysis,
+    limits: Limits,
+    image: Image<'a>,
+) -> Input<'a> {
+    Input {
+        module: "n64",
+        abi_name: "vr4300_o32",
+        abi: &O32,
+        image,
+        discovery,
+        functions: &discovery.functions,
+        provenance: &discovery.provenance,
+        analysis,
+        memory: MemoryContract::Normal,
+        frame: FrameContract::AbiPrivateLocals,
+        limits,
+        view: IrView::Canonical,
+        supplements: Supplements {
+            reg_names: Some(&reg_name),
+            ..Supplements::default()
+        },
+    }
+}
+
+pub(super) fn root_focus(input: &Input<'_>, root: Address) -> Option<Focus<'static>> {
+    // Prefer a witnessed indexed access; fall back to a witnessed conditional IR
+    // terminator (which may be an instruction guard rather than a guest branch).
+    let body = input.functions.get(&root)?;
+    let provenance = &input.provenance[&root];
+    let indexed = input.analysis.strided
+        .range((root, Site::Inst(BlockId(0), 0))..)
+        .take_while(|&(&(function, _), _)| function == root)
+        .find_map(|(&(_, site), _)| {
+            provenance
+                .contains_key(&site)
+                .then_some((site, "first witnessed indexed access in canonical root site order"))
+        });
+    let (seed, label) = indexed.or_else(|| {
+        body.blocks.iter().enumerate().find_map(|(i, block)| {
+            let site = Site::Term(BlockId(i as u32));
+            (matches!(block.term, Term::BranchIf { .. }) && provenance.contains_key(&site))
+                .then_some((site, "first witnessed conditional IR terminator in canonical root block order"))
+        })
+    })?;
+    Some(Focus {
+        function: root,
+        seed,
+        direction: SliceDirection::Backward,
+        policy: MemoryPolicy::Generic,
+        label,
+    })
+}
+
 pub(super) fn write(
     out: &mut impl Write,
-    discovery: &Discovery,
-    analysis: &Analysis,
+    input: Input<'_>,
     root: Address,
-    limits: Limits,
-    source: Source<'_>,
+    rom_header: Option<(&str, Value)>,
 ) -> Result<(), String> {
-    let Source { image, rom_order } = source;
-    let saturation = discovery
+    let saturation = input
         .functions
         .iter()
         .map(|(&entry, body)| Ok((entry, compare_saturation(body)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
-    // Prefer a witnessed indexed access; fall back to a witnessed conditional IR
-    // terminator (which may be an instruction guard rather than a guest branch).
-    let body = discovery.functions.get(&root);
-    let focus = body.and_then(|body| {
-        let provenance = &discovery.provenance[&root];
-        let indexed = analysis
-            .strided
-            .range((root, Site::Inst(BlockId(0), 0))..)
-            .take_while(|&(&(function, _), _)| function == root)
-            .find_map(|(&(_, site), _)| {
-                provenance
-                    .contains_key(&site)
-                    .then_some((site, "first witnessed indexed access in canonical root site order"))
-            });
-        let (seed, label) = indexed.or_else(|| {
-            body.blocks.iter().enumerate().find_map(|(i, block)| {
-                let site = Site::Term(BlockId(i as u32));
-                (matches!(block.term, Term::BranchIf { .. }) && provenance.contains_key(&site))
-                    .then_some((site, "first witnessed conditional IR terminator in canonical root block order"))
-            })
-        })?;
-        Some(Focus {
-            function: root,
-            seed,
-            direction: SliceDirection::Backward,
-            policy: MemoryPolicy::Generic,
-            label,
-        })
-    });
+    let focus = root_focus(&input, root);
+    let body = input.functions.get(&root);
     let sat = if let Some(body) = body {
-        ir_sat::dossier::sample_facts(root, body, analysis, &ReadOnlyImage::new(image.readonly)?)?
+        ir_sat::dossier::sample_facts(
+            root, body, input.analysis, &ReadOnlyImage::new(input.image.readonly)?,
+        )?
     } else {
         Vec::new()
     };
     dossier::write(
         out,
         &Input {
-            module: "n64",
-            abi_name: "vr4300_o32",
-            abi: &O32,
-            image,
-            discovery,
-            functions: &discovery.functions,
-            provenance: &discovery.provenance,
-            analysis,
-            memory: MemoryContract::Normal,
-            frame: FrameContract::AbiPrivateLocals,
-            limits,
-            view: IrView::Canonical,
             supplements: Supplements {
                 saturation: Some(&saturation),
                 focus: focus.as_slice(),
                 sat: &sat,
-                ..Supplements::default()
+                ..input.supplements
             },
+            ..input
         },
     )
     .map_err(|error| error.to_string())?;
-    let is_rom = rom_order.is_some();
+    let is_rom = rom_header.is_some();
+    let (order, header) = rom_header.unwrap_or(("big", Value::Null));
     dossier::write_row(
         out,
         &json!({
@@ -126,7 +143,8 @@ pub(super) fn write(
                 "id": root.context.0, "arch": "vr4300", "endian": "big", "address_bits": 64,
                 "cop1_fr": 0, "cop1_cu1": "assumed_enabled_if_used",
             },
-            "source_byte_order": rom_order.unwrap_or("big"),
+            "source_byte_order": order,
+            "rom_header": header,
             "mapping_basis": if is_rom { "header_entry_boot_payload" } else { "linked_fixture_image_offset" },
             "digest": { "algorithm": "sha1", "scope": if is_rom { "full_normalized_z64_rom" } else { "linked_fixture_bytes" } },
             "readonly_contract": if is_rom { "boot_bytes_for_decode_only_not_immutable_rdram" } else { "linked_image_only" },
@@ -138,7 +156,7 @@ pub(super) fn write(
                 "scope": "selected_root_only",
                 "operand_limit": 3,
                 "operands": "non-singleton strided indices, then branch/return/indirect operands",
-                "omitted_functions": discovery.functions.len() - usize::from(body.is_some()),
+                "omitted_functions": input.functions.len() - usize::from(body.is_some()),
                 "samples": sat.len(),
             },
         }),

@@ -24,7 +24,10 @@ fn location(module: &Module<'_>, located: LocatedSite) -> Value {
     let pcs = module.provenance[&located.function].get(&located.site).filter(|b| !b.is_empty())
         .map(|bundle| bundle.iter().map(|origin| origin.address).collect::<BTreeSet<_>>()
             .into_iter().map(address).collect::<Vec<_>>());
-    json!({"function": address(located.function), "site": site(located.site), "pcs": pcs})
+    json!({
+        "function": address(located.function), "site": site(located.site), "pcs": pcs,
+        "ir_view": "fact_guided_l1", "aligned_dynamic_loads_assumed": false,
+    })
 }
 
 fn sample<T>(items: impl IntoIterator<Item = T>, convert: impl FnMut(T) -> Value) -> Value {
@@ -98,6 +101,7 @@ impl Captures<'_> {
                 "certainty": "observed",
                 "scope": "sampled_indirect_transfers_not_exhaustive",
                 "source": address(source),
+                "admission_view": "canonical_discovery_l1",
                 "target": address(target),
                 "admission": admission,
                 "asserts_call": false,
@@ -116,6 +120,7 @@ impl Captures<'_> {
                 "kind": "gba_observed_transfer",
                 "certainty": "observed",
                 "scope": "sampled_indirect_transfers_not_exhaustive",
+                "admission_view": "canonical_discovery_l1",
                 "source": address(source),
                 "target": address(target),
                 "admission": admitted.get(&(source, target)).copied().unwrap_or("observation_only"),

@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, io::Write};
 
 use arch_common::Abi;
 use ir_analysis::{
     AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses,
-    discover::{Diagnostic, DiagnosticKind, Discovery},
+    discover::{Diagnostic, DiagnosticKind},
+    dossier::{Input, IrView},
     effects::{self, Effects, MemoryRegion, RegionBase},
     frame::{SlotKind, SlotLifetime},
     globals::{self, Accesses, Payload, Sites},
@@ -16,6 +17,8 @@ use ir_core::{
     ast::{BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},
 };
+
+use super::Target;
 
 const ITEMS: usize = 6;
 const WITNESSES: usize = 3;
@@ -70,8 +73,8 @@ fn off(offset: impl Into<i128>) -> String {
     format!("{sign}{:#x}", offset.unsigned_abs())
 }
 
-fn reg(reg: RegId) -> String {
-    format!("r{}", reg.0)
+pub(super) fn reg(target: Target, reg: RegId) -> String {
+    target.reg_names()(reg).map_or_else(|| format!("r{}", reg.0), str::to_owned)
 }
 
 pub(super) fn operand(arg: &Operand) -> String {
@@ -125,6 +128,7 @@ pub(super) struct Module<'a> {
 
 struct Report<'a> {
     module: Module<'a>,
+    target: Target,
     analysis: &'a Analysis,
     layout: Layout<'a>,
 }
@@ -265,7 +269,7 @@ impl Report<'_> {
         let sig = &self.analysis.signatures[&function];
         let registers = |regs: &BTreeMap<RegId, Node>| {
             preview(regs, ITEMS, |(&r, &node)| {
-                format!("{}: {}", reg(r), self.layout.render_node(node))
+                format!("{}: {}", reg(self.target, r), self.layout.render_node(node))
             })
         };
         let args = |nodes: &[Node]| {
@@ -676,7 +680,7 @@ impl Report<'_> {
                     if let Op::WriteReg(r, _) = inst.op
                         && abi.results.contains(&r)
                     {
-                        candidates.push((1, site, format!("WriteReg {}", reg(r))));
+                        candidates.push((1, site, format!("WriteReg {}", reg(self.target, r))));
                     } else if matches!(inst.op, Op::WriteMem(_)) {
                         candidates.push((2, site, "WriteMem".into()));
                     } else if matches!(inst.op, Op::DeviceWrite(..)) {
@@ -754,7 +758,7 @@ impl Report<'_> {
                         );
                         println!(
                             "      entry regs [{}], explicit params [{}], other entry state [{}]; memory reads {}, input reads {}, opaque sites {}",
-                            preview(slice.input_regs, ITEMS, reg),
+                            preview(slice.input_regs, ITEMS, |r| reg(self.target, r)),
                             preview(slice.params, ITEMS, |id| format!("%{}", id.0)),
                             flags,
                             slice.memory_reads.len(),
@@ -782,7 +786,7 @@ impl Report<'_> {
     }
 }
 
-fn memory_effects(direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
+fn memory_effects(target: Target, direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) {
     use ir_analysis::stride::AddressArithmetic;
     use std::fmt::Write as _;
 
@@ -808,7 +812,7 @@ fn memory_effects(direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bo
             preview(regions, ITEMS, |r| {
                 let base = match r.base {
                     RegionBase::Global(base) => format!("{base:#x}"),
-                    RegionBase::Register(r) => format!("entry {}", reg(r)),
+                    RegionBase::Register(r) => format!("entry {}", reg(target, r)),
                     RegionBase::Parameter(i) => format!("param#{i}"),
                     RegionBase::Stack => "entry SP".into(),
                 };
@@ -833,7 +837,8 @@ fn memory_effects(direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bo
     }
 }
 
-fn show_effects(e: &Effects) {
+fn show_effects(target: Target, e: &Effects) {
+    let reg = |id| reg(target, id);
     println!(
         "  May-effects (including resolved callees): entry register reads [{}]; register writes [{}]",
         preview(e.register_inputs.iter().copied(), ITEMS, reg),
@@ -843,8 +848,8 @@ fn show_effects(e: &Effects) {
         println!("    Preserved entry registers (ABI): [{}]",
             preview(e.preserved_registers.iter().copied(), ITEMS, reg));
     }
-    memory_effects("reads", &e.memory_reads, e.unknown_memory_read);
-    memory_effects("writes", &e.memory_writes, e.unknown_memory_write);
+    memory_effects(target, "reads", &e.memory_reads, e.unknown_memory_read);
+    memory_effects(target, "writes", &e.memory_writes, e.unknown_memory_write);
     if !e.immutable_reads.is_empty() {
         println!("    Immutable reads: {} originating L1 sites", e.immutable_reads.len());
     }
@@ -871,24 +876,29 @@ fn show_effects(e: &Effects) {
     );
 }
 
-pub(super) fn show(
-    label: &str,
-    abi: &Abi<'_>,
-    names: &BTreeMap<Address, String>,
-    discovery: &Discovery,
-    analysis: &Analysis,
-) -> Result<(), String> {
+pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target) -> Result<(), String> {
+    writeln!(out, "{} — {}, {:?}; memory {:?}, frame {:?}, max functions {}; dynamic GBA load alignment assumed: {}",
+        input.module, input.abi_name, input.view, input.memory, input.frame, input.limits.max_functions,
+        input.supplements.assume_aligned_loads)
+        .and_then(|_| write!(out, "  Image: {}", input.image.origin))
+        .and_then(|_| match input.image.digest {
+            Some(digest) => writeln!(out, " (SHA-1 {digest})"),
+            None => writeln!(out),
+        })
+        .map_err(|error| error.to_string())?;
+    let empty_names = BTreeMap::new();
     show_module(
-        label,
-        abi,
+        input.module,
+        input.abi,
         Module {
-            names,
-            functions: &discovery.functions,
-            provenance: &discovery.provenance,
-            diagnostics: &discovery.diagnostics,
+            names: input.supplements.names.unwrap_or(&empty_names),
+            functions: input.functions,
+            provenance: input.provenance,
+            diagnostics: &input.discovery.diagnostics,
         },
-        analysis,
-        true,
+        input.analysis,
+        target,
+        input.view == IrView::Canonical,
     )
 }
 
@@ -897,10 +907,12 @@ pub(super) fn show_module(
     abi: &Abi<'_>,
     module: Module<'_>,
     analysis: &Analysis,
+    target: Target,
     compare_saturation: bool,
 ) -> Result<(), String> {
     let report = Report {
         module,
+        target,
         analysis,
         layout: Layout::build(analysis)?,
     };
@@ -916,7 +928,7 @@ pub(super) fn show_module(
         if compare_saturation {
             println!("  {}", ir_analysis::value::compare_saturation(body)?);
         }
-        show_effects(&effects[&function]);
+        show_effects(target, &effects[&function]);
         report.signature(function);
         report.frame(function);
         report.ranges(function);

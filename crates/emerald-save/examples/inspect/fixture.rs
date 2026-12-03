@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use arch_common::{Abi, Lifter, Window, image_sha1};
+use arch_common::{Abi, Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::ContextId, provenance::Address};
@@ -25,41 +25,78 @@ macro_rules! corpus {
     };
 }
 
-pub(super) fn run(mode: Option<&str>, dossier: bool) -> Result<(), String> {
-    match mode {
-        None => {
-            for mode in ["arm", "thumb", "x86"] {
-                run(Some(mode), dossier)?;
-            }
-            Ok(())
+pub(super) fn visit(
+    mode: Option<&str>, mut inspect: impl FnMut(Fixture<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let modes = ["arm", "thumb", "x86"];
+    let x86 = assume_canonical_memory_and_control_targets();
+    for mode in mode.as_ref().map_or(modes.as_slice(), std::slice::from_ref) {
+        let (context, target, lifter, (bytes, manifest)): (_, _, &dyn Lifter, _) = match *mode {
+            "arm" => (ARM, Target::Gba, &Gba, corpus!("arm")),
+            "thumb" => (THUMB, Target::Gba, &Gba, corpus!("thumb")),
+            // Fixture objects, near targets, and stack occupy canonical ranges.
+            "x86" => (LONG, Target::X86, &x86, corpus!("x86")),
+            _ => return Err(format!("unknown fixture architecture {mode:?}; expected arm, thumb or x86")),
+        };
+        load(mode, context, target, lifter, bytes, manifest, &mut inspect)?;
+    }
+    Ok(())
+}
+
+pub(super) struct Fixture<'a> {
+    pub mode: &'a str,
+    pub target: Target,
+    pub abi: &'static Abi<'static>,
+    pub lifter: &'a dyn Lifter,
+    pub names: BTreeMap<Address, String>,
+    pub roots: Vec<Address>,
+    pub readonly: Vec<(u64, &'a [u8])>,
+    context: ContextId,
+    code: Vec<(u64, &'a [u8])>,
+    mappings: Vec<ImageMapping>,
+    digest: String,
+}
+
+impl Fixture<'_> {
+    pub fn image(&self) -> Image<'_> {
+        Image {
+            origin: self.target.fixture_origin(),
+            digest: Some(&self.digest),
+            mappings: &self.mappings,
+            readonly: &self.readonly,
         }
-        Some("arm") => run_one("arm", ARM, &AAPCS, 4, Gba, corpus!("arm"), dossier),
-        Some("thumb") => run_one("thumb", THUMB, &AAPCS, 2, Gba, corpus!("thumb"), dossier),
-        // In this fixture, valid input objects and the stack occupy canonical
-        // ranges, and calls/returns and the immutable jump table target canonical code.
-        Some("x86") => run_one(
-            "x86",
-            LONG,
-            &SYSV,
-            1,
-            assume_canonical_memory_and_control_targets(),
-            corpus!("x86"),
-            dossier,
-        ),
-        Some(mode) => Err(format!(
-            "unknown fixture architecture {mode:?}; expected arm, thumb or x86"
-        )),
+    }
+
+    pub fn decode(&self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        let alignment = match self.target {
+            Target::X86 => 1,
+            Target::Gba if self.context == THUMB => 2,
+            Target::Gba => 4,
+        };
+        if address.context != self.context || !address.pc.is_multiple_of(alignment) {
+            return Ok(None);
+        }
+        for &(start, bytes) in &self.code {
+            if let Some(window) = address.pc.checked_sub(start)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| bytes.get(offset..))
+                .filter(|window| !window.is_empty())
+            {
+                return lifter.lift(Window { address, bytes: window }).map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 
-fn run_one(
+fn load(
     mode: &str,
     context: ContextId,
-    abi: &Abi<'_>,
-    instruction_alignment: u64,
-    lifter: impl Lifter,
-    (hex, manifest): (&str, &str),
-    dossier: bool,
+    target: Target,
+    lifter: &dyn Lifter,
+    hex: &str,
+    manifest: &str,
+    inspect: &mut impl FnMut(Fixture<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let image = hex
         .split_ascii_whitespace()
@@ -107,52 +144,16 @@ fn run_one(
     if roots.is_empty() {
         return Err(format!("missing {mode} fixture root"));
     }
-    let target = if mode == "x86" { Target::X86 } else { Target::Gba };
-    let digest = dossier.then(|| hex_digest(image_sha1(&image)));
-    let mappings = if dossier {
-        code.iter().chain(&readonly).map(|&(pc, bytes)| ImageMapping {
-            guest: Address { context, pc },
-            file_offset: pc - base,
-            len: bytes.len() as u64,
-        }).collect()
-    } else {
-        Vec::new()
-    };
-    super::inspect(
-        &format!("fixture {mode}"),
-        abi,
-        &names,
-        &roots,
-        &readonly,
-        dossier.then_some((target, Image {
-            origin: target.fixture_origin(),
-            digest: digest.as_deref(),
-            mappings: &mappings,
-            readonly: &readonly,
-        })),
-        |address| {
-            if address.context != context || !address.pc.is_multiple_of(instruction_alignment) {
-                return Ok(None);
-            }
-            for (start, bytes) in &code {
-                if let Some(window) = address
-                    .pc
-                    .checked_sub(*start)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .and_then(|offset| bytes.get(offset..))
-                    .filter(|window| !window.is_empty())
-                {
-                    return lifter
-                        .lift(Window {
-                            address,
-                            bytes: window,
-                        })
-                        .map(Some);
-                }
-            }
-            Ok(None)
-        },
-    )
+    let digest = hex_digest(image_sha1(&image));
+    let mappings = code.iter().chain(&readonly).map(|&(pc, bytes)| ImageMapping {
+        guest: Address { context, pc },
+        file_offset: pc - base,
+        len: bytes.len() as u64,
+    }).collect();
+    inspect(Fixture {
+        mode, target, context, lifter, names, roots, code, readonly, mappings, digest,
+        abi: match target { Target::Gba => &AAPCS, Target::X86 => &SYSV },
+    })
 }
 
 fn parse_pc(text: &str) -> Option<u64> {

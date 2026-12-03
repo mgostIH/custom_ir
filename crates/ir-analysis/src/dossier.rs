@@ -5,6 +5,8 @@
 //! Addresses are local to this module's address space; code addresses also include a context.
 mod function;
 mod objects;
+mod query;
+pub use query::query_focus;
 #[cfg(test)]
 mod tests;
 
@@ -16,7 +18,7 @@ use crate::{
 };
 use arch_common::{Abi, PointerDisplacement};
 use ir_core::{
-    ast::{BlockId, Function, Operand, Width},
+    ast::{BlockId, Function, Operand, RegId, Width},
     memory::MemoryContract,
     provenance::{Address, Provenance, Site},
 };
@@ -65,6 +67,9 @@ pub struct Image<'a> {
 /// about accesses the caller does not recognize.
 pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
 
+/// Architectural spelling of a physical IR register; `None` leaves it unnamed.
+pub type RegNameFn<'a> = dyn Fn(RegId) -> Option<&'static str> + 'a;
+
 /// Optional, independently supplied measurements or focused analysis requests.
 #[derive(Default)]
 pub struct Supplements<'a> {
@@ -73,6 +78,11 @@ pub struct Supplements<'a> {
     pub sat: &'a [SatSample],
     pub focus: &'a [Focus<'a>],
     pub hardware: Option<&'a HardwareLookup<'a>>,
+    pub reg_names: Option<&'a RegNameFn<'a>>,
+    /// Analysis-view precondition, not an assertion about the lossless lift.
+    pub assume_aligned_loads: bool,
+    /// Include annotated IR records in the dossier, in the same site namespace.
+    pub emit_ir: bool,
 }
 
 /// All borrowed IR, sites and logical observations describe one guest address space.
@@ -160,6 +170,15 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     write_header(out, input)?;
     function::write(out, input, &layout, &effects)?;
+    if input.supplements.emit_ir {
+        let mut bytes = Vec::new();
+        for &function in input.functions.keys() {
+            bytes.clear();
+            crate::brief::write_ir_with_layout(&mut bytes, input, function, &layout)?;
+            let ir = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            write_row(out, &json!({"kind": "annotated_l1", "function": address(function), "ir": ir}))?;
+        }
+    }
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     objects::write(out, input, &layout, &globals)?;
     for edge in input.discovery.edges() {
@@ -184,6 +203,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "format": FORMAT,
         "module": input.module,
         "analyzed_ir": input.view.name(),
+        "reg_names": query::register_names(input),
         "abi": {
             "name": input.abi_name,
             "stack_pointer": abi.stack_pointer.0,
@@ -200,6 +220,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             "callee_saved_regs": regs(abi.callee_saved),
         },
         "contracts": {
+            "aligned_dynamic_loads_assumed": input.supplements.assume_aligned_loads,
             "frame": frame_contract(input.frame),
             "frame_isolation": match input.frame {
                 FrameContract::AbiPrivateLocals => "ABI-conforming calls and unrelated ordinary stores cannot alias proved private allocated locals outside the call home area; no unmodeled call-accessible stack storage",

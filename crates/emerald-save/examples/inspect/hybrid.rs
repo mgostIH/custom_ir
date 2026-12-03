@@ -1,24 +1,26 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::BufReader,
+    io::{BufReader, Write},
     path::{Path, PathBuf},
 };
 
 use arch_common::image_sha1;
 use arch_gba::{
-    AAPCS, ARM, THUMB,
+    AAPCS, ARM, Gba, THUMB, assume_aligned_loads,
     bus::{Region, region},
     hardware::{Label, registers_at},
     trace::{Boundary, Bus, Step, Trace},
 };
 use emerald_save::trace_replay::{Stats, verify};
+use emerald_save::cartridge::{Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
 use ir_analysis::{
     AccessKind, Analysis, analyze_with_readonly,
     discover::{
-        DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind, ObservedTargets,
+        DiagnosticKind, Discovery, EdgeEvidence, ObservedTargetKind, ObservedTargets,
         discover_with_observed,
     },
+    dossier::{Image, Input, IrView, Supplements},
     frame::FrameContract,
     slice::{Seed, Slice, SliceGraph},
     value::optimize_with_fact_sources,
@@ -31,9 +33,11 @@ use ir_sat::resolve::PathSatResolver;
 
 use super::{
     dossier::hardware,
+    emit, Inspection,
+    options::{Format, Options},
     target::{Target, hex_digest},
-    real::{self, Program, ROM, ROM_END},
-    report::{self, Module, ir_site, operand, pc, preview, rows},
+    real::Program,
+    report::{Module, ir_site, operand, pc, preview, reg, rows},
 };
 
 #[path = "hybrid_dossier.rs"]
@@ -60,7 +64,7 @@ fn check_opcode(rom: &[u8], address: Address, opcode: u32) -> Result<bool, Strin
         THUMB => return Err("oversized Thumb opcode".into()),
         _ => return Err("not a GBA instruction context".into()),
     };
-    let image = real::rom_bytes(rom, address.pc, bytes)?;
+    let image = rom_bytes(rom, address.pc, bytes)?;
     if image != &opcode.to_le_bytes()[..bytes] {
         return Err(format!("recorded opcode {opcode:#x} disagrees with ROM bytes {image:02x?}"));
     }
@@ -430,7 +434,8 @@ fn show_slice(module: &Module<'_>, location: LocatedSite, graph: &SliceGraph, bu
     if let Some(operands) = operands {
         println!("  {label} backward from store at {}: {} may-dependence sites", location.label(module), slice.sites.len());
         for (kind, arg, data) in operands {
-            println!("    {kind} operand {}, entry registers {:?}; memory reads: {}", operand(arg), data.input_regs,
+            println!("    {kind} operand {}, entry registers [{}]; memory reads: {}", operand(arg),
+                preview(data.input_regs.iter().copied(), WITNESSES, |id| reg(Target::Gba, id)),
                 slice_sites(module, function, data.memory_reads));
         }
         println!("    branch decisions in store slice: {}", slice_sites(module, function, branch_sites(body, &slice)));
@@ -567,25 +572,25 @@ fn report_memory(memory: MemoryReport, module: &Module<'_>) {
     });
 }
 
-pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>, dossier: bool) -> Result<(), String> {
-    let mut paths = paths.into_iter().peekable();
-    if paths.peek().is_none() {
-        return Err(super::USAGE.into());
-    }
-    let real::Images { elf: elf_bytes, rom } = real::read_images(dir)?
+pub(super) fn run(
+    dir: &Path, paths: impl IntoIterator<Item = PathBuf>, options: &Options, out: &mut impl Write,
+) -> Result<(), String> {
+    let Images { elf: elf_bytes, rom } = read_images(dir)?
         .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
-    let elf = real::parse_elf(&elf_bytes)?;
-    let readonly = real::verified_rom(&elf, &rom)?;
+    let elf = parse_elf(&elf_bytes)?;
+    let readonly = verified_rom(&elf, &rom)?;
     let digest = image_sha1(&rom);
-    let mut captures = paths.map(|path| Capture::load(path, &rom, digest, &readonly))
+    let mut captures = paths.into_iter().map(|path| Capture::load(path, &rom, digest, &readonly))
         .collect::<Result<Vec<_>, _>>()?;
     let digest = hex_digest(digest);
-    if !dossier {
-        println!("=== Emerald hardware inspection — validated ROM SHA-1 {digest} ===");
+    if options.format != Format::Dossier {
+        writeln!(out, "=== Emerald hardware inspection — validated ROM SHA-1 {digest} ===")
+            .map_err(|error| error.to_string())?;
         for (i, data) in captures.iter().enumerate() {
-            println!("T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified {}",
+            writeln!(out, "T{} {}: mGBA {}, frame {}, keys {:#05x}; ROM opcodes checked {}, replay-only steps {}; verified {}",
                 i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
-                data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay);
+                data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay)
+                .map_err(|error| error.to_string())?;
         }
     }
     let addresses: BTreeSet<_> = captures.iter().flat_map(|data| &data.trace.steps)
@@ -594,23 +599,24 @@ pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>, dossier:
     for data in &mut captures {
         data.root = data.trace.steps.first().and_then(|step| program.entry_containing(step.address));
     }
-    let roots: BTreeSet<_> = captures.iter().filter_map(|data| data.root).collect();
+    let roots: Vec<_> = captures.iter().filter_map(|data| data.root).collect::<BTreeSet<_>>()
+        .into_iter().collect();
     let observations = observations(&captures, &program.names, |addr| program.entry_containing(addr));
-    if !dossier {
+    if options.format == Format::Text {
         let no_root = captures.iter().filter(|data| data.root.is_none()).count();
         println!("{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len());
         show_observation_hints(&observations, &program);
     }
     let mut discovered = discover_with_observed(
-        &roots.into_iter().collect::<Vec<_>>(), &AAPCS, &readonly, Limits::default(),
-        |address| program.decode(address), Some(&mut PathSatResolver::default()), &observations.targets,
+        &roots, &AAPCS, &readonly, options.limits,
+        |address| program.decode(address, &Gba), Some(&mut PathSatResolver::default()), &observations.targets,
     )?;
-    if !dossier {
+    if options.format == Format::Text {
         report_edges(&discovered, &program.names, &observations);
     }
     // Preserve the canonical artifact for dossier edge sites and saturation
     // counts. The final L1 copy gets its own surviving-site map.
-    let mut functions = if dossier {
+    let mut functions = if options.format != Format::Text {
         discovered.functions.clone()
     } else {
         std::mem::take(&mut discovered.functions)
@@ -620,49 +626,75 @@ pub(super) fn run(dir: &Path, paths: impl IntoIterator<Item = PathBuf>, dossier:
         provenance.insert(address, optimize_with_fact_sources(body, &discovered.provenance[&address])
             .map_err(|err| format!("optimize {}: {err}", named(&program.names, address)))?);
     }
-    let frame = if dossier { FrameContract::StrictFlatMemory } else { FrameContract::default() };
-    let analysis = analyze_with_readonly(&functions, &AAPCS, 100_000, &provenance, frame, &readonly)?;
+    let frame = if options.format == Format::Text { FrameContract::default() } else { FrameContract::StrictFlatMemory };
     let module = Module { names: &program.names, functions: &functions, provenance: &provenance, diagnostics: &discovered.diagnostics };
     let memory = MemoryReport::collect(&captures, &module, |address| program.entry_containing(address).is_some());
-    if dossier {
-        use ir_analysis::dossier::{Image, Input, IrView, Supplements};
-        use super::dossier;
-
-        let out = &mut std::io::stdout().lock();
-        dossier::write(out, Target::Gba, Input {
-            module: "Emerald hardware",
-            abi_name: Target::Gba.abi_name(),
-            abi: &AAPCS,
-            image: Image {
-                origin: "pokeemerald.gba matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
-                digest: Some(&digest),
-                mappings: &program.mappings(),
-                readonly: &readonly,
-            },
-            discovery: &discovered,
-            view: IrView::FactGuided,
-            functions: &functions,
-            provenance: &provenance,
-            analysis: &analysis,
-            memory: ir_passes::MemoryContract::Normal,
-            frame,
-            limits: Limits::default(),
-            supplements: Supplements { names: Some(&program.names), ..Default::default() },
-        })?;
-        return structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
-            .map_err(|error| error.to_string());
+    let mappings = program.mappings();
+    let image = Image {
+        origin: "pokeemerald.gba matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+        digest: Some(&digest),
+        mappings: &mappings,
+        readonly: &readonly,
+    };
+    let analysis = analyze_with_readonly(&functions, &AAPCS, 100_000, &provenance, frame, &readonly)?;
+    if options.format == Format::Text {
+        show_constants(&module, &analysis);
     }
-    show_constants(&module, &analysis);
-    report_memory(memory, &module);
-    report::show_module("Emerald hardware, fact-guided L1", &AAPCS, module, &analysis, false)
+    let exact_options = Options {
+        format: options.format,
+        limits: options.limits,
+        emit_ir: options.emit_ir,
+        ..Default::default()
+    };
+    emit(out, if options.assume_aligned_loads { &exact_options } else { options }, Target::Gba, &roots, Input {
+        module: "Emerald hardware",
+        abi_name: Target::Gba.abi_name(),
+        abi: &AAPCS,
+        image,
+        discovery: &discovered,
+        view: IrView::FactGuided,
+        functions: &functions,
+        provenance: &provenance,
+        analysis: &analysis,
+        memory: ir_passes::MemoryContract::Normal,
+        frame,
+        limits: options.limits,
+        supplements: Supplements { names: Some(&program.names), ..Default::default() },
+    })?;
+    match options.format {
+        Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
+            .map_err(|error| error.to_string()),
+        Format::Brief => writeln!(out, "Recorded hardware evidence (unmodified GBA lift): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
+                memory.cpu_total, memory.correlated, memory.dma.values().map(|entry| entry.0).sum::<usize>(),
+                memory.irq_enter, memory.irq_return)
+            .map_err(|error| error.to_string()),
+        Format::Text => {
+            report_memory(memory, &module);
+            Ok(())
+        }
+    }?;
+    if options.assume_aligned_loads {
+        // The capture does not prove the alignment precondition. Do not feed
+        // replay observations into the independent static aligned-load query.
+        let lifter = assume_aligned_loads();
+        super::inspect(out, options, Inspection {
+            label: "Emerald hardware — independent aligned-load query",
+            target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
+            image: Image {
+                origin: "pokeemerald.gba matched to capture; static aligned-load query over sampled ELF function extents without trace target hints; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
+                ..image
+            },
+            frame,
+        }, |address| program.decode(address, &lifter), true)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arch_common::{Lifter, Window};
-    use arch_gba::Gba;
-    use ir_analysis::discover::discover;
+    use ir_analysis::discover::{Limits, discover};
 
     #[test]
     fn correlates_only_unique_memory_sites_after_fact_optimization() -> Result<(), String> {
@@ -710,7 +742,6 @@ mod tests {
     #[test]
     fn replayed_thumb_dossier_attaches_edge_slice_and_dma_to_their_occurrences() -> Result<(), String> {
         use arch_gba::trace::Cpu;
-        use ir_analysis::dossier::{Image, Input, IrView, Supplements};
         use super::super::dossier::{self, rows};
 
         // The thunk jumps into a separately mapped function:
@@ -785,12 +816,12 @@ mod tests {
         let digest = hex_digest(digest);
         let generate = || -> Result<Vec<u8>, String> {
             let mut out = Vec::new();
-            dossier::write(&mut out, Target::Gba, Input {
+            dossier::write(&mut out, Input {
                 module: "replayed Thumb", abi_name: Target::Gba.abi_name(), abi: &AAPCS,
                 image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[] },
                 discovery: &discovery, view: IrView::FactGuided, functions: &functions, provenance: &provenance,
                 analysis: &analysis, memory: ir_passes::MemoryContract::Normal, frame, limits,
-                supplements: Supplements { names: Some(&names), ..Default::default() },
+                supplements: Supplements { names: Some(&names), hardware: dossier::hardware_map(Target::Gba), ..Default::default() },
             })?;
             structured::write(&mut out, &captures, &digest, &discovery, &observations, &module, &memory)
                 .map_err(|error| error.to_string())?;
