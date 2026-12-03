@@ -1,0 +1,3 @@
+{"source":[1,134217988],"target":[1,134217990],"origin":"human","kind":"branch"}
+{"source":[1,134217988],"target":[1,134217992],"origin":"observed","kind":"entry","evidence":"offline session sample 1"}
+{"source":[1,134217988],"target":[1,134217992],"origin":"human","kind":"call"}

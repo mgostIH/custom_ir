@@ -1,0 +1,155 @@
+use super::{Options, Target};
+use arch_common::{Abi, Lifted};
+use ir_analysis::{
+    discover::{Limits, discover},
+    dossier::Image,
+    frame::FrameContract,
+    index::{Header, Index, ObjectName, driver::DriverTiming},
+    project::Project,
+    whole,
+};
+use ir_core::provenance::Address;
+use ir_passes::MemoryContract;
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    time::{Duration, Instant},
+};
+
+pub(super) fn identity(target: Target) -> (&'static str, &'static str) {
+    match target {
+        Target::Gba => ("gba", "aapcs"),
+        Target::X86 => ("x86", "sysv"),
+    }
+}
+
+pub(super) fn project_contract(
+    project: &Project,
+    fallback: FrameContract,
+) -> Result<FrameContract, String> {
+    if project.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
+        return Err(
+            "project requires precise faults; canonical discovery uses normal memory".into(),
+        );
+    }
+    Ok(project.manifest.frame_contract().unwrap_or(fallback))
+}
+
+pub(super) struct Input<'a> {
+    pub target: Target,
+    pub abi: &'a Abi<'a>,
+    pub image: Image<'a>,
+    pub roots: BTreeMap<Address, String>,
+    pub names: &'a BTreeMap<Address, String>,
+    pub objects: Vec<ObjectName>,
+    pub start: Instant,
+}
+
+pub(super) fn build(
+    out: &mut impl Write,
+    options: &Options,
+    input: Input<'_>,
+    mut lift: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+) -> Result<(), String> {
+    let Input {
+        target,
+        abi,
+        image,
+        mut roots,
+        names,
+        objects,
+        start,
+    } = input;
+    let sha1 = image.digest.ok_or("index requires an image digest")?;
+    let (isa, abi_name) = identity(target);
+    let project = options.project.as_ref();
+    let mut frame = FrameContract::AbiPrivateLocals;
+    let clipped;
+    let readonly = if let Some(p) = project {
+        p.check_image(sha1, isa, abi_name)?;
+        frame = project_contract(p, frame)?;
+        roots.extend(p.entries.iter().map(|(&at, name)| (at, name.clone())));
+        clipped = p.readonly(image.readonly);
+        clipped.as_slice()
+    } else {
+        image.readonly
+    };
+    if roots.is_empty() {
+        return Err("no admitted function roots for index".into());
+    }
+    let mut limits = options.limits;
+    if !options.index.max_functions_explicit {
+        limits.max_functions = usize::MAX;
+    }
+    let one = Limits {
+        max_functions: 1,
+        ..limits
+    };
+    let mut contracts=vec![image.origin.to_owned(),format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional"),
+        "canonical L1; no egglog packs, entry-SP specialization, private-stack promotion or summary substitution; indirect closure only where statically established".into()];
+    if let Some(p) = project {
+        contracts.extend(
+            p.manifest
+                .contracts
+                .iter()
+                .map(|c| format!("project declaration: {c}")),
+        );
+    }
+    let load_us = start.elapsed().as_micros() as u64;
+    let mut decode_time = Duration::ZERO;
+    let mut canonical_time = Duration::ZERO;
+    let (mut functions, mut profile) =
+        whole::build_with_contract(&roots, abi, readonly, limits, frame, |root| {
+            let mut decoder = |at| {
+                let start = Instant::now();
+                let unit = lift(root, at);
+                decode_time += start.elapsed();
+                unit
+            };
+            let d = if let Some(p) = project {
+                p.discover(&[root], abi, readonly, one, &mut decoder, None)?
+            } else {
+                discover(&[root], abi, readonly, one, &mut decoder, None)?
+            };
+            canonical_time += d.canonical_time;
+            Ok(d)
+        })?;
+    for f in &mut functions {
+        if let Some(name) = roots
+            .get(&f.entry.into())
+            .or_else(|| names.get(&f.entry.into()))
+        {
+            f.name.clone_from(name);
+        }
+    }
+    for f in &mut profile.functions {
+        if let Some(name) = roots
+            .get(&f.entry.into())
+            .or_else(|| names.get(&f.entry.into()))
+        {
+            f.name.clone_from(name);
+        }
+    }
+    let index = Index {
+        header: Header {
+            sha1: sha1.into(),
+            isa: isa.into(),
+            abi: abi_name.into(),
+            view: "canonical".into(),
+            contracts,
+        },
+        functions,
+        objects,
+        annotations: ir_analysis::index::driver::annotations(project),
+    };
+    options.index.publish(
+        &index,
+        &profile,
+        DriverTiming {
+            load_us,
+            decode_us: decode_time.as_micros() as u64,
+            canonical_us: canonical_time.as_micros() as u64,
+        },
+        out,
+    )
+}

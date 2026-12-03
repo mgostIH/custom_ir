@@ -73,8 +73,9 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         IrView::FactGuided => {
             writeln!(out, "Fact-guided L1: core rules and definition facts from unconstrained entry; discovery sites are canonical L1")?;
         }
-        IrView::Clean { private_stack, .. } => {
-            writeln!(out, "Clean L1: core, compiler-idiom and VR4300 rules with definition facts; discovery sites are canonical L1")?;
+        IrView::Clean { private_stack, packs } => {
+            writeln!(out, "Clean L1: rule packs [{}] with definition facts; discovery sites are canonical L1",
+                packs.names().collect::<Vec<_>>().join(", "))?;
             writeln!(out, "  ABI entry SP alignment seeded: {}", input.frame == FrameContract::AbiPrivateLocals)?;
             if private_stack {
                 writeln!(out, "  Private-stack mem2reg: {}", ir_analysis::view::PRIVATE_STACK_CONTRACT)?;

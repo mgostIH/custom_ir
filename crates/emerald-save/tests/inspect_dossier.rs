@@ -292,6 +292,50 @@ fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
 }
 
 #[test]
+fn elf_index_still_answers_calls_without_the_rom_or_elf() -> Result<(),String> {
+    let dir = TestDir::new();
+    cartridge_fixture(&dir.0);
+    let index = dir.0.join("fixture.index");
+    let path = index.to_str().ok_or("non-UTF8 path")?;
+    let args = ["--real", dir.path(), "--index-all", "--index-out", path];
+    run(&args)?;
+    let first = fs::read(&index).map_err(|e| e.to_string())?;
+    run(&args)?;
+    assert_eq!(first, fs::read(&index).map_err(|e| e.to_string())?);
+    fs::remove_file(dir.0.join("pokeemerald.gba")).map_err(|e|e.to_string())?;
+    fs::remove_file(dir.0.join("pokeemerald.elf")).map_err(|e|e.to_string())?;
+    let callers=String::from_utf8(run(&["--query-index",path,"--callers","odd_load"])?).map_err(|e|e.to_string())?;
+    assert!(callers.contains("arbitrary_root"), "{callers}");
+    let callees=String::from_utf8(run(&["--query-index",path,"--callees","arbitrary_root"])?).map_err(|e|e.to_string())?;
+    assert!(callees.contains("odd_load"), "{callees}");
+    let mut broken = first;
+    *broken.last_mut().ok_or("empty snapshot")? ^= 1;
+    fs::write(&index, broken).map_err(|e| e.to_string())?;
+    assert!(run(&["--query-index",path,"--stats"]).is_err(), "damaged gzip trailer accepted");
+    Ok(())
+}
+
+#[test]
+fn raw_project_exposes_annotations_not_invented_accesses() -> Result<(),String> {
+    let project = concat!(env!("CARGO_MANIFEST_DIR"),"/../ir-analysis/tests/fixtures/project");
+    let image = format!("{project}/image.gba");
+    let dir = TestDir::new();
+    let index = dir.0.join("raw.index");
+    let path=index.to_str().ok_or("non-UTF8 path")?;
+    run(&["--rom",&image,"--project",project,"--index-all","--index-out",path])?;
+    let layout=String::from_utf8(run(&["--query-index",path,"--global-struct","02000000"])?)
+        .map_err(|e| e.to_string())?;
+    for label in ["fixture_state","counter"] {assert!(layout.contains(label),"{layout}");}
+    let span=String::from_utf8(run(&["--query-index",path,"--who-touches","02000001..02000004"])?)
+        .map_err(|e|e.to_string())?;
+    assert!(span.contains("overlay_root") && span.contains("observed direct access"),"{span}");
+    let brief=String::from_utf8(run(&["--rom",&image,"--project",project,"--format","brief"])?)
+        .map_err(|e|e.to_string())?;
+    assert!(brief.contains("overlay_root") && brief.contains("FixtureState"),"{brief}");
+    Ok(())
+}
+
+#[test]
 fn rom_does_not_authorize_an_inferred_indirect_target() -> Result<(), String> {
     // ldr r0, literal; bx r0; readonly Thumb pointer; then a valid Thumb opcode
     // at its destination. The file alone doesn't make that destination code.

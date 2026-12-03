@@ -6,16 +6,20 @@ use ir_analysis::{
     analyze_with_readonly,
     brief,
     dossier::{Image, ImageMapping, Input, IrView},
-    discover::{Limits, discover},
+    discover::{Discovery, Limits, discover},
     frame::FrameContract,
+    index::{Header, Index, driver::{self, DriverTiming, IndexOptions}},
+    project::{CodeRange, Project},
     view::prepare,
+    whole,
 };
-use ir_core::provenance::Address;
+use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use std::{
     collections::BTreeMap, env, error::Error, ffi::OsString, fs,
     io::{self, Write},
     path::PathBuf,
+    time::Instant,
 };
 #[path = "n64/dossier.rs"]
 mod dossier;
@@ -29,7 +33,48 @@ mod report;
 const USAGE: &str = "inspect_n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] \
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
-                     --mem2reg implies clean; the default L1 view is canonical.";
+                     --mem2reg implies clean; the default L1 view is canonical.\n\
+                     Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
+
+fn usage(out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "{USAGE}\n{}", driver::USAGE)
+}
+
+enum Boot {
+    Fixture(Vec<u8>),
+    Rom(image::Image),
+}
+
+struct Scan<'a> {
+    image: Image<'a>,
+    project: Option<&'a Project>,
+    rom: Option<&'a image::Image>,
+    frame: FrameContract,
+}
+
+impl Scan<'_> {
+    fn discover(
+        &self,
+        roots: &[Address],
+        limits: Limits,
+        decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    ) -> Result<Discovery, String> {
+        match self.project {
+            Some(project) => project.discover(roots, &O32, self.image.readonly, limits, decode, None),
+            None => discover(roots, &O32, self.image.readonly, limits, decode, None),
+        }
+    }
+}
+
+fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
+    if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
+        return None;
+    }
+    let word_end = addr.pc.checked_add(4)?;
+    let end = code.partition_point(|range| (range.context, range.start) <= (addr.context.0, addr.pc));
+    let range = code.get(end.checked_sub(1)?)?;
+    (range.context == addr.context.0 && word_end <= range.end).then_some(range.end)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -62,29 +107,24 @@ fn address(s: &str) -> Result<Address, String> {
 
 fn inspect(
     out: &mut impl Write,
-    entry: Address,
-    max_functions: usize,
+    roots: &[Address],
+    limits: Limits,
     output: Output,
-    image: Image<'_>,
-    rom: Option<&image::Image>,
+    scan: Scan<'_>,
     decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
 ) -> Result<(), Box<dyn Error>> {
-    let limits = Limits {
-        max_functions,
-        max_blocks_per_function: 512,
-        max_indirect_targets: 32,
-    };
+    let entry = roots[0];
     if output.format == Format::Text {
         writeln!(
             out,
             "Root {:#018x}; limits: {} functions, {} lifted blocks/function, {} indirect targets/site",
-            entry.pc, max_functions, limits.max_blocks_per_function, limits.max_indirect_targets
+            entry.pc, limits.max_functions, limits.max_blocks_per_function, limits.max_indirect_targets
         )?;
     } else if output.format == Format::Brief {
         writeln!(out, "Root {:#018x}", entry.pc)?;
     }
-    let d = discover(&[entry], &O32, image.readonly, limits, decode, None)?;
-    let frame = FrameContract::AbiPrivateLocals;
+    let d = scan.discover(roots, limits, decode)?;
+    let frame = scan.frame;
     let view = output.view;
     let prepared: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = (view != IrView::Canonical).then(|| {
         d.functions.iter().map(|(&entry, body)| {
@@ -95,11 +135,15 @@ fn inspect(
     }).transpose()?;
     let (functions, provenance) = prepared.as_ref()
         .map_or((&d.functions, &d.provenance), |(bodies, sources)| (bodies, sources));
-    let analysis = analyze_with_readonly(functions, &O32, 100_000, provenance, frame, image.readonly)?;
+    let analysis = analyze_with_readonly(
+        functions, &O32, 100_000, provenance, frame, scan.image.readonly,
+    )?;
     let mut input = Input {
-        functions, provenance, view, frame, ..dossier::input(&d, &analysis, limits, image)
+        functions, provenance, view, frame, ..dossier::input(&d, &analysis, limits, scan.image)
     };
     input.supplements.emit_ir = output.emit_ir;
+    input.supplements.project = scan.project;
+    input.supplements.names = scan.project.map(|project| &project.entries);
     match output.format {
         Format::Text => {
             report::show(out, &input)?;
@@ -113,7 +157,7 @@ fn inspect(
             brief::write(out, &input)?;
         }
         Format::Dossier => {
-            let header = rom.map(|rom| {
+            let header = scan.rom.map(|rom| {
                 (rom.order.name(), serde_json::json!({
                     "entry": { "context": rom.entry.context.0, "pc": format!("{:#x}", rom.entry.pc) },
                     "title": rom.title,
@@ -143,6 +187,11 @@ fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
+    let (index, args) = IndexOptions::peel_os(args)?;
+    if index.run_query(out)? {
+        return Ok(());
+    }
+    let has_inspection_args = !args.is_empty();
     let mut args = args.into_iter().peekable();
     let mut rom = None;
     let mut fixture = false;
@@ -205,18 +254,18 @@ fn run(
                     machine = arg == "--dossier"
                         || arg == "--format" && args.peek().is_some_and(|arg| arg == "dossier");
                 }
-                if machine {
-                    writeln!(err, "{USAGE}")?;
-                } else {
-                    writeln!(out, "{USAGE}")?;
-                }
+                if machine { usage(err)?; } else { usage(out)?; }
                 return Ok(());
             }
             _ => return Err(USAGE.into()),
         }
     }
-    let limit = max_functions.unwrap_or(16);
-    let output = Output {
+    let limits = Limits {
+        max_functions: max_functions.unwrap_or(if index.index_out.is_some() { usize::MAX } else { 16 }),
+        max_blocks_per_function: 512,
+        max_indirect_targets: 32,
+    };
+    let mut output = Output {
         format: format.unwrap_or(Format::Text),
         view: match (view, mem2reg) {
             (Some(IrView::Canonical | IrView::FactGuided), true) => {
@@ -227,105 +276,207 @@ fn run(
         },
         emit_ir,
     };
-    if fixture {
-        let bytes = fixture::image();
-        let ro = [(fixture::CODE, bytes.as_slice())];
-        let mappings = [ImageMapping {
-            guest: fixture::ENTRY,
-            file_offset: 0,
-            len: bytes.len() as u64,
-        }];
-        let digest = (output.format != Format::Text)
-            .then(|| dossier::sha1_hex(arch_common::image_sha1(&bytes)));
-        let metadata = dossier::fixture_image(&mappings, &ro, digest.as_deref());
-        if output.format != Format::Dossier {
-            writeln!(
-                out,
-                "Offline VR4300 O32 fixture; entry={:#018x}, helper={:#018x}, switch table={:#018x}",
-                fixture::ENTRY.pc,
-                fixture::HELPER.pc,
-                fixture::TABLE
-            )?;
-            writeln!(
-                out,
-                "RAM={:#018x}; return sentinel={:#018x}; only the linked fixture image is immutable",
-                fixture::RAM,
-                fixture::STOP
-            )?;
-        }
-        return inspect(
-            out,
-            entry.unwrap_or(fixture::ENTRY),
-            limit,
-            output,
-            metadata,
-            None,
-            |addr| fixture::decode(&bytes, addr),
-        );
+    if index.index_out.is_some() && (format.is_some() || emit_ir || output.view != IrView::Canonical) {
+        return Err("--index-all uses the canonical L1 view and cannot emit inspection formats or IR".into());
     }
-    let Some(path) = rom else {
-        if entry.is_some() || max_functions.is_some() || format.is_some() || emit_ir || view.is_some() || mem2reg {
+    let load_started = index.profile_out.as_ref().map(|_| Instant::now());
+    let boot = if fixture {
+        Boot::Fixture(fixture::image())
+    } else if let Some(path) = rom {
+        let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Boot::Rom(image::Image::parse(raw)?)
+    } else {
+        if has_inspection_args || index.project.is_some() || index.index_out.is_some() {
             return Err(USAGE.into());
         }
         writeln!(out, "SKIP: pass --rom PATH or --fixture")?;
         return Ok(());
     };
-    let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let image = image::Image::parse(raw)?;
-    let digest = dossier::sha1_hex(image.sha1);
-    if output.format != Format::Dossier {
-        writeln!(out, "ROM order: {}; normalized .z64 SHA-1: {digest}", image.order)?;
-        writeln!(
-            out,
-            "Title: {:?}; media: {:#04x}; cart ID: {:?}; region: {:#04x}; CRC1={:08x} CRC2={:08x}",
-            image.title, image.media, image.code, image.region, image.crc1, image.crc2
-        )?;
+    let fixture_readonly;
+    let fixture_code = fixture::TEXT.map(|range| CodeRange {
+        context: MIPS.0, start: range.start, end: range.end,
+    });
+    let rom_code;
+    let (rom, mapping, code, base_readonly, origin, digest) = match &boot {
+        Boot::Fixture(bytes) => {
+            fixture_readonly = [(fixture::CODE, bytes.as_slice())];
+            let digest = (output.format != Format::Text || index.project.is_some() || index.index_out.is_some())
+                .then(|| dossier::sha1_hex(arch_common::image_sha1(bytes)));
+            (None, ImageMapping { guest: fixture::ENTRY, file_offset: 0, len: bytes.len() as u64 },
+             fixture_code.as_slice(), fixture_readonly.as_slice(), "n64_linked_fixture_image", digest)
+        }
+        Boot::Rom(rom) => {
+            let span = rom.kernel_range();
+            rom_code = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
+            (Some(rom), ImageMapping {
+                guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start,
+            }, rom_code.as_slice(), &[][..], "n64_rom_normalized_z64_boot_decode_only",
+             Some(dossier::sha1_hex(rom.sha1)))
+        }
+    };
+    let mut project = index.project.as_deref().map(Project::load).transpose()?;
+    if let Some(project) = &project {
+        project.check_image(digest.as_deref().ok_or("missing project image digest")?, "mips", "o32")?;
+        if project.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
+            return Err("inspect_n64 discovery does not support the precise-faults project contract".into());
+        }
     }
-    let span = image.kernel_range();
-    let mappings = [ImageMapping {
-        guest: image.entry,
-        file_offset: image::BOOT_START as u64,
-        len: span.end - span.start,
-    }];
-    if output.format != Format::Dossier {
-        writeln!(
-            out,
-            "Header entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
-            image.entry.pc,
-            mappings[0].file_offset + mappings[0].len,
-            span.start,
-            span.end
-        )?;
+    let root = entry.unwrap_or(mapping.guest);
+    if code_end(code, root).is_none() {
+        let scope = if fixture { "the linked fixture text" } else { "the mapped boot payload" };
+        return Err(format!("entry {:#x} outside {scope}", root.pc).into());
     }
-    let root = entry.unwrap_or(image.entry);
-    if !span.contains(&root.pc) {
-        return Err(format!(
-            "entry {:#x} outside the mapped boot payload",
-            root.pc
-        ).into());
+    let declared_code = project.as_ref().filter(|p| !p.manifest.code.is_empty())
+        .map(|p| p.intersect_code(code));
+    let code = declared_code.as_deref().unwrap_or(code);
+    if declared_code.is_some() && code_end(code, root).is_none() {
+        return Err(format!("entry {:#x} excluded by project code ranges", root.pc).into());
+    }
+    if let Some(project) = &mut project {
+        for (addr, _) in project.entries.extract_if(.., |&addr, _| code_end(code, addr).is_none()) {
+            writeln!(err, "Ignoring project entry {:#x}/ctx{} outside admitted executable code",
+                addr.pc, addr.context.0)?;
+        }
+        for hint in project.targets.extract_if(.., |hint|
+            code_end(code, hint.source).is_none() || code_end(code, hint.target).is_none())
+        {
+            writeln!(err, "Ignoring project target {:#x}/ctx{} -> {:#x}/ctx{} outside admitted executable code",
+                hint.source.pc, hint.source.context.0, hint.target.pc, hint.target.context.0)?;
+        }
+    }
+    let project = project.as_ref();
+    let frame = project.and_then(|p| p.manifest.frame_contract()).unwrap_or_default();
+    if let IrView::Clean { ref mut packs, private_stack } = output.view {
+        if private_stack && frame != FrameContract::AbiPrivateLocals {
+            return Err("--mem2reg requires the abi-private-locals project contract".into());
+        }
+        if let Some(selected) = project.and_then(|p| p.manifest.selected_rule_packs()) {
+            *packs = selected;
+        }
+    }
+    let readonly = project.filter(|p| !base_readonly.is_empty() && !p.manifest.memory.is_empty())
+        .map(|p| p.readonly(base_readonly));
+    let image = Image {
+        origin,
+        digest: digest.as_deref(),
+        mappings: std::slice::from_ref(&mapping),
+        readonly: readonly.as_deref().unwrap_or(base_readonly),
+    };
+    let scan = Scan { image, project, rom, frame };
+    let mut roots = vec![root];
+    if let Some(project) = project {
+        roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));
+    }
+    let decode = |addr| {
+        let ceiling = if declared_code.is_some() {
+            let Some(end) = code_end(code, addr) else { return Ok(None) };
+            Some(end)
+        } else {
+            None
+        };
+        match &boot {
+            Boot::Fixture(bytes) => fixture::decode(bytes, addr, ceiling),
+            Boot::Rom(rom) => rom.decode(addr, ceiling),
+        }
+    };
+    if index.index_out.is_some() {
+        if fixture && entry.is_none() && code_end(code, fixture::HELPER).is_some()
+            && !project.is_some_and(|p| p.entries.contains_key(&fixture::HELPER))
+        {
+            roots.push(fixture::HELPER);
+        }
+        let entries = roots.into_iter()
+            .map(|addr| {
+                let name = project.and_then(|p| p.annotations.function_name(addr)
+                    .or_else(|| p.entries.get(&addr).map(String::as_str)));
+                let name = name.or(match (fixture, addr) {
+                    (true, fixture::ENTRY) => Some("entry"),
+                    (true, fixture::HELPER) => Some("helper"),
+                    _ => None,
+                }).map_or_else(|| format!("{:#x}", addr.pc), str::to_owned);
+                (addr, name)
+            }).collect::<BTreeMap<_, _>>();
+        let frame_name = match frame {
+            FrameContract::AbiPrivateLocals => "abi-private-locals",
+            FrameContract::StrictFlatMemory => "strict-flat-memory",
+        };
+        let mut contracts = vec!["normal".to_owned(), frame_name.to_owned(), origin.to_owned()];
+        if rom.is_some() {
+            contracts.push("reachable_mapped_boot_only_no_rom_scan".to_owned());
+        }
+        if let Some(project) = project {
+            contracts.extend(project.manifest.contracts.iter().map(|name| format!("project:{name}")));
+        }
+        let micros = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let mut timing = DriverTiming {
+            load_us: load_started.map_or(0, |started| micros(started.elapsed())),
+            ..DriverTiming::default()
+        };
+        let single = Limits { max_functions: 1, ..limits };
+        let (functions, profile) = whole::build_with_contract(&entries, &O32, image.readonly, limits, frame, |root| {
+            let d = scan.discover(&[root], single, |addr| {
+                let started = load_started.map(|_| Instant::now());
+                let result = decode(addr);
+                timing.decode_us = timing.decode_us.saturating_add(started.map_or(0, |t| micros(t.elapsed())));
+                result
+            })?;
+            timing.canonical_us = timing.canonical_us.saturating_add(micros(d.canonical_time));
+            Ok(d)
+        })?;
+        let snapshot = Index {
+            header: Header {
+                sha1: digest.ok_or("missing index image digest")?,
+                isa: "mips".to_owned(),
+                abi: "o32".to_owned(),
+                view: "canonical_discovery_l1".to_owned(),
+                contracts,
+            },
+            functions,
+            objects: Vec::new(),
+            annotations: driver::annotations(project),
+        };
+        index.publish(&snapshot, &profile, timing, out)?;
+        return Ok(());
     }
     if output.format != Format::Dossier {
-        if matches!(output.view, IrView::Clean { .. }) {
+        if let Some(rom) = rom {
+            let digest = image.digest.ok_or("missing ROM digest")?;
+            writeln!(out, "ROM order: {}; normalized .z64 SHA-1: {digest}", rom.order)?;
             writeln!(
                 out,
-                "Analyzing startup bytes; ABI entry SP alignment is an analysis precondition, not boot evidence. No immutable RDRAM, initial register values, DMA overlays or TLB aliases."
+                "Title: {:?}; media: {:#04x}; cart ID: {:?}; region: {:#04x}; CRC1={:08x} CRC2={:08x}",
+                rom.title, rom.media, rom.code, rom.region, rom.crc1, rom.crc2
             )?;
+            writeln!(
+                out,
+                "Header entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
+                rom.entry.pc, mapping.file_offset + mapping.len, rom.entry.pc, rom.entry.pc + mapping.len
+            )?;
+            if matches!(output.view, IrView::Clean { .. }) && frame == FrameContract::AbiPrivateLocals {
+                writeln!(
+                    out,
+                    "Analyzing startup bytes; ABI entry SP alignment is an analysis precondition, not boot evidence. No immutable RDRAM, initial register values, DMA overlays or TLB aliases."
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Analyzing startup bytes, not assuming immutable RDRAM, initial registers, DMA overlays or TLB aliases."
+                )?;
+            }
         } else {
             writeln!(
                 out,
-                "Analyzing startup bytes, not assuming immutable RDRAM, initial registers, DMA overlays or TLB aliases."
+                "Offline VR4300 O32 fixture; entry={:#018x}, helper={:#018x}, switch table={:#018x}",
+                fixture::ENTRY.pc, fixture::HELPER.pc, fixture::TABLE
+            )?;
+            writeln!(
+                out,
+                "RAM={:#018x}; return sentinel={:#018x}; only the linked fixture image is immutable",
+                fixture::RAM, fixture::STOP
             )?;
         }
     }
-    let metadata = Image {
-        origin: "n64_rom_normalized_z64_boot_decode_only",
-        digest: Some(&digest),
-        mappings: &mappings,
-        readonly: &[],
-    };
-    inspect(out, root, limit, output, metadata, Some(&image), |addr| {
-        image.decode(addr)
-    })
+    inspect(out, &roots, limits, output, scan, decode)
 }
 
 #[cfg(test)]
@@ -338,6 +489,122 @@ mod tests {
         let mut err = Vec::new();
         run(args.iter().copied().map(OsString::from), &mut out, &mut err)?;
         Ok((String::from_utf8(out)?, String::from_utf8(err)?))
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> io::Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = env::temp_dir().join(format!(
+                "custom-ir-inspect-n64-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fixture_index_roundtrips_and_queries_without_rom() -> Result<(), Box<dyn Error>> {
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("fixture.index");
+        let profile = scratch.0.join("profile.json");
+        let index_file = path.to_str().ok_or("non-UTF8 scratch path")?;
+        let profile_file = profile.to_str().ok_or("non-UTF8 profile path")?;
+        let build = ["--fixture", "--index-all", "--index-out", index_file];
+        let (_, err) = cli(&[build.as_slice(), &["--profile-out", profile_file]].concat())?;
+        assert!(err.is_empty());
+        let first = fs::read(&path)?;
+        let stats = serde_json::from_slice::<Value>(&fs::read(profile)?)?;
+        assert!(stats["driver"]["decode_us"].is_u64() && stats["serialization_us"].is_u64());
+        cli(&build)?;
+        assert_eq!(first, fs::read(&path)?);
+        let snapshot = Index::read(first.as_slice())?;
+        assert_eq!((snapshot.header.isa.as_str(), snapshot.header.abi.as_str()), ("mips", "o32"));
+        assert_eq!(snapshot.functions.len(), 2);
+        assert!(snapshot.functions.iter().all(|f| f.failure.is_none()));
+        let (out, err) = cli(&[
+            "--query-index", index_file, "--stats", "--callers", "0x80001100", "--callees", "entry",
+            "--who-touches", "0x80001200", "--global-struct", "0x80001200", "--top-globals", "2",
+        ])?;
+        assert!(err.is_empty());
+        assert!(out.contains("functions: 2"), "{out}");
+        assert!(out.contains("entry@0xffffffff80001000/ctx0"), "{out}");
+        assert!(out.contains("helper@0xffffffff80001100/ctx0"), "{out}");
+        assert!(out.contains("0xffffffff80001014/ctx0"), "{out}");
+        assert!(cli(&["--query-index", index_file, "--fixture", "--stats"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rom_project_roots_and_hints_are_bounded_by_boot_mapping() -> Result<(), Box<dyn Error>> {
+        let scratch = Scratch::new()?;
+        let mut rom = vec![0; image::BOOT_START];
+        let root = fixture::ENTRY.pc;
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&(root as u32).to_be_bytes());
+        let words = [
+            0x3c09_8000, 0x8d39_1028, 0x0320_f809, 0, // load t9 from root+40, jalr ra,t9; nop
+            0x0000_000d, 0, // +16: human local-target hint
+            0x03e0_0008, 0, // +24: reported callback hint
+            0x03e0_0008, 0, // +32: independent project entry
+            (root + 48) as u32, 0, // +40: decode-only bytes, not immutable runtime memory
+            0x03e0_0008, 0, // +48: mapped but must not be discovered by scanning/folding
+        ];
+        rom.extend(words.into_iter().flat_map(u32::to_be_bytes));
+        let digest = dossier::sha1_hex(arch_common::image_sha1(&rom));
+        let rom_path = scratch.0.join("synthetic.z64");
+        let index_path = scratch.0.join("boot.index");
+        let facts = scratch.0.join("facts");
+        fs::create_dir(&facts)?;
+        fs::write(&rom_path, rom)?;
+        fs::write(scratch.0.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sha1": digest, "isa": "mips", "abi": "o32",
+            "code": [{"context": MIPS.0, "start": root, "end": root + 64}],
+            "memory": [{"kind": "immutable", "start": root, "end": root + 64}],
+        }))?)?;
+        fs::write(facts.join("entries.jsonl"), format!(
+            "{{\"address\":[0,{}],\"name\":\"extra\"}}\n\
+             {{\"address\":[0,{}],\"name\":\"outside\"}}\n", root + 32, root + 56,
+        ))?;
+        fs::write(facts.join("targets.jsonl"), format!(
+            "{{\"source\":[0,{}],\"target\":[0,{}],\"origin\":\"human\",\"kind\":\"branch\"}}\n\
+             {{\"source\":[0,{}],\"target\":[0,{}],\"origin\":\"observed\",\"kind\":\"call\",\"evidence\":\"sample-1\"}}\n\
+             {{\"source\":[0,{}],\"target\":[0,{}],\"origin\":\"human\",\"kind\":\"entry\"}}\n",
+            root + 8, root + 16, root + 8, root + 24, root + 8, root + 56,
+        ))?;
+        fs::write(facts.join("annotations.jsonl"), format!(
+            "{{\"type\":\"fn\",\"address\":[0,{}],\"name\":\"ExtraNamed\"}}\n", root + 32,
+        ))?;
+        let (_, err) = cli(&[
+            "--rom", rom_path.to_str().ok_or("non-UTF8 ROM path")?,
+            "--project", scratch.0.to_str().ok_or("non-UTF8 project path")?,
+            "--index-all", "--index-out", index_path.to_str().ok_or("non-UTF8 index path")?,
+        ])?;
+        assert!(err.contains("Ignoring project entry") && err.contains("Ignoring project target"), "{err}");
+        let snapshot = Index::read(fs::read(&index_path)?.as_slice())?;
+        assert!(snapshot.header.contracts.iter().any(|c| c == "reachable_mapped_boot_only_no_rom_scan"));
+        let boot = snapshot.functions.iter().find(|f| f.entry.1 == root).ok_or("missing boot root")?;
+        assert!(boot.unresolved, "project evidence cannot prove the unresolved transfer");
+        for (target, kind) in [(root + 16, "human:branch"), (root + 24, "trace:project_call")] {
+            assert!(boot.calls.iter().any(|edge| edge.source.1 == root + 8
+                && edge.target.1 == target && edge.kind == kind));
+        }
+        assert!(!boot.calls.iter().any(|edge| edge.target.1 >= root + 48));
+        assert!(snapshot.functions.iter().any(|f| f.entry.1 == root + 24));
+        assert!(snapshot.functions.iter().any(|f| f.entry.1 == root + 32 && f.name == "ExtraNamed"));
+        assert!(!snapshot.functions.iter().any(|f| f.entry.1 >= root + 48));
+        let (query, _) = cli(&["--query-index", index_path.to_str().ok_or("non-UTF8 index path")?,
+            "--callees", "ExtraNamed"])?;
+        assert!(query.contains(&format!("ExtraNamed@{:#x}/ctx0 [human]", root + 32)), "{query}");
+        Ok(())
     }
 
     #[test]
@@ -404,7 +671,7 @@ mod tests {
         assert_eq!(rows, plain_rows);
         assert_eq!(
             cli(&["--help", "--format", "dossier"])?,
-            (String::new(), format!("{USAGE}\n")),
+            (String::new(), format!("{USAGE}\n{}\n", driver::USAGE)),
         );
         Ok(())
     }
@@ -464,7 +731,7 @@ mod tests {
             (&["--view", "guided", "--mem2reg"], "requires --view clean"),
         ] {
             let args = [&["--fixture"][..], flags].concat();
-            assert!(cli(&args).unwrap_err().to_string().contains(message));
+            assert!(cli(&args).expect_err("invalid or ambiguous request").to_string().contains(message));
         }
         assert!(cli(&["--view", "clean"]).is_err());
         assert!(cli(&["--mem2reg"]).is_err());

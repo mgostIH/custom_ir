@@ -320,7 +320,10 @@ fn independently_witnessed_callbacks_are_bounded_roots_not_invented_calls() -> R
     let limits = Limits { max_functions: 1, ..Limits::default() };
     let result = discover_with_observed(&[BX], &AAPCS, &[], limits, decode_bx, None, &observed)?;
     assert_eq!(result.functions.len(), 1);
-    assert!(result.edges().is_empty());
+    assert!(result.edges().iter().any(|edge| {
+        edge.function == BX && edge.source == BX && edge.target == CALLBACK
+            && edge.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)
+    }));
     assert!(result.diagnostics.iter().any(|d| d.source == BX && d.target == Some(CALLBACK) && d.kind == DiagnosticKind::FunctionLimit));
     Ok(())
 }
@@ -338,7 +341,13 @@ fn observed_targets_share_the_per_site_cap_and_the_decoder_can_reject_either_kin
             decode_bx(address)
         }, None, &observed)?;
         assert_eq!(decoded, [BX, MISSING]);
-        assert!(result.edges().is_empty());
+        if kind == ObservedTargetKind::ExternalEntry {
+            assert!(result.edges().iter().any(|edge| {
+                edge.source == BX && edge.target == MISSING && edge.evidence == EdgeEvidence::Dynamic(kind)
+            }));
+        } else {
+            assert!(result.edges().is_empty());
+        }
         assert!(result.diagnostics.iter().any(|d| d.source == BX && d.target == Some(MISSING) && d.kind == DiagnosticKind::Unavailable));
         for kind in [DiagnosticKind::IndirectLimit, DiagnosticKind::ResidualIndirect] {
             assert!(result.diagnostics.iter().any(|d| d.source == BX && d.kind == kind));

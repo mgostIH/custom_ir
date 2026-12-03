@@ -18,15 +18,18 @@ pub mod effects;
 mod extract;
 pub mod frame;
 pub mod globals;
+pub mod index;
 pub mod layout;
 mod literal;
 pub mod mem2reg;
 pub mod model;
 mod module;
+pub mod project;
 pub mod slice;
 pub mod solve;
 pub mod stride;
 pub mod value;
+pub mod whole;
 pub mod view;
 pub use literal::ImmutableLiteral;
 pub use model::{

@@ -14,7 +14,9 @@ use ir_core::{
 use std::{collections::{BTreeMap, HashMap}, io::{self, Write}};
 
 pub(super) fn header(out: &mut impl Write, input: &Input<'_>, function: Address, body: &Function) -> io::Result<()> {
-    let name = input.supplements.names.and_then(|m| m.get(&function)).map_or(body.name.as_str(), String::as_str);
+    let name = input.supplements.project.and_then(|project| project.function_name(function))
+        .or_else(|| input.supplements.names.and_then(|m| m.get(&function)).map(String::as_str))
+        .unwrap_or(body.name.as_str());
     write!(out, "L1 @{} {name:?}(", Addr(function))?;
     list(out, &body.params, ", ", |out, param| write!(out, "{param}"))?;
     write!(out, ") -> (")?;

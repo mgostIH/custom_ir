@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "sha1": "889f82b927e5606e58d8dbf36c2c2cde5274b4e8",
+  "isa": "gba",
+  "abi": "aapcs",
+  "contracts": ["abi-private-locals", "normal"],
+  "rule_packs": ["core", "idioms", "arch_arm"],
+  "code": [{"context": 1, "start": 134217984, "end": 134217994}],
+  "memory": [
+    {"kind": "mutable", "start": 33554432, "end": 33554436},
+    {"kind": "mmio", "start": 67108864, "end": 67108868},
+    {"kind": "immutable", "start": 134217996, "end": 134218000}
+  ]
+}

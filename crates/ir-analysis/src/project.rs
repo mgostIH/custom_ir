@@ -1,0 +1,599 @@
+//! Image-bound project declarations and non-proof annotations.
+//!
+//! A project may restrict code and immutable data, never grant permission to
+//! decode bytes or treat a memory location as constant on its own. Load and
+//! validate the project, check the exact image identity, then clip independent
+//! image admission before using the facts.
+pub(crate) mod render;
+
+use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, index::Pc};
+use arch_common::{Abi, Lifted};
+use ir_core::{ast::ContextId, memory::MemoryContract, provenance::Address};
+use ir_passes::saturate::RulePacks;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::{BTreeMap, BTreeSet}, fs, io::{self, BufRead, BufReader}, path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub version: u32,
+    pub sha1: String,
+    pub isa: String,
+    pub abi: String,
+    #[serde(default)]
+    pub contracts: Vec<String>,
+    #[serde(default)]
+    pub rule_packs: Vec<String>,
+    #[serde(default)]
+    pub code: Vec<CodeRange>,
+    #[serde(default)]
+    pub memory: Vec<MemoryRange>,
+}
+
+/// One mode-specific half-open range; the caller must still check its byte mapping.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeRange {
+    pub context: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl CodeRange {
+    pub fn contains(self, address: Address, len: u64) -> bool {
+        len != 0 && self.context == address.context.0 && self.start <= address.pc
+            && address.pc.checked_add(len).is_some_and(|end| end <= self.end)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind { Immutable, Mutable, Mmio }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRange {
+    pub start: u64,
+    pub end: u64,
+    pub kind: MemoryKind,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetOrigin { Human, Observed }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind { Branch, Call, Entry }
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct TargetHint {
+    pub source: Address,
+    pub target: Address,
+    /// `Observed` is an externally reported sample, not a witness verified by this loader.
+    pub origin: TargetOrigin,
+    pub kind: TargetKind,
+    pub evidence: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetRecord {
+    source: Pc,
+    target: Pc,
+    origin: TargetOrigin,
+    kind: TargetKind,
+    evidence: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryRecord { address: Pc, name: String }
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Annotations {
+    pub functions: Vec<FunctionAnnotation>,
+    pub objects: Vec<ObjectAnnotation>,
+    pub structs: Vec<StructAnnotation>,
+    pub fields: Vec<FieldAnnotation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionAnnotation { pub address: Pc, pub name: String }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind { Global, Cell }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectAnnotation { pub base: u64, pub kind: ObjectKind, pub name: String }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructAnnotation { pub base: u64, pub kind: ObjectKind, pub name: String }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldDirection { Read, Write, ReadWrite }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldAnnotation {
+    pub base: u64,
+    pub kind: ObjectKind,
+    pub offset: i64,
+    pub name: String,
+    /// Access width in bits, not an allocation extent or a type constraint.
+    pub width: Option<u16>,
+    pub direction: Option<FieldDirection>,
+}
+
+impl FieldAnnotation {
+    /// Check only a witnessed operation at this field offset. Missing evidence is not a conflict.
+    pub fn conflicts(&self, observed_width_bits: u16, write: bool) -> bool {
+        self.width.is_some_and(|width| width != observed_width_bits)
+            || matches!((self.direction, write), (Some(FieldDirection::Read), true) | (Some(FieldDirection::Write), false))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnnotationRecord {
+    Fn(FunctionAnnotation),
+    Global(GlobalAnnotation),
+    Cell(GlobalAnnotation),
+    Struct(StructAnnotation),
+    Field(FieldAnnotation),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GlobalAnnotation { base: u64, name: String }
+
+impl Annotations {
+    pub fn validate(&self) -> Result<(), String> {
+        unique(self.functions.iter().map(|ann| (ann.address, ann.name.as_str())), "function annotation")?;
+        unique(self.objects.iter().map(|ann| ((ann.base, ann.kind), ann.name.as_str())), "object annotation")?;
+        unique(self.structs.iter().map(|ann| ((ann.base, ann.kind), ann.name.as_str())), "struct annotation")?;
+        unique(self.fields.iter().map(|ann| ((ann.base, ann.kind, ann.offset), ann.name.as_str())), "field annotation")?;
+        for ann in &self.fields {
+            if ann.width == Some(0) {
+                return Err(format!("zero width for field {:?}", ann.name));
+            }
+            if ann.kind == ObjectKind::Global {
+                let bytes = u64::from(ann.width.unwrap_or(1)).div_ceil(8);
+                if ann.base.checked_add_signed(ann.offset).and_then(|start| start.checked_add(bytes - 1)).is_none() {
+                    return Err(format!("address overflow for field {:?}", ann.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn function_name(&self, address: Address) -> Option<&str> {
+        self.function_entry_name(address.into())
+    }
+
+    pub fn function_entry_name(&self, address: Pc) -> Option<&str> {
+        self.functions.iter().find(|ann| ann.address == address).map(|ann| ann.name.as_str())
+    }
+
+    pub fn object_name(&self, base: u64, kind: ObjectKind) -> Option<&str> {
+        self.objects.iter().find(|ann| (ann.base, ann.kind) == (base, kind)).map(|ann| ann.name.as_str())
+    }
+
+    pub fn struct_name(&self, base: u64, kind: ObjectKind) -> Option<&str> {
+        self.structs.iter().find(|ann| (ann.base, ann.kind) == (base, kind)).map(|ann| ann.name.as_str())
+    }
+
+    pub fn fields_at(&self, base: u64, kind: ObjectKind) -> impl Iterator<Item = &FieldAnnotation> {
+        self.fields.iter().filter(move |ann| (ann.base, ann.kind) == (base, kind))
+    }
+}
+
+/// Descriptive replacement metadata only. M3 checks its schema and referenced spec
+/// paths; no body size, proof, digest, or replacement effect is trusted yet.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedSummary {
+    pub entry: Pc,
+    pub spec: String,
+    pub spec_sha1: String,
+    pub body_sha1: String,
+    pub mode: SummaryMode,
+    pub footprint: SummaryFootprint,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryMode { Full, Bounded }
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SummaryFootprint {
+    pub register_reads: Vec<u16>,
+    pub register_writes: Vec<u16>,
+    pub memory_reads: Vec<ByteRange>,
+    pub memory_writes: Vec<ByteRange>,
+    pub unknown_memory_read: bool,
+    pub unknown_memory_write: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByteRange { pub start: u64, pub end: u64 }
+
+#[derive(Clone, Debug)]
+pub struct Project {
+    pub manifest: Manifest,
+    pub entries: BTreeMap<Address, String>,
+    pub targets: Vec<TargetHint>,
+    pub annotations: Annotations,
+    pub summaries: Vec<VerifiedSummary>,
+    /// Source text snapshots indexed by their facts-relative `specs/*.ir` path.
+    pub specs: BTreeMap<String, String>,
+}
+
+impl Project {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let root = dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?;
+        if !root.is_dir() { return Err(format!("{}: expected project directory", root.display())); }
+        let path = project_file(&root, "manifest.json", false)?.expect("required project file");
+        let mut manifest: Manifest = serde_json::from_reader(BufReader::new(open(&path)?))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        manifest.validate().map_err(|error| format!("manifest.json: {error}"))?;
+
+        let mut entries = BTreeMap::new();
+        jsonl(&root, "facts/entries.jsonl", |entry: EntryRecord| {
+            let addr = manifest.address(entry.address)?;
+            label(&entry.name)?;
+            if entries.insert(addr, entry.name).is_some() { return Err("duplicate entry address".into()); }
+            Ok(())
+        })?;
+
+        let mut targets = Vec::new();
+        let mut target_keys = BTreeSet::new();
+        jsonl(&root, "facts/targets.jsonl", |record: TargetRecord| {
+            let source = manifest.address(record.source)?;
+            let target = manifest.address(record.target)?;
+            if let Some(evidence) = &record.evidence { label(evidence)?; }
+            if record.origin == TargetOrigin::Observed && record.evidence.is_none() {
+                return Err("reported observation needs an evidence label".into());
+            }
+            if !target_keys.insert((source, target, record.origin, record.kind)) {
+                return Err("duplicate target hint".into());
+            }
+            targets.push(TargetHint { source, target, origin: record.origin, kind: record.kind, evidence: record.evidence });
+            Ok(())
+        })?;
+        targets.sort_unstable();
+
+        let mut annotations = Annotations::default();
+        jsonl(&root, "facts/annotations.jsonl", |record: AnnotationRecord| {
+            match record {
+                AnnotationRecord::Fn(ann) => { manifest.address(ann.address)?; annotations.functions.push(ann); }
+                AnnotationRecord::Global(ann) => annotations.objects.push(ObjectAnnotation { base: ann.base, kind: ObjectKind::Global, name: ann.name }),
+                AnnotationRecord::Cell(ann) => annotations.objects.push(ObjectAnnotation { base: ann.base, kind: ObjectKind::Cell, name: ann.name }),
+                AnnotationRecord::Struct(ann) => annotations.structs.push(ann),
+                AnnotationRecord::Field(ann) => annotations.fields.push(ann),
+            }
+            Ok(())
+        })?;
+        annotations.validate().map_err(|error| format!("facts/annotations.jsonl: {error}"))?;
+        for address in annotations.objects.iter().map(|a| a.base)
+            .chain(annotations.structs.iter().map(|a| a.base)).chain(annotations.fields.iter().map(|a| a.base))
+        {
+            manifest.memory_address(address)?;
+        }
+        for field in annotations.fields.iter().filter(|a| a.kind == ObjectKind::Global) {
+            let bytes = u64::from(field.width.unwrap_or(1)).div_ceil(8);
+            let last = field.base.checked_add_signed(field.offset).and_then(|start| start.checked_add(bytes - 1))
+                .expect("validated global field coordinate");
+            manifest.memory_address(last)?;
+        }
+        annotations.functions.sort_unstable_by_key(|ann| ann.address);
+        annotations.objects.sort_unstable_by_key(|ann| (ann.base, ann.kind));
+        annotations.structs.sort_unstable_by_key(|ann| (ann.base, ann.kind));
+        annotations.fields.sort_unstable_by_key(|ann| (ann.base, ann.kind, ann.offset));
+
+        let mut summaries = Vec::new();
+        let mut specs = BTreeMap::new();
+        let mut summary_entries = BTreeSet::new();
+        jsonl(&root, "facts/summaries.jsonl", |mut summary: VerifiedSummary| {
+            manifest.address(summary.entry)?;
+            if !summary_entries.insert(summary.entry) { return Err("duplicate summary entry".into()); }
+            digest(&mut summary.spec_sha1)?;
+            digest(&mut summary.body_sha1)?;
+            summary.footprint.validate(&manifest)?;
+            if !specs.contains_key(&summary.spec) {
+                let spec = &summary.spec;
+                let basename = spec.strip_prefix("specs/").filter(|name| !name.contains('/'));
+                if basename.and_then(|name| Path::new(name).extension()).and_then(|ext| ext.to_str()) != Some("ir") {
+                    return Err(format!("expected a facts-relative specs/*.ir reference, got {spec:?}"));
+                }
+                let path = project_file(&root, &format!("facts/{spec}"), false)?.expect("required spec file");
+                let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                if text.trim().is_empty() { return Err(format!("empty spec {spec:?}")); }
+                specs.insert(spec.clone(), text);
+            }
+            summaries.push(summary);
+            Ok(())
+        })?;
+        summaries.sort_unstable_by_key(|summary| summary.entry);
+        Ok(Self { manifest, entries, targets, annotations, summaries, specs })
+    }
+
+    /// Function annotations override names on declared roots; neither establishes a proof.
+    pub fn function_name(&self, address: Address) -> Option<&str> {
+        self.annotations.function_name(address).or_else(|| self.entries.get(&address).map(String::as_str))
+    }
+
+    pub fn check_image(&self, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
+        if !self.manifest.sha1.eq_ignore_ascii_case(sha1) {
+            return Err(format!("project SHA-1 mismatch: expected {}, got {sha1}", self.manifest.sha1));
+        }
+        if (self.manifest.isa.as_str(), self.manifest.abi.as_str()) != (isa, abi) {
+            return Err(format!("project ISA/ABI mismatch: expected {}/{}, got {isa}/{abi}", self.manifest.isa, self.manifest.abi));
+        }
+        Ok(())
+    }
+
+    /// Check for explicit range approval, including the complete decode window.
+    /// Raw input must require this; existing image-derived admission is still independent.
+    pub fn admits_code(&self, address: Address, len: u64) -> bool {
+        let end = self.manifest.code.partition_point(|range| (range.context, range.start) <= (address.context.0, address.pc));
+        end != 0 && self.manifest.code[end - 1].contains(address, len)
+    }
+
+    /// Restrict independently admitted half-open code ranges (or preserve them if no restriction is listed).
+    pub fn intersect_code(&self, admitted: &[CodeRange]) -> Vec<CodeRange> {
+        if self.manifest.code.is_empty() { return admitted.to_vec(); }
+        let mut out = Vec::new();
+        for range in admitted {
+            let first = self.manifest.code.partition_point(|r| (r.context, r.end) <= (range.context, range.start));
+            for approved in self.manifest.code[first..].iter().take_while(|r| r.context == range.context && r.start < range.end) {
+                let (start, end) = (range.start.max(approved.start), range.end.min(approved.end));
+                if start < end { out.push(CodeRange { context: range.context, start, end }); }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Slice a genuinely immutable backing image. An immutable declaration can
+    /// select backing bytes, but cannot introduce them. Mutable and MMIO
+    /// declarations remove bytes even if no immutable allowlist was given.
+    pub fn readonly<'a>(&self, admitted: &[(u64, &'a [u8])]) -> Vec<(u64, &'a [u8])> {
+        let memory = &self.manifest.memory;
+        if memory.is_empty() { return admitted.to_vec(); }
+        let allowlist = memory.iter().any(|r| r.kind == MemoryKind::Immutable);
+        let mut out = Vec::new();
+        for &(start, bytes) in admitted {
+            let mut cursor = u128::from(start);
+            let end = cursor + bytes.len() as u128;
+            let mut emit = |lo: u128, hi: u128| {
+                if lo < hi { out.push((lo as u64, &bytes[(lo - u128::from(start)) as usize..(hi - u128::from(start)) as usize])); }
+            };
+            let first = memory.partition_point(|range| range.end <= start);
+            for range in memory[first..].iter().take_while(|range| u128::from(range.start) < end) {
+                let lo = u128::from(range.start).max(cursor);
+                let hi = u128::from(range.end).min(end);
+                if allowlist {
+                    if range.kind == MemoryKind::Immutable { emit(lo, hi); }
+                } else {
+                    emit(cursor, lo);
+                }
+                cursor = hi;
+            }
+            if !allowlist { emit(cursor, end); }
+        }
+        out
+    }
+
+    /// Apply project target hints within the caller's independent code and immutable-data admission.
+    ///
+    /// Code/immutable ranges and the SHA-1 must be checked before invoking this method.
+    /// Fetch still has to be bounded by the decoder; admission below checks the
+    /// complete returned lift against the overlay as a second restriction.
+    /// Alignment and stack promotion are never enabled by a project declaration alone.
+    pub fn discover(
+        &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
+        mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+    ) -> Result<Discovery, String> {
+        discover::discover_with_hints(entries, abi, readonly, limits, |address| {
+            let restricted = !self.manifest.code.is_empty();
+            if restricted && !self.admits_code(address, 1) { return Ok(None); }
+            let unit = decode(address)?;
+            if restricted && unit.as_ref().is_some_and(|unit| {
+                u64::try_from(unit.len).ok().is_some_and(|len| len != 0 && !self.admits_code(address, len))
+            }) {
+                return Ok(None);
+            }
+            Ok(unit)
+        }, resolver, &self.targets)
+    }
+}
+
+impl Manifest {
+    pub fn frame_contract(&self) -> Option<FrameContract> {
+        self.contracts.iter().find_map(|contract| match contract.as_str() {
+            "abi-private-locals" => Some(FrameContract::AbiPrivateLocals),
+            "strict-flat-memory" => Some(FrameContract::StrictFlatMemory),
+            _ => None,
+        })
+    }
+
+    pub fn memory_contract(&self) -> Option<MemoryContract> {
+        self.contracts.iter().find_map(|contract| match contract.as_str() {
+            "normal" => Some(MemoryContract::Normal),
+            "precise-faults" => Some(MemoryContract::PreciseFaults),
+            _ => None,
+        })
+    }
+
+    pub fn selected_rule_packs(&self) -> Option<RulePacks> {
+        (!self.rule_packs.is_empty()).then(|| self.rule_packs.iter().fold(RulePacks::CORE, |packs, name| {
+            packs.union(match name.as_str() {
+                "idioms" => RulePacks::IDIOMS,
+                "arch_arm" => RulePacks::ARCH_ARM,
+                "arch_mips" => RulePacks::ARCH_MIPS,
+                "arch_x86" => RulePacks::ARCH_X86,
+                _ => RulePacks::CORE,
+            })
+        }))
+    }
+
+    fn validate(&mut self) -> Result<(), String> {
+        if self.version != 1 { return Err(format!("unsupported project version {}", self.version)); }
+        digest(&mut self.sha1)?;
+        let arch_pack = match (self.isa.as_str(), self.abi.as_str()) {
+            ("gba", "aapcs") => "arch_arm",
+            ("mips", "o32") => "arch_mips",
+            ("x86", "sysv") => "arch_x86",
+            _ => return Err(format!("unsupported ISA/ABI {}/{}", self.isa, self.abi)),
+        };
+        unique(self.contracts.iter().map(|name| (name, name.as_str())), "contract")?;
+        let has = |name| self.contracts.iter().any(|contract| contract == name);
+        for contract in &self.contracts {
+            match contract.as_str() {
+                "abi-private-locals" | "strict-flat-memory" | "normal" | "precise-faults" | "private-stack-mem2reg" => {}
+                "assume-aligned-loads" if self.isa == "gba" => {}
+                _ => return Err(format!("unknown or incompatible contract {contract:?}")),
+            }
+        }
+        if (has("abi-private-locals") && has("strict-flat-memory")) || (has("normal") && has("precise-faults")) {
+            return Err("mutually exclusive contracts".into());
+        }
+        unique(self.rule_packs.iter().map(|name| (name, name.as_str())), "rule pack")?;
+        for pack in &self.rule_packs {
+            if !["core", "idioms", arch_pack].contains(&pack.as_str()) { return Err(format!("unknown or incompatible rule pack {pack:?}")); }
+        }
+        self.code.sort_unstable();
+        let mut prev_code: Option<CodeRange> = None;
+        for &range in &self.code {
+            if range.start >= range.end { return Err(format!("invalid code range {range:?}")); }
+            self.address(Pc(range.context, range.start))?;
+            let alignment = self.alignment(range.context)?;
+            if !range.end.is_multiple_of(alignment) { return Err(format!("unaligned code range end: {range:?}")); }
+            self.memory_address(range.end - 1)?;
+            if prev_code.is_some_and(|prev| prev.context == range.context && prev.end > range.start) {
+                return Err(format!("overlapping code ranges: {range:?}"));
+            }
+            prev_code = Some(range);
+        }
+        self.memory.sort_unstable_by_key(|range| (range.start, range.end));
+        self.validate_memory(self.memory.iter().map(|r| (r.start, r.end)))
+    }
+
+    fn alignment(&self, context: u32) -> Result<u64, String> {
+        match (self.isa.as_str(), context) {
+            ("gba", 0) | ("mips", 0 | 1) => Ok(4),
+            ("gba", 1) => Ok(2),
+            ("x86", 0) => Ok(1),
+            _ => Err(format!("invalid decode context {context} for {}", self.isa)),
+        }
+    }
+
+    fn address(&self, Pc(context, pc): Pc) -> Result<Address, String> {
+        self.memory_address(pc)?;
+        if !pc.is_multiple_of(self.alignment(context)?) { return Err(format!("unaligned code address {pc:#x}/{context}")); }
+        Ok(Address { context: ContextId(context), pc })
+    }
+
+    fn memory_address(&self, address: u64) -> Result<(), String> {
+        if self.isa == "gba" && u32::try_from(address).is_err() {
+            return Err(format!("address {address:#x} exceeds the GBA address space"));
+        }
+        Ok(())
+    }
+
+    fn validate_memory(&self, ranges: impl IntoIterator<Item = (u64, u64)>) -> Result<(), String> {
+        let mut previous = 0;
+        for (start, end) in ranges {
+            if start >= end || previous > start { return Err(format!("invalid or overlapping memory range [{start:#x}, {end:#x})")); }
+            self.memory_address(end - 1)?;
+            previous = end;
+        }
+        Ok(())
+    }
+}
+
+impl SummaryFootprint {
+    fn validate(&mut self, manifest: &Manifest) -> Result<(), String> {
+        for regs in [&mut self.register_reads, &mut self.register_writes] {
+            regs.sort_unstable();
+            if regs.windows(2).any(|w| w[0] == w[1]) { return Err("duplicate summary footprint register".into()); }
+        }
+        for memory in [&mut self.memory_reads, &mut self.memory_writes] {
+            memory.sort_unstable_by_key(|r| (r.start, r.end));
+            manifest.validate_memory(memory.iter().map(|r| (r.start, r.end)))?;
+        }
+        Ok(())
+    }
+}
+
+fn unique<'a, K: Ord>(pairs: impl IntoIterator<Item = (K, &'a str)>, description: &str) -> Result<(), String> {
+    let mut keys = BTreeSet::new();
+    for (key, name) in pairs {
+        label(name)?;
+        if !keys.insert(key) { return Err(format!("duplicate {description}: {name:?}")); }
+    }
+    Ok(())
+}
+
+fn digest(text: &mut str) -> Result<(), String> {
+    if text.len() != 40 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("expected 40 hexadecimal digits for SHA-1, got {text:?}"));
+    }
+    text.make_ascii_lowercase();
+    Ok(())
+}
+
+fn label(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.trim() != text || text.chars().any(char::is_control) {
+        return Err(format!("invalid label {text:?}"));
+    }
+    Ok(())
+}
+
+fn project_file(root: &Path, relative: &str, optional: bool) -> Result<Option<PathBuf>, String> {
+    if relative.contains(['\\', ':']) || relative.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(format!("invalid project-relative path {relative:?}"));
+    }
+    let path = root.join(relative);
+    // Reject links (including directory components) rather than silently borrowing declarations
+    // from a different directory or accepting a dangling optional overlay.
+    let mut candidate = root.to_path_buf();
+    for component in relative.split('/') {
+        candidate.push(component);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(format!("project path contains a symbolic link: {relative:?}")),
+            Err(error) if optional && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+            Ok(_) => {}
+        }
+    }
+    if !path.is_file() { return Err(format!("{}: expected regular file", path.display())); }
+    Ok(Some(path))
+}
+
+fn open(path: &Path) -> Result<fs::File, String> {
+    fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn jsonl<T: DeserializeOwned>(root: &Path, name: &str, mut load: impl FnMut(T) -> Result<(), String>) -> Result<(), String> {
+    let Some(path) = project_file(root, name, true)? else { return Ok(()); };
+    for (index, line) in BufReader::new(open(&path)?).lines().enumerate() {
+        let error = |message: String| format!("{name}:{}: {message}", index + 1);
+        let line = line.map_err(|err| error(err.to_string()))?;
+        if line.trim().is_empty() { continue; }
+        let record = serde_json::from_str(&line).map_err(|err| error(err.to_string()))?;
+        load(record).map_err(error)?;
+    }
+    Ok(())
+}

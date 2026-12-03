@@ -30,9 +30,10 @@ const FIELD_ROOTS: &[&str] = &[
 ];
 
 pub(super) fn run(dir: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
         let message = format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display());
-        if options.queries_elf() { return Err(message); }
+        if options.queries_elf() || options.index.index_out.is_some() || options.project.is_some() { return Err(message); }
         return if options.format == Format::Dossier {
             write_row(out, &serde_json::json!({ "format": FORMAT, "kind": "input_unavailable", "message": message }))
         } else {
@@ -41,12 +42,45 @@ pub(super) fn run(dir: &Path, options: &Options, out: &mut impl Write) -> Result
     };
     let elf = parse_elf(&elf_bytes)?;
     let digest = hex_digest(image_sha1(&rom));
-    if options.queries_elf() {
+    if options.index.index_out.is_some() || options.queries_elf()
+        || options.project.as_ref().is_some_and(|p| !p.entries.is_empty()) {
         let cartridge = ExecutableRom::new(&elf, &rom)?;
-        let selection = cartridge.select(&options.symbols, &options.entries, options.mode)?;
+        let project_entries = options.project.as_ref().map(|p| &p.entries);
+        let mut queried = options.entries.clone();
+        if let Some(extra) = project_entries {
+            for at in extra.keys() {
+                if !matches!(at.context, ARM | THUMB) || at.pc & 1 != 0 { return Err(format!("invalid project GBA entry {at:?}")); }
+                queried.push(at.pc | u64::from(at.context == THUMB));
+            }
+        }
+        let selection = if !queried.is_empty() || !options.symbols.is_empty() {
+            Some(cartridge.select(&options.symbols, &queried, options.mode)?)
+        } else { None };
+        if let (Some(extra),Some(s))=(project_entries,&selection)
+            && let Some(at)=extra.keys().find(|pc| !s.roots.contains(pc)) {
+            return Err(format!("project entry mode disagrees with ELF at {at:?}"));
+        }
         let mappings = cartridge.mappings();
         let aligned = assume_aligned_loads();
         let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
+        if options.index.index_out.is_some() {
+            let catalog = cartridge.function_catalog();
+            let catalog_names: BTreeMap<_,_> = catalog.iter().map(|(&at,(name,_))|(at,name.clone())).collect();
+            let roots = if options.queries_elf() {
+                let s = selection.as_ref().ok_or("no ELF entries selected")?;
+                s.roots.iter().map(|&at|(at, s.names.get(&at).cloned().unwrap_or_default())).collect()
+            } else {catalog_names.clone()};
+            let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly()};
+            return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+                image,roots,names:&catalog_names,objects:cartridge.object_names(),start:started},|root, at| {
+                let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
+                if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
+                let unit=cartridge.decode(at,lifter)?;
+                Ok(unit.filter(|u| extent.is_none_or(|size|
+                    (at.pc-root.pc).checked_add(u.len as u64).is_some_and(|end|end<=size))))
+            });
+        }
+        let selection=selection.ok_or("project-only ELF inspection requires an entry or --symbol; use --index-all for all functions")?;
         return super::inspect(out, options, Inspection {
             label: "Emerald ELF query", target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {

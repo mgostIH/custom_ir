@@ -165,13 +165,15 @@ fn returned(f: &Function, abi: &Abi<'_>, known: &BTreeMap<Address, Interface>, f
     }
     results
 }
+/// Recompute only the resident functions; imported interfaces are fixed callee facts.
 pub(crate) fn interfaces(
     fs: &BTreeMap<Address, Function>,
     frames: &BTreeMap<Address, Frame>,
     abi: &Abi<'_>,
     components: impl IntoIterator<Item = impl IntoIterator<Item = Address>>,
+    mut known: BTreeMap<Address, Interface>,
 ) -> BTreeMap<Address, Interface> {
-    let mut known: BTreeMap<_, _> = fs.keys().map(|&a| (a, Interface::default())).collect();
+    known.extend(fs.keys().map(|&a| (a, Interface::default())));
     for members in components {
         let members: Vec<_> = members.into_iter().collect();
         loop {

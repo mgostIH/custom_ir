@@ -10,7 +10,7 @@ use arch_common::{Abi, Lifted};
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}};
 use ir_passes::{ReadOnlyImage, cfg};
 
-use crate::{frame, value, view::{self, Linked, Location}};
+use crate::{frame, project::{TargetHint, TargetKind, TargetOrigin}, value, view::{self, Linked, Location}};
 use dispatch::{Dispatch, GUARD_BLOCKS, ValueIds};
 use targets::Definitions;
 
@@ -163,6 +163,8 @@ pub enum EdgeEvidence {
     Dynamic(ObservedTargetKind),
     /// One observed machine return; it does not admit a guard or a function entry.
     ObservedReturn,
+    /// Project candidate, including externally reported samples that were not independently witnessed.
+    ProjectHint { origin: TargetOrigin, kind: TargetKind },
 }
 
 impl EdgeEvidence {
@@ -187,6 +189,9 @@ pub struct DiscoveredEdge {
 #[derive(Default)]
 pub struct Discovery {
     pub functions: BTreeMap<Address, Function>,
+    /// Time spent linking and canonicalizing all recovery rounds. Not serialized
+    /// in reproducible artifacts and not a property of the guest program.
+    pub canonical_time: std::time::Duration,
     /// Exact surviving analysis sites only, never raw window block/instruction indices.
     pub provenance: BTreeMap<Address, Provenance>,
     pub diagnostics: Vec<Diagnostic>,
@@ -228,6 +233,7 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     decode: D,
     resolver: Option<&'r mut dyn IndirectResolver>,
     observed: &'o ObservedTargets,
+    hints: &'o [TargetHint],
 }
 
 /// Decode only reachable, explicitly targeted windows. `None` means that the
@@ -261,7 +267,39 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    let mut input = Inputs { abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode, resolver, observed };
+    discover_inner(entries, abi, readonly, limits, decode, resolver, observed, &[])
+}
+
+pub(crate) fn discover_with_hints(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    hints: &[TargetHint],
+) -> Result<Discovery, String> {
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints)
+}
+
+fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {
+    let start = hints.partition_point(|hint| hint.source < source);
+    let count = hints[start..].partition_point(|hint| hint.source == source);
+    &hints[start..start + count]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_inner(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    observed: &ObservedTargets,
+    hints: &[TargetHint],
+) -> Result<Discovery, String> {
+    let mut input = Inputs { abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode, resolver, observed, hints };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
     pending.extend(entries.iter().copied().map(|addr| EntryRequest::direct(addr, addr, addr)));
@@ -269,9 +307,12 @@ pub fn discover_with_observed(
     let mut diagnostics = BTreeSet::new();
     while let Some(EntryRequest { function, source, target: entry, observed }) = pending.pop_front() {
         let site = |kind| Diagnostic { function, source, target: Some(entry), kind };
+        // A witness exists independently of whether we can admit the target body.
+        if let Some(edge) = observed {
+            result.edges.insert(edge);
+        }
         if result.functions.contains_key(&entry) {
-            if let Some(edge) = observed {
-                result.edges.insert(edge);
+            if observed.is_some() {
                 diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
             }
             continue;
@@ -295,12 +336,14 @@ pub fn discover_with_observed(
         };
         local.follow(&mut input, exits);
         let linked = local.recover(&mut input)?;
+        result.canonical_time += local.canonical_time;
         for (index, block) in linked.function.blocks.iter().enumerate() {
             if let Term::Call { context, target, .. } = &block.term {
                 let location = linked.terminators[index];
                 let site = Site::Term(BlockId(index as u32));
                 let source = view::source_address(&linked.provenance, site, location.0);
-                if let Some(target) = immediate_address(context, target) {
+                let direct = immediate_address(context, target);
+                if let Some(target) = direct {
                     local.record(location, source, target, EdgeEvidence::Direct);
                     pending.push_back(EntryRequest::direct(entry, source, target));
                     if input.observed.is_external(source, target) {
@@ -309,12 +352,35 @@ pub fn discover_with_observed(
                 } else {
                     local.report(source, None, DiagnosticKind::ResidualIndirect);
                 }
+                let mut count = 0;
+                let mut last = None;
+                for hint in hints_at(input.hints, source).iter().filter(|hint| hint.kind != TargetKind::Branch) {
+                    if direct.is_some_and(|target| target != hint.target) { continue; }
+                    if !view::fits(abi.pointer_width, hint.target.pc) {
+                        local.report(source, Some(hint.target), DiagnosticKind::InvalidTarget);
+                        continue;
+                    }
+                    if direct.is_none() && last != Some(hint.target) {
+                        if count >= limits.max_indirect_targets {
+                            local.report(source, None, DiagnosticKind::IndirectLimit);
+                            break;
+                        }
+                        count += 1;
+                        last = Some(hint.target);
+                    }
+                    local.record(location, source, hint.target, EdgeEvidence::ProjectHint { origin: hint.origin, kind: hint.kind });
+                }
             }
         }
         let sites = linked.terminators.iter().enumerate()
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
             .collect::<BTreeMap<_, _>>();
         for ((location, source, target), evidence) in local.edges {
+            if !evidence.contains(&EdgeEvidence::Direct) && evidence.iter().any(|evidence| {
+                matches!(evidence, EdgeEvidence::ProjectHint { kind: TargetKind::Call | TargetKind::Entry, .. })
+            }) {
+                pending.push_back(EntryRequest::direct(entry, source, target));
+            }
             for evidence in evidence {
                 let edge = DiscoveredEdge {
                     function: entry, source, window: location.0, site: Site::Term(location.1),
@@ -330,8 +396,7 @@ pub fn discover_with_observed(
         diagnostics.extend(local.diagnostics);
         result.functions.insert(entry, linked.function);
         result.provenance.insert(entry, linked.provenance);
-        if let Some(edge) = observed {
-            result.edges.insert(edge);
+        if observed.is_some() {
             diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
         }
     }
@@ -354,6 +419,7 @@ struct Local {
     dispatch: BTreeMap<Location, Dispatch>,
     ids: BTreeMap<Address, ValueIds>,
     blocks: usize,
+    canonical_time: std::time::Duration,
     diagnostics: BTreeSet<Diagnostic>,
     edges: BTreeMap<(Location, Address, Address), BTreeSet<EdgeEvidence>>,
 }
@@ -362,6 +428,7 @@ impl Local {
     fn new(entry: Address) -> Self {
         Self {
             entry,
+            canonical_time: std::time::Duration::ZERO,
             units: BTreeMap::new(), refuted: BTreeMap::new(), blocked_static: BTreeMap::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
             edges: BTreeMap::new(),
@@ -382,7 +449,7 @@ impl Local {
                 EdgeEvidence::ExternallyResolved { exhaustive: false }, EdgeEvidence::ExternallyResolved { exhaustive: true },
             ),
             EdgeEvidence::Direct | EdgeEvidence::SatExhaustive | EdgeEvidence::Dynamic(_)
-            | EdgeEvidence::ObservedReturn => {
+            | EdgeEvidence::ObservedReturn | EdgeEvidence::ProjectHint { .. } => {
                 kinds.insert(evidence);
                 return;
             }
@@ -460,11 +527,18 @@ impl Local {
         }
     }
 
+    fn link(&mut self, image: &ReadOnlyImage<'_>) -> Result<Linked,String> {
+        let start = std::time::Instant::now();
+        let linked = view::with_sources(self.entry, &self.units, image);
+        self.canonical_time += start.elapsed();
+        linked
+    }
+
     fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Linked, String>
     where D: FnMut(Address) -> Result<Option<Lifted>, String>,
     {
         loop {
-            let linked = view::with_sources(self.entry, &self.units, &input.image)?;
+            let linked = self.link(&input.image)?;
             let mut round = Round::default();
             let mut analysis = None;
             let mut definitions = None;
@@ -560,6 +634,17 @@ impl Local {
                 for (target, kind) in observations.targets(source) {
                     self.candidate(input, &mut round, &mut exit, target, EdgeEvidence::Dynamic(kind))?;
                 }
+                let hints = input.hints;
+                // Try local guards first so independent entry hints do not block
+                // them, even if a different origin reports the same address.
+                let hints = hints_at(hints, source);
+                for hint in hints.iter().filter(|hint| hint.kind == TargetKind::Branch)
+                    .chain(hints.iter().filter(|hint| hint.kind != TargetKind::Branch))
+                {
+                    if exhaustive && !exit.dispatch.accepted.contains(&hint.target) { continue; }
+                    let evidence = EdgeEvidence::ProjectHint { origin: hint.origin, kind: hint.kind };
+                    self.candidate(input, &mut round, &mut exit, hint.target, evidence)?;
+                }
                 if exhaustive {
                     if let Some(last) = exit.dispatch.last_guard {
                         round.close.push((site.0, last));
@@ -567,7 +652,7 @@ impl Local {
                 } else {
                     round.issues.push((source, None, DiagnosticKind::ResidualIndirect));
                 }
-                if !exit.dispatch.attempted.is_empty() {
+                if !exit.dispatch.attempted.is_empty() || !exit.dispatch.project_entries.is_empty() {
                     self.dispatch.insert(exit.location, exit.dispatch);
                 }
             }
@@ -584,7 +669,7 @@ impl Local {
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
-            return view::with_sources(self.entry, &self.units, &input.image);
+            return self.link(&input.image);
         }
     }
 
@@ -629,13 +714,27 @@ impl Local {
             }
             return Ok(true);
         }
+        if matches!(evidence, EdgeEvidence::ProjectHint { kind: TargetKind::Call | TargetKind::Entry, .. }) {
+            // Some ISAs preserve register calls as machine jumps. The hint may
+            // nominate an independently analyzed root but never invents a call.
+            if !view::fits(exit.width, target.pc) {
+                self.report(exit.source, Some(target), DiagnosticKind::InvalidTarget);
+            } else if exit.dispatch.under_target_limit(target, input.limits.max_indirect_targets) {
+                if !exit.dispatch.attempted.contains(&target) { exit.dispatch.project_entries.insert(target); }
+                self.record(origin, exit.source, target, evidence);
+            } else {
+                self.report(exit.source, None, DiagnosticKind::IndirectLimit);
+            }
+            return Ok(false);
+        }
         if exit.dispatch.attempted.contains(&target) {
             return Ok(false);
         }
-        if exit.dispatch.attempted.len() >= input.limits.max_indirect_targets {
+        if !exit.dispatch.under_target_limit(target, input.limits.max_indirect_targets) {
             self.report(exit.source, None, DiagnosticKind::IndirectLimit);
             return Ok(false);
         }
+        exit.dispatch.project_entries.remove(&target);
         exit.dispatch.attempted.insert(target);
         if !view::fits(exit.width, target.pc) {
             self.report(exit.source, Some(target), DiagnosticKind::InvalidTarget);

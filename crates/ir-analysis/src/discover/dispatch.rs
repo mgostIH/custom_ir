@@ -8,13 +8,19 @@ use crate::view::address_operands;
 pub(super) struct Dispatch {
     pub origin: BlockId,
     pub attempted: BTreeSet<Address>,
+    pub project_entries: BTreeSet<Address>,
     pub accepted: BTreeSet<Address>,
     pub last_guard: Option<BlockId>,
 }
 
 impl Dispatch {
     pub(super) fn new(origin: BlockId) -> Self {
-        Self { origin, attempted: BTreeSet::new(), accepted: BTreeSet::new(), last_guard: None }
+        Self { origin, attempted: BTreeSet::new(), project_entries: BTreeSet::new(), accepted: BTreeSet::new(), last_guard: None }
+    }
+
+    pub(super) fn under_target_limit(&self, target: Address, limit: usize) -> bool {
+        self.attempted.len() + self.project_entries.len() < limit
+            || self.attempted.contains(&target) || self.project_entries.contains(&target)
     }
 }
 

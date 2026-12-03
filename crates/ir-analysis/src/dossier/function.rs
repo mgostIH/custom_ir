@@ -32,10 +32,11 @@ pub(super) fn write(
                 body.blocks.iter().map(|block| block.insts.len()).sum::<usize>()
             })
         });
+        let project_name = input.supplements.project.and_then(|project| project.function_name(function));
         write_row(out, &json!({
             "kind": "function",
             "function": address(function),
-            "name": input.supplements.names.and_then(|names| names.get(&function)),
+            "name": project_name.or_else(|| input.supplements.names.and_then(|names| names.get(&function)).map(String::as_str)),
             "analyzed_ir": input.view.name(),
             "blocks": body.blocks.len(),
             "signature": signature.map(|signature| present_signature(layout, signature)),

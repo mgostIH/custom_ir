@@ -10,16 +10,18 @@ use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
 struct Decoder<'a> {
     bytes: &'a [u8],
-    mode: ContextId,
+    mode: Option<ContextId>,
     admitted: BTreeSet<Address>,
+    project: Option<&'a ir_analysis::project::Project>,
 }
 
 impl Decoder<'_> {
     fn window(&self, address: Address) -> Option<Window<'_>> {
-        let width = if self.mode == THUMB { 2 } else { 4 };
-        if address.context != self.mode || !address.pc.is_multiple_of(width) { return None; }
+        let width = if address.context == THUMB { 2 } else { 4 };
+        if !matches!(address.context, ARM | THUMB) || self.mode.is_some_and(|mode| mode != address.context)
+            || !address.pc.is_multiple_of(width) { return None; }
         let offset = usize::try_from(address.pc.checked_sub(ROM)?).ok()?;
-        let bytes = if address.pc == ROM && self.mode == ARM {
+        let bytes = if address.pc == ROM && address.context == ARM {
             self.bytes.get(..(OVERLAY_START - ROM) as usize)?
         } else if address.pc >= HEADER_END {
             self.bytes.get(offset..)?
@@ -30,9 +32,12 @@ impl Decoder<'_> {
     }
 
     fn decode(&mut self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
-        if !self.admitted.contains(&address) { return Ok(None); }
+        if !self.admitted.contains(&address) && !self.project.is_some_and(|p| p.admits_code(address,1)) { return Ok(None); }
         let Some(window) = self.window(address) else { return Ok(None); };
         let unit = lifter.lift(window)?;
+        if self.project.is_some_and(|p| !p.manifest.code.is_empty() && !p.admits_code(address,unit.len as u64)) {
+            return Ok(None);
+        }
         // Unlike an ELF, a raw image does not establish that a candidate from
         // table/value/SAT analysis is executable. Only explicit roots and
         // machine exits known from an individual admitted instruction are seeds.
@@ -46,15 +51,28 @@ impl Decoder<'_> {
 }
 
 pub(super) fn run(path: &Path, options: &Options, out: &mut impl Write) -> Result<(), String> {
-    let mode = options.mode.ok_or("raw ROM requires an explicit ARM or Thumb mode")?;
+    let started=std::time::Instant::now();
+    let mode=options.mode;
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() as u64 > ROM_END - ROM {
         return Err("ROM exceeds the primary Game Pak window".into());
     }
-    let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new() };
+    let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();
+    if let Some(project)=&options.project {
+        for (&address,name) in &project.entries {
+            if decoder.window(address).is_none() || (!project.manifest.code.is_empty() && !project.admits_code(address,1)) {
+                return Err(format!("project entry outside admitted raw ROM code: {address:?}"));
+            }
+            decoder.admitted.insert(address);
+            roots.push(address);
+            names.insert(address,name.clone());
+        }
+    }
     for &tagged in &options.entries {
+        let mode=mode.or((tagged & 1 != 0).then_some(THUMB))
+            .ok_or("an untagged raw --entry needs --thumb or --arm")?;
         let address = entry_address(tagged, mode)?;
         if decoder.window(address).is_none() {
             return Err(format!("entry {tagged:#010x} is outside file-backed raw ROM code for the selected mode (absolute Game Pak addresses only, no cartridge header)"));
@@ -65,21 +83,29 @@ pub(super) fn run(path: &Path, options: &Options, out: &mut impl Write) -> Resul
             names.insert(address, format!("{isa}_entry_{:08x}", address.pc));
         }
     }
+    if roots.is_empty() { return Err("raw ROM requires an explicit entry or project code entry".into()); }
     let mut readonly = Vec::new();
     if let Some(data) = bytes.get((FOLDABLE_START - ROM) as usize..).filter(|data| !data.is_empty()) {
         readonly.push((FOLDABLE_START, data));
     }
-    let mappings = [ImageMapping { guest: Address { context: mode, pc: ROM }, file_offset: 0, len: bytes.len() as u64 }];
+    let mappings:Vec<_>=[ARM,THUMB].into_iter().filter(|&ctx|mode.is_none_or(|m|m==ctx)).map(|context|
+        ImageMapping { guest: Address { context, pc: ROM }, file_offset: 0, len: bytes.len() as u64 }).collect();
     let digest = hex_digest(image_sha1(&bytes));
     let aligned = assume_aligned_loads();
     let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &Gba };
+    let image=Image {
+        origin: "raw cartridge at 0x08000000; explicit roots and direct exits, or project-declared code; no ELF or reliable inferred code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded",
+        digest:Some(&digest),mappings:&mappings,readonly:&readonly,
+    };
+    if options.index.index_out.is_some() {
+        return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+            image,roots:names.clone(),names:&names,objects:Vec::new(),start:started},|root, at| {
+            if root==at { decoder.admitted.clear(); decoder.admitted.insert(root); }
+            decoder.decode(at,lifter)
+        });
+    }
     super::inspect(out, options, Inspection {
         label: &format!("raw GBA ROM {}", path.display()), target: Target::Gba,
-        abi: &AAPCS, names: &names, roots: &roots,
-        image: Image {
-            origin: "raw cartridge at 0x08000000; explicit entry mode and direct same-mode exits only; no ELF or reliable code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded",
-            digest: Some(&digest), mappings: &mappings, readonly: &readonly,
-        },
-        frame: FrameContract::AbiPrivateLocals,
+        abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
     }, |address| decoder.decode(address, lifter), false)
 }

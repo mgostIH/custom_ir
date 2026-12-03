@@ -247,6 +247,7 @@ fn report_edges(discovery: &Discovery, names: &BTreeMap<Address, String>, observ
             EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => "dynamic guarded target",
             EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => "dynamic independent entry (not a call)",
             EdgeEvidence::ObservedReturn => "dynamic machine return",
+            EdgeEvidence::ProjectHint { .. } => "project target candidate (not exhaustive)",
         };
         if edge.evidence.is_observed() {
             admitted.insert((edge.source, edge.target));

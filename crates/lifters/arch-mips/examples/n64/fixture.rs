@@ -89,6 +89,7 @@ const CASES: [u32; 3] = [
 ];
 const ENTRY_END: u64 = ENTRY.pc + 4 * ENTRY_TEXT.len() as u64;
 const HELPER_END: u64 = HELPER.pc + 4 * HELPER_TEXT.len() as u64;
+pub const TEXT: [std::ops::Range<u64>; 2] = [ENTRY.pc..ENTRY_END, HELPER.pc..HELPER_END];
 const IMAGE_END: u64 = TABLE + 4 * CASES.len() as u64;
 
 const _: () = {
@@ -113,17 +114,17 @@ pub fn image() -> Vec<u8> {
 }
 
 /// Bound every fetch (including a delay slot) to its executable range.
-pub fn decode(bytes: &[u8], addr: Address) -> Result<Option<Lifted>, String> {
+pub fn decode(bytes: &[u8], addr: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
     if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
         return Ok(None);
     }
-    let end = if (ENTRY.pc..ENTRY_END).contains(&addr.pc) {
-        ENTRY_END
-    } else if (HELPER.pc..HELPER_END).contains(&addr.pc) {
-        HELPER_END
-    } else {
+    let Some(range) = TEXT.iter().find(|range| range.contains(&addr.pc)) else {
         return Ok(None);
     };
+    let end = range.end.min(ceiling.unwrap_or(u64::MAX));
+    if end.saturating_sub(addr.pc) < 4 {
+        return Ok(None);
+    }
     let start = (addr.pc - CODE) as usize;
     let end = ((addr.pc + 8).min(end) - CODE) as usize;
     let bytes = bytes

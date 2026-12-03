@@ -12,7 +12,7 @@ use ir_core::{ast::ContextId, provenance::Address};
 use object::{
     Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol,
     SectionFlags, SectionIndex, SectionKind,
-    elf::{SHF_ALLOC, STT_FUNC, STT_NOTYPE}, read::elf::ElfFile32,
+    elf::{SHF_ALLOC, STT_FUNC, STT_NOTYPE, STT_OBJECT}, read::elf::ElfFile32,
 };
 
 pub const ROM: u64 = 0x0800_0000;
@@ -232,6 +232,40 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
         (range.start.context == address.context && address.pc.is_multiple_of(width)).then_some(range)
     }
 
+    fn mapped_symbol(&self, section: SectionIndex, raw: u64, ty: object::elf::SymbolType) -> Option<Address> {
+        let mapping = self.code_at(raw & !1).filter(|r| r.section == section)?;
+        let addr = entry_address(raw, mapping.start.context).ok()?;
+        (ty != STT_FUNC || (raw & 1 != 0) == (addr.context == THUMB)).then_some(addr)
+    }
+
+    /// Typed functions at independently executable addresses, not labels in
+    /// literal pools or symbols in debug sections. The size is an ELF byte extent.
+    pub fn function_catalog(&self) -> BTreeMap<Address,(String,u64)> {
+        let mut entries = BTreeMap::new();
+        for symbol in self.elf.symbols() {
+            if symbol.elf_symbol().st_type() != STT_FUNC { continue; }
+            let Some(section) = symbol.section_index() else { continue };
+            let Some(addr) = self.mapped_symbol(section, symbol.address(), STT_FUNC) else { continue };
+            let Ok(name) = symbol.name() else { continue };
+            if !name.is_empty() && !name.starts_with('$') {
+                entries.entry(addr).or_insert_with(|| (name.to_owned(),symbol.size()));
+            }
+        }
+        entries
+    }
+
+    /// ELF-declared data bounds for naming observations. These do not imply
+    /// immutability or authorize new executable windows.
+    pub fn object_names(&self) -> Vec<ir_analysis::index::ObjectName> {
+        self.elf.symbols().filter_map(|s| {
+            if s.elf_symbol().st_type() != STT_OBJECT { return None; }
+            let sec = self.elf.section_by_index(s.section_index()?).ok()?;
+            let name = s.name().ok()?;
+            if !allocated(sec.flags()) || name.is_empty() { return None; }
+            Some(ir_analysis::index::ObjectName { base: s.address(), size: s.size(), name: name.into() })
+        }).collect()
+    }
+
     /// `mode` constrains the requested roots, not interworking discovered later.
     /// A tagged address requests Thumb; an even address without `mode` follows the ELF mapping.
     pub fn select(&self, symbols: &[String], entries: &[u64], mode: Option<ContextId>) -> Result<Selection, String> {
@@ -247,10 +281,7 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
             let Some(section) = symbol.section_index() else { continue; };
             if !matches!(ty, STT_FUNC | STT_NOTYPE) { continue; }
             let raw = symbol.address();
-            let Some(range) = self.code_at(raw & !1).filter(|range| range.section == section) else { continue; };
-            let Ok(address) = entry_address(raw, range.start.context) else { continue; };
-            // A typed ARM EABI function pointer also encodes its mode.
-            if ty == STT_FUNC && (raw & 1 != 0) != (address.context == THUMB) { continue; }
+            let Some(address) = self.mapped_symbol(section, raw, ty) else { continue };
             let Ok(name) = symbol.name() else { continue; };
             if name.is_empty() || name.starts_with('$') { continue; }
             if ty == STT_FUNC { names.entry(address).or_insert_with(|| name.to_owned()); }

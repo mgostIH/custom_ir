@@ -1,0 +1,527 @@
+//! Image-wide analysis: retain the call catalog, but only one SCC's bodies and solver state.
+mod record;
+
+use crate::{
+    discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind},
+    effects::{self, Effects},
+    extract::destination,
+    frame::FrameContract,
+    index::{CallEdge, FunctionSummary, Pc},
+    module::{self, AnalysisTimes, Scheme, components::callee_first},
+    project::{TargetKind, TargetOrigin},
+};
+use arch_common::Abi;
+use ir_core::{ast::{BlockId, Function, Term}, provenance::{Address, Provenance, Site}};
+use ir_passes::ReadOnlyImage;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+const MAX_REGION_NODES: usize = 100_000;
+// Reject an oversized SCC before accumulating bodies or building constraints.
+const MAX_REGION_ITEMS: usize = 200_000;
+
+#[derive(Default, Serialize)]
+pub struct RunProfile {
+    pub discovery_lift_us: u64,
+    pub abstract_analysis_us: u64,
+    pub retypd_us: u64,
+    pub aggregation_us: u64,
+    pub functions: Vec<FunctionProfile>,
+    pub analyzed_functions: usize,
+    pub failed_functions: usize,
+    pub largest_nodes: usize,
+    pub largest_scc: usize,
+}
+
+/// Per-function timings exclude shared SCC work, which appears in the run totals.
+#[derive(Serialize)]
+pub struct FunctionProfile {
+    pub entry: Pc,
+    pub name: String,
+    pub blocks: u32,
+    pub ops: u32,
+    pub us: u64,
+    pub discovery_lift_us: u64,
+    pub abstract_analysis_us: u64,
+    pub retypd_us: u64,
+    pub aggregation_us: u64,
+    pub failed: bool,
+}
+
+fn us(d: Duration) -> u64 {
+    d.as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+fn address(a: Address) -> String {
+    format!("{}:0x{:x}", a.context.0, a.pc)
+}
+
+#[derive(Default)]
+struct Times {
+    lift: Duration,
+    abstract_analysis: Duration,
+    retypd: Duration,
+    aggregation: Duration,
+}
+
+impl Times {
+    fn function(&self, summary: &FunctionSummary) -> FunctionProfile {
+        FunctionProfile {
+            entry: summary.entry,
+            name: summary.name.clone(),
+            blocks: summary.blocks,
+            ops: summary.ops,
+            us: us(self.lift + self.abstract_analysis + self.retypd + self.aggregation),
+            discovery_lift_us: us(self.lift),
+            abstract_analysis_us: us(self.abstract_analysis),
+            retypd_us: us(self.retypd),
+            aggregation_us: us(self.aggregation),
+            failed: summary.failure.is_some(),
+        }
+    }
+
+    fn include(&mut self, other: &Self) {
+        self.lift += other.lift;
+        self.abstract_analysis += other.abstract_analysis;
+        self.retypd += other.retypd;
+        self.aggregation += other.aggregation;
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Footprint {
+    blocks: u32,
+    ops: u32,
+    items: usize,
+}
+
+impl Footprint {
+    fn of(f: &Function) -> Self {
+        let blocks = u32::try_from(f.blocks.len()).unwrap_or(u32::MAX);
+        let mut ops = 0u32;
+        let mut items = f.params.len().saturating_add(f.blocks.len());
+        for b in &f.blocks {
+            ops = ops.saturating_add(b.insts.len().try_into().unwrap_or(u32::MAX));
+            items = items.saturating_add(b.params.len());
+            for edge in b.term.edges() {
+                items = items.saturating_add(edge.args.len());
+            }
+            if let Term::Return(values) = &b.term {
+                items = items.saturating_add(values.len());
+            }
+            for i in &b.insts {
+                items = items.saturating_add(1 + i.args.len() + i.results.len());
+            }
+        }
+        Self { blocks, ops, items }
+    }
+}
+
+fn direct_calls(f: &Function) -> impl Iterator<Item = (BlockId, Address)> + '_ {
+    f.blocks.iter().enumerate().filter_map(|(n, b)| {
+        Some((BlockId(n as u32), destination(&b.term)?))
+    })
+}
+
+struct LocatedEdge {
+    site: Option<BlockId>,
+    wire: CallEdge,
+}
+
+struct CatalogEntry {
+    wire: FunctionSummary,
+    size: Footprint,
+    direct: Vec<(BlockId, Address)>,
+    edges: Vec<LocatedEdge>,
+    diagnostics: Vec<Diagnostic>,
+    times: Times,
+}
+
+impl CatalogEntry {
+    fn new(entry: Address, name: String) -> Self {
+        Self {
+            wire: FunctionSummary { entry: entry.into(), name, unknown_callers: true, ..Default::default() },
+            size: Footprint::default(),
+            direct: Vec::new(),
+            edges: Vec::new(),
+            diagnostics: Vec::new(),
+            times: Times::default(),
+        }
+    }
+
+    fn failed(&mut self, why: String) {
+        self.wire.failure = Some(why);
+        self.wire.unresolved = true;
+        self.wire.effects.unknown_call = true;
+        self.wire.effects.unknown_read = true;
+        self.wire.effects.unknown_write = true;
+    }
+
+    fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize) {
+        self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
+        let Some(f) = found.functions.get(&entry) else {
+            self.failed("no canonical function body".into());
+            return;
+        };
+        self.size = Footprint::of(f);
+        self.wire.blocks = self.size.blocks;
+        self.wire.ops = self.size.ops;
+        if f.blocks.len() > limit {
+            self.failed("canonical function exceeds block limit".into());
+            return;
+        }
+        self.direct.extend(direct_calls(f));
+        for edge in found.edges().iter().filter(|e| e.function == entry) {
+            let block = edge.analysis_site.and_then(|site| match site {
+                Site::Term(block) => Some(block),
+                Site::Inst(..) => None,
+            });
+            let term = block.and_then(|b| f.blocks.get(b.0 as usize)).map(|b| &b.term);
+            let kind = match edge.evidence {
+                EdgeEvidence::Direct if term.and_then(destination) == Some(edge.target) => "direct",
+                EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } => "static_local",
+                EdgeEvidence::SatExhaustive => "sat_local",
+                EdgeEvidence::ExternallyResolved { .. } => "resolver_local",
+                EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => "trace:branch",
+                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) if matches!(term, Some(Term::Call { .. })) => "trace:call",
+                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => "trace:entry",
+                EdgeEvidence::ObservedReturn => "trace:return",
+                EdgeEvidence::ProjectHint { origin, kind } => match (origin, kind) {
+                    (TargetOrigin::Human, TargetKind::Call) => "human:call",
+                    (TargetOrigin::Human, TargetKind::Branch) => "human:branch",
+                    (TargetOrigin::Human, TargetKind::Entry) => "human:entry",
+                    (TargetOrigin::Observed, TargetKind::Call) => "trace:project_call",
+                    (TargetOrigin::Observed, TargetKind::Branch) => "trace:project_branch",
+                    (TargetOrigin::Observed, TargetKind::Entry) => "trace:project_entry",
+                },
+            };
+            self.edges.push(LocatedEdge {
+                site: block,
+                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind: kind.into(), reads: Vec::new() },
+            });
+        }
+        // A canonical discovery provides a witnessed source for every direct call.
+        let witnessed: BTreeSet<_> = self.edges.iter()
+            .filter(|e| e.wire.kind == "direct").filter_map(|e| e.site).collect();
+        for &(block, target) in &self.direct {
+            if !witnessed.contains(&block) {
+                self.wire.diagnostics.push(format!("direct call to {} lacks source provenance", address(target)));
+                self.wire.unresolved = true;
+            }
+        }
+    }
+}
+
+fn diagnostic_message(d: Diagnostic) -> String {
+    let target = d.target.map(|a| format!(" -> {}", address(a))).unwrap_or_default();
+    format!("{:?} at {}{target}", d.kind, address(d.source))
+}
+
+fn informative(kind: &DiagnosticKind) -> bool {
+    matches!(kind, DiagnosticKind::MachineReturn | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
+}
+
+fn independent_target(kind: &str) -> bool {
+    matches!(kind,
+        "human:call" | "human:entry" | "trace:call" | "trace:entry"
+        | "trace:project_call" | "trace:project_entry")
+}
+
+fn collect_catalog(
+    entries: &BTreeMap<Address, String>,
+    limits: Limits,
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+) -> BTreeMap<Address, CatalogEntry> {
+    let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
+    let mut pending: VecDeque<_> = admitted.iter().copied().collect();
+    let mut catalog = BTreeMap::new();
+    while let Some(entry) = pending.pop_front() {
+        let name = entries.get(&entry).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", entry.context.0, entry.pc));
+        let mut item = CatalogEntry::new(entry, name);
+        let start = Instant::now();
+        match load(entry) {
+            Ok(found) => item.catalog(entry, &found, limits.max_blocks_per_function),
+            Err(err) => item.failed(format!("discovery: {err}")),
+        }
+        item.times.lift += start.elapsed();
+        // Hints and witnessed external entries can add independent roots. They
+        // never contribute a call graph edge or strengthen a caller's semantics.
+        let additional = item.edges.iter().filter(|e| independent_target(&e.wire.kind))
+            .map(|e| Address::from(e.wire.target));
+        for callee in item.direct.iter().map(|&(_, target)| target).chain(additional) {
+            if admitted.len() < limits.max_functions && admitted.insert(callee) {
+                pending.push_back(callee);
+            }
+        }
+        catalog.insert(entry, item);
+    }
+    for (&entry, name) in entries.iter().skip(limits.max_functions) {
+        let mut item = CatalogEntry::new(entry, name.clone());
+        item.failed("whole-image function limit".into());
+        catalog.insert(entry, item);
+    }
+    for item in catalog.values_mut() {
+        for d in std::mem::take(&mut item.diagnostics) {
+            if d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| admitted.contains(&a)) {
+                // The single-root discovery could not admit it; the outer catalog did.
+                continue;
+            }
+            item.wire.unresolved |= !informative(&d.kind);
+            item.wire.diagnostics.push(diagnostic_message(d));
+        }
+    }
+    catalog
+}
+
+#[derive(Default)]
+struct CallerUse {
+    observed: BTreeSet<u16>,
+    known: bool,
+    incomplete: bool,
+}
+
+type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
+
+fn reload(
+    members: &[usize],
+    addresses: &[Address],
+    catalog: &mut [CatalogEntry],
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<Resident, String> {
+    let size = members.iter().fold(0usize, |n, &i| n.saturating_add(catalog[i].size.items));
+    if size > MAX_REGION_ITEMS {
+        return Err("SCC exceeds resident IR budget".into());
+    }
+    let mut fs = BTreeMap::new();
+    let mut sources = BTreeMap::new();
+    for &i in members {
+        let entry = addresses[i];
+        let start = Instant::now();
+        let found = load(entry);
+        catalog[i].times.lift += start.elapsed();
+        let mut found = found.map_err(|e| format!("reloading {}: {e}", address(entry)))?;
+        let Some(f) = found.functions.remove(&entry) else {
+            catalog[i].wire.diagnostics.extend(found.diagnostics.into_iter()
+                .filter(|d| d.function == entry).map(diagnostic_message));
+            return Err(format!("missing reloaded body at {}", address(entry)));
+        };
+        if Footprint::of(&f) != catalog[i].size || !direct_calls(&f).eq(catalog[i].direct.iter().copied()) {
+            return Err(format!("canonical discovery changed at {} between passes", address(entry)));
+        }
+        fs.insert(entry, f);
+        if let Some(source) = found.provenance.remove(&entry) {
+            sources.insert(entry, source);
+        }
+    }
+    Ok((fs, sources))
+}
+
+fn finalize(
+    mut catalog: Vec<CatalogEntry>,
+    indices: &BTreeMap<Address, usize>,
+    caller_use: &BTreeMap<Address, CallerUse>,
+    shared: &Times,
+    mut profile: RunProfile,
+) -> (Vec<FunctionSummary>, RunProfile) {
+    let available: Vec<bool> = catalog.iter().map(|e| e.wire.failure.is_none()).collect();
+    let mut local_times = Times::default();
+    for item in &mut catalog {
+        let start = Instant::now();
+        for &(_, target) in &item.direct {
+            if !indices.get(&target).is_some_and(|&i| available[i]) {
+                item.wire.unresolved = true;
+                item.wire.diagnostics.push(format!("direct call target {} not analyzed", address(target)));
+            }
+        }
+        if let Some(uses) = caller_use.get(&item.wire.entry.into()) && uses.known && !uses.incomplete {
+            item.wire.caller_dead = item.wire.outputs.iter().copied()
+                .filter(|r| !uses.observed.contains(r)).collect();
+        }
+        for edge in std::mem::take(&mut item.edges) {
+            let mut wire = edge.wire;
+            if wire.kind == "direct" && !indices.get(&wire.target.into()).is_some_and(|&i| available[i]) {
+                wire.kind = "direct_external".into();
+            }
+            item.wire.calls.push(wire);
+        }
+        item.wire.calls.sort_by(|a, b| (&a.source, &a.target, &a.kind).cmp(&(&b.source, &b.target, &b.kind)));
+        item.wire.calls.dedup_by(|later, first| {
+            let same = (later.source, later.target, &later.kind) == (first.source, first.target, &first.kind);
+            if same {
+                first.reads.append(&mut later.reads);
+                first.reads.sort_unstable();
+                first.reads.dedup();
+            }
+            same
+        });
+        item.wire.diagnostics.sort();
+        item.wire.diagnostics.dedup();
+        item.times.aggregation += start.elapsed();
+        local_times.include(&item.times);
+    }
+    profile.functions = catalog.iter().map(|e| e.times.function(&e.wire)).collect();
+    profile.analyzed_functions = available.iter().filter(|&&ok| ok).count();
+    profile.failed_functions = catalog.len() - profile.analyzed_functions;
+    local_times.include(shared);
+    profile.discovery_lift_us = us(local_times.lift);
+    profile.abstract_analysis_us = us(local_times.abstract_analysis);
+    profile.retypd_us = us(local_times.retypd);
+    profile.aggregation_us = us(local_times.aggregation);
+    (catalog.into_iter().map(|e| e.wire).collect(), profile)
+}
+
+/// Discover independent canonical roots, then stream callee-first SCCs through the
+/// same type and effect engines as module inspection. A failed component never
+/// provides a scheme: its callers get normal unknown-call assumptions instead.
+pub fn build(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    build_with_contract(entries, abi, readonly, limits, FrameContract::AbiPrivateLocals, load)
+}
+
+/// Use the chosen frame aliasing contract for region analysis. The discovery
+/// callback remains responsible for the guarantees of its canonical view.
+pub fn build_with_contract(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    frame_contract: FrameContract,
+    mut load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    let image = ReadOnlyImage::new(readonly)?;
+    let image = (!image.is_empty()).then_some(&image);
+    let catalog = collect_catalog(entries, limits, &mut load);
+    let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
+    let start = Instant::now();
+    let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
+    let edges: Vec<Vec<usize>> = catalog.iter().map(|item| {
+        let mut targets: Vec<_> = item.direct.iter().filter_map(|(_, a)| indices.get(a).copied()).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }).collect();
+    let components = callee_first(&edges);
+    let mut component = vec![0; addresses.len()];
+    for (id, members) in components.iter().enumerate() {
+        for &i in members {
+            component[i] = id;
+        }
+    }
+    let mut needed = vec![0usize; addresses.len()];
+    for (i, callees) in edges.iter().enumerate() {
+        if catalog[i].wire.failure.is_none() {
+            for &j in callees {
+                if component[i] != component[j] {
+                    needed[j] += 1;
+                }
+            }
+        }
+    }
+    let mut shared = Times { aggregation: start.elapsed(), ..Default::default() };
+    let mut profile = RunProfile::default();
+    let mut schemes = BTreeMap::<Address, Scheme>::new();
+    let mut imports = BTreeMap::<Address, Effects>::new();
+    let mut caller_use = BTreeMap::<Address, CallerUse>::new();
+    for (id, mut members) in components.into_iter().enumerate() {
+        members.retain(|&i| catalog[i].wire.failure.is_none());
+        if members.is_empty() {
+            continue;
+        }
+        members.sort_unstable();
+        profile.largest_scc = profile.largest_scc.max(members.len());
+        let wanted = members.iter().filter(|&&i| needed[i] != 0).map(|&i| addresses[i]).collect();
+        let mut exports = BTreeMap::new();
+        let mut analysis_times = AnalysisTimes::default();
+        let result = (|| {
+            let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load)?;
+            let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
+                module::Region { imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times, frame_contract })?;
+            profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
+            let start = Instant::now();
+            let records = effects::summarize_region(&fs, &analysis, abi, &imports).and_then(|mut effects| {
+                let mut records = record::summarize(&fs, &sources, &analysis, abi, &effects)?;
+                // Check the region before publishing any results or summaries.
+                if !fs.keys().eq(records.keys()) {
+                    return Err("summary extraction did not cover the resident region".into());
+                }
+                for &i in &members {
+                    let a = addresses[i];
+                    let start = Instant::now();
+                    let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
+                        |target| {
+                            let e = effects.get(&target).or_else(|| imports.get(&target))?;
+                            (!e.unknown_call && !e.unresolved_indirect && !e.trap && !e.register_observer)
+                                .then_some(&e.register_inputs)
+                        });
+                    let item = &mut catalog[i];
+                    for &(block, callee) in &item.direct {
+                        let uses = caller_use.entry(callee).or_default();
+                        uses.known = true;
+                        if let Some(reads) = reads.get(&block) {
+                            uses.observed.extend(reads);
+                        } else {
+                            uses.incomplete = true;
+                        }
+                    }
+                    for edge in &mut item.edges {
+                        if matches!(edge.wire.kind.as_str(), "direct" | "trace:call" | "trace:project_call" | "human:call")
+                            && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
+                            edge.wire.reads.clone_from(regs);
+                        }
+                    }
+                    let mut summary = records.remove(&a).expect("checked coverage");
+                    summary.name = std::mem::take(&mut item.wire.name);
+                    summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
+                    summary.unresolved |= item.wire.unresolved || effects[&a].unresolved_indirect || summary.effects.unknown_call;
+                    summary.diagnostics.append(&mut item.wire.diagnostics);
+                    item.wire = summary;
+                    item.times.aggregation += start.elapsed();
+                }
+                for a in &wanted {
+                    imports.insert(*a, effects.remove(a).expect("effect coverage").for_import());
+                }
+                Ok(())
+            });
+            shared.aggregation += start.elapsed().saturating_sub(
+                members.iter().map(|&i| catalog[i].times.aggregation).sum::<Duration>());
+            records
+        })();
+        shared.abstract_analysis += analysis_times.shared.abstract_analysis;
+        shared.retypd += analysis_times.shared.retypd;
+        for (addr, times) in analysis_times.functions {
+            let item = &mut catalog[indices[&addr]];
+            item.times.abstract_analysis += times.abstract_analysis;
+            item.times.retypd += times.retypd;
+        }
+        match result {
+            Ok(()) => schemes.append(&mut exports),
+            Err(error) => for &i in &members {
+                let item = &mut catalog[i];
+                item.failed(format!("SCC analysis: {error}"));
+                for &(_, target) in &item.direct {
+                    caller_use.entry(target).or_default().incomplete = true;
+                }
+            },
+        }
+        for i in members {
+            for &j in &edges[i] {
+                if component[j] != id {
+                    needed[j] -= 1;
+                    if needed[j] == 0 {
+                        schemes.remove(&addresses[j]);
+                        imports.remove(&addresses[j]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
+}

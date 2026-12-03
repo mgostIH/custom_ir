@@ -1,0 +1,4 @@
+fn @fixture_return() -> () {
+  bb0:
+    ret
+}

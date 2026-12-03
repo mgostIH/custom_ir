@@ -121,7 +121,7 @@ impl Image {
         self.kernel.clone()
     }
 
-    pub fn decode(&self, address: Address) -> Result<Option<Lifted>, String> {
+    pub fn decode(&self, address: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
         if address.context != MIPS || !self.kernel.contains(&address.pc) {
             return Ok(None);
         }
@@ -134,7 +134,11 @@ impl Image {
         // Both span and offset are bounded by BOOT_LIMIT. Never supply a delay slot
         // beyond the mapped span, even if the ROM file contains further bytes.
         let start = BOOT_START + (address.pc - self.kernel.start) as usize;
-        let remaining = (self.kernel.end - address.pc) as usize;
+        let end = self.kernel.end.min(ceiling.unwrap_or(u64::MAX));
+        let remaining = end.saturating_sub(address.pc) as usize;
+        if remaining < 4 {
+            return Ok(None);
+        }
         let bytes = &self.normalized[start..start + remaining.min(8)];
         Vr4300
             .lift(Window { address, bytes })

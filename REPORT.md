@@ -79,6 +79,48 @@ cargo run --release --locked -p arch-mips --example inspect_n64 -- --fixture --f
 cargo test --locked -p emerald-save --test damage_spill -- --ignored --nocapture
 ```
 
+## Streaming index and project overlay
+
+The whole-image driver catalogs direct calls and explicit target hints, drops
+the discovery bodies, and reloads one callee-first SCC at a time. A caller
+gets a fresh instantiation of its callee's projected type scheme and rebased
+effects. Region failure is recorded; failed callees supply no success scheme.
+Detailed SSA, constraints and per-block ranges are transient. The call graph,
+compact records and still-needed callee schemes are **not** constant-space.
+Caller-dead means *unused on the analyzed continuations of known callers*;
+it never rules out an unknown caller, callback or external entry.
+
+`--real --index-all` enumerates typed ROM functions from the ELF, enforcing
+mode, code/data mappings and known symbol extents. `--symbol` instead indexes
+the reachable cluster rooted at that symbol. Raw images require authorized
+entry/code; an N64 boot analysis does not claim coverage of compressed overlays.
+Snapshots contain no ROM or SSA. `.jsonl` is uncompressed; other suffixes
+use a reproducible gzip stream of the same versioned records and checked
+trailer. Timing goes in a separate `--profile-out` file. No emulator, decoder
+or solver is invoked by `--query-index`.
+
+The editable example is `crates/ir-analysis/tests/fixtures/project/`:
+`manifest.json` binds ISA, ABI and image SHA-1; `facts/` holds entries,
+candidate targets with origin, annotations, and spec references. Human labels
+cannot change observed widths, make hints exhaustive, or supply immutable
+bytes absent from the trusted image. Annotation disagreements remain visible.
+
+```sh
+cargo build --locked --release -p emerald-save --example inspect_module
+i=target/release/examples/inspect_module
+"$i" --real --symbol AgbMain --max-functions 32 --index-all --index-out /tmp/main.index --profile-out /tmp/main.profile.json
+"$i" --query-index /tmp/main.index --stats --top-globals 5
+p=crates/ir-analysis/tests/fixtures/project
+"$i" --rom "$p/image.gba" --project "$p" --index-all --index-out /tmp/fixture.index
+"$i" --query-index /tmp/fixture.index --global-struct 02000000 --who-touches 02000001..02000004
+```
+
+In the 32-function `AgbMain` smoke run, 32 bodies were analyzed, 21 retained
+unresolved effects/transfers, and 54 of 91 direct call sites targeted bodies
+outside the cap. `ReadKeys` alone reported three observed global layouts and
+one pointer cell, not 24,636 inferred objects: the latter number is the ELF
+data-label count. Full-image measurements are reported separately.
+
 ## Checked analysis, queryable machine code and spec verification
 
 **What is certified.** `c737117108` checks the actual Rust analyzer at each concrete terminator, not just individual transfer formulas: all `Binary`/`Unary` operations at bv1–bv4, widened Boolean guards, self-operands, parallel phis, and 288 seeded CFGs (216 with loops). Independent SAT miters compare fact-guided and canonical branching DAGs at bv1–bv8. Executable register, arithmetic, and comparison dispatch now makes the operation class explicit. The audit also fixed lost constant stack displacements through extract/trunc/zero-extension.

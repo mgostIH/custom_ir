@@ -53,7 +53,7 @@ fn inspect(
         |address| {
             assert!(address.pc < TABLE, "non-executable table passed to decoder");
             assert!(decoded.insert(address), "repeated decode at {address:?}");
-            decode(bytes, address)
+            decode(bytes, address, None)
         },
         None,
     )?;
@@ -112,11 +112,11 @@ fn fixture_bounds_code_and_preserves_jal_slot() -> Result<(), String> {
             ..ENTRY
         },
     ] {
-        assert!(decode(&bytes, address)?.is_none(), "decoded {address:?}");
+        assert!(decode(&bytes, address, None)?.is_none(), "decoded {address:?}");
     }
-    assert!(decode(&bytes[..0x18], JAL).is_err());
+    assert!(decode(&bytes[..0x18], JAL, None).is_err());
 
-    let lifted = decode(&bytes, JAL)?.expect("JAL is in text");
+    let lifted = decode(&bytes, JAL, None)?.expect("JAL is in text");
     let call = lifted.direct_call.expect("direct call");
     assert_eq!(
         (lifted.len, call.target, call.resume),
@@ -486,7 +486,8 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
             &discovery,
             &analysis,
             Limits::default(),
-            dossier::fixture_image(&mappings, &ro, Some(&hash)),
+            ir_analysis::dossier::Image { origin:"offline O32 fixture; linked fixture bytes immutable",
+                mappings:&mappings,readonly:&ro,digest:Some(&hash) },
         );
         dossier::write(&mut output, input, ENTRY, None)?;
         String::from_utf8(output)

@@ -1,0 +1,326 @@
+use super::*;
+use crate::{analyze, analyze_with_provenance, effects};
+use arch_gba::{AAPCS, ARM};
+use arch_mips::{MIPS, O32};
+use ir_core::{provenance::SourceInst, text::parse};
+
+fn at(pc: u64) -> Address {
+    Address { context: ARM, pc }
+}
+
+fn inst(block: u32, i: usize) -> Site {
+    Site::Inst(BlockId(block), i)
+}
+
+fn witness(address: Address) -> SourceInst {
+    SourceInst { address, bytes: [0; 4].into() }
+}
+
+fn access_at(record: &FunctionSummary, pc: u64) -> &Access {
+    record.accesses.iter().find(|acc| acc.source == Some(at(pc).into())).expect("mapped access at expected guest PC")
+}
+
+#[test]
+fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), String> {
+    let (a, b) = (at(0x1000), at(0x1100));
+    let fs = BTreeMap::from([
+        (a, parse("fn @first(%i: bv32) -> () {
+            entry:
+                %p: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+                %field: bv32 = add %p, 4:bv32
+                %byte: bv8 = read_mem[bv8, le, align=1] %field
+                %direct: bv8 = read_mem[bv8, le, align=1] 20486:bv32
+                %inside: bv1 = ult %i, 4:bv32
+                br_if %inside, table, next
+            table:
+                %step: bv32 = shl %i, 3:bv32
+                %address: bv32 = add 16384:bv32, %step
+                %half: bv16 = read_mem[bv16, le, align=2] %address
+                jump next
+            next:
+                call 0:bv32, 4352:bv32, done
+            done:
+                ret
+        }")?),
+        (b, parse("fn @second(%i: bv32, %choose: bv1) -> () {
+            entry:
+                %p: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+                %adjusted: bv32 = add %p, 12:bv32
+                %root: bv32 = select %choose, %adjusted, %adjusted
+                %step: bv32 = shl %i, 3:bv32
+                %address: bv32 = add %root, %step
+                %field: bv32 = add %address, 2:bv32
+                write_mem[bv16, le, align=2] %field, 5:bv16
+                %table: bv32 = add 16384:bv32, %step
+                write_mem[bv16, le, align=2] %table, 6:bv16
+                %base: bv32 = const 20480
+                %direct: bv32 = add %base, 6:bv32
+                write_mem[bv8, le, align=1] %direct, 7:bv8
+                barrier[fence]
+                call 0:bv32, 4096:bv32, done
+            done:
+                ret
+        }")?),
+    ]);
+    let sources = BTreeMap::from([
+        (a, Provenance::from([
+            (inst(0, 0), [witness(at(0x1004))].into()),
+            (inst(0, 2), [witness(at(0x1008))].into()),
+            // No unique guest witness for this read, despite provenance being present.
+            (inst(0, 3), [witness(at(0x100c)), witness(at(0x1010))].into()),
+            (inst(1, 2), [witness(at(0x1018))].into()),
+        ])),
+        (b, Provenance::from([
+            (inst(0, 0), [witness(at(0x1104))].into()),
+            (inst(0, 6), [witness(at(0x1108))].into()),
+            (inst(0, 8), [witness(at(0x110c))].into()),
+            (inst(0, 11), [witness(at(0x1110))].into()),
+        ])),
+    ]);
+    let analysis = analyze_with_provenance(&fs, &AAPCS, &sources)?;
+    let effects = effects::summarize(&fs, &analysis, &AAPCS)?;
+    let records = summarize(&fs, &sources, &analysis, &AAPCS, &effects)?;
+    let [first, second] = [&records[&a], &records[&b]];
+    assert_eq!(first.accesses.len(), 4);
+    assert_eq!(second.accesses.len(), 4);
+    assert!(first.accesses.iter().all(|acc| !acc.write));
+    assert_eq!(second.accesses.iter().filter(|acc| acc.write).count(), 3);
+    for (record, pc) in [(first, 0x1004), (second, 0x1104)] {
+        let load = access_at(record, pc);
+        assert_eq!((load.base, load.offset, load.width, load.cell), (8192, 0, 32, false));
+    }
+    let cell_read = access_at(first, 0x1008);
+    assert_eq!((cell_read.base, cell_read.offset, cell_read.stride, cell_read.width, cell_read.cell_width),
+        (8192, 4, 0, 8, Some(32)));
+    let cell_write = access_at(second, 0x1108);
+    assert_eq!((cell_write.base, cell_write.offset, cell_write.stride, cell_write.width, cell_write.cell_width),
+        (8192, 14, 8, 16, Some(32)));
+    let table_read = access_at(first, 0x1018);
+    assert_eq!((table_read.base, table_read.stride, table_read.bounds), (16384, 8, Some((0, 3))));
+    assert_eq!(table_read.index_kind.as_deref(), Some("value"));
+    let table_write = access_at(second, 0x110c);
+    assert_eq!((table_write.base, table_write.stride, table_write.address_bits), (16384, 8, 32));
+    assert!(first.accesses.iter().any(|acc| acc.base == 20486 && acc.source.is_none()));
+    let direct = access_at(second, 0x1110);
+    assert_eq!((direct.base, direct.offset, direct.width), (20480, 6, 8));
+    assert!(first.effects.barrier && second.effects.barrier, "transitive effects aren't duplicate sites");
+    assert!(!first.effects.unknown_call && !second.effects.unknown_call);
+    Ok(())
+}
+
+#[test]
+fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), String> {
+    let entry = Address { context: MIPS, pc: 4096 };
+    let f = parse("fn @word_table(%index: bv32) -> () {
+        entry:
+            %ok: bv1 = ult %index, 3:bv32
+            br_if %ok, lookup, fallback
+        lookup:
+            %scaled: bv32 = shl %index, 2:bv32
+            %sum: bv32 = add 0x80001234:bv32, %scaled
+            %word_address: bv64 = sext[bv64] %sum
+            %address: bv64 = add %word_address, 4:bv64
+            %table: bv32 = read_mem[bv32, be, align=4] %address
+            jump fallback
+        fallback:
+            %target: bv64 = read_reg[31, bv64]
+            indirect_jump 0:bv32, %target
+    }")?;
+    let ret = Address { pc: 0x1020, ..entry };
+    let fs = BTreeMap::from([(entry, f)]);
+    let provenance = BTreeMap::from([(entry, Provenance::from([
+        (Site::Term(BlockId(2)), [witness(ret)].into()),
+    ]))]);
+    let analysis = analyze_with_provenance(&fs, &O32, &provenance)?;
+    let effects = effects::summarize(&fs, &analysis, &O32)?;
+    let records = summarize(&fs, &provenance, &analysis, &O32, &effects)?;
+    let record = &records[&entry];
+    let [table] = record.accesses.as_slice() else { panic!("expected one table access") };
+    assert_eq!((table.base, table.offset, table.field_offset, table.stride, table.address_bits),
+        (0xffff_ffff_8000_1234, 0, Some(4), 4, 64));
+    assert_eq!(table.arithmetic, "sext_word:32:4");
+    assert_eq!(table.bounds, Some((0, 2)));
+    assert_eq!(record.machine_returns, 1);
+    assert_eq!(record.machine_return_sites, [Pc::from(ret)]);
+    Ok(())
+}
+
+#[test]
+fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), String> {
+    let entry = at(0x2000);
+    let f = parse("fn @typed() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %field: bv32 = add %p, 4:bv32
+            %child: bv32 = read_mem[bv32, le, align=4] %field
+            %child_field: bv32 = add %child, 8:bv32
+            %value: bv8 = read_mem[bv8, le, align=1] %child_field
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv8, le, align=1] %slot, %value
+            %saved: bv8 = read_mem[bv8, le, align=1] %slot
+            %reload: bv32 = zext[bv32] %saved
+            write_reg[2, bv32] %reload
+            write_reg[13, bv32] %sp
+            write_reg[0, bv32] %child
+            ret
+    }")?;
+    let mut fs = BTreeMap::from([(entry, f)]);
+    let analyze_records = |fs: &BTreeMap<Address, Function>| {
+        let a = analyze(fs, &AAPCS)?;
+        assert!(!a.frames[&entry].scoped.is_empty(), "fixture includes a real frame web");
+        let e = effects::summarize(fs, &a, &AAPCS)?;
+        summarize(fs, &BTreeMap::new(), &a, &AAPCS, &e)
+    };
+    let baseline = analyze_records(&fs)?;
+    fs.insert(at(0x1000), parse("fn @unrelated() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %field: bv32 = add %p, 27:bv32
+            write_mem[bv8, le, align=1] %field, 13:bv8
+            ret
+    }")?);
+    let padded = analyze_records(&fs)?;
+    let a = &baseline[&entry];
+    let b = &padded[&entry];
+    assert_eq!(a.inputs, [0]);
+    assert_eq!(a.outputs, [0]);
+    assert_eq!(a.input_types, b.input_types);
+    assert_eq!(a.output_types, b.output_types);
+    assert_eq!(a.shapes, b.shapes);
+    assert_eq!(a.input_types[&0], "ptr -> S0");
+    assert_eq!(a.output_types[&0], "ptr -> S1");
+    assert_eq!(a.shapes.len(), 2);
+    assert!(a.shapes[0].contains("+4 bv32 R:ptr -> S1"));
+    assert!(a.shapes[1].contains("+8 bv8 R:"));
+    assert!(a.accesses.is_empty(), "parameter reads and the stack slot are not globals");
+    let json = serde_json::to_string(a).map_err(|e| e.to_string())?;
+    for internal in ["scoped", "web#", "Shape#", "%", "Node(", "value_id"] {
+        assert!(!json.contains(internal), "found internal representation {internal}");
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_register_pointee_uses_a_back_reference() -> Result<(), String> {
+    let entry = at(0x1000);
+    let fs = BTreeMap::from([(entry, parse("fn @list() -> () {
+        entry:
+            %head: bv32 = read_reg[0, bv32]
+            jump loop(%head)
+        loop(%current: bv32):
+            %done: bv1 = eq %current, 0:bv32
+            br_if %done, exit, step
+        step:
+            %next: bv32 = read_mem[bv32, le, align=4] %current
+            jump loop(%next)
+        exit:
+            ret
+    }")?)]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let effects = effects::summarize(&fs, &analysis, &AAPCS)?;
+    let records = summarize(&fs, &BTreeMap::new(), &analysis, &AAPCS, &effects)?;
+    let record = &records[&entry];
+    assert_eq!(record.input_types[&0], "ptr -> S0");
+    assert_eq!(record.shapes, ["S0 recursive { +0 bv32 R:ptr -> S0; }"]);
+    Ok(())
+}
+
+#[test]
+fn result_use_crosses_loops_and_distinguishes_known_and_opaque_calls() -> Result<(), String> {
+    let (entry, leaf) = (at(0x1000), at(0x2000));
+    let fs = BTreeMap::from([
+        (entry, parse("fn @caller(%again: bv1) -> () {
+            entry:
+                call 0:bv32, 8192:bv32, kill
+            kill:
+                write_reg[0, bv32] 0:bv32
+                jump loop
+            loop:
+                br_if %again, loop, next
+            next:
+                call 0:bv32, 8192:bv32, forwarding
+            forwarding:
+                write_reg[1, bv32] 0:bv32
+                ret
+        }")?),
+        (leaf, parse("fn @leaf() -> () {
+            entry:
+                write_reg[0, bv32] 5:bv32
+                write_reg[1, bv32] 6:bv32
+                ret
+        }")?),
+    ]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let effects = effects::summarize(&fs, &analysis, &AAPCS)?;
+    let known = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |a| {
+        effects.get(&a).map(|effects| &effects.register_inputs)
+    });
+    let unknown = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |_| None);
+    assert_eq!(known, BTreeMap::from([(BlockId(0), vec![]), (BlockId(3), vec![0])]));
+    assert_eq!(unknown, BTreeMap::from([(BlockId(0), vec![1]), (BlockId(3), vec![0])]));
+    Ok(())
+}
+
+#[test]
+fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(), String> {
+    let (entry, producer, observer) = (at(0x1000), at(0x2000), at(0x3000));
+    let abi = Abi { args: &[], ..AAPCS };
+    let fs = BTreeMap::from([
+        (entry, parse("fn @caller() -> () {
+            entry:
+                call 0:bv32, 8192:bv32, next
+            next:
+                call 0:bv32, 12288:bv32, forwarding
+            forwarding:
+                write_reg[0, bv32] 0:bv32
+                ret
+        }")?),
+        (producer, parse("fn @producer() -> () {
+            entry:
+                write_reg[0, bv32] 5:bv32
+                write_reg[1, bv32] 6:bv32
+                ret
+        }")?),
+        (observer, parse("fn @observer() -> () {
+            entry:
+                %v: bv32 = read_reg[0, bv32]
+                write_reg[2, bv32] %v
+                ret
+        }")?),
+    ]);
+    let analysis = analyze(&fs, &abi)?;
+    assert!(analysis.calls[&(entry, BlockId(1))].signature.inputs.is_empty());
+    let effects = effects::summarize(&fs, &analysis, &abi)?;
+    let used = continuation_reads(&fs[&entry], entry, &analysis, &abi, |a| {
+        effects.get(&a).map(|effects| &effects.register_inputs)
+    });
+    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1]), (BlockId(1), vec![1])]));
+    Ok(())
+}
+
+#[test]
+fn result_use_joins_real_reads_and_host_observation() -> Result<(), String> {
+    let entry = at(0x1000);
+    let fs = BTreeMap::from([(entry, parse("fn @opaque(%cond: bv1) -> () {
+        entry:
+            call 0:bv32, 8192:bv32, next
+        next:
+            br_if %cond, observed, read
+        observed:
+            write_reg[0, bv32] 0:bv32
+            barrier[fence]
+            write_reg[1, bv32] 1:bv32
+            ret
+        read:
+            %v: bv32 = read_reg[0, bv32]
+            write_reg[0, bv32] %v
+            write_reg[1, bv32] 1:bv32
+            ret
+    }")?)]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let used = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |_| None);
+    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1])]));
+    Ok(())
+}

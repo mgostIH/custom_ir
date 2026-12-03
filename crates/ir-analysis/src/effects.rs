@@ -107,6 +107,8 @@ pub struct Effects {
     pub unknown_memory_read: bool,
     /// There may be memory writes in addition to the reported regions.
     pub unknown_memory_write: bool,
+    /// Opaque register observation in the streamed analysis, including through callees.
+    pub(crate) register_observer: bool,
     /// Additional exact SSA constants from local register/SSA propagation.
     /// Not populated from transitive effects or inferred pointee types.
     pub(crate) exact_values: BTreeMap<ValueId, u64>,
@@ -116,6 +118,32 @@ const MAX_WORK: usize = 2_000_000;
 // A recursive call with a nonzero argument displacement can generate an entire address
 // space. Keep the local observations and only this many additional regions per direction.
 const PROPAGATED_REGIONS: usize = 128;
+
+impl Effects {
+    /// Retain the transferable may-facts, not the originating SSA sites or the
+    /// transitive closure of call edges (the index stores the graph separately).
+    pub(crate) fn for_import(self) -> Self {
+        let Self {
+            register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
+            device_read, device_write, trap, barrier, read_input, unknown_call,
+            unknown_memory_read, unknown_memory_write, register_observer, ..
+        } = self;
+        let bounded = |regions: BTreeSet<_>, unknown| {
+            if regions.len() > PROPAGATED_REGIONS {
+                (regions.into_iter().take(PROPAGATED_REGIONS).collect(), true)
+            } else {
+                (regions, unknown)
+            }
+        };
+        let (memory_reads, unknown_memory_read) = bounded(memory_reads, unknown_memory_read);
+        let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
+        Self {
+            register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
+            device_read, device_write, trap, barrier, read_input, unknown_call,
+            unknown_memory_read, unknown_memory_write, register_observer, ..Self::default()
+        }
+    }
+}
 
 struct Budget(usize);
 
@@ -597,8 +625,13 @@ fn origins(
     Ok((values, entries))
 }
 
+enum Callee {
+    Resident(usize),
+    Imported(Address),
+}
+
 struct Call {
-    callee: usize,
+    callee: Callee,
     state: State,
 }
 
@@ -621,6 +654,7 @@ fn local(
     analysis: &Analysis,
     abi: &Abi<'_>,
     indices: &BTreeMap<Address, usize>,
+    imports: Option<&BTreeMap<Address, Effects>>,
     budget: &mut Budget,
 ) -> Result<(Effects, Vec<Call>), String> {
     let ranges = analysis
@@ -675,6 +709,8 @@ fn local(
         let block = BlockId(n as u32);
         for (i, inst) in body.insts.iter().enumerate() {
             state.apply(inst, &values);
+            effects.register_observer |= imports.is_some()
+                && MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
             let site = Site::Inst(block, i);
             let (access, regions, unknown) = match inst.op {
                 Op::ReadReg(reg, _) => {
@@ -776,11 +812,24 @@ fn local(
             Term::Call {
                 context, target, ..
             } => {
-                let target = destination(context, target);
+                let target = if imports.is_some() {
+                    crate::extract::destination(&body.term)
+                } else {
+                    destination(context, target)
+                };
                 if let Some(target) = target {
                     effects.direct_callees.insert(target);
                 }
-                if let Some(&callee) = target.as_ref().and_then(|target| indices.get(target)) {
+                let callee = target.and_then(|target| {
+                    if let Some(&callee) = indices.get(&target) {
+                        Some(Callee::Resident(callee))
+                    } else if imports.is_some_and(|imports| imports.contains_key(&target)) {
+                        Some(Callee::Imported(target))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(callee) = callee {
                     state
                         .regs
                         .retain(|reg, _| *reg == abi.stack_pointer || abi.args.contains(reg));
@@ -792,8 +841,14 @@ fn local(
                 }
             }
             Term::IndirectJump { context, target } => {
-                effects.unresolved_indirect |= !frame.machine_returns.contains_key(&block)
-                    && destination(context, target).is_none();
+                let unresolved = !frame.machine_returns.contains_key(&block)
+                    && (imports.is_some() || destination(context, target).is_none());
+                effects.unresolved_indirect |= unresolved;
+                if imports.is_some() && unresolved {
+                    // This exact analysis view does not model subsequent effects.
+                    effects.unknown_memory_read = true;
+                    effects.unknown_memory_write = true;
+                }
             }
             Term::TrapExit(_) => effects.trap = true,
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
@@ -835,15 +890,19 @@ fn transfer(
     call: &Call,
     stack: RegId,
     limits: (usize, usize),
+    keep_origins: bool,
     budget: &mut Budget,
 ) -> Result<bool, String> {
     budget.spend(
         1 + from.register_inputs.len()
             + from.register_outputs.len()
-            + from.transitive_callees.len()
             + from.memory_reads.len()
-            + from.immutable_reads.len()
-            + from.memory_writes.len(),
+            + from.memory_writes.len()
+            + if keep_origins {
+                from.transitive_callees.len() + from.immutable_reads.len()
+            } else {
+                0
+            },
     )?;
     let before = (
         into.register_inputs.len(),
@@ -857,8 +916,10 @@ fn transfer(
             .filter(|&r| !call.state.overwritten.contains(r)),
     );
     into.register_outputs.extend(&from.register_outputs);
-    into.transitive_callees.extend(&from.transitive_callees);
-    into.immutable_reads.extend(&from.immutable_reads);
+    if keep_origins {
+        into.transitive_callees.extend(&from.transitive_callees);
+        into.immutable_reads.extend(&from.immutable_reads);
+    }
     let mut changed = before
         != (
             into.register_inputs.len(),
@@ -872,6 +933,7 @@ fn transfer(
     changed |= add_flag(&mut into.trap, from.trap);
     changed |= add_flag(&mut into.barrier, from.barrier);
     changed |= add_flag(&mut into.read_input, from.read_input);
+    changed |= add_flag(&mut into.register_observer, from.register_observer);
     changed |= add_flag(&mut into.unknown_call, from.unknown_call);
     changed |= add_flag(&mut into.unknown_memory_read, from.unknown_memory_read);
     changed |= add_flag(&mut into.unknown_memory_write, from.unknown_memory_write);
@@ -934,6 +996,25 @@ pub fn summarize(
     analysis: &Analysis,
     abi: &Abi<'_>,
 ) -> Result<BTreeMap<Address, Effects>, String> {
+    summarize_impl(functions, analysis, abi, None)
+}
+
+pub(crate) fn summarize_region(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    imports: &BTreeMap<Address, Effects>,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    summarize_impl(functions, analysis, abi, Some(imports))
+}
+
+fn summarize_impl(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    imports: Option<&BTreeMap<Address, Effects>>,
+) -> Result<BTreeMap<Address, Effects>, String> {
+    let keep_origins = imports.is_none();
     if abi.pointer_width.bits() > 64 {
         return Err("effect summary pointer width exceeds 64 bits".into());
     }
@@ -943,7 +1024,7 @@ pub fn summarize(
     let mut calls = Vec::with_capacity(functions.len());
     for (&key, f) in functions {
         ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
-        let (summary, sites) = local(key, f, analysis, abi, &indices, &mut budget)?;
+        let (summary, sites) = local(key, f, analysis, abi, &indices, imports, &mut budget)?;
         effects.push(summary);
         calls.push(sites);
     }
@@ -958,7 +1039,10 @@ pub fn summarize(
         .collect();
     let edges: Vec<Vec<_>> = calls
         .iter()
-        .map(|sites| sites.iter().map(|site| site.callee).collect())
+        .map(|sites| sites.iter().filter_map(|site| match site.callee {
+            Callee::Resident(i) => Some(i),
+            Callee::Imported(_) => None,
+        }).collect())
         .collect();
     let components = callee_first(&edges);
     let mut component = vec![0; effects.len()];
@@ -984,24 +1068,28 @@ pub fn summarize(
         while let Some(caller) = work.pop() {
             let mut changed = false;
             for call in &calls[caller] {
-                if let Ok([into, from]) = effects.get_disjoint_mut([caller, call.callee]) {
-                    changed |= transfer(
-                        into,
-                        from,
-                        call,
-                        abi.stack_pointer,
-                        limits[caller],
-                        &mut budget,
-                    )?;
-                } else {
-                    changed |= transfer_self(
-                        &mut effects[caller],
-                        call,
-                        abi.stack_pointer,
-                        limits[caller],
-                        &mut scratch,
-                        &mut budget,
-                    )?;
+                match call.callee {
+                    Callee::Imported(addr) => {
+                        let from = imports.and_then(|m| m.get(&addr)).ok_or("missing callee effects")?;
+                        changed |= transfer(
+                            &mut effects[caller], from, call, abi.stack_pointer,
+                            limits[caller], keep_origins, &mut budget,
+                        )?;
+                    }
+                    Callee::Resident(callee) if caller != callee => {
+                        let [into, from] = effects.get_disjoint_mut([caller, callee])
+                            .expect("distinct resident function indices");
+                        changed |= transfer(
+                            into, from, call, abi.stack_pointer,
+                            limits[caller], keep_origins, &mut budget,
+                        )?;
+                    }
+                    Callee::Resident(_) => {
+                        changed |= transfer_self(
+                            &mut effects[caller], call, abi.stack_pointer,
+                            limits[caller], &mut scratch, &mut budget,
+                        )?;
+                    }
                 }
             }
             if changed {

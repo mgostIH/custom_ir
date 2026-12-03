@@ -32,6 +32,9 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     header(out, input)?;
     discovery(out, input)?;
     objects::write(out, input, &layout, &globals)?;
+    if let Some(project) = input.supplements.project {
+        crate::project::render::write_brief(out, project, &globals, input.analysis)?;
+    }
     for (&function, body) in input.functions {
         writeln!(out)?;
         ir::header(out, input, function, body)?;
@@ -242,6 +245,11 @@ fn discovery(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => "observed-guard",
             EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => "observed-entry",
             EdgeEvidence::ObservedReturn => "observed-return",
+            EdgeEvidence::ProjectHint { origin, kind } => {
+                write!(out, "project-{}/{} (candidate) -> {}", crate::project::render::origin(origin),
+                    crate::project::render::transfer(kind), Addr(edge.target))?;
+                continue;
+            }
         };
         write!(out, "{evidence} -> {}", Addr(edge.target))?;
         if edge.evidence == EdgeEvidence::Direct && !input.discovery.functions.contains_key(&edge.target) {

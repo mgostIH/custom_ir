@@ -12,6 +12,8 @@ use ir_analysis::{
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
+#[path = "inspect/index.rs"]
+mod index;
 
 #[path = "inspect/dossier.rs"]
 mod dossier;
@@ -58,15 +60,28 @@ fn inspect(
     resolve_indirect: bool,
 ) -> Result<(), String> {
     let Inspection { label, target, abi, names, roots, image, frame } = module;
+    let restricted;
+    let mut image = image;
+    let mut frame = frame;
+    if let Some(project) = &options.project {
+        let (isa, name) = index::identity(target);
+        project.check_image(image.digest.ok_or("project requires image identity")?, isa, name)?;
+        restricted = project.readonly(image.readonly);
+        image.readonly = &restricted;
+        frame = index::project_contract(project, frame)?;
+    }
     let mut resolver = PathSatResolver::default();
-    let discovered = discover(
-        roots, abi, image.readonly, options.limits, decode,
-        resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver),
-    )?;
+    let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
+    let discovered = if let Some(project) = &options.project {
+        project.discover(roots, abi, image.readonly, options.limits, decode, resolver)?
+    } else {
+        discover(roots, abi, image.readonly, options.limits, decode, resolver)?
+    };
     let view = match options.view {
         View::Canonical => IrView::Canonical,
         View::Guided => IrView::FactGuided,
-        View::Clean { private_stack } => IrView::Clean { private_stack, packs: target.rule_packs() },
+        View::Clean { private_stack } => IrView::Clean { private_stack,
+            packs: options.project.as_ref().and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
     };
     let prepared: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = (view != IrView::Canonical).then(|| {
         discovered.functions.iter().map(|(&entry, body)| {
@@ -91,7 +106,7 @@ fn inspect(
         memory: MemoryContract::Normal,
         frame,
         limits: options.limits,
-        supplements: Supplements { names: Some(names), ..Default::default() },
+        supplements: Supplements { names: Some(names), project: options.project.as_ref(), ..Default::default() },
     })
 }
 
@@ -148,10 +163,24 @@ fn main() -> Result<(), String> {
 }
 
 pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
-    let (source, options) = options::parse(args)?;
+    use ir_analysis::index::driver::{IndexOptions, USAGE as INDEX_USAGE};
+    let (index, rest) = IndexOptions::peel(args)?;
+    if index.run_query(out)? { return Ok(()); }
+    let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
+    let (source, options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
+    if matches!(source, Source::Hardware { .. }) && (options.project.is_some() || options.index.index_out.is_some()) {
+        return Err("hardware replay is image/trace-bound; use --real or --rom for project and index views".into());
+    }
+    if options.index.index_out.is_some() && (!matches!(options.view, View::Canonical)
+        || options.assume_aligned_loads || options.emit_ir || !options.slices.is_empty() || options.format != Format::Text) {
+        return Err("indexing uses canonical L1; display, slice and transformed-view flags require a separate inspection".into());
+    }
     match source {
-        Source::Help => writeln!(out, "{USAGE}").map_err(|error| error.to_string()),
+        Source::Help => writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
         Source::Fixture(mode) => fixture::visit(mode.as_deref(), |fixture| {
+            if options.index.index_out.is_some() && mode.is_none() {
+                return Err("select one fixture architecture per index (--fixture thumb|arm|x86)".into());
+            }
             let aligned = arch_gba::assume_aligned_loads();
             let lifter = if options.assume_aligned_loads && matches!(fixture.target, Target::Gba) {
                 &aligned as &dyn arch_common::Lifter
@@ -159,6 +188,12 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
                 fixture.lifter
             };
             let image = fixture.image();
+            if options.index.index_out.is_some() {
+                let roots = fixture.roots.iter().map(|&pc| (pc,fixture.names[&pc].clone())).collect();
+                return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
+                    image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now()},
+                    |_, a| fixture.decode(a, lifter));
+            }
             inspect(out, &options, Inspection {
                 label: &format!("fixture {}", fixture.mode),
                 target: fixture.target,

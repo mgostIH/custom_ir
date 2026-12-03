@@ -90,7 +90,7 @@ impl Captures<'_> {
                 EdgeEvidence::Dynamic(_) => "independently_identified_external_entry",
                 EdgeEvidence::ObservedReturn => "machine_return_witness",
                 EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } | EdgeEvidence::SatExhaustive
-                | EdgeEvidence::ExternallyResolved { .. } => return None,
+                | EdgeEvidence::ExternallyResolved { .. } | EdgeEvidence::ProjectHint { .. } => return None,
             };
             Some(((edge.source, edge.target), admission))
         }).collect();

@@ -51,7 +51,7 @@ fn link_raw(image: &[u8], entry: Address) -> Result<Function, String> {
             return Err(format!("L0 fixture region {entry:?} exceeds window bound"));
         }
         let unit =
-            decode(image, address)?.ok_or_else(|| format!("missing L0 window {address:?}"))?;
+            decode(image, address, None)?.ok_or_else(|| format!("missing L0 window {address:?}"))?;
         pending.extend(
             cfg::window_exits(address, &unit)?
                 .1
@@ -435,7 +435,7 @@ fn offline_fixture_runs_from_entry_through_real_returns_on_both_backends() -> Re
         &O32,
         &[(CODE, &rom.bytes)],
         Limits::default(),
-        |addr| decode(&rom.bytes, addr),
+        |addr| decode(&rom.bytes, addr, None),
         None,
     )?;
     assert_eq!(
@@ -490,7 +490,7 @@ fn sat_checks_the_real_acyclic_switch_guard_and_finds_an_off_by_one() -> Result<
         for addr in [at(CODE + 0x54), at(CODE + 0x58)] {
             units.insert(
                 addr,
-                decode(bytes, addr)?.ok_or("missing fixture switch guard")?,
+                decode(bytes, addr, None)?.ok_or("missing fixture switch guard")?,
             );
         }
         cfg::link(at(CODE + 0x54), &units)

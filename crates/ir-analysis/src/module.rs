@@ -1,6 +1,6 @@
 use crate::{
     Analysis, CallInfo, Signature,
-    extract::{destination, extract, interfaces},
+    extract::{Interface, destination, extract, interfaces},
     frame,
     literal,
     model::{Affine, Graph, Node},
@@ -9,7 +9,10 @@ use crate::{
 use arch_common::Abi;
 use ir_core::{ast::Function, provenance::Address, verify::verify};
 use ir_passes::ReadOnlyImage;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 pub(crate) mod components;
 mod summary;
@@ -79,6 +82,47 @@ fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
     }
 }
 
+/// An ABI interface and its projected, freshenable constraints; no SSA metadata.
+pub(crate) struct Scheme {
+    interface: Interface,
+    constraints: summary::Summary,
+}
+
+#[derive(Default)]
+pub(crate) struct PhaseTimes {
+    pub abstract_analysis: Duration,
+    pub retypd: Duration,
+}
+
+#[derive(Default)]
+pub(crate) struct AnalysisTimes {
+    pub shared: PhaseTimes,
+    pub functions: BTreeMap<Address, PhaseTimes>,
+}
+
+struct Timer<'a>(Option<(&'a mut Duration, Instant)>);
+
+impl<'a> Timer<'a> {
+    fn new(total: Option<&'a mut Duration>) -> Self {
+        Self(total.map(|total| (total, Instant::now())))
+    }
+}
+
+impl Drop for Timer<'_> {
+    fn drop(&mut self) {
+        if let Some((total, start)) = self.0.take() {
+            *total += start.elapsed();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Context<'a> {
+    imports: Option<&'a BTreeMap<Address, Scheme>>,
+    exports: Option<(&'a BTreeSet<Address>, &'a mut BTreeMap<Address, Scheme>)>,
+    times: Option<&'a mut AnalysisTimes>,
+}
+
 pub(super) fn analyze(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
@@ -87,6 +131,43 @@ pub(super) fn analyze(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, String> {
+    analyze_impl(fs, abi, limit, provenance, frame_contract, image, Context::default())
+}
+
+pub(crate) struct Region<'a> {
+    pub imports: &'a BTreeMap<Address, Scheme>,
+    pub wanted: &'a BTreeSet<Address>,
+    pub exports: &'a mut BTreeMap<Address, Scheme>,
+    pub times: &'a mut AnalysisTimes,
+    pub frame_contract: frame::FrameContract,
+}
+
+pub(crate) fn analyze_region(
+    fs: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    limit: usize,
+    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    image: Option<&ReadOnlyImage<'_>>,
+    region: Region<'_>,
+) -> Result<Analysis, String> {
+    let context = Context {
+        imports: Some(region.imports),
+        exports: Some((region.wanted, region.exports)),
+        times: Some(region.times),
+    };
+    analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
+}
+
+fn analyze_impl(
+    fs: &BTreeMap<Address, Function>,
+    abi: &Abi<'_>,
+    limit: usize,
+    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    frame_contract: frame::FrameContract,
+    image: Option<&ReadOnlyImage<'_>>,
+    Context { imports, mut exports, mut times }: Context<'_>,
+) -> Result<Analysis, String> {
+    let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
         verify(f).map_err(|e| format!("{a:?}: {e}"))?;
     }
@@ -102,9 +183,22 @@ pub(super) fn analyze(
         })
         .collect();
     let components = components::callee_first(&edges);
+    drop(graph_timer);
     let frames = fs.iter().map(|(&addr, f)| {
+        let _timer = Timer::new(times.as_mut().map(|t| {
+            &mut t.functions.entry(addr).or_default().abstract_analysis
+        }));
         Ok((addr, frame::recover_verified(f, abi, frame_contract, Some(addr.context))?))
     }).collect::<Result<BTreeMap<_, _>, String>>()?;
+    let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
+    let imported_interfaces = if let Some(imports) = imports {
+        let targets: BTreeSet<_> = fs.values().flat_map(|f| f.blocks.iter())
+            .filter_map(|b| destination(&b.term))
+            .collect();
+        targets.into_iter().filter_map(|a| Some((a, imports.get(&a)?.interface.clone()))).collect()
+    } else {
+        BTreeMap::new()
+    };
     let known = interfaces(
         fs,
         &frames,
@@ -112,6 +206,7 @@ pub(super) fn analyze(
         components
             .iter()
             .map(|members| members.iter().map(|&i| addresses[i])),
+        imported_interfaces,
     );
     let mut component = vec![0; addresses.len()];
     for (id, members) in components.iter().enumerate() {
@@ -146,6 +241,9 @@ pub(super) fn analyze(
     };
     let mut local_offsets = vec![0; addresses.len()];
     let mut local_positions = vec![0; addresses.len()];
+    drop(graph_timer);
+    // Exported schemes are requested only for graph edges crossing this resident region.
+    let wanted = exports.as_ref().map(|(wanted, _)| *wanted);
     for (id, members) in components.into_iter().enumerate() {
         let mut region = Graph::default();
         let mut locals = Vec::with_capacity(members.len());
@@ -155,6 +253,9 @@ pub(super) fn analyze(
             let addr = addresses[i];
             let f = &fs[&addr];
             let frame = &result.frames[&addr];
+            let value_timer = Timer::new(times.as_mut().map(|t| {
+                &mut t.functions.entry(addr).or_default().abstract_analysis
+            }));
             let ranges = crate::value::analyze_verified_with_image(f, image)?;
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr));
             let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi);
@@ -165,6 +266,10 @@ pub(super) fn analyze(
                 ranges: &ranges,
                 immutable_literals: &literals,
             };
+            drop(value_timer);
+            let _type_timer = Timer::new(times.as_mut().map(|t| {
+                &mut t.functions.entry(addr).or_default().retypd
+            }));
             let local = extract(addr, f, abi, &known, frame, context, provenance.get(&addr));
             result.immutable_literals.extend(
                 literals.into_iter().map(|(site, literal)| ((addr, site), literal)),
@@ -225,6 +330,9 @@ pub(super) fn analyze(
         }
         for (&i, (_, calls)) in members.iter().zip(&locals) {
             let addr = addresses[i];
+            let _type_timer = Timer::new(times.as_mut().map(|t| {
+                &mut t.functions.entry(addr).or_default().retypd
+            }));
             let offset = local_offsets[i];
             for (&block, call) in calls {
                 let site = remap_signature(&call.signature, |n| rebase(n, offset));
@@ -247,6 +355,12 @@ pub(super) fn analyze(
                             summaries[j] = None;
                         }
                     }
+                } else if let Some(import) = call.target.and_then(|a| imports?.get(&a)) {
+                    let scheme = &import.constraints;
+                    let fresh = append(&mut region, &scheme.graph, remaining)?;
+                    connect(&mut region, &site, &scheme.signature, fresh);
+                    result.widths.extend(scheme.widths.iter()
+                        .map(|(&n, &w)| (rebase(n, base + fresh), w)));
                 }
                 result.calls.insert(
                     (addr, block),
@@ -257,13 +371,23 @@ pub(super) fn analyze(
                 );
             }
         }
-        let mut types = if members.iter().any(|&i| uses[i] != 0) {
+        let _type_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
+        let wanted = |i: usize| wanted.is_some_and(|wanted| wanted.contains(&addresses[i]));
+        let mut types = if members.iter().any(|&i| uses[i] != 0 || wanted(i)) {
             let solved = solve::saturate(&region)?;
             for (&i, (signature, _)) in members.iter().zip(&locals) {
-                if uses[i] != 0 {
+                if uses[i] != 0 || wanted(i) {
                     let interface = remap_signature(signature, |n| rebase(n, local_offsets[i]));
                     let width = |n| result.widths.get(&rebase(n, base)).copied();
-                    summaries[i] = Some(summary::project(&region, &solved, &interface, width, limit)?);
+                    let projected = summary::project(&region, &solved, &interface, width, limit)?;
+                    if uses[i] != 0 {
+                        summaries[i] = Some(projected);
+                    } else if let Some((_, out)) = &mut exports {
+                        out.insert(addresses[i], Scheme {
+                            interface: known[&addresses[i]].clone(),
+                            constraints: projected,
+                        });
+                    }
                 }
             }
             solved.types

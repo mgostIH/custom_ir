@@ -45,6 +45,8 @@ pub(super) struct Options {
     pub assume_aligned_loads: bool,
     pub emit_ir: bool,
     pub slices: Vec<String>,
+    pub index: ir_analysis::index::driver::IndexOptions,
+    pub project: Option<ir_analysis::project::Project>,
 }
 
 impl Options {
@@ -61,8 +63,7 @@ pub(super) enum Source {
     Help,
 }
 
-pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<(Source, Options), String> {
-    let mut options = Options::default();
+pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) -> Result<(Source, Options), String> {
     let mut source = None;
     let mut positional = Vec::new();
     let mut format = None;
@@ -179,7 +180,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<(Source, Optio
             if !options.symbols.is_empty() {
                 return Err("--rom has no symbol table; use --entry or select --real for --symbol".into());
             }
-            if options.entries.is_empty() || options.mode.is_none() {
+            if (options.entries.is_empty() || options.mode.is_none()) && options.project.is_none() {
                 return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());
             }
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)

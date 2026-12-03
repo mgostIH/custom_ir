@@ -3,7 +3,7 @@ use arch_mips::{O32, Vr4300};
 use ir_analysis::{
     Analysis,
     discover::{Discovery, Limits},
-    dossier::{self, Focus, Image, ImageMapping, Input, IrView, SliceDirection, Supplements},
+    dossier::{self, Focus, Image, Input, IrView, SliceDirection, Supplements},
     frame::FrameContract,
     slice::MemoryPolicy,
     value::{SaturationCounts, compare_saturation},
@@ -31,19 +31,6 @@ pub(super) fn sha1_hex(digest: [u8; 20]) -> String {
         hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     hex
-}
-
-pub(super) fn fixture_image<'a>(
-    mappings: &'a [ImageMapping],
-    readonly: &'a [(u64, &'a [u8])],
-    digest: Option<&'a str>,
-) -> Image<'a> {
-    Image {
-        origin: "n64_linked_fixture_image",
-        digest,
-        mappings,
-        readonly,
-    }
 }
 
 pub(super) fn input<'a>(

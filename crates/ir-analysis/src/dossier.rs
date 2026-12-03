@@ -77,6 +77,8 @@ pub type RegNameFn<'a> = dyn Fn(RegId) -> Option<&'static str> + 'a;
 #[derive(Default)]
 pub struct Supplements<'a> {
     pub names: Option<&'a BTreeMap<Address, String>>,
+    /// Validated image-bound human overlay; does not change analysis results.
+    pub project: Option<&'a crate::project::Project>,
     pub saturation: Option<&'a BTreeMap<Address, SaturationCounts>>,
     pub sat: &'a [SatSample],
     pub focus: &'a [Focus<'a>],
@@ -184,6 +186,9 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     }
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     objects::write(out, input, &layout, &globals)?;
+    if let Some(project) = input.supplements.project {
+        crate::project::render::write_dossier(out, project, &globals, input.analysis)?;
+    }
     for edge in input.discovery.edges() {
         write_edge(out, input, edge)?;
     }
@@ -305,6 +310,10 @@ fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) ->
             ("dynamic", "observed_function_entry", "observed", "one_witness", None)
         }
         EdgeEvidence::ObservedReturn => ("dynamic", "machine_return", "observed", "one_witness", None),
+        EdgeEvidence::ProjectHint { origin, kind } => (
+            "project_hint", crate::project::render::transfer(kind),
+            crate::project::render::origin(origin), "non_exhaustive_candidate", Some(false),
+        ),
     };
     write_row(out, &json!({
         "kind": "edge",
@@ -360,11 +369,11 @@ fn write_diagnostic(out: &mut impl Write, diagnostic: &Diagnostic) -> io::Result
     }))
 }
 
-fn hex(value: impl std::fmt::LowerHex) -> String {
+pub(crate) fn hex(value: impl std::fmt::LowerHex) -> String {
     format!("0x{value:x}")
 }
 
-fn address(address: Address) -> Value {
+pub(crate) fn address(address: Address) -> Value {
     json!({"context": address.context.0, "pc": hex(address.pc)})
 }
 

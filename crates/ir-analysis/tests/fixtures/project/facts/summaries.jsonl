@@ -1,0 +1,1 @@
+{"entry":[1,134217992],"spec":"specs/fixture.ir","spec_sha1":"776077a7bdcc610ba4c6c8494ac19df8c377402b","body_sha1":"c8466d96b412dd90227669f0973c800e021bc3a8","mode":"bounded","footprint":{"register_reads":[14]}}

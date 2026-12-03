@@ -1,0 +1,6 @@
+{"type":"fn","address":[1,134217984],"name":"overlay_root"}
+{"type":"global","base":33554432,"name":"fixture_state"}
+{"type":"cell","base":33554436,"name":"fixture_pointer"}
+{"type":"struct","base":33554432,"kind":"global","name":"FixtureState"}
+{"type":"field","base":33554432,"kind":"global","offset":0,"name":"counter","width":16,"direction":"write"}
+{"type":"field","base":33554436,"kind":"cell","offset":4,"name":"referent_value","width":32,"direction":"read_write"}
