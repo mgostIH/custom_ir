@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::BTreeMap;
 
 use arch_gba::{AAPCS, Gba, THUMB};
 use emerald_save::cartridge::{ExecutableRom, parse_elf, read_images};
@@ -28,15 +28,10 @@ fn rotated(f: &Function, raw: ValueId) -> bool {
 #[test]
 #[ignore = "requires the matched pokeemerald ELF and ROM"]
 fn calculate_base_damage_unifies_defender_across_calls() -> Result<(), String> {
-    let configured = std::env::var_os("POKEEMERALD_DIR").map(PathBuf::from);
-    let default = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Github/pokeemerald"));
-    let dir = configured.as_ref().unwrap_or(&default);
-    let Some(images) = read_images(dir)? else {
-        let missing = format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display());
-        if configured.is_some() { return Err(missing); }
-        eprintln!("SKIP: {missing}");
-        return Ok(());
-    };
+    // Running ignored tests is an explicit request for the real ROM: never skip.
+    let dir = emerald_save::checkout(None)?;
+    let images = read_images(&dir)?
+        .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;
     let cartridge = ExecutableRom::new(&elf, &images.rom)?;
     let entry = cartridge.select(&["CalculateBaseDamage".into()], &[], Some(THUMB))?.roots[0];

@@ -8,6 +8,7 @@ uv run tools/diff_save.py [--real | --checkout DIR]
 The real case checks one staged sector, not all 28 flash-sector iterations.
 """
 import argparse
+import os
 import struct
 import subprocess
 import sys
@@ -99,10 +100,15 @@ def validate(entry, rom, sector, *, accepted, checked_checksum):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--real", action="store_true", help="use the default sibling checkout")
+    source.add_argument("--real", action="store_true", help="use the checkout named by POKEEMERALD_DIR")
     source.add_argument("--checkout", type=Path, help="directory containing the ELF and ROM")
     args = parser.parse_args()
-    checkout = ROOT.parent / "Github" / "pokeemerald" if args.real else args.checkout
+    checkout = args.checkout
+    if args.real:
+        if not os.environ.get("POKEEMERALD_DIR"):
+            print("error: --real requires POKEEMERALD_DIR (or pass --checkout DIR)", file=sys.stderr)
+            return 2
+        checkout = Path(os.environ["POKEEMERALD_DIR"])
     with tempfile.TemporaryDirectory(prefix="emerald-save-") as temp:
         out = Path(temp)
         cmd = ["cargo", "run", "--quiet", "--release", "--locked", "-p", "emerald-save", "--",

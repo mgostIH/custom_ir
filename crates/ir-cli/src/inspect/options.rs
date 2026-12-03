@@ -4,8 +4,11 @@ use arch_gba::{ARM, THUMB};
 use ir_analysis::discover::Limits;
 use ir_core::ast::ContextId;
 
-pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb|x86] | --real [CHECKOUT] | --rom PATH | --hardware CHECKOUT TRACE...]
+use crate::format::Format;
+
+pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real | --rom PATH | --hardware TRACE...]
   --help                        Print this help; -- ends option parsing after a source selector
+  --checkout DIR                pokeemerald checkout for --real/--hardware (default: $POKEEMERALD_DIR)
   --format text|brief|dossier    Output format (default: text; --dossier is an alias)
   --symbol NAME                 ELF function or code label (--real; repeatable)
   --entry HEX                   Absolute GBA guest entry, not a file offset (repeatable)
@@ -25,13 +28,6 @@ pub(super) const USAGE: &str = "inspect_module [--dossier] [--fixture [arm|thumb
   A project can restrict report code/readonly bytes, not replay or the choice of trace roots.";
 
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Format {
-    #[default]
-    Text,
-    Brief,
-    Dossier,
-}
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum View {
@@ -56,6 +52,8 @@ pub(super) struct Options {
     pub index: ir_index::driver::IndexOptions,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
+    /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
+    pub checkout: Option<PathBuf>,
     pub use_summaries: bool,
     pub bound: Option<ir_analysis::project::BoundSummaries>,
 }
@@ -68,9 +66,9 @@ impl Options {
 
 pub(super) enum Source {
     Fixture(Option<String>),
-    Real(Option<PathBuf>),
+    Real,
     Rom(PathBuf),
-    Hardware { checkout: PathBuf, traces: Vec<PathBuf> },
+    Hardware { traces: Vec<PathBuf> },
     Help,
 }
 
@@ -96,12 +94,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--format" | "--dossier" => {
                 let selected = if arg == "--dossier" { Format::Dossier } else {
-                    match value()?.as_str() {
-                        "text" => Format::Text,
-                        "brief" => Format::Brief,
-                        "dossier" => Format::Dossier,
-                        other => return Err(format!("unknown output format {other:?}; expected text, brief or dossier")),
-                    }
+                    let name = value()?;
+                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief or dossier"))?
                 };
                 if format.replace(selected).is_some_and(|old| old != selected) {
                     return Err("conflicting --format/--dossier options".into());
@@ -143,6 +137,11 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--index" => {
                 if options.index_file.replace(value()?.into()).is_some() {
                     return Err("specify --index only once".into());
+                }
+            }
+            "--checkout" => {
+                if options.checkout.replace(value()?.into()).is_some() {
+                    return Err("specify --checkout only once".into());
                 }
             }
             "--emit-ir" => options.emit_ir = true,
@@ -209,7 +208,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             if options.mode.is_some() && !has_queries {
                 return Err("--arm or --thumb with --real requires --entry or --symbol".into());
             }
-            Source::Real(values.next().map(PathBuf::from))
+            Source::Real
         }
         Some("--rom") => {
             if !options.symbols.is_empty() {
@@ -221,18 +220,20 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)
         }
         Some("--hardware") => {
-            let checkout = values.next().map(PathBuf::from).ok_or(USAGE)?;
             let traces: Vec<_> = values.by_ref().map(PathBuf::from).collect();
             if traces.is_empty() { return Err(USAGE.into()); }
             if has_queries || options.mode.is_some() {
                 return Err("--hardware uses trace entry roots and ELF mapping modes; use --real for --symbol, --entry, --arm or --thumb".into());
             }
-            Source::Hardware { checkout, traces }
+            Source::Hardware { traces }
         }
         _ => unreachable!("recognized source option"),
     };
     if let Some(extra) = values.next() {
         return Err(format!("unexpected argument {extra:?}\n{USAGE}"));
+    }
+    if options.checkout.is_some() && !matches!(source, Source::Real | Source::Hardware { .. }) {
+        return Err("--checkout selects the pokeemerald checkout for --real or --hardware".into());
     }
     Ok((source, options))
 }

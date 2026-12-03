@@ -1,0 +1,121 @@
+//! The `custom-ir` command line. Each subcommand keeps its target adapter
+//! (GBA/Emerald [`inspect`], N64 [`n64`], contract [`verify`]); they share the
+//! BrokenPipe-safe [`output::CliOutput`], [`format::Format`] and the index driver
+//! in `ir_index::driver`. Real Emerald runs resolve their checkout with
+//! [`emerald_save::checkout`]: `--checkout DIR`, else `$POKEEMERALD_DIR`.
+use std::{
+    error::Error,
+    ffi::OsString,
+    io::{self, Write},
+    process::ExitCode,
+};
+
+pub mod format;
+pub mod inspect;
+pub mod n64;
+pub mod output;
+pub mod verify;
+
+use output::CliOutput;
+
+pub const USAGE: &str = "\
+Usage: custom-ir <COMMAND> [OPTIONS]
+
+Commands:
+  inspect  GBA/Emerald or fixture inspection, whole-image indexing and index queries
+  query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
+           (the same as custom-ir inspect --query-index INDEX ...)
+  verify   Prove or test an explicit interface between a lifted guest and an IR spec
+  n64      Inspect the big-endian N64 boot payload (VR4300, O32)
+  help     Print this help, or the options of one command: custom-ir help COMMAND
+
+Real Emerald runs (inspect --real/--hardware, verify --real) read pokeemerald.elf
+and pokeemerald.gba from --checkout DIR, else $POKEEMERALD_DIR; a missing image is
+an error, never a skip.";
+
+/// Run the CLI on `args` (without the program name). Exit status: 0 on success;
+/// 1 on an error or (for `verify`) a counterexample; 2 on a `verify` error.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let mut args = args.into_iter();
+    let command = args.next();
+    let rest: Vec<OsString> = args.collect();
+    match command.as_ref().map(|c| c.to_str()) {
+        None | Some(Some("help" | "--help" | "-h")) => help(rest.first()),
+        Some(Some("inspect")) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
+        Some(Some("query")) => {
+            let Some((index, queries)) = strings(rest).ok().and_then(|args| {
+                let (index, queries) = args.split_first()?;
+                (!index.starts_with('-')).then(|| (index.clone(), queries.to_vec()))
+            }) else {
+                return finish("query", Err("usage: custom-ir query INDEX QUERY... (see custom-ir help query)".into()));
+            };
+            let args = ["--query-index".to_owned(), index].into_iter().chain(queries);
+            finish("query", stdout(|out| inspect::run_to(args, out)))
+        }
+        Some(Some("n64")) => finish("n64", stdout(|out| {
+            n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
+        })),
+        Some(Some("verify")) => {
+            let args = match strings(rest) {
+                Ok(args) => args,
+                Err(error) => return verify_failed(&error),
+            };
+            let mut outcome = verify::Outcome::Success;
+            let result = CliOutput::run(io::stdout().lock(), |out| {
+                outcome = verify::run_to(&args, out)?;
+                Ok::<(), Box<dyn Error>>(())
+            });
+            match (result, outcome) {
+                (Err(error), _) => verify_failed(&error),
+                (Ok(()), verify::Outcome::Success) => ExitCode::SUCCESS,
+                (Ok(()), verify::Outcome::Counterexample) => ExitCode::from(1),
+            }
+        }
+        Some(other) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
+    }
+}
+
+fn help(command: Option<&OsString>) -> ExitCode {
+    let text = match command.map(|c| c.to_str()) {
+        None => USAGE,
+        Some(Some("inspect" | "query")) => {
+            return finish("help", stdout(|out| inspect::run_to(["--help".to_owned()].into_iter(), out)));
+        }
+        Some(Some("verify")) => {
+            let mut sink = Vec::new();
+            return match verify::run_to(&["--help"], &mut sink) {
+                Ok(_) => finish("help", stdout(|out| out.write_all(&sink).map_err(|e| e.to_string()))),
+                Err(error) => verify_failed(&error.to_string()),
+            };
+        }
+        Some(Some("n64")) => n64::USAGE,
+        Some(other) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
+    };
+    finish("help", stdout(|out| writeln!(out, "{text}").map_err(|e| e.to_string())))
+}
+
+fn strings(args: Vec<OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(|arg| arg.into_string().map_err(|arg| format!("argument {arg:?} is not UTF-8")))
+        .collect()
+}
+
+fn stdout(render: impl FnOnce(&mut CliOutput<io::StdoutLock<'static>>) -> Result<(), String>) -> Result<(), String> {
+    CliOutput::run(io::stdout().lock(), render)
+}
+
+fn finish(command: &str, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let prefix = if command.is_empty() { String::new() } else { format!(" {command}") };
+            eprintln!("custom-ir{prefix}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn verify_failed(error: &dyn std::fmt::Display) -> ExitCode {
+    eprintln!("custom-ir verify: {error}");
+    ExitCode::from(2)
+}

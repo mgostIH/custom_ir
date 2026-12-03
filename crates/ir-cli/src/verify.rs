@@ -1,39 +1,25 @@
-//! Prove or test an explicit interface between a lifted guest and a mnemonic IR specification.
-use std::{error::Error, fs, io::{self, Write}, path::Path, process::ExitCode};
+//! `custom-ir verify`: prove or test an explicit interface between a lifted guest
+//! and a mnemonic IR specification.
+use std::{error::Error, fs, io::Write, path::Path};
 
 use ir_sat::spec::{Counterexample, Verdict, differential_with_register_cases, exact, replay};
 
-#[path = "verify/cli.rs"]
 mod cli;
-#[path = "verify/contract.rs"]
 mod contract;
-#[path = "verify/demo.rs"]
 mod demo;
-#[path = "verify/export.rs"]
 mod export;
-#[path = "verify/load.rs"]
 mod load;
 
-use cli::{Check, Guest, Input, Real};
+use cli::{Check, Guest, Input};
 
+/// A completed check: a proof or passing test, or a concrete counterexample.
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome { Success, Counterexample }
+pub enum Outcome { Success, Counterexample }
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
-fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    match run_to(&args, &mut io::stdout().lock()) {
-        Ok(Outcome::Success) => ExitCode::SUCCESS,
-        Ok(Outcome::Counterexample) => ExitCode::from(1),
-        Err(error) => {
-            eprintln!("verify_spec: {error}");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
+/// Run `custom-ir verify` with its arguments (after the subcommand name).
+pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
     let Some(options) = cli::parse(args)? else {
         writeln!(out, "{}\n\n{}", cli::USAGE, contract::HELP)?;
         return Ok(Outcome::Success);
@@ -57,11 +43,8 @@ fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
         Input::Demo { name, real, mutant } => {
             let (domain, layer) = demo::domain(name, aligned)?;
             // An explicit real checkout must exist; the embedded fixture is never substituted.
-            let checkout = match real {
-                None => None,
-                Some(Real::Checkout(path)) => Some(path),
-                Some(Real::DefaultCheckout) => Some(Path::new(cli::DEFAULT_REAL)),
-            };
+            let checkout = real.map(|dir| emerald_save::checkout(dir.map(Path::to_path_buf))).transpose()?;
+            let checkout = checkout.as_deref();
             let demo::Loaded { binary, spec, contract, samples, export } = demo::load(
                 name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(),
             )?;
@@ -345,7 +328,7 @@ entry:
         let dir = tmp.path("receipt-project");
         let failed = tmp.path("failed-project");
         let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
-        let args = ["--demo", "SanitizeItemId", "--real", checkout, "--fuzz"];
+        let args = ["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--fuzz"];
         let bad = [&args[..], &["--block-budget", "1", "--export-summary", &failed]].concat();
         assert!(run(&bad).expect_err("verification must fail when out of fuel").to_string().contains("INCONCLUSIVE"));
         assert!(!Path::new(&failed).exists());

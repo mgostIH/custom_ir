@@ -1,7 +1,4 @@
-#[path = "../examples/n64/dossier.rs"]
-mod dossier;
-#[path = "../examples/n64/fixture.rs"]
-mod fixture;
+use ir_cli::n64::{dossier, fixture};
 
 use std::collections::BTreeSet;
 

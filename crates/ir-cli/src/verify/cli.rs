@@ -6,10 +6,9 @@ use ir_sat::spec::{DifferentialOptions, ExactLimits};
 
 use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
-pub(super) const DEFAULT_REAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Github/pokeemerald");
 pub(super) const USAGE: &str = "\
-Usage: verify_spec SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
-       verify_spec --demo NAME [--real [CHECKOUT]] [--mutant] [OPTIONS]\n\
+Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
+       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [OPTIONS]\n\
 \n\
 Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
@@ -34,6 +33,7 @@ Options:\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
   --lift-budget N                          maximum decoded windows (default 4096)\n\
   --assume-aligned-loads                   GBA view requiring naturally aligned dynamic loads\n\
+  --real [--checkout DIR]                  demo on pokeemerald.elf/.gba in DIR (default: $POKEEMERALD_DIR)\n\
   --help                                   show usage and interface JSON format\n\
 \n\
 Real checksum example: --demo CalculateChecksum --real --fuzz";
@@ -47,10 +47,10 @@ pub(super) enum Guest<'a> {
 
 pub(super) enum Input<'a> {
     Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
-    Demo { name: &'a str, real: Option<Real<'a>>, mutant: bool },
+    /// `real` is `Some` for `--real`, holding an explicit `--checkout` if given;
+    /// otherwise the checkout comes from `POKEEMERALD_DIR`.
+    Demo { name: &'a str, real: Option<Option<&'a Path>>, mutant: bool },
 }
-
-pub(super) enum Real<'a> { DefaultCheckout, Checkout(&'a Path) }
 
 pub(super) enum Check<'a> {
     Exact { limits: ExactLimits, proof_dir: Option<&'a Path> },
@@ -75,7 +75,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let mut args = args.iter().map(AsRef::as_ref).peekable();
     let mut seen = BTreeSet::new();
     let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
-    let (mut entry, mut symbol, mut mode, mut demo, mut real) = (None, None, None, None, None);
+    let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
     let mut export_summary = None;
     let mut exact = ExactLimits::default();
@@ -104,11 +104,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--mode" => mode = Some(gba_mode(value()?)?),
             "--symbol" => symbol = Some(value()?),
             "--demo" => demo = Some(value()?),
-            "--real" => real = Some(if let Some(dir) = args.next_if(|next| !next.starts_with('-')) {
-                if dir.is_empty() { return Err("--real checkout is empty".into()); }
-                Real::Checkout(Path::new(dir))
-            } else { Real::DefaultCheckout }),
-            "--mutant" | "--fixture" | "--assume-aligned-loads" => (),
+            "--checkout" => checkout = Some(Path::new(value()?)),
+            "--real" | "--mutant" | "--fixture" | "--assume-aligned-loads" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
@@ -131,6 +128,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let aligned = seen.contains("--assume-aligned-loads");
     let fixture = seen.contains("--fixture");
     let mutant = seen.contains("--mutant");
+    if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
+    let real = seen.contains("--real").then_some(checkout);
     let input = if let Some(name) = demo {
         if guest_ir.is_some() || spec.is_some() || contract.is_some() || elf.is_some() || rom.is_some()
             || entry.is_some() || symbol.is_some() || mode.is_some() || fixture

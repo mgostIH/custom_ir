@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure prebuilt release index and query CLIs on Linux (no build step)."""
+"""Measure the prebuilt release `custom-ir` index and query commands on Linux (no build step)."""
 
 import argparse
 import json
@@ -11,14 +11,15 @@ import sys
 import time
 
 
-def index_run(out, name, binary, args, inputs=()):
+def index_run(out, name, command, args, inputs=()):
+    """`command` is the binary and its subcommand, e.g. [custom-ir, "inspect"]."""
     index = f"{name}.index"
     profile = f"{name}.profile.json"
     return {
         "kind": "index",
-        "argv": [str(binary), *args, "--index-all", "--index-out", str(out / index),
+        "argv": [*map(str, command), *args, "--index-all", "--index-out", str(out / index),
                  "--profile-out", str(out / profile)],
-        "warm_inputs": [str(binary), *map(str, inputs)],
+        "warm_inputs": [str(command[0]), *map(str, inputs)],
         "index": index,
         "profile": profile,
     }
@@ -28,13 +29,14 @@ def query_run(out, binary, source, args):
     index = out / f"{source}.index"
     return {
         "kind": "query",
-        "argv": [str(binary), "--query-index", str(index), *args],
+        "argv": [str(binary), "query", str(index), *args],
         "warm_inputs": [str(binary), str(index)],
         "source": source,
     }
 
 
-def matrix(args, out, emerald_cli, n64_cli):
+def matrix(args, out, binary):
+    emerald_cli, n64_cli = [binary, "inspect"], [binary, "n64"]
     guarded = ["--index-private-stack-values"] if args.private_stack_values else []
     if args.smoke:
         return {
@@ -42,9 +44,9 @@ def matrix(args, out, emerald_cli, n64_cli):
                                              ["--fixture", "thumb", *guarded]),
             "smoke-sm64-fixture": index_run(out, "smoke-sm64-fixture", n64_cli,
                                           ["--fixture", "--max-functions", "1"]),
-            "query-smoke-emerald": query_run(out, emerald_cli, "smoke-emerald-thumb",
+            "query-smoke-emerald": query_run(out, binary, "smoke-emerald-thumb",
                                             ["--stats", "--top-globals", "10"]),
-            "query-smoke-n64": query_run(out, n64_cli, "smoke-sm64-fixture",
+            "query-smoke-n64": query_run(out, binary, "smoke-sm64-fixture",
                                         ["--stats", "--top-globals", "10"]),
         }
 
@@ -54,7 +56,7 @@ def matrix(args, out, emerald_cli, n64_cli):
     for path in (*inputs, rom):
         if not path.is_file():
             raise ValueError(f"missing benchmark input: {path}")
-    real = ["--real", str(emerald), *guarded]
+    real = ["--real", "--checkout", str(emerald), *guarded]
     runs = {"emerald-all": index_run(out, "emerald-all", emerald_cli, real, inputs)}
     for name, symbol, cap in (
         ("emerald-cb2-overworld", "CB2_Overworld", "358"),
@@ -77,7 +79,7 @@ def matrix(args, out, emerald_cli, n64_cli):
                    "gSprites", "gTasks"):
         queries[f"query-global-struct-{symbol}"] = ["--global-struct", symbol]
     queries["query-stats-top-globals"] = ["--stats", "--top-globals", "10"]
-    runs.update((name, query_run(out, emerald_cli, "emerald-all", flags))
+    runs.update((name, query_run(out, binary, "emerald-all", flags))
                 for name, flags in queries.items())
     return runs
 
@@ -114,11 +116,10 @@ def measure(out, run):
 def execute(args):
     out = args.out.resolve()
     binaries = args.bin_dir.resolve()
-    emerald_cli, n64_cli = (binaries / name for name in ("inspect_module", "inspect_n64"))
-    for path in (emerald_cli, n64_cli):
-        if not path.is_file() or not os.access(path, os.X_OK):
-            raise ValueError(f"missing prebuilt release executable: {path}")
-    runs = matrix(args, out, emerald_cli, n64_cli)
+    binary = binaries / "custom-ir"
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"missing prebuilt release executable: {binary} (cargo build --release -p ir-cli)")
+    runs = matrix(args, out, binary)
     for name, run in runs.items():
         run.update(name=name, command=shlex.join(run["argv"]), stdout=f"{name}.stdout.txt",
                    stderr=f"{name}.stderr.txt", status="pending")
@@ -180,10 +181,11 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new or empty output directory")
-    parser.add_argument("--emerald", type=Path, help="checkout containing pokeemerald.elf and pokeemerald.gba")
+    parser.add_argument("--emerald", type=Path, default=os.environ.get("POKEEMERALD_DIR"),
+                        help="checkout containing pokeemerald.elf and pokeemerald.gba (default: $POKEEMERALD_DIR)")
     parser.add_argument("--sm64", type=Path, help="Super Mario 64 ROM")
-    parser.add_argument("--bin-dir", type=Path, default=Path("target/release/examples"),
-                        help="directory of prebuilt release examples (default: %(default)s)")
+    parser.add_argument("--bin-dir", type=Path, default=Path("target/release"),
+                        help="directory holding the prebuilt release custom-ir (default: %(default)s)")
     parser.add_argument("--smoke", action="store_true", help="run small embedded fixtures without ROMs")
     parser.add_argument("--private-stack-values", action="store_true",
                         help="assume aligned private stack byte RAM for Emerald guarded interfaces")
@@ -191,7 +193,9 @@ def main():
     if sys.platform != "linux":
         parser.error("Linux is required (wait4 ru_maxrss in KiB)")
     if not args.smoke and (args.emerald is None or args.sm64 is None):
-        parser.error("--emerald and --sm64 are required for the full matrix")
+        parser.error("--emerald (or POKEEMERALD_DIR) and --sm64 are required for the full matrix")
+    if args.emerald is not None:
+        args.emerald = Path(args.emerald)
     try:
         return execute(args)
     except (OSError, ValueError) as error:

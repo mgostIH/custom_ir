@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
-    fs, io,
+    fs,
     ops::Bound::Excluded,
     path::PathBuf,
 };
@@ -57,10 +57,8 @@ const EMERALD: [&str; 5] = [
     "CalcCRC16WithTable",
     "CountTrailingZeroBits",
 ];
-const DEFAULT_ELF: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../Github/pokeemerald/pokeemerald.elf"
-);
+/// The Emerald ELF comes from `--elf PATH`, else `$POKEEMERALD_DIR/pokeemerald.elf`.
+const CHECKOUT_ENV: &str = "POKEEMERALD_DIR";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 type Windows = BTreeMap<Address, Lifted>;
@@ -128,8 +126,8 @@ fn main() -> Result<()> {
             Some("--help" | "-h") => {
                 println!(
                     "Usage: rewrite_corpus [--elf PATH] [--case NAME]... [--dump] [--assume-canonical-addresses]\n\
-                     Fixtures: {}\nEmerald symbols: {}\nDefault ELF: {DEFAULT_ELF}\n\
-                     Without --case, run all cases (skip Emerald only if the default ELF is absent).\n\
+                     Fixtures: {}\nEmerald symbols: {}\nDefault ELF: ${CHECKOUT_ENV}/pokeemerald.elf\n\
+                     Without --case, run all cases (skip Emerald only if neither --elf nor ${CHECKOUT_ENV} is set).\n\
                      --dump prints optimized mnemonic IR.\n\
                      --assume-canonical-addresses specializes x86 L1 for canonical memory spans AND control targets.\n\
                      IR instruction counts exclude terminators. Depth counts pure non-constant\n\
@@ -178,19 +176,19 @@ fn main() -> Result<()> {
     }
     let names: Vec<_> = EMERALD.into_iter().filter(|&name| selected(name)).collect();
     if !names.is_empty() {
-        let default_optional = elf.is_none() && requested.is_empty();
-        let path = elf.unwrap_or_else(|| PathBuf::from(DEFAULT_ELF));
-        match fs::read(&path) {
-            Ok(image) => {
-                println!("Emerald ELF: {}", path.display());
-                measure_emerald(&image, &names, dump)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
+        let configured = std::env::var_os(CHECKOUT_ENV).filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("pokeemerald.elf"));
+        let path = match (elf, configured) {
+            (Some(path), _) | (None, Some(path)) => path,
+            (None, None) if requested.is_empty() => {
+                eprintln!("Skipping Emerald cases: pass --elf PATH or set {CHECKOUT_ENV}");
+                return Ok(());
             }
-            Err(error) if default_optional && error.kind() == io::ErrorKind::NotFound => {
-                eprintln!("Skipping Emerald cases: {} not found", path.display());
-            }
-            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
-        }
+            (None, None) => return Err(format!("Emerald cases need --elf PATH or {CHECKOUT_ENV}").into()),
+        };
+        let image = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        println!("Emerald ELF: {}", path.display());
+        measure_emerald(&image, &names, dump).map_err(|error| format!("{}: {error}", path.display()))?;
     }
     Ok(())
 }

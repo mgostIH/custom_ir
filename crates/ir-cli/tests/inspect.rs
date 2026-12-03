@@ -1,14 +1,24 @@
-// Exercise the actual example adapter under ordinary workspace tests without spawning Cargo.
-#[path = "../examples/inspect_module.rs"]
-mod inspect_driver;
-
-use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering}};
+//! `custom-ir inspect` and `custom-ir query`, run as the real binary.
+use std::{fs, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicUsize, Ordering}};
+use ir_cli::inspect;
 use serde_json::Value;
 
+/// Stdout on success; stderr (the diagnostic) on a nonzero exit.
+fn custom_ir(args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(args)
+        .env_remove("POKEEMERALD_DIR")
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
 fn run(args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    inspect_driver::run_to(args.iter().copied().map(str::to_owned), &mut out)?;
-    Ok(out)
+    custom_ir(&[&["inspect"], args].concat())
 }
 
 fn rows(out: &[u8]) -> Vec<Value> {
@@ -68,9 +78,9 @@ fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), 
 
 #[test]
 fn dossier_cli_rejects_missing_hardware_inputs() {
-    for args in [["--dossier", "--hardware", ""], ["--dossier", "--hardware", "checkout"]] {
-        let result = run(&args.into_iter().filter(|arg| !arg.is_empty()).collect::<Vec<_>>());
-        assert!(result.expect_err("incomplete hardware arguments").starts_with("inspect_module [--dossier]"));
+    for args in [&["--dossier", "--hardware"][..], &["--dossier", "--hardware", "--checkout", "checkout"]] {
+        let error = run(args).expect_err("incomplete hardware arguments");
+        assert!(error.contains("custom-ir inspect [--dossier]"), "{error}");
     }
 }
 
@@ -90,10 +100,10 @@ fn option_diagnostics_are_specific() {
         (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),
         (&["--fixture", "thumb", "--max-functions", "0"], "positive integer"),
         (&["--fixture", "thumb", "--symbol", "entry"], "select roots only"),
-        (&["--hardware", "checkout", "trace", "--entry", "8000100"], "trace entry roots"),
-        (&["--hardware", "checkout", "trace", "--view", "canonical", "--mem2reg"], "requires --view clean"),
-        (&["--hardware", "checkout", "trace", "--use-summaries"], "requires --project"),
-        (&["--hardware", "checkout", "trace", "--index-all", "--index-out", "unused"], "does not build an index"),
+        (&["--hardware", "trace", "--entry", "8000100"], "trace entry roots"),
+        (&["--hardware", "trace", "--view", "canonical", "--mem2reg"], "requires --view clean"),
+        (&["--hardware", "trace", "--use-summaries"], "requires --project"),
+        (&["--hardware", "trace", "--index-all", "--index-out", "unused"], "does not build an index"),
         (&["--rom", "missing.gba", "--entry", "8000100"], "explicit"),
         (&["--rom", "missing.gba", "--symbol", "entry"], "no symbol table"),
         (&["--fixture", "thumb", "--format", "brief", "--slice-only"], "explicit --slice"),
@@ -338,7 +348,7 @@ fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
     let dir = TestDir::new();
     cartridge_fixture(&dir.0);
     let out = rows(&run(&[
-        "--real", dir.path(), "--format", "dossier", "--symbol", "arbitrary_root",
+        "--real", "--checkout", dir.path(), "--format", "dossier", "--symbol", "arbitrary_root",
         "--symbol", "arbitrary_root", "--entry", "0x08000101", "--thumb",
     ])?);
     let names: Vec<_> = out.iter().filter(|r| r["kind"] == "function").map(|r| r["name"].as_str().expect("function name")).collect();
@@ -351,15 +361,15 @@ fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
         ("--entry", "08000108", "not in an executable ELF"),
         ("--entry", "08000102", "alignment"),
     ] {
-        let mut args = vec!["--real", dir.path(), flag, value];
+        let mut args = vec!["--real", "--checkout", dir.path(), flag, value];
         if reason == "alignment" { args.push("--arm"); }
         assert!(run(&args).expect_err("invalid ELF entry").contains(reason));
     }
-    let entry = rows(&run(&["--dossier", "--real", dir.path(), "--entry", "800010c", "--max-functions", "1"])?);
+    let entry = rows(&run(&["--dossier", "--real", "--checkout", dir.path(), "--entry", "800010c", "--max-functions", "1"])?);
     assert!(entry.iter().any(|r| r["kind"] == "function" && r["name"] == "odd_load"));
-    let limited = rows(&run(&["--real", dir.path(), "--dossier", "--symbol", "arbitrary_root", "--max-functions", "1"])?);
+    let limited = rows(&run(&["--real", "--checkout", dir.path(), "--dossier", "--symbol", "arbitrary_root", "--max-functions", "1"])?);
     assert!(limited.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "function_limit"));
-    let brief = String::from_utf8(run(&["--real", dir.path(), "--format", "brief", "--symbol",
+    let brief = String::from_utf8(run(&["--real", "--checkout", dir.path(), "--format", "brief", "--symbol",
         "arbitrary_root", "--max-functions", "1"])?).map_err(|e| e.to_string())?;
     assert!(brief.lines().any(|line| line.starts_with("  target 0x800010c/1 \"odd_load\" (body unavailable):")
         && line.contains("direct-call") && line.contains("0x8000100/1 \"arbitrary_root\"")), "{brief}");
@@ -379,7 +389,7 @@ use ir_analysis::Pc;
     cartridge_fixture(&dir.0);
     let index = dir.0.join("fixture.index");
     let path = index.to_str().ok_or("non-UTF8 path")?;
-    let args = ["--real", dir.path(), "--index-all", "--index-out", path];
+    let args = ["--real", "--checkout", dir.path(), "--index-all", "--index-out", path];
     run(&args)?;
     let first = fs::read(&index).map_err(|e| e.to_string())?;
     run(&args)?;
@@ -417,7 +427,7 @@ use ir_analysis::Pc;
     cartridge_fixture(&dir.0);
     let file = dir.0.join("live.index");
     let path = file.to_str().ok_or("non-UTF8 path")?;
-    run(&["--real", dir.path(), "--index-all", "--index-out", path, "--index-private-stack-values"])?;
+    run(&["--real", "--checkout", dir.path(), "--index-all", "--index-out", path, "--index-private-stack-values"])?;
     let mut snapshot = Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
     let entry = Pc(THUMB.0, u64::from(LOAD));
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
@@ -434,7 +444,7 @@ use ir_analysis::Pc;
     let save = |index: &Index| index.write(fs::File::create(&file).map_err(|e| e.to_string())?);
     save(&snapshot)?;
 
-    let real = ["--real", dir.path(), "--symbol", "arbitrary_root", "--format", "brief",
+    let real = ["--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--format", "brief",
         "--max-functions", "1", "--view", "clean"];
     let text = |args: &[&str]| String::from_utf8(run(args)?).map_err(|e| e.to_string());
     let before = text(&real)?;
@@ -474,7 +484,7 @@ use ir_analysis::Pc;
         }
         save(&snapshot)?;
         let mut out = Vec::new();
-        let error = inspect_driver::run_to(with_index.iter().copied().map(str::to_owned), &mut out)
+        let error = inspect::run_to(with_index.iter().copied().map(str::to_owned), &mut out)
             .expect_err("mismatched snapshot was accepted");
         assert!(out.is_empty() && error.contains(field), "{field}: {error}");
         snapshot.header = header.clone();
@@ -512,7 +522,7 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
         (&["--index", path, "--fixture", "thumb"][..], "requires --format brief"),
         (&["--index", path, "--fixture", "x86", "--format", "brief"], "requires one GBA fixture"),
         (&["--index", path, "--format", "brief"], "requires one GBA fixture"),
-        (&["--index", path, "--hardware", "checkout", "trace"], "requires --format brief"),
+        (&["--index", path, "--hardware", "trace"], "requires --format brief"),
         (&["--index", path, "--query-index", path, "--stats"], "--query-index cannot be combined"),
         (&["--index", path, "--index-all", "--index-out", path], "--index cannot be combined"),
     ] {
@@ -528,7 +538,7 @@ fn guarded_stack_forwarding_is_an_explicit_index_contract() -> Result<(), String
     let file = dir.0.join("snapshot.jsonl");
     let path = file.to_str().ok_or("non-UTF8 path")?;
     for enabled in [false, true] {
-        let mut args = vec!["--real", dir.path(), "--index-all", "--index-out", path];
+        let mut args = vec!["--real", "--checkout", dir.path(), "--index-all", "--index-out", path];
         if enabled { args.push("--index-private-stack-values"); }
         run(&args)?;
         let index = ir_index::Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
@@ -738,7 +748,7 @@ fn hardware_replays_unaligned_access_independently_of_opt_in_query() -> Result<(
     let rom = cartridge_fixture(&dir.0);
     let trace = hardware_load_trace(&dir.0, &rom)?;
     let out = rows(&run(&[
-        "--hardware", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?, "--format", "dossier",
+        "--hardware", "--checkout", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?, "--format", "dossier",
         "--assume-aligned-loads", "--max-functions", "1", "--emit-ir", "--slice", "reg:r0", "--mem2reg",
     ])?);
     let headers: Vec<_> = out.iter().filter(|r| r["kind"] == "header").collect();
@@ -765,7 +775,7 @@ fn hardware_replays_unaligned_access_independently_of_opt_in_query() -> Result<(
 #[test]
 fn hardware_text_streams_analysis_and_correlation_to_the_supplied_writer() -> Result<(), String> {
     use std::io::{self, Write};
-    use ir_index::driver::CliOutput;
+    use ir_cli::output::CliOutput;
 
     struct Cutoff { remaining: usize, error: io::ErrorKind }
     impl Write for Cutoff {
@@ -781,7 +791,7 @@ fn hardware_text_streams_analysis_and_correlation_to_the_supplied_writer() -> Re
     let dir = TestDir::new();
     let rom = cartridge_fixture(&dir.0);
     let trace = hardware_load_trace(&dir.0, &rom)?;
-    let args = ["--hardware", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?,
+    let args = ["--hardware", "--checkout", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?,
         "--assume-aligned-loads", "--slice", "reg:r0", "--format", "text"];
     let render_args = || args.iter().copied().map(str::to_owned);
     let text = String::from_utf8(run(&args)?).map_err(|error| error.to_string())?;
@@ -789,9 +799,9 @@ fn hardware_text_streams_analysis_and_correlation_to_the_supplied_writer() -> Re
     for marker in ["Call graph (", "Machine-edge evidence from capture correlation", "Observed CPU hardware bus events"] {
         let remaining = text.find(marker).ok_or_else(|| format!("missing {marker:?} in writer output"))?;
         let mut rejected = Cutoff { remaining, error: io::ErrorKind::PermissionDenied };
-        assert_eq!(inspect_driver::run_to(render_args(), &mut rejected).expect_err("writer failed"), "hardware output stopped");
+        assert_eq!(inspect::run_to(render_args(), &mut rejected).expect_err("writer failed"), "hardware output stopped");
         let broken = Cutoff { remaining, error: io::ErrorKind::BrokenPipe };
-        assert_eq!(CliOutput::run(broken, |out| inspect_driver::run_to(render_args(), out)), Ok(()));
+        assert_eq!(CliOutput::run(broken, |out| inspect::run_to(render_args(), out)), Ok(()));
     }
     Ok(())
 }
@@ -801,7 +811,7 @@ fn hardware_project_restricts_both_static_reports_but_not_capture_correlation() 
     let dir = TestDir::new();
     let rom = cartridge_fixture(&dir.0);
     let trace = hardware_load_trace(&dir.0, &rom)?;
-    let args = ["--hardware", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?,
+    let args = ["--hardware", "--checkout", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?,
         "--project", dir.path(), "--assume-aligned-loads", "--format", "dossier"];
     let mut manifest = serde_json::json!({
         "version": 1, "sha1": rom_digest(&rom), "isa": "gba", "abi": "aapcs",
@@ -865,11 +875,11 @@ state 3f {regs} 0300007c 08000111 08000102\n\
 final 3f {regs} 0300007c 08000111 08000102\n\
 endram 0300007c 11010008\n\
 end\n")).map_err(|e| e.to_string())?;
-    let hardware = ["--hardware", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?,
+    let hardware = ["--hardware", "--checkout", dir.path(), trace.to_str().ok_or("non-UTF-8 trace path")?,
         "--assume-aligned-loads", "--max-functions", "1"];
     let index_file = dir.0.join("hardware.index");
     let path = index_file.to_str().ok_or("non-UTF-8 index path")?;
-    run(&["--real", dir.path(), "--index-all", "--index-out", path])?;
+    run(&["--real", "--checkout", dir.path(), "--index-all", "--index-out", path])?;
     let brief_args = [hardware.as_slice(), &["--format", "brief", "--index", path, "--slice", "site:b0:term", "--slice-only"]].concat();
     let brief = String::from_utf8(run(&brief_args)?).map_err(|error| error.to_string())?;
     for selected in brief.split("Brief \"Emerald hardware").skip(1) {
@@ -887,7 +897,7 @@ end\n")).map_err(|e| e.to_string())?;
         }
         bad.write(fs::File::create(&index_file).map_err(|e| e.to_string())?)?;
         let mut out = Vec::new();
-        let error = inspect_driver::run_to(brief_args.iter().copied().map(str::to_owned), &mut out)
+        let error = inspect::run_to(brief_args.iter().copied().map(str::to_owned), &mut out)
             .expect_err("mismatched hardware index was accepted");
         assert!(out.is_empty() && error.contains(field), "{field}: {error}");
     }

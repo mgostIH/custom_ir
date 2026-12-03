@@ -17,7 +17,7 @@ fn reg_name(reg: RegId) -> Option<&'static str> {
     Vr4300.register(reg).map(|desc| desc.name)
 }
 
-pub(super) fn sha1_hex(digest: [u8; 20]) -> String {
+pub fn sha1_hex(digest: [u8; 20]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(40);
     for byte in digest {
@@ -27,7 +27,7 @@ pub(super) fn sha1_hex(digest: [u8; 20]) -> String {
     hex
 }
 
-pub(super) fn input<'a>(
+pub fn input<'a>(
     discovery: &'a Discovery,
     analysis: &'a Analysis,
     limits: Limits,
@@ -54,7 +54,7 @@ pub(super) fn input<'a>(
     }
 }
 
-pub(super) fn root_focus(input: &Input<'_>, root: Address) -> Option<Focus<'static>> {
+pub fn root_focus(input: &Input<'_>, root: Address) -> Option<Focus<'static>> {
     // Prefer a witnessed indexed access; fall back to a witnessed conditional IR
     // terminator (which may be an instruction guard rather than a guest branch).
     let body = input.functions.get(&root)?;
@@ -88,7 +88,7 @@ pub(super) fn root_focus(input: &Input<'_>, root: Address) -> Option<Focus<'stat
     })
 }
 
-pub(super) fn write(
+pub fn write(
     out: &mut impl Write,
     input: Input<'_>,
     root: Address,

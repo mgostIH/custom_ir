@@ -1,5 +1,4 @@
-#[path = "../examples/n64/image.rs"]
-mod image;
+use ir_cli::n64::image;
 
 use arch_mips::{MIPS, MIPS_FR1};
 use image::{ByteOrder, Image};

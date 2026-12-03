@@ -1,0 +1,32 @@
+[package]
+name = "ir-cli"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "custom-ir"
+path = "src/main.rs"
+
+[dependencies]
+arch-common = { path = "../lifters/arch-common" }
+arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
+arch-x86 = { path = "../lifters/arch-x86" }
+emerald-save = { path = "../emerald-save" }
+ir-analysis = { path = "../ir-analysis" }
+ir-core = { path = "../ir-core" }
+ir-eval = { path = "../ir-eval" }
+ir-index = { path = "../ir-index" }
+ir-passes = { path = "../ir-passes" }
+ir-report = { path = "../ir-report" }
+ir-sat = { path = "../ir-sat" }
+object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+ir-cranelift = { path = "../ir-cranelift" }
+
+[lints]
+workspace = true

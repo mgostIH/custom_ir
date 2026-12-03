@@ -1,7 +1,4 @@
-//! Shared file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
-mod terminal;
-pub use terminal::CliOutput;
-
+//! Shared index file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
 use super::{Index, query::{Direction, QueryOptions, WitnessOptions}};
 use crate::HardwareLookup;
 use ir_analysis::project::{Annotations, FunctionAnnotation, Project};

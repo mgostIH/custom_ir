@@ -22,7 +22,6 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 
 ROOT = Path(__file__).resolve().parents[1]
-GAME = ROOT.parent / "Github" / "pokeemerald"
 SHA1 = "f3ae088181bf583e55daf962a92bb46f4f1d07b7"
 # Label, frame, symbol (None = frame boundary), byte offset (or skipped instructions), steps.
 # Keys: A on frames 1 mod 30, released on all other frames. Each case boots cleanly.
@@ -48,6 +47,13 @@ def example(name, *args, env, collect=False):
          "--example", name, "--", *args],
         cwd=ROOT, env=env, check=True, text=True, stdout=subprocess.PIPE if collect else None,
     ).stdout
+
+
+def custom_ir(*args, env):
+    subprocess.run(
+        ["cargo", "run", "--quiet", "--release", "--locked", "-p", "ir-cli", "--bin", "custom-ir", "--", *args],
+        cwd=ROOT, env=env, check=True,
+    )
 
 
 def counterfactual(capture, original, out, env):
@@ -109,13 +115,14 @@ def run(args, out):
         if label in ("sound-init", "title-keys", "title-ppu", "palette-dma", "title-callback", "menu-keys", "menu-callback", "menu-task"):
             observations.append(trace)
     if observations:
-        example("inspect_module", "--hardware", args.checkout, *observations, env=env)
+        custom_ir("inspect", "--hardware", "--checkout", args.checkout, *observations, env=env)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--real", action="store_true", help="opt into an external emulator and ROM")
-    p.add_argument("--checkout", type=Path, default=GAME)
+    p.add_argument("--checkout", type=Path, default=os.environ.get("POKEEMERALD_DIR"),
+                   help="pokeemerald checkout with the ROM and ELF (default: $POKEEMERALD_DIR)")
     p.add_argument("--mgba-build", type=Path)
     p.add_argument("--case", action="append", choices=[c[0] for c in CASES])
     p.add_argument("--output-dir", type=Path, help="retain local traces; files must not already exist")
@@ -123,6 +130,10 @@ def main():
     if not args.real:
         print("SKIP: pass --real with the local pokeemerald ROM and ELF")
         return 0
+    if args.checkout is None:
+        print("error: --real requires --checkout DIR or POKEEMERALD_DIR", file=sys.stderr)
+        return 2
+    args.checkout = Path(args.checkout)
     missing = [f for f in ("pokeemerald.gba", "pokeemerald.elf") if not (args.checkout / f).is_file()]
     if missing:
         print(f"error: --real requires {', '.join(missing)} in {args.checkout}", file=sys.stderr)

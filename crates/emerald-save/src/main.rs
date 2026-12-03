@@ -32,18 +32,15 @@ fn real(dir: &Path) -> Result<Image, String> {
 
 fn main() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
+    let mut real_run = false;
     let mut dir = None;
     let mut output = None;
     let mut iterations = 20;
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--real") => {
-                dir = Some(PathBuf::from(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../Github/pokeemerald"
-                )))
-            }
+            Some("--real") => real_run = true,
             Some("--checkout") => {
+                real_run = true;
                 dir = Some(PathBuf::from(
                     args.next().ok_or("--checkout needs directory")?,
                 ))
@@ -62,15 +59,16 @@ fn main() -> Result<(), String> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "emerald-save [--real | --checkout DIR] [--iterations N] [--oracle-out DIR]\nDefault: self-contained Thumb fixture. --real: use the sibling pokeemerald ELF and ROM."
+                    "emerald-save [--real [--checkout DIR]] [--iterations N] [--oracle-out DIR]\nDefault: self-contained Thumb fixture. --real: the pokeemerald ELF and ROM in --checkout DIR, else ${}.",
+                    emerald_save::CHECKOUT_ENV
                 );
                 return Ok(());
             }
             _ => return Err(format!("unknown option {arg:?}")),
         }
     }
-    let (image, name) = if let Some(dir) = dir {
-        (real(&dir)?, "pokeemerald")
+    let (image, name) = if real_run {
+        (real(&emerald_save::checkout(dir)?)?, "pokeemerald")
     } else {
         (Image::fixture()?, "offline fixture")
     };

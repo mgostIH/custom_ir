@@ -17,7 +17,6 @@ use object::{Object, ObjectSection, ObjectSymbol};
 use super::load::{ElfEntry, elf_guest};
 use super::export;
 
-#[path = "helpers.rs"]
 mod helpers;
 use helpers::{ItemTable, Kind, R0, R1};
 pub(super) use helpers::SamplePlan;
@@ -391,5 +390,4 @@ fn search(contract: &mut Contract, aligned: bool) {
 }
 
 #[cfg(test)]
-#[path = "demo_tests.rs"]
 mod tests;

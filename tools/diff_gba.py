@@ -23,6 +23,7 @@ became literals at their uses without removing those reads from the trace.
 
 import argparse
 import json
+import os
 import random
 import struct
 import subprocess
@@ -58,7 +59,9 @@ from unicorn.arm_const import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ELF = ROOT.parent / "Github" / "pokeemerald" / "pokeemerald.elf"
+# The Emerald ELF comes from --elf, else $POKEEMERALD_DIR/pokeemerald.elf; no path is guessed.
+CHECKOUT = os.environ.get("POKEEMERALD_DIR")
+DEFAULT_ELF = Path(CHECKOUT) / "pokeemerald.elf" if CHECKOUT else None
 CODE = 0x08000000
 RETURN = 0x080FF000
 RAM = 0x02000000
@@ -571,7 +574,7 @@ def main() -> int:
     pipeline.add_argument("--fold-readonly", dest="runner_arg", action="store_const", const="--fold-readonly",
                           help="fold ROM read results in canonical L1 (requires real Emerald fixtures)")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0xA7D1, help="random seed, decimal or 0x-prefixed")
-    parser.add_argument("--elf", type=Path, help=f"unstripped Emerald ELF (auto-detects {DEFAULT_ELF})")
+    parser.add_argument("--elf", type=Path, help="unstripped Emerald ELF (default: $POKEEMERALD_DIR/pokeemerald.elf)")
     parser.add_argument("--require-real-fixtures", action="store_true", help="fail rather than use built-in snippets when the ELF is absent")
     args = parser.parse_args()
     if args.cases < 0:
@@ -579,7 +582,9 @@ def main() -> int:
     path = args.elf or DEFAULT_ELF
     fold_readonly = args.runner_arg == "--fold-readonly"
     global_pointer = None
-    if args.elf or args.require_real_fixtures or fold_readonly or path.is_file():
+    if path is None and (args.require_real_fixtures or fold_readonly):
+        parser.error("real Emerald fixtures need --elf PATH or POKEEMERALD_DIR")
+    if path is not None and (args.elf or args.require_real_fixtures or fold_readonly or path.is_file()):
         try:
             routines, global_pointer = compiled_routines(path, fold_readonly=fold_readonly)
         except (OSError, ValueError, ELFError) as exc:
@@ -587,7 +592,7 @@ def main() -> int:
         source = str(path)
     else:
         routines = fallback_routines()
-        source = "built-in snippets (Emerald ELF absent)"
+        source = "built-in snippets (no Emerald ELF: pass --elf or set POKEEMERALD_DIR)"
     with subprocess.Popen(
         ["cargo", "run", "--quiet", "--release", "-p", "arch-gba", "--example", "gba_runner",
          *(["--", args.runner_arg] if args.runner_arg else [])],

@@ -62,11 +62,11 @@ impl Kind {
 
     pub(super) fn spec(self, mutant: bool, table: Option<&ItemTable<'_>>) -> Cow<'static, str> {
         let source = match self {
-            Self::SignedDiv => include_str!("data/divsi3.ir"),
-            Self::UnsignedDiv => include_str!("data/udivsi3.ir"),
-            Self::SignedRem => include_str!("data/modsi3.ir"),
-            Self::Sanitize => include_str!("data/sanitize_item_id.ir"),
-            Self::Item => include_str!("data/get_item_hold_effect.ir"),
+            Self::SignedDiv => include_str!("../data/divsi3.ir"),
+            Self::UnsignedDiv => include_str!("../data/udivsi3.ir"),
+            Self::SignedRem => include_str!("../data/modsi3.ir"),
+            Self::Sanitize => include_str!("../data/sanitize_item_id.ir"),
+            Self::Item => include_str!("../data/get_item_hold_effect.ir"),
         };
         let mut source = if let Some(table) = table {
             Cow::Owned(source.replace("ITEM_TABLE_BASE", &format!("{:#010x}", table.base)))

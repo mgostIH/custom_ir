@@ -1,33 +1,26 @@
-//! Inspect one guest address space; hardware mode also replays captured observations.
-use std::{collections::BTreeMap, io::Write, path::Path};
+//! `custom-ir inspect`: one GBA (or fixture) guest address space; hardware mode
+//! also replays captured observations. `custom-ir query` reuses its index path.
+use std::{collections::BTreeMap, io::Write};
 
 use arch_common::{Abi, Lifted};
-use ir_report::{brief::CalleeIndex, dossier::Image, dossier::Input, dossier::Supplements};
+use ir_report::{brief::CalleeIndex, dossier::{Image, Input, Supplements}};
 use ir_analysis::{discover::discover, view::IrView, frame::FrameContract, view::prepare_module};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
-#[path = "inspect/index.rs"]
-mod index;
 
-#[path = "inspect/dossier.rs"]
 mod dossier;
-#[path = "inspect/fixture.rs"]
-mod fixture;
-#[path = "inspect/hybrid.rs"]
+pub mod fixture;
 mod hybrid;
-#[path = "inspect/options.rs"]
+mod index;
 mod options;
-#[path = "inspect/real.rs"]
 mod real;
-#[path = "inspect/report.rs"]
 mod report;
-#[path = "inspect/rom.rs"]
 mod rom;
-#[path = "inspect/target.rs"]
-mod target;
+pub mod target;
 
-use options::{Format, Options, Source, USAGE, View};
+use crate::format::Format;
+use options::{Options, Source, USAGE, View};
 use target::Target;
 
 impl Target {
@@ -190,14 +183,8 @@ fn emit(
     Ok(())
 }
 
-#[cfg(not(test))]
-fn main() -> Result<(), String> {
-    ir_index::driver::CliOutput::run(std::io::stdout().lock(), |out| {
-        run_to(std::env::args().skip(1), out)
-    })
-}
-
-pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
+/// Run `custom-ir inspect` with its arguments (after the subcommand name).
+pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
     use ir_index::driver::{IndexOptions, USAGE as INDEX_USAGE};
     let (index, rest) = IndexOptions::peel(args)?;
     if index.run_query_with_names(out, dossier::indexed_hardware)? { return Ok(()); }
@@ -254,12 +241,10 @@ pub(crate) fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -
                 index: callee_index.as_ref(),
             }, |address| fixture.decode(address, lifter), true)
         }),
-        Source::Real(dir) => real::run(
-            dir.as_deref().unwrap_or_else(|| Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Github/pokeemerald"))),
-            &mut options,
-            out,
-        ),
+        Source::Real => real::run(&emerald_save::checkout(options.checkout.clone())?, &mut options, out),
         Source::Rom(path) => rom::run(&path, &mut options, out),
-        Source::Hardware { checkout, traces } => hybrid::run(&checkout, traces, &mut options, out),
+        Source::Hardware { traces } => {
+            hybrid::run(&emerald_save::checkout(options.checkout.clone())?, traces, &mut options, out)
+        }
     }
 }

@@ -28,13 +28,13 @@ use ir_sat::resolve::PathSatResolver;
 use super::{
     dossier::hardware,
     Inspection, inspect_static, load_index, report_discovery,
-    options::{Format, Options, View},
+    Format,
+    options::{Options, View},
     target::{Target, hex_digest},
     real::{self, Program},
     report::{Module, ir_site, operand, pc, preview, reg, rows},
 };
 
-#[path = "hybrid_dossier.rs"]
 mod structured;
 
 const ROWS: usize = 16;

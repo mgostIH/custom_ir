@@ -4,27 +4,27 @@ use ir_report::dossier::RegNameFn;
 use ir_core::ast::RegId;
 
 #[derive(Clone, Copy)]
-pub(super) enum Target {
+pub enum Target {
     Gba,
     X86,
 }
 
 impl Target {
-    pub(super) const fn identity(self) -> (&'static str, &'static str) {
+    pub const fn identity(self) -> (&'static str, &'static str) {
         match self {
             Self::Gba => ("gba", "aapcs"),
             Self::X86 => ("x86", "sysv"),
         }
     }
 
-    pub(super) fn reg_names(self) -> &'static RegNameFn<'static> {
+    pub fn reg_names(self) -> &'static RegNameFn<'static> {
         match self {
             Self::Gba => &gba_register,
             Self::X86 => &x86_register,
         }
     }
 
-    pub(super) const fn fixture_origin(self) -> &'static str {
+    pub const fn fixture_origin(self) -> &'static str {
         match self {
             Self::Gba => "embedded ARMv4T fixture; manifest authorizes code windows and immutable data separately",
             Self::X86 => "embedded x86-64 fixture; assumes 48-bit canonical dynamic data memory spans and canonical dynamic near control targets; other host faults and static noncanonical guards retained",
@@ -40,7 +40,7 @@ fn x86_register(id: RegId) -> Option<&'static str> {
     arch_x86::X86.register(id).map(|reg| reg.name)
 }
 
-pub(super) fn hex_digest(digest: [u8; 20]) -> String {
+pub fn hex_digest(digest: [u8; 20]) -> String {
     let mut repr = String::with_capacity(40);
     for byte in digest {
         use std::fmt::Write;

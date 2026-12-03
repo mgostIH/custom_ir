@@ -1,5 +1,4 @@
-#[path = "../examples/n64/fixture.rs"]
-mod fixture;
+use ir_cli::n64::fixture;
 
 use arch_mips::{MIPS, O32, PC};
 use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};

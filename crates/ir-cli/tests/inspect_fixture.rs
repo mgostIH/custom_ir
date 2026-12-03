@@ -12,10 +12,7 @@ use ir_core::{
     provenance::Address,
 };
 
-#[path = "../examples/inspect/fixture.rs"]
-mod fixture;
-#[path = "../examples/inspect/target.rs"]
-mod target;
+use ir_cli::inspect::fixture;
 
 #[test]
 fn arm() -> Result<(), String> {

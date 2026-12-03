@@ -1,5 +1,6 @@
-//! Inspect the big-endian boot payload under the explicitly printed boot mapping.
-//! No execution, decompression, PIF boot simulation or implicit ROM search.
+//! `custom-ir n64`: inspect the big-endian boot payload under the explicitly
+//! printed boot mapping. No execution, decompression, PIF boot simulation or
+//! implicit ROM search.
 use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
@@ -8,21 +9,20 @@ use ir_index::{Header, Index, driver::{self, DriverTiming, IndexOptions}, whole}
 use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use std::{
-    collections::BTreeMap, env, error::Error, ffi::OsString, fs,
+    collections::BTreeMap, error::Error, ffi::OsString, fs,
     io::{self, Write},
     path::PathBuf,
     time::Instant,
 };
-#[path = "n64/dossier.rs"]
-mod dossier;
-#[path = "n64/fixture.rs"]
-mod fixture;
-#[path = "n64/image.rs"]
-mod image;
-#[path = "n64/report.rs"]
+
+use crate::format::Format;
+
+pub mod dossier;
+pub mod fixture;
+pub mod image;
 mod report;
 
-const USAGE: &str = "inspect_n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
+pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
                      --help, -h: print usage.\n\
@@ -72,12 +72,6 @@ fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
     (range.context == addr.context.0 && word_end <= range.end).then_some(range.end)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
-    Text,
-    Brief,
-    Dossier,
-}
 
 struct Output {
     format: Format,
@@ -178,13 +172,9 @@ fn inspect(
     Ok(())
 }
 
-fn main() -> Result<(), String> {
-    driver::CliOutput::run(io::stdout().lock(), |out| {
-        run(env::args_os().skip(1), out, &mut io::stderr().lock())
-    })
-}
-
-fn run(
+/// Run `custom-ir n64` with its arguments (after the subcommand name). Help for
+/// a machine-readable `--dossier` request goes to `err`, keeping stdout NDJSON.
+pub fn run(
     args: impl IntoIterator<Item = OsString>,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -214,12 +204,8 @@ fn run(
             Some("--fixture") if rom.is_none() && !fixture => fixture = true,
             Some("--dossier") if format.is_none() => format = Some(Format::Dossier),
             Some("--format") if format.is_none() => {
-                format = Some(match args.next().as_deref().and_then(|value| value.to_str()) {
-                    Some("text") => Format::Text,
-                    Some("brief") => Format::Brief,
-                    Some("dossier") => Format::Dossier,
-                    _ => return Err("--format needs text, brief or dossier".into()),
-                });
+                format = Some(args.next().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
+                    .ok_or("--format needs text, brief or dossier")?);
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
             Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
@@ -338,7 +324,7 @@ fn run(
     if let Some(project) = &project {
         project.check_image(digest.as_deref().ok_or("missing project image digest")?, "mips", "o32")?;
         if project.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
-            return Err("inspect_n64 discovery does not support the precise-faults project contract".into());
+            return Err("custom-ir n64 discovery does not support the precise-faults project contract".into());
         }
     }
     let root = entry.unwrap_or(mapping.guest);
@@ -546,7 +532,7 @@ mod tests {
         fn new() -> io::Result<Self> {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = env::temp_dir().join(format!(
+            let path = std::env::temp_dir().join(format!(
                 "custom-ir-inspect-n64-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
             ));
             fs::create_dir(&path)?;

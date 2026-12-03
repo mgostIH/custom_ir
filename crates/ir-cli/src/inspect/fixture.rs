@@ -25,7 +25,7 @@ macro_rules! corpus {
     };
 }
 
-pub(super) fn visit(
+pub fn visit(
     mode: Option<&str>, mut inspect: impl FnMut(Fixture<'_>, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let modes = ["arm", "thumb", "x86"];
@@ -43,7 +43,7 @@ pub(super) fn visit(
     Ok(())
 }
 
-pub(super) struct Fixture<'a> {
+pub struct Fixture<'a> {
     pub mode: &'a str,
     pub target: Target,
     pub abi: &'static Abi<'static>,
