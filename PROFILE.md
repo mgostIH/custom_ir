@@ -268,3 +268,74 @@ The smaller outputs are not faster cold starts: these processes still open and d
 **Prioritize variance closure and imported interface size**, not the field-sketch cap or another decoder rewrite. Variance closure alone takes 51.185 s (40.4% of wall) and relation capacity accounts for 35/42 failures. Affine projection is second at 22.247 s. Profile candidate-row generation per imported field before changing either bound. `InitDomeTrainers` spent 0.759 of 0.935 s in Retypd (15,948 nodes), `SwapHpBarsWithHpText` 0.708 of 0.746 s (19,967 nodes). `InitWindows` instead spent 0.654 of 0.874 s in abstract analysis: cap and measure repeated guard work separately. The optional JSON keeps every per-function row and separately attributes shared SCC work.
 
 **This is a coverage improvement, not a whole-ROM speed or memory win.** Total wall rose 34.7% and peak RSS rose 20.1%, despite halving canonicalization and lowering isolated CB2 peak RSS by 56,604 KiB. The highest full-ROM process watermark was observed at `ExtractMonDataToSummaryStruct` (`0x081c00f0`), 580,796 KiB peak vs 497,020 KiB resident at sampling. Phase-boundary RSS is cumulative and allocator-sensitive, not a measurement of one function's private allocations. This experiment changes both reachable imported evidence and guarded analysis; it does not assign the whole increase to either. Measure generic-vs-specialized closure rows and live allocation sizes before recommending broader specialization or parallel heavy SCCs.
+
+## 4. Condensed Retypd closure: three-way comparison
+
+Same Emerald image (`f3ae088181bf583e55daf962a92bb46f4f1d07b7`), 15,858 ELF symbols / 15,913 records. The last column is release `187b6aa24c`; timed processes ran serially, before the oracle suite. Times are single runs, not confidence intervals. The specialization contract in the last two columns permits private stack loads. The first run did not instrument the Retypd sub-stages.
+
+| Emerald, full sweep | `9df15a6754` | `bbfdec2138` | Condensed |
+|---|---:|---:|---:|
+| Analyzed / failed | 15,576 / 337 | 15,871 / 42 | **15,886 / 27** |
+| Wall, s | 94.162 | 126.819 | **72.779** |
+| Peak RSS, KiB (child process) | 483,460 | 580,796 | **768,600** |
+| Gzipped index, bytes | 1,750,448 | 1,821,802 | 1,875,225 |
+| Image load, s | 0.050 | 0.050 | 0.050 |
+| Decode, s | 1.203 | 0.523 | 0.531 |
+| Link + canonicalize, s | 9.849 | 4.693 | 4.638 |
+| Other discovery, s | 5.102 | 3.821 | 3.996 |
+| Value / frame / stride / planning, s | 2.402 | 10.893 | 10.394 |
+| Retypd, s | 62.553 | 98.705 | **44.555** |
+| SCC aggregation, s | 7.357 | 4.677 | 4.981 |
+| Cross-module globals, s | 0.022 | 0.025 | 0.030 |
+| Encode, s | 0.200 | 0.221 | 0.231 |
+| RSS sampling, s | 0.408 | 0.397 | 0.338 |
+| Remaining wall, s | 5.015 | 2.815 | 3.034 |
+
+| Within Retypd (not additive to the table above), s | `9df15a6754` | `bbfdec2138` | Condensed |
+|---|---:|---:|---:|
+| Rule setup | — | 6.209 | 0.757 |
+| Variance closure | — | 51.185 | **4.325** |
+| Affine projection | — | 22.247 | **14.305** |
+| Sketch recording | — | 2.702 | 3.875 |
+| Scalar evidence | — | 5.846 | 7.410 |
+| Scheme projection | — | 2.618 | 3.968 |
+| Other interfaces / instrumentation | — | 7.898 | 9.914 |
+
+The new closure stores `SuperField` once per mutually reachable base and joins only matching field labels. Original projection target IDs and source witnesses survive condensation. The result is **11.83× faster variance closure**, not an 11.83× faster index. Full wall fell 42.6% from `bbfdec2138`, while peak RSS **rose 32.3%**. The first run had 326 field-sketch-cap failures; the last two had none. The new 27 failures are 13 live relation-row, 11 affine-state, 2 affine-work, and 1 type-node limit; all return failures, not truncated solutions.
+
+| Fresh-process query, ms | `9df15a6754` | `bbfdec2138` | Condensed |
+|---|---:|---:|---:|
+| `--who-touches 0x03005d90` | 151.167 | 161.022 | 176.611 |
+| `--global-struct 0x03005d8c` | 150.830 | 158.808 | 180.327 |
+| `--global-struct 0x02024084` | 152.781 | 160.818 | 176.574 |
+| `--callers ReadKeys` | 124.197 | 138.001 | 149.831 |
+
+| Independent run | Analyzed / failed | Wall, s | Peak RSS, KiB |
+|---|---:|---:|---:|
+| CB2_Overworld | 358 / 0 | 0.721 | 105,496 |
+| AgbMain | 296 / 0 | 0.501 | 102,472 |
+| ExtractMonDataToSummaryStruct cluster | 22 / 0 | 0.415 | 171,956 |
+| CalculateBaseDamage alone | 1 / 0 | 0.148 | 105,508 |
+| SM64 boot (not a whole-ROM decode) | 25 / 0 | 0.040 | 19,652 |
+
+**Precision at actual call sites.** `ExtractMonDataToSummaryStruct` now also succeeds in the **full-ROM** environment: 31,272 materialized nodes, 62 blocks / 736 ops; all 38 outgoing edges have known continuation reads, including 34 `GetMonData2` calls. The isolated getter cluster still specializes 21/34, and `SetDisplayMonData` still specializes 8 `GetMonData2` + 8 `GetBoxMonData2` calls. Whole-ROM: 2,043 variants built, 7,893 uses, 28,426 generic fallbacks. Exact planning examined 9,907 functions / 52,082 interested lanes in 1.839 s, using 728 in-memory and 9,179 spooled bodies, with **zero re-lifts**. This is not a return to the historical 2.402 s value-analysis stage.
+
+Both `--who-touches gSaveBlock1Ptr --offset +0x490` and `--global-struct` report `field +0x490 bv32 R0 W0; via_call R20 W10`. One witness: `ScrCmd_addmoney` calls `AddMoney` at `0x0809b47c`; its leaf load is `GetMoney@0x080e511a`, its store `SetMoney@0x080e5132`. The pointer-cell address is known, the pointee's concrete address is not. These are counts of distinct witnessed call/leaf observations, not runtime executions or local reads. Only bounded nonrepeating direct-call paths contribute. The index distinguishes PC-literal fetches from loads of external readonly data.
+
+`CalculateBaseDamage` canonical: **281 blocks / 2,751 instructions / 17 shapes**. Clean Mem2Reg + L3 with matched index, no assumed aligned loads: **196 / 952 / 14** (previously 971 instructions). Nine `read_reg[sp]` results remain; **all nine have SSA uses**. Thirty nonstack `ror`s remain, zero PC/NZCV writes. No indexed snapshot for 33 fully inlined signed or 4 unsigned divisions. The retained `AbilityBattleEffects` snapshot names `"gBattleMons"+0x20 [ELF]` at stride 88. `SetBoxMonData` omits 64 local transfers by default and shows all 64 with `--include-local`; the unresolved-local diagnostic remains. `AgbMain@0x0800042c` has `continuation-reads=[]` for `ReadKeys`: r1 is dead among **known callers only**. The scanline DMA slice footer has 14 seed rows instead of repeated site lists; e.g., the write at `0x080ba10c` selects 3 blocks / 37 instructions / 2 terminators / 11 memory reads.
+
+**Engineering assessment.** Affine projection is now the largest individually measured sub-stage: **14.305 s, 19.7% of wall**, and 13/27 failures. Another 13 fail at the live-row limit. The last process watermark sample was in the `_GiveEggFromDaycare` type region (`0x080708c8`, live-row failure); a phase watermark is not an allocation profile. Sample peak allocations by field key and by imported interface there before changing limits. Test callee-interface trimming against the differential oracle: discard no reachable field, directional subtype edge or witness. Do not parallelize large SCC solves yet: transient per-worker peaks would add to an already larger resident set. A bounded small-component experiment needs a measured memory admission threshold. The oracle coverage and separated witnesses are suitable baselines for a hardening/fuzzer round; the data do not make a case for a crate split as a performance fix.
+
+**Reproduce** (a fresh output directory; see §3 for build commands):
+
+```sh
+CARGO_NET_OFFLINE=true python3 tools/profile_index.py --out target/retypd-datalog/final \
+  --private-stack-values --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
+I=target/release/examples/inspect_module; DB=target/retypd-datalog/final/emerald-all.index
+"$I" --query-index "$DB" --global-struct gSaveBlock1Ptr --offset +0x490 --all-witnesses
+"$I" --query-index "$DB" --who-touches gSaveBlock1Ptr --offset +0x490 --all-witnesses
+"$I" --query-index "$DB" --callees SetBoxMonData --include-local
+"$I" --real --symbol CalculateBaseDamage --max-functions 1 --format brief --view clean \
+  --mem2reg --use-summaries --project project --index "$DB"
+"$I" --real --symbol ScanlineEffect_InitHBlankDmaTransfer --max-functions 1 --format brief --slice mmio --slice-only
+```

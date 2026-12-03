@@ -2,6 +2,36 @@
 
 The executable pipeline is L0 lift/replay → L1 canonicalization and equality saturation → additive L2 analysis. `cargo test` does not invoke Python, an assembler, a compiler for a guest ISA, or an emulator. No ROM or third-party test executable is bundled.
 
+## Pure-Rust Retypd and witnessed pointer-cell queries (from `bbfdec2138`)
+
+**Emerald now analyzes 15,886 of 15,913 functions in 72.779 s** (previously 15,871 in 126.819 s). Variance closure fell from 51.185 to 4.325 s. Memory did not improve: peak RSS rose from 580,796 to 768,600 KiB. [Three-way profile, remaining limits, and reproduction commands](PROFILE.md#4-condensed-retypd-closure-three-way-comparison).
+
+| Implementation commit | Offline passed / ignored | What changed |
+|---|---:|---|
+| `3f0422c318` | 790 / 22 | SCC-condensed, label-keyed delta solver in Rust. Seeded six-rule oracle exercises dynamic cycles and affine rounds. Lean checks mutual-subtype quotient, key locality and a one-way-subtype counterexample. No direct `egglog` dependency in `ir-analysis`; L1 rule packs are unchanged. |
+| `3ad9f1731f` | 798 / 22 | Demand-driven constant discovery and incremental affine propagation. Specialized witnesses retain canonical block IDs; opposite-endian value flows do not pass through a stack web. Missing provenance returns `Err`; live reports recheck the index SHA-1, ISA and ABI. |
+| `16f7d3bc0c` | 805 / 22 | Call-mediated fields cite both the issuing call and the leaf instruction. Never count them as local reads/writes. ARM/Thumb PC-relative literal fetches stay out of object queries, while folded external ROM data loads now count. |
+| `187b6aa24c` | 811 / 22 | Hardware views preserve report options and honor the output writer; `reg:$f31` resolves even if absent from the function. `--include-local` expands internal transfers. Live and matched-index names appear without repeated call counts or fully substituted snapshots. Projected dead-read removal preserves RAM/device events and their sites. |
+
+`ExtractMonDataToSummaryStruct` now passes even in the full index. `gSaveBlock1Ptr +0x490` has **0 local** reads/writes versus **20 delegated reads / 10 delegated writes**. `ScrCmd_addmoney@0x0809b47c → AddMoney → GetMoney@0x080e511a` is one read witness, not a local load at the call instruction. `CalculateBaseDamage` with clean Mem2Reg + L3 retains 952 ops / 14 shapes and no unused SP reads; canonical remains 2,751 / 17.
+
+### Verification on this revision
+
+The workspace command and strict Clippy passed offline at each implementation commit. Cargo also prints two pre-existing *manifest* notices about missing lint inheritance in the external `sat_solver` checkout; no workspace code warnings. Raw `rg unsafe crates/` includes two prose comments and the existing JIT manifest; the **only allowance** is `ir-cranelift/src/lib.rs:211`, the only unsafe block at line 238. No `sorry`, `admit`, `native_decide`, or axiom declarations in the Lean sources.
+
+| Check (external tools are opt-in) | Result |
+|---|---|
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed, including the closure proof and axiom audit |
+| `uv run tools/verify_rules.py`; ignored Z3 tests in `ir-core --test smt` and `arch-mips --test control` | 140 rules plus negative controls; 3 + 1 tests passed |
+| `uv run tools/diff_gba.py --egglog --require-real-fixtures` | 10,240 sequences + 29 real fixture runs matched |
+| `uv run tools/diff_mips.py`; `uv run tools/diff_x86.py` | 167 MIPS64 BE and 916 x86-64 sequences matched |
+| `uv run tools/diff_native.py --aot` | 12 native/eval/Unicorn loop cases, 4 fault cases, 2 linked AOT invocations passed |
+| `uv run tools/diff_mgba.py --real` | 12 windows, 162 steps, 81 CPU bus actions, 1,076 DMA actions, 2 IRQ transitions, 53 audited native fast hits; live keypad counterfactual verified. Eight of these windows also fed hardware/static correlation. |
+| `verify_spec` real demonstrations | 3 exact UNSAT miters with CNF/DRAT output (camera get/set, aligned search); 6 × 10,000 differential cases with matching receipts (not proofs); 4 expected counterexamples (camera mutations, checksum mutation, unaligned search) |
+| `cargo test --locked -p arch-mips --example inspect_n64`; `POKEEMERALD_DIR=… cargo test --locked -p emerald-save --test damage_alignment -- --ignored` | 10 + 1 passed |
+
+For `verify_spec` use `target/release/examples/verify_spec --real --demo NAME` with `--sat --proof-dir DIR` (search additionally `--assume-aligned-loads`) or `--fuzz --cases 10000 --seed 0x5eedcafe`. Differential receipts reproduced for `CalculateChecksum`, `__divsi3`, `__udivsi3`, `__modsi3`, `GetItemHoldEffect`, `SanitizeItemId`. Drop the alignment option for the lossless search counterexample; use `--mutant` for the other three. Local profile, live query excerpts and verification logs are under `target/retypd-datalog/{final,live,verification}`; none are required for an offline build.
+
 ## Retypd scaling and analyst inspection (from `9df15a6754`)
 
 | Commit | Change | Offline tests passed / ignored |
