@@ -41,6 +41,15 @@ fn exact(base: Node, result: Node, delta: i64, width: Width) -> Affine {
     }
 }
 
+fn replace_fields(ty: &mut ir_analysis::Inferred, fields: impl IntoIterator<Item = (Field, Node)>) {
+    let previous = std::mem::take(ty);
+    for (field, target) in fields {
+        ty.insert_own_field(field, target, previous.field_origins(field, target));
+    }
+    ty.tags = previous.tags;
+    ty.evidence = previous.evidence;
+}
+
 fn from_graph(graph: Graph) -> Result<Analysis, String> {
     let types = solve(&graph)?;
     let widths = (0..graph.count).map(|i| (Node(i), Width::B32)).collect();
@@ -142,11 +151,7 @@ fn recursive_shapes_require_a_return_path_through_any_alternative() -> Result<()
     }
     let mut analysis = from_graph(g)?;
     // Keep the terminal and cyclic payloads distinct so layout sees both alternatives.
-    analysis.types[a.0]
-        .fields
-        .get_mut(&next)
-        .expect("next field")
-        .insert(tail);
+    analysis.types[a.0].insert_own_field(next, tail, None);
     let layout = Layout::build(&analysis)?;
     let shape = |node| layout.shape(node).expect("structured node");
     assert_ne!(shape(a).id, shape(b).id);
@@ -680,10 +685,7 @@ fn display_only_fields_do_not_turn_a_constant_bit_pattern_into_a_pointer() -> Re
     let mut analysis = from_graph(g)?;
     // A sketch merge can expose someone else's fields here, but it doesn't establish a
     // directional pointer capability on this particular value.
-    analysis.types[constant.0].fields.insert(
-        field(4, Width::B16, AccessKind::Load),
-        BTreeSet::from([payload]),
-    );
+    analysis.types[constant.0].insert_own_field(field(4, Width::B16, AccessKind::Load), payload, None);
     analysis.types[constant.0].tags.insert(Tag::Pointer);
     analysis.widths.remove(&payload);
     analysis
@@ -801,11 +803,10 @@ fn shifted_views_keep_independent_shapes_and_field_witnesses() -> Result<(), Str
     }
     // Only the equivalent payload is already recorded at the root. Collapsing
     // the view must not lose the original payload node or its independent site.
-    let root_sketch = &mut analysis.types[root.0];
-    root_sketch
-        .fields
-        .insert(root_field, BTreeSet::from([root_value]));
-    root_sketch.field_origins.remove(&(root_field, view_value));
+    let remaining: Vec<_> = analysis.types[root.0].fields().flat_map(|(&field, targets)| {
+        targets.iter().map(move |&target| (field, target))
+    }).filter(|&(field, target)| field != root_field || target == root_value).collect();
+    replace_fields(&mut analysis.types[root.0], remaining);
     let raw = analysis.types.clone();
     let layout = Layout::build(&analysis)?;
     let whole = layout.shape(root).expect("the root stays named");
@@ -987,7 +988,7 @@ fn translated_field_labels_and_payload_shapes_must_match() -> Result<(), String>
         (field(4, Width::B32, AccessKind::Store), pointer),
         (load(4), other_pointer),
     ] {
-        analysis.types[root.0].fields = BTreeMap::from([(label, BTreeSet::from([payload]))]);
+        replace_fields(&mut analysis.types[root.0], [(label, payload)]);
         let layout = Layout::build(&analysis)?;
         assert_eq!(layout.interior_view(derived), None);
         assert!(layout.shape(derived).is_some());

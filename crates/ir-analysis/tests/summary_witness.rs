@@ -31,7 +31,7 @@ fn input(r: &Analysis, pc: u64, register: u16) -> &Inferred {
 }
 
 fn field_origins(ty: &Inferred, field: Field, target: Node) -> Vec<Origin> {
-    ty.field_origins[&(field, target)].iter().copied().collect()
+    ty.field_origins(field, target).expect("witnessed field").iter().copied().collect()
 }
 
 #[test]
@@ -87,8 +87,8 @@ fn repeated_calls_preserve_field_sites_without_sharing_caller_stores() -> Result
         ..store
     };
     let original = input(&r, 8192, 0);
-    assert!(!original.fields.contains_key(&store));
-    let original_load = *original.fields[&load].first().expect("callee load target");
+    assert!(original.field(&store).is_none());
+    let original_load = *original[&load].first().expect("callee load target");
     let expected_load = Origin {
         address: Some(source),
         ..origin(8192, 0, 2)
@@ -103,12 +103,12 @@ fn repeated_calls_preserve_field_sites_without_sharing_caller_stores() -> Result
     for (register, store_site) in [(0, origin(4096, 0, 4)), (1, origin(4096, 1, 1))] {
         let ty = input(&r, 4096, register);
         assert_eq!(
-            ty.fields[&store].iter().copied().collect::<Vec<_>>(),
+            ty[&store].iter().copied().collect::<Vec<_>>(),
             [shared_payload]
         );
         assert_eq!(field_origins(ty, store, shared_payload), [store_site]);
-        assert_eq!(ty.fields[&load].len(), 1);
-        let loaded = *ty.fields[&load].first().expect("instantiated load target");
+        assert_eq!(ty[&load].len(), 1);
+        let loaded = *ty[&load].first().expect("instantiated load target");
         assert_ne!(loaded, original_load);
         assert_eq!(r.widths.get(&loaded), Some(&Width::B32));
         assert_eq!(field_origins(ty, load, loaded), [expected_load]);
@@ -179,8 +179,8 @@ fn matching_extension_demands_cross_fresh_summaries_only() -> Result<(), String>
     };
     for pc in [4096, 8192, 12288, 16384] {
         let base = input(&r, pc, 0);
-        assert_eq!(base.fields[&field].len(), 1);
-        let byte = *base.fields[&field].first().expect("projected byte target");
+        assert_eq!(base[&field].len(), 1);
+        let byte = *base[&field].first().expect("projected byte target");
         assert_eq!(field_origins(base, field, byte), [origin(8192, 0, 1)]);
         let evidence = &r.types[byte.0].evidence;
         assert_eq!(

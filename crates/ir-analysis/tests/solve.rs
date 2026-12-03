@@ -84,11 +84,11 @@ fn long_chain_propagates_sparse_evidence_and_projections() -> Result<(), String>
     let common = [Tag::Pointer, Tag::Integer, Tag::Unsigned];
     let common_tags = BTreeSet::from(common);
     for middle in &types[first.0 + 1..last.0] {
-        assert_eq!(middle.fields[&read], inherited);
+        assert_eq!(middle[&read], inherited);
         assert_eq!(middle.tags, common_tags);
     }
-    assert_eq!(types[first.0].fields[&read], BTreeSet::from([first_value]));
-    assert_eq!(types[last.0].fields[&read], BTreeSet::from([last_value]));
+    assert_eq!(types[first.0][&read], BTreeSet::from([first_value]));
+    assert_eq!(types[last.0][&read], BTreeSet::from([last_value]));
     assert_eq!(
         types[first.0].tags,
         BTreeSet::from_iter(common.into_iter().chain([Tag::Boolean]))
@@ -148,17 +148,17 @@ fn matching_fields_keep_their_variance_across_a_diamond() -> Result<(), String> 
     }
     for arm in [left, right] {
         assert_eq!(
-            types[arm.0].fields[&read],
+            types[arm.0][&read],
             BTreeSet::from([bottom_read, top_read])
         );
         assert_eq!(
-            types[arm.0].fields[&write],
+            types[arm.0][&write],
             BTreeSet::from([bottom_write, top_write])
         );
         assert!(types[arm.0].tags.contains(&Tag::Pointer));
     }
-    assert_eq!(types[bottom.0].fields[&read], BTreeSet::from([bottom_read]));
-    assert_eq!(types[top.0].fields[&read], BTreeSet::from([top_read]));
+    assert_eq!(types[bottom.0][&read], BTreeSet::from([bottom_read]));
+    assert_eq!(types[top.0][&read], BTreeSet::from([top_read]));
     assert_eq!(solve(&g)?, types);
     Ok(())
 }
@@ -193,8 +193,8 @@ fn stores_flow_to_loads_at_matching_width_and_offset_through_a_shared_subtype() 
     g.produce(loaded, Tag::Float64);
 
     let types = solve(&g)?;
-    assert_eq!(types[alias.0].fields[&read], BTreeSet::from([loaded]));
-    assert_eq!(types[alias.0].fields[&write], BTreeSet::from([stored]));
+    assert_eq!(types[alias.0][&read], BTreeSet::from([loaded]));
+    assert_eq!(types[alias.0][&write], BTreeSet::from([stored]));
     assert_eq!(
         types[stored.0].tags,
         BTreeSet::from([Tag::Signed, Tag::Integer])
@@ -218,14 +218,14 @@ fn read_only_pointers_do_not_gain_store_capabilities_from_loads() {
     g.field(write_only, write, write_value);
 
     let types = solve(&g).expect("solve observed access permissions");
-    assert_eq!(types[read_only.0].fields.len(), 1);
+    assert_eq!(types[read_only.0].fields().count(), 1);
     assert_eq!(
-        types[read_only.0].fields[&read],
+        types[read_only.0][&read],
         BTreeSet::from([read_value])
     );
-    assert_eq!(types[write_only.0].fields.len(), 1);
+    assert_eq!(types[write_only.0].fields().count(), 1);
     assert_eq!(
-        types[write_only.0].fields[&write],
+        types[write_only.0][&write],
         BTreeSet::from([write_value])
     );
 }
@@ -247,10 +247,10 @@ fn recursive_pointer_sketches_reuse_the_existing_nodes() -> Result<(), String> {
 
     let types = solve(&g)?;
     assert_eq!(types.len(), g.count);
-    assert_eq!(types[root.0].fields[&link], BTreeSet::from([next]));
-    assert_eq!(types[next.0].fields[&link], BTreeSet::from([next]));
-    assert_eq!(types[view.0].fields[&link], BTreeSet::from([tail]));
-    assert_eq!(types[view.0].fields[&data], BTreeSet::from([payload]));
+    assert_eq!(types[root.0][&link], BTreeSet::from([next]));
+    assert_eq!(types[next.0][&link], BTreeSet::from([next]));
+    assert_eq!(types[view.0][&link], BTreeSet::from([tail]));
+    assert_eq!(types[view.0][&data], BTreeSet::from([payload]));
     // The second projection requires the first projection's newly derived next <: tail.
     assert!(types[reached.0].tags.contains(&Tag::Integer));
     assert!(types[next.0].tags.contains(&Tag::Boolean));
@@ -291,8 +291,8 @@ fn unrelated_values_with_a_shared_supertype_do_not_unify() -> Result<(), String>
         types[joined.0].tags,
         BTreeSet::from([Tag::Integer, Tag::Boolean])
     );
-    assert_eq!(types[joined.0].fields[&read], BTreeSet::from([rvalue]));
-    assert_eq!(types[joined.0].fields[&write], BTreeSet::from([lvalue]));
+    assert_eq!(types[joined.0][&read], BTreeSet::from([rvalue]));
+    assert_eq!(types[joined.0][&write], BTreeSet::from([lvalue]));
     Ok(())
 }
 
@@ -315,7 +315,7 @@ fn sibling_projections_of_the_same_access_do_not_gain_variance() -> Result<(), S
     for (field, left_value, right_value) in projections {
         for bridge in [bottom, top] {
             assert_eq!(
-                types[bridge.0].fields[&field],
+                types[bridge.0][&field],
                 BTreeSet::from([left_value, right_value])
             );
         }
@@ -339,7 +339,7 @@ fn projections_at_the_same_base_participate_in_variance() -> Result<(), String> 
 
     let types = solve(&g)?;
     assert_eq!(
-        types[base.0].fields[&read],
+        types[base.0][&read],
         BTreeSet::from([loaded, other_load])
     );
     assert_eq!(types[stored.0].tags, BTreeSet::from([Tag::Signed]));
@@ -382,14 +382,12 @@ fn affine_fields_follow_inherited_variance_evidence() -> Result<(), String> {
     let types = solve(&g)?;
     for (node, offset) in [(view, 0), (reloaded, 8), (interior, 8), (base, 12)] {
         assert_eq!(
-            types[node.0].fields[&load(offset, Width::B16)],
+            types[node.0][&load(offset, Width::B16)],
             BTreeSet::from([payload])
         );
     }
     assert!(
-        !types[other_base.0]
-            .fields
-            .contains_key(&load(16, Width::B16))
+        types[other_base.0].field(&load(16, Width::B16)).is_none()
     );
     assert!(types[other_value.0].tags.is_empty());
     Ok(())
@@ -408,7 +406,7 @@ fn affine_demands_do_not_turn_sibling_loads_into_observations() -> Result<(), St
     g.produce(r, Tag::Unsigned);
     let types = solve(&g)?;
     assert_eq!(
-        types[base.0].fields[&load(8, Width::B32)],
+        types[base.0][&load(8, Width::B32)],
         BTreeSet::from([l, r])
     );
     assert_eq!(types[l.0].tags, BTreeSet::from([Tag::Signed]));
@@ -433,9 +431,7 @@ fn exact_affine_closure_keeps_first_loop_displacements_only() -> Result<(), Stri
     let types = solve(&g)?;
     assert_eq!(
         types[base.0]
-            .fields
-            .keys()
-            .map(|field| field.offset)
+            .fields().map(|(field, _)| field.offset)
             .collect::<Vec<_>>(),
         [0, 4, 8, 48]
     );
@@ -452,15 +448,15 @@ fn shared_induction_step_keeps_both_first_pass_offsets() -> Result<(), String> {
     g.flow(b, h);
     g.field(h, load(0, Width::B8), field);
     let types = solve(&g)?;
-    let fields = &types[h.0].fields;
+    let sketch = &types[h.0];
     for off in [0, 4, 12] {
         assert!(
-            fields.contains_key(&load(off, Width::B8)),
-            "missing first-pass offset {off}: {fields:?}"
+            sketch.field(&load(off, Width::B8)).is_some(),
+            "missing first-pass offset {off}: {sketch:?}"
         );
     }
     assert!(
-        !fields.contains_key(&load(24, Width::B8)),
+        sketch.field(&load(24, Width::B8)).is_none(),
         "must not unroll an induction cycle twice"
     );
     Ok(())
@@ -498,8 +494,8 @@ fn copy_diamonds_in_an_induction_loop_preserve_one_shift() -> Result<(), String>
                     .map(move |d| base + d)
             })
             .map(|off| (load(off, Width::B8), BTreeSet::from([payload])))
-            .collect();
-        assert_eq!(types[header.0].fields, expected);
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert!(types[header.0].fields().eq(&expected));
     }
     Ok(())
 }
@@ -520,7 +516,7 @@ fn a_cached_join_does_not_hide_an_offset_after_its_blocker_leaves() -> Result<()
     // can then go through left+4 without closing a cycle before the +8 step.
     let types = solve(&g)?;
     assert_eq!(
-        types[header.0].fields[&load(12, Width::B8)],
+        types[header.0][&load(12, Width::B8)],
         BTreeSet::from([payload])
     );
     Ok(())
@@ -538,8 +534,8 @@ fn affine_offsets_are_modular_and_zero_is_value_flow() -> Result<(), String> {
 
     let types = solve(&g)?;
     let wrapped = load(i64::from(i32::MIN) + 7, Width::B16);
-    assert_eq!(types[base.0].fields[&wrapped], BTreeSet::from([payload]));
-    assert_eq!(types[copy.0].fields[&wrapped], BTreeSet::from([payload]));
+    assert_eq!(types[base.0][&wrapped], BTreeSet::from([payload]));
+    assert_eq!(types[copy.0][&wrapped], BTreeSet::from([payload]));
     assert!(!types[shifted.0].tags.contains(&Tag::Signed));
     assert!(types[copy.0].tags.contains(&Tag::Signed));
     assert!(types[restored.0].tags.contains(&Tag::Signed));

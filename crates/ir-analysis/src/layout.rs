@@ -8,12 +8,16 @@ use ir_core::{
     provenance::{Address, Site},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
     ops::Range,
+    sync::Arc,
 };
 
 mod interior;
+mod structure;
+
+use structure::{FixedRows, Label, bisimulation};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ShapeId(pub usize);
@@ -268,7 +272,7 @@ impl<'a> Layout<'a> {
                 ))
             }
         };
-        let mut edges = vec![Vec::new(); count];
+        let mut indexed = vec![Vec::new(); count];
         let mut payload_widths = vec![FieldWidth::default(); count];
 
         let mut regions = BTreeMap::<RegionKey, Vec<RegionAccess>>::new();
@@ -293,7 +297,7 @@ impl<'a> Layout<'a> {
                     symbolic_bound: access.symbolic_bound,
                     arithmetic: access.arithmetic,
                 });
-            edges[access.base.0]
+            indexed[access.base.0]
                 .push((Label::Indexed(access.stride, access.field), access.payload));
             payload_widths[access.payload.0].observe(access.field.width);
         }
@@ -313,7 +317,7 @@ impl<'a> Layout<'a> {
                 }
                 // Indexed observations independently ground a pointer, unlike a field inherited
                 // through a sketch merge (which may belong to a different reaching value).
-                if !edges[i].is_empty() {
+                if !indexed[i].is_empty() {
                     strong.insert(Tag::Pointer);
                 }
                 Scalar {
@@ -331,18 +335,30 @@ impl<'a> Layout<'a> {
             })
             .collect();
 
-        for (i, ty) in analysis.types.iter().enumerate() {
-            if !scalars[i].strong.contains(Tag::Pointer) {
+        // Width inference keeps raw payload identities, but a common sketch
+        // needs to be traversed only once, regardless of its target overlays.
+        let mut shared_widths = SharedLabels::default();
+        let mut observe_width = |field: Field, payload: Node| {
+            check(payload)?;
+            if scalars[payload.0].width.is_none() {
+                payload_widths[payload.0].observe(field.width);
+            }
+            Ok::<_, String>(())
+        };
+        for (scalar, ty) in scalars.iter().zip(&analysis.types) {
+            if !scalar.strong.contains(Tag::Pointer) {
                 continue;
             }
-            for (&field, payloads) in &ty.fields {
+            shared_widths.include((), ty);
+            for (&field, payloads) in &ty.own_fields().targets {
                 for &payload in payloads {
-                    check(payload)?;
-                    edges[i].push((Label::Field(field), payload));
-                    if scalars[payload.0].width.is_none() {
-                        payload_widths[payload.0].observe(field.width);
-                    }
+                    observe_width(field, payload)?;
                 }
+            }
+        }
+        for ((), _, &field, payloads) in shared_widths.fields() {
+            for &payload in payloads {
+                observe_width(field, payload)?;
             }
         }
         // Field widths can describe a payload sketch, but they do not prove
@@ -354,29 +370,48 @@ impl<'a> Layout<'a> {
         // concrete pointer targets are distinguished by their outgoing edges.
         // An opaque pointer or a widthless scalar leaf has too little structure
         // to show that it matches a different node.
-        let keys = scalars.iter_mut().zip(payload_widths).enumerate().map(
-            |(i, (scalar, payload_width))| {
+        let keys: Vec<_> = scalars
+            .iter_mut()
+            .zip(&analysis.types)
+            .zip(payload_widths)
+            .enumerate()
+            .map(|(i, ((scalar, ty), payload_width))| {
                 scalar.width = scalar.width.or_else(|| payload_width.width());
-                let leaf = edges[i].is_empty();
-                let opaque = leaf && (scalar.strong.contains(Tag::Pointer) || scalar.width.is_none());
+                let pointer = scalar.strong.contains(Tag::Pointer);
+                let leaf = (!pointer || ty.fields().next().is_none()) && indexed[i].is_empty();
+                let opaque = leaf && (pointer || scalar.width.is_none());
                 (scalar.width, leaf, opaque.then_some(Node(i)))
-            },
-        );
-        let colors = bisimulation(&edges, keys);
-        for (i, candidate) in projections.iter_mut().enumerate() {
-            if candidate
-                .is_some_and(|view| !interior::accounted_for(view, i, analysis, &edges, &colors))
-            {
-                *candidate = None;
+            })
+            .collect();
+        let fixed = {
+            let targets = structure::canonical_targets(&keys);
+            for edges in &mut indexed {
+                for (_, target) in edges.iter_mut() {
+                    *target = targets[target.0];
+                }
+                edges.sort_unstable();
+                edges.dedup();
             }
-        }
+            FixedRows::new(
+                scalars
+                    .iter()
+                    .zip(&analysis.types)
+                    .map(|(scalar, ty)| (scalar.strong.contains(Tag::Pointer), ty)),
+                &targets,
+            )
+        };
+        let colors = bisimulation(&fixed, &indexed, keys.into_iter());
+        interior::verify(&mut projections, &fixed, &indexed, &colors);
         let mut ids = BTreeMap::new();
         let mut node_shapes = vec![None; count];
         let mut shape_fields = Vec::new();
+        let mut inherited = ShapeInheritance::default();
         for (i, &color) in colors
             .iter()
             .enumerate()
-            .filter(|&(i, _)| !edges[i].is_empty() && projections[i].is_none())
+            .filter(|&(i, _)| {
+                (!fixed.is_empty(i) || !indexed[i].is_empty()) && projections[i].is_none()
+            })
         {
             let id = *ids.entry(color).or_insert_with(|| {
                 let id = ShapeId(shape_fields.len());
@@ -384,16 +419,7 @@ impl<'a> Layout<'a> {
                 id
             });
             node_shapes[i] = Some(id);
-            let ty = &analysis.types[i];
-            for (&field, payloads) in &ty.fields {
-                for &payload in payloads {
-                    shape_fields[id.0].insert(
-                        field,
-                        payload,
-                        ty.field_origins.get(&(field, payload)),
-                    );
-                }
-            }
+            inherited.record(id, 0, &analysis.types[i], &mut shape_fields);
         }
         // Allocate standalone shapes only for colors still used by at least one
         // independent node. Fold each view's observations into its actual root.
@@ -401,17 +427,7 @@ impl<'a> Layout<'a> {
         for (i, projection) in projections.into_iter().enumerate() {
             let view = projection.map(|view| {
                 let root = node_shapes[view.root.0].expect("interior root has a shape");
-                let ty = &analysis.types[i];
-                for (&field, payloads) in &ty.fields {
-                    let translated = view.translate(field).expect("accounted-for field");
-                    for &payload in payloads {
-                        shape_fields[root.0].insert(
-                            translated,
-                            payload,
-                            ty.field_origins.get(&(field, payload)),
-                        );
-                    }
-                }
+                inherited.record(root, view.offset, &analysis.types[i], &mut shape_fields);
                 InteriorView {
                     root,
                     offset: view.offset,
@@ -419,6 +435,7 @@ impl<'a> Layout<'a> {
             });
             node_views.push(view);
         }
+        inherited.finish(&mut shape_fields);
         let mut shapes: Vec<_> = shape_fields
             .into_iter()
             .enumerate()
@@ -429,9 +446,8 @@ impl<'a> Layout<'a> {
                 regions: Vec::new(),
             })
             .collect();
-        mark_recursive(&mut shapes, edges, &node_shapes, &node_views);
 
-        let regions = regions
+        let regions: Vec<_> = regions
             .into_iter()
             .enumerate()
             .map(|(index, (key, accesses))| {
@@ -450,6 +466,7 @@ impl<'a> Layout<'a> {
                 }
             })
             .collect();
+        mark_recursive(&mut shapes, &regions, &node_shapes, &node_views);
 
         let mut locals = BTreeMap::new();
         for (&function, frame) in &analysis.frames {
@@ -710,7 +727,7 @@ impl<'a> Layout<'a> {
 
 fn mark_recursive(
     shapes: &mut [Shape],
-    edges: Vec<Vec<(Label, Node)>>,
+    regions: &[Region],
     node_shapes: &[Option<ShapeId>],
     node_views: &[Option<InteriorView>],
 ) {
@@ -719,13 +736,30 @@ fn mark_recursive(
     let shape_id =
         |node: Node| node_shapes[node.0].or_else(|| node_views[node.0].map(|view| view.root));
     let mut dependencies = vec![Vec::new(); shapes.len()];
-    for (i, successors) in edges.into_iter().enumerate() {
-        if let Some(source) = shape_id(Node(i)) {
-            dependencies[source.0].extend(
-                successors
-                    .into_iter()
-                    .filter_map(|(_, target)| shape_id(target).map(|id| id.0)),
-            );
+    let mut seen = vec![None; shapes.len()];
+    for shape in shapes.iter() {
+        let mut add_target = |target| {
+            if let Some(id) = shape_id(target)
+                && seen[id.0].replace(shape.id) != Some(shape.id)
+            {
+                dependencies[shape.id.0].push(id.0);
+            }
+        };
+        for group in &shape.fields {
+            let fields = match group {
+                FieldGroup::Field(field) => std::slice::from_ref(field),
+                FieldGroup::Overlap { fields, .. } => fields,
+            };
+            for field in fields {
+                for &target in field.reads.keys().chain(field.writes.keys()) {
+                    add_target(target);
+                }
+            }
+        }
+        for &region in &shape.regions {
+            for access in &regions[region].accesses {
+                add_target(access.payload);
+            }
         }
     }
     for component in callee_first(&dependencies) {
@@ -823,6 +857,95 @@ fn tag_name(tag: Tag) -> &'static str {
     }
 }
 
+/// An inherited label contributes iff at least one group member inherits it,
+/// even if other members of the group own the same label and target set.
+struct SharedLabels<'a, K>(BTreeMap<(K, *const SketchFields), InheritedObservations<'a>>);
+
+type ShapeInheritance<'a> = SharedLabels<'a, (ShapeId, i64)>;
+
+struct InheritedObservations<'a> {
+    sketch: &'a SketchFields,
+    members: usize,
+    overrides: BTreeMap<Field, usize>,
+}
+
+impl<K> Default for SharedLabels<'_, K> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<'a, K: Copy + Ord> SharedLabels<'a, K> {
+    fn include(&mut self, key: K, ty: &'a Inferred) {
+        let Some(sketch) = ty.inherited_fields() else {
+            return;
+        };
+        let shared = self
+            .0
+            .entry((key, Arc::as_ptr(sketch)))
+            .or_insert_with(|| InheritedObservations {
+                sketch,
+                members: 0,
+                overrides: BTreeMap::new(),
+            });
+        shared.members += 1;
+        for &field in ty.own_fields().targets.keys() {
+            if sketch.targets.contains_key(&field) {
+                *shared.overrides.entry(field).or_default() += 1;
+            }
+        }
+    }
+
+    fn fields(
+        self,
+    ) -> impl Iterator<Item = (K, &'a SketchFields, &'a Field, &'a BTreeSet<Node>)> {
+        self.0.into_iter().flat_map(|((key, _), shared)| {
+            shared
+                .sketch
+                .targets
+                .iter()
+                .filter_map(move |(field, payloads)| {
+                    (shared.overrides.get(field) != Some(&shared.members))
+                        .then_some((key, shared.sketch, field, payloads))
+                })
+        })
+    }
+}
+
+impl<'a> ShapeInheritance<'a> {
+    fn record(&mut self, shape: ShapeId, offset: i64, ty: &'a Inferred, fields: &mut [Fields]) {
+        self.include((shape, offset), ty);
+        let own = ty.own_fields();
+        for (&field, payloads) in &own.targets {
+            let translated = displayed_field(field, offset);
+            for &payload in payloads {
+                fields[shape.0].insert(translated, payload, own.origins.get(&(field, payload)));
+            }
+        }
+    }
+
+    fn finish(self, fields: &mut [Fields]) {
+        for ((shape, offset), sketch, &field, payloads) in self.fields() {
+            let translated = displayed_field(field, offset);
+            for &payload in payloads {
+                let origins = sketch.origins.get(&(field, payload));
+                fields[shape.0].insert(translated, payload, origins);
+            }
+        }
+    }
+}
+
+fn displayed_field(field: Field, offset: i64) -> Field {
+    Field {
+        // A nonzero displacement has passed the width and overflow check.
+        offset: field
+            .offset
+            .checked_add(offset)
+            .expect("accounted-for field"),
+        ..field
+    }
+}
+
 #[derive(Default)]
 struct Fields(BTreeMap<(i64, Width), LayoutField>);
 
@@ -877,131 +1000,48 @@ impl Fields {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Label {
-    Field(Field),
-    Indexed(i64, Field),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solve::solve;
+    use ir_core::ast::{BlockId, ContextId};
+
+    #[test]
+    fn shared_observations_only_contribute_where_a_label_is_inherited() -> Result<(), String> {
+        let mut graph = Graph::default();
+        let [source, shadow, heir, payload] = std::array::from_fn(|_| graph.fresh());
+        let field = Field {
+            offset: 0,
+            width: Width::B32,
+            access: AccessKind::Load,
+        };
+        let origin = Witnesses::at(
+            Address {
+                context: ContextId(0),
+                pc: 0x1000,
+            },
+            Site::Inst(BlockId(0), 0),
+            None,
+        );
+        graph.field(source, field, payload);
+        graph.field(shadow, field, payload);
+        graph
+            .field_origins
+            .insert((source, field, payload), origin.clone());
+        graph.flow(source, shadow);
+        graph.flow(source, heir);
+        let types = solve(&graph)?;
+
+        let mut observations = ShapeInheritance::default();
+        let mut fields = [Fields::default(), Fields::default()];
+        observations.record(ShapeId(0), 8, &types[shadow.0], &mut fields);
+        observations.record(ShapeId(1), -4, &types[shadow.0], &mut fields);
+        observations.record(ShapeId(1), -4, &types[heir.0], &mut fields);
+        assert_eq!(observations.0.len(), 2);
+        observations.finish(&mut fields);
+        assert!(fields[0].0[&(8, Width::B32)].reads[&payload].is_empty());
+        assert_eq!(fields[1].0[&(-4, Width::B32)].reads[&payload], origin);
+        Ok(())
+    }
 }
 
-type Signature = Vec<(Label, usize)>;
-
-#[derive(Default)]
-struct Class {
-    members: Vec<Node>,
-    signature: Signature,
-}
-
-// Refine each class by the set of labeled successor classes (multiplicity is irrelevant).
-// A split invalidates only predecessors of members whose colors changed. Retaining the
-// largest member set under the old color bounds recolorings per node logarithmically.
-fn bisimulation<K: Ord>(edges: &[Vec<(Label, Node)>], keys: impl Iterator<Item = K>) -> Vec<usize> {
-    let mut initial = BTreeMap::new();
-    let mut classes = Vec::<Class>::new();
-    let mut colors = Vec::with_capacity(edges.len());
-    let mut positions = Vec::with_capacity(edges.len());
-    for (i, key) in keys.enumerate() {
-        let color = *initial.entry(key).or_insert_with(|| {
-            let color = classes.len();
-            classes.push(Class::default());
-            color
-        });
-        colors.push(color);
-        positions.push(classes[color].members.len());
-        classes[color].members.push(Node(i));
-    }
-    drop(initial);
-    let mut preds = vec![Vec::new(); edges.len()];
-    let mut pending = vec![false; edges.len()];
-    let mut dirty = vec![Vec::new(); classes.len()];
-    let mut queue = VecDeque::new();
-    for (i, outgoing) in edges.iter().enumerate().filter(|(_, out)| !out.is_empty()) {
-        if classes[colors[i]].members.len() == 1 {
-            continue;
-        }
-        for &(_, target) in outgoing {
-            preds[target.0].push(Node(i));
-        }
-        pending[i] = true;
-        if dirty[colors[i]].is_empty() {
-            queue.push_back(colors[i]);
-        }
-        dirty[colors[i]].push(Node(i));
-    }
-
-    while let Some(color) = queue.pop_front() {
-        let mut changes = BTreeMap::<Signature, Vec<Node>>::new();
-        let mut unchanged = classes[color].members.len();
-        for node in dirty[color].drain(..) {
-            pending[node.0] = false;
-            let mut signature: Signature = edges[node.0]
-                .iter()
-                .map(|&(label, target)| (label, colors[target.0]))
-                .collect();
-            signature.sort_unstable();
-            signature.dedup();
-            if signature != classes[color].signature {
-                changes.entry(signature).or_default().push(node);
-                unchanged -= 1;
-            }
-        }
-        if changes.is_empty() {
-            continue;
-        }
-        if unchanged == 0 && changes.len() == 1 {
-            classes[color].signature = changes.into_keys().next().expect("one class signature");
-            continue;
-        }
-        let first = classes.len();
-        let keep = changes
-            .values()
-            .enumerate()
-            .max_by_key(|(_, nodes)| nodes.len())
-            .filter(|(_, nodes)| nodes.len() > unchanged)
-            .map(|(i, _)| i);
-        for nodes in changes.values() {
-            for node in nodes {
-                let at = positions[node.0];
-                let members = &mut classes[color].members;
-                members.swap_remove(at);
-                if let Some(swapped) = members.get(at) {
-                    positions[swapped.0] = at;
-                }
-            }
-        }
-        for (i, (signature, members)) in changes.into_iter().enumerate() {
-            for (at, node) in members.iter().enumerate() {
-                positions[node.0] = at;
-            }
-            let class = Class { signature, members };
-            if keep == Some(i) {
-                let previous = std::mem::replace(&mut classes[color], class);
-                if !previous.members.is_empty() {
-                    classes.push(previous);
-                }
-            } else {
-                classes.push(class);
-            }
-        }
-        dirty.resize_with(classes.len(), Vec::new);
-        for (new_color, class) in classes.iter().enumerate().skip(first) {
-            for node in &class.members {
-                colors[node.0] = new_color;
-            }
-        }
-        for class in &classes[first..] {
-            for node in &class.members {
-                for &pred in &preds[node.0] {
-                    let pred_color = colors[pred.0];
-                    if !pending[pred.0] && classes[pred_color].members.len() > 1 {
-                        pending[pred.0] = true;
-                        if dirty[pred_color].is_empty() {
-                            queue.push_back(pred_color);
-                        }
-                        dirty[pred_color].push(pred);
-                    }
-                }
-            }
-        }
-    }
-    colors
-}

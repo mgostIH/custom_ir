@@ -4,7 +4,7 @@ use crate::{
     frame,
     l3::{StatefulDisposition, state},
     literal,
-    model::{Affine, Graph, Node},
+    model::{Affine, Graph, Inferred, Node, SketchFields},
     project::{BoundSummaries, BoundSummary},
     solve,
 };
@@ -12,7 +12,8 @@ use arch_common::Abi;
 use ir_core::{ast::Function, provenance::Address, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,42 @@ mod summary;
 
 fn rebase(n: Node, offset: usize) -> Node {
     Node(n.0 + offset)
+}
+
+fn rebase_sketches(types: &mut [Inferred], offset: usize) {
+    let shift_targets =
+        |targets: &BTreeSet<Node>| targets.iter().map(|&node| rebase(node, offset)).collect();
+    let shift_origin = |((field, node), origins)| ((field, rebase(node, offset)), origins);
+    let mut translated = HashMap::new();
+    for ty in types {
+        let own = ty.own_fields_mut();
+        for targets in own.targets.values_mut() {
+            *targets = shift_targets(targets);
+        }
+        own.origins = std::mem::take(&mut own.origins).into_iter().map(shift_origin).collect();
+        let inherited = ty.inherited_fields_mut();
+        if let Some(old) = inherited.take() {
+            // All remaining originals are still live, so none can reuse a map
+            // identity already translated and dropped during this pass.
+            let shifted = translated.entry(Arc::as_ptr(&old)).or_insert_with(|| {
+                let targets = old
+                    .targets
+                    .iter()
+                    .map(|(&field, targets)| (field, shift_targets(targets)))
+                    .collect();
+                let origins = match Arc::try_unwrap(old) {
+                    Ok(fields) => fields.origins.into_iter().map(shift_origin).collect(),
+                    Err(shared) => shared
+                        .origins
+                        .iter()
+                        .map(|(&key, origins)| shift_origin((key, origins.clone())))
+                        .collect(),
+                };
+                Arc::new(SketchFields { targets, origins })
+            });
+            *inherited = Some(Arc::clone(shifted));
+        }
+    }
 }
 
 fn remap_signature(s: &Signature, map: impl Fn(Node) -> Node) -> Signature {
@@ -492,18 +529,7 @@ fn analyze_impl(
             solve::solve(&region)?
         };
         if base != 0 {
-            for ty in &mut types {
-                ty.field_origins = std::mem::take(&mut ty.field_origins)
-                    .into_iter()
-                    .map(|((f, n), w)| ((f, rebase(n, base)), w))
-                    .collect();
-                for witnesses in ty.fields.values_mut() {
-                    *witnesses = std::mem::take(witnesses)
-                        .into_iter()
-                        .map(|n| rebase(n, base))
-                        .collect();
-                }
-            }
+            rebase_sketches(&mut types, base);
         }
         if base == 0 {
             result.constraints = region;

@@ -85,11 +85,11 @@ fn a_pointer_spill_and_signed_reuse_of_the_same_slot_have_disjoint_types() -> Re
     let pointer_type = &analysis.types[pointer_node.0];
     assert!(pointer_type.tags.contains(&Tag::Pointer));
     assert!(!pointer_type.tags.contains(&Tag::Signed));
-    assert!(pointer_type.fields.contains_key(&field));
+    assert!(pointer_type.field(&field).is_some());
     let integer_type = &analysis.types[integer_node.0];
     assert!(integer_type.tags.contains(&Tag::Signed));
     assert!(!integer_type.tags.contains(&Tag::Pointer));
-    assert!(!integer_type.fields.contains_key(&field));
+    assert!(integer_type.field(&field).is_none());
     assert!(!has_field(&analysis, -16, Width::B32, AccessKind::Load));
     assert!(!has_field(&analysis, -16, Width::B32, AccessKind::Store));
     Ok(())

@@ -272,8 +272,8 @@ fn fixture_analysis_recovers_calls_fields_and_private_webs() -> Result<(), Strin
                 access: AccessKind::Load,
             };
             assert!(
-                ty.fields[&field].iter().any(|&node| {
-                    ty.field_origins[&(field, node)]
+                ty[&field].iter().any(|&node| {
+                    ty.field_origins(field, node).expect("witnessed field")
                         .iter()
                         .any(|origin| origin.function == HELPER && origin.address == Some(address))
                 }),
@@ -282,11 +282,11 @@ fn fixture_analysis_recovers_calls_fields_and_private_webs() -> Result<(), Strin
         }
     }
     let object = &a.types[a.signatures[&ENTRY].inputs[&A0].0];
-    assert!(object.fields.contains_key(&Field {
+    assert!(object.field(&Field {
         offset: 8,
         width: Width::B32,
         access: AccessKind::Store
-    }));
+    }).is_some());
 
     let frame = &a.frames[&ENTRY];
     assert_eq!(frame.slots.len(), 3);
@@ -366,7 +366,9 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
         );
     }
     for (node, ty) in a.types.iter().enumerate() {
-        for (&(field, _), witnesses) in &ty.field_origins {
+        for (field, witnesses) in ty.fields().flat_map(|(&field, targets)| {
+            targets.iter().filter_map(move |&target| Some((field, ty.field_origins(field, target)?)))
+        }) {
             assert!(
                 field.offset == 0
                     || !witnesses

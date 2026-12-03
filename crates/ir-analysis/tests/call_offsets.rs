@@ -17,7 +17,7 @@ fn input(r: &Analysis, pc: u64, register: u16) -> &Inferred {
 }
 
 fn offsets(ty: &Inferred) -> Vec<i64> {
-    ty.fields.keys().map(|field| field.offset).collect()
+    ty.fields().map(|(field, _)| field.offset).collect()
 }
 
 fn forward(target: u32, delta: i32) -> Result<Function, String> {
@@ -66,7 +66,7 @@ fn rebases_a_field_without_equating_the_argument_and_its_base() -> Result<(), St
     assert!(base.tags.contains(&Tag::Pointer));
     assert_eq!(offsets(base), [12]);
     assert_eq!(offsets(argument), [8]);
-    assert_eq!(base.fields[&shifted], argument.fields[&original]);
+    assert_eq!(base[&shifted], argument[&original]);
     assert_eq!(offsets(input(&result, 8192, 0)), [8]);
     Ok(())
 }
@@ -105,7 +105,7 @@ fn composes_nested_call_offsets_without_mixing_caller_instances() -> Result<(), 
             width: Width::B8,
             access: AccessKind::Store,
         };
-        assert_eq!(ty.fields.keys().copied().collect::<Vec<_>>(), [expected]);
+        assert_eq!(ty.fields().map(|(&field, _)| field).collect::<Vec<_>>(), [expected]);
     }
     Ok(())
 }
@@ -166,11 +166,11 @@ fn returned_affine_addresses_remain_polymorphic_at_independent_calls() -> Result
         ),
     ] {
         assert_eq!(
-            a.types[node.0].fields.keys().copied().collect::<Vec<_>>(),
+            a.types[node.0].fields().map(|(&field, _)| field).collect::<Vec<_>>(),
             [field]
         );
     }
-    assert!(input(&a, 8192, 0).fields.is_empty());
+    assert!(input(&a, 8192, 0).fields().next().is_none());
     Ok(())
 }
 
@@ -208,7 +208,7 @@ fn does_not_translate_across_a_shared_supertype() -> Result<(), String> {
     let result = analyze(&fs, &AAPCS)?;
     assert_eq!(offsets(input(&result, 4096, 0)), [12]);
     let unrelated = input(&result, 4096, 1);
-    assert!(unrelated.fields.is_empty());
+    assert!(unrelated.fields().next().is_none());
     assert!(!unrelated.tags.contains(&Tag::Pointer));
     Ok(())
 }
@@ -311,17 +311,17 @@ fn projects_latch_and_header_fields_independently_of_block_order() -> Result<(),
                 &AAPCS,
             )?;
             let header = a.values[&(at(4096), ir_core::ast::ValueId(3))];
-            assert!(a.types[header.0].fields.contains_key(&Field {
+            assert!(a.types[header.0].field(&Field {
                 offset: 8 + delta,
                 width: Width::B16,
                 access: AccessKind::Load
-            }));
+            }).is_some());
             if delta != 0 {
-                assert!(!a.types[header.0].fields.contains_key(&Field {
+                assert!(a.types[header.0].field(&Field {
                     offset: 8 + 2 * delta,
                     width: Width::B16,
                     access: AccessKind::Load
-                }));
+                }).is_none());
             }
         }
     }

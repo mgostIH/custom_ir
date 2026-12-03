@@ -78,7 +78,7 @@ fn sector_witnesses(a: &Analysis, validator: Address, f: &Function, call: BlockI
             if matches!(inst.op, Op::ReadReg(RegId(7), Width::B32)) {
                 // r7 is slice context, not an AAPCS argument. Start at its SSA reads.
                 let r7 = a.values[&(validator, inst.results[0].id)];
-                if let Some(payloads) = a.types[r7.0].fields.get(&CELL_LOAD) {
+                if let Some(payloads) = a.types[r7.0].field(&CELL_LOAD) {
                     cells.extend(payloads.iter().copied());
                 }
             } else if let Op::ReadMem(access) = inst.op {
@@ -103,7 +103,7 @@ fn sector_witnesses(a: &Analysis, validator: Address, f: &Function, call: BlockI
         else {
             continue;
         };
-        for (&field, payloads) in &a.types[cell.0].fields {
+        for (&field, payloads) in a.types[cell.0].fields() {
             if field.access != AccessKind::Load {
                 continue;
             }

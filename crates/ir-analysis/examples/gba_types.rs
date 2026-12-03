@@ -153,7 +153,7 @@ fn show(entry: Address, label: &str, result: &Analysis) {
 }
 
 fn show_fields(result: &Analysis, node: Node) {
-    for (field, targets) in &result.types[node.0].fields {
+    for (field, targets) in result.types[node.0].fields() {
         let mut tags = std::collections::BTreeSet::new();
         for t in targets {
             tags.extend(result.types[t.0].tags.iter().copied());

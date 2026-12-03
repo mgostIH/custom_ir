@@ -49,10 +49,10 @@ fn field_displacements_wrap_at_address_width() -> Result<(), String> {
     )?;
     let r = analyze(&BTreeMap::from([(ROOT, f)]), &AAPCS)?;
     let p = r.signatures[&ROOT].params[0];
-    assert!(r.types[p.0].fields.contains_key(&Field {
+    assert!(r.types[p.0].field(&Field {
         access: AccessKind::Load,
         width: Width::B8,
         offset: -2
-    }));
+    }).is_some());
     Ok(())
 }

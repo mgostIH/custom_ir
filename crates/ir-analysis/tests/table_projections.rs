@@ -56,23 +56,23 @@ fn native_table_store_does_not_project_onto_the_scaled_index() -> Result<(), Str
     );
     assert!(a.types[table.base.0].tags.contains(&Tag::Pointer));
     let address_ty = &a.types[a.values[&(entry, addr)].0];
-    assert!(address_ty.fields.contains_key(&Field {
+    assert!(address_ty.field(&Field {
         offset: 0,
         ..table.field
-    }));
+    }).is_some());
     let through_alias = Field {
         access: AccessKind::Load,
         offset: 4,
         width: Width::B16,
     };
-    assert!(address_ty.fields[&through_alias].contains(&a.values[&(entry, shared)]));
+    assert!(address_ty[&through_alias].contains(&a.values[&(entry, shared)]));
     let ty = &a.types[a.values[&(entry, scaled)].0];
     assert_eq!(
         pointer_origins(ty).collect::<Vec<_>>(),
         [Site::Inst(BlockId(0), 4)]
     );
     assert_eq!(
-        ty.fields.keys().copied().collect::<Vec<_>>(),
+        ty.fields().map(|(&field, _)| field).collect::<Vec<_>>(),
         [Field {
             access: AccessKind::Load,
             offset: 0,
@@ -125,20 +125,19 @@ fn o32_table_load_preserves_an_unrelated_negative_field_of_the_scaled_index() ->
     );
     let word_ty = &a.types[a.values[&(entry, word_address)].0];
     assert!(word_ty.tags.contains(&Tag::Pointer));
-    assert!(word_ty.fields[&table.field].contains(&table.payload));
+    assert!(word_ty[&table.field].contains(&table.payload));
     let ty = &a.types[a.values[&(entry, scaled)].0];
     assert_eq!(
         pointer_origins(ty).collect::<Vec<_>>(),
         [Site::Inst(BlockId(1), 7)]
     );
-    let fields = &ty.fields;
     let field = Field {
         access: AccessKind::Load,
         offset: -4,
         width: Width::B8,
     };
-    assert_eq!(fields.keys().copied().collect::<Vec<_>>(), [field]);
-    assert!(fields[&field].contains(&a.values[&(entry, other)]));
+    assert_eq!(ty.fields().map(|(&f, _)| f).collect::<Vec<_>>(), [field]);
+    assert!(ty[&field].contains(&a.values[&(entry, other)]));
     Ok(())
 }
 
@@ -168,7 +167,7 @@ fn constant_base_pointer_recurrence_keeps_its_local_field() -> Result<(), String
         (walk.constant_base, walk.index_kind, walk.index),
         (Some(4096), IndexKind::Iteration, pointer)
     );
-    let fields = &a.types[a.values[&(entry, pointer)].0].fields;
-    assert!(fields[&walk.field].contains(&a.values[&(entry, value)]));
+    let pointer_ty = &a.types[a.values[&(entry, pointer)].0];
+    assert!(pointer_ty[&walk.field].contains(&a.values[&(entry, value)]));
     Ok(())
 }

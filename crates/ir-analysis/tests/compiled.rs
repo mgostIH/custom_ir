@@ -30,8 +30,7 @@ fn loaded_field_types<'a>(
         width,
         access: AccessKind::Load,
     };
-    base.fields
-        .get(&field)
+    base.field(&field)
         .into_iter()
         .flatten()
         .map(|node| &types[node.0])
@@ -166,18 +165,14 @@ fn assert_recovered_list_and_spill(
         "p->next is a {pointer_width} pointer at offset 0 with a signed byte at offset {delta}: {p:?}"
     );
     assert!(
-        p.fields
-            .keys()
-            .filter(|f| f.width == Width::B8)
-            .all(|f| f.access == AccessKind::Load && [delta, weight].contains(&f.offset)),
+        p.fields().filter(|(f, _)| f.width == Width::B8)
+            .all(|(f, _)| f.access == AccessKind::Load && [delta, weight].contains(&f.offset)),
         "p->next is only loaded as a pointer; no phantom byte field: {p:?}"
     );
     assert!(
         loaded_field_types(types, p, 0, pointer_width).all(|next| {
-            next.fields
-                .keys()
-                .filter(|f| f.width == Width::B8)
-                .all(|f| f.access == AccessKind::Load && f.offset == delta)
+            next.fields().filter(|(f, _)| f.width == Width::B8)
+                .all(|(f, _)| f.access == AccessKind::Load && f.offset == delta)
         }),
         "p->next has only its real byte load"
     );
@@ -446,7 +441,7 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
     assert_eq!(original_literal.address, literal);
     let before_pointer = before.values[&(entry, before_sites[1].1.results[0].id)];
     assert!(
-        before.types[original_literal.payload.0].fields[&Field {
+        before.types[original_literal.payload.0][&Field {
             offset: 0,
             width: Width::B32,
             access: AccessKind::Load,
@@ -475,7 +470,7 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
     assert_eq!(access.payload, after.values[&(entry, load.results[0].id)]);
     let address_ty = &after.types[access.address_node.0];
     assert!(address_ty.tags.contains(&Tag::Pointer));
-    assert!(address_ty.fields[&access.field].contains(&access.payload));
+    assert!(address_ty[&access.field].contains(&access.payload));
     for payload_ty in [
         &before.types[before_pointer.0],
         &after.types[access.payload.0],
@@ -487,11 +482,11 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
             (2, AccessKind::Store),
         ] {
             assert!(
-                payload_ty.fields.contains_key(&Field {
+                payload_ty.field(&Field {
                     offset,
                     width: Width::B16,
                     access: kind,
-                }),
+                }).is_some(),
                 "{payload_ty:?}"
             );
         }

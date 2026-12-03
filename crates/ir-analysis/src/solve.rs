@@ -970,17 +970,18 @@ mod tests {
             },
         )?;
         for base in bases {
-            assert_eq!(solved.types[base.0].fields[&load(8)], BTreeSet::from([target]));
+            assert_eq!(solved.types[base.0][&load(8)], BTreeSet::from([target]));
         }
         Ok(())
     }
 
     #[test]
-    fn shape_budget_counts_missing_recipients_and_retained_witnesses() -> Result<(), String> {
+    fn shape_budget_counts_distinct_shared_targets_and_retained_witnesses() -> Result<(), String> {
         let mut g = Graph::default();
-        let [a, b, target] = std::array::from_fn(|_| g.fresh());
+        let [a, b, unwitnessed, target] = std::array::from_fn(|_| g.fresh());
         let missing: [Node; 16] = std::array::from_fn(|_| g.fresh());
         g.flow(a, b);
+        g.flow(unwitnessed, b);
         for base in missing {
             g.flow(base, b);
         }
@@ -994,9 +995,10 @@ mod tests {
             g.field(base, field, target);
             g.field_origins.entry((base, field, target)).or_default().insert(origin);
         }
-        // Each own field has a target, a provenance entry, and its own origin.
-        // Recipients of the joined field retain both origins.
-        let slots = 2 * 3 + missing.len() * 4;
+        g.field(unwitnessed, field, target);
+        // Two witnessed own targets, one unwitnessed own target, and one shared
+        // target with both origins, regardless of how many nodes inherit it.
+        let slots = 2 * 3 + 1 + 4;
         check_budget(
             &g,
             FieldLimits {
@@ -1013,16 +1015,66 @@ mod tests {
             },
         )?;
         let origins = |base: Node| {
-            solved.types[base.0].field_origins[&(field, target)]
+            solved.types[base.0]
+                .field_origins(field, target)
+                .expect("observed field has provenance")
                 .iter()
                 .copied()
                 .collect::<Vec<_>>()
         };
         assert_eq!(origins(a), [left]);
         assert_eq!(origins(b), [right]);
+        assert!(solved.types[unwitnessed.0].field_origins(field, target).is_none());
         for base in missing {
-            assert_eq!(solved.types[base.0].fields[&field], BTreeSet::from([target]));
+            assert_eq!(solved.types[base.0][&field], BTreeSet::from([target]));
             assert_eq!(origins(base), [left, right]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shape_budget_counts_projection_duplicates_after_capping_origins() -> Result<(), String> {
+        let mut g = Graph::default();
+        let [base, derived, alias, target] = std::array::from_fn(|_| g.fresh());
+        let raw = load(8);
+        let source = load(0);
+        g.field(base, raw, target);
+        g.field(derived, source, target);
+        g.flow(alias, base);
+        g.affine(Affine {
+            base,
+            result: derived,
+            delta: 8,
+            width: Width::B32,
+            kind: AffineKind::Exact,
+        });
+        let origins = |indices: std::ops::Range<usize>| {
+            let mut origins = Witnesses::default();
+            for index in indices {
+                origins.insert(Origin {
+                    function: Address { context: ARM, pc: 0 },
+                    site: Site::Inst(BlockId(0), index),
+                    address: None,
+                });
+            }
+            origins
+        };
+        let smallest = origins(0..Witnesses::LIMIT);
+        g.field_origins.insert((derived, source, target), smallest.clone());
+        g.field_origins.insert((base, raw, target), origins(4..6));
+
+        // The shifted observation and raw observation of `base` converge. They
+        // retain only the smaller four origins, just like their shared copy.
+        let slots = 3 * (2 + Witnesses::LIMIT);
+        let limits = |shape_slots| FieldLimits { shape_slots, ..FIELD_LIMITS };
+        check_budget(
+            &g,
+            limits(slots - 1),
+            "field sketch materialization exceeds analysis shape budget",
+        );
+        let solved = saturate_with_limits(&g, limits(slots))?;
+        for node in [base, alias] {
+            assert_eq!(solved.types[node.0].field_origins(raw, target), Some(&smallest));
         }
         Ok(())
     }

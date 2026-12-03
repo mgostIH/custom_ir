@@ -508,8 +508,8 @@ mod tests {
             graph.produce(stored, Tag::Signed);
             graph.require(loaded, Tag::Pointer);
             let types = solve::solve(&graph)?;
-            assert!(types[a.0].fields.contains_key(&load));
-            assert!(types[b.0].fields.contains_key(&store));
+            assert!(types[a.0].field(&load).is_some());
+            assert!(types[b.0].field(&store).is_some());
             assert_eq!(types[loaded.0].tags.contains(&Tag::Signed), common_subtype);
             assert_eq!(types[stored.0].tags.contains(&Tag::Pointer), common_subtype);
         }

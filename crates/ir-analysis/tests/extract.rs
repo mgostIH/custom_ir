@@ -43,7 +43,7 @@ fn gba_word_rotate_reuses_only_the_matching_unextended_bus_load() -> Result<(), 
             width: Width::B8,
         };
         assert_eq!(raw.tags.contains(&Tag::Pointer), expect, "{raw:?}");
-        assert_eq!(raw.fields.contains_key(&byte), expect, "{raw:?}");
+        assert_eq!(raw.field(&byte).is_some(), expect, "{raw:?}");
     }
     Ok(())
 }
@@ -67,7 +67,7 @@ fn dynamic_data_rotations_do_not_carry_pointer_evidence() -> Result<(), String> 
         let [data, amount] = a.signatures[&address].params.as_slice() else {
             panic!("expected data and amount parameters");
         };
-        assert!(a.types[data.0].fields.is_empty());
+        assert!(a.types[data.0].fields().next().is_none());
         assert!(!a.types[data.0].tags.contains(&Tag::Pointer));
         assert!(a.types[amount.0].tags.contains(&Tag::Integer));
     }
@@ -95,11 +95,11 @@ fn alignment_is_a_local_shape_candidate_without_alias_variance() -> Result<(), S
     let [base, value] = a.signatures[&address].params.as_slice() else {
         panic!("expected base and value parameters");
     };
-    assert!(a.types[base.0].fields.contains_key(&Field {
+    assert!(a.types[base.0].field(&Field {
         access: AccessKind::Load,
         offset: 4,
         width: Width::B8,
-    }));
+    }).is_some());
     assert!(!a.types[value.0].tags.contains(&Tag::Signed));
     Ok(())
 }
@@ -153,7 +153,7 @@ fn constant_access_evidence_is_site_local_even_at_the_same_address() -> Result<(
         for access in [load, store] {
             assert!(address_nodes.insert(access.address_node));
             assert_eq!(
-                a.types[access.address_node.0].fields,
+                a.types[access.address_node.0].fields().map(|(&f, t)| (f, t.clone())).collect::<BTreeMap<_, _>>(),
                 BTreeMap::from([(access.field, BTreeSet::from([access.payload]))]),
             );
         }

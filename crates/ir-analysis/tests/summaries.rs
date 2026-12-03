@@ -16,7 +16,7 @@ fn input(r: &Analysis, pc: u64, register: u16) -> &Inferred {
 }
 
 fn offsets(ty: &Inferred) -> Vec<i64> {
-    ty.fields.keys().map(|f| f.offset).collect()
+    ty.fields().map(|(f, _)| f.offset).collect()
 }
 
 fn returned_use(target: u64, body: &str) -> Result<Function, String> {
@@ -57,17 +57,13 @@ fn a_load_witness_keeps_its_shape_when_passed_via_an_abi_return() -> Result<(), 
     assert_eq!(offsets(arg), [4]);
     assert_eq!(offsets(&r.types[recv.0]), [20]);
     assert!(
-        arg.fields
-            .values()
-            .flatten()
+        arg.fields().flat_map(|(_, targets)| targets)
             .all(|n| offsets(&r.types[n.0]) == [20])
     );
     assert!(
         input(&r, 8192, 0)
-            .fields
-            .values()
-            .flatten()
-            .all(|n| r.types[n.0].fields.is_empty())
+            .fields().flat_map(|(_, targets)| targets)
+            .all(|n| r.types[n.0].fields().next().is_none())
     );
     Ok(())
 }
@@ -113,13 +109,13 @@ fn a_large_repeated_callee_has_one_ssa_body_and_independent_affine_returns() -> 
     assert_eq!(r.frames.len(), 2);
     assert_eq!(r.signatures.len(), 2);
     assert_eq!(offsets(input(&r, 4096, 0)), [12]);
-    assert!(input(&r, 4096, 1).fields.is_empty());
-    assert!(input(&r, 8192, 0).fields.is_empty());
+    assert!(input(&r, 4096, 1).fields().next().is_none());
+    assert!(input(&r, 8192, 0).fields().next().is_none());
     let first = r.calls[&(at(4096), BlockId(0))].signature.outputs[&RegId(0)];
     let second = r.calls[&(at(4096), BlockId(1))].signature.outputs[&RegId(0)];
     assert_eq!(offsets(&r.types[first.0]), [8]);
     assert!(r.types[second.0].tags.contains(&Tag::Integer));
-    assert!(r.types[second.0].fields.is_empty());
+    assert!(r.types[second.0].fields().next().is_none());
     assert!(analyze_bounded(&fs, &AAPCS, r.constraints.count - 1).is_err());
     Ok(())
 }
@@ -177,9 +173,7 @@ fn deep_diamond_keeps_nested_witnesses_without_replaying_call_paths() -> Result<
         let ty = input(&r, pc, 0);
         assert_eq!(offsets(ty), [8]);
         assert!(
-            ty.fields
-                .values()
-                .flatten()
+            ty.fields().flat_map(|(_, targets)| targets)
                 .all(|n| offsets(&r.types[n.0]) == [12])
         );
     }

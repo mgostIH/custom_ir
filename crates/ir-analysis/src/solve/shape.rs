@@ -1,9 +1,9 @@
 use super::{Projected, Subtypes};
-use crate::model::{Field, Graph, Inferred, Node, Tag, Witnesses};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
-};
+use crate::model::{Field, Graph, Inferred, Node, SketchFields, Tag, Witnesses};
+use std::{collections::BTreeMap, sync::Arc};
+
+#[cfg(test)]
+mod oracle;
 
 struct ShapeBudget {
     limit: usize,
@@ -20,18 +20,40 @@ impl ShapeBudget {
         })?;
         Ok(())
     }
-}
 
-fn target_slots(origins: Option<&Witnesses>) -> usize {
-    1 + origins
-        .filter(|set| !set.is_empty())
-        .map_or(0, |set| 1 + set.iter().len())
-}
-
-#[derive(Default)]
-struct InheritedField<'a> {
-    targets: BTreeMap<Node, Option<Cow<'a, Witnesses>>>,
-    own_labels: usize,
+    fn record(
+        &mut self,
+        fields: &mut SketchFields,
+        field: Field,
+        target: Node,
+        origins: Option<&Witnesses>,
+    ) -> Result<(), String> {
+        let target_missing = fields
+            .targets
+            .get(&field)
+            .is_none_or(|targets| !targets.contains(&target));
+        let target_slots = usize::from(target_missing);
+        if let Some(origins) = origins.filter(|set| !set.is_empty()) {
+            match fields.origins.get_mut(&(field, target)) {
+                Some(stored) => {
+                    self.charge(target_slots + stored.added_origins(origins))?;
+                    stored.merge(origins);
+                }
+                None => {
+                    self.charge(target_slots + 1 + origins.iter().len())?;
+                    let mut stored = Witnesses::default();
+                    stored.merge(origins);
+                    fields.origins.insert((field, target), stored);
+                }
+            }
+        } else {
+            self.charge(target_slots)?;
+        }
+        if target_missing {
+            fields.targets.entry(field).or_default().insert(target);
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn record(
@@ -57,22 +79,9 @@ pub(super) fn record(
             )
     };
     for (&(base, field, target), origins) in direct() {
-        // Raw and projected direct observations can coincide. Charge before
-        // inserting, allowing an upper bound of one entry per input observation.
-        budget.charge(target_slots(origins))?;
         let ty = &mut types[base.0];
+        budget.record(ty.own_fields_mut(), field, target, origins)?;
         ty.tags.insert(Tag::Pointer);
-        ty.fields.entry(field).or_default().insert(target);
-        if let Some(origins) = origins.filter(|set| !set.is_empty()) {
-            match ty.field_origins.entry((field, target)) {
-                Entry::Vacant(slot) => {
-                    slot.insert(origins.clone());
-                }
-                Entry::Occupied(mut slot) => {
-                    slot.get_mut().merge(origins);
-                }
-            }
-        }
     }
     if subtypes.is_empty() && projected.inherited.is_empty() && projected.sketches.is_empty() {
         return Ok(());
@@ -85,64 +94,50 @@ pub(super) fn record(
     for &(a, b) in subtypes {
         components.join(a.0, b.0);
     }
-    let mut inherited: BTreeMap<usize, BTreeMap<Field, InheritedField<'_>>> = BTreeMap::new();
-    let shape_only = projected.inherited.iter().chain(&projected.sketches);
-    for (&(base, field, target), origins) in direct().chain(shape_only.map(|(o, w)| (o, Some(w)))) {
-        let witnesses = inherited
-            .entry(components.find(base.0))
-            .or_default()
-            .entry(field)
-            .or_default()
-            .targets
-            .entry(target)
-            .or_default();
-        if let Some(origins) = origins.filter(|set| !set.is_empty()) {
-            match witnesses {
-                Some(existing) if existing.as_ref() != origins => {
-                    existing.to_mut().merge(origins);
+    // Count distinct own labels first. Labels owned by the entire component
+    // have no inherited storage, regardless of the number of source records.
+    let mut own_labels = BTreeMap::new();
+    for (n, ty) in types.iter().enumerate() {
+        let own = &ty.own_fields().targets;
+        if !own.is_empty() {
+            let component = components.find(n);
+            if components.size[component] > 1 {
+                for &field in own.keys() {
+                    *own_labels.entry((component, field)).or_insert(0) += 1;
                 }
-                Some(_) => {}
-                None => *witnesses = Some(Cow::Borrowed(origins)),
-            }
-        }
-    }
-    // Charge for exactly the recipients that lack a label and for the retained
-    // witnesses (not per-node products with the component's observations).
-    for (node, ty) in types.iter().enumerate() {
-        if !ty.fields.is_empty() {
-            let fields = inherited.get_mut(&components.find(node)).ok_or("missing component of observed field")?;
-            for field in ty.fields.keys() {
-                fields.get_mut(field).ok_or("missing observed component field")?.own_labels += 1;
-            }
-        }
-    }
-    for (&component, fields) in &inherited {
-        for field in fields.values() {
-            let missing = components.size[component] - field.own_labels;
-            if missing != 0 {
-                let slots: usize = field
-                    .targets
-                    .values()
-                    .map(|witnesses| target_slots(witnesses.as_deref()))
-                    .sum();
-                budget.charge(missing.saturating_mul(slots))?;
             }
         }
     }
 
-    for (node, ty) in types.iter_mut().enumerate() {
-        if let Some(fields) = inherited.get(&components.find(node)) {
-            for (&field, inherited) in fields {
-                if let Entry::Vacant(slot) = ty.fields.entry(field) {
-                    slot.insert(inherited.targets.keys().copied().collect());
-                    for (&target, origins) in &inherited.targets {
-                        if let Some(origins) = origins {
-                            ty.field_origins
-                                .insert((field, target), origins.as_ref().clone());
-                        }
-                    }
-                }
+    let mut inherited = BTreeMap::<usize, SketchFields>::new();
+    let shape_only = projected.inherited.iter().chain(&projected.sketches);
+    for (&(base, field, target), origins) in direct().chain(shape_only.map(|(o, w)| (o, Some(w)))) {
+        let component = components.find(base.0);
+        let size = components.size[component];
+        let shadowed = if size == 1 {
+            types[base.0].own_fields().targets.contains_key(&field)
+        } else {
+            own_labels.get(&(component, field)).copied().unwrap_or_default() == size
+        };
+        if !shadowed {
+            // Charge distinct retained slots before inserting into the shared map,
+            // not once per observation or once per recipient.
+            if let Some(fields) = inherited.get_mut(&component) {
+                budget.record(fields, field, target, origins)?;
+            } else {
+                let mut fields = SketchFields::default();
+                budget.record(&mut fields, field, target, origins)?;
+                inherited.insert(component, fields);
             }
+        }
+    }
+    if !inherited.is_empty() {
+        let inherited: BTreeMap<_, _> = inherited
+            .into_iter()
+            .map(|(component, fields)| (component, Arc::new(fields)))
+            .collect();
+        for (node, ty) in types.iter_mut().enumerate() {
+            *ty.inherited_fields_mut() = inherited.get(&components.find(node)).cloned();
         }
     }
     Ok(())

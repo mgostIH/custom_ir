@@ -1,10 +1,11 @@
-use super::{Label, Scalar, ScalarKind};
+use super::{Label, Scalar, ScalarKind, structure::FixedRows};
 use crate::{
     Analysis,
     model::{Affine, AffineKind, Field, Node},
     module::components::callee_first,
 };
 use ir_core::ast::Width;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Projection {
@@ -154,33 +155,48 @@ pub(super) fn candidates(
     Ok(candidates)
 }
 
-pub(super) fn accounted_for(
-    view: Projection,
-    node: usize,
-    analysis: &Analysis,
-    edges: &[Vec<(Label, Node)>],
+pub(super) fn verify(
+    candidates: &mut [Option<Projection>],
+    fixed: &FixedRows<'_>,
+    indexed: &[Vec<(Label, Node)>],
     colors: &[usize],
-) -> bool {
-    let fields = &analysis.types[node].fields;
-    // Indexed regions have their own base and observations (including bounds).
-    // They are not represented by the root's fixed byte offsets.
-    if edges[node].is_empty()
-        || edges[node]
-            .iter()
-            .any(|(label, _)| matches!(label, Label::Indexed(..)))
-        || edges[view.root.0].is_empty()
-    {
-        return false;
-    }
-    let root = &analysis.types[view.root.0];
-    fields.iter().all(|(&field, payloads)| {
-        view.translate(field)
-            .and_then(|field| root.fields.get(&field))
-            .is_some_and(|targets| {
-                payloads.iter().all(|payload| {
-                    targets.contains(payload)
-                        || targets.iter().any(|target| colors[target.0] == colors[payload.0])
+) {
+    let mut matched = BTreeMap::new();
+    let mut target_colors = BTreeMap::<_, BTreeSet<usize>>::new();
+    for (node, candidate) in candidates.iter_mut().enumerate() {
+        let Some(view) = *candidate else { continue };
+        // Indexed regions have their own base and observations (including bounds).
+        // They are not represented by the root's fixed byte offsets.
+        if fixed.is_empty(node) || !indexed[node].is_empty() || fixed.is_empty(view.root.0) {
+            *candidate = None;
+            continue;
+        }
+        let source = fixed.row(node);
+        let root = fixed.row(view.root.0);
+        // Equal structural rows can share the check, not the raw root identity
+        // or the actual observations translated into the displayed shape.
+        let accounted_for = *matched
+            .entry((source, root, view.offset, view.width))
+            .or_insert_with(|| {
+                fixed.fields(source).all(|(&field, payloads)| {
+                    let Some(field) = view.translate(field) else {
+                        return false;
+                    };
+                    let Some(targets) = fixed.field(root, &field) else {
+                        return false;
+                    };
+                    payloads.is_subset(targets) || {
+                        let alternatives = target_colors.entry((root, field)).or_insert_with(|| {
+                            targets.iter().map(|target| colors[target.0]).collect()
+                        });
+                        payloads
+                            .iter()
+                            .all(|target| alternatives.contains(&colors[target.0]))
+                    }
                 })
-            })
-    })
+            });
+        if !accounted_for {
+            *candidate = None;
+        }
+    }
 }

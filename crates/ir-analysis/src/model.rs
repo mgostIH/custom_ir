@@ -4,7 +4,11 @@ use ir_core::{
     ast::Width,
     provenance::{Address, Provenance, Site},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Index,
+    sync::Arc,
+};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct Node(pub usize);
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
@@ -103,6 +107,15 @@ impl Witnesses {
             changed |= self.insert(origin);
         }
         changed
+    }
+
+    pub(crate) fn added_origins(&self, other: &Self) -> usize {
+        other
+            .0
+            .iter()
+            .filter(|origin| self.0.binary_search(origin).is_err())
+            .take(Self::LIMIT - self.0.len())
+            .count()
     }
 }
 
@@ -259,9 +272,121 @@ impl Graph {
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SketchFields {
+    pub(crate) targets: BTreeMap<Field, BTreeSet<Node>>,
+    pub(crate) origins: BTreeMap<(Field, Node), Witnesses>,
+}
+
+impl SketchFields {
+    pub(crate) fn insert(&mut self, field: Field, target: Node, origins: Option<&Witnesses>) {
+        self.targets.entry(field).or_default().insert(target);
+        if let Some(origins) = origins.filter(|set| !set.is_empty()) {
+            self.origins.entry((field, target)).or_default().merge(origins);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Inferred {
     pub tags: BTreeSet<Tag>,
-    pub fields: BTreeMap<Field, BTreeSet<Node>>,
     pub evidence: BTreeMap<Claim, Witnesses>,
-    pub field_origins: BTreeMap<(Field, Node), Witnesses>,
+    own: SketchFields,
+    inherited: Option<Arc<SketchFields>>,
 }
+
+impl Inferred {
+    /// Effective field labels and targets, in label order. An own label completely
+    /// replaces the inherited label, including its provenance.
+    pub fn fields(&self) -> impl Iterator<Item = (&Field, &BTreeSet<Node>)> {
+        let mut own = self.own.targets.iter().peekable();
+        let mut inherited = self
+            .inherited
+            .as_ref()
+            .map_or_else(Default::default, |fields| fields.targets.iter())
+            .peekable();
+        std::iter::from_fn(move || match (own.peek(), inherited.peek()) {
+            (Some((a, _)), Some((b, _))) if a == b => {
+                let _ = inherited.next();
+                own.next()
+            }
+            (Some((a, _)), Some((b, _))) if a > b => inherited.next(),
+            (Some(_), _) => own.next(),
+            (None, _) => inherited.next(),
+        })
+    }
+
+    pub fn field(&self, field: &Field) -> Option<&BTreeSet<Node>> {
+        self.own.targets.get(field)
+            .or_else(|| self.inherited.as_ref()?.targets.get(field))
+    }
+
+    pub fn field_origins(&self, field: Field, target: Node) -> Option<&Witnesses> {
+        let fields = if self.own.targets.contains_key(&field) {
+            &self.own
+        } else {
+            self.inherited.as_deref()?
+        };
+        fields.origins.get(&(field, target))
+    }
+
+    /// Identity of a shared effective field map, for comparing live sketches within
+    /// an analysis. Mixed sketches and sketches without inherited fields have no key.
+    pub fn inheritance_key(&self) -> Option<usize> {
+        if self.own.targets.is_empty() {
+            self.inherited.as_ref().map(|fields| Arc::as_ptr(fields) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Add a target and optional origins to an own label when building a sketch.
+    pub fn insert_own_field(&mut self, field: Field, target: Node, origins: Option<&Witnesses>) {
+        self.own.insert(field, target, origins);
+    }
+
+    pub(crate) fn own_fields(&self) -> &SketchFields {
+        &self.own
+    }
+
+    pub(crate) fn own_fields_mut(&mut self) -> &mut SketchFields {
+        &mut self.own
+    }
+
+    pub(crate) fn inherited_fields(&self) -> Option<&Arc<SketchFields>> {
+        self.inherited.as_ref()
+    }
+
+    pub(crate) fn inherited_fields_mut(&mut self) -> &mut Option<Arc<SketchFields>> {
+        &mut self.inherited
+    }
+}
+
+impl Index<&Field> for Inferred {
+    type Output = BTreeSet<Node>;
+
+    fn index(&self, field: &Field) -> &Self::Output {
+        self.field(field).expect("missing inferred field")
+    }
+}
+
+impl PartialEq for Inferred {
+    fn eq(&self, other: &Self) -> bool {
+        if self.tags != other.tags || self.evidence != other.evidence {
+            return false;
+        }
+        if self.inherited_fields().map(Arc::as_ptr) == other.inherited_fields().map(Arc::as_ptr)
+            && self.own == other.own
+        {
+            return true;
+        }
+        let mut others = other.fields();
+        self.fields().all(|(&field, targets)| {
+            others.next() == Some((&field, targets))
+                && targets.iter().all(|&target| {
+                    self.field_origins(field, target) == other.field_origins(field, target)
+                })
+        }) && others.next().is_none()
+    }
+}
+
+impl Eq for Inferred {}

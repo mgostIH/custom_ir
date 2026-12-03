@@ -116,7 +116,7 @@ fn actual_thumb_ldrh_is_not_a_strong_unsigned_consumer() -> Result<(), String> {
             &[load_origin],
         );
         assert_eq!(
-            base.field_origins[&(field, payload)]
+            base.field_origins(field, payload).expect("witnessed field")
                 .iter()
                 .copied()
                 .collect::<Vec<_>>(),
