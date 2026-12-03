@@ -124,7 +124,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     assert_eq!(full, repeated);
     let full = String::from_utf8(full)?;
     for evidence in ["fact-guided L1", "assume-aligned-loads=true", "preserved at normal exits [r4]",
-        "local#0 entry-SP-4:bv32", "Non-literal globals", "0x3000:bv32 W=1", "generic shared bus",
+        "local#0 entry-SP-4:bv32", "0x3000:bv32 W=1", "generic shared bus",
         "backward \"indexed read\"", "bb1.2 @0x800006a/", "SAT %",
         "table origin=0x1000 stride=+4B (zero-index coordinates)", "address:bv32 = 0x1000+0+4*"] {
         assert!(full.contains(evidence), "missing {evidence:?}:\n{full}");
@@ -139,7 +139,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     assert!(!std::str::from_utf8(&all)?.contains("in-slice"));
     let ir = String::from_utf8(ir)?;
     assert!(ir.contains("in-slice bb1.2") && full.contains("in-slice bb1.2"));
-    assert!(!ir.contains("Non-literal globals"));
+    assert!(!ir.contains("Global accesses"));
     assert!(!ir.contains("0x8000099"), "canonical-only source leaked into guided IR");
     assert!(ir.contains("read_reg[sp, bv32]"));
     assert!(ir.contains("immutable [0x2000] => 0x12345678 (successful read)"));

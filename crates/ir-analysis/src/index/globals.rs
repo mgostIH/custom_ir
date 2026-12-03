@@ -1,4 +1,4 @@
-use super::{Access, FunctionSummary, Index, ObjectName};
+use super::{Access, DelegatedAccess, FunctionSummary, Index, ObjectName};
 use crate::solve::Disjoint;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -182,6 +182,7 @@ pub(super) enum Coordinate {
 pub(super) struct Observation<'a> {
     pub(super) function: &'a FunctionSummary,
     pub(super) access: &'a Access,
+    pub(super) via_call: Option<&'a DelegatedAccess>,
     pub(super) coordinate: Coordinate,
     form: Form,
 }
@@ -224,18 +225,24 @@ pub(super) struct Layout<'a> {
 pub(super) struct Counts {
     pub observed_globals: usize,
     pub pointer_cells: usize,
+    pub delegated_pointer_cells: usize,
     pub strided_tables: usize,
 }
 
 pub(super) fn counts(layouts:&[Layout<'_>]) -> Counts {
-    Counts {
-        observed_globals:layouts.iter().filter(|l| l.cell.is_none() && !l.fields.is_empty()).count(),
-        pointer_cells:layouts.iter().filter(|l| l.cell.is_some()).count(),
-        strided_tables:layouts.iter().map(|l|{
-            let mut last=None;
-            l.fields.keys().filter(|f| f.stride!=0 && last.replace((f.stride,f.table))!=Some((f.stride,f.table))).count()
-        }).sum(),
+    let mut counts = Counts { observed_globals: 0, pointer_cells: 0, delegated_pointer_cells: 0, strided_tables: 0 };
+    for layout in layouts {
+        if layout.cell.is_some() {
+            counts.pointer_cells += usize::from(layout.observations().any(|site| site.via_call.is_none()));
+            counts.delegated_pointer_cells += usize::from(layout.observations().any(|site| site.via_call.is_some()));
+        } else {
+            counts.observed_globals += usize::from(!layout.fields.is_empty());
+        }
+        let mut last = None;
+        counts.strided_tables += layout.fields.keys()
+            .filter(|f| f.stride != 0 && last.replace((f.stride, f.table)) != Some((f.stride, f.table))).count();
     }
+    counts
 }
 
 impl<'a> Layout<'a> {
@@ -295,7 +302,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 let field = access.field_offset.map_or(zero, |offset| form.coordinate(access, offset));
                 Coordinate::Table { zero, field, table: field }
             };
-            let site = Observation { function, access, coordinate, form };
+            let site = Observation { function, access, via_call: None, coordinate, form };
             match coordinate {
                 Coordinate::Cell(cell) => cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site),
                 Coordinate::Direct { start } => {
@@ -307,6 +314,13 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 }
                 Coordinate::Table { field, .. } => absolute.push((symbols.unique(field), site)),
             }
+        }
+        for delegated in &function.delegated_accesses {
+            delegated.validate_geometry().map_err(|e| format!("delegated access in {}: {e}", function.entry))?;
+            let access = &delegated.access;
+            let cell = Cell(access.base, access.cell_width.unwrap_or(access.address_bits), access.address_bits);
+            let site = Observation { function, access, via_call: Some(delegated), coordinate: Coordinate::Cell(cell), form: Form::Native };
+            cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site);
         }
     }
 
@@ -405,7 +419,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
         }
         layout.direct_bytes.truncate(kept);
         for sites in layout.fields.values_mut() {
-            sites.sort_unstable_by_key(|site| (site.function.entry, site.access));
+            sites.sort_unstable_by_key(|site| (site.function.entry, site.access, site.via_call));
         }
     }
     layouts.sort_by_key(|layout| (layout.base, layout.cell, layout.extent));

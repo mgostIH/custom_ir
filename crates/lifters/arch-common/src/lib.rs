@@ -78,6 +78,10 @@ pub enum ReturnAddress<'a> {
     Interwork { reg: RegId },
 }
 
+/// Target-specific recognition of a PC-relative literal load. Used only to classify
+/// immutable reads for display; not a promise that the addressed bytes are immutable.
+pub type LiteralPoolAddress = fn(&ir_core::provenance::SourceInst, ir_core::ast::Access) -> Option<u64>;
+
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
@@ -93,6 +97,7 @@ pub struct Abi<'a> {
     pub pointer_width: Width,
     pub pointer_displacement: PointerDisplacement,
     pub return_address: ReturnAddress<'a>,
+    pub literal_pool_address: Option<LiteralPoolAddress>,
     pub args: &'a [RegId],
     pub results: &'a [RegId],
     pub callee_saved: &'a [RegId],

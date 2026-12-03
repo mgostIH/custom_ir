@@ -12,9 +12,9 @@ use ir_core::{
 
 use crate::{
     AccessKind, Analysis, Node, StridedAccess,
-    effects::Effects,
-    globals::{self, Accesses},
-    index::{Access, EffectFlags, FunctionSummary, Pc},
+    effects::{Effects, RegionEffects},
+    globals::{Accesses, Globals},
+    index::{Access, DelegatedAccess, EffectFlags, FunctionSummary, Pc},
     layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId},
     stride::{AddressArithmetic, IndexKind},
 };
@@ -88,7 +88,7 @@ fn record_globals(
     fs: &BTreeMap<Address, Function>,
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
-    effects: &BTreeMap<Address, Effects>,
+    globals: &Globals,
     records: &mut BTreeMap<Address, FunctionSummary>,
 ) {
     // This observes the local L1 sites, not the transitive regions in Effects. A
@@ -97,7 +97,6 @@ fn record_globals(
         access.source = source(sources, owner, site);
         records.get_mut(&owner).expect("witness in analyzed function").accesses.push(access);
     };
-    let globals = globals::aggregate(analysis, fs, effects);
     for cluster in &globals.clusters {
         for (&(address, width), field) in &cluster.direct {
             for (at, write, direct) in sites(field) {
@@ -278,8 +277,7 @@ pub(super) fn summarize(
     fs: &BTreeMap<Address, Function>,
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
-    _abi: &Abi<'_>,
-    effects: &BTreeMap<Address, Effects>,
+    region: &RegionEffects,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
     let layout = Layout::build(analysis)?;
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -287,7 +285,7 @@ pub(super) fn summarize(
     for (&entry, f) in fs {
         let sig = &analysis.signatures[&entry];
         let frame = &analysis.frames[&entry];
-        let local = &effects[&entry];
+        let local = &region.effects[&entry];
         let mut schemas = Schemas { layout: &layout, names: BTreeMap::new(), pending: Vec::new() };
         let input_types = sig.inputs.iter().map(|(r, &node)| (r.0, schemas.ty(node))).collect();
         let output_types = sig.outputs.iter().map(|(r, &port)| {
@@ -313,6 +311,28 @@ pub(super) fn summarize(
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
             shapes: schemas.finish(),
+            delegated_accesses: region.delegated.get(&entry).into_iter().flatten().map(|witness| {
+                let bits = witness.cell.width.bits();
+                DelegatedAccess {
+                    access: Access {
+                        base: witness.cell.address,
+                        offset: witness.offset,
+                        width: witness.leaf.width.bits(),
+                        address_bits: bits,
+                        arithmetic: arithmetic(AddressArithmetic::Native),
+                        write: witness.leaf.write,
+                        cell: true,
+                        cell_width: Some(bits),
+                        source: source(sources, entry, Site::Term(witness.block)),
+                        ..Access::default()
+                    },
+                    block: witness.block.0,
+                    callee: witness.callee.into(),
+                    leaf: witness.leaf.function.into(),
+                    leaf_site: witness.leaf.site,
+                    leaf_source: witness.leaf.source.map(Pc::from),
+                }
+            }).collect(),
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,
@@ -327,7 +347,7 @@ pub(super) fn summarize(
             ..FunctionSummary::default()
         });
     }
-    record_globals(fs, sources, analysis, effects, &mut records);
+    record_globals(fs, sources, analysis, &region.globals, &mut records);
     Ok(records)
 }
 

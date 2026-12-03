@@ -22,11 +22,11 @@ fn inst(index: usize) -> Site {
 }
 
 #[test]
-fn exact_rom_literals_leave_reads_ordered_and_do_not_create_global_objects() -> Result<(), String> {
+fn folded_reads_distinguish_pc_relative_pool_loads_from_external_data() -> Result<(), String> {
     let entry = at(0x1000);
     let f = parse("fn @memory() -> () {
         entry:
-            %romptr: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+            %romptr: bv32 = read_mem[bv32, le, align=4] 4112:bv32
             %big: bv32 = read_mem[bv32, be, align=4] 8196:bv32
             %ram: bv32 = read_mem[bv32, le, align=4] %romptr
             %field: bv16 = read_mem[bv16, le, align=2] %ram
@@ -35,24 +35,27 @@ fn exact_rom_literals_leave_reads_ordered_and_do_not_create_global_objects() -> 
     }")?;
     let fns = BTreeMap::from([(entry, f)]);
     let bytes = [0x00, 0x30, 0x00, 0x00, 0x12, 0x34, 0x56, 0x78];
+    let readonly: [(u64, &[u8]); 2] = [(0x1010, &bytes[..4]), (0x2004, &bytes[4..])];
     let source = |pc| SourceInst { address: at(pc), bytes: [0; 4].into() };
     let provenance = BTreeMap::from([(entry, Provenance::from([
-        (inst(0), [source(0x1004)].into()),
-        (inst(1), [source(0x1008), source(0x100c)].into()),
+        (inst(0), [SourceInst { address: at(0x1004), bytes: 0xe59f_0004_u32.to_le_bytes().into() }].into()),
+        (inst(1), [source(0x1014), source(0x1018)].into()),
     ]))]);
     let a = analyze_with_readonly(
-        &fns, &AAPCS, 100_000, &provenance, FrameContract::default(), &[(0x2000, &bytes)],
+        &fns, &AAPCS, 100_000, &provenance, FrameContract::default(), &readonly,
     )?;
     assert_eq!(a.immutable_literals.len(), 2);
     let literal = &a.immutable_literals[&(entry, inst(0))];
-    assert_eq!(literal.address, 0x2000);
+    assert_eq!(literal.address, 0x1010);
     assert_eq!(literal.access, Access { width: Width::B32, endian: Endian::Little, align: 4 });
     assert_eq!(literal.value.low_u64(), 0x3000);
     assert_eq!(literal.pc, Some(at(0x1004)));
+    assert!(literal.local_pool);
     let literal = &a.immutable_literals[&(entry, inst(1))];
     assert_eq!(literal.access.endian, Endian::Big);
     assert_eq!(literal.value.low_u64(), 0x1234_5678);
     assert_eq!(literal.pc, None, "no arbitrary PC for a composite bundle");
+    assert!(!literal.local_pool);
     assert_eq!(fns[&entry].blocks[0].insts.len(), 5);
     for (index, read) in fns[&entry].blocks[0].insts[..4].iter().enumerate() {
         assert!(matches!(read.op, Op::ReadMem(_)), "read {index} remains ordered");
@@ -74,8 +77,26 @@ fn exact_rom_literals_leave_reads_ordered_and_do_not_create_global_objects() -> 
     let cell = CellKey { address: 0x3000, width: Width::B32 };
     assert_eq!(globals.pointer_cells.keys().copied().collect::<Vec<_>>(), [cell]);
     assert_eq!(globals.pointer_cells[&cell].fields.len(), 1);
-    assert_eq!(globals.clusters.len(), 1);
-    assert_eq!(globals.clusters[0].direct.keys().map(|&(addr, _)| addr).collect::<Vec<_>>(), [0x3000, 0x3000]);
+    let addresses: Vec<_> = globals.clusters.iter().flat_map(|c| c.direct.keys().map(|&(addr, _)| addr)).collect();
+    assert!(!addresses.contains(&0x1010), "PC-relative pool is not a global read");
+    assert!(addresses.contains(&0x2004), "external ROM word remains a data read");
+    assert_eq!(addresses.iter().filter(|&&a| a == 0x3000).count(), 2);
+
+    use ir_analysis::{discover::{Discovery, Limits}, index::Index, whole};
+    let (functions, profile) = whole::build(&BTreeMap::from([(entry, "consumer".into())]), &AAPCS,
+        &readonly, Limits::default(), |_| {
+            let mut d = Discovery::default();
+            d.functions.clone_from(&fns);
+            d.provenance.clone_from(&provenance);
+            Ok(d)
+        })?;
+    assert_eq!(profile.failed_functions, 0);
+    let index = Index { functions, ..Index::default() };
+    for (selector, found) in [("0x1010", false), ("0x2004", true)] {
+        let mut output = Vec::new();
+        index.query("--who-touches", Some(selector), &mut output)?;
+        assert_eq!(String::from_utf8_lossy(&output).contains("observed direct access"), found);
+    }
     Ok(())
 }
 
@@ -158,6 +179,8 @@ fn guarded_and_callee_reads_have_only_exact_originating_sites() -> Result<(), St
         assert!(summary.memory_reads.is_empty());
         assert!(!summary.unknown_memory_read);
     }
-    assert!(globals::aggregate(&a, &functions, &ef).clusters.is_empty());
+    let globals = globals::aggregate(&a, &functions, &ef);
+    let direct = &globals.clusters[0].direct[&(8192, Width::B32)];
+    assert_eq!(direct.reads.keys().copied().collect::<Vec<_>>(), [site], "only the leaf executes the ROM read");
     Ok(())
 }

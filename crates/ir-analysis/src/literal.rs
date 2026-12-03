@@ -16,6 +16,9 @@ pub struct ImmutableLiteral {
     pub value: Bits,
     /// Present only when this exact IR site has a single source instruction.
     pub pc: Option<Address>,
+    /// True only when the target decoder identifies the unique source instruction
+    /// as a literal-pool load of this exact address and access.
+    pub local_pool: bool,
 }
 
 impl ImmutableLiteral {
@@ -44,6 +47,7 @@ pub(crate) fn collect(
     ranges: &ValueAnalysis,
     image: Option<&ReadOnlyImage<'_>>,
     provenance: Option<&Provenance>,
+    pool_address: Option<arch_common::LiteralPoolAddress>,
 ) -> BTreeMap<Site, ImmutableLiteral> {
     let mut literals = BTreeMap::new();
     let Some(image) = image else { return literals };
@@ -59,11 +63,14 @@ pub(crate) fn collect(
                 .and_then(|address| exact_read(image, address, access))
             else { continue };
             let site = Site::Inst(block, index);
-            let pc = provenance.and_then(|p| match p.get(&site)?.as_ref() {
-                [source] => Some(source.address),
+            let source = provenance.and_then(|p| match p.get(&site)?.as_ref() {
+                [source] => Some(source),
                 _ => None,
             });
-            literals.insert(site, ImmutableLiteral { address, access, value, pc });
+            let local_pool = source.zip(pool_address)
+                .is_some_and(|(source, decode)| decode(source, access) == Some(address));
+            let pc = source.map(|source| source.address);
+            literals.insert(site, ImmutableLiteral { address, access, value, pc, local_pool });
         }
     }
     literals

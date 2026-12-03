@@ -1,7 +1,7 @@
 use super::{CallEdge, FunctionSummary, Index, Pc, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
 use crate::{display::HexRange, project::{Annotations, FieldAnnotation, ObjectKind, Project}};
 use ir_core::ast::Width;
-use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
+use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Direction {
@@ -70,6 +70,8 @@ impl Index {
             overlay: project.map(|p| &p.annotations),
             project,
             hardware,
+            functions: &self.functions,
+            indexed: OnceCell::new(),
         };
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
         let result = match option {
@@ -137,8 +139,8 @@ impl Index {
     }
 
     fn query_calls(&self, names: &Names<'_>, option: &str, value: &str, out: &mut impl Write) -> io::Result<()> {
-        let functions: BTreeMap<_, _> = self.functions.iter().map(|f| (f.entry, f)).collect();
-        let target = self.select_function(names, value, &functions).map_err(io::Error::other)?;
+        let functions = names.indexed_functions();
+        let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
         let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
         let focus = functions.get(&target).copied();
         if option == "--callers" {
@@ -274,6 +276,7 @@ impl Index {
         let mut direct_sites = 0;
         let mut pointer_sites = 0;
         let mut strided_sites = 0;
+        let mut delegated = Counts::default();
         let mut dead = 0;
         let mut dead_open = 0;
         let mut unknown_reads = 0;
@@ -302,6 +305,9 @@ impl Index {
                 direct_sites += usize::from(!access.cell && access.stride == 0);
                 strided_sites += usize::from(access.stride != 0);
             }
+            for access in &function.delegated_accesses {
+                delegated.add(access.access.write);
+            }
         }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
         writeln!(out, "image: {} {} {} view={}", self.header.sha1, self.header.isa, self.header.abi, self.header.view)?;
@@ -315,6 +321,8 @@ impl Index {
         writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; ELF labels: {}",
             census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees)")?;
+        writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {})",
+            delegated.reads, delegated.writes, census.delegated_pointer_cells)?;
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
     }
 }
@@ -352,9 +360,15 @@ struct Names<'a> {
     overlay: Option<&'a Annotations>,
     project: Option<&'a Project>,
     hardware: Option<HardwareNames<'a>>,
+    functions: &'a [FunctionSummary],
+    indexed: OnceCell<BTreeMap<Pc, &'a FunctionSummary>>,
 }
 
 impl<'a> Names<'a> {
+    fn indexed_functions(&self) -> &BTreeMap<Pc, &'a FunctionSummary> {
+        self.indexed.get_or_init(|| self.functions.iter().map(|f| (f.entry, f)).collect())
+    }
+
     fn function(&self, entry: Pc) -> Option<&'a str> {
         self.project.and_then(|p| p.function_name(entry.into()))
             .or_else(|| self.stored.function_entry_name(entry))
@@ -387,9 +401,9 @@ impl<'a> Names<'a> {
     }
 }
 
-struct FnName<'a>(&'a Names<'a>, Option<&'a FunctionSummary>, Pc);
+struct FnName<'a, 'b>(&'a Names<'b>, Option<&'a FunctionSummary>, Pc);
 
-impl fmt::Display for FnName<'_> {
+impl fmt::Display for FnName<'_, '_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(human) = self.0.function(self.2) {
             write!(out, "{human}@{} [human]", self.2)?;
@@ -560,11 +574,27 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         }
         write!(out, "]")?;
     }
-    write!(out, " in {}", FnName(names, Some(function), function.entry))?;
-    if let Some(source) = a.source {
-        writeln!(out, " witness={source}")
+    let caller = FnName(names, Some(function), function.entry);
+    if let Some(delegated) = site.via_call {
+        let functions = names.indexed_functions();
+        let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
+        write!(out, " via_call caller={caller} callee={}", label(delegated.callee))?;
+        write!(out, " (caller block {}; call witness={})", delegated.block, Source(a.source))?;
+        let (block, op) = delegated.leaf_site;
+        writeln!(out, " leaf={} (block {block}, op {op}; leaf witness={})", label(delegated.leaf), Source(delegated.leaf_source))
     } else {
-        writeln!(out, " witness=unavailable")
+        writeln!(out, " in {caller} witness={}", Source(a.source))
+    }
+}
+
+struct Source(Option<Pc>);
+
+impl fmt::Display for Source {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(source) => write!(out, "{source}"),
+            None => out.write_str("unavailable"),
+        }
     }
 }
 
@@ -754,11 +784,14 @@ impl WitnessQuery {
                     // the second pass stops after the requested sample.
                     let classified = || sites.iter().filter_map(|site| self.classify(site, structural).map(|evidence| (site, evidence)));
                     let mut counts = Counts::default();
+                    let mut delegated = Counts::default();
                     for (site, evidence) in classified() {
-                        if evidence.shown(self.options) { counts.add(site.access.write); }
-                        else { hidden.add(site.access.write); }
+                        if !evidence.shown(self.options) { hidden.add(site.access.write); }
+                        else if site.via_call.is_some() { delegated.add(site.access.write); }
+                        else { counts.add(site.access.write); }
                     }
-                    if counts.total() == 0 {
+                    let total = counts.total() + delegated.total();
+                    if total == 0 {
                         continue;
                     }
                     if !titled {
@@ -770,13 +803,13 @@ impl WitnessQuery {
                         titled = true;
                         found = true;
                     }
-                    self.render_field(names, layout, field, &counts, out)?;
+                    self.render_field(names, layout, field, &counts, &delegated, out)?;
                     let limit = self.options.limit();
                     for (site, evidence) in classified().filter(|(_, evidence)| evidence.shown(self.options)).take(limit) {
                         site_line(names, site, evidence.label(), out)?;
                     }
-                    if counts.total() > limit {
-                        writeln!(out, "    {} more witnesses omitted", counts.total() - limit)?;
+                    if total > limit {
+                        writeln!(out, "    {} more witnesses omitted", total - limit)?;
                     }
                 }
             }
@@ -797,7 +830,9 @@ impl WitnessQuery {
         Ok(())
     }
 
-    fn render_field(&self, names: &Names<'_>, layout: &Layout<'_>, field: Field, counts: &Counts, out: &mut impl Write) -> io::Result<()> {
+    fn render_field(
+        &self, names: &Names<'_>, layout: &Layout<'_>, field: Field, counts: &Counts, delegated: &Counts, out: &mut impl Write,
+    ) -> io::Result<()> {
         let offset = self.options.offset.unwrap_or(field.offset);
         write!(out, "  field {} bv{} R{} W{}", Offset(offset), field.width, counts.reads, counts.writes)?;
         if field.stride != 0 {
@@ -810,12 +845,15 @@ impl WitnessQuery {
             let address = (i128::from(layout.base) + field.offset) as u64;
             write_hardware(names, address, field.width, out)?;
         }
+        if delegated.total() > 0 {
+            write!(out, "; via_call R{} W{}", delegated.reads, delegated.writes)?;
+        }
         let kind = layout_kind(layout);
         for (base, hint) in field_hints(names, layout, kind) {
             if field_offset(layout, field, base) == i128::from(hint.offset) {
                 write!(out, " {} [human field", hint.name)?;
-                if counts.reads > 0 && hint.conflicts(field.width, false)
-                    || counts.writes > 0 && hint.conflicts(field.width, true)
+                if (counts.reads > 0 || delegated.reads > 0) && hint.conflicts(field.width, false)
+                    || (counts.writes > 0 || delegated.writes > 0) && hint.conflicts(field.width, true)
                 {
                     write!(out, "; conflict with observed width or direction")?;
                 }
@@ -859,7 +897,7 @@ fn render_layout_notes(names: &Names<'_>, layout: &Layout<'_>, out: &mut impl Wr
 }
 
 fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], count: usize, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "Top globals by observation count")?;
+    writeln!(out, "Top globals by observation count (local first, then via_call)")?;
     if count == 0 {
         return Ok(());
     }
@@ -867,13 +905,24 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
     for (n, layout) in layouts.iter().enumerate() {
         let mut totals = Counts::default();
         let mut functions = BTreeSet::new();
+        let mut delegated = Counts::default();
+        let mut delegated_functions = BTreeSet::new();
         for site in layout.observations() {
-            functions.insert(site.function.entry);
-            totals.add(site.access.write);
+            if site.via_call.is_some() {
+                delegated_functions.insert(site.function.entry);
+                delegated.add(site.access.write);
+            } else {
+                functions.insert(site.function.entry);
+                totals.add(site.access.write);
+            }
         }
-        if totals.total() != 0 {
+        if totals.total() != 0 || delegated.total() != 0 {
             // Layouts are already ordered by coordinate. Keep only the best N.
-            let candidate = (Reverse(totals.total()), Reverse(functions.len()), n, totals.reads, totals.writes);
+            let candidate = (
+                Reverse(totals.total()), Reverse(functions.len()),
+                Reverse(delegated.total()), Reverse(delegated_functions.len()),
+                n, totals.reads, totals.writes, delegated.reads, delegated.writes,
+            );
             if ranked.len() < count {
                 ranked.push(candidate);
             } else if let Some(mut worst) = ranked.peek_mut() && candidate < *worst {
@@ -881,8 +930,12 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
             }
         }
     }
-    for (_, Reverse(functions), n, reads, writes) in ranked.into_sorted_vec() {
-        write!(out, "  R{reads} W{writes} ({functions} functions) ")?;
+    for (_, Reverse(functions), _, Reverse(delegated_functions), n, reads, writes, via_reads, via_writes) in ranked.into_sorted_vec() {
+        write!(out, "  R{reads} W{writes} ({functions} functions)")?;
+        if delegated_functions > 0 {
+            write!(out, "; via_call R{via_reads} W{via_writes} ({delegated_functions} callers)")?;
+        }
+        write!(out, " ")?;
         layout_title(names, symbols, &layouts[n], true, out)?;
     }
     Ok(())

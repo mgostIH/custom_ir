@@ -73,6 +73,7 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     pointer_width: Width::B32,
     pointer_displacement: arch_common::PointerDisplacement::Native,
     return_address: arch_common::ReturnAddress::Interwork { reg: LR },
+    literal_pool_address: Some(literal_pool_address),
     args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
     results: &[RegId(0), RegId(1)],
     callee_saved: &[
@@ -87,6 +88,29 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
         SP,
     ],
 };
+
+/// Identify the actual PC-relative word load, not a nearby ROM address that
+/// happens to look like a literal pool. PC-relative Thumb loads align PC+4.
+fn literal_pool_address(source: &ir_core::provenance::SourceInst, access: Access) -> Option<u64> {
+    if access.width != Width::B32 || access.endian != Endian::Little {
+        return None;
+    }
+    let pc = u32::try_from(source.address.pc).ok()?;
+    let addr = match (source.address.context, &*source.bytes) {
+        (THUMB, &[lo, hi]) if pc & 1 == 0 && hi & 0xf8 == 0x48 =>
+            (pc.wrapping_add(4) & !3).wrapping_add(u32::from(lo) << 2),
+        (ARM, &[a,b,c,d]) if pc & 3 == 0 => {
+            let ins = u32::from_le_bytes([a,b,c,d]);
+            // LDR Rd,[PC, +/-imm12]: immediate, pre-indexed word, no writeback.
+            if ins >> 28 == 15 || ins & 0x0f7f_0000 != 0x051f_0000 { return None; }
+            let base = pc.wrapping_add(8);
+            let offset = ins & 0xfff;
+            if ins & (1 << 23) == 0 { base.wrapping_sub(offset) } else { base.wrapping_add(offset) }
+        }
+        _ => return None,
+    };
+    Some(u64::from(addr))
+}
 
 fn predicate(b: &mut Builder, cond: Cond) -> Option<Val> {
     // Odd-numbered conditions invert the immediately preceding condition.

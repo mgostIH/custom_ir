@@ -322,6 +322,128 @@ fn groups_keep_exact_counts_and_sample_each_field() -> Result<(), String> {
     Ok(())
 }
 
+fn delegation_fixture() -> Index {
+    let mut index = make_index();
+    index.objects.push(object(0x500, 4, "Pointer"));
+    let cell = |base, offset, write, source| Access {
+        cell: true, cell_width: Some(32), ..access(base, offset, 16, write, source)
+    };
+    let mut caller = function(Pc(0, 0x100), "Caller", vec![cell(0x500, 2, false, Some(Pc(0, 0x104)))]);
+    caller.blocks = 2;
+    let mut callee = function(Pc(0, 0x200), "Relay", Vec::new());
+    callee.blocks = 1;
+    let mut leaf = function(Pc(1, 0x300), "Leaf", Vec::new());
+    leaf.blocks = 1;
+    leaf.ops = 4;
+    let read = DelegatedAccess {
+        access: cell(0x500, 2, false, Some(Pc(0, 0x110))),
+        block: 0,
+        callee: callee.entry,
+        leaf: leaf.entry,
+        leaf_site: (0, 0),
+        leaf_source: Some(Pc(1, 0x304)),
+    };
+    caller.delegated_accesses = vec![
+        read.clone(),
+        DelegatedAccess { block: 1, ..read.clone() },
+        DelegatedAccess {
+            access: cell(0x500, 2, true, Some(Pc(0, 0x110))), leaf_site: (0, 1),
+            leaf_source: Some(Pc(1, 0x306)), ..read.clone()
+        },
+        DelegatedAccess {
+            access: cell(0x500, 4, false, None), leaf_site: (0, 2), leaf_source: None, ..read.clone()
+        },
+        DelegatedAccess { access: cell(0x600, 2, true, None), leaf_site: (0, 3), leaf_source: None, ..read },
+    ];
+    index.functions = vec![caller, callee, leaf];
+    index
+}
+
+#[test]
+fn cold_delegated_witnesses_keep_separate_counts_and_provenance() -> Result<(), String> {
+    let original = delegation_fixture();
+    let bytes = wire(&original);
+    let cold = Index::read(Cursor::new(&bytes))?;
+    assert_eq!(cold.functions, original.functions);
+    assert_eq!(wire(&cold), bytes);
+    assert_eq!(cold.functions[0].accesses.len(), 1);
+
+    for option in ["--global-struct", "--who-touches"] {
+        let all = witnesses(&cold, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
+        assert!(all.contains("field +0x2 bv16 R1 W0; via_call R2 W1"), "{all}");
+        assert!(all.contains("field +0x4 bv16 R0 W0; via_call R1 W0"), "{all}");
+        assert!(all.contains("in Caller@0x100/ctx0 witness=0x104/ctx0"), "{all}");
+        assert_eq!(all.matches("via_call caller=Caller@0x100/ctx0 callee=Relay@0x200/ctx0").count(), 4, "{all}");
+        assert!(all.contains("caller block 0; call witness=0x110/ctx0") && all.contains("caller block 1; call witness=0x110/ctx0"), "{all}");
+        assert!(all.contains("leaf=Leaf@0x300/ctx1 (block 0, op 0; leaf witness=0x304/ctx1)"), "{all}");
+        assert!(all.contains("caller block 0; call witness=unavailable") && all.contains("op 2; leaf witness=unavailable"), "{all}");
+        assert!(all.contains("not a touch of the cell's bytes"), "{all}");
+
+        let writes = WitnessOptions { direction: Direction::Writes, offset: Some(2), limit: Some(1), ..Default::default() };
+        let filtered = witnesses(&cold, option, "Pointer", writes)?;
+        assert!(filtered.contains("field +0x2 bv16 R0 W0; via_call R0 W1"), "{filtered}");
+        assert!(filtered.contains("leaf=Leaf@0x300/ctx1 (block 0, op 1; leaf witness=0x306/ctx1)"), "{filtered}");
+        assert!(!filtered.contains("field +0x4") && !filtered.contains("witness=0x104") && !filtered.contains("witness=0x304"), "{filtered}");
+
+        let reads = WitnessOptions { direction: Direction::Reads, offset: Some(2), ..writes };
+        let limited = witnesses(&cold, option, "Pointer", reads)?;
+        assert!(limited.contains("field +0x2 bv16 R1 W0; via_call R2 W0") && limited.contains("2 more witnesses omitted"), "{limited}");
+        assert_eq!(limited.lines().filter(|line| line.contains("witness=")).count(), 1, "{limited}");
+        let counts = witnesses(&cold, option, "Pointer", WitnessOptions { limit: Some(0), ..reads })?;
+        assert!(counts.contains("field +0x2 bv16 R1 W0; via_call R2 W0") && !counts.contains("witness="), "{counts}");
+    }
+
+    let top = query(&cold, "--top-globals", None)?;
+    assert!(top.contains("R1 W0 (1 functions); via_call R3 W1 (1 callers) pointer-cell 0x500"), "{top}");
+    assert!(top.contains("R0 W0 (0 functions); via_call R0 W1 (1 callers) pointer-cell 0x600"), "{top}");
+    let top_one = query(&cold, "--top-globals", Some("1"))?;
+    assert!(top_one.contains("pointer-cell 0x500") && !top_one.contains("pointer-cell 0x600"), "{top_one}");
+    let stats = query(&cold, "--stats", None)?;
+    assert!(stats.contains("observed global layouts: 0; pointer-cell layouts: 1; strided tables: 0"), "{stats}");
+    assert!(stats.contains("observations: direct 0, through pointer cells 1, strided 0"), "{stats}");
+    assert!(stats.contains("delegated observations: via_call R3 W2 (pointer-cell layouts: 2)"), "{stats}");
+    Ok(())
+}
+
+#[test]
+fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String> {
+    let mut legacy = delegation_fixture();
+    legacy.functions[0].delegated_accesses.clear();
+    let bytes = wire(&legacy);
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    assert!(text.contains("\"version\":2") && !text.contains("delegated_accesses"), "{text}");
+    let cold = Index::read(Cursor::new(&bytes))?;
+    assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
+    assert_eq!(wire(&cold), bytes);
+    let output = query(&cold, "--who-touches", Some("Pointer"))?;
+    assert!(output.contains("field +0x2 bv16 R1 W0") && !output.contains("via_call"), "{output}");
+    Ok(())
+}
+
+#[test]
+fn malformed_delegation_is_rejected_on_write_and_read() {
+    let valid = delegation_fixture();
+    let bytes = wire(&valid);
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    for (old, new, error) in [
+        ("\"cell\":true,\"source\":[0,272]", "\"cell\":true,\"stride\":1,\"source\":[0,272]", "expected a native, fixed pointer-cell field"),
+        ("\"block\":0,\"callee\"", "\"block\":2,\"callee\"", "invalid caller block"),
+        ("\"callee\":[0,512]", "\"callee\":[0,513]", "missing or failed immediate callee"),
+        ("\"leaf_site\":[0,0]", "\"leaf_site\":[0,4]", "invalid leaf site"),
+        ("\"leaf_source\":[1,772]", "\"other_pc\":[1,772]", "unknown field"),
+    ] {
+        assert!(text.contains(old), "fixture does not contain {old}");
+        let invalid = text.replacen(old, new, 1);
+        let result = Index::read(Cursor::new(invalid)).expect_err("malformed delegation");
+        assert!(result.contains(error), "{result}");
+    }
+    let mut duplicate = valid;
+    let record = duplicate.functions[0].delegated_accesses[0].clone();
+    duplicate.functions[0].delegated_accesses.push(record);
+    let error = duplicate.write(Vec::new()).expect_err("duplicate delegation");
+    assert!(error.contains("duplicate delegation"), "{error}");
+}
+
 #[test]
 fn driver_applies_witness_options_to_relevant_queries_only() {
     let peel = |args: &[&str]| IndexOptions::peel(args.iter().map(|arg| (*arg).to_owned()));

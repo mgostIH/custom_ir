@@ -1,12 +1,12 @@
-use arch_common::Lifted;
-use arch_gba::{AAPCS, ARM};
+use arch_common::{Lifted, Lifter, Window};
+use arch_gba::{AAPCS, ARM, Gba, THUMB};
 use ir_analysis::{
     discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets, discover, discover_with_observed},
     index::{FunctionSummary, Header, Index, Pc},
     whole,
 };
 use ir_core::{ast::BlockId, provenance::{Address, Site, SourceInst}, text::parse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn at(pc: u64) -> Address {
     Address { context: ARM, pc }
@@ -51,6 +51,15 @@ entry:
     write_reg[0, bv32] %payload
     write_reg[1, bv32] %input
     ret
+}";
+
+const CELL: u64 = 0x0300_5d8c;
+const CELL_CALLER: &str = "fn @cell_caller() -> () {
+    entry:
+        %p: bv32 = read_mem[bv32, le, align=4] 0x03005d8c:bv32
+        write_reg[0, bv32] %p
+        call 0:bv32, 8192:bv32, done
+    done: ret
 }";
 
 fn decode(a: Address, programs: &[(u64, &str)]) -> Result<Option<Lifted>, String> {
@@ -98,6 +107,7 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     assert!(caller.effects.read_input);
     assert!(!caller.effects.unknown_read, "{caller:?}");
     assert!(caller.accesses.is_empty()); // inherited type evidence is not a caller observation
+    assert!(caller.delegated_accesses.is_empty()); // Shape alone does not identify a pointer cell.
     let edge = caller.calls.iter().find(|e| e.kind == "direct").expect("direct call");
     assert_eq!(edge.target, callee.entry);
     assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
@@ -161,7 +171,7 @@ fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Res
                 return Err("lift unavailable on reload".into());
             }
         }
-        root(entry, &[(MAIN, CALLER), (CALLEE, BODY), (OTHER, "fn @independent() -> () { entry: ret }")])
+        root(entry, &[(MAIN, CELL_CALLER), (CALLEE, BODY), (OTHER, "fn @independent() -> () { entry: ret }")])
     })?;
     assert_eq!(callee_loads, 2);
     assert_eq!(profile.canonical_cache.reloads, 3);
@@ -170,6 +180,7 @@ fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Res
     assert!(summary(&index, OTHER).failure.is_none());
     let caller = summary(&index, MAIN);
     assert!(caller.failure.is_none() && !caller.local_unresolved && caller.effects.unknown_call);
+    assert!(caller.delegated_accesses.is_empty());
     assert!(caller.calls.iter().any(|e| e.kind == "direct_external" && e.target == at(CALLEE).into()));
     assert!(caller.diagnostics.iter().any(|d| d.contains("not analyzed")));
     Ok(())
@@ -278,6 +289,183 @@ fn mutual_recursion_uses_one_resident_region() -> Result<(), String> {
     assert!(profile.functions.iter().all(|f| f.scc_members == 2 && f.materialized_nodes == Some(profile.largest_nodes)));
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
     assert!(index.iter().all(|f| f.effects.read_input && !f.effects.unknown_call));
+    Ok(())
+}
+
+#[test]
+fn native_reads_and_writes_are_delegated_without_changing_local_counts() -> Result<(), String> {
+    let caller = "fn @caller() -> () {
+        entry:
+            %p: bv32 = read_mem[bv32, le, align=4] 0x03005d8c:bv32
+            %own: bv8 = read_mem[bv8, le, align=1] %p
+            %extended: bv32 = zext[bv32] %own
+            write_reg[2, bv32] %extended
+            %base: bv32 = add %p, 0x7ffffffc:bv32
+            write_reg[0, bv32] %base
+            call 0:bv32, 8192:bv32, again
+        again:
+            write_reg[0, bv32] %base
+            call 0:bv32, 8192:bv32, done
+        done: ret
+    }";
+    let callee = "fn @callee() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %field: bv32 = add %p, 4:bv32
+            %payload: bv32 = read_mem[bv32, le, align=4] %field
+            write_mem[bv16, le, align=2] %field, 7:bv16
+            write_reg[0, bv32] %payload
+            ret
+    }";
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, callee)]))?;
+    let caller = summary(&functions, MAIN);
+    assert_eq!(caller.accesses.iter().filter(|a| a.cell).count(), 1);
+    assert_eq!(caller.accesses.iter().filter(|a| a.base == CELL).count(), 2);
+    assert!(summary(&functions, CALLEE).accesses.is_empty());
+    assert_eq!(caller.delegated_accesses.len(), 4, "{caller:?}");
+    let witnesses = caller.delegated_accesses.iter().map(|w| {
+        assert_eq!((w.callee, w.leaf), (at(CALLEE).into(), at(CALLEE).into()));
+        assert_eq!((w.access.base, w.access.offset, w.access.address_bits), (CELL, i64::from(i32::MIN), 32));
+        assert!(w.access.cell && w.access.cell_width == Some(32) && w.access.arithmetic == "native");
+        (w.block, w.leaf_site, w.access.write, w.access.width)
+    }).collect::<BTreeSet<_>>();
+    let blocks = witnesses.iter().map(|w| w.0).collect::<BTreeSet<_>>();
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        let fields = witnesses.iter().filter(|w| w.0 == block).collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2);
+        assert_ne!(fields[0].1, fields[1].1);
+        assert!(fields.iter().any(|w| !w.2 && w.3 == 32));
+        assert!(fields.iter().any(|w| w.2 && w.3 == 16));
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_thumb_money_wrapper_forwards_saved_pointer_to_read_and_write_leaves() -> Result<(), String> {
+    const CALLER: u64 = 0x080e_50c0;
+    const GET: u64 = 0x080e_5114;
+    const SET: u64 = 0x080e_5128;
+    const ADD: u64 = 0x080e_5154;
+    // Load the cell, add 146 << 3, then BL AddMoney, with a normal Thumb return.
+    let caller = [
+        0xb500u16, 0x4805, 0x6800, 0x2192, 0x00c9, 0x1840, 0x2101, 0xf000, 0xf841,
+        0xbc01, 0x4700, 0x0000, 0x5d8c, 0x0300,
+    ].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    // GetMoney, SetMoney, IsEnoughMoney, AddMoney and their Thumb literal pools.
+    let money = [
+        0x4903u16, 0x6809, 0x31ac, 0x6800, 0x6809, 0x4048, 0x4770, 0x0000, 0x5d90, 0x0300,
+        0x4a03, 0x6812, 0x32ac, 0x6812, 0x404a, 0x6002, 0x4770, 0x0000, 0x5d90, 0x0300,
+        0xb510, 0x1c0c, 0xf7ff, 0xffe8, 0x42a0, 0xd201, 0x2000, 0xe000, 0x2001, 0xbc10, 0xbc02, 0x4708,
+        0xb570, 0x1c06, 0x1c0c, 0xf7ff, 0xffdb, 0x1c05, 0x1928, 0x4d09, 0x1c2c, 0x42a8, 0xd806,
+        0x1c05, 0x1c30, 0xf7ff, 0xffd1, 0x4285, 0xd200, 0x1c25, 0x1c30, 0x1c29, 0xf7ff, 0xffd4,
+        0xbc70, 0xbc01, 0x4700, 0x0000, 0x423f, 0x000f,
+    ].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let readonly = [(CALLER, caller.as_slice()), (GET, money.as_slice())];
+    let thumb = |pc| Address { context: THUMB, pc };
+    let (functions, _) = whole::build(&BTreeMap::from([(thumb(CALLER), "money_caller".into())]),
+        &AAPCS, &readonly, Limits::default(), |entry| {
+            discover(&[entry], &AAPCS, &readonly, Limits { max_functions: 1, ..Limits::default() }, |address| {
+                if address.context != THUMB { return Ok(None) }
+                for (base, code) in readonly {
+                    if let Some(offset) = address.pc.checked_sub(base)
+                        && let Some(bytes) = code.get(offset as usize..).filter(|b| b.len() >= 2)
+                    {
+                        return Gba.lift(Window { address, bytes }).map(Some);
+                    }
+                }
+                Ok(None)
+            }, None)
+        })?;
+    assert_eq!(functions.len(), 4);
+    assert!(functions.iter().all(|f| f.failure.is_none() && !f.local_unresolved), "{functions:?}");
+    let f = functions.iter().find(|f| f.entry == thumb(CALLER).into()).expect("caller summary");
+    assert_eq!(f.accesses.iter().filter(|a| a.base == CELL).count(), 1);
+    assert_eq!(f.delegated_accesses.len(), 2, "{f:?}");
+    for w in &f.delegated_accesses {
+        assert_eq!(w.callee, thumb(ADD).into());
+        // ARMv4T BL: prefix sets LR; the second halfword performs the transfer.
+        // Cite the same issuing PC as the discovery edge, not its prefix.
+        assert_eq!(w.access.source, Some(thumb(CALLER + 16).into()));
+        assert_eq!((w.access.base, w.access.offset, w.access.width), (CELL, 0x490, 32));
+        // Two sites inside AddMoney call GetMoney at the same field displacement:
+        // they do not duplicate the actual GetMoney instruction in this caller.
+        let (leaf, pc) = if w.access.write { (SET, SET + 10) } else { (GET, GET + 6) };
+        assert_eq!(w.leaf, thumb(leaf).into());
+        assert_eq!(w.leaf_source, Some(thumb(pc).into()));
+    }
+    assert!(f.delegated_accesses.iter().any(|w| w.access.write));
+    assert!(f.delegated_accesses.iter().any(|w| !w.access.write));
+    Ok(())
+}
+
+#[test]
+fn resident_recursive_wrappers_forward_once_per_simple_leaf_path() -> Result<(), String> {
+    let wrapper = "fn @wrapper() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %out: bv32 = add %p, 4:bv32
+            write_reg[0, bv32] %out
+            call 0:bv32, 12288:bv32, done
+        done: ret
+    }";
+    let leaf = "fn @leaf() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %field: bv32 = add %p, 12:bv32
+            %v: bv8 = read_mem[bv8, le, align=1] %field
+            %extended: bv32 = zext[bv32] %v
+            write_reg[2, bv32] %extended
+            %again: bv1 = read_input[1, bv1]
+            br_if %again, recurse, done
+        recurse:
+            call 0:bv32, 4096:bv32, done
+        done: ret
+    }";
+    let (functions, profile) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, CELL_CALLER), (CALLEE, wrapper), (OTHER, leaf)]))?;
+    assert_eq!((profile.largest_scc, profile.failed_functions), (3, 0));
+    let caller = summary(&functions, MAIN);
+    let [access] = caller.delegated_accesses.as_slice() else { panic!("{caller:?}") };
+    assert_eq!((access.callee, access.leaf), (at(CALLEE).into(), at(OTHER).into()));
+    assert_eq!((access.access.base, access.access.offset, access.access.width), (CELL, 16, 8));
+    assert!(summary(&functions, CALLEE).delegated_accesses.is_empty());
+    assert!(summary(&functions, OTHER).delegated_accesses.is_empty());
+    Ok(())
+}
+
+#[test]
+fn opaque_callees_and_mixed_caller_origins_cannot_be_attributed() -> Result<(), String> {
+    let unknown = "fn @unknown() -> () {
+        entry:
+            %p: bv32 = read_reg[0, bv32]
+            %v: bv32 = read_mem[bv32, le, align=4] %p
+            write_reg[0, bv32] %v
+            %target: bv32 = read_reg[4, bv32]
+            call 0:bv32, %target, done
+        done: ret
+    }";
+    let mixed = "fn @mixed() -> () {
+        entry:
+            %take_cell: bv1 = read_input[1, bv1]
+            br_if %take_cell, cell, forward
+        cell:
+            %p: bv32 = read_mem[bv32, le, align=4] 0x03005d8c:bv32
+            write_reg[0, bv32] %p
+            jump forward
+        forward:
+            call 0:bv32, 8192:bv32, done
+        done: ret
+    }";
+    for (caller, callee) in [(CELL_CALLER, unknown), (mixed, BODY)] {
+        let (functions, profile) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+            Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, callee)]))?;
+        assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
+        let caller = summary(&functions, MAIN);
+        assert!(caller.delegated_accesses.is_empty(), "{caller:?}");
+        assert_eq!(caller.accesses.iter().filter(|a| a.base == CELL).count(), 1);
+    }
     Ok(())
 }
 

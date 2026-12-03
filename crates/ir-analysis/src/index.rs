@@ -34,7 +34,7 @@ impl fmt::Display for Pc {
 }
 
 /// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
-pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only";
+pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +104,8 @@ pub struct FunctionSummary {
     pub failure: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accesses: Vec<Access>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_accesses: Vec<DelegatedAccess>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<String>,
     #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
@@ -209,6 +211,32 @@ pub struct Access {
     pub cell_width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_kind: Option<String>,
+}
+
+/// A pointer-cell field accessed in a callee, not a local operation of the caller.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedAccess {
+    /// Native pointer-cell field geometry; `source` is the caller's exact call PC, if known.
+    pub access: Access,
+    /// Canonical block of the caller's direct call terminator.
+    pub block: u32,
+    pub callee: Pc,
+    pub leaf: Pc,
+    /// Canonical block and operation index in the leaf function.
+    pub leaf_site: (u32, u32),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_source: Option<Pc>,
+}
+
+impl DelegatedAccess {
+    fn validate_geometry(&self) -> Result<(), &'static str> {
+        let form = globals::Form::validate(&self.access)?;
+        if form != globals::Form::Native || !self.access.cell || self.access.stride != 0 {
+            return Err("expected a native, fixed pointer-cell field");
+        }
+        Ok(())
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -345,9 +373,9 @@ impl Index {
             return Err("index header must identify ISA, ABI and view".into());
         }
         self.annotations.validate()?;
-        let mut entries = BTreeSet::new();
+        let mut entries = BTreeMap::new();
         for function in &self.functions {
-            if !entries.insert(function.entry) {
+            if entries.insert(function.entry, function).is_some() {
                 return Err(format!("duplicate index function entry {}", function.entry));
             }
             if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
@@ -358,6 +386,26 @@ impl Index {
             }
             if function.calls.iter().any(|call| call.kind.trim().is_empty()) {
                 return Err(format!("empty call kind in {}", function.entry));
+            }
+        }
+        for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
+            let mut seen = BTreeSet::new();
+            for delegated in &caller.delegated_accesses {
+                let invalid = |e| format!("delegated access in {}: {e}", caller.entry);
+                delegated.validate_geometry().map_err(invalid)?;
+                if caller.failure.is_some() || delegated.block >= caller.blocks {
+                    return Err(invalid("invalid caller block"));
+                }
+                if !entries.get(&delegated.callee).is_some_and(|callee| callee.failure.is_none()) {
+                    return Err(invalid("missing or failed immediate callee"));
+                }
+                let (block, op) = delegated.leaf_site;
+                if !entries.get(&delegated.leaf).is_some_and(|leaf| leaf.failure.is_none() && block < leaf.blocks && op < leaf.ops) {
+                    return Err(invalid("invalid leaf site"));
+                }
+                if !seen.insert(delegated) {
+                    return Err(invalid("duplicate delegation"));
+                }
             }
         }
         let mut symbols = BTreeSet::new();

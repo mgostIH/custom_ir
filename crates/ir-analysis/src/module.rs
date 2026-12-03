@@ -430,7 +430,7 @@ fn analyze_impl(
             } else {
                 crate::value::analyze_verified_with_image(f, image)?
             };
-            let literals = literal::collect(f, &ranges, image, provenance.get(&addr));
+            let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
             let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi);
             indexed.retain(|a| !literals.contains_key(&a.access.site));
             result.inductions.insert(addr, ivs);

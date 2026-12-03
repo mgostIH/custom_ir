@@ -406,6 +406,7 @@ pub(super) fn write(
         "kind": "immutable_literal",
         "certainty": "exact_under_declared_readonly_image",
         "scope": "successful_value_of_ordered_read",
+        "local_literal_pool": literal.local_pool,
         "at": at(input, location),
         "pc": literal.pc.map(address),
         "address": hex(literal.address),

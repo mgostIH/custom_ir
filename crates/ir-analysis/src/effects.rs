@@ -3,6 +3,7 @@
 pub(crate) mod registers;
 use crate::{
     Analysis,
+    globals::{self, CellGround, CellKey, Globals},
     module::components::callee_first,
     stride::AddressArithmetic,
     value::{AbsVal, ValueAnalysis, transfer_into},
@@ -11,7 +12,7 @@ use arch_common::{Abi, PointerDisplacement};
 use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
-    provenance::{Address, Site},
+    provenance::{Address, Provenance, Site},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -78,6 +79,37 @@ impl MemoryRegion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct LeafAccess {
+    pub(crate) function: Address,
+    pub(crate) site: (u32, u32),
+    pub(crate) source: Option<Address>,
+    pub(crate) width: Width,
+    pub(crate) write: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ParameterAccess {
+    reg: RegId,
+    offset: i64,
+    leaf: LeafAccess,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct GroundedAccess {
+    pub(crate) cell: CellKey,
+    pub(crate) offset: i64,
+    pub(crate) block: BlockId,
+    pub(crate) callee: Address,
+    pub(crate) leaf: LeafAccess,
+}
+
+pub(crate) struct RegionEffects {
+    pub(crate) effects: BTreeMap<Address, Effects>,
+    pub(crate) globals: Globals,
+    pub(crate) delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
@@ -123,26 +155,33 @@ pub struct Effects {
     /// Additional exact SSA constants from local register/SSA propagation.
     /// Not populated from transitive effects or inferred pointee types.
     pub(crate) exact_values: BTreeMap<ValueId, u64>,
+    // Site-bearing proofs, separate from the may-region lattice and its widening.
+    // Values are the shortest known simple forwarding distances to the leaf.
+    pub(crate) parameter_accesses: BTreeMap<ParameterAccess, u8>,
 }
 
 const MAX_WORK: usize = 2_000_000;
 // A recursive call with a nonzero argument displacement can generate an entire address
 // space. Keep the local observations and only this many additional regions per direction.
 const PROPAGATED_REGIONS: usize = 128;
+// Bound exported wrapper paths independently of the size and call order of the
+// image. Recursive repetitions are deliberately not part of this evidence.
+const DELEGATED_HOPS: usize = 8;
 
 impl Effects {
     pub(crate) fn register_transfer_safe(&self) -> bool {
         !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
     }
 
-    /// Keep transferable effects, not originating SSA sites or the transitive
-    /// closure of call edges (the index stores the graph separately).
+    /// Keep transferable effects (including bounded parameter-relative proofs),
+    /// not SSA values or the transitive closure of call edges.
     pub(crate) fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
-            unknown_memory_read, unknown_memory_write, register_observer, stateful_callees, ..
+            unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            parameter_accesses, ..
         } = self;
         let bounded = |regions: BTreeSet<_>, unknown| {
             if regions.len() > PROPAGATED_REGIONS {
@@ -158,15 +197,16 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            parameter_accesses,
             ..Self::default()
         }
     }
 }
 
-struct Budget(usize);
+pub(crate) struct Budget(usize);
 
 impl Budget {
-    fn spend(&mut self, work: usize) -> Result<(), String> {
+    pub(crate) fn spend(&mut self, work: usize) -> Result<(), String> {
         self.0 = self
             .0
             .checked_sub(work)
@@ -651,6 +691,7 @@ enum Callee<'a> {
 
 struct Call<'a> {
     block: BlockId,
+    target: Address,
     callee: Callee<'a>,
     state: State,
 }
@@ -666,15 +707,25 @@ impl Call<'_> {
         };
         effect.at(*self.state.regs.get(&reg)?)
     }
+
+    fn parameter(&self, access: ParameterAccess, width: Width) -> Option<ParameterAccess> {
+        let loc = *self.state.regs.get(&access.reg)?;
+        let RegionBase::Register(reg) = loc.base else { return None };
+        (loc.width == width && loc.arithmetic == AddressArithmetic::Native).then(|| ParameterAccess {
+            reg,
+            offset: loc.shift(access.offset).offset,
+            ..access
+        })
+    }
 }
 
 fn local<'a>(
-    key: Address,
-    f: &Function,
+    (key, f): (Address, &Function),
     analysis: &'a Analysis,
     abi: &Abi<'_>,
     indices: &BTreeMap<Address, usize>,
     imports: Option<&BTreeMap<Address, Effects>>,
+    sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
 ) -> Result<(Effects, Vec<Call<'a>>), String> {
     let ranges = analysis
@@ -815,6 +866,28 @@ fn local<'a>(
                 .at(base)
             });
             insert_region(regions, unknown, region, usize::MAX);
+            if let Some(sources) = sources
+                && let Some(loc) = addr
+                && let RegionBase::Register(reg) = loc.base
+                && loc.width == abi.pointer_width
+                && loc.arithmetic == AddressArithmetic::Native
+            {
+                let source = sources.get(&key).and_then(|p| p.get(&site)).and_then(|bundle| {
+                    if let [inst] = bundle.as_ref() { Some(inst.address) } else { None }
+                });
+                budget.spend(1)?;
+                effects.parameter_accesses.insert(ParameterAccess {
+                    reg,
+                    offset: loc.offset,
+                    leaf: LeafAccess {
+                        function: key,
+                        site: (block.0, u32::try_from(i).map_err(|_| "memory witness site exceeds u32")?),
+                        source,
+                        width: access.width,
+                        write: matches!(inst.op, Op::WriteMem(_)),
+                    },
+                }, 0);
+            }
         }
         let constant = |arg| {
             at_block(ranges, block, arg)
@@ -840,20 +913,22 @@ fn local<'a>(
                     effects.direct_callees.insert(target);
                 }
                 let callee = target.and_then(|target| {
-                    if let Some(&callee) = indices.get(&target) {
-                        Some(Callee::Resident(callee))
+                    let callee = if let Some(&callee) = indices.get(&target) {
+                        Callee::Resident(callee)
                     } else if imports.is_some_and(|imports| imports.contains_key(&target)) {
-                        Some(Callee::Imported(target))
+                        Callee::Imported(target)
                     } else {
                         let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
-                        (record.callee == target).then_some(Callee::Stateful(record.effects()?))
-                    }
+                        if record.callee != target { return None }
+                        Callee::Stateful(record.effects()?)
+                    };
+                    Some((target, callee))
                 });
-                if let Some(callee) = callee {
+                if let Some((target, callee)) = callee {
                     state
                         .regs
                         .retain(|reg, _| *reg == abi.stack_pointer || abi.args.contains(reg));
-                    calls.push(Call { block, callee, state });
+                    calls.push(Call { block, target, callee, state });
                 } else {
                     effects.unknown_call = true;
                     effects.unknown_memory_read = true;
@@ -1039,7 +1114,8 @@ pub fn summarize_with_memory(
     abi: &Abi<'_>,
     memory: MemoryContract,
 ) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_impl(functions, analysis, abi, None, &BTreeSet::new(), memory)
+    summarize_impl(functions, analysis, abi, None, &BTreeSet::new(), None, memory)
+        .map(|run| run.effects)
 }
 
 pub(crate) fn summarize_region(
@@ -1048,18 +1124,147 @@ pub(crate) fn summarize_region(
     abi: &Abi<'_>,
     imports: &BTreeMap<Address, Effects>,
     incomplete: &BTreeSet<Address>,
-) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_impl(functions, analysis, abi, Some(imports), incomplete, MemoryContract::Normal)
+    sources: &BTreeMap<Address, Provenance>,
+) -> Result<RegionEffects, String> {
+    let Run { mut effects, calls, components, component, mut budget } =
+        summarize_impl(functions, analysis, abi, Some(imports), incomplete, Some(sources), MemoryContract::Normal)?;
+    let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())
+        || calls.iter().flatten().any(|call| matches!(call.callee, Callee::Imported(addr)
+            if !imports[&addr].parameter_accesses.is_empty()));
+    let (globals, ground) = globals::aggregate_with_call_cells(
+        analysis, functions, &effects,
+        (has_leaf && calls.iter().any(|c| !c.is_empty())).then_some(&mut budget),
+    )?;
+    let mut delegated = BTreeMap::new();
+    if has_leaf {
+        let addresses: Vec<_> = functions.keys().copied().collect();
+        let eligible: Vec<_> = addresses.iter().map(|a| {
+            let e = &effects[a];
+            !incomplete.contains(a) && !e.unknown_call && !e.unresolved_indirect
+        }).collect();
+        let mut path = Vec::new();
+        let mut seen = vec![false; effects.len()];
+        for members in components {
+            for root in members {
+                let owner = addresses[root];
+                let mut relative = BTreeMap::new();
+                let mut concrete = BTreeSet::new();
+                let mut walk = Delegation {
+                    analysis, imports, calls: &calls, addresses: &addresses, effects: &effects,
+                    component: &component, eligible: &eligible, root, ground: &ground,
+                    width: abi.pointer_width, budget: &mut budget,
+                    relative: &mut relative, concrete: &mut concrete,
+                };
+                walk.visit(root, &mut seen, &mut path)?;
+                effects.get_mut(&owner).expect("resident effects").parameter_accesses = relative;
+                if !concrete.is_empty() {
+                    delegated.insert(owner, concrete);
+                }
+            }
+        }
+    }
+    Ok(RegionEffects { effects, globals, delegated })
 }
 
-fn summarize_impl(
+struct Delegation<'a, 'sites, 'call> {
+    analysis: &'a Analysis,
+    imports: &'a BTreeMap<Address, Effects>,
+    calls: &'sites [Vec<Call<'call>>],
+    addresses: &'a [Address],
+    effects: &'a BTreeMap<Address, Effects>,
+    component: &'a [usize],
+    eligible: &'a [bool],
+    root: usize,
+    ground: &'a CellGround,
+    width: Width,
+    budget: &'a mut Budget,
+    relative: &'a mut BTreeMap<ParameterAccess, u8>,
+    concrete: &'a mut BTreeSet<GroundedAccess>,
+}
+
+impl<'sites, 'call> Delegation<'_, 'sites, 'call> {
+    fn visit(&mut self, at: usize, seen: &mut [bool], path: &mut Vec<&'sites Call<'call>>) -> Result<(), String> {
+        seen[at] = true;
+        // A peer in this SCC might already have its own expanded export. Use
+        // only its actual local sites here; the current walk owns the path.
+        self.observe(&self.effects[&self.addresses[at]], path, true)?;
+        if path.len() < DELEGATED_HOPS {
+            for call in &self.calls[at] {
+                self.budget.spend(1)?;
+                path.push(call);
+                match call.callee {
+                    Callee::Resident(callee) if self.eligible[callee] && !seen[callee] => {
+                        if self.component[at] == self.component[callee] {
+                            self.visit(callee, seen, path)?;
+                        } else {
+                            self.observe(&self.effects[&call.target], path, false)?;
+                        }
+                    }
+                    Callee::Imported(addr) => self.observe(&self.imports[&addr], path, false)?,
+                    Callee::Resident(_) | Callee::Stateful(_) => {}
+                }
+                path.pop();
+            }
+        }
+        seen[at] = false;
+        Ok(())
+    }
+
+    fn observe(&mut self, effects: &Effects, path: &[&Call<'_>], local_only: bool) -> Result<(), String> {
+        for (&access, &distance) in &effects.parameter_accesses {
+            self.budget.spend(1)?;
+            let depth = usize::from(distance) + path.len();
+            if depth <= DELEGATED_HOPS && (!local_only || distance == 0) {
+                self.project(access, path, depth as u8)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn project(
+        &mut self, mut access: ParameterAccess, path: &[&Call<'_>], distance: u8,
+    ) -> Result<(), String> {
+        if let Some((first, rest)) = path.split_first() {
+            for call in rest.iter().rev() {
+                self.budget.spend(1)?;
+                let Some(next) = call.parameter(access, self.width) else { return Ok(()) };
+                access = next;
+            }
+            let node = self.analysis.calls.get(&(self.addresses[self.root], first.block))
+                .and_then(|call| call.signature.inputs.get(&access.reg));
+            if let Some((cell, offset)) = node.and_then(|&node| self.ground.at(node, self.width)) {
+                self.concrete.insert(GroundedAccess {
+                    cell, offset: signed(self.width, offset.wrapping_add(access.offset) as u64),
+                    block: first.block, callee: first.target, leaf: access.leaf,
+                });
+            }
+            let Some(next) = first.parameter(access, self.width) else { return Ok(()) };
+            access = next;
+        }
+        if self.eligible[self.root] {
+            self.relative.entry(access).and_modify(|d| *d = (*d).min(distance)).or_insert(distance);
+        }
+        Ok(())
+    }
+}
+
+struct Run<'a> {
+    effects: BTreeMap<Address, Effects>,
+    calls: Vec<Vec<Call<'a>>>,
+    components: Vec<Vec<usize>>,
+    component: Vec<usize>,
+    budget: Budget,
+}
+
+fn summarize_impl<'a>(
     functions: &BTreeMap<Address, Function>,
-    analysis: &Analysis,
+    analysis: &'a Analysis,
     abi: &Abi<'_>,
     imports: Option<&BTreeMap<Address, Effects>>,
     incomplete: &BTreeSet<Address>,
+    sources: Option<&BTreeMap<Address, Provenance>>,
     memory: MemoryContract,
-) -> Result<BTreeMap<Address, Effects>, String> {
+) -> Result<Run<'a>, String> {
     let keep_origins = imports.is_none();
     if abi.pointer_width.bits() > 64 {
         return Err("effect summary pointer width exceeds 64 bits".into());
@@ -1070,7 +1275,7 @@ fn summarize_impl(
     let mut calls = Vec::with_capacity(functions.len());
     for (&key, f) in functions {
         ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
-        let (summary, sites) = local(key, f, analysis, abi, &indices, imports, &mut budget)?;
+        let (summary, sites) = local((key, f), analysis, abi, &indices, imports, sources, &mut budget)?;
         effects.push(summary);
         calls.push(sites);
     }
@@ -1138,8 +1343,8 @@ fn summarize_impl(
     }
     let mut work = Work::new(effects.len());
     let mut scratch = Vec::new();
-    for members in components {
-        for caller in members {
+    for members in &components {
+        for &caller in members {
             work.push(caller);
         }
         while let Some(caller) = work.pop() {
@@ -1185,5 +1390,5 @@ fn summarize_impl(
     for e in &mut effects {
         if !e.register_transfer_safe() { e.must_write_regs.clear(); }
     }
-    Ok(functions.keys().copied().zip(effects).collect())
+    Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component, budget })
 }

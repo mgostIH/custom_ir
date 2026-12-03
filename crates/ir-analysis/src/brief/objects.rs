@@ -192,7 +192,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
         }
     }
     if !globals.clusters.is_empty() || !globals.pointer_cells.is_empty() {
-        writeln!(out, "\nNon-literal globals (connected accesses, not object extents; R-only does not imply immutable):")?;
+        writeln!(out, "\nGlobal accesses (connected observations, not object extents; excludes identified literal pools):")?;
         for (id, cluster) in globals.clusters.iter().enumerate() {
             write!(out, "  global#{id}")?;
             for bytes in &cluster.direct_bytes { write!(out, " {}", HexRange(bytes.start, bytes.end))?; }

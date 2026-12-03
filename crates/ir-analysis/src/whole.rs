@@ -685,8 +685,10 @@ pub fn build_with_options(
             let start = Instant::now();
             let incomplete = members.iter().filter(|&&i| catalog[i].wire.local_unresolved)
                 .map(|&i| addresses[i]).collect();
-            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &incomplete).and_then(|mut effects| {
-                let mut records = record::summarize(&fs, &sources, &analysis, abi, &effects)?;
+            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &incomplete, &sources)
+                .and_then(|mut region| {
+                let mut records = record::summarize(&fs, &sources, &analysis, &region)?;
+                let effects = &mut region.effects;
                 // Check the region before publishing any results or summaries.
                 if !fs.keys().eq(records.keys()) {
                     return Err("summary extraction did not cover the resident region".into());
@@ -713,6 +715,25 @@ pub fn build_with_options(
                         }
                     }
                     let mut summary = records.remove(&a).expect("checked coverage");
+                    // A Thumb BL has two provenance halfwords. Discovery knows
+                    // which PC issued the call; a leaf-site bundle alone does not.
+                    if summary.delegated_accesses.iter().any(|d| d.access.source.is_none()) {
+                        let mut sites = BTreeMap::new();
+                        for edge in &item.edges {
+                            if edge.wire.kind == "direct" && let Some(block) = edge.site {
+                                sites.entry((block.0, edge.wire.target))
+                                    .and_modify(|pc| {
+                                        if *pc != Some(edge.wire.source) { *pc = None; }
+                                    })
+                                    .or_insert(Some(edge.wire.source));
+                            }
+                        }
+                        for d in &mut summary.delegated_accesses {
+                            if d.access.source.is_none() {
+                                d.access.source = sites.get(&(d.block, d.callee)).copied().flatten();
+                            }
+                        }
+                    }
                     summary.name = std::mem::take(&mut item.wire.name);
                     summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
                     summary.local_unresolved = item.wire.local_unresolved;

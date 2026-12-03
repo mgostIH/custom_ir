@@ -109,7 +109,7 @@ fn hardware_names_apply_to_observed_absolute_widths_and_overlap_is_hex() -> Test
     let mut brief = Vec::new();
     write(&mut brief, &input)?;
     let brief = String::from_utf8(brief)?;
-    let globals = brief.split("Non-literal globals").nth(1).ok_or("missing globals")?
+    let globals = brief.split("Global accesses").nth(1).ok_or("missing globals")?
         .split("\n\n").next().ok_or("missing global observations")?;
     for (width, direction, labels) in [("bv16", "R=1", &["KEYINPUT"][..]), ("bv32", "W=1", &["KEYINPUT", "KEYCNT"][..])] {
         let line = globals.lines().find(|line| line.contains(&format!("0x4000130:{width}"))).ok_or("missing hardware access")?;
