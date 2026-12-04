@@ -524,27 +524,25 @@ impl<'f> ReturnSlots<'f> {
 
     /// Offsets from the entry SP, by an optimistic fixpoint over constant adds
     /// and subtracts, block arguments that agree on every incoming edge, and
-    /// (O32) `sext64(trunc32(sp) + k)` under the ABI's sign-extended stack addresses.
+    /// (O32) the 32/64-bit conversions of sign-extended stack addresses.
     fn sp_offsets(&self) -> HashMap<ValueId, u64> {
         let get = |known: &HashMap<ValueId, SpOffset>, operand: &Operand| match operand {
             Operand::Value(id) => known.get(id).copied().unwrap_or(SpOffset::Unknown),
             Operand::Imm(_) => SpOffset::Varying,
         };
-        // Offsets are kept modulo the width of the value that carries them, so
-        // 32-bit O32 arithmetic wraps exactly as the hardware's does.
-        let shift = |base: SpOffset, k: &Bits, negate: bool, width: Width| match base {
-            SpOffset::At(at) if k.width().bits() <= 64 && width.bits() <= 64 => {
+        // O32 code runs with 32-bit effective addresses: two addresses equal
+        // modulo 2^32 name the same byte (a non-canonical one faults), whatever
+        // mix of 32-bit and 64-bit arithmetic computed them. Offsets are kept
+        // modulo the address width, so wraparound is modelled exactly.
+        let mask = u64::MAX >> (64 - self.address_bits());
+        let shift = |base: SpOffset, k: &Bits, negate: bool| match base {
+            SpOffset::At(at) if k.width().bits() <= 64 => {
                 let unused = 64 - u32::from(k.width().bits());
                 let delta = ((k.low_u64() << unused) as i64 >> unused) as u64;
-                let sum = at.wrapping_add(if negate { delta.wrapping_neg() } else { delta });
-                SpOffset::At(sum & (u64::MAX >> (64 - width.bits())))
+                SpOffset::At(at.wrapping_add(if negate { delta.wrapping_neg() } else { delta }) & mask)
             }
             SpOffset::At(_) | SpOffset::Varying => SpOffset::Varying,
             SpOffset::Unknown => SpOffset::Unknown,
-        };
-        let map = |base: SpOffset, f: fn(u64) -> u64| match base {
-            SpOffset::At(at) => SpOffset::At(f(at)),
-            SpOffset::Unknown | SpOffset::Varying => base,
         };
         let mut known: HashMap<ValueId, SpOffset> = self.f.params.iter().map(|p| (p.id, SpOffset::Varying)).collect();
         loop {
@@ -575,15 +573,11 @@ impl<'f> ReturnSlots<'f> {
                         (Op::ReadReg(reg, width), _) if *reg == self.stack && *width == self.word
                             && self.entry_read(result.id, *reg) => SpOffset::At(0),
                         (Op::Binary(Binary::Add), [base, Operand::Imm(k)] | [Operand::Imm(k), base]) => {
-                            shift(get(&known, base), k, false, result.width)
+                            shift(get(&known, base), k, false)
                         }
-                        (Op::Binary(Binary::Sub), [base, Operand::Imm(k)]) => {
-                            shift(get(&known, base), k, true, result.width)
-                        }
-                        (Op::Trunc(Width::B32), [base]) if self.words32 => map(get(&known, base), |at| at & 0xffff_ffff),
-                        (Op::SExt(Width::B64), [base]) if self.words32 => {
-                            map(get(&known, base), |at| i64::from(at as u32 as i32) as u64)
-                        }
+                        (Op::Binary(Binary::Sub), [base, Operand::Imm(k)]) => shift(get(&known, base), k, true),
+                        // The low word, which is all an O32 address compares on, is unchanged.
+                        (Op::Trunc(Width::B32) | Op::SExt(Width::B64), [base]) if self.words32 => get(&known, base),
                         _ => SpOffset::Varying,
                     };
                     update(&mut known, result.id, value);
@@ -700,8 +694,13 @@ impl<'f> ReturnSlots<'f> {
         self.offsets.get(id).copied()
     }
 
+    /// Bits that identify a frame byte: 32 under O32 addressing, else the pointer width.
+    fn address_bits(&self) -> u32 {
+        if self.words32 { 32 } else { u32::from(self.word.bits()) }
+    }
+
     fn disjoint(&self, (at, bytes, _): Slot, (other, size): (u64, u32)) -> bool {
-        let shift = 64 - u32::from(self.word.bits());
+        let shift = 64 - self.address_bits();
         let delta = i128::from((other.wrapping_sub(at) << shift) as i64 >> shift);
         delta >= i128::from(bytes) || -delta >= i128::from(size)
     }
@@ -898,6 +897,12 @@ mod tests {
             ("a store through sp + 2^32 (mod 2^32)", &[
                 0x27bd_ffe8, 0xafbf_0014, 0x3c08_8000, 0x03a8_4821, 0x0128_4821, 0xad20_0014,
                 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018,
+            ]),
+            // lui t0,0x4000; addu t1,sp,t0 (twice); lui t2,0x8000; daddu t1,t1,t2; sw zero,20(t1):
+            // mixed 32-bit and 64-bit arithmetic back onto the slot.
+            ("a store through sp + 2^31 (32-bit) - 2^31 (64-bit)", &[
+                0x27bd_ffe8, 0xafbf_0014, 0x3c08_4000, 0x03a8_4821, 0x0128_4821, 0x3c0a_8000, 0x012a_482d,
+                0xad20_0014, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018,
             ]),
             // lwu ra,20(sp): the zero-extended low word is not the canonical return address.
             ("a zero-extending reload", &[0x27bd_ffe8, 0xafbf_0014, 0x9fbf_0014, 0x03e0_0008, 0x27bd_0018]),
