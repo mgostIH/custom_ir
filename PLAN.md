@@ -17,10 +17,12 @@ verification results and [`docs/HISTORY.md`](docs/HISTORY.md) the per-milestone 
 | 6 L2 + Retypd-style types | Done (finite, observed-label solver) | `ir-analysis` (core), `ir-index` (whole ROM), `ir-report` (briefs, dossiers) | Not Retypd's full pushdown inference; a whole-ROM streaming index and queries were added |
 | 7 Hooks: Lean, SAT, native, concolic | Shipped beyond hooks | `ir-lean`, `ir-sat`, `ir-cranelift`, `ir-sat::concolic` | Lean exports semantics, proofs and certificates; L3 contract-bound summaries |
 | Hardening round | Done | `ir-fuzz`, `ir-cli` | Five-oracle differential fuzzer; one `custom-ir` CLI; `--checkout`/`POKEEMERALD_DIR` |
+| Stabilization round | Done | `ir-index` (optional evidence), `ir-cli`, `ir-fuzz`, `gba-image`, `gba-replay` | Isolated optional evidence, honest five-oracle fuzzer, `emerald-save` made a leaf crate |
 
 Crate DAG (acyclic): `ir-core → ir-eval → ir-passes → ir-analysis → ir-index →
-ir-report`, with `ir-sat`, `ir-lean` and `ir-cranelift` beside them and `ir-cli`
-on top. The workspace layout in section 4 predates this split.
+ir-report`, with `ir-sat`, `ir-lean` and `ir-cranelift` beside them, `gba-image`
+and `gba-replay` below `ir-cli` on top, and `emerald-save` as a leaf no crate
+depends on. The workspace layout in section 4 predates this split.
 
 ---
 
@@ -273,5 +275,27 @@ workspace/
 3. **Keep AST pure and Lean-friendly:** Do not embed source spans, formatting details, architecture-specific hacks, original instruction bytes, or `(ContextId, Pc)` provenance mappings in `ir-core::ast`. Store provenance in a separate side-table indexed by L0 IDs.
 4. **Verify every transformation:** Every pass in `ir-passes` must have deterministic unit tests plus an equivalence check (interpreter differential test and/or `tools/` Z3 proof).
 5. **Strict phase gates:** Complete all exit criteria for the active phase, run `cargo test` and `cargo clippy --all-targets`, and pause to present a brief summary and sample IR output before moving to the next phase.
+
+---
+
+## 7. Per-Commit Review Checklist
+
+Every commit passes `cargo test --locked --workspace` and
+`cargo clippy --locked --workspace --all-targets -- -D warnings` offline, and its
+message states which of these gates apply and which tests cover them:
+
+1. **Optional-evidence isolation:** optional evidence (via_call delegation,
+   specialization hints, witness lists) has its own work budget and a
+   per-function size cap. Exhaustion, a cap or a cache read error degrades only
+   that evidence, with a truncation or omission marker and a diagnostic; it never
+   fails a primary summary, changes the mandatory result, or aborts publication
+   of the index snapshot.
+2. **Budget exhaustion:** every new bound has a test that exhausts it and checks
+   the explicit failure or truncation diagnostic, never a silent partial result.
+3. **Degraded mode:** every fallback path (cache reload, generic summary, capped
+   witness list) has a test that forces it and checks what is reported.
+4. **CLI exit code:** every new result or verdict path has a CLI test of its exit
+   status, including with stdout closed: a counterexample or error never exits 0
+   (`verify`: 0 proof or pass, 1 counterexample, 2 error).
 
 ---

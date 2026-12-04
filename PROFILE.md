@@ -9,13 +9,12 @@ For the newer coverage, timing, memory and precision measurements, see [the re-p
 ### Reproduce
 
 ```sh
-CARGO_NET_OFFLINE=true cargo build --locked --release -p emerald-save --example inspect_module
-CARGO_NET_OFFLINE=true cargo build --locked --release -p arch-mips --example inspect_n64
+CARGO_NET_OFFLINE=true cargo build --locked --release -p ir-cli   # target/release/custom-ir
 python3 tools/profile_index.py --out target/whole-rom-profile/reproduction \
     --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
 IDX=target/whole-rom-profile/reproduction/emerald-all.index
-target/release/examples/inspect_module --query-index "$IDX" --callers ReadKeys
-target/release/examples/inspect_module --query-index "$IDX" --global-struct gBattleMons
+target/release/custom-ir query "$IDX" --callers ReadKeys
+target/release/custom-ir query "$IDX" --global-struct gBattleMons
 ```
 
 Use a new/empty output directory. `tools/profile_index.py` is an optional Linux/standard-library benchmark driver, not a test dependency. It saves **all** invocations, stdout/stderr, five index/profile pairs and 12 fresh-process query timings (`timings.json`). This run used `target/whole-rom-profile/final`. Release defaults, Ryzen 9 9950X, Linux 7.3.6 x86-64, rustc 1.100.0 (LLVM 23.1.5). Serial processes, prebuilt executables, warm input files, no build or concurrent differential sweep in the measured interval; one observation per command, not a median and not a cold-disk measurement. `wait4` reports child CPU time and maximum RSS. Optional `/proc/self/status` sampling identifies phase boundaries, not allocations.
@@ -165,14 +164,14 @@ The index marks 2,491 output-register cases caller-dead among **known callers on
 Baseline: `9df15a6754` (sections 1–2). After: `ef1811b4e6`, the same release configuration, ROM digests and fresh-process methodology. One serial observation per command, not a median. The after index explicitly opts in to **aligned value-preserving private stack byte RAM for guarded interfaces only**; generic effects and executable canonical L1 do not acquire that assumption. SM64 still uses the default contract. The two schemas differ: rebuild the v2 snapshot instead of reading an absent v1 liveness fact as an empty set.
 
 ```sh
-CARGO_NET_OFFLINE=true cargo build --locked --release -p emerald-save --example inspect_module --example verify_spec
-CARGO_NET_OFFLINE=true cargo build --locked --release -p arch-mips --example inspect_n64
+CARGO_NET_OFFLINE=true cargo build --locked --release -p ir-cli   # target/release/custom-ir
 python3 tools/profile_index.py --out target/retypd-scaling/final --private-stack-values \
   --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
-I=target/release/examples/inspect_module; DB=target/retypd-scaling/final/emerald-all.index
-"$I" --query-index "$DB" --callers ReadKeys
-"$I" --query-index "$DB" --global-struct gSaveBlock1Ptr --offset +0x490 --reads-only
-"$I" --real --symbol CalculateBaseDamage --max-functions 1 --index "$DB" --format brief \
+I=target/release/custom-ir; DB=target/retypd-scaling/final/emerald-all.index
+export POKEEMERALD_DIR=../Github/pokeemerald
+"$I" query "$DB" --callers ReadKeys
+"$I" query "$DB" --global-struct gSaveBlock1Ptr --offset +0x490 --reads-only
+"$I" inspect --real --symbol CalculateBaseDamage --max-functions 1 --index "$DB" --format brief \
   --view clean --mem2reg --use-summaries --project project
 ```
 
@@ -331,11 +330,12 @@ Both `--who-touches gSaveBlock1Ptr --offset +0x490` and `--global-struct` report
 ```sh
 CARGO_NET_OFFLINE=true python3 tools/profile_index.py --out target/retypd-datalog/final \
   --private-stack-values --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
-I=target/release/examples/inspect_module; DB=target/retypd-datalog/final/emerald-all.index
-"$I" --query-index "$DB" --global-struct gSaveBlock1Ptr --offset +0x490 --all-witnesses
-"$I" --query-index "$DB" --who-touches gSaveBlock1Ptr --offset +0x490 --all-witnesses
-"$I" --query-index "$DB" --callees SetBoxMonData --include-local
-"$I" --real --symbol CalculateBaseDamage --max-functions 1 --format brief --view clean \
+I=target/release/custom-ir; DB=target/retypd-datalog/final/emerald-all.index
+export POKEEMERALD_DIR=../Github/pokeemerald
+"$I" query "$DB" --global-struct gSaveBlock1Ptr --offset +0x490 --all-witnesses
+"$I" query "$DB" --who-touches gSaveBlock1Ptr --offset +0x490 --all-witnesses
+"$I" query "$DB" --callees SetBoxMonData --include-local
+"$I" inspect --real --symbol CalculateBaseDamage --max-functions 1 --format brief --view clean \
   --mem2reg --use-summaries --project project --index "$DB"
-"$I" --real --symbol ScanlineEffect_InitHBlankDmaTransfer --max-functions 1 --format brief --slice mmio --slice-only
+"$I" inspect --real --symbol ScanlineEffect_InitHBlankDmaTransfer --max-functions 1 --format brief --slice mmio --slice-only
 ```

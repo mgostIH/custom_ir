@@ -11,7 +11,7 @@ prover, compiler or Python.
 | Level | What it is | Guarantee |
 |---|---|---|
 | **L0** machine-faithful lift | Flat SSA micro-ops with explicit flags and ordered register, memory, device, trap and barrier events; byte provenance kept in a side table | Exact architectural replay against the same host (registers, flags, memory accesses, traps, event order; not cycle timing) |
-| **L1** canonical SSA | Block parameters instead of phis, registers promoted to SSA, memory and MMIO still ordered events; equality saturation over 140 egglog rewrite rules | Every rule is checked by Z3 at concrete widths and by Lean; L0→L1 is translation-validated by SAT/SMT |
+| **L1** canonical SSA | Block parameters instead of phis, registers promoted to SSA, memory and MMIO still ordered events; equality saturation over 140 egglog rewrite rules | Every rule is checked by Z3 at concrete widths and by Lean; `canonicalize` runs the IR `verify`er on its result. SAT/SMT translation validation of L0→L1 is opt-in and scoped to acyclic bitvector CFGs: cyclic and floating-point functions are rejected, never weakened |
 | **L2** evidence | Value ranges, stack frames and def-use webs, register/memory effects, a Retypd-style type solver, global layouts, and a streaming whole-ROM index | Additive side tables: L2 never rewrites L0/L1 |
 | **L3** contract-bound summaries | A callee replaced by a verified summary only under an explicit, byte-matched project contract and receipt | A separate projection; the lossless levels are unchanged |
 
@@ -21,9 +21,12 @@ prover, compiler or Python.
 graph LR
   core[ir-core] --> eval[ir-eval]
   core --> common[arch-common]
+  core --> fuzz[ir-fuzz]
   eval --> passes[ir-passes]
   common --> passes
-  common --> lifters["arch-gba / arch-mips / arch-x86"]
+  common --> gba[arch-gba]
+  eval --> gba
+  common --> others["arch-mips / arch-x86"]
   eval --> cranelift[ir-cranelift]
   passes --> analysis[ir-analysis]
   analysis --> index[ir-index]
@@ -31,11 +34,23 @@ graph LR
   analysis --> sat[ir-sat]
   cranelift --> sat
   analysis --> lean[ir-lean]
-  report --> save[emerald-save]
-  sat --> save
-  save --> cli[ir-cli]
-  report --> cli
+  gba --> image[gba-image]
+  gba --> replay[gba-replay]
+  analysis --> replay
+  cranelift --> replay
+  report --> cli[ir-cli]
+  sat --> cli
+  image --> cli
+  replay --> cli
+  others --> cli
+  sat --> save[emerald-save]
+  image --> save
+  replay --> save
 ```
+
+`emerald-save` is a leaf: no crate depends on it. `ir-fuzz` itself needs only
+`ir-core`; its oracle tests drive `ir-eval`, `ir-passes`, `ir-cranelift`,
+`ir-sat` and `ir-lean` as dev-dependencies.
 
 | Crate | Role |
 |---|---|
@@ -51,14 +66,16 @@ graph LR
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
 | `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `n64` |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
-| `emerald-save` | Self-contained Emerald save-sector showcase plus mGBA trace replay |
+| `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
+| `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
+| `emerald-save` | Self-contained Emerald save-sector showcase and button-input solving (leaf crate) |
 
 ## Quickstart
 
 ```sh
 # Offline gate (what CI tier 1 runs)
 cargo test --locked --workspace
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Inspect the embedded fixtures (no external files)
 cargo run --release -p ir-cli --bin custom-ir -- inspect --fixture thumb --format brief
@@ -91,19 +108,42 @@ custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
 
 ### Formal and oracle checks (CI tier 2)
 
+These need Lean 4 (elan, or `LEAN_BIN`), the `z3` CLI and `uv`; no ROM.
+
 ```sh
-cargo test --locked -p ir-lean -- --ignored          # Lean 4 kernel suite (elan; or LEAN_BIN)
+cargo test --locked -p ir-lean -- --ignored          # Lean 4 kernel suite
+cargo test --locked -p ir-core --test smt -- --ignored               # Z3 CLI checks (3)
+cargo test --locked -p arch-mips --test control -- --ignored         # Z3 delay-slot controls (1)
 uv run tools/verify_rules.py                         # Z3 over all rewrite rules + pack registry check
+uv run tools/verify_equiv.py                         # Z3 translation-validation cases
 IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture
-uv run tools/diff_gba.py --egglog --require-real-fixtures   # Unicorn sweeps: also diff_mips, diff_x86
-uv run tools/diff_native.py --aot                    # native JIT/AOT parity
-uv run tools/diff_mgba.py --real                     # live mGBA capture and replay
 ```
 
 The differential fuzzer drives `ir-eval`, the Cranelift JIT (callback and fast
-memory-window paths), the SAT bit-blaster, SMT-LIB2/Z3 and the Lean semantics on
-the same generated functions. A mismatch prints the seed, case index and printed
-IR; reproduce it with `IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
+memory-window paths), the SAT bit-blaster, Z3 and the Lean semantics on the same
+generated functions, including traps, the host input stream and floating point
+(which SAT, Z3 and Lean do not model; the report counts eligible and agreeing
+runs per oracle). Z3 runs as one `z3 -in` process (`IR_FUZZ_Z3` overrides the
+executable). A failure prints the seed, case and IR, plus the input of a
+concrete run and, for Z3, the query kind (a translation-validation query
+covers every input); reproduce it with `IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
+
+### Manual / local sweeps
+
+Not run in CI: they need Unicorn, a built mGBA, native toolchains or the matched
+Emerald ELF/ROM. The ignored Rust tests read the checkout only from
+`$POKEEMERALD_DIR`; `diff_gba.py` also takes `--elf`, `diff_mgba.py` and
+`diff_save.py` also take `--checkout DIR`.
+
+```sh
+export POKEEMERALD_DIR=../Github/pokeemerald
+uv run tools/diff_gba.py --egglog --require-real-fixtures   # Unicorn sweeps; also diff_mips.py, diff_x86.py
+uv run tools/diff_native.py --aot                    # native JIT/AOT parity
+uv run tools/diff_mgba.py --real                     # live mGBA capture and replay; --mgba-build DIR names a
+                                                     # shared-core Unix Makefiles build other than the default
+uv run tools/diff_save.py --real                     # SAT-built save sector checked in Unicorn
+cargo test --locked -p emerald-save -- --ignored     # real-ROM damage_alignment, damage_spill
+```
 
 ### The sibling SAT solver
 

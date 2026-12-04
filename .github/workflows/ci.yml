@@ -2,6 +2,8 @@ name: ci
 
 # Tier 1 is the offline gate every commit must pass: no ROM, emulator, solver,
 # prover or Python. Tier 2 runs the formal and oracle suites with Lean 4 and Z3.
+# Manual sweeps (Unicorn, mGBA, native toolchains, the real ROM) stay local; see
+# the README.
 #
 # ir-sat depends on the sibling repository by path (../sat_solver). Until it is
 # hosted, these jobs need it checked out next to this workspace; replace the
@@ -11,6 +13,12 @@ on:
   push:
   pull_request:
 
+permissions: read-all
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_OFFLINE: "false"
@@ -19,6 +27,7 @@ jobs:
   offline:
     name: Tier 1 - offline tests and clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,9 +37,9 @@ jobs:
         with:
           repository: OWNER/sat_solver # placeholder until sat_solver is published
           path: sat_solver
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install the pinned toolchain (rust-toolchain.toml, with clippy)
+        working-directory: custom_ir
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: custom_ir
@@ -41,7 +50,7 @@ jobs:
         working-directory: custom_ir
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests (includes the offline three-oracle differential fuzzer)
         working-directory: custom_ir
         env:
@@ -52,6 +61,7 @@ jobs:
     name: Tier 2 - Lean, Z3 and the five-oracle fuzzer
     needs: offline
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,25 +70,42 @@ jobs:
         with:
           repository: OWNER/sat_solver # placeholder: same sibling checkout as tier 1
           path: sat_solver
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        working-directory: custom_ir
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: custom_ir
+      # hashFiles is relative to the job workspace, which holds the custom_ir checkout.
+      - name: Cache elan and the pinned Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('custom_ir/crates/ir-lean/lean-toolchain') }}
       - name: Install elan (Lean toolchain pinned by crates/ir-lean/lean-toolchain)
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Install the z3 CLI
+        run: sudo apt-get update && sudo apt-get install -y z3
       - uses: astral-sh/setup-uv@v5
       - name: Lean 4 kernel suite
         working-directory: custom_ir
         run: cargo test --locked -p ir-lean -- --ignored
+      - name: Ignored Rust Z3 CLI tests (ir-core smt x3, arch-mips control x1)
+        working-directory: custom_ir
+        run: |
+          cargo test --locked -p ir-core --test smt -- --ignored
+          cargo test --locked -p arch-mips --test control -- --ignored
       - name: Z3 rewrite-rule suite and pack-registry consistency
         working-directory: custom_ir
         run: uv run tools/verify_rules.py
       - name: Z3 translation-validation suite
         working-directory: custom_ir
         run: uv run tools/verify_equiv.py
-      - name: Five-oracle differential fuzzer (ir-eval, Cranelift, SAT, Z3, Lean)
+      - name: Five-oracle differential fuzzer (ir-eval, Cranelift, SAT, z3 -in, Lean)
         working-directory: custom_ir
         env:
           IR_FUZZ_CASES: "256"

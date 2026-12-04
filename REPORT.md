@@ -8,148 +8,237 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
-## Hardening round (from `73051a59c4`)
+## Stabilization round (from `4f032b5`)
+
+A second independent review of `4f032b5` found no IR-semantics or core-solver
+soundness bugs, but defects in the newest surfaces: optional `via_call`
+evidence, the `custom-ir` CLI, the five-oracle fuzzer, `emerald-save` layering,
+and docs/CI. This round fixes them in five milestones. Three scoped review
+rounds followed; their fixes are separate commits per milestone.
 
 | Commit | Milestone | Offline passed / ignored |
 |---|---|---:|
-| `1efb806ebb` | Audit fixes and defensive bounds (below) | 822 / 22 |
-| `4522ab7` | Five-oracle differential IR fuzzer (`ir-fuzz`) | 823 / 23 |
-| `f9424f2` | `ir-analysis` split into `ir-analysis` / `ir-index` / `ir-report`; `smoke_ir` removed | 826 / 23 |
-| `5198360` | One `custom-ir` binary (`ir-cli`); `--checkout` / `POKEEMERALD_DIR` | 841 / 23 |
-| M5 commit | README, status map, this report, `docs/HISTORY.md`, two-tier CI; `custom-ir query --help` | 841 / 23 |
+| `131409e9b2` | M1 optional-evidence isolation | 848 / 23 |
+| `a5b0d9b7c1` | M2 CLI verdicts, Lean/report polish, Review #1 residuals | 857 / 23 |
+| `f447cbabc1` | M3 fuzzer rigor | 860 / 23 |
+| `b281e64970` | M4 `gba-image` / `gba-replay`, cyclic affine-projection reference | 865 / 23 |
+| `150538df4b` `622777d291` `6f36859acd` `65e727bf3b` | Review round 1 fixes (M1–M4) | 868 / 23 |
+| `735ec983bd` `21a78c3ec1` `d55c556a1f` `1accc71ca3` | Review round 2 fixes | 869 / 23 |
+| `667c7e148e` `34e49ae10d` `7cef406d41` | Closure review fixes | 869 / 24 |
+| M5 commit | Docs, CI hardening, `rust-toolchain.toml`, this report | 869 / 24 |
 
-### Audit fixes, each with a regression test
+### Review #2 findings, closed
 
-1. `GbaBus` accepts `align == 1` or the natural width, so `--assume-aligned-loads`
-   (checked) views replay through the real bus; a misaligned checked read is
-   rejected before the host or any writeback (`arch-gba` `transfer.rs`).
-2. Cranelift uses inline stack probes (no `__cranelift_probestack` relocation). A
-   host panic payload is moved out of the `extern "C"` callback and dropped on
-   the Rust side; a payload whose destructor itself panics no longer aborts
-   (`ir-cranelift/tests/panic.rs`).
-3. In `ir_sat::spec::differential`, a statically present op the bus rejects
-   disables fast memory windows instead of failing the run; reached ops are
-   still checked exactly by the slow path (`spec_native.rs`).
-4. Explicit real runs with a missing ROM/ELF exit non-zero in Rust and `tools/`;
-   nothing prints `SKIP` for an explicit request (`emerald-save/tests/cli.rs`,
-   `ir-cli/tests/cli.rs`).
-5. `cse::local` replay tests: per-output aliasing of `adc`/`sbb`, a use numbered
-   before its dominator, and negative controls (memory, registers, faulting FP).
-6. `tools/verify_rules.py` derives its pack list from the Rust `RULES` registry and
-   fails on any drift from `RulePacks::names` or `rules/*.egg`; a Rust unit test
-   checks the same.
-7. Imported callee summaries keep at most 256 parameter-access witnesses,
-   shortest forwarding distance first (positive evidence only, so no soundness
-   flag changes). `rewrite_corpus` rejects residual register-targeted branches
-   that are not ABI returns, so "complete" metrics never count partial CFGs.
+1. **`via_call` is optional evidence.** The delegated walk is memoized per first
+   callee and runs on its own budget (`DelegationLimits`: region and per-root
+   work). Exhaustion marks the function truncated with a diagnostic and never
+   fails the SCC. The diagnostic names its cause: this walk's budget, or a callee
+   export that was already incomplete. A function whose export is capped at 256
+   witnesses says how many its callers see. Grounding runs only when a witness
+   exists. Local witnesses spend nothing from the primary budget.
+2. **Bounded records.** At most 4,096 delegated witnesses per function are kept,
+   round-robin over fields, with an omitted count. `Index::write` fits every row
+   to the 16 MiB record limit by dropping optional evidence (witnesses by depth,
+   then notes down to a bare marker). The driver's census counts the rows as
+   published (`Index::fitted`).
+3. **Planner cache failures** rediscover the body for planning and keep the
+   cached record for the region pass; if rediscovery fails, call sites keep
+   generic summaries with a diagnostic.
+4. **Briefs** show `delegated indexed accesses (via_call)` separately from local
+   indexed accesses.
+5. **CLI verdicts:** `verify` keeps running when stdout closes and exits with its
+   verdict (0 proof/pass, 1 counterexample, 2 error); other stdout errors still
+   fail. `help query`/`query --help` print query usage; `help n64` equals
+   `n64 --help`.
+6. **Lean and report:** Lean 4 command and term tokens (including
+   `initialize`/`builtin_initialize`) cannot name a definition; `ir-report`'s
+   `render` module is private.
+7. **ABI return proof** (`rewrite_corpus`): a forward must-analysis of entry-SP
+   slots that hold the entry return address. It meets block arguments that agree
+   on every edge and tracks SP-derived values stored to memory and reloaded.
+   O32 is handled: offsets are compared modulo 2^32, and a `sw $ra` spill returns
+   only through a sign-extending reload. All four fixtures and the five Emerald
+   functions still link as complete functions.
+8. **Byte order:** multi-byte fields carry their byte order, so a big-endian
+   store and a little-endian load at one offset no longer meet in the Retypd
+   closure; 1-byte accesses stay endian-neutral.
+9. **Residual tests:** a Cranelift frame above 16 KiB (2,304 live spills,
+   checked prologue probe) and a GBA save-bus access rejected before any side
+   effect.
+10. **Fuzzer, layering, affine baseline, docs and CI:** see the sections below.
 
 ### Five-oracle differential fuzzer
 
-`crates/ir-fuzz` generates verified functions from `(seed, case)`, cycling six
-shapes (straight, diamond, bounded loop, memory, registers, call). Generation is
-biased to `bv1`, widths 2-8, 16/32, 63/64/65, 17/33/96/127/128 (up to 192 via
-`concat`); shift/rotate counts at, above and far beyond the width; division and
-remainder by zero and `INT_MIN / -1`; `adc`/`sbb` carry and borrow; every
-conversion, `select`, `extract`, `byte_select`, `lane_map` and comparison; phi
-merges with randomly numbered blocks; loops of at most seven iterations; calls
-resumed after the host changes registers; and little/big-endian, aligned and
-unaligned memory over a JIT-mapped window and a callback-only window. Inputs
-cover 0, 1, all ones, `INT_MIN`, `INT_MAX`, alternating bits and random values.
-A 64-bit digest of every dominating value is returned, so a wrong result
-anywhere is observable.
+`crates/ir-fuzz` generates verified functions from `(seed, case)` over nine
+shapes: straight, diamond, bounded loop, memory, registers, call, trap (host
+notifications and `trap_exit`), input (the deterministic `read_input` stream,
+mirrored in Lean) and float (IEEE operations under random formats, policies and
+rounding modes). The digest folds every 64-bit limb of every value, including
+middle and partial top limbs.
 
-| Tier | Cases / inputs | Oracles (agreeing runs) |
-|---|---|---|
-| Offline (`cargo test`, about 1.4 s) | 96 / 288 | `ir-eval` 288, Cranelift callbacks 288, Cranelift fast window 288, SAT exact 80, SMT-LIB2 emitted 213 |
-| Deep (`IR_FUZZ_CASES=256 … -- --ignored`) | 256 / 768 | `ir-eval` 768, Cranelift 768 + 768, SAT exact 642, Z3 588 `unsat`, Lean 768 kernel-checked |
+Each oracle reports the runs or queries it is eligible for and the ones that
+agree; agreement equal to eligibility is asserted.
 
-During development the deep tier also ran 400 cases (1,200 inputs, seed
-`0x1234abcd`) with zero mismatches. It found no real semantic bug; the only
-failure it reported was a harness bug (a call-only, event-free case classified
-as pure), which was fixed. A deliberate mutation of `ir-eval`'s signed division
-by zero was caught on the first offline case. The SAT oracle proves `f(x) == y`
-for returns, final registers and both memory windows under an exact contract;
-Z3 checks event-free acyclic cases concretely and the rest as `f ≡
-canonicalize(f)`. The Lean oracle is the new fuel-bounded `runFunction`
-operational semantics in `crates/ir-lean/src/semantics.lean`.
+| Oracle | Offline: eligible / agreeing | Deep (256 cases): eligible / agreeing | Unit |
+|---|---:|---:|---|
+| `ir-eval` (reference) | 324 / 324 | 768 / 768 | runs |
+| Cranelift, callbacks | 324 / 324 | 768 / 768 | runs |
+| Cranelift, fast window | 324 / 324 | 768 / 768 | runs |
+| SAT exact (`f(x) == y`) | 61 / 61 | 438 / 438 | returning runs without FP, input or traps |
+| Z3 concrete | 78 emitted / not run | 186 / 186 `unsat` | one query per event-free acyclic run |
+| Z3 translation validation | 48 emitted / not run | 111 / 111 `unsat` | one query per acyclic function |
+| Lean (`decide`, full traces) | 288 runs emitted / not run | 687 / 687 runs (229 cases, 825 exits) | every exit, calls resumed as `drive` does |
 
-### Crates after the split (Rust lines)
+Fast window: offline 80 accesses, 68 direct; deep 193 accesses, 163 direct.
+Offline runs 108 cases with one SAT input per case, in 1.4 s; the deep tier runs
+all inputs. Z3 runs in one `z3 -in` process (`IR_FUZZ_Z3` overrides the
+executable) with strict per-query markers. Lean checks one kernel `example` per
+run over its entire exit trace. FP cases are counted ineligible for SAT, Z3 and
+Lean rather than weakened. A failure prints seed, case, input, Z3 query kind
+and IR.
 
-| Crate | Lines | Was |
-|---|---:|---|
-| `ir-analysis` | 33,950 | 44,438 (the whole of L2 plus index and rendering) |
-| `ir-index` | 5,685 | in `ir-analysis` |
-| `ir-report` | 4,930 | in `ir-analysis` |
-| `ir-cli` | 10,136 | CLI examples in `emerald-save` (12,006 → 4,991) and `arch-mips` (6,081 → 3,140) |
-| `ir-fuzz` | 1,329 | new |
+**Mutation checks.** `cargo-mutants` is not installed offline, so a
+deterministic mutant-control table stands in for it. Each row injects one fault
+and must be killed by the intended oracle with a semantic verdict: a SAT
+counterexample, or a native run that completes every exit and differs. A
+solver or execution error does not count as a kill.
 
-`ir-analysis` no longer depends on `flate2`, `tempfile` or `egglog`; `ir-lean` and
-`ir-sat` depend only on `ir-analysis` from the L2 crates.
+| Fault | Oracle | Killing case |
+|---|---|---:|
+| wide value, middle limb (bit 64) | Cranelift | 12 |
+| wide value, middle limb (bit 96) | SAT | 12 |
+| signed division computed unsigned | Cranelift | 0 |
+| arithmetic shift computed logical | SAT | 46 |
+| fast-window write not reaching the host | Cranelift fast window | 12 |
+| trap exit reason | Cranelift | 42 |
+| trap notification dropped | Cranelift | 6 |
+| FP rounding mode | Cranelift | 197 |
+| input stream source | Cranelift | 7 |
+| wrong concrete return constant (deep) | Z3: `sat` | first concrete case |
+| corrupted final exit of a later input's call trace (deep) | Lean: `decide` fails at that example | first call case |
 
-## Verification on the M5 tree
+Offline kill rate: 9/9; deep: 2/2. The deep controls draw their own cases from
+the seed's stream (`deep_solver_controls_are_killed`), so any `IR_FUZZ_CASES`
+leaves them reachable.
 
-Commands run with `CARGO_NET_OFFLINE=true` and
-`POKEEMERALD_DIR=../Github/pokeemerald` where a ROM is needed. Cargo prints two
-lint-inheritance *manifest* notices from the sibling `sat_solver` checkout; there
-are no workspace warnings.
+### Cyclic affine-projection baseline
 
-| Check | Result |
-|---|---|
-| `cargo test --locked --workspace` | 841 passed, 0 failed, 23 ignored |
-| `cargo clippy --locked --all-targets -- -D warnings` | exit 0 |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed |
-| `uv run tools/verify_rules.py` | 140 rules proved plus negative controls; registry: 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` |
-| `uv run tools/verify_equiv.py`; ignored Z3 tests (`ir-core --test smt`, `arch-mips --test control`) | all 17 translation cases as expected; 3 + 1 passed |
-| Five-oracle deep fuzzer, 256 cases | 0 mismatches (counts above) |
-| `uv run tools/diff_gba.py --egglog --require-real-fixtures` | 10,240 sequences + 29 real fixture runs matched |
-| `uv run tools/diff_mips.py`; `uv run tools/diff_x86.py` | 167 MIPS64 BE and 916 x86-64 sequences matched |
-| `uv run tools/diff_native.py --aot` | 12 native/eval/Unicorn cases, 4 fault cases, 2 linked AOT invocations |
-| `uv run tools/diff_mgba.py --real` | 12 windows, 162 steps, 81 CPU bus actions, 1,076 DMA actions, 2 IRQ transitions, 53 audited native fast hits |
-| `uv run tools/diff_save.py --real` | Unicorn accepted the SAT-built sector and rejected both one-bit corruptions |
-| Ignored real-ROM tests (`damage_alignment`, `damage_spill`) | 1 + 1 passed |
-| `custom-ir verify` positive controls | 3 exact UNSAT proofs with CNF/DRAT (`GetCameraCoords`, `SetCameraCoords`, `GetBackgroundEventAtPosition --assume-aligned-loads`); 6 × 10,000 differential cases passed (`CalculateChecksum`, `__divsi3`, `__udivsi3`, `__modsi3`, `GetItemHoldEffect`, `SanitizeItemId`; not proofs) |
-| `custom-ir verify` negative controls | exit 1 with counterexamples for 3 mutants (camera get/set, checksum) and the lossless unaligned search |
+`crates/ir-analysis/src/solve/projection_oracle.rs` is an independent reference
+for affine field projection. It enumerates every backward walk with an
+explicit simple path per SCC (widened after a revisit) and has its own SCCs
+and transfer table. It does not use the production `Cycle` classifier, memo
+scoping or zero-step shortcut. Hand-derived golden rows cover:
 
-### `custom-ir` smoke checks on Emerald
+- copy and alignment cycles with no displacing edge;
+- one-source cycles through `Exact` and `AbiWord` edges, including wrapping and
+  non-canonical word offsets;
+- a general two-source cycle;
+- a mixed `Exact` / `Alignment` / `AbiWord` cycle with `AbiWord` and
+  `Alignment` edges entering it, and an aligned demand leaving it.
+
+The goldens check offsets, all four kinds (`Direct`, `Inherited`, `Aligned`,
+`Logical`) and merged witnesses. A 600-seed comparison asserts that walks
+traverse cycles of every production class at least 20 times; SCCs no affine
+result reaches are excluded. Two classifier mutants fail these tests.
+
+### Crates (Rust lines)
+
+| Crate | `4f032b5` | Now | Workspace dependencies |
+|---|---:|---:|---|
+| `ir-core` | 4,840 | 4,840 | — |
+| `ir-eval` | 3,912 | 3,912 | `ir-core` |
+| `ir-passes` | 7,633 | 8,037 | `arch-common`, `ir-core`, `ir-eval` |
+| `ir-analysis` | 33,950 | 34,799 | `arch-common`, `ir-core`, `ir-passes` |
+| `ir-index` | 5,685 | 6,170 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-report` | 4,930 | 5,032 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
+| `ir-sat` | 11,562 | 11,562 | `arch-common`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes`, `../sat_solver` |
+| `ir-cranelift` | 5,138 | 5,218 | `ir-core`, `ir-eval` |
+| `ir-lean` | 2,295 | 2,342 | `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-fuzz` | 1,329 | 2,019 | `ir-core` (oracles as dev-dependencies) |
+| `ir-cli` | 10,144 | 10,277 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
+| `gba-image` | — | 363 | `arch-common`, `arch-gba`, `ir-core` |
+| `gba-replay` | — | 1,344 | `arch-common`, `arch-gba`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes` |
+| `emerald-save` | 4,991 | 3,293 | leaf: no crate depends on it |
+| `arch-common` / `arch-gba` / `arch-mips` / `arch-x86` | 188 / 4,859 / 3,140 / 2,810 | 188 / 4,917 / 3,140 / 2,810 | `ir-core` (`arch-gba` also `ir-eval`) |
+
+`gba-image` holds cartridge parsing, verified ROM/ELF agreement, executable
+ARM/Thumb ranges and `--checkout` resolution; `ir-cli` builds the report's
+`ImageMapping` and the index's `ObjectName` from it. Trace replay needs the
+canonicalizer, fact-guided optimization and Cranelift, so it is its own crate
+rather than widening `gba-image`'s dependencies.
+
+## Verification on the final tree
+
+Commands ran with `CARGO_NET_OFFLINE=true` where offline, the pinned Rust
+1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and `POKEEMERALD_DIR=../Github/pokeemerald`
+for ROM runs. Wall times are one serial run each.
+
+| Check | Result | Time |
+|---|---|---:|
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | cached |
+| `cargo test --locked --workspace` | 869 passed, 0 failed, 24 ignored | 62.8 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 16.7 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.2 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; counts above; 0 mismatches | 131.3 s |
+| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
+| `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.2 s |
+| `cargo build --locked --release -p ir-cli` | exit 0 | 19.5 s |
+| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | — |
+| Full Emerald index, release `custom-ir` | 15,913 records (15,882 analyzed, 31 failed), 1,875,993 bytes, no `via_call` truncation marker; 78.4 s wall, 805,528 KiB peak RSS | 78.4 s |
+| `cargo metadata` | no crate depends on `emerald-save` | — |
+
+### `custom-ir` smoke checks
 
 ```text
-$ custom-ir inspect --real --symbol CalculateBaseDamage --max-functions 1 --format brief \
-    --view clean --mem2reg --use-summaries --project project --index target/retypd-datalog/final/emerald-all.index
-Brief "Emerald ELF query" — L3 projected from clean private-stack mem2reg L1; 1 analyzed / 1 discovered functions
+$ custom-ir help | help inspect | help query | help verify | help n64     # each exit 0
+$ custom-ir {inspect,query,verify,n64} {--help,-h}                         # each exit 0
+help query == query --help; help n64 == n64 --help; help query != help inspect
 
-$ custom-ir query emerald-all.index --global-struct gSaveBlock1Ptr --offset +0x490 --witness-limit 5
+$ custom-ir verify --demo GetCameraCoords --mutant | head -n 0   # exit 1 (counterexample)
+$ custom-ir verify --demo GetCameraCoords --mutant | true        # exit 1
+$ custom-ir verify --demo GetCameraCoords | head -n 0            # exit 0 (proof)
+$ custom-ir verify --demo GetCameraCoords --replay /nonexistent.json | head -n 0   # exit 2
+
+$ custom-ir inspect --real --symbol TakeBerryPowder --max-functions 1 --format brief --index emerald.index
+    indexed callee 0x80246ac/1 "HasEnoughBerryPowder_" (snapshot evidence only):
+      local indexed accesses: globals R=1 W=0; through pointer cells R=0 W=0
+        global 0x3005d90:bv32 "gSaveBlock2Ptr" [ELF] R=1 W=0
+      delegated indexed accesses (via_call): callee sites, not local operations; through pointer cells R=1 W=0
+        pointer-cell 0x3005d90:bv32 field +0x1f4 access=bv32 "gSaveBlock2Ptr" [ELF] R=1 W=0 (witnesses 1; immediate callees 1)
+
+$ custom-ir query emerald.index --global-struct gSaveBlock1Ptr --offset +0x490 --witness-limit 1
   field +0x490 bv32 R0 W0; via_call R20 W10
-    R … via_call caller=Cmd_getmoneyreward@0x804e6d8/ctx1 callee=AddMoney@0x80e5154/ctx1 … leaf=GetMoney@0x80e5114/ctx1
-
-$ custom-ir query emerald-all.index --callees SetBoxMonData
-Callees of SetBoxMonData@0x806ad9c/ctx1
-  direct (proved) -> CalculateBoxMonChecksum@0x8068c78/ctx1 at 0x806adf4/ctx1 continuation-reads=[0]
-
-$ custom-ir inspect --real --checkout /nonexistent; echo $?
-custom-ir inspect: missing pokeemerald.elf or pokeemerald.gba in /nonexistent
-1
 ```
+
+Before this round the closed-pipe `--mutant` run exited 0 and `help query`
+printed the `inspect` usage.
 
 ### Invariants
 
-- `rg unsafe crates/` matches two prose comments in `ir-analysis` and the
-  `ir-cranelift` manifest lint comment; the only code is
-  `crates/ir-cranelift/src/lib.rs` (`#[allow(unsafe_code)]` at line 226, the
-  `unsafe` block at line 253). `unsafe_code = "forbid"` everywhere else.
-- `rg "sorry|axiom |admit|native_decide" crates/ir-lean/src/` is empty.
-- `crates/ir-analysis/Cargo.toml` has no `flate2`, `tempfile` or `egglog`.
-- `rg "Github/pokeemerald" crates/ tools/` is empty; `crates/smoke_ir` is gone.
+- The only `unsafe` code is `crates/ir-cranelift/src/lib.rs`
+  (`#[allow(unsafe_code)]` at line 226, the block at line 253);
+  `unsafe_code = "forbid"` elsewhere.
+- `crates/ir-lean/src/` contains no `sorry`, `admit`, `axiom` or `native_decide`
+  outside the list of reserved identifiers it rejects.
+- No Rust code in `crates/` runs Python; Z3 and Lean are invoked directly.
+- The crate graph is acyclic; `rust-toolchain.toml` pins 1.100.0 with clippy.
 
 ## Boundaries
 
 - **Lossless is a replay contract** against a supplied host, not a hardware
   proof. The GBA lifter models the ARM7TDMI, not a cycle-accurate console.
 - **SMT and SAT equivalence** reject cyclic CFGs and floating point rather than
-  prove weakened substitutes; the fuzzer's Z3 tier therefore covers acyclic
-  cases, and calls only through translation validation.
+  prove weakened substitutes; the fuzzer's Z3 tier covers acyclic cases, and
+  calls only through translation validation. FP runs are checked by `ir-eval`
+  and Cranelift only.
 - **L2 is evidence, not a C declaration**: a finite Retypd-style solver over
   observed labels. Shapes, clusters and witnesses do not prove alias identity,
-  object bounds or source types. Imported witness lists are capped (above).
+  object bounds or source types. Delegated witnesses are capped per function and
+  per export; caps and budget cuts are marked.
+- **The ABI return proof** in `rewrite_corpus` assumes an ABI-private frame:
+  stores through pointers this function did not derive from SP (or reload from
+  where it stored one) do not alias its frame, and callees do not write the
+  caller's return-address slot.
 - **Differential receipts are tests, not proofs**; L3 applies only receipts
   issued for exact bytes in a byte-matched project image.
 - **CI** needs the sibling `sat_solver` checkout; the workflow marks where it
