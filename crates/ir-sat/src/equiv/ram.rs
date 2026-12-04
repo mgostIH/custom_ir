@@ -25,9 +25,11 @@ use super::ObservationKind;
 use crate::word::{self, bits_of, is_set};
 
 /// The callee-private stack frame `[sp - frame, sp)` below the entry stack pointer, as in
-/// `ir_analysis::view::PRIVATE_STACK_CONTRACT`: its final bytes are not observed, and an
-/// access whose address does not depend on the entry stack pointer never touches it.
-/// The entry stack pointer is assumed aligned and at least `frame` (no wrap-around).
+/// `ir_analysis::view::PRIVATE_STACK_CONTRACT`: its final bytes are not observed, and a
+/// completed access whose address does not depend on the entry stack pointer never
+/// touches it. A block argument bound after a branch on the entry stack pointer
+/// depends on it. The stack-pointer register is at most 64 bits wide, and its entry
+/// value is assumed aligned and at least `frame` (no wrap-around).
 #[derive(Clone, Copy, Debug)]
 pub struct PrivateStack {
     pub sp: RegId,
@@ -194,6 +196,9 @@ struct State {
     memory: Term,
     /// (tag, value) per ordered host event.
     events: Vec<(Term, Term)>,
+    /// The conjunction of the branch conditions on this path that depend on the entry
+    /// stack pointer, once there is one (see `enter`).
+    sp_guard: Option<Term>,
 }
 
 impl State {
@@ -278,6 +283,9 @@ impl Engine {
             Some(stack) => {
                 let sp = initial[&stack.sp];
                 let width = s.width(sp);
+                if width > 64 {
+                    return Err("private stack pointer wider than 64 bits".into());
+                }
                 if width < 64 && stack.frame >> width != 0 {
                     return Err("private frame larger than the stack pointer's address space".into());
                 }
@@ -366,7 +374,10 @@ impl Engine {
             let reaches = s.bvult(before, count_t);
             let overlaps = s.or2(starts_inside, reaches);
             let outside = s.not(overlaps);
-            let assumed = s.implies(path, outside);
+            // Only an access that completes touches memory; a faulting one stops first.
+            let completes = s.not(fault);
+            let active = s.and2(path, completes);
+            let assumed = s.implies(active, outside);
             self.domain = s.and2(self.domain, assumed);
         }
         Ok(fault)
@@ -381,7 +392,9 @@ impl Engine {
             registers: self.initial.values().copied().collect(), memory: self.memory, events: Vec::new(),
         };
         let values = f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect();
-        let start = State { path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new() };
+        let start = State {
+            path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new(), sp_guard: None,
+        };
         let mut paths = Paths { pending: Vec::new(), clipped: none, max_blocks: limits.max_blocks, remaining: limits.max_states };
         paths.push(s, Cursor { state: start, block: 0, depth: 1, next_inst: 0 });
         'path: while let Some(Cursor { mut state, block, depth, next_inst }) = paths.pending.pop() {
@@ -477,10 +490,16 @@ impl Engine {
                 ast::Term::BranchIf { cond, yes, no } => {
                     let cond = state.operand(s, cond);
                     let cond = is_set(s, cond);
+                    let on_sp = self.window.is_some_and(|(_, _, sp)| self.stack_derived(cond, sp));
+                    let s = &mut self.s;
                     let not_cond = s.not(cond);
                     let mut other = state.clone();
                     other.path = s.and2(state.path, not_cond);
                     state.path = s.and2(state.path, cond);
+                    if on_sp {
+                        other.sp_guard = Some(other.sp_guard.map_or(not_cond, |g| s.and2(g, not_cond)));
+                        state.sp_guard = Some(state.sp_guard.map_or(cond, |g| s.and2(g, cond)));
+                    }
                     let cursor = enter(s, f, depth, other, no);
                     paths.push(s, cursor);
                     let cursor = enter(s, f, depth, state, yes);
@@ -555,7 +574,19 @@ impl Engine {
 fn enter(s: &mut Terms, f: &Function, depth: usize, mut state: State, edge: &Edge) -> Cursor {
     let block = edge.block.0 as usize;
     // Evaluate all incoming values before replacing any parameter (including loop phis).
-    let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
+    // After a branch on the entry stack pointer, an argument is `ite(guard, v, !v)`:
+    // equal to `v` on this path, and dependent on the stack pointer like the choice of
+    // value a `select` would make.
+    let args: Vec<_> = edge.args.iter().map(|arg| {
+        let value = state.operand(s, arg);
+        match state.sp_guard {
+            Some(guard) => {
+                let flipped = s.bvnot(value);
+                s.ite(guard, value, flipped)
+            }
+            None => value,
+        }
+    }).collect();
     state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
     Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0 }
 }

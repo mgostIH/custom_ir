@@ -291,6 +291,55 @@ fn an_empty_private_frame_excludes_no_access() -> Result<(), String> {
 }
 
 #[test]
+fn the_frame_contract_never_assumes_a_fault_away() -> Result<(), String> {
+    // With sp == frame == 8 the frame is [0, 8). A misaligned read at 1 and a read
+    // wrapping past the top both fault before touching memory, so the contract must not
+    // exclude them.
+    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let quiet = parse("fn @f() -> bv8 { entry: ret 0:bv8 }")?;
+    for read in ["read_mem[bv16, le, align=2] 1:bv64", "read_mem[bv16, le, align=1] 0xffffffffffffffff:bv64"] {
+        let probe = parse(&format!("fn @f() -> bv8 {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %hit: bv1 = eq %sp, 8:bv32
+                br_if %hit, probe, done
+            probe:
+                %x: bv16 = {read}
+                ret 0:bv8
+            done:
+                ret 0:bv8
+        }}"))?;
+        let cex = mismatch(&probe, &quiet, &tight)?;
+        assert_eq!((cex.left.exit, cex.registers[&SP].low_u64()), (RamExit::Fault, 8), "{read}");
+    }
+    Ok(())
+}
+
+#[test]
+fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<(), String> {
+    // The address reaches the load block as an argument picked by `sp == 8`; at sp == 8
+    // it is 0, inside the frame [0, 8), so the contract does not exclude that run.
+    let picked = parse("fn @f() -> bv1 {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %hit: bv1 = eq %sp, 8:bv32
+            br_if %hit, load(0:bv64), load(0xffffffffffffffff:bv64)
+        load(%at: bv64):
+            %x: bv8 = read_mem[bv8, le, align=1] %at
+            ret %hit
+    }")?;
+    let never = parse("fn @f() -> bv1 { entry: ret 0:bv1 }")?;
+    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let cex = mismatch(&picked, &never, &frame)?;
+    assert_eq!(cex.registers[&SP].low_u64(), 8);
+    // A stack pointer wider than 64 bits has no frame in the 64-bit address space.
+    let wide = parse("fn @f() -> bv8 { entry: %sp: bv128 = read_reg[13, bv128]\n ret 0:bv8 }")?;
+    let error = verify_ram_equivalence(&wide, &wide, &frame, RamLimits::default()).err().ok_or("expected an error")?;
+    assert!(error.contains("wider than 64 bits"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn unbounded_loops_are_inconclusive_not_equivalent() -> Result<(), String> {
     let spin = parse("fn @spin(%n: bv32) -> bv32 {
         entry:
