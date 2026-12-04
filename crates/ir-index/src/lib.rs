@@ -444,18 +444,30 @@ impl Index {
 
     fn read_jsonl(mut input: impl BufRead) -> Result<Self, String> {
         let mut buffer = Vec::new();
+        // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
+        // trailer may use the extra allowance.
         let mut remaining = MAX_INDEX_BYTES + TRAILER_ALLOWANCE;
+        let within_rows = |remaining: usize| {
+            if remaining < TRAILER_ALLOWANCE { Err("index exceeds total byte limit".to_owned()) } else { Ok(()) }
+        };
         let Some(Record::Header { version, header, annotations }) = next_record(&mut input, &mut buffer, &mut remaining, 1)? else {
             return Err("missing index header".into());
         };
+        within_rows(remaining)?;
         if !(OLDEST_READABLE..=VERSION).contains(&version) {
             return Err(format!("unsupported index version {version} (expected {OLDEST_READABLE} to {VERSION})"));
         }
         let mut index = Self { header, annotations, ..Self::default() };
         for line in 2.. {
             match next_record(&mut input, &mut buffer, &mut remaining, line)? {
-                Some(Record::Object { data }) => index.objects.push(data),
-                Some(Record::Function { data }) => index.functions.push(data),
+                Some(Record::Object { data }) => {
+                    within_rows(remaining)?;
+                    index.objects.push(data);
+                }
+                Some(Record::Function { data }) => {
+                    within_rows(remaining)?;
+                    index.functions.push(data);
+                }
                 Some(Record::End { objects, functions, delegation_truncated }) => {
                     if objects != index.objects.len() || functions != index.functions.len() {
                         return Err("index trailer counts do not match records".into());
