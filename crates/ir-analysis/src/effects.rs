@@ -1256,7 +1256,7 @@ pub fn summarize_region(
                         component: &component, eligible: &eligible, root, ground: &ground,
                         width: abi.pointer_width, budget: &mut budget,
                         relative: &mut relative, concrete: &mut concrete,
-                        frame: BTreeMap::new(), expanded: HashMap::new(), tainted: false,
+                        frame: BTreeMap::new(), expanded: HashMap::new(), path: Vec::new(), tainted: false,
                     };
                     truncated = if walk.walk(&mut seen).is_err() {
                         Some(Truncation::Budget)
@@ -1294,12 +1294,22 @@ type Forwarding = Box<[(RegId, RegId, i64)]>;
 /// `None` is the identity, at the first callee itself.
 type Projection = Option<Forwarding>;
 
+/// `small ⊆ large` for sorted, duplicate-free slices.
+fn subset(small: &[usize], large: &[usize]) -> bool {
+    let mut large = large.iter();
+    small.iter().all(|x| large.any(|y| y == x))
+}
+
+/// One expansion of a state: its depth and the sorted SCC members it blocked.
+type Expansion = (usize, Box<[usize]>);
+
 /// Nonrepeating direct call paths of at most [`DELEGATED_HOPS`] hops from one root.
 /// Each distinct first callee is expanded once into its own entry frame; every root
 /// call site to it then grounds and forwards that frame. Below a first callee, a
-/// state (function, projection) is expanded again only from a shallower depth: when
-/// forwarding is the same along every route this keeps each shortest simple path, and
-/// otherwise the witnesses stay a deterministic subset of the nonrepeating paths.
+/// state (function, projection) is expanded again unless an earlier expansion
+/// covers it: no deeper, and blocking a subset of the SCC members on the current
+/// path. That expansion already walked every nonrepeating continuation of this
+/// one at no greater distance, so the witnesses are exactly those of the paths.
 struct Delegation<'a, 'call> {
     analysis: &'a Analysis,
     imports: &'a BTreeMap<Address, Effects>,
@@ -1316,8 +1326,11 @@ struct Delegation<'a, 'call> {
     concrete: &'a mut BTreeSet<GroundedAccess>,
     /// Accesses in the current first callee's entry frame, at their shortest distance from the root.
     frame: BTreeMap<ParameterAccess, u8>,
-    /// Shallowest depth at which each state below the current first callee was expanded.
-    expanded: HashMap<(Node, Projection), usize>,
+    /// Expansions of each state below the current first callee; none is
+    /// dominated by another.
+    expanded: HashMap<(Node, Projection), Vec<Expansion>>,
+    /// The root and the members of its SCC on the current call path.
+    path: Vec<usize>,
     /// An observed callee export was itself truncated.
     tainted: bool,
 }
@@ -1325,7 +1338,9 @@ struct Delegation<'a, 'call> {
 impl Delegation<'_, '_> {
     fn walk(&mut self, seen: &mut [bool]) -> Result<(), String> {
         seen[self.root] = true;
+        self.path.push(self.root);
         let result = self.walk_calls(seen);
+        self.path.pop();
         seen[self.root] = false;
         result
     }
@@ -1361,24 +1376,39 @@ impl Delegation<'_, '_> {
         }
     }
 
-    /// Expand `node`, reached `depth` hops from the root, unless the same state
-    /// was already expanded at no greater depth below this first callee.
+    /// Expand `node`, reached `depth` hops from the root, unless an earlier
+    /// expansion of the same state below this first callee covers this one.
     fn enter(&mut self, node: Node, projection: Projection, depth: usize, seen: &mut [bool]) -> Result<(), String> {
         self.budget.spend(1)?;
-        match self.expanded.entry((node, projection.clone())) {
-            hash_map::Entry::Occupied(shallower) if *shallower.get() <= depth => return Ok(()),
-            hash_map::Entry::Occupied(mut deeper) => {
-                deeper.insert(depth);
+        let member = match node {
+            Node::Resident(callee) if self.component[callee] == self.component[self.root] => Some(callee),
+            Node::Resident(_) | Node::Imported(_) => None,
+        };
+        // Only members of the root's SCC can be blocked below; other callees just
+        // contribute their export, which no path state changes.
+        let blocked: Box<[usize]> = match member {
+            Some(callee) => {
+                let mut path = self.path.clone();
+                path.push(callee);
+                path.sort_unstable();
+                path.into()
             }
-            hash_map::Entry::Vacant(state) => {
-                state.insert(depth);
-            }
+            None => Box::default(),
+        };
+        let prior = self.expanded.entry((node, projection.clone())).or_default();
+        self.budget.spend(prior.len())?;
+        if prior.iter().any(|(at, set)| *at <= depth && subset(set, &blocked)) {
+            return Ok(());
         }
+        prior.retain(|(at, set)| !(depth <= *at && subset(&blocked, set)));
+        prior.push((depth, blocked));
         let (effects, imports) = (self.effects, self.imports);
         match node {
-            Node::Resident(callee) if self.component[callee] == self.component[self.root] => {
+            Node::Resident(callee) if member.is_some() => {
                 seen[callee] = true;
+                self.path.push(callee);
                 let result = self.expand(callee, &projection, depth, seen);
+                self.path.pop();
                 seen[callee] = false;
                 result
             }
@@ -1768,6 +1798,59 @@ mod delegation_tests {
             assert!(grounded || kept.is_empty(), "{limits:?}");
             assert_eq!(strip(truncated), primary, "{limits:?}");
         }
+        Ok(())
+    }
+
+    /// Root R calls A. A reaches C along two equal-length diamond routes, A -> X -> C
+    /// (tried first) and A -> B -> C, with identical forwarding. C may call X with
+    /// r0 + 16; only the second route can, since X is already on the first route's path.
+    /// X reads [r0 + 8]. Exact nonrepeating paths ground both 8 and 24 at R.
+    #[test]
+    fn diamond_routes_with_different_paths_each_keep_their_witnesses() -> Result<(), String> {
+        let [r, a, b, c, x] = [0, 1, 2, 3, 4].map(member);
+        let branch = |left: Address, left_offset: i64, right: Address| format!("fn @f(%k: bv1) -> () {{
+            entry:
+                %p: bv32 = read_reg[0, bv32]
+                br_if %k, left, right
+            left:
+                %q: bv32 = add %p, {left_offset}:bv32
+                write_reg[0, bv32] %q
+                call 0:bv32, {}:bv32, done
+            right:
+                write_reg[0, bv32] %p
+                call 0:bv32, {}:bv32, done
+            done: ret
+        }}", left.pc, right.pc);
+        let forward = |to: Address| format!("fn @f() -> () {{
+            entry:
+                %p: bv32 = read_reg[0, bv32]
+                write_reg[0, bv32] %p
+                call 0:bv32, {}:bv32, done
+            done: ret
+        }}", to.pc);
+        let fs = BTreeMap::from([
+            (r, parse(&forward(a))?),
+            (a, parse(&branch(x, 0, b))?),
+            (b, parse(&forward(c))?),
+            (c, parse(&branch(x, 16, r))?),
+            (x, parse(&format!("fn @x() -> () {{
+                entry:
+                    %p: bv32 = read_reg[0, bv32]
+                    %f: bv32 = add %p, 8:bv32
+                    %v: bv8 = read_mem[bv8, le, align=1] %f
+                    write_reg[0, bv32] %p
+                    call 0:bv32, {}:bv32, done
+                done: ret
+            }}", c.pc))?),
+        ]);
+        let region = region(&fs, DelegationLimits::default())?;
+        assert!(region.delegation_truncated.is_empty(), "{:?}", region.delegation_truncated);
+        let at_root: BTreeMap<i64, u8> = region.effects[&r].parameter_accesses.iter()
+            .filter(|(access, _)| access.leaf.function == x)
+            .map(|(access, &distance)| (access.offset, distance))
+            .collect();
+        // R -> A -> X, and R -> A -> B -> C -> X with the shifted pointer.
+        assert_eq!(at_root, BTreeMap::from([(8, 2), (24, 4)]));
         Ok(())
     }
 

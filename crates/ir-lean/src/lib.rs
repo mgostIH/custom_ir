@@ -1,7 +1,9 @@
 //! Export verified IR syntax, proof obligations, and independently checkable
 //! analysis certificates. Exporting source does not run the Lean kernel.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write};
+use std::sync::LazyLock;
 
 use ir_core::ast::{
     Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst,
@@ -40,10 +42,46 @@ const RESERVED: &[&str] = &[
     "while", "with",
 ];
 
+/// Unqualified names [`PRELUDE`] and [`SEMANTICS`] declare in `namespace CustomIR`,
+/// private ones and derived instances (`inst<Class><Type>`) included. A definition
+/// with one of these names is a duplicate declaration, or shadows the prelude type.
+static PRELUDE_NAMES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    const MODIFIERS: &[&str] = &["private", "protected", "noncomputable", "partial", "unsafe"];
+    const DECLARATIONS: &[&str] =
+        &["abbrev", "axiom", "class", "def", "inductive", "instance", "opaque", "structure", "theorem"];
+    let mut names = BTreeSet::new();
+    for source in [PRELUDE, SEMANTICS] {
+        let mut declared = "";
+        for line in source.lines() {
+            if let Some(classes) = line.trim_start().strip_prefix("deriving ") {
+                for class in classes.split(',').map(str::trim) {
+                    names.insert(format!("inst{class}{declared}"));
+                }
+                continue;
+            }
+            // Commands start in column 0; indented lines are bodies, fields or constructors.
+            if line.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let mut words = line.split_whitespace();
+            let Some(keyword) = words.find(|word| !MODIFIERS.contains(word)) else { continue };
+            if !DECLARATIONS.contains(&keyword) {
+                continue;
+            }
+            // Dotted names (`Word.ofNat`) live in their type's namespace.
+            let Some(name) = words.next().filter(|name| !name.contains('.')) else { continue };
+            let name = name.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            declared = name;
+            names.insert(name.to_owned());
+        }
+    }
+    names
+});
+
 /// Verify `function`, then emit only `def <ident> : Function := …`, to be placed
 /// inside `namespace CustomIR` after [`PRELUDE`]. Several definitions can share
 /// one Lean file. `ident` must be an ASCII Lean identifier (`[A-Za-z_][A-Za-z0-9_]*`)
-/// other than a Lean keyword.
+/// other than a Lean keyword or a name the prelude or semantics already declare.
 pub fn definition(function: &Function, ident: &str) -> Result<String, String> {
     let mut chars = ident.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
@@ -53,6 +91,9 @@ pub fn definition(function: &Function, ident: &str) -> Result<String, String> {
     }
     if RESERVED.contains(&ident) {
         return Err(format!("Lean keyword {ident:?} cannot name a definition"));
+    }
+    if PRELUDE_NAMES.contains(ident) {
+        return Err(format!("Lean identifier {ident:?} is already declared by the CustomIR prelude"));
     }
     verify(function)?;
     let mut lean = Emit(String::new());
@@ -475,6 +516,25 @@ mod tests {
             assert!(definition(&f, name)?.starts_with(&format!("\ndef {name} : Function")), "{name}");
         }
         assert!(definition(&f, "1st").expect_err("leading digit").contains("invalid Lean identifier"));
+        Ok(())
+    }
+
+    #[test]
+    fn definition_names_reject_prelude_and_semantics_declarations() -> Result<(), String> {
+        let f = parse("fn @f() -> () { entry: ret }")?;
+        // Types, functions, abbreviations, private helpers and derived instances,
+        // listed independently of the parser that collects them.
+        for name in ["Binding", "Operand", "Op", "Inst", "Edge", "Term", "Block", "Function", "Event", "Word",
+            "evalPure", "Memory", "Cells", "InputStream", "Exit", "Final", "State", "Segment", "runSegment",
+            "entryState", "runFunction", "validWidth", "stepInst", "instReprBinding", "instDecidableEqWord",
+            "instDecidableEqTrapReason"] {
+            let error = definition(&f, name).expect_err(name);
+            assert!(error.contains("already declared by the CustomIR prelude"), "{error}");
+        }
+        // Qualified helpers and constructors are not unqualified prelude names.
+        for name in ["ofNat", "function", "Functions", "runFunction2", "add", "instReprWidth", "exportedFunction"] {
+            assert!(definition(&f, name)?.starts_with(&format!("\ndef {name} : Function")), "{name}");
+        }
         Ok(())
     }
 }
