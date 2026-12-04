@@ -1187,10 +1187,13 @@ pub fn summarize_region(
 ) -> Result<RegionEffects, String> {
     let Run { mut effects, calls, components, component } =
         summarize_impl(functions, analysis, abi, Some(imports), incomplete, Some(sources), MemoryContract::Normal)?;
-    // A truncated import counts even when empty: callers must inherit its marker.
+    let imported = |predicate: fn(&Effects) -> bool| calls.iter().flatten()
+        .any(|call| matches!(call.callee, Callee::Imported(addr) if predicate(&imports[&addr])));
     let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())
-        || calls.iter().flatten().any(|call| matches!(call.callee, Callee::Imported(addr)
-            if !imports[&addr].parameter_accesses.is_empty() || imports[&addr].parameter_accesses_truncated));
+        || imported(|e| !e.parameter_accesses.is_empty());
+    // A truncated import must be walked even when empty, so callers inherit its
+    // marker; with no witness anywhere there is nothing to ground.
+    let walk_calls = has_leaf || imported(|e| e.parameter_accesses_truncated);
     let addresses: Vec<_> = functions.keys().copied().collect();
     // Grounding and walks spend only this pool: delegated evidence is optional.
     let mut pool = Budget(limits.region_work);
@@ -1206,7 +1209,7 @@ pub fn summarize_region(
         CellGround::default()
     });
     let mut delegated = BTreeMap::new();
-    if has_leaf {
+    if walk_calls {
         let eligible: Vec<_> = addresses.iter().map(|a| {
             let e = &effects[a];
             !incomplete.contains(a) && !e.unknown_call && !e.unresolved_indirect

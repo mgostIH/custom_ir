@@ -38,36 +38,6 @@ fn bounded_witnesses(witnesses: &BTreeSet<GroundedAccess>) -> (Vec<&GroundedAcce
     (ranked.into_iter().map(|(_, _, w)| w).collect(), omitted)
 }
 
-/// Optional delegated witnesses never push a record past the index record
-/// limit: keep the largest per-field depth of the retention order (as in
-/// [`bounded_witnesses`]) that fits, and say how many more were omitted.
-pub(super) fn fit_record(summary: &mut FunctionSummary) {
-    if summary.delegated_accesses.is_empty() || crate::fits_record(summary) {
-        return;
-    }
-    let all = std::mem::take(&mut summary.delegated_accesses);
-    let mut ranks = BTreeMap::<_, usize>::new();
-    let rank: Vec<usize> = all.iter().map(|d| {
-        let rank = ranks.entry((d.access.base, d.access.offset, d.access.width, d.access.write)).or_default();
-        *rank += 1;
-        *rank
-    }).collect();
-    let keep = |depth: usize| all.iter().zip(&rank).filter(|&(_, &r)| r <= depth).map(|(d, _)| d.clone()).collect();
-    let note = |omitted: usize| format!("{VIA_CALL_TRUNCATED}: omitted {omitted} more delegated witnesses \
-        so the record fits the index record limit");
-    // Search with the longest possible note in place; the final count is no longer.
-    summary.diagnostics.push(note(all.len()));
-    let (mut fits, mut over) = (0, rank.iter().copied().max().unwrap_or(0));
-    while fits + 1 < over {
-        let depth = (fits + over) / 2;
-        summary.delegated_accesses = keep(depth);
-        if crate::fits_record(summary) { fits = depth } else { over = depth }
-    }
-    summary.delegated_accesses = keep(fits);
-    let omitted = all.len() - summary.delegated_accesses.len();
-    *summary.diagnostics.last_mut().expect("note pushed above") = note(omitted);
-}
-
 fn source(sources: &BTreeMap<Address, Provenance>, owner: Address, site: Site) -> Option<Pc> {
     // As with immutable-read evidence, an ambiguous bundle is not a single witness.
     match sources.get(&owner)?.get(&site)?.as_ref() {

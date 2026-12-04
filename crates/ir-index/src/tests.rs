@@ -562,3 +562,48 @@ fn cold_hardware_lookup_labels_spans_without_fabricating_accesses() -> Result<()
     assert!(top.contains("KEYINPUT/KEYCNT [hardware]") && !top.contains("[ELF]"), "{top}");
     Ok(())
 }
+
+#[test]
+fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
+    // Two fields with three delegated witnesses each, in witness order.
+    let witness = |offset: i64, leaf: u32| DelegatedAccess {
+        access: Access {
+            base: 0x0300_5d8c, offset, width: 8, address_bits: 32, arithmetic: "native".into(),
+            cell: true, cell_width: Some(32), ..Access::default()
+        },
+        block: 0,
+        callee: Pc(0, 0x1000),
+        leaf: Pc(0, 0x1000),
+        leaf_site: (0, leaf),
+        leaf_source: None,
+    };
+    let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
+    let base = FunctionSummary {
+        entry: Pc(0, 0x2000), blocks: 1, delegated_accesses: witnesses.clone(), ..FunctionSummary::default()
+    };
+    let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&FunctionSummary {
+        delegated_accesses: delegated_accesses.to_vec(),
+        diagnostics: diagnostics.iter().map(|d| (*d).to_owned()).collect(),
+        ..base.clone()
+    }).expect("serializable");
+    let published = |summary: FunctionSummary| -> Result<FunctionSummary, String> {
+        // The delegating callee is also the leaf of every witness.
+        let callee = FunctionSummary { entry: Pc(0, 0x1000), blocks: 1, ops: 3, ..FunctionSummary::default() };
+        let index = Index { functions: vec![callee, summary], ..make_index() };
+        let mut read = Index::read(wire(&index).as_slice())?;
+        read.functions.pop().ok_or_else(|| "missing function row".into())
+    };
+    // Padded so that all witnesses overflow the row but two per field fit with a note.
+    let note = format!("{VIA_CALL_TRUNCATED}: omitted 2 more delegated witnesses so the record fits the index record limit");
+    let padding = MAX_RECORD_BYTES - 1 - bytes(&witnesses[..4], &[&note]);
+    let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
+    assert_eq!((row.delegated_accesses.as_slice(), row.diagnostics.as_slice()), (&witnesses[..4], &[note][..]));
+    // Padded so that not even the note fits once every witness is gone: the bare marker remains.
+    let padding = MAX_RECORD_BYTES - 1 - bytes(&[], &[VIA_CALL_TRUNCATED]);
+    let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
+    assert!(row.delegated_accesses.is_empty());
+    assert_eq!(row.diagnostics, [VIA_CALL_TRUNCATED]);
+    // A row that fits is published unchanged.
+    assert_eq!(published(base.clone())?, base);
+    Ok(())
+}

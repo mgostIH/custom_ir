@@ -12,6 +12,7 @@ use ir_analysis::{Pc, project::Annotations};
 use ir_core::ast::Width;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, Write},
 };
@@ -268,14 +269,58 @@ fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row
 }
 
 /// Serialized bytes of `summary` as an index row, before its newline.
-pub(crate) fn record_bytes(summary: &FunctionSummary) -> Option<usize> {
+fn record_bytes(summary: &FunctionSummary) -> Option<usize> {
     let row: BorrowedRecord<'_> = Record::Function { data: summary };
     serde_json::to_vec(&row).ok().map(|bytes| bytes.len())
 }
 
 /// Whether `summary` fits the per-record limit [`Index::write`] enforces.
-pub(crate) fn fits_record(summary: &FunctionSummary) -> bool {
+fn fits_record(summary: &FunctionSummary) -> bool {
     record_bytes(summary).is_some_and(|bytes| bytes < MAX_RECORD_BYTES)
+}
+
+/// Optional `via_call` evidence never stops a row from publishing. Delegated
+/// witnesses go first, by per-field retention depth with a note saying how many;
+/// then every `via_call` note shrinks to the bare marker, which is itself dropped
+/// only if even it does not fit. Primary content is never changed: a row that is
+/// still too large fails [`Index::write`] as before.
+fn fit_record(summary: &FunctionSummary) -> Cow<'_, FunctionSummary> {
+    if fits_record(summary) {
+        return Cow::Borrowed(summary);
+    }
+    let mut fitted = summary.clone();
+    let all = std::mem::take(&mut fitted.delegated_accesses);
+    if !all.is_empty() {
+        let mut ranks = BTreeMap::<_, usize>::new();
+        let rank: Vec<usize> = all.iter().map(|d| {
+            let rank = ranks.entry((d.access.base, d.access.offset, d.access.width, d.access.write)).or_default();
+            *rank += 1;
+            *rank
+        }).collect();
+        let keep = |depth: usize| all.iter().zip(&rank).filter(|&(_, &r)| r <= depth).map(|(d, _)| d.clone()).collect();
+        let note = |omitted: usize| format!("{VIA_CALL_TRUNCATED}: omitted {omitted} more delegated witnesses \
+            so the record fits the index record limit");
+        // Search with the longest possible note in place; the final count is no longer.
+        fitted.diagnostics.push(note(all.len()));
+        let (mut fits, mut over) = (0, rank.iter().copied().max().unwrap_or(0));
+        while fits + 1 < over {
+            let depth = (fits + over) / 2;
+            fitted.delegated_accesses = keep(depth);
+            if fits_record(&fitted) { fits = depth } else { over = depth }
+        }
+        fitted.delegated_accesses = keep(fits);
+        let omitted = all.len() - fitted.delegated_accesses.len();
+        *fitted.diagnostics.last_mut().expect("note pushed above") = note(omitted);
+    }
+    if !fits_record(&fitted) {
+        fitted.diagnostics.retain(|d| !d.starts_with(VIA_CALL_TRUNCATED));
+        fitted.diagnostics.push(VIA_CALL_TRUNCATED.into());
+        if !fits_record(&fitted) {
+            fitted.diagnostics.pop();
+        }
+    }
+    fitted.diagnostics.sort();
+    Cow::Owned(fitted)
 }
 
 fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut usize, line: usize) -> Result<Option<OwnedRecord>, String> {
@@ -319,7 +364,8 @@ impl Index {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
         for data in functions {
-            record(&mut out, &mut buffer, &mut remaining, Record::Function { data })?;
+            let data = fit_record(data);
+            record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
         }
         record(&mut out, &mut buffer, &mut remaining, Record::End { objects: self.objects.len(), functions: self.functions.len() })?;
         out.flush().map_err(|e| e.to_string())

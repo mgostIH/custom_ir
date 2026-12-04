@@ -129,39 +129,3 @@ fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Res
     }
     Ok(())
 }
-
-#[test]
-fn delegated_witnesses_shrink_to_fit_a_record_near_the_limit() {
-    // Two fields with three witnesses each, in witness order.
-    let witness = |offset: i64, leaf: u32| crate::DelegatedAccess {
-        access: crate::Access {
-            base: 0x0300_5d8c, offset, width: 8, address_bits: 32, arithmetic: "native".into(),
-            cell: true, cell_width: Some(32), ..crate::Access::default()
-        },
-        block: 0,
-        callee: GETTER.into(),
-        leaf: GETTER.into(),
-        leaf_site: (0, leaf),
-        leaf_source: None,
-    };
-    let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
-    let base = FunctionSummary { entry: CALLER.into(), ..FunctionSummary::default() };
-    let note = format!("{}: omitted 2 more delegated witnesses so the record fits the index record limit", crate::VIA_CALL_TRUNCATED);
-    let bytes = |delegated_accesses: &[crate::DelegatedAccess], diagnostics: Vec<String>| crate::record_bytes(&FunctionSummary {
-        delegated_accesses: delegated_accesses.to_vec(), diagnostics, ..base.clone()
-    }).expect("serializable");
-    // Pad the name so that every witness overflows the record but two per field fit with the note.
-    let two_per_field = bytes(&witnesses[..4], vec![note.clone()]);
-    assert!(bytes(&witnesses, Vec::new()) > two_per_field);
-    let name = "n".repeat(crate::MAX_RECORD_BYTES - 1 - two_per_field);
-    let mut summary = FunctionSummary { name, delegated_accesses: witnesses.clone(), ..base.clone() };
-    assert!(!crate::fits_record(&summary));
-    record::fit_record(&mut summary);
-    assert!(crate::fits_record(&summary));
-    assert_eq!(summary.delegated_accesses, witnesses[..4]);
-    assert_eq!(summary.diagnostics, [note]);
-    // A record that already fits keeps every witness and gains no note.
-    let mut small = FunctionSummary { delegated_accesses: witnesses.clone(), ..base };
-    record::fit_record(&mut small);
-    assert_eq!((small.delegated_accesses, small.diagnostics), (witnesses, Vec::new()));
-}

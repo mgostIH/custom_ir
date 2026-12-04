@@ -487,7 +487,6 @@ fn finalize(
             }
             same
         });
-        record::fit_record(&mut item.wire);
         item.wire.diagnostics.sort();
         item.wire.diagnostics.dedup();
         item.times.aggregation += start.elapsed();
