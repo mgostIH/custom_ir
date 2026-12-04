@@ -137,7 +137,7 @@ fn admitted_footprint_and_signature_flow_through_resident_callers() -> Result<()
     assert_eq!(analysis.widths[&call.signature.outputs[&RegId(0)]], Width::B32);
     let input = &analysis.types[call.signature.inputs[&RegId(0)].0];
     assert!(input.tags.contains(&Tag::Pointer));
-    assert!(input.field(&Field { offset: 4, width: Width::B32, access: AccessKind::Load }).is_some());
+    assert!(input.field(&Field { offset: 4, width: Width::B32, access: AccessKind::Load, big_endian: false }).is_some());
     let effects = summarize(&fs, &analysis, &AAPCS)?;
     for (caller, register, offset) in [(CALLER, 2, 12), (PARENT, 3, 44)] {
         let effect = &effects[&caller];

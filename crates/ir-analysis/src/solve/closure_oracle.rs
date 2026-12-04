@@ -181,7 +181,7 @@ fn compare<'g>(g: &'g Graph, case: impl Debug) -> Result<Saturation<'g>, String>
 }
 
 fn load(offset: i64) -> Field {
-    Field { offset, width: Width::B32, access: AccessKind::Load }
+    Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false }
 }
 
 fn store(offset: i64) -> Field {
@@ -213,6 +213,7 @@ fn seeded_diamonds_and_cycles_match_the_six_rules() -> Result<(), String> {
                 offset: [-4, 0, 4][choose(3)],
                 width: [Width::B8, Width::B32][choose(2)],
                 access: [AccessKind::Load, AccessKind::Store][choose(2)],
+                big_endian: false,
             };
             g.field(Node(choose(12)), field, Node(choose(12)));
         }

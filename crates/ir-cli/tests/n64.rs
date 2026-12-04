@@ -258,6 +258,7 @@ fn fixture_analysis_recovers_calls_fields_and_private_webs() -> Result<(), Strin
                 offset,
                 width,
                 access: AccessKind::Load,
+                big_endian: width != Width::B8,
             };
             assert!(
                 ty[&field].iter().any(|&node| {
@@ -273,7 +274,8 @@ fn fixture_analysis_recovers_calls_fields_and_private_webs() -> Result<(), Strin
     assert!(object.field(&Field {
         offset: 8,
         width: Width::B32,
-        access: AccessKind::Store
+        access: AccessKind::Store,
+        big_endian: true,
     }).is_some());
 
     let frame = &a.frames[&ENTRY];
@@ -343,7 +345,8 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
             Field {
                 access: AccessKind::Load,
                 offset,
-                width: Width::B32
+                width: Width::B32,
+                big_endian: true,
             }
         );
         assert_eq!(

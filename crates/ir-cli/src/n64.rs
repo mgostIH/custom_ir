@@ -31,7 +31,8 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
-fn usage(out: &mut impl Write) -> io::Result<()> {
+/// The full `custom-ir n64` usage, including the shared index flags.
+pub fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "{USAGE}\n{}", driver::USAGE)
 }
 

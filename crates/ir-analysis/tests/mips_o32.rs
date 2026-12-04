@@ -86,6 +86,7 @@ fn lifted_addiu_recovers_frame_pointer_and_argument_field() -> Result<(), String
         access: AccessKind::Load,
         offset: 16,
         width: Width::B32,
+        big_endian: true,
     }).is_some());
     assert!(
         a.constraints
@@ -239,6 +240,7 @@ fn tagged_b64_root_does_not_inherit_the_low_word_pointer_shape() -> Result<(), S
         access: AccessKind::Load,
         offset: 8,
         width: Width::B8,
+        big_endian: false,
     }).is_some());
     Ok(())
 }

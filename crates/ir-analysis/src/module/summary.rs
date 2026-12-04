@@ -498,6 +498,7 @@ mod tests {
                 access: AccessKind::Store,
                 offset: 4,
                 width: Width::B32,
+                big_endian: false,
             };
             let load = Field {
                 access: AccessKind::Load,

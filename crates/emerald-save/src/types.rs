@@ -41,6 +41,7 @@ const CELL_LOAD: Field = Field {
     offset: 0,
     width: Width::B32,
     access: AccessKind::Load,
+    big_endian: false,
 };
 
 fn thumb(pc: u64) -> Address {

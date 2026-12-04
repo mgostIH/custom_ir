@@ -346,6 +346,7 @@ mod tests {
             offset,
             width: Width::B32,
             access: AccessKind::Load,
+            big_endian: false,
         };
         for i in 0..24 {
             graph.field(source, load(i * 4), first);

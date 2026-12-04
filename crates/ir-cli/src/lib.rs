@@ -4,7 +4,6 @@
 //! in `ir_index::driver`. Real Emerald runs resolve their checkout with
 //! [`emerald_save::checkout`]: `--checkout DIR`, else `$POKEEMERALD_DIR`.
 use std::{
-    error::Error,
     ffi::OsString,
     io::{self, Write},
     process::ExitCode,
@@ -32,6 +31,13 @@ Commands:
 Real Emerald runs (inspect --real/--hardware, verify --real) read pokeemerald.elf
 and pokeemerald.gba from --checkout DIR, else $POKEEMERALD_DIR; a missing image is
 an error, never a skip.";
+
+/// Usage of `custom-ir query`, followed by the shared query flags.
+pub const QUERY_USAGE: &str = "\
+Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS]
+
+Query an existing index snapshot without lifting or loading a ROM; the same as
+custom-ir inspect --query-index INDEX QUERY... Queries and filters:";
 
 /// Run the CLI on `args` (without the program name). Exit status: 0 on success;
 /// 1 on an error or (for `verify`) a counterexample; 2 on a `verify` error.
@@ -63,15 +69,12 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(args) => args,
                 Err(error) => return verify_failed(&error),
             };
-            let mut outcome = verify::Outcome::Success;
-            let result = CliOutput::run(io::stdout().lock(), |out| {
-                outcome = verify::run_to(&args, out)?;
-                Ok::<(), Box<dyn Error>>(())
-            });
-            match (result, outcome) {
-                (Err(error), _) => verify_failed(&error),
-                (Ok(()), verify::Outcome::Success) => ExitCode::SUCCESS,
-                (Ok(()), verify::Outcome::Counterexample) => ExitCode::from(1),
+            // The exit status is the verdict: a reader that closes stdout early
+            // must not turn a counterexample or an error into success.
+            match CliOutput::run_to_verdict(io::stdout().lock(), |out| verify::run_to(&args, out)) {
+                Err(error) => verify_failed(&error),
+                Ok(verify::Outcome::Success) => ExitCode::SUCCESS,
+                Ok(verify::Outcome::Counterexample) => ExitCode::from(1),
             }
         }
         Some(other) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
@@ -81,8 +84,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 fn help(command: Option<&OsString>) -> ExitCode {
     let text = match command.map(|c| c.to_str()) {
         None => USAGE,
-        Some(Some("inspect" | "query")) => {
+        Some(Some("inspect")) => {
             return finish("help", stdout(|out| inspect::run_to(["--help".to_owned()].into_iter(), out)));
+        }
+        Some(Some("query")) => {
+            return finish("help", stdout(|out| {
+                writeln!(out, "{QUERY_USAGE}\n{}", ir_index::driver::QUERY_USAGE).map_err(|e| e.to_string())
+            }));
         }
         Some(Some("verify")) => {
             let mut sink = Vec::new();
@@ -91,7 +99,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
                 Err(error) => verify_failed(&error.to_string()),
             };
         }
-        Some(Some("n64")) => n64::USAGE,
+        Some(Some("n64")) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
         Some(other) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     };
     finish("help", stdout(|out| writeln!(out, "{text}").map_err(|e| e.to_string())))

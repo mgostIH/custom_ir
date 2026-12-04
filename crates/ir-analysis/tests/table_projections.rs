@@ -52,6 +52,7 @@ fn native_table_store_does_not_project_onto_the_scaled_index() -> Result<(), Str
             access: AccessKind::Store,
             offset: 0,
             width: Width::B32,
+            big_endian: false,
         }
     );
     assert!(a.types[table.base.0].tags.contains(&Tag::Pointer));
@@ -64,6 +65,7 @@ fn native_table_store_does_not_project_onto_the_scaled_index() -> Result<(), Str
         access: AccessKind::Load,
         offset: 4,
         width: Width::B16,
+        big_endian: false,
     };
     assert!(address_ty[&through_alias].contains(&a.values[&(entry, shared)]));
     let ty = &a.types[a.values[&(entry, scaled)].0];
@@ -77,6 +79,7 @@ fn native_table_store_does_not_project_onto_the_scaled_index() -> Result<(), Str
             access: AccessKind::Load,
             offset: 0,
             width: Width::B8,
+            big_endian: false,
         }]
     );
     Ok(())
@@ -135,6 +138,7 @@ fn o32_table_load_preserves_an_unrelated_negative_field_of_the_scaled_index() ->
         access: AccessKind::Load,
         offset: -4,
         width: Width::B8,
+        big_endian: false,
     };
     assert_eq!(ty.fields().map(|(&f, _)| f).collect::<Vec<_>>(), [field]);
     assert!(ty[&field].contains(&a.values[&(entry, other)]));

@@ -1,8 +1,9 @@
 //! Process-level contract of the `custom-ir` binary: subcommand dispatch, exit
 //! codes, and explicit real-ROM runs that fail instead of skipping.
 use std::{
-    path::PathBuf,
-    process::{Command, Output},
+    fs::File,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
 };
 
 fn custom_ir(args: &[&str]) -> Output {
@@ -68,17 +69,85 @@ fn query_is_inspect_query_index_without_lifting() {
 fn help_and_unknown_commands() {
     let help = custom_ir(&["help"]);
     assert!(help.status.success());
+    for spelling in [&[][..], &["--help"], &["-h"]] {
+        let same = custom_ir(spelling);
+        assert!(same.status.success() && same.stdout == help.stdout, "{spelling:?}");
+    }
     for command in ["inspect", "query", "verify", "n64"] {
         assert!(text(&help.stdout).contains(command), "{command}");
-        let usage = custom_ir(&["help", command]);
-        assert!(usage.status.success() && !usage.stdout.is_empty(), "help {command}");
-        for flag in ["--help", "-h"] {
-            let inline = custom_ir(&[command, flag]);
-            assert!(inline.status.success() && !inline.stdout.is_empty(), "{command} {flag}: {}", text(&inline.stderr));
-        }
     }
     let unknown = custom_ir(&["frobnicate"]);
     assert!(!unknown.status.success() && text(&unknown.stderr).contains("unknown command"));
     let no_source = custom_ir(&["n64"]);
     assert!(!no_source.status.success() && text(&no_source.stderr).contains("--rom PATH or --fixture"));
+}
+
+#[test]
+fn every_help_spelling_prints_the_same_command_specific_usage() {
+    let expected: [(&str, &[&str], &[&str]); 4] = [
+        ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
+        ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
+            "--witness-limit N"], &["--fixture", "--index-all", "--project DIR"]),
+        ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE"], &["--who-touches"]),
+        ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
+            "--who-touches SELECTOR"], &[]),
+    ];
+    for (command, wanted, unwanted) in expected {
+        let usage = custom_ir(&["help", command]);
+        assert!(usage.status.success(), "help {command}: {}", text(&usage.stderr));
+        let body = text(&usage.stdout);
+        for line in wanted {
+            assert!(body.contains(line), "help {command} lacks {line:?}:\n{body}");
+        }
+        for line in unwanted {
+            assert!(!body.contains(line), "help {command} has {line:?}:\n{body}");
+        }
+        for flag in ["--help", "-h"] {
+            let inline = custom_ir(&[command, flag]);
+            assert!(inline.status.success(), "{command} {flag}: {}", text(&inline.stderr));
+            assert_eq!(text(&inline.stdout), body, "{command} {flag}");
+        }
+    }
+}
+
+/// Run with stdout connected to a pipe whose reader has already closed, as
+/// `custom-ir verify ... | grep -q ...` after the match.
+fn custom_ir_into(stdout: impl Into<Stdio>, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(args)
+        .env_remove("POKEEMERALD_DIR")
+        .stdout(stdout)
+        .output()
+        .expect("custom-ir runs")
+}
+
+fn closed_pipe() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    writer
+}
+
+#[test]
+fn verify_exit_status_is_the_verdict_even_when_stdout_closes() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-verify-pipe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let witness = dir.join("witness.json");
+    let witness_arg = witness.to_str().expect("UTF-8 temporary path");
+    let mismatch = custom_ir_into(closed_pipe(),
+        &["verify", "--demo", "GetCameraCoords", "--mutant", "--counterexample", witness_arg]);
+    assert_eq!(mismatch.status.code(), Some(1), "{}", text(&mismatch.stderr));
+    // The check ran to completion: the requested counterexample file exists.
+    assert!(std::fs::read_to_string(&witness).expect("counterexample file").contains("inputs"));
+    let error = custom_ir_into(closed_pipe(),
+        &["verify", "--demo", "GetCameraCoords", "--replay", dir.join("missing.json").to_str().expect("UTF-8")]);
+    assert_eq!(error.status.code(), Some(2), "{}", text(&error.stderr));
+    let proved = custom_ir_into(closed_pipe(), &["verify", "--demo", "GetCameraCoords"]);
+    assert_eq!(proved.status.code(), Some(0), "{}", text(&proved.stderr));
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
+    // Any other stdout failure is still an error, never a verdict.
+    if Path::new("/dev/full").exists() {
+        let full = File::options().write(true).open("/dev/full").expect("/dev/full");
+        let failed = custom_ir_into(full, &["verify", "--demo", "GetCameraCoords", "--mutant"]);
+        assert_eq!(failed.status.code(), Some(2), "{}", text(&failed.stderr));
+    }
 }

@@ -2,7 +2,7 @@ use arch_gba::{AAPCS, ARM};
 use arch_x86::{LONG, SYSV};
 use ir_analysis::{AccessKind, Field, Tag, analyze};
 use ir_core::{
-    ast::{BlockId, ValueId, Width},
+    ast::{BlockId, Endian, ValueId, Width},
     provenance::{Address, Site},
     text::parse,
 };
@@ -41,6 +41,7 @@ fn gba_word_rotate_reuses_only_the_matching_unextended_bus_load() -> Result<(), 
             access: AccessKind::Load,
             offset: 0,
             width: Width::B8,
+            big_endian: false,
         };
         assert_eq!(raw.tags.contains(&Tag::Pointer), expect, "{raw:?}");
         assert_eq!(raw.field(&byte).is_some(), expect, "{raw:?}");
@@ -99,6 +100,7 @@ fn alignment_is_a_local_shape_candidate_without_alias_variance() -> Result<(), S
         access: AccessKind::Load,
         offset: 4,
         width: Width::B8,
+        big_endian: false,
     }).is_some());
     assert!(!a.types[value.0].tags.contains(&Tag::Signed));
     Ok(())
@@ -138,6 +140,7 @@ fn constant_access_evidence_is_site_local_even_at_the_same_address() -> Result<(
                 offset: 0,
                 width: Width::B16,
                 access: AccessKind::Load,
+                big_endian: false,
             }
         );
         assert_eq!(
@@ -146,6 +149,7 @@ fn constant_access_evidence_is_site_local_even_at_the_same_address() -> Result<(
                 offset: 0,
                 width: Width::B32,
                 access: AccessKind::Store,
+                big_endian: false,
             }
         );
         assert_eq!(load.payload, a.values[&(function, loaded)]);
@@ -159,6 +163,41 @@ fn constant_access_evidence_is_site_local_even_at_the_same_address() -> Result<(
         }
         assert!(a.types[load.payload.0].tags.contains(&Tag::Signed));
         assert!(!a.types[store.payload.0].tags.contains(&Tag::Signed));
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_byte_order_fields_on_one_pointer_do_not_become_scalar_flow() -> Result<(), String> {
+    let address = Address {
+        context: ARM,
+        pc: 0x1000,
+    };
+    for (store, load, flows) in [("be", "le", false), ("le", "be", false), ("be", "be", true), ("le", "le", true)] {
+        // The loaded word is used as an address: only a same-order store-to-load
+        // flow carries that pointer requirement back to the stored value %1.
+        let f = parse(&format!(
+            "fn @mixed(%0: bv32, %1: bv32) -> bv8 {{
+                entry:
+                    %2: bv32 = add %0, 4:bv32
+                    write_mem[bv32, {store}, align=4] %2, %1
+                    %3: bv32 = read_mem[bv32, {load}, align=4] %2
+                    %4: bv8 = read_mem[bv8, le, align=1] %3
+                    ret %4
+            }}"
+        ))?;
+        let a = analyze(&BTreeMap::from([(address, f)]), &AAPCS)?;
+        let stored = &a.types[a.values[&(address, ValueId(1))].0];
+        assert_eq!(stored.tags.contains(&Tag::Pointer), flows, "{store} store, {load} load: {stored:?}");
+        let base = &a.types[a.values[&(address, ValueId(0))].0];
+        let field = |access, big_endian| Field { offset: 4, width: Width::B32, access, big_endian };
+        assert!(base.field(&field(AccessKind::Store, store == "be")).is_some(), "{base:?}");
+        assert!(base.field(&field(AccessKind::Load, load == "be")).is_some(), "{base:?}");
+    }
+    // One byte has no byte order: both spellings are the same field.
+    for access in [AccessKind::Load, AccessKind::Store] {
+        assert_eq!(Field::observed(Width::B8, Endian::Big, access), Field::observed(Width::B8, Endian::Little, access));
+        assert_ne!(Field::observed(Width::B16, Endian::Big, access), Field::observed(Width::B16, Endian::Little, access));
     }
     Ok(())
 }

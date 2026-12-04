@@ -26,15 +26,32 @@ pub fn export(function: &Function) -> Result<String, String> {
     Ok(format!("{PRELUDE}{}\nend CustomIR\n", definition(function, "exportedFunction")?))
 }
 
+/// Lean 4 keywords, commands and core sorts an emitted `def` name must not take:
+/// each would either fail to parse or silently mean something else.
+const RESERVED: &[&str] = &[
+    "Prop", "Sort", "Type", "abbrev", "admit", "at", "attribute", "axiom", "break", "by", "calc", "catch",
+    "class", "continue", "decreasing_by", "def", "deriving", "do", "elab", "else", "end", "example", "export",
+    "extends", "false", "finally", "for", "forall", "from", "fun", "have", "if", "import", "in", "inductive",
+    "infix", "infixl", "infixr", "instance", "let", "local", "macro", "macro_rules", "match", "mut", "mutual",
+    "namespace", "nofun", "nomatch", "noncomputable", "notation", "opaque", "open", "partial", "postfix",
+    "prefix", "private", "protected", "return", "scoped", "section", "set_option", "show", "sorry",
+    "structure", "suffices", "syntax", "termination_by", "then", "theorem", "true", "try", "universe",
+    "unless", "unsafe", "variable", "where", "while", "with",
+];
+
 /// Verify `function`, then emit only `def <ident> : Function := …`, to be placed
 /// inside `namespace CustomIR` after [`PRELUDE`]. Several definitions can share
-/// one Lean file. `ident` must be an ASCII Lean identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+/// one Lean file. `ident` must be an ASCII Lean identifier (`[A-Za-z_][A-Za-z0-9_]*`)
+/// other than a Lean keyword.
 pub fn definition(function: &Function, ident: &str) -> Result<String, String> {
     let mut chars = ident.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Err(format!("invalid Lean identifier {ident:?}"));
+    }
+    if RESERVED.contains(&ident) {
+        return Err(format!("Lean keyword {ident:?} cannot name a definition"));
     }
     verify(function)?;
     let mut lean = Emit(String::new());
@@ -429,5 +446,26 @@ fn fp_format(format: FpFormat) -> &'static str {
     match format {
         FpFormat::F32 => ".f32",
         FpFormat::F64 => ".f64",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::text::parse;
+
+    #[test]
+    fn definition_names_reject_lean_keywords_but_not_lookalikes() -> Result<(), String> {
+        let f = parse("fn @f() -> () { entry: ret }")?;
+        assert!(definition(&f, "if").is_err());
+        for keyword in RESERVED {
+            let error = definition(&f, keyword).expect_err(keyword);
+            assert!(error.contains("Lean keyword"), "{error}");
+        }
+        for name in ["if_", "_if", "If", "theorem2", "exportedFunction"] {
+            assert!(definition(&f, name)?.starts_with(&format!("\ndef {name} : Function")), "{name}");
+        }
+        assert!(definition(&f, "1st").expect_err("leading digit").contains("invalid Lean identifier"));
+        Ok(())
     }
 }

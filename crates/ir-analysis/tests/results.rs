@@ -52,7 +52,8 @@ fn field_displacements_wrap_at_address_width() -> Result<(), String> {
     assert!(r.types[p.0].field(&Field {
         access: AccessKind::Load,
         width: Width::B8,
-        offset: -2
+        offset: -2,
+        big_endian: false,
     }).is_some());
     Ok(())
 }

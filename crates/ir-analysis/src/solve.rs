@@ -775,6 +775,7 @@ mod tests {
             offset,
             width: Width::B32,
             access: AccessKind::Load,
+            big_endian: false,
         }
     }
 

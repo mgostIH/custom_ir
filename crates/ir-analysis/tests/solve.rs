@@ -9,6 +9,7 @@ fn load(offset: i64, width: Width) -> Field {
         offset,
         width,
         access: AccessKind::Load,
+        big_endian: false,
     }
 }
 
@@ -17,6 +18,7 @@ fn store(offset: i64, width: Width) -> Field {
         offset,
         width,
         access: AccessKind::Store,
+        big_endian: false,
     }
 }
 

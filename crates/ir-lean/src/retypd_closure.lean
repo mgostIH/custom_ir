@@ -8,7 +8,7 @@ inductive Access where
   | load
   | store
 
-/-- `Key` is the exact (offset, width) label; access is a separate coordinate. -/
+/-- `Key` is the exact (offset, width, byte order) label; access is a separate coordinate. -/
 abbrev FieldEdge (Node : Type u) (Key : Type w) := Node → Access → Key → Node → Prop
 
 /-- Only the base of `SuperField` may be quotiented. Values and both endpoints of

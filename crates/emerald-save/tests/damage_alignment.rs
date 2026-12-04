@@ -72,7 +72,7 @@ fn calculate_base_damage_unifies_defender_across_calls() -> Result<(), String> {
         (46, Width::B16, 0xd2),  // item, via the promoted post-call defender reload
         (76, Width::B32, 0x3a2), // status1, via another promoted defender reload
     ] {
-        let field = Field { offset, width, access: AccessKind::Load };
+        let field = Field { offset, width, access: AccessKind::Load, big_endian: false };
         assert!(defender.field(&field).into_iter().flatten().any(|&target| {
             defender.field_origins(field, target).is_some_and(|origins| {
                 origins.iter().any(|origin| origin.address == Some(addr(pc)))

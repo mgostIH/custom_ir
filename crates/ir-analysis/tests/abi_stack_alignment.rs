@@ -80,7 +80,7 @@ fn thumb_clean_uses_post_call_alignment_for_a_promoted_defender_spill() -> Resul
     )?;
     let defender = &analysis.types[analysis.signatures[&ENTRY].inputs[&RegId(1)].0];
     for (offset, pc) in [(0, 0x06), (4, 0x0e)] {
-        let field = Field { offset, width: Width::B32, access: AccessKind::Load };
+        let field = Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false };
         assert!(defender.field(&field).into_iter().flatten().any(|&target| {
             defender.field_origins(field, target).is_some_and(|origins| {
                 origins.iter().any(|origin| origin.address == Some(at(pc)))

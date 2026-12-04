@@ -13,7 +13,8 @@ const FORWARD: u8 = 1;
 const BACKWARD: u8 = 2;
 const BOTH: u8 = FORWARD | BACKWARD;
 const ACCESSES: [AccessKind; 2] = [AccessKind::Load, AccessKind::Store];
-type Label = (i64, Width);
+/// Offset, width and big-endian view: different byte orders never pair.
+type Label = (i64, Width, bool);
 
 #[derive(Clone, Copy)]
 struct Fact {
@@ -210,7 +211,7 @@ impl Closure {
         self.check_live()?;
         let result = (|| {
             let base = self.root(base, work)?;
-            let fact = Fact { base, label: (field.offset, field.width), access: field.access, target };
+            let fact = Fact { base, label: (field.offset, field.width, field.big_endian), access: field.access, target };
             let bucket = self.components[base].buckets.entry(fact.label).or_default();
             if direct {
                 bucket.own(fact, &mut self.pending, work)?;
@@ -483,8 +484,8 @@ impl Closure {
                 root = self.components[root].parent;
             }
             self.components[root].supers(root).map(move |fact| {
-                let (offset, width) = fact.label;
-                (Node(base), Field { offset, width, access: fact.access }, fact.target)
+                let (offset, width, big_endian) = fact.label;
+                (Node(base), Field { offset, width, access: fact.access, big_endian }, fact.target)
             })
         }).collect()
     }

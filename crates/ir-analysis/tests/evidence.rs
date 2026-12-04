@@ -103,6 +103,7 @@ fn actual_thumb_ldrh_is_not_a_strong_unsigned_consumer() -> Result<(), String> {
             offset: 0,
             width: Width::B16,
             access: AccessKind::Load,
+            big_endian: false,
         };
         let base = &a.types[a.values[&(FN, base_id)].0];
         let load_origin = Origin {

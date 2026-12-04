@@ -1,6 +1,7 @@
 mod common;
-use arch_gba::ARM;
-use ir_core::ast::{Bits, RegId, Width};
+use arch_gba::{ARM, bus::GbaBus};
+use ir_core::ast::{Access, Bits, Endian, RegId, Width};
+use ir_eval::{Event, MachineEnv};
 // Measured single-transfer values: https://github.com/mgba-emu/suite/blob/master/src/memory.c (SRAM load).
 #[test]
 fn unaligned_save_word_and_halfword_access_the_original_byte_lane() -> Result<(), String> {
@@ -44,6 +45,63 @@ fn unaligned_save_word_and_halfword_access_the_original_byte_lane() -> Result<()
             expected[lane as usize] = byte;
             assert_eq!(ram.bytes[..4], expected);
         }
+    }
+    Ok(())
+}
+
+/// Every transaction that reaches the physical host, in order: any entry is a side effect.
+#[derive(Default)]
+struct Transactions(Vec<(u64, Access, Option<u64>)>);
+
+impl MachineEnv for Transactions {
+    fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        match event {
+            Event::ReadMem(address, access) => {
+                self.0.push((address, access, None));
+                Ok(Some(Bits::from_u64(access.width, 0x5a)))
+            }
+            Event::WriteMem(address, access, value) => {
+                self.0.push((address, access, Some(value.low_u64())));
+                Ok(None)
+            }
+            other @ (Event::ReadReg(..) | Event::WriteReg(..) | Event::ReadInput(..) | Event::Trap(_)
+            | Event::Barrier(_) | Event::DeviceRead(..) | Event::DeviceWrite(..)) => Err(format!("unexpected {other:?}")),
+        }
+    }
+}
+
+#[test]
+fn misaligned_checked_access_fails_before_any_save_transaction_or_rounding() -> Result<(), String> {
+    let byte = Access { width: Width::B8, endian: Endian::Little, align: 1 };
+    let value = Bits::from_u64(Width::B32, 0x4433_2211);
+    // SRAM/Flash and its mirror, the EEPROM window of the Game Pak bus, and ROM.
+    for base in [0x0e00_0000u64, 0x0f00_0000, 0x0d00_0000, 0x0800_0000] {
+        for (width, lanes) in [(Width::B16, &[1][..]), (Width::B32, &[1, 2, 3])] {
+            let checked = Access { width, endian: Endian::Little, align: width.bits() / 8 };
+            for &lane in lanes {
+                let address = base + lane;
+                let value = Bits::from_u64(width, value.low_u64());
+                for event in [Event::ReadMem(address, checked), Event::WriteMem(address, checked, &value)] {
+                    let mut bus = GbaBus { inner: Transactions::default() };
+                    let error = bus.event(event).expect_err("a checked access must be naturally aligned");
+                    // The diagnostic names the original address: nothing was rounded first.
+                    assert_eq!(error, format!("misaligned access at {address:#x}"), "{event:?}");
+                    assert!(bus.inner.0.is_empty(), "{event:?} reached the host: {:?}", bus.inner.0);
+                }
+            }
+        }
+    }
+    // Controls: the lossless view (align=1) and an aligned checked access reach the
+    // save chip as one byte transaction at the original address.
+    for (address, access) in [
+        (0x0e00_0003, Access { width: Width::B32, endian: Endian::Little, align: 1 }),
+        (0x0e00_0004, Access { width: Width::B32, endian: Endian::Little, align: 4 }),
+    ] {
+        let mut bus = GbaBus { inner: Transactions::default() };
+        assert_eq!(bus.event(Event::ReadMem(address, access))?, Some(Bits::from_u64(Width::B32, 0x5a5a_5a5a)));
+        bus.event(Event::WriteMem(address, access, &value))?;
+        let lane = address & 3;
+        assert_eq!(bus.inner.0, [(address, byte, None), (address, byte, Some((0x4433_2211 >> (8 * lane)) & 0xff))]);
     }
     Ok(())
 }

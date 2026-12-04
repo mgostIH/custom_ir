@@ -29,6 +29,7 @@ fn loaded_field_types<'a>(
         offset,
         width,
         access: AccessKind::Load,
+        big_endian: false,
     };
     base.field(&field)
         .into_iter()
@@ -445,6 +446,7 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
             offset: 0,
             width: Width::B32,
             access: AccessKind::Load,
+            big_endian: false,
         }]
             .contains(&before_pointer)
     );
@@ -465,6 +467,7 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
             offset: 0,
             width: Width::B32,
             access: AccessKind::Load,
+            big_endian: false,
         }
     );
     assert_eq!(access.payload, after.values[&(entry, load.results[0].id)]);
@@ -486,6 +489,7 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
                     offset,
                     width: Width::B16,
                     access: kind,
+                    big_endian: false,
                 }).is_some(),
                 "{payload_ty:?}"
             );

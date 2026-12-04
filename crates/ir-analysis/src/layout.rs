@@ -951,10 +951,12 @@ struct Fields(BTreeMap<(i64, Width), LayoutField>);
 
 impl Fields {
     fn insert(&mut self, field: Field, payload: Node, evidence: Option<&Witnesses>) -> &mut Witnesses {
+        // Both byte orders of the same bytes are one layout field.
         let Field {
             offset,
             width,
             access,
+            big_endian: _,
         } = field;
         let item = self
             .0
@@ -1014,6 +1016,7 @@ mod tests {
             offset: 0,
             width: Width::B32,
             access: AccessKind::Load,
+            big_endian: false,
         };
         let origin = Witnesses::at(
             Address {

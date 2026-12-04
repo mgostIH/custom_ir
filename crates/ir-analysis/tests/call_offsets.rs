@@ -58,6 +58,7 @@ fn rebases_a_field_without_equating_the_argument_and_its_base() -> Result<(), St
         offset: 8,
         width: Width::B16,
         access: AccessKind::Load,
+        big_endian: false,
     };
     let shifted = Field {
         offset: 12,
@@ -104,6 +105,7 @@ fn composes_nested_call_offsets_without_mixing_caller_instances() -> Result<(), 
             offset,
             width: Width::B8,
             access: AccessKind::Store,
+            big_endian: false,
         };
         assert_eq!(ty.fields().map(|(&field, _)| field).collect::<Vec<_>>(), [expected]);
     }
@@ -154,6 +156,7 @@ fn returned_affine_addresses_remain_polymorphic_at_independent_calls() -> Result
                 offset: 16,
                 access: AccessKind::Load,
                 width: Width::B16,
+                big_endian: false,
             },
         ),
         (
@@ -162,6 +165,7 @@ fn returned_affine_addresses_remain_polymorphic_at_independent_calls() -> Result
                 offset: 20,
                 access: AccessKind::Store,
                 width: Width::B8,
+                big_endian: false,
             },
         ),
     ] {
@@ -314,13 +318,15 @@ fn projects_latch_and_header_fields_independently_of_block_order() -> Result<(),
             assert!(a.types[header.0].field(&Field {
                 offset: 8 + delta,
                 width: Width::B16,
-                access: AccessKind::Load
+                access: AccessKind::Load,
+                big_endian: false,
             }).is_some());
             if delta != 0 {
                 assert!(a.types[header.0].field(&Field {
                     offset: 8 + 2 * delta,
                     width: Width::B16,
-                    access: AccessKind::Load
+                    access: AccessKind::Load,
+                    big_endian: false,
                 }).is_none());
             }
         }

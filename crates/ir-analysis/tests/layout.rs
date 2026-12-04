@@ -28,6 +28,7 @@ fn field(offset: i64, width: Width, access: AccessKind) -> Field {
         offset,
         width,
         access,
+        big_endian: false,
     }
 }
 

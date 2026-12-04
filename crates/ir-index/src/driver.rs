@@ -14,7 +14,35 @@ use std::{
     time::Instant,
 };
 
-pub const USAGE: &str = "--project DIR                 Matched image manifest, entries, hints and annotations\n  --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  --profile-out FILE            Separate timing profile, never part of index identity\n  --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n    --callers TARGET | --callees TARGET\n      TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      --include-local            Show non-call transfers (only with --callees)\n    Witness filters (only for --who-touches / --global-struct):\n      --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      --all-witnesses            Show every matching witness instead of limiting samples\n      --include-possible         Show possible strided overlaps and anchored unknown addresses\n      --reads-only | --writes-only\n      --offset +0xN              Match exact field starts: from the selector base for direct\n                                bytes, from the loaded pointer for pointee fields";
+/// Query flags shared by `--query-index FILE` and `custom-ir query INDEX`.
+macro_rules! query_usage {
+    () => {
+        "    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      \
+        SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n    \
+        --callers TARGET | --callees TARGET\n      \
+        TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
+        --include-local            Show non-call transfers (only with --callees)\n    \
+        Witness filters (only for --who-touches / --global-struct):\n      \
+        --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      \
+        --all-witnesses            Show every matching witness instead of limiting samples\n      \
+        --include-possible         Show possible strided overlaps and anchored unknown addresses\n      \
+        --reads-only | --writes-only\n      \
+        --offset +0xN              Match exact field starts: from the selector base for direct\n                                \
+        bytes, from the loaded pointer for pointee fields"
+    };
+}
+
+pub const USAGE: &str = concat!(
+    "--project DIR                 Matched image manifest, entries, hints and annotations\n  \
+    --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  \
+    --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  \
+    --profile-out FILE            Separate timing profile, never part of index identity\n  \
+    --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n",
+    query_usage!(),
+);
+
+/// The query flags alone, as nested under `--query-index FILE` in [`USAGE`].
+pub const QUERY_USAGE: &str = query_usage!();
 
 /// Persist entry names as project assertions even when an ELF name is also present.
 pub fn annotations(project: Option<&Project>) -> Annotations {

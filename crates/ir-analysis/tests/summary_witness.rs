@@ -81,6 +81,7 @@ fn repeated_calls_preserve_field_sites_without_sharing_caller_stores() -> Result
         access: AccessKind::Store,
         offset: 4,
         width: Width::B32,
+        big_endian: false,
     };
     let load = Field {
         access: AccessKind::Load,
@@ -163,6 +164,7 @@ fn matching_extension_demands_cross_fresh_summaries_only() -> Result<(), String>
         access: AccessKind::Load,
         offset: 0,
         width: Width::B8,
+        big_endian: false,
     };
     let weak = Claim {
         direction: Direction::Requires,

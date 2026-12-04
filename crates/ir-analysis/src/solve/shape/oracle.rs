@@ -212,6 +212,7 @@ fn load(offset: i64) -> Field {
         offset,
         width: Width::B32,
         access: AccessKind::Load,
+        big_endian: false,
     }
 }
 
@@ -347,6 +348,7 @@ fn seeded_graphs_match_eager_targets_witnesses_and_layouts() -> Result<(), Strin
                     offset: choose(5) as i64 * 2 - 4,
                     width: [Width::B8, Width::B16, Width::B32][choose(3)],
                     access: [AccessKind::Load, AccessKind::Store][choose(2)],
+                    big_endian: false,
                 };
                 let sites: [usize; 4] = std::array::from_fn(|_| choose(32));
                 observe(&mut g, group[choose(6)], field, group[choose(6)], &sites[..choose(5)]);

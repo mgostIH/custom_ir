@@ -574,22 +574,14 @@ impl Extract<'_> {
                 site,
                 addr(),
                 result.expect("load result"),
-                Field {
-                    offset: 0,
-                    width: m.width,
-                    access: AccessKind::Load,
-                },
+                Field::observed(m.width, m.endian, AccessKind::Load),
             ),
             Op::WriteMem(m) => self.memory(
                 i,
                 site,
                 addr(),
                 b.expect("verified store"),
-                Field {
-                    offset: 0,
-                    width: m.width,
-                    access: AccessKind::Store,
-                },
+                Field::observed(m.width, m.endian, AccessKind::Store),
             ),
             Op::Const(bits) => self.bit_constant(result.expect("constant result"), bits),
             Op::Select => {

@@ -28,6 +28,7 @@ fn has_field(analysis: &Analysis, offset: i64, width: Width, access: AccessKind)
         offset,
         width,
         access,
+        big_endian: false,
     };
     analysis
         .constraints
@@ -81,6 +82,7 @@ fn a_pointer_spill_and_signed_reuse_of_the_same_slot_have_disjoint_types() -> Re
         offset: 4,
         width: Width::B8,
         access: AccessKind::Load,
+        big_endian: false,
     };
     let pointer_node = analysis.scoped_nodes[&(FUNCTION, pointer.web_id)];
     let integer_node = analysis.scoped_nodes[&(FUNCTION, integer.web_id)];
@@ -365,7 +367,7 @@ fn a_partially_overlapping_store_prevents_scoping() -> Result<(), String> {
 
 #[test]
 fn stack_byte_dependencies_do_not_copy_types_across_endian_reinterpretation() -> Result<(), String> {
-    let field = Field { offset: 4, width: Width::B8, access: AccessKind::Load };
+    let field = Field { offset: 4, width: Width::B8, access: AccessKind::Load, big_endian: false };
     for (store_order, reverse_order) in [("le", "be"), ("be", "le")] {
         for load_order in [store_order, reverse_order] {
             for escaping in [false, true] {

@@ -128,11 +128,24 @@ pub enum AccessKind {
     Load,
     Store,
 }
+/// One observed memory field. `big_endian` marks a multi-byte big-endian view;
+/// one-byte and little-endian accesses are `false`. Observations that differ in
+/// it never share a closure label, so a store in one byte order cannot become a
+/// scalar flow into a load of the same bytes in the other. Layouts still merge
+/// them into one field by offset and width.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct Field {
     pub offset: i64,
     pub width: Width,
     pub access: AccessKind,
+    pub big_endian: bool,
+}
+
+impl Field {
+    /// The field observed at offset zero by a memory access of `width` and `endian`.
+    pub fn observed(width: Width, endian: ir_core::ast::Endian, access: AccessKind) -> Self {
+        Self { offset: 0, width, access, big_endian: width.bits() > 8 && endian == ir_core::ast::Endian::Big }
+    }
 }
 
 /// One memory reference whose effective address is a literal or SSA constant. The number
