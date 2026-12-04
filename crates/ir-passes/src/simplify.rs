@@ -24,14 +24,15 @@ pub(super) fn simplify_tracked(
     mut substituted: impl FnMut(ValueId),
     mut origins: Option<&mut Vec<BlockOrigin>>,
 ) -> Result<(), String> {
-    // Branch idioms read the flags and data result of `sbb x, 0, 0` (`cmp x, #0`).
-    // Fold carry identities only once those tests have been rewritten.
-    let mut carry_identities = false;
+    // Branch idioms read the data result and flags of `sbb x, 0, 0` and
+    // `sub x, 0` (`cmp x, #0`). Fold these late identities only once those
+    // tests have been rewritten.
+    let mut late_identities = false;
     loop {
         let cfg = Cfg::new(f);
         let mut defs = definitions(f);
         let mut fresh = 0;
-        propagate(f, &cfg, &defs, &read, &mut substituted, carry_identities)?;
+        propagate(f, &cfg, &defs, &read, &mut substituted, late_identities)?;
         let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
         if changed_edges {
             let reachable = Cfg::new(f);
@@ -49,12 +50,12 @@ pub(super) fn simplify_tracked(
             let cfg = rebuilt.as_ref().unwrap_or(&cfg);
             sink_trap_only(f, cfg, &defs, merged);
             if !forward_jumps(f, cfg, origins.as_deref_mut()) {
-                if carry_identities
-                    || !f.blocks.iter().flat_map(|b| &b.insts).any(|i| carry_identity(i).is_some())
+                if late_identities
+                    || !f.blocks.iter().flat_map(|b| &b.insts).any(|i| late_identity(i).is_some())
                 {
                     return Ok(());
                 }
-                carry_identities = true;
+                late_identities = true;
             }
         }
     }
@@ -200,7 +201,7 @@ fn copy_source<'a>(i: &'a Inst, defs: &Defs) -> Option<&'a Operand> {
             Some(a)
         }
         (Op::Binary(Or | Xor | Add), [a, b]) if is_zero(a) => Some(b),
-        (Op::Binary(Or | Xor | Add | Sub | Shl | LShr | AShr | Rol | Ror), [a, b]) if is_zero(b) => {
+        (Op::Binary(Or | Xor | Add | Shl | LShr | AShr | Rol | Ror), [a, b]) if is_zero(b) => {
             Some(a)
         }
         (Op::Binary(Or | And), [a, b]) if a == b => Some(a),
@@ -208,10 +209,12 @@ fn copy_source<'a>(i: &'a Inst, defs: &Defs) -> Option<&'a Operand> {
     }
 }
 
-/// `adc x, 0, 0`, `adc 0, x, 0` and `sbb x, 0, 0` produce `x` exactly, with a
-/// zero carry/borrow and no signed overflow. Live flag uses see those constants.
-fn carry_identity(i: &Inst) -> Option<&Operand> {
+/// `sub x, 0`, `adc x, 0, 0`, `adc 0, x, 0` and `sbb x, 0, 0` produce `x`
+/// exactly, with a zero carry/borrow and no signed overflow. Live flag uses see
+/// those constants.
+fn late_identity(i: &Inst) -> Option<&Operand> {
     match (&i.op, i.args.as_slice()) {
+        (Op::Binary(Binary::Sub), [a, b]) if is_zero(b) => Some(a),
         (Op::Adc, [a, b, carry]) if is_zero(carry) && is_zero(b) => Some(a),
         (Op::Adc, [a, b, carry]) if is_zero(carry) && is_zero(a) => Some(b),
         (Op::Sbb, [a, b, borrow]) if is_zero(borrow) && is_zero(b) => Some(a),
@@ -269,7 +272,7 @@ fn propagate(
     defs: &Defs,
     read: &impl Fn(u64, Access) -> Option<Bits>,
     substituted: &mut impl FnMut(ValueId),
-    carry_identities: bool,
+    late_identities: bool,
 ) -> Result<(), String> {
     let mut aliases = HashMap::new();
     let mut folded = Vec::new();
@@ -301,6 +304,9 @@ fn propagate(
             }
         };
         for index in 0..f.blocks[block].insts.len() {
+            // Judge eligibility before this scan substitutes a zero carry: an
+            // identity it exposes must reach the branch rewriter before folding.
+            let late = late_identities && late_identity(&f.blocks[block].insts[index]).is_some();
             for a in &mut f.blocks[block].insts[index].args {
                 substitute(a, &aliases);
             }
@@ -328,7 +334,7 @@ fn propagate(
                 _ => {
                     if let Some(a) = copy_source(i, defs) {
                         aliases.insert(i.results[0].id, a.clone());
-                    } else if let Some(a) = carry_identity(i).filter(|_| carry_identities) {
+                    } else if let Some(a) = late_identity(i).filter(|_| late) {
                         aliases.insert(i.results[0].id, a.clone());
                         for flag in &i.results[1..] {
                             aliases.insert(flag.id, Operand::Imm(Bits::from_u64(flag.width, 0)));

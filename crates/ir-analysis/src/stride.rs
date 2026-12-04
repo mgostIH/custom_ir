@@ -611,11 +611,18 @@ struct Registers<'r> {
     function: &'r Function,
     predecessors: Vec<Vec<usize>>,
     preserved: Option<PreservedCall<'r>>,
+    /// Per block, ascending positions of each register's reads and writes, so a
+    /// lookup never rescans a block prefix.
+    accesses: Vec<HashMap<RegId, Vec<usize>>>,
+    /// Per block, ascending positions of opaque register effects.
+    clobbers: Vec<Vec<usize>>,
 }
 
 impl<'r> Registers<'r> {
     fn new(f: &'r Function, preserved: Option<PreservedCall<'r>>) -> Self {
         let mut predecessors = vec![Vec::new(); f.blocks.len()];
+        let mut accesses = vec![HashMap::<RegId, Vec<usize>>::new(); f.blocks.len()];
+        let mut clobbers = vec![Vec::new(); f.blocks.len()];
         for (source, block) in f.blocks.iter().enumerate() {
             for edge in block.term.edges() {
                 let preds: &mut Vec<usize> = &mut predecessors[edge.block.0 as usize];
@@ -623,33 +630,38 @@ impl<'r> Registers<'r> {
                     preds.push(source);
                 }
             }
+            for (position, inst) in block.insts.iter().enumerate() {
+                if let Op::WriteReg(reg, _) | Op::ReadReg(reg, _) = inst.op {
+                    accesses[source].entry(reg).or_default().push(position);
+                } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    clobbers[source].push(position);
+                }
+            }
         }
-        Self { function: f, predecessors, preserved }
+        Self { function: f, predecessors, preserved, accesses, clobbers }
     }
 
     /// The last access to `reg` in `block[..end]`: a write's operand or an
     /// earlier read's result. `Err` if an access of another width or an opaque
     /// register effect intervenes.
     fn last_in_block(&self, block: usize, end: usize, reg: RegId, width: Width) -> Result<Option<(usize, Operand)>, ()> {
-        for (position, inst) in self.function.blocks[block].insts[..end].iter().enumerate().rev() {
-            if let Op::WriteReg(r, w) | Op::ReadReg(r, w) = inst.op
-                && r == reg
-            {
-                if w != width {
-                    return Err(());
-                }
-                let source = if matches!(inst.op, Op::WriteReg(..)) {
-                    inst.args[0].clone()
-                } else {
-                    Operand::Value(inst.results[0].id)
-                };
-                return Ok(Some((position, source)));
-            }
-            if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
-                return Err(());
-            }
+        let last = |positions: &[usize]| positions[..positions.partition_point(|&p| p < end)].last().copied();
+        let access = self.accesses[block].get(&reg).and_then(|positions| last(positions));
+        if last(&self.clobbers[block]).is_some_and(|clobber| access.is_none_or(|access| clobber > access)) {
+            return Err(());
         }
-        Ok(None)
+        let Some(position) = access else { return Ok(None) };
+        let inst = &self.function.blocks[block].insts[position];
+        let (Op::WriteReg(_, w) | Op::ReadReg(_, w)) = inst.op else { return Err(()) };
+        if w != width {
+            return Err(());
+        }
+        let source = if matches!(inst.op, Op::WriteReg(..)) {
+            inst.args[0].clone()
+        } else {
+            Operand::Value(inst.results[0].id)
+        };
+        Ok(Some((position, source)))
     }
 
     fn before(&self, trace: &mut Trace, block: usize, end: usize, reg: RegId, width: Width) -> Option<Operand> {

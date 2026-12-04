@@ -939,3 +939,52 @@ fn cmp_zero_branch_idioms_still_become_direct_comparisons() -> Result<(), String
     }
     Ok(())
 }
+
+/// `sub x, 0` is the data result of `cmp x, #0`; folding it before branch
+/// rewriting would leave `not(ne(x, 0))` instead of a direct equality.
+#[test]
+fn zero_subtraction_tests_become_direct_equalities() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @z(%x: bv8) -> bv8 {
+        entry:
+            %d: bv8 = sub %x, 0:bv8
+            %ne: bv1 = ne %d, 0:bv8
+            %eq: bv1 = not %ne
+            br_if %eq, taken, fallthrough
+        taken:
+            ret 1:bv8
+        fallthrough:
+            ret 0:bv8
+    }",
+    )?;
+    let test = condition_definition(&after);
+    let x = Operand::Value(after.params[0].id);
+    assert_eq!((&test.op, &test.args[..]), (&Op::Binary(Binary::Eq), &[x, imm(Width::B8, 0)][..]));
+    pure_parity(&before, &after, [0, 1, 127, 128, 255].map(|x| [bits(Width::B8, x)]))
+}
+
+/// A zero carry that only appears once `adc x, 0, 0` folds turns the next
+/// `sbb y, 0, carry` into `cmp y, #0`; its signed test must be rewritten
+/// before that subtraction folds away.
+#[test]
+fn carry_identities_exposed_late_still_reach_the_branch_rewriter() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @chain(%x: bv8, %y: bv8) -> bv8 {
+        entry:
+            %s: bv8, %c: bv1, %v: bv1 = adc %x, 0:bv8, 0:bv1
+            %r: bv8, %b: bv1, %o: bv1 = sbb %y, 0:bv8, %c
+            %n: bv1 = extract[7, bv1] %r
+            %lt: bv1 = xor %n, %o
+            br_if %lt, taken, fallthrough
+        taken:
+            ret %s
+        fallthrough:
+            ret 0:bv8
+    }",
+    )?;
+    let test = condition_definition(&after);
+    let y = Operand::Value(after.params[1].id);
+    assert_eq!((&test.op, &test.args[..]), (&Op::Binary(Binary::SLt), &[y, imm(Width::B8, 0)][..]));
+    let samples = [0, 1, 127, 128, 255];
+    pure_parity(&before, &after, samples.into_iter().flat_map(|x| samples.map(|y| [bits(Width::B8, x), bits(Width::B8, y)])))
+}
