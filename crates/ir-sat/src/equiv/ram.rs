@@ -13,7 +13,6 @@
 //! are replayed concretely in `ir-eval` before they are returned.
 use std::collections::{BTreeMap, HashMap};
 
-use ir_analysis::slice;
 use ir_core::{
     ast::{self, Access, Bits, Edge, Endian, Function, Op, Operand, RegId, ValueId, Width},
     provenance::Address,
@@ -28,10 +27,12 @@ use crate::word::{self, bits_of, is_set};
 /// The callee-private stack frame `[sp - frame, sp)` below the entry stack pointer, as in
 /// `ir_analysis::view::PRIVATE_STACK_CONTRACT`: its final bytes are not observed, and a
 /// completed access whose address does not depend on the entry stack pointer never
-/// touches it. Choices count as dependence: a block argument, register, RAM byte or
-/// host read written between a branch on the entry stack pointer and the branch's
-/// immediate postdominator depends on it. The stack-pointer register is at most 64
-/// bits wide, and its entry value is assumed aligned and at least `frame` (no
+/// touches it. The checker reads dependence off the address term (it mentions the
+/// entry stack pointer) until a path branches on a condition that does: from there on,
+/// which blocks ran, and so any value, may depend on the stack pointer, and such a
+/// difference is only reported when it does not need those later accesses inside the
+/// frame (otherwise the check is inconclusive). The stack-pointer register is at most
+/// 64 bits wide, and its entry value is assumed aligned and at least `frame` (no
 /// wrap-around).
 #[derive(Clone, Copy, Debug)]
 pub struct PrivateStack {
@@ -133,10 +134,21 @@ pub fn verify_ram_equivalence(
     let miter = s.or2(incomplete, different);
     s.assert(engine.domain);
     s.assert(miter);
-    let model = match s.check_sat() {
-        SolveResult::Unsat(_) => return Ok(None),
-        SolveResult::Unknown(reason) => return Err(format!("RAM equivalence inconclusive: {reason}")),
+    // A difference with the later accesses kept out of the frame as well holds under the
+    // contract; without one, only the weaker assumption proves equivalence.
+    let model = match s.check_sat_assuming(&[engine.relaxed]) {
         SolveResult::Sat(model) => model,
+        SolveResult::Unknown(reason) => return Err(format!("RAM equivalence inconclusive: {reason}")),
+        SolveResult::Unsat(_) if s.bool_value(engine.relaxed) == Some(true) => return Ok(None),
+        SolveResult::Unsat(_) => match s.check_sat() {
+            SolveResult::Unsat(_) => return Ok(None),
+            SolveResult::Unknown(reason) => return Err(format!("RAM equivalence inconclusive: {reason}")),
+            SolveResult::Sat(_) => {
+                return Err("RAM equivalence inconclusive: every difference needs an access after a branch on \
+                    the stack pointer to touch the private frame"
+                    .into());
+            }
+        },
     };
     let terms: &Terms = s;
     let holds = |t: Term| model.eval_bool(terms, t) == Some(true);
@@ -199,20 +211,9 @@ struct State {
     memory: Term,
     /// (tag, value) per ordered host event.
     events: Vec<(Term, Term)>,
-    /// Open regions of branches that depend on the entry stack pointer, as (immediate
-    /// postdominator, label of the dependence). Until the path reaches the
-    /// postdominator, which blocks run depends on that choice, so every block argument,
-    /// register, RAM byte and host read there depends on the stack pointer as well.
-    sp_regions: Vec<(usize, Term)>,
-    /// Boolean labels, true where a value, register or RAM byte depends on the entry
-    /// stack pointer through such a choice (absent: never). They are kept beside the
-    /// terms because hash-consing and rewriting can fold a choice out of a value (a
-    /// value XORed with an equal selection becomes a constant), not out of its label.
-    sp_values: HashMap<ValueId, Term>,
-    sp_registers: BTreeMap<RegId, Term>,
-    /// (address, label) of each RAM byte written since the first labelled one, oldest
-    /// first.
-    sp_bytes: Vec<(Term, Term)>,
+    /// Whether this path took a branch whose condition depends on the entry stack
+    /// pointer (see `PrivateStack`).
+    sp_branched: bool,
 }
 
 impl State {
@@ -221,38 +222,6 @@ impl State {
             Operand::Imm(bits) => word::constant(s, bits),
             Operand::Value(id) => self.values[id],
         }
-    }
-
-    fn label(&self, s: &mut Terms, op: &Operand) -> Term {
-        match op {
-            Operand::Value(id) if self.sp_values.contains_key(id) => self.sp_values[id],
-            Operand::Value(_) | Operand::Imm(_) => s.ff(),
-        }
-    }
-
-    /// Whether the current block runs only for some outcomes of a stack-pointer branch.
-    fn control(&self, s: &mut Terms) -> Term {
-        let labels: Vec<Term> = self.sp_regions.iter().map(|&(_, label)| label).collect();
-        s.or(&labels)
-    }
-
-    /// Labels a (re)defined value.
-    fn define(&mut self, s: &Terms, id: ValueId, label: Term) {
-        if is_false(s, label) {
-            self.sp_values.remove(&id);
-        } else {
-            self.sp_values.insert(id, label);
-        }
-    }
-
-    /// The label of the RAM byte at `at`: that of its last write since labels began.
-    fn byte_label(&self, s: &mut Terms, at: Term) -> Term {
-        let mut label = s.ff();
-        for &(written, l) in &self.sp_bytes {
-            let same = s.eq(written, at);
-            label = s.ite(same, l, label);
-        }
-        label
     }
 }
 
@@ -311,6 +280,9 @@ struct Engine {
     reads: BTreeMap<(usize, Width), Term>,
     tags: HashMap<ObservationKind, u64>,
     domain: Term,
+    /// Frame exclusions of accesses after a branch on the entry stack pointer: assumed
+    /// only while looking for a difference (see `PrivateStack`).
+    relaxed: Term,
     /// `(low, size)` of the private frame over 64-bit addresses, with the entry SP.
     window: Option<(Term, u64, Term)>,
     sp_memo: HashMap<Term, bool>,
@@ -347,7 +319,7 @@ impl Engine {
             }
         };
         Ok(Self {
-            s, params, initial, memory, reads: BTreeMap::new(), tags: HashMap::new(), domain, window,
+            relaxed: s.tt(), s, params, initial, memory, reads: BTreeMap::new(), tags: HashMap::new(), domain, window,
             sp_memo: HashMap::new(),
         })
     }
@@ -391,8 +363,8 @@ impl Engine {
     }
 
     /// A transfer of `count` bytes at 64-bit `address`. Returns the fault condition.
-    /// `chosen`: the label of the address (see `State::sp_values`).
-    fn access(&mut self, path: Term, address: Term, raw: Term, chosen: Term, access: Access) -> Result<Term, String> {
+    /// `branched`: the path took a branch on the entry stack pointer (see `PrivateStack`).
+    fn access(&mut self, path: Term, address: Term, raw: Term, branched: bool, access: Access) -> Result<Term, String> {
         if !access.width.bits().is_multiple_of(8) || !access.align.is_power_of_two() {
             return Err(format!("unsupported memory access {access:?}"));
         }
@@ -409,7 +381,6 @@ impl Engine {
         // An empty frame has nothing to keep other accesses out of.
         if let Some((lo, size, sp)) = self.window
             && size != 0
-            && self.s.bool_value(chosen) != Some(true)
             && !self.stack_derived(raw, sp)
         {
             // Contract: this access stays outside the private frame.
@@ -424,16 +395,18 @@ impl Engine {
             let outside = s.not(overlaps);
             // Only an access that completes touches memory; a faulting one stops first.
             let completes = s.not(fault);
-            let fixed = s.not(chosen);
-            let active = s.and(&[path, completes, fixed]);
+            let active = s.and2(path, completes);
             let assumed = s.implies(active, outside);
-            self.domain = s.and2(self.domain, assumed);
+            if branched {
+                self.relaxed = s.and2(self.relaxed, assumed);
+            } else {
+                self.domain = s.and2(self.domain, assumed);
+            }
         }
         Ok(fault)
     }
 
     fn run(&mut self, f: &Function, limits: RamLimits) -> Result<Summary, String> {
-        let postdom = slice::immediate_postdominators(f, usize::MAX)?;
         let s = &mut self.s;
         let none = s.ff();
         let zero2 = s.bv_u64(RETURN, 2);
@@ -444,7 +417,7 @@ impl Engine {
         let values = f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect();
         let start = State {
             path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new(),
-            sp_regions: Vec::new(), sp_values: HashMap::new(), sp_registers: BTreeMap::new(), sp_bytes: Vec::new(),
+            sp_branched: false,
         };
         let mut paths = Paths { pending: Vec::new(), clipped: none, max_blocks: limits.max_blocks, remaining: limits.max_states };
         paths.push(s, Cursor { state: start, block: 0, depth: 1, next_inst: 0 });
@@ -455,25 +428,15 @@ impl Engine {
                 match &inst.op {
                     Op::ReadReg(id, _) => {
                         state.values.insert(inst.results[0].id, state.registers[id]);
-                        let label = state.sp_registers.get(id).copied().unwrap_or_else(|| s.ff());
-                        state.define(s, inst.results[0].id, label);
                     }
                     Op::WriteReg(id, _) => {
                         let value = state.operand(s, &inst.args[0]);
                         state.registers.insert(*id, value);
-                        let (written, control) = (state.label(s, &inst.args[0]), state.control(s));
-                        let label = s.or2(written, control);
-                        if is_false(s, label) {
-                            state.sp_registers.remove(id);
-                        } else {
-                            state.sp_registers.insert(*id, label);
-                        }
                     }
                     Op::ReadMem(access) | Op::WriteMem(access) => {
                         let raw = state.operand(s, &inst.args[0]);
                         let address = low(s, raw, 64);
-                        let chosen = state.label(s, &inst.args[0]);
-                        let fault = self.access(state.path, address, raw, chosen, *access)?;
+                        let fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
                         let s = &mut self.s;
                         let faulted = s.and2(state.path, fault);
                         if !is_false(s, faulted) {
@@ -486,34 +449,24 @@ impl Engine {
                         let count = usize::from(access.width.bits() / 8);
                         if let Op::WriteMem(_) = inst.op {
                             let value = state.operand(s, &inst.args[1]);
-                            let (written, control) = (state.label(s, &inst.args[1]), state.control(s));
-                            let label = s.or(&[chosen, written, control]);
-                            let labelled = !is_false(s, label) || !state.sp_bytes.is_empty();
                             for i in 0..count {
                                 let shift = 8 * match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u32;
                                 let byte = s.extract(value, shift + 7, shift);
                                 let offset = s.bv_u64(i as u64, 64);
                                 let at = s.bvadd(address, offset);
                                 state.memory = s.store(state.memory, at, byte);
-                                if labelled {
-                                    state.sp_bytes.push((at, label));
-                                }
                             }
                         } else {
                             let mut value: Option<Term> = None;
-                            let mut label = chosen;
                             for i in (0..count).rev() {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
                                 let byte = s.select(state.memory, at);
                                 value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
-                                let read = state.byte_label(s, at);
-                                label = s.or2(label, read);
                             }
                             let value = value.ok_or("empty memory access")?;
                             state.values.insert(inst.results[0].id, value);
-                            state.define(s, inst.results[0].id, label);
                         }
                     }
                     Op::ReadInput(id, width) | Op::DeviceRead(id, width) => {
@@ -527,9 +480,6 @@ impl Engine {
                         let none = self.s.bv_zero(1);
                         state.events.push((tag, none));
                         state.values.insert(inst.results[0].id, value);
-                        // Which event this is may depend on a stack-pointer choice.
-                        let label = state.control(&mut self.s);
-                        state.define(&self.s, inst.results[0].id, label);
                     }
                     Op::DeviceWrite(id, width) => {
                         let value = state.operand(s, &inst.args[0]);
@@ -549,11 +499,6 @@ impl Engine {
                         let args: Vec<Term> = inst.args.iter().map(|a| state.operand(s, a)).collect();
                         let values = word::lower(s, pure, &args)?;
                         state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
-                        let labels: Vec<Term> = inst.args.iter().map(|a| state.label(s, a)).collect();
-                        let label = s.or(&labels);
-                        for r in &inst.results {
-                            state.define(s, r.id, label);
-                        }
                     }
                 }
                 if is_false(&self.s, state.path) {
@@ -566,20 +511,11 @@ impl Engine {
                     let cursor = enter(s, f, depth, state, edge);
                     paths.push(s, cursor);
                 }
-                ast::Term::BranchIf { cond: operand, yes, no } => {
-                    let cond = state.operand(s, operand);
+                ast::Term::BranchIf { cond, yes, no } => {
+                    let cond = state.operand(s, cond);
                     let cond = is_set(s, cond);
-                    let derived = self.window.is_some_and(|(_, _, sp)| self.stack_derived(cond, sp));
+                    state.sp_branched |= self.window.is_some_and(|(_, _, sp)| self.stack_derived(cond, sp));
                     let s = &mut self.s;
-                    let chosen = state.label(s, operand);
-                    let on_sp = if derived { s.tt() } else { chosen };
-                    if !is_false(s, on_sp) {
-                        let join = postdom[block];
-                        match state.sp_regions.iter_mut().find(|(at, _)| *at == join) {
-                            Some((_, label)) => *label = s.or2(*label, on_sp),
-                            None => state.sp_regions.push((join, on_sp)),
-                        }
-                    }
                     let not_cond = s.not(cond);
                     let mut other = state.clone();
                     other.path = s.and2(state.path, not_cond);
@@ -658,19 +594,8 @@ impl Engine {
 fn enter(s: &mut Terms, f: &Function, depth: usize, mut state: State, edge: &Edge) -> Cursor {
     let block = edge.block.0 as usize;
     // Evaluate all incoming values before replacing any parameter (including loop phis).
-    // Inside a stack-pointer branch's region every argument depends on the stack
-    // pointer, as the value a `select` on that branch's condition would pick does.
-    let control = state.control(s);
-    let args: Vec<(Term, Term)> = edge.args.iter().map(|arg| {
-        let label = state.label(s, arg);
-        (state.operand(s, arg), s.or2(label, control))
-    }).collect();
-    for (param, (value, label)) in f.blocks[block].params.iter().zip(args) {
-        state.values.insert(param.id, value);
-        state.define(s, param.id, label);
-    }
-    // Reaching a branch's postdominator ends its region.
-    state.sp_regions.retain(|&(join, _)| join != block);
+    let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
+    state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
     Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0 }
 }
 

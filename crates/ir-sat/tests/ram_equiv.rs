@@ -316,9 +316,21 @@ fn the_frame_contract_never_assumes_a_fault_away() -> Result<(), String> {
 }
 
 #[test]
-fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<(), String> {
-    // The address reaches the load block as an argument picked by `sp == 8`; at sp == 8
-    // it is 0, inside the frame [0, 8), so the contract does not exclude that run.
+fn accesses_after_a_branch_on_the_stack_pointer_are_not_assumed_outside_the_frame() -> Result<(), String> {
+    // After a branch on `sp == 8`, which blocks ran, and so any later value, may depend
+    // on the stack pointer. Each load below reads address 0 at sp == 8, inside the frame
+    // [0, 8). Whether the contract allows that run depends on how the address was
+    // chosen, so a difference that needs it is inconclusive, never a proof.
+    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let inconclusive = |left: &Function, right: &Function| -> Result<(), String> {
+        let error = verify_ram_equivalence(left, right, &frame, RamLimits::default())
+            .err()
+            .ok_or("expected an inconclusive check")?;
+        assert!(error.contains("branch on the stack pointer"), "{error}");
+        Ok(())
+    };
+    let never = parse("fn @f() -> bv1 { entry: ret 0:bv1 }")?;
+    // An argument picked by the branch.
     let picked = parse("fn @f() -> bv1 {
         entry:
             %sp: bv32 = read_reg[13, bv32]
@@ -328,12 +340,9 @@ fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<()
             %x: bv8 = read_mem[bv8, le, align=1] %at
             ret %hit
     }")?;
-    let never = parse("fn @f() -> bv1 { entry: ret 0:bv1 }")?;
-    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
-    let cex = mismatch(&picked, &never, &frame)?;
-    assert_eq!(cex.registers[&SP].low_u64(), 8);
-    // The same choice made twice, once through a block argument and once by `select`,
-    // cancels in the terms; the address still depends on the stack pointer.
+    inconclusive(&picked, &never)?;
+    // XORed with a `select` on the same condition, the address depends on the stack
+    // pointer through its terms: the run at sp == 8 is allowed, a definite difference.
     let cancelled = parse("fn @f() -> bv1 {
         entry:
             %sp: bv64 = read_reg[13, bv64]
@@ -347,8 +356,7 @@ fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<()
     }")?;
     let cex = mismatch(&cancelled, &never, &frame)?;
     assert_eq!(cex.registers[&SP].low_u64(), 8);
-    // A register written differently on each side of the branch carries the choice
-    // past the join, without block arguments.
+    // A register written differently on each side of the branch.
     let arms = |tail: &str| format!("fn @f() -> bv1 {{
         entry:
             %sp: bv64 = read_reg[13, bv64]
@@ -366,25 +374,19 @@ fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<()
     let through_register = parse(&arms("%p: bv64 = read_reg[14, bv64]
             %x: bv8 = read_mem[bv8, le, align=1] %p
             ret %hit"))?;
-    let cex = mismatch(&through_register, &parse(&arms("ret 0:bv1"))?, &frame)?;
-    assert_eq!(cex.registers[&SP].low_u64(), 8);
-    // After the join, an overwrite of the byte that held a chosen value is chosen by
-    // nobody: the load through it stays out of the frame, as in the base case.
-    let overwritten = |tail: &str| format!("fn @f() -> bv1 {{
+    inconclusive(&through_register, &parse(&arms("ret 0:bv1"))?)?;
+    // Differences and equivalences that do not need the frame stay decided.
+    let plain = parse("fn @f() -> bv1 {
         entry:
-            %sp: bv64 = read_reg[13, bv64]
-            %hit: bv1 = eq %sp, 8:bv64
-            br_if %hit, join(1:bv8), join(2:bv8)
-        join(%v: bv8):
-            write_mem[bv8, le, align=1] 16:bv64, %v
-            write_mem[bv8, le, align=1] 16:bv64, 0:bv8
-            {tail}
-    }}");
-    let reload = parse(&overwritten("%q: bv8 = read_mem[bv8, le, align=1] 16:bv64
-            %p: bv64 = zext[bv64] %q
-            %x: bv8 = read_mem[bv8, le, align=1] %p
-            ret %hit"))?;
-    equivalent(&reload, &parse(&overwritten("ret 0:bv1"))?, &frame)?;
+            %sp: bv32 = read_reg[13, bv32]
+            %hit: bv1 = eq %sp, 8:bv32
+            br_if %hit, done, done
+        done:
+            ret %hit
+    }")?;
+    let cex = mismatch(&plain, &never, &frame)?;
+    assert_eq!(cex.registers[&SP].low_u64(), 8);
+    equivalent(&picked, &plain, &frame)?;
     // A stack pointer wider than 64 bits has no frame in the 64-bit address space.
     let wide = parse("fn @f() -> bv8 { entry: %sp: bv128 = read_reg[13, bv128]\n ret 0:bv8 }")?;
     let error = verify_ram_equivalence(&wide, &wide, &frame, RamLimits::default()).err().ok_or("expected an error")?;

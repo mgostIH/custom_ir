@@ -398,23 +398,6 @@ impl Cfg {
     }
 }
 
-/// The immediate postdominator of each block of `f`, indexed by block; the value
-/// `f.blocks.len()` is a synthetic exit after every exit. A block that cannot reach a
-/// real exit gets its own exit edge, as in slicing. Fails past `max_work` steps.
-pub fn immediate_postdominators(f: &Function, max_work: usize) -> Result<Vec<usize>, String> {
-    let mut budget = Budget(max_work);
-    let cfg = Cfg::new(f, &mut budget)?;
-    let (mut dom, _) = cfg.postdom(f, &mut budget)?;
-    let exit = f.blocks.len();
-    dom.truncate(exit);
-    for d in &mut dom {
-        if *d == NONE {
-            *d = exit;
-        }
-    }
-    Ok(dom)
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Cell {
     Reg(RegId),
