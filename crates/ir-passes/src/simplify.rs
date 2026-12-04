@@ -32,7 +32,8 @@ pub(super) fn simplify_tracked(
         let cfg = Cfg::new(f);
         let mut defs = definitions(f);
         let mut fresh = 0;
-        propagate(f, &cfg, &defs, &read, &mut substituted, late_identities)?;
+        // A late identity this scan exposed waits one round for the branch rewriter.
+        let deferred = propagate(f, &cfg, &defs, &read, &mut substituted, late_identities)?;
         let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
         if changed_edges {
             let reachable = Cfg::new(f);
@@ -44,7 +45,7 @@ pub(super) fn simplify_tracked(
             continue;
         }
         let zero_copies = !changed_tests && normalize_addresses(f, &cfg);
-        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests && !zero_copies {
+        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests && !zero_copies && !deferred {
             let merged = merge_jumps(f, &cfg, origins.as_deref_mut());
             let rebuilt = merged.then(|| Cfg::new(f));
             let cfg = rebuilt.as_ref().unwrap_or(&cfg);
@@ -273,7 +274,8 @@ fn propagate(
     read: &impl Fn(u64, Access) -> Option<Bits>,
     substituted: &mut impl FnMut(ValueId),
     late_identities: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut deferred = false;
     let mut aliases = HashMap::new();
     let mut folded = Vec::new();
     for &block in &cfg.order {
@@ -339,6 +341,8 @@ fn propagate(
                         for flag in &i.results[1..] {
                             aliases.insert(flag.id, Operand::Imm(Bits::from_u64(flag.width, 0)));
                         }
+                    } else {
+                        deferred |= late_identities && late_identity(i).is_some();
                     }
                     continue;
                 }
@@ -352,7 +356,7 @@ fn propagate(
             .term
             .visit_operands_mut(|o| substitute(o, &aliases));
     }
-    Ok(())
+    Ok(deferred)
 }
 
 fn defining_inst<'a>(f: &'a Function, defs: &Defs, o: &Operand) -> Option<(&'a Inst, usize)> {

@@ -988,3 +988,20 @@ fn carry_identities_exposed_late_still_reach_the_branch_rewriter() -> Result<(),
     let samples = [0, 1, 127, 128, 255];
     pure_parity(&before, &after, samples.into_iter().flat_map(|x| samples.map(|y| [bits(Width::B8, x), bits(Width::B8, y)])))
 }
+
+/// With no branch to rewrite, the identity a late fold exposes still folds
+/// within the same `simplify` call (`optimized` checks idempotence).
+#[test]
+fn late_identities_exposed_without_branches_reach_a_fixed_point() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @chain(%x: bv8, %y: bv8) -> (bv8, bv1) {
+        entry:
+            %s: bv8, %c: bv1, %v: bv1 = adc %x, 0:bv8, 0:bv1
+            %r: bv8, %b: bv1, %o: bv1 = sbb %y, 0:bv8, %c
+            ret %r, %b
+    }",
+    )?;
+    assert!(after.blocks[0].insts.is_empty(), "{after}");
+    let samples = [0, 1, 127, 128, 255];
+    pure_parity(&before, &after, samples.into_iter().flat_map(|x| samples.map(|y| [bits(Width::B8, x), bits(Width::B8, y)])))
+}
