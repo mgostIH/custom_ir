@@ -27,6 +27,9 @@ use ir_core::{
 
 use crate::{Aig, Lit, Model, Word, blast};
 
+mod ram;
+pub use ram::{PrivateStack, RamContract, RamCounterexample, RamExit, RamLimits, RamOutcome, verify_ram_equivalence};
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ObservationKind {
     ReadMem(Access),

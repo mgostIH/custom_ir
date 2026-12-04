@@ -1,24 +1,25 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap},
-    rc::Rc,
-};
+//! Bounded symbolic execution of both sides into one word-level miter over `sat-smt`.
+//! Each modeled region is a byte array over 64-bit physical addresses: fixed bytes are a
+//! ROM table, free bits an overlaid unconstrained array. A symbolic address therefore
+//! costs lazy read-over-write and ROM lemmas instead of a mux per mapped byte.
+use std::collections::{BTreeMap, HashMap};
 
-use ir_core::ast::{Access, Binary, Bits, Edge, Endian, Function, Op, Operand, RegId, Term, ValueId};
-
-use crate::{Aig, Lit, Model, Word, blast, blast::{not_equal, ordered}};
+use ir_core::ast::{self, Access, Binary, Edge, Endian, Function, Op, Operand, RegId, ValueId};
+use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
-    BinaryExit, Bus, Case, Contract, Counterexample, ExactLimits, MemoryWord, Output, RegionKind,
+    BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region, RegionKind,
     Source, Verdict, native::replay, proof::{Certified, query},
 };
+use crate::word::{self, bits_of, is_set};
 
-// A node limit alone doesn't bound scans or constant-folded, wide bitvector operations.
+// Term construction work: bounds scans and constant-folded, wide bitvector operations.
 const MAX_SYMBOLIC_WORK: usize = 32_000_000;
-type Value = Rc<[Lit]>;
-type Byte = [Lit; 8];
-type Memory = Vec<Rc<[Byte]>>;
-type Registers = BTreeMap<RegId, Value>;
+/// Largest ROM-read address domain that the DRAT mode instantiates eagerly.
+const DRAT_ROM_LIMIT: u64 = 1 << 16;
+type Registers = BTreeMap<RegId, Term>;
+/// One byte-array term per region (unused for write-only MMIO).
+type Memory = Vec<Term>;
 
 /// Check whether every contract input completes on both sides with equal observations.
 /// `max_blocks` counts block entries along a path; `max_states` bounds exploration per side.
@@ -35,71 +36,113 @@ pub fn exact(
         return Err("exact mapped byte budget exhausted".into());
     }
     contract.validate(binary, spec)?;
-    let mut engine = Engine { aig: Aig::bounded(limits.max_gates), contract, work: MAX_SYMBOLIC_WORK };
+    let config = Config {
+        tick_limit: Some(limits.max_ticks),
+        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
+        exhaustive_limit: limits.exhaustive_limit,
+        ..Config::default()
+    };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new() };
     let (entry, domain) = engine.entry()?;
     let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
+    let s = &mut engine.s;
     // The complement of successful coverage includes all bad and incomplete paths.
-    let both_succeeded = engine.aig.and(binary_summary.success, spec_summary.success);
-    let different = binary_summary.different(&mut engine.aig, &spec_summary);
-    let miter = engine.aig.or(!both_succeeded, different);
-    engine.check_gates()?;
-    match query(&engine.aig, &[domain, miter], limits.max_ticks)? {
-        Certified::Unsat(proof) => Ok(Verdict::ProvedEquivalent { proof }),
-        Certified::Sat(model) => {
-            // A witness for a resource cutoff is not necessarily a behavior difference.
-            if model.get(binary_summary.clipped) || model.get(spec_summary.clipped) {
-                return Err("exact verification incomplete: block or path-state budget exhausted".into());
-            }
-            let inputs = entry.decode(&model);
-            let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-            let (binary_outputs, spec_outputs) = replay(binary, spec, contract, &inputs, budget)
-                .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
-            if !model.get(both_succeeded) {
-                return Err("exact SAT input reaches an unsupported symbolic path".into());
-            }
-            if binary_outputs == spec_outputs {
-                return Err("exact SAT input did not reproduce a contract difference in concrete replay".into());
-            }
-            Ok(Verdict::Counterexample(Box::new(Counterexample {
-                inputs, binary_outputs, spec_outputs, case: None,
-            })))
+    let both_succeeded = s.and2(binary_summary.success, spec_summary.success);
+    let different = binary_summary.different(s, &spec_summary);
+    let failed = s.not(both_succeeded);
+    let miter = s.or2(failed, different);
+    s.assert(domain);
+    s.assert(miter);
+    let model = if limits.drat {
+        let cnf = s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive)?;
+        match query(cnf.cnf(), limits.max_ticks)? {
+            Certified::Unsat(proof) => return Ok(Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) }),
+            Certified::Sat(bits) => s.certified_model(&cnf, &bits).map_err(inconclusive)?,
         }
+    } else {
+        match s.check_sat() {
+            SolveResult::Unsat(UnsatCert::SmtUnsat) => {
+                return Ok(Verdict::ProvedEquivalent { certificate: Certificate::SmtUnsat });
+            }
+            SolveResult::Unsat(UnsatCert::Exhaustive { domain_size }) => {
+                return Ok(Verdict::ProvedEquivalent { certificate: Certificate::Exhaustive { domain_size } });
+            }
+            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+            SolveResult::Sat(model) => model,
+        }
+    };
+    let terms: &Terms = s;
+    let holds = |t: Term| model.eval_bool(terms, t) == Some(true);
+    // A witness for a resource cutoff is not necessarily a behavior difference.
+    if holds(binary_summary.clipped) || holds(spec_summary.clipped) {
+        return Err("exact verification incomplete: block or path-state budget exhausted".into());
     }
+    let inputs = entry.decode(terms, &model, contract)?;
+    let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
+    let (binary_outputs, spec_outputs) = replay(binary, spec, contract, &inputs, budget)
+        .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
+    if !holds(both_succeeded) {
+        return Err("exact SAT input reaches an unsupported symbolic path".into());
+    }
+    if binary_outputs == spec_outputs {
+        return Err("exact SAT input did not reproduce a contract difference in concrete replay".into());
+    }
+    Ok(Verdict::Counterexample(Box::new(Counterexample { inputs, binary_outputs, spec_outputs, case: None })))
+}
+
+fn inconclusive(reason: Reason) -> String {
+    format!("exact verification inconclusive: {reason}")
 }
 
 struct Entry {
     registers: Registers,
     memory: Memory,
+    /// The unconstrained array behind each region's free bits.
+    free: Vec<Option<Term>>,
 }
 
 impl Entry {
-    fn decode(&self, model: &Model) -> Case {
-        Case {
-            registers: self.registers.iter().map(|(&id, word)| (id, model.bits(word))).collect(),
-            memory: self.memory.iter().map(|region| {
-                region.iter().map(|byte| model.bits(byte).low_u64() as u8).collect()
-            }).collect(),
-        }
+    fn decode(&self, s: &Terms, model: &Model, contract: &Contract) -> Result<Case, String> {
+        let registers = self.registers.iter().map(|(&id, &word)| {
+            let value = model.eval_bv(s, word).ok_or("register without a model value")?;
+            Ok((id, bits_of(&value)?))
+        }).collect::<Result<_, String>>()?;
+        // Unread free bytes take the array model's default, as in the model's own evaluation.
+        let memory = contract.regions.iter().zip(&self.free).map(|(region, base)| {
+            let base = base.and_then(|b| model.array(b));
+            region.bytes.iter().zip(region.base..).map(|(byte, address)| {
+                let fresh = base.map_or(0, |m| {
+                    let index = BvVal::from_u64(address, 64);
+                    m.entries.get(&index).or(m.default.as_ref()).map_or(0, |v| v.low_u64() as u8)
+                });
+                byte.value | (fresh & byte.free)
+            }).collect()
+        }).collect();
+        Ok(Case { registers, memory })
     }
 }
 
 #[derive(Clone)]
 struct State {
-    path: Lit,
-    values: HashMap<ValueId, Value>,
+    path: Term,
+    values: HashMap<ValueId, Term>,
     registers: Registers,
     memory: Memory,
     stores: Vec<Event>,
 }
 
 impl State {
-    fn operand(&self, op: &Operand) -> Value {
+    fn operand(&self, s: &mut Terms, op: &Operand) -> Term {
         match op {
-            Operand::Imm(bits) => Aig::constant(bits).into(),
-            Operand::Value(id) => self.values[id].clone(),
+            Operand::Imm(bits) => word::constant(s, bits),
+            Operand::Value(id) => self.values[id],
         }
     }
+}
+
+fn is_false(s: &Terms, t: Term) -> bool {
+    s.bool_value(t) == Some(false)
 }
 
 struct Cursor {
@@ -111,118 +154,91 @@ struct Cursor {
 
 struct Paths {
     pending: Vec<Cursor>,
-    clipped: Lit,
+    clipped: Term,
     max_blocks: usize,
     remaining: usize,
 }
 
 impl Paths {
-    fn push(&mut self, aig: &mut Aig, cursor: Cursor) {
-        if cursor.state.path == Lit::FALSE {
+    fn push(&mut self, s: &mut Terms, cursor: Cursor) {
+        if is_false(s, cursor.state.path) {
             return;
         }
         if cursor.depth > self.max_blocks || self.remaining == 0 {
-            self.clipped = aig.or(self.clipped, cursor.state.path);
+            self.clipped = s.or2(self.clipped, cursor.state.path);
         } else {
             self.remaining -= 1;
             self.pending.push(cursor);
         }
     }
 
-    fn edge(&mut self, aig: &mut Aig, f: &Function, depth: usize, mut state: State, edge: &Edge) {
-        if state.path == Lit::FALSE {
+    fn edge(&mut self, s: &mut Terms, f: &Function, depth: usize, mut state: State, edge: &Edge) {
+        if is_false(s, state.path) {
             return;
         }
         let block = edge.block.0 as usize;
         // Evaluate all incoming values before replacing any parameter (including loop phis).
-        let args: Vec<_> = edge.args.iter().map(|arg| state.operand(arg)).collect();
+        let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
         state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
-        self.push(aig, Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0 });
+        self.push(s, Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0 });
     }
 }
 
 #[derive(Clone)]
 struct Event {
     access: Access,
-    address: Value,
-    value: Value,
+    address: Term,
+    value: Term,
 }
 
-struct Transfer<'a> {
+struct Transfer {
     access: Access,
-    valid: Lit,
-    observed: Lit,
-    write: Option<&'a [Lit]>,
-    read: Word,
+    write: Option<Term>,
+    valid: Term,
+    observed: Term,
+    read: Option<Term>,
 }
 
-impl<'a> Transfer<'a> {
-    fn new(access: Access, write: Option<&'a [Lit]>) -> Self {
-        let read = if write.is_none() { vec![Lit::FALSE; usize::from(access.width.bits())] } else { Vec::new() };
-        Self { access, valid: Lit::FALSE, observed: Lit::FALSE, write, read }
-    }
-
-    fn permits(&self, kind: RegionKind) -> bool {
-        match kind {
-            RegionKind::Ram | RegionKind::ObservedRam => true,
-            RegionKind::ReadOnly => self.write.is_none(),
-            RegionKind::MmioWrite => self.write.is_some(),
-        }
-    }
-
-    fn copy_work(&self, bytes: &Rc<[Byte]>, kind: RegionKind) -> usize {
-        if self.write.is_some() && kind != RegionKind::MmioWrite && Rc::strong_count(bytes) > 1 {
-            bytes.len().saturating_mul(8)
-        } else {
-            0
-        }
-    }
-
-    fn at(&mut self, aig: &mut Aig, bytes: &mut Rc<[Byte]>, kind: RegionKind, offset: usize, hit: Lit) {
-        self.valid = aig.or(self.valid, hit);
-        let len = usize::from(self.access.width.bits() / 8);
-        if let Some(value) = self.write {
-            if matches!(kind, RegionKind::ObservedRam | RegionKind::MmioWrite) {
-                self.observed = aig.or(self.observed, hit);
-            }
-            if kind == RegionKind::MmioWrite {
-                return;
-            }
-            for (i, byte) in Rc::make_mut(bytes)[offset..offset + len].iter_mut().enumerate() {
-                let shift = byte_shift(self.access.endian, len, i);
-                for (old, &new) in byte.iter_mut().zip(&value[shift..shift + 8]) {
-                    *old = aig.mux(hit, new, *old);
-                }
-            }
-        } else {
-            for (i, byte) in bytes[offset..offset + len].iter().enumerate() {
-                let shift = byte_shift(self.access.endian, len, i);
-                for (out, &new) in self.read[shift..shift + 8].iter_mut().zip(byte) {
-                    *out = aig.mux(hit, new, *out);
-                }
-            }
-        }
-    }
+fn byte_shift(endian: Endian, len: usize, i: usize) -> u32 {
+    8 * match endian { Endian::Little => i, Endian::Big => len - i - 1 } as u32
 }
 
-fn byte_shift(endian: Endian, len: usize, i: usize) -> usize {
-    8 * match endian { Endian::Little => i, Endian::Big => len - i - 1 }
+/// `len` bytes of `array` from 64-bit `address`, assembled in `endian` order.
+fn read_bytes(s: &mut Terms, array: Term, address: Term, len: usize, endian: Endian) -> Term {
+    let mut value: Option<Term> = None;
+    for i in (0..len).rev() {
+        // Most significant byte first.
+        let k = match endian { Endian::Little => i, Endian::Big => len - 1 - i } as u64;
+        let offset = s.bv_u64(k, 64);
+        let at = s.bvadd(address, offset);
+        let byte = s.select(array, at);
+        value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
+    }
+    value.unwrap_or_else(|| s.bv_zero(8))
 }
 
-fn raw_word(contract: &Contract, memory: &Memory, word: MemoryWord) -> Value {
+fn raw_word(s: &mut Terms, contract: &Contract, memory: &Memory, word: MemoryWord) -> Term {
     let len = usize::from(word.width.bits() / 8);
-    let (region, offset) = contract.locate(word.address, len).expect("validated raw location");
-    let bytes = &memory[region][offset..offset + len];
-    match word.endian {
-        Endian::Little => bytes.iter().flatten().copied().collect(),
-        Endian::Big => bytes.iter().rev().flatten().copied().collect(),
+    let (region, _) = contract.locate(word.address, len).expect("validated raw location");
+    let address = s.bv_u64(word.address, 64);
+    read_bytes(s, memory[region], address, len, word.endian)
+}
+
+fn equals_u64(s: &mut Terms, word: Term, value: u64) -> Term {
+    let width = s.width(word);
+    if width < 64 && value >> width != 0 {
+        return s.ff();
     }
+    let value = s.bv_u64(value, width);
+    s.eq(word, value)
 }
 
 struct Engine<'a> {
-    aig: Aig,
+    s: Solver,
     contract: &'a Contract,
     work: usize,
+    /// Regions whose array reads go through ROM tables.
+    tables: Vec<bool>,
 }
 
 impl Engine<'_> {
@@ -231,45 +247,49 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn check_gates(&self) -> Result<(), String> {
-        if self.aig.exhausted() { Err("exact AIG gate budget exhausted".into()) } else { Ok(()) }
-    }
-
-    fn entry(&mut self) -> Result<(Entry, Lit), String> {
+    fn entry(&mut self) -> Result<(Entry, Term), String> {
         let mut registers = Registers::new();
-        let mut domain = Lit::TRUE;
+        let mut domain = self.s.tt();
         for (&reg, init) in &self.contract.registers {
             self.spend(usize::from(init.width().bits()))?;
             use super::WordInit::{Fixed, Range};
-            let value: Word = match init {
-                Fixed(bits) => Aig::constant(bits),
+            let value = match init {
+                Fixed(bits) => word::constant(&mut self.s, bits),
                 &Range { width, lo, hi } => {
-                    let varying = u64::BITS - (lo ^ hi).leading_zeros();
-                    let word: Word = (0..u32::from(width.bits())).map(|i| {
-                        if i < varying { self.aig.input() } else { Lit::constant(lo >> i & 1 != 0) }
-                    }).collect();
-                    let lo = Aig::constant(&Bits::from_u64(width, lo));
-                    let hi = Aig::constant(&Bits::from_u64(width, hi));
-                    let lower = ordered(&mut self.aig, &lo, &word, false, true);
-                    let upper = ordered(&mut self.aig, &word, &hi, false, true);
-                    let range = self.aig.and(lower, upper);
-                    domain = self.aig.and(domain, range);
-                    word
+                    let width = u32::from(width.bits());
+                    let x = self.s.declare_bv(&format!("r{}", reg.0), width);
+                    let (lo, hi) = (self.s.bv_u64(lo, width), self.s.bv_u64(hi, width));
+                    let lower = self.s.bvule(lo, x);
+                    let upper = self.s.bvule(x, hi);
+                    domain = self.s.and(&[domain, lower, upper]);
+                    x
                 }
             };
-            registers.insert(reg, value.into());
-            self.check_gates()?;
+            registers.insert(reg, value);
         }
-        for region in &self.contract.regions {
-            self.spend(region.bytes.len().saturating_mul(8))?;
+        let (mut memory, mut free) = (Vec::new(), Vec::new());
+        for (i, region) in self.contract.regions.iter().enumerate() {
+            self.spend(region.bytes.len())?;
+            let values: Vec<u8> = region.bytes.iter().map(|b| b.value).collect();
+            let masks: Vec<u8> = region.bytes.iter().map(|b| b.free).collect();
+            let (array, base) = if masks.iter().all(|&m| m == 0) {
+                let values = self.s.add_rom(RomTable::new(region.base, values));
+                (self.s.rom_array(values, 64, None), None)
+            } else {
+                let base = self.s.declare_array(&format!("m{i}"), 64, 8);
+                if values.iter().all(|&v| v == 0) && masks.iter().all(|&m| m == 255) {
+                    (base, Some(base))
+                } else {
+                    let values = self.s.add_rom(RomTable::new(region.base, values));
+                    let masks = self.s.add_rom(RomTable::new(region.base, masks));
+                    (self.s.rom_array(values, 64, Some((masks, base))), Some(base))
+                }
+            };
+            self.tables.push(Some(array) != base);
+            memory.push(array);
+            free.push(base);
         }
-        let memory = self.contract.regions.iter().map(|region| {
-            region.bytes.iter().map(|byte| std::array::from_fn(|i| {
-                if byte.free >> i & 1 != 0 { self.aig.input() } else { Lit::constant(byte.value >> i & 1 != 0) }
-            })).collect()
-        }).collect();
-        self.check_gates()?;
-        Ok((Entry { registers, memory }, domain))
+        Ok((Entry { registers, memory, free }, domain))
     }
 
     fn run(
@@ -286,52 +306,55 @@ impl Engine<'_> {
         };
         let values = function.params.iter().zip(args).map(|(param, source)| {
             let value = match source {
-                Source::Constant(bits) => Aig::constant(bits).into(),
-                Source::Register(id) => entry.registers[id].clone(),
-                Source::Memory(word) => raw_word(self.contract, &entry.memory, *word),
+                Source::Constant(bits) => word::constant(&mut self.s, bits),
+                Source::Register(id) => entry.registers[id],
+                Source::Memory(word) => raw_word(&mut self.s, self.contract, &entry.memory, *word),
             };
             (param.id, value)
         }).collect();
         let state = State {
-            path: Lit::TRUE, values, registers: entry.registers.clone(),
+            path: self.s.tt(), values, registers: entry.registers.clone(),
             memory: entry.memory.clone(), stores: Vec::new(),
         };
         let mut paths = Paths {
-            pending: Vec::new(), clipped: Lit::FALSE, max_blocks: limits.max_blocks, remaining: limits.max_states,
+            pending: Vec::new(), clipped: self.s.ff(), max_blocks: limits.max_blocks, remaining: limits.max_states,
         };
-        paths.push(&mut self.aig, Cursor { state, block: 0, depth: 1, next_inst: 0 });
-        let mut result = Summary::new();
+        paths.push(&mut self.s, Cursor { state, block: 0, depth: 1, next_inst: 0 });
+        let mut result = Summary::new(&mut self.s);
         'path: while let Some(Cursor { mut state, block, depth, next_inst }) = paths.pending.pop() {
             let body = &function.blocks[block];
             for (index, inst) in body.insts.iter().enumerate().skip(next_inst) {
                 self.spend(1)?;
                 match &inst.op {
                     Op::ReadReg(id, _) => {
-                        let Some(value) = state.registers.get(id) else { continue 'path };
-                        state.values.insert(inst.results[0].id, value.clone());
+                        let Some(&value) = state.registers.get(id) else { continue 'path };
+                        state.values.insert(inst.results[0].id, value);
                     }
                     Op::WriteReg(id, _) => {
-                        state.registers.insert(*id, state.operand(&inst.args[0]));
+                        let value = state.operand(&mut self.s, &inst.args[0]);
+                        state.registers.insert(*id, value);
                     }
                     Op::ReadMem(access) => {
-                        let address = state.operand(&inst.args[0]);
-                        let transfer = self.transfer(&mut state.memory, bus, *access, &address, None)?;
-                        state.path = self.aig.and(state.path, transfer.valid);
-                        state.values.insert(inst.results[0].id, transfer.read.into());
+                        let address = state.operand(&mut self.s, &inst.args[0]);
+                        let transfer = self.transfer(&mut state.memory, bus, *access, address, None)?;
+                        state.path = self.s.and2(state.path, transfer.valid);
+                        let value = transfer.read.unwrap_or_else(|| self.s.bv_zero(u32::from(access.width.bits())));
+                        state.values.insert(inst.results[0].id, value);
                     }
                     Op::WriteMem(access) => {
-                        let address = state.operand(&inst.args[0]);
-                        let value = state.operand(&inst.args[1]);
-                        let transfer = self.transfer(&mut state.memory, bus, *access, &address, Some(&value))?;
-                        state.path = self.aig.and(state.path, transfer.valid);
-                        let taken = self.aig.and(state.path, transfer.observed);
-                        if taken != Lit::FALSE {
-                            let skipped = self.aig.and(state.path, !transfer.observed);
-                            if skipped != Lit::FALSE {
+                        let address = state.operand(&mut self.s, &inst.args[0]);
+                        let value = state.operand(&mut self.s, &inst.args[1]);
+                        let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value))?;
+                        state.path = self.s.and2(state.path, transfer.valid);
+                        let taken = self.s.and2(state.path, transfer.observed);
+                        if !is_false(&self.s, taken) {
+                            let hidden = self.s.not(transfer.observed);
+                            let skipped = self.s.and2(state.path, hidden);
+                            if !is_false(&self.s, skipped) {
                                 // Events advance ordinals only on paths where this store is observable.
                                 let mut other = self.fork(&state)?;
                                 other.path = skipped;
-                                paths.push(&mut self.aig, Cursor { state: other, block, depth, next_inst: index + 1 });
+                                paths.push(&mut self.s, Cursor { state: other, block, depth, next_inst: index + 1 });
                             }
                             state.path = taken;
                             state.stores.push(Event { access: *access, address, value });
@@ -342,63 +365,54 @@ impl Engine<'_> {
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect) => {
-                        let operands: [Cow<'_, [Lit]>; 3] = std::array::from_fn(|i| {
-                            match inst.args.get(i) {
-                                Some(Operand::Value(id)) => Cow::Borrowed(state.values[id].as_ref()),
-                                Some(Operand::Imm(value)) => Cow::Owned(Aig::constant(value)),
-                                None => Cow::Borrowed(&[][..]),
-                            }
-                        });
-                        let args = operands.each_ref().map(AsRef::as_ref);
-                        let args = &args[..inst.args.len()];
-                        let bits = args.iter().map(|a| a.len()).sum::<usize>()
+                        let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
+                        let bits = args.iter().map(|&a| self.s.width(a) as usize).sum::<usize>()
                             + inst.results.iter().map(|r| usize::from(r.width.bits())).sum::<usize>();
-                        let factor = operation_factor(pure, args);
+                        let factor = operation_factor(&self.s, pure, &args);
                         self.spend(bits.saturating_mul(factor))?;
-                        let values = blast(&mut self.aig, pure, args)?;
-                        state.values.extend(inst.results.iter().map(|r| r.id).zip(values.into_iter().map(Value::from)));
+                        let values = word::lower(&mut self.s, pure, &args)?;
+                        state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
                     }
                 }
-                self.check_gates()?;
-                if state.path == Lit::FALSE {
+                if is_false(&self.s, state.path) {
                     continue 'path;
                 }
             }
             match (&body.term, exit) {
-                (Term::Jump(edge), _) => paths.edge(&mut self.aig, function, depth, state, edge),
-                (Term::BranchIf { cond, yes, no }, _) => {
-                    let cond = state.operand(cond)[0];
-                    let taken = self.aig.and(state.path, cond);
-                    let skipped = self.aig.and(state.path, !cond);
-                    if taken == Lit::FALSE {
+                (ast::Term::Jump(edge), _) => paths.edge(&mut self.s, function, depth, state, edge),
+                (ast::Term::BranchIf { cond, yes, no }, _) => {
+                    let cond = state.operand(&mut self.s, cond);
+                    let cond = is_set(&mut self.s, cond);
+                    let taken = self.s.and2(state.path, cond);
+                    let not_cond = self.s.not(cond);
+                    let skipped = self.s.and2(state.path, not_cond);
+                    if is_false(&self.s, taken) {
                         state.path = skipped;
-                        paths.edge(&mut self.aig, function, depth, state, no);
+                        paths.edge(&mut self.s, function, depth, state, no);
                     } else {
-                        if skipped != Lit::FALSE {
+                        if !is_false(&self.s, skipped) {
                             let mut other = self.fork(&state)?;
                             other.path = skipped;
-                            paths.edge(&mut self.aig, function, depth, other, no);
+                            paths.edge(&mut self.s, function, depth, other, no);
                         }
                         state.path = taken;
-                        paths.edge(&mut self.aig, function, depth, state, yes);
+                        paths.edge(&mut self.s, function, depth, state, yes);
                     }
                 }
-                (Term::Return(returns), BinaryExit::Return) => {
+                (ast::Term::Return(returns), BinaryExit::Return) => {
                     self.finish(&mut result, state, returns, entry, side)?;
                 }
-                (Term::IndirectJump { context, target }, BinaryExit::Indirect(expected)) => {
-                    let context = state.operand(context);
-                    let target = state.operand(target);
-                    let context_ok = equal_u64(&mut self.aig, &context, u64::from(expected.context.0), 0);
-                    let target_ok = equal_u64(&mut self.aig, &target, expected.pc, 0);
-                    let exit_ok = self.aig.and(context_ok, target_ok);
-                    state.path = self.aig.and(state.path, exit_ok);
+                (ast::Term::IndirectJump { context, target }, BinaryExit::Indirect(expected)) => {
+                    let context = state.operand(&mut self.s, context);
+                    let target = state.operand(&mut self.s, target);
+                    let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
+                    let target_ok = equals_u64(&mut self.s, target, expected.pc);
+                    state.path = self.s.and(&[state.path, context_ok, target_ok]);
                     self.finish(&mut result, state, &[], entry, side)?;
                 }
-                (Term::Return(_), BinaryExit::Indirect(_)) | (Term::IndirectJump { .. }, BinaryExit::Return)
-                | (Term::TrapExit(_) | Term::Call { .. }, _) => {}
+                (ast::Term::Return(_), BinaryExit::Indirect(_)) | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
+                | (ast::Term::TrapExit(_) | ast::Term::Call { .. }, _) => {}
             }
-            self.check_gates()?;
         }
         result.clipped = paths.clipped;
         Ok(result)
@@ -409,86 +423,162 @@ impl Engine<'_> {
         Ok(state.clone())
     }
 
-    fn transfer<'a>(
+    fn transfer(
         &mut self,
         memory: &mut Memory,
         bus: Bus,
         access: Access,
-        address: &[Lit],
-        write: Option<&'a [Lit]>,
-    ) -> Result<Transfer<'a>, String> {
-        let mut transfer = Transfer::new(access, write);
+        address: Term,
+        write: Option<Term>,
+    ) -> Result<Transfer, String> {
         let len = usize::from(access.width.bits() / 8);
         self.spend(self.contract.regions.len() + len * 8)?;
-        let (known, constant) = known_bits(address);
-        if known == u64::MAX {
-            if let Ok(physical) = bus.physical(constant, access)
-                && let Some((region, offset)) = self.contract.locate(physical, len)
-                && transfer.permits(self.contract.regions[region].kind)
+        let permits = |kind: RegionKind| match kind {
+            RegionKind::Ram | RegionKind::ObservedRam => true,
+            RegionKind::ReadOnly => write.is_none(),
+            RegionKind::MmioWrite => write.is_some(),
+        };
+        let none = self.s.ff();
+        let mut transfer = Transfer { access, write, valid: none, observed: none, read: None };
+        if let Some(constant) = self.s.bv_value(address).cloned() {
+            let wide = constant.width() > 64 && !constant.extract(constant.width() - 1, 64).is_zero();
+            let constant = constant.low_u64();
+            if !wide
+                && let Ok(physical) = bus.physical(constant, access)
+                && let Some((region, _)) = self.contract.locate(physical, len)
+                && permits(self.contract.regions[region].kind)
             {
-                self.spend(transfer.copy_work(&memory[region], self.contract.regions[region].kind))?;
-                transfer.at(&mut self.aig, &mut memory[region], self.contract.regions[region].kind, offset, Lit::TRUE);
+                transfer.valid = self.s.tt();
+                let at = self.s.bv_u64(physical, 64);
+                self.at(&mut transfer, memory, region, at, None);
             }
             return Ok(transfer);
         }
         if bus.physical(0, access).is_err() {
             return Ok(transfer);
         }
-        let align = usize::from(access.align);
-        let stride = match bus { Bus::Flat => align, Bus::Gba => len };
-        let ignore = match bus { Bus::Flat => 0, Bus::Gba => (len - 1) as u64 };
-        let known = known | ignore;
-        let constant = constant & !ignore;
-        for (region, bytes) in self.contract.regions.iter().zip(memory) {
-            if !transfer.permits(region.kind) {
+        let s = &mut self.s;
+        let width = s.width(address);
+        let (address64, fits) = if width <= 64 {
+            (s.zext(address, 64 - width), s.tt())
+        } else {
+            let high = s.extract(address, width - 1, 64);
+            let zero = s.bv_zero(width - 64);
+            (s.extract(address, 63, 0), s.eq(high, zero))
+        };
+        // Flat transfers start at the (aligned) address. GBA also checks the CPU address,
+        // then transfers from the naturally aligned-down physical address.
+        let aligned = s.aligned(address, u64::from(access.align));
+        let physical = match bus {
+            Bus::Flat => address64,
+            Bus::Gba => {
+                let mask = s.bv_u64(!(len as u64 - 1), 64);
+                s.bvand(address64, mask)
+            }
+        };
+        let ok = s.and2(fits, aligned);
+        let candidates: Vec<(usize, u64, u64)> = self.contract.regions.iter().enumerate().filter_map(|(i, r)| {
+            let last = r.base.checked_add(u64::try_from(r.bytes.len().checked_sub(len)?).ok()?)?;
+            permits(r.kind).then_some((i, r.base, last))
+        }).collect();
+        // With a single candidate region, a transfer outside it kills the path anyway.
+        let single = candidates.len() == 1;
+        for (region, base, last) in candidates {
+            self.spend(1)?;
+            let s = &mut self.s;
+            let (lo, hi) = (s.bv_u64(base, 64), s.bv_u64(last, 64));
+            let above = s.bvule(lo, physical);
+            let below = s.bvule(physical, hi);
+            let hit = s.and(&[ok, above, below]);
+            if is_false(s, hit) {
                 continue;
             }
-            let Some(last) = region.bytes.len().checked_sub(len) else { continue };
-            let offset = (region.base.wrapping_neg() & (stride - 1) as u64) as usize;
-            for offset in (offset..=last).step_by(stride) {
-                self.spend(1)?;
-                let physical = region.base + offset as u64;
-                if physical & known != constant {
-                    continue;
-                }
-                self.spend(address.len() + len * 8)?;
-                let hit = equal_u64(&mut self.aig, address, physical, ignore);
-                if hit != Lit::FALSE {
-                    self.spend(transfer.copy_work(bytes, region.kind))?;
-                    transfer.at(&mut self.aig, bytes, region.kind, offset, hit);
-                }
-                self.check_gates()?;
-            }
-        }
-        // Flat candidates are already aligned. GBA must also check the original CPU address.
-        if bus == Bus::Gba {
-            for &bit in address.iter().take(align.trailing_zeros() as usize) {
-                transfer.valid = self.aig.and(transfer.valid, !bit);
-            }
+            transfer.valid = s.or2(transfer.valid, hit);
+            let guard = if single { None } else { Some(hit) };
+            self.at(&mut transfer, memory, region, physical, guard);
         }
         Ok(transfer)
+    }
+
+    /// The transfer's effect on one region, conditional on `guard` (`None`: whenever the
+    /// transfer is valid).
+    fn at(&mut self, transfer: &mut Transfer, memory: &mut Memory, region: usize, physical: Term, guard: Option<Term>) {
+        let s = &mut self.s;
+        let (access, write) = (transfer.access, transfer.write);
+        let Region { base, bytes, kind } = &self.contract.regions[region];
+        let len = usize::from(access.width.bits() / 8);
+        let span = 64 - (bytes.len() as u64 - 1).leading_zeros();
+        let physical = if self.tables[region] && span < 64 {
+            // A valid transfer lies within the region, so only the offset's low bits
+            // matter. Keeping them alone gives ROM reads a small address domain.
+            let base = s.bv_u64(*base, 64);
+            let offset = s.bvsub(physical, base);
+            let offset = s.extract(offset, span.max(1) - 1, 0);
+            let offset = s.zext(offset, 64 - span.max(1));
+            s.bvadd(base, offset)
+        } else {
+            physical
+        };
+        let kind = *kind;
+        let Some(value) = write else {
+            let read = read_bytes(s, memory[region], physical, len, access.endian);
+            transfer.read = Some(match (transfer.read, guard) {
+                (Some(other), Some(hit)) => s.ite(hit, read, other),
+                (None, _) | (Some(_), None) => read,
+            });
+            return;
+        };
+        if matches!(kind, RegionKind::ObservedRam | RegionKind::MmioWrite) {
+            let hit = guard.unwrap_or_else(|| s.tt());
+            transfer.observed = s.or2(transfer.observed, hit);
+        }
+        if kind == RegionKind::MmioWrite {
+            return;
+        }
+        let mut array = memory[region];
+        for i in 0..len {
+            let shift = byte_shift(access.endian, len, i);
+            let byte = s.extract(value, shift + 7, shift);
+            let offset = s.bv_u64(i as u64, 64);
+            let at = s.bvadd(physical, offset);
+            array = s.store(array, at, byte);
+        }
+        memory[region] = match guard {
+            Some(hit) => s.ite(hit, array, memory[region]),
+            None => array,
+        };
     }
 
     fn finish(
         &mut self, summary: &mut Summary, state: State, returns: &[Operand], entry: &Entry, side: Side,
     ) -> Result<(), String> {
-        if state.path == Lit::FALSE {
+        if is_false(&self.s, state.path) {
             return Ok(());
         }
-        let outputs = self.contract.outputs.iter().map(|(left, right)| {
-            match match side { Side::Binary => left, Side::Spec => right } {
-                Output::Return(index) => returns.get(*index).map(|operand| state.operand(operand)),
-                Output::Register(id) => state.registers.get(id).cloned(),
-                Output::Memory(word) => Some(raw_word(self.contract, &state.memory, *word)),
-            }
-        });
+        let mut values = Vec::new();
+        for (left, right) in &self.contract.outputs {
+            let value = match match side { Side::Binary => left, Side::Spec => right } {
+                Output::Return(index) => match returns.get(*index) {
+                    Some(operand) => state.operand(&mut self.s, operand),
+                    None => return Ok(()),
+                },
+                Output::Register(id) => match state.registers.get(id) {
+                    Some(&value) => value,
+                    None => return Ok(()),
+                },
+                Output::Memory(word) => raw_word(&mut self.s, self.contract, &state.memory, *word),
+            };
+            values.push(value);
+        }
         let registers = match side { Side::Binary => &state.registers, Side::Spec => &entry.registers };
-        let preserved = self.contract.preserved.iter().map(|id| registers.get(id).cloned());
-        let Some(values) = outputs.chain(preserved).collect::<Option<Vec<_>>>() else { return Ok(()) };
-        let bits = values.iter().map(|v| v.len()).sum::<usize>()
-            + state.stores.iter().map(|s| s.address.len() + s.value.len() + 33).sum::<usize>();
+        for id in &self.contract.preserved {
+            let Some(&value) = registers.get(id) else { return Ok(()) };
+            values.push(value);
+        }
+        let bits = values.iter().map(|&v| self.s.width(v) as usize).sum::<usize>()
+            + state.stores.iter().map(|e| (self.s.width(e.address) + self.s.width(e.value)) as usize + 33).sum::<usize>();
         self.spend(bits)?;
-        summary.finish(&mut self.aig, state.path, values, state.stores);
+        summary.finish(&mut self.s, state.path, values, state.stores);
         Ok(())
     }
 }
@@ -499,11 +589,11 @@ enum Side {
     Spec,
 }
 
-fn operation_factor(op: &Op, args: &[&[Lit]]) -> usize {
+fn operation_factor(s: &Terms, op: &Op, args: &[Term]) -> usize {
     match op {
-        Op::Binary(Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem) => args[0].len(),
+        Op::Binary(Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem) => s.width(args[0]) as usize,
         Op::LaneMap { lane, op: Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem } => usize::from(lane.bits()),
-        Op::ByteSelect => 256.min(args[0].len() / 8),
+        Op::ByteSelect => 256.min(s.width(args[0]) as usize / 8),
         Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
         | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::Fp(_)
         | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
@@ -511,109 +601,88 @@ fn operation_factor(op: &Op, args: &[&[Lit]]) -> usize {
     }
 }
 
-fn known_bits(word: &[Lit]) -> (u64, u64) {
-    let mut known = u64::MAX;
-    let mut value = 0;
-    for (i, bit) in word.iter().enumerate() {
-        match bit.as_const() {
-            Some(true) => value |= 1 << i,
-            Some(false) => {}
-            None => known &= !(1 << i),
-        }
-    }
-    (known, value)
-}
-
-fn equal_u64(aig: &mut Aig, word: &[Lit], value: u64, ignore: u64) -> Lit {
-    if word.len() < 64 && value >> word.len() != 0 {
-        return Lit::FALSE;
-    }
-    word.iter().enumerate().fold(Lit::TRUE, |eq, (i, &bit)| {
-        if ignore >> i & 1 != 0 { eq } else {
-            aig.and(eq, if value >> i & 1 == 0 { !bit } else { bit })
-        }
-    })
-}
-
 struct Slot {
-    present: Lit,
-    address: Value,
-    access: [Lit; 33],
-    value: Value,
+    present: Term,
+    address: Term,
+    access: Term,
+    value: Term,
 }
 
 struct Summary {
-    success: Lit,
-    clipped: Lit,
-    values: Vec<Value>,
+    success: Term,
+    clipped: Term,
+    values: Vec<Term>,
     stores: Vec<Slot>,
 }
 
 impl Summary {
-    fn new() -> Self {
-        Self { success: Lit::FALSE, clipped: Lit::FALSE, values: Vec::new(), stores: Vec::new() }
+    fn new(s: &mut Terms) -> Self {
+        let none = s.ff();
+        Self { success: none, clipped: none, values: Vec::new(), stores: Vec::new() }
     }
 
-    fn finish(&mut self, aig: &mut Aig, path: Lit, values: Vec<Value>, stores: Vec<Event>) {
-        if self.success == Lit::FALSE {
+    fn finish(&mut self, s: &mut Terms, path: Term, values: Vec<Term>, stores: Vec<Event>) {
+        if is_false(s, self.success) {
             self.values = values;
         } else {
             for (out, value) in self.values.iter_mut().zip(values) {
-                merge(aig, path, out, value);
+                merge(s, path, out, value);
             }
         }
-        self.success = aig.or(self.success, path);
+        self.success = s.or2(self.success, path);
         for (i, event) in stores.into_iter().enumerate() {
             let tag = u64::from(event.access.width.bits()) | (u64::from(event.access.align) << 16)
                 | (u64::from(event.access.endian == Endian::Big) << 32);
-            let access = std::array::from_fn(|i| Lit::constant(tag >> i & 1 != 0));
+            let access = s.bv_u64(tag, 33);
             if let Some(slot) = self.stores.get_mut(i) {
-                slot.present = aig.or(slot.present, path);
-                merge(aig, path, &mut slot.address, event.address);
-                for (out, next) in slot.access.iter_mut().zip(access) {
-                    *out = aig.mux(path, next, *out);
-                }
-                merge(aig, path, &mut slot.value, event.value);
+                slot.present = s.or2(slot.present, path);
+                merge(s, path, &mut slot.address, event.address);
+                merge(s, path, &mut slot.access, access);
+                merge(s, path, &mut slot.value, event.value);
             } else {
                 self.stores.push(Slot { present: path, address: event.address, access, value: event.value });
             }
         }
     }
 
-    fn different(&self, aig: &mut Aig, other: &Self) -> Lit {
-        let mut different = Lit::FALSE;
-        for (a, b) in self.values.iter().zip(&other.values) {
-            let unequal = not_equal(aig, a, b);
-            different = aig.or(different, unequal);
+    fn different(&self, s: &mut Terms, other: &Self) -> Term {
+        let mut different = Vec::new();
+        for (&a, &b) in self.values.iter().zip(&other.values) {
+            different.push(unequal_unsigned(s, a, b));
         }
         for (a, b) in self.stores.iter().zip(&other.stores) {
-            let presence = aig.xor(a.present, b.present);
-            let address = unequal_unsigned(aig, &a.address, &b.address);
-            let access = not_equal(aig, &a.access, &b.access);
-            let value = unequal_unsigned(aig, &a.value, &b.value);
-            let changed = aig.or(address, access);
-            let changed = aig.or(changed, value);
-            let changed = aig.and(a.present, changed);
-            let unequal = aig.or(presence, changed);
-            different = aig.or(different, unequal);
+            let presence = s.xor(a.present, b.present);
+            let address = unequal_unsigned(s, a.address, b.address);
+            let access = unequal_unsigned(s, a.access, b.access);
+            let value = unequal_unsigned(s, a.value, b.value);
+            let changed = s.or(&[address, access, value]);
+            let changed = s.and2(a.present, changed);
+            different.push(s.or2(presence, changed));
         }
         let (long, short) = if self.stores.len() >= other.stores.len() { (&self.stores, &other.stores) } else { (&other.stores, &self.stores) };
         if let Some(extra) = long.get(short.len()) {
-            different = aig.or(different, extra.present);
+            different.push(extra.present);
         }
-        different
+        s.or(&different)
     }
 }
 
-fn merge(aig: &mut Aig, path: Lit, out: &mut Value, value: Value) {
+/// Zero-extends the narrower of two words to the wider width.
+fn widen(s: &mut Terms, a: Term, b: Term) -> (Term, Term) {
+    let (wa, wb) = (s.width(a), s.width(b));
+    let width = wa.max(wb);
+    (s.zext(a, width - wa), s.zext(b, width - wb))
+}
+
+fn merge(s: &mut Terms, path: Term, out: &mut Term, value: Term) {
     if *out != value {
-        *out = (0..out.len().max(value.len())).map(|i| {
-            aig.mux(path, value.get(i).copied().unwrap_or(Lit::FALSE), out.get(i).copied().unwrap_or(Lit::FALSE))
-        }).collect();
+        let (value, old) = widen(s, value, *out);
+        *out = s.ite(path, value, old);
     }
 }
 
-fn unequal_unsigned(aig: &mut Aig, a: &[Lit], b: &[Lit]) -> Lit {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    long[short.len()..].iter().fold(not_equal(aig, short, long), |neq, &bit| aig.or(neq, bit))
+fn unequal_unsigned(s: &mut Terms, a: Term, b: Term) -> Term {
+    let (a, b) = widen(s, a, b);
+    let equal = s.eq(a, b);
+    s.not(equal)
 }

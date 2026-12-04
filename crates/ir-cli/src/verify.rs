@@ -2,7 +2,7 @@
 //! and a mnemonic IR specification.
 use std::{error::Error, fs, io::Write, path::Path};
 
-use ir_sat::spec::{Counterexample, Verdict, differential_with_register_cases, exact, replay};
+use ir_sat::spec::{Certificate, Counterexample, Verdict, differential_with_register_cases, exact, replay};
 
 mod cli;
 mod contract;
@@ -75,14 +75,20 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         }
     };
     match result.map_err(|error| format!("INCONCLUSIVE: {error}"))? {
-        Verdict::ProvedEquivalent { proof } => {
-            if let Some(dir) = proof_dir {
-                fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-                write_file(&dir.join("miter.cnf"), &proof.dimacs)?;
-                write_file(&dir.join("proof.drat"), &proof.drat)?;
-                writeln!(out, "Proof artifacts: {}/miter.cnf and {}/proof.drat", dir.display(), dir.display())?;
-            }
-            writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view")?;
+        Verdict::ProvedEquivalent { certificate } => {
+            let kind = match certificate {
+                Certificate::Drat(proof) => {
+                    let dir = proof_dir.ok_or("INCONCLUSIVE: DRAT certificate without a proof directory")?;
+                    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+                    write_file(&dir.join("miter.cnf"), &proof.dimacs)?;
+                    write_file(&dir.join("proof.drat"), &proof.drat)?;
+                    writeln!(out, "Proof artifacts: {}/miter.cnf and {}/proof.drat", dir.display(), dir.display())?;
+                    "DRAT refutation".to_string()
+                }
+                Certificate::SmtUnsat => "sat-smt UNSAT".to_string(),
+                Certificate::Exhaustive { domain_size } => format!("exhaustive evaluation of {domain_size} inputs"),
+            };
+            writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view\nCertificate: {kind}")?;
             Ok(Outcome::Success)
         }
         Verdict::DifferentialPassed { cases, elapsed_ms } => {

@@ -92,21 +92,27 @@ fn replay_drup(variables: usize, mut clauses: Vec<Vec<i32>>, proof: &[u8]) -> Re
     Ok(())
 }
 
-fn miter() -> (Aig, [Lit; 2]) {
-    let mut aig = Aig::default();
-    let (x, y) = (aig.input(), aig.input());
-    let xor = aig.xor(x, y);
-    let either = aig.or(x, y);
-    let both = aig.and(x, y);
-    let alternative = aig.and(either, !both);
-    (aig, [xor, !alternative])
+/// `x + y = (x ^ y) + 2 (x & y)` on 4-bit words, as an eagerly encoded refutation.
+fn miter(holds: bool) -> Result<(sat_smt::Solver, sat_smt::CertifiedCnf), String> {
+    let mut s = sat_smt::Solver::new();
+    let (x, y) = (s.declare_bv("x", 4), s.declare_bv("y", 4));
+    let sum = s.bvadd(x, y);
+    let (xor, and) = (s.bvxor(x, y), s.bvand(x, y));
+    let one = s.bv_u64(1, 4);
+    let carries = s.bvshl(and, one);
+    let alternative = s.bvadd(xor, carries);
+    let equal = s.eq(sum, alternative);
+    let claim = if holds { s.not(equal) } else { equal };
+    s.assert(claim);
+    let cnf = s.certified_cnf(0).map_err(|e| e.to_string())?;
+    Ok((s, cnf))
 }
 
 #[test]
 fn nontrivial_miter_replays_offline() -> Result<(), String> {
-    let (aig, assertions) = miter();
-    let Certified::Unsat(proof) = query(&aig, &assertions, 1_000_000)? else {
-        return Err("equivalent Boolean expressions produced SAT".into());
+    let (_, cnf) = miter(true)?;
+    let Certified::Unsat(proof) = query(cnf.cnf(), 1_000_000)? else {
+        return Err("equal sums produced SAT".into());
     };
     let (variables, mut clauses) = read_dimacs(&proof.dimacs)?;
     assert!(!rup(variables, &clauses, &[]), "miter should require learning");
@@ -117,32 +123,34 @@ fn nontrivial_miter_replays_offline() -> Result<(), String> {
     assert_eq!(last.len(), 1);
     last[0] = -last[0]; // A correct proof cannot certify the now-satisfiable formula.
     assert!(replay_drup(variables, clauses, &proof.drat).is_err());
-    let matching = [assertions[0], !assertions[1]];
-    let Certified::Sat(model) = query(&aig, &matching, 1_000_000)? else {
-        return Err("matching assertions should be SAT".into());
+
+    let (s, cnf) = miter(false)?;
+    let Certified::Sat(bits) = query(cnf.cnf(), 1_000_000)? else {
+        return Err("matching sums should be SAT".into());
     };
-    assert!(matching.into_iter().all(|literal| model.get(literal)));
+    s.certified_model(&cnf, &bits).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[test]
-fn folded_false_assertion_is_a_real_empty_clause() -> Result<(), String> {
-    let Certified::Unsat(proof) = query(&Aig::default(), &[Lit::TRUE, Lit::FALSE], 1_000_000)? else {
+fn false_assertion_is_a_real_refutation() -> Result<(), String> {
+    let mut s = sat_smt::Solver::new();
+    let (t, f) = (s.tt(), s.ff());
+    s.assert(t);
+    s.assert(f);
+    let cnf = s.certified_cnf(0).map_err(|e| e.to_string())?;
+    let Certified::Unsat(proof) = query(cnf.cnf(), 1_000_000)? else {
         return Err("false assertion produced SAT".into());
     };
-    assert_eq!(proof.dimacs, b"p cnf 0 1\n0\n");
     let (variables, clauses) = read_dimacs(&proof.dimacs)?;
     replay_drup(variables, clauses, &proof.drat)
 }
 
 #[test]
-fn resource_exhaustion_is_not_a_certificate() {
-    let (aig, assertions) = miter();
-    assert_eq!(query(&aig, &assertions, 1).err().as_deref(), Some("SAT proof query tick limit exhausted"));
-
-    let mut aig = Aig::bounded(0);
-    let _ = aig.input();
-    assert_eq!(query(&aig, &[Lit::FALSE], 1_000_000).err().as_deref(), Some("AIG construction budget exhausted"));
+fn resource_exhaustion_is_not_a_certificate() -> Result<(), String> {
+    let (_, cnf) = miter(true)?;
+    assert_eq!(query(cnf.cnf(), 1).err().as_deref(), Some("SAT proof query tick limit exhausted"));
+    Ok(())
 }
 
 #[test]

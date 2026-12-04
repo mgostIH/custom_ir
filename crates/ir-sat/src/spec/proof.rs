@@ -1,14 +1,17 @@
-//! Fresh, non-incremental proof queries over the AIG's original DIMACS clauses.
+//! Fresh, non-incremental proof queries over exactly the clauses of an eager CNF.
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex},
 };
 
+use sat_types::{Cnf, dimacs::write_dimacs};
+
 use super::Proof;
-use crate::{Aig, Cdcl, Lit, Model, SatSolver, solver::Search};
+use crate::{Cdcl, SatSolver, solver::Search};
 
 pub(super) enum Certified {
-    Sat(Model),
+    /// Value of each CNF variable, by index.
+    Sat(Vec<bool>),
     Unsat(Proof),
 }
 
@@ -24,28 +27,21 @@ impl Write for ProofOutput {
     }
 }
 
-pub(super) fn query(aig: &Aig, assertions: &[Lit], max_ticks: u64) -> Result<Certified, String> {
+pub(super) fn query(cnf: &Cnf, max_ticks: u64) -> Result<Certified, String> {
     let output = Arc::new(Mutex::new(Vec::new()));
+    let mut solver = Cdcl::with_proof(cnf.num_vars(), ProofOutput(Arc::clone(&output)))?;
     // Record exactly the input given to the solver, before it drops satisfied
     // clauses or simplifies any clause using root propagation.
-    let (solver, dimacs) = aig.emit_cnf(
-        assertions,
-        |variables, clauses| {
-            let solver = Cdcl::with_proof(variables, ProofOutput(Arc::clone(&output)))?;
-            let mut dimacs = Vec::new();
-            writeln!(dimacs, "p cnf {variables} {clauses}").map_err(dimacs_error)?;
-            Ok((solver, dimacs))
-        },
-        |(solver, dimacs), clause| {
-            solver.add_clause(clause)?;
-            for lit in clause {
-                write!(dimacs, "{lit} ").map_err(dimacs_error)?;
-            }
-            dimacs.write_all(b"0\n").map_err(dimacs_error)
-        },
-    )?;
+    let mut dimacs = Vec::new();
+    write_dimacs(&mut dimacs, cnf).map_err(|e| format!("writing DIMACS formula: {e}"))?;
+    let mut clause = Vec::new();
+    for lits in cnf.clauses() {
+        clause.clear();
+        clause.extend(lits.iter().map(|lit| lit.to_dimacs()));
+        solver.add_clause(&clause)?;
+    }
     match solver.search_with_proof(max_ticks)? {
-        Search::Sat(bits) => Ok(Certified::Sat(Model(bits))),
+        Search::Sat(bits) => Ok(Certified::Sat(bits)),
         Search::Unsat => {
             let drat = Arc::into_inner(output)
                 .ok_or("DRAT writer still attached")?
@@ -58,10 +54,6 @@ pub(super) fn query(aig: &Aig, assertions: &[Lit], max_ticks: u64) -> Result<Cer
         }
         Search::Limit => Err("SAT proof query tick limit exhausted".into()),
     }
-}
-
-fn dimacs_error(error: io::Error) -> String {
-    format!("writing DIMACS formula: {error}")
 }
 
 #[cfg(test)]

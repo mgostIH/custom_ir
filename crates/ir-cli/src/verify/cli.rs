@@ -22,9 +22,9 @@ Choose one source:\n\
                                            __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect\n\
 \n\
 Options:\n\
-  --sat (default)                          exact proof under the explicit interface\n\
+  --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
-  --proof-dir DIR                          write miter.cnf and proof.drat on proof\n\
+  --proof-dir DIR                          DRAT-certified proof: write miter.cnf and proof.drat\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
   --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
@@ -171,7 +171,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 if fuzz_only || seen.contains("--block-budget") {
                     return Err("--seed, --cases, and --block-budget require --fuzz (replay also accepts --block-budget)".into());
                 }
-                Check::Exact { limits: exact, proof_dir }
+                Check::Exact { limits: ExactLimits { drat: proof_dir.is_some(), ..exact }, proof_dir }
             }
             Engine::Fuzz => {
                 if exact_only { return Err("--proof-dir and --max-* require --sat".into()); }

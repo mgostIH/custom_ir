@@ -96,9 +96,20 @@ pub struct Observations {
 pub struct Counterexample { pub inputs: Case, pub binary_outputs: Observations, pub spec_outputs: Observations, pub case: Option<usize> }
 #[derive(Debug)]
 pub struct Proof { pub dimacs: Vec<u8>, pub drat: Vec<u8> }
+/// How an equivalence was established.
+#[derive(Debug)]
+pub enum Certificate {
+    /// A text DRAT refutation of exactly the eagerly instantiated miter CNF, from a
+    /// fresh proof-logging solve: checkable offline.
+    Drat(Proof),
+    /// `sat-smt` UNSAT: word-level rewriting, then CDCL with lazily added theory lemmas.
+    SmtUnsat,
+    /// `sat-smt` evaluated every point of a finite over-approximation of the inputs.
+    Exhaustive { domain_size: u128 },
+}
 #[derive(Debug)]
 pub enum Verdict {
-    ProvedEquivalent { proof: Proof },
+    ProvedEquivalent { certificate: Certificate },
     Counterexample(Box<Counterexample>),
     DifferentialPassed { cases: usize, elapsed_ms: u128 },
 }
@@ -110,10 +121,18 @@ pub struct ExactLimits {
     /// Deterministic SAT work (CDCL ticks).
     pub max_ticks: u64,
     pub max_bytes: usize,
+    /// Largest input domain `sat-smt` may enumerate on the CPU instead of solving.
+    pub exhaustive_limit: u128,
+    /// Prove with a DRAT certificate ([`Certificate::Drat`]): every theory lemma is
+    /// instantiated up front and a fresh proof-logging solver refutes the CNF.
+    pub drat: bool,
 }
 impl Default for ExactLimits {
     fn default() -> Self {
-        Self { max_blocks: 512, max_states: 4096, max_gates: 1_000_000, max_ticks: 1_000_000_000, max_bytes: 64 * 1024 }
+        Self {
+            max_blocks: 512, max_states: 4096, max_gates: 1_000_000, max_ticks: 1_000_000_000, max_bytes: 64 * 1024,
+            exhaustive_limit: 1 << 20, drat: false,
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]

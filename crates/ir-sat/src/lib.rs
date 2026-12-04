@@ -12,6 +12,7 @@ pub(crate) use aig::query;
 pub mod rules;
 pub mod smtlib;
 mod solver;
+mod word;
 
 pub use aig::{Aig, Encoded, Lit, Model, Word};
 pub use blast::blast;

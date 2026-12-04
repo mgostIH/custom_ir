@@ -1,0 +1,287 @@
+//! RAM-level translation validation: memory passes checked against final RAM state.
+use arch_gba::AAPCS;
+use ir_analysis::mem2reg::promote;
+use ir_core::{
+    ast::{Function, Op, RegId},
+    provenance::Provenance,
+    text::parse,
+};
+use ir_sat::equiv::{PrivateStack, RamContract, RamCounterexample, RamExit, RamLimits, verify_ram_equivalence};
+
+const SP: RegId = RegId(13);
+const PRIVATE: RamContract = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }) };
+const FLAT: RamContract = RamContract { private_stack: None };
+
+fn memory_count(f: &Function) -> usize {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_))).count()
+}
+
+fn promoted(text: &str) -> Result<(Function, Function), String> {
+    let before = parse(text)?;
+    let mut after = before.clone();
+    promote(&mut after, &Provenance::new(), &AAPCS)?;
+    assert!(memory_count(&after) < memory_count(&before), "mem2reg should remove accesses");
+    Ok((before, after))
+}
+
+fn equivalent(left: &Function, right: &Function, contract: &RamContract) -> Result<(), String> {
+    match verify_ram_equivalence(left, right, contract, RamLimits::default())? {
+        None => Ok(()),
+        Some(cex) => Err(format!("unexpected counterexample: {cex:#?}")),
+    }
+}
+
+fn mismatch(left: &Function, right: &Function, contract: &RamContract) -> Result<RamCounterexample, String> {
+    let cex = verify_ram_equivalence(left, right, contract, RamLimits::default())?
+        .ok_or("expected a counterexample")?;
+    assert_ne!(cex.left, cex.right, "returned witnesses are concretely replayed differences");
+    Ok(cex)
+}
+
+const DIAMOND: &str = "fn @diamond(%choose: bv1, %left: bv32, %right: bv32) -> bv32 {
+    entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = sub %sp, 16:bv32
+        write_reg[13, bv32] %slot
+        br_if %choose, lhs, rhs
+    lhs:
+        write_mem[bv32, le, align=4] %slot, %left
+        jump join(1:bv32)
+    rhs:
+        write_mem[bv32, le, align=4] %slot, %right
+        jump join(2:bv32)
+    join(%tag: bv32):
+        %reload: bv32 = read_mem[bv32, le, align=4] %slot
+        write_mem[bv32, le, align=4] 0x1000:bv32, %reload
+        %result: bv32 = add %reload, %tag
+        ret %result
+}";
+
+/// The loop from the mem2reg tests, with at most seven iterations.
+const CYCLE: &str = "fn @cycle(%n: bv32) -> (bv32, bv32, bv32, bv32) {
+    entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %a: bv32 = sub %sp, 16:bv32
+        %b: bv32 = add %a, 4:bv32
+        %m: bv32 = and %n, 7:bv32
+        write_reg[13, bv32] %a
+        write_mem[bv32, le, align=4] %a, 3:bv32
+        write_mem[bv32, le, align=4] %b, 7:bv32
+        jump spin(%m, 11:bv32, 13:bv32)
+    spin(%remaining: bv32, %left: bv32, %right: bv32):
+        %x: bv32 = read_mem[bv32, le, align=4] %a
+        %y: bv32 = read_mem[bv32, le, align=4] %b
+        %zero: bv1 = eq %remaining, 0:bv32
+        br_if %zero, exit, latch
+    latch:
+        %next: bv32 = sub %remaining, 1:bv32
+        write_mem[bv32, le, align=4] %a, %y
+        write_mem[bv32, le, align=4] %b, %x
+        %route: bv1 = eq %x, 3:bv32
+        br_if %route, spin(%next, %right, %left), spin(%next, %left, %right)
+    exit:
+        ret %x, %y, %left, %right
+}";
+
+const ENTRY_VERSION: &str = "fn @entry_version(%new: bv32) -> (bv32, bv32) {
+    entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = sub %sp, 16:bv32
+        write_reg[13, bv32] %slot
+        %incoming: bv32 = read_mem[bv32, le, align=4] %slot
+        write_mem[bv32, le, align=4] %slot, %new
+        %after: bv32 = read_mem[bv32, le, align=4] %slot
+        ret %incoming, %after
+}";
+
+#[test]
+fn mem2reg_promotions_are_ram_equivalent_under_the_private_frame() -> Result<(), String> {
+    for text in [DIAMOND, CYCLE, ENTRY_VERSION] {
+        let (before, after) = promoted(text)?;
+        equivalent(&before, &after, &PRIVATE)?;
+        // The removed spills are real (possibly faulting) RAM accesses: without the
+        // private-frame contract the outcomes differ.
+        mismatch(&before, &after, &FLAT)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn flat_ram_refutes_the_promotion_that_the_private_contract_permits() -> Result<(), String> {
+    let (before, after) = promoted("fn @alias(%other: bv32) -> (bv32, bv32) {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv32, le, align=4] %slot, 41:bv32
+            %observed: bv32 = read_mem[bv32, le, align=4] %other
+            %own: bv32 = read_mem[bv32, le, align=4] %slot
+            ret %observed, %own
+    }")?;
+    equivalent(&before, &after, &PRIVATE)?;
+    // In flat RAM %other may alias the spill (or the spill may fault).
+    mismatch(&before, &after, &FLAT)?;
+    Ok(())
+}
+
+#[test]
+fn correct_store_forwarding_and_store_merging_are_equivalent() -> Result<(), String> {
+    let before = parse("fn @f(%p: bv32, %v: bv32) -> bv32 {
+        entry:
+            write_mem[bv32, le, align=4] %p, %v
+            %x: bv32 = read_mem[bv32, le, align=4] %p
+            ret %x
+    }")?;
+    let after = parse("fn @f(%p: bv32, %v: bv32) -> bv32 {
+        entry:
+            write_mem[bv32, le, align=4] %p, %v
+            ret %v
+    }")?;
+    equivalent(&before, &after, &FLAT)?;
+    // Two halfword stores and one word store leave the same bytes (and fault alike).
+    let halves = parse("fn @h(%p: bv32, %v: bv32) -> () {
+        entry:
+            %lo: bv16 = trunc[bv16] %v
+            %shifted: bv32 = lshr %v, 16:bv32
+            %hi: bv16 = trunc[bv16] %shifted
+            %q: bv32 = add %p, 2:bv32
+            write_mem[bv16, le, align=4] %p, %lo
+            write_mem[bv16, le, align=2] %q, %hi
+            ret
+    }")?;
+    let whole = parse("fn @w(%p: bv32, %v: bv32) -> () {
+        entry:
+            write_mem[bv32, le, align=4] %p, %v
+            ret
+    }")?;
+    equivalent(&halves, &whole, &FLAT)
+}
+
+#[test]
+fn unsound_forwarding_across_an_aliasing_store_is_refuted() -> Result<(), String> {
+    let before = parse("fn @f(%p: bv32, %q: bv32, %a: bv32, %b: bv32) -> bv32 {
+        entry:
+            write_mem[bv32, le, align=4] %p, %a
+            write_mem[bv32, le, align=4] %q, %b
+            %x: bv32 = read_mem[bv32, le, align=4] %p
+            ret %x
+    }")?;
+    // A buggy forwarding pass assumes %p and %q never alias.
+    let buggy = parse("fn @f(%p: bv32, %q: bv32, %a: bv32, %b: bv32) -> bv32 {
+        entry:
+            write_mem[bv32, le, align=4] %p, %a
+            write_mem[bv32, le, align=4] %q, %b
+            ret %a
+    }")?;
+    let cex = mismatch(&before, &buggy, &FLAT)?;
+    let [p, q, a, b] = [0, 1, 2, 3].map(|i| cex.inputs[i].clone());
+    assert_eq!(p, q, "only an alias distinguishes them");
+    assert_ne!(a, b);
+    assert_eq!(cex.left.exit, RamExit::Return(vec![b]));
+    assert_eq!(cex.right.exit, RamExit::Return(vec![a]));
+    Ok(())
+}
+
+#[test]
+fn unsound_dead_store_elimination_is_refuted_by_final_ram() -> Result<(), String> {
+    let before = parse("fn @f(%p: bv32, %v: bv32) -> () {
+        entry:
+            write_mem[bv32, be, align=1] %p, %v
+            ret
+    }")?;
+    let buggy = parse("fn @f(%p: bv32, %v: bv32) -> () { entry: ret }")?;
+    let cex = mismatch(&before, &buggy, &FLAT)?;
+    assert_eq!(cex.left.exit, RamExit::Return(Vec::new()));
+    assert_ne!(cex.left.memory, cex.right.memory);
+    // A wrong byte order in the store is also visible in RAM.
+    let swapped = parse("fn @f(%p: bv32, %v: bv32) -> () {
+        entry:
+            write_mem[bv32, le, align=1] %p, %v
+            ret
+    }")?;
+    mismatch(&before, &swapped, &FLAT)?;
+    Ok(())
+}
+
+#[test]
+fn unsound_promotion_of_an_escaping_slot_is_refuted() -> Result<(), String> {
+    // The slot address escapes through global memory, so the reload sees the later
+    // store through the loaded pointer. Promoting it is wrong even for a private frame.
+    let before = parse("fn @escape(%a: bv32, %b: bv32) -> bv32 {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv32, le, align=4] %slot, %a
+            write_mem[bv32, le, align=4] 0x3000:bv32, %slot
+            %p: bv32 = read_mem[bv32, le, align=4] 0x3000:bv32
+            write_mem[bv32, le, align=4] %p, %b
+            %x: bv32 = read_mem[bv32, le, align=4] %slot
+            ret %x
+    }")?;
+    let mut sound = before.clone();
+    promote(&mut sound, &Provenance::new(), &AAPCS)?;
+    equivalent(&before, &sound, &PRIVATE)?;
+    let buggy = parse("fn @escape(%a: bv32, %b: bv32) -> bv32 {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv32, le, align=4] 0x3000:bv32, %slot
+            %p: bv32 = read_mem[bv32, le, align=4] 0x3000:bv32
+            write_mem[bv32, le, align=4] %p, %b
+            ret %a
+    }")?;
+    let cex = mismatch(&before, &buggy, &PRIVATE)?;
+    assert_ne!(cex.inputs[0], cex.inputs[1]);
+    assert_eq!(cex.left.exit, RamExit::Return(vec![cex.inputs[1].clone()]));
+    Ok(())
+}
+
+#[test]
+fn faults_and_host_events_are_observations() -> Result<(), String> {
+    // Dropping a load that can fault changes the outcome for misaligned pointers.
+    let load = parse("fn @f(%p: bv32) -> bv32 {
+        entry:
+            %x: bv32 = read_mem[bv32, le, align=4] %p
+            ret 0:bv32
+    }")?;
+    let dropped = parse("fn @f(%p: bv32) -> bv32 { entry: ret 0:bv32 }")?;
+    let cex = mismatch(&load, &dropped, &FLAT)?;
+    assert_eq!(cex.left.exit, RamExit::Fault);
+    assert_ne!(cex.inputs[0].low_u64() % 4, 0);
+    // Device writes stay ordered events, unlike RAM stores.
+    let ordered = parse("fn @d(%a: bv8, %b: bv8) -> () {
+        entry:
+            device_write[1, bv8] %a
+            device_write[1, bv8] %b
+            ret
+    }")?;
+    let swapped = parse("fn @d(%a: bv8, %b: bv8) -> () {
+        entry:
+            device_write[1, bv8] %b
+            device_write[1, bv8] %a
+            ret
+    }")?;
+    let cex = mismatch(&ordered, &swapped, &FLAT)?;
+    assert_ne!(cex.inputs[0], cex.inputs[1]);
+    Ok(())
+}
+
+#[test]
+fn unbounded_loops_are_inconclusive_not_equivalent() -> Result<(), String> {
+    let spin = parse("fn @spin(%n: bv32) -> bv32 {
+        entry:
+            jump head(%n)
+        head(%i: bv32):
+            %done: bv1 = eq %i, 0:bv32
+            %next: bv32 = sub %i, 1:bv32
+            br_if %done, out, head(%next)
+        out:
+            ret 0:bv32
+    }")?;
+    let limits = RamLimits { max_blocks: 16, ..RamLimits::default() };
+    let error = verify_ram_equivalence(&spin, &spin, &FLAT, limits).expect_err("a cut loop is not a proof");
+    assert!(error.contains("incomplete"), "{error}");
+    Ok(())
+}

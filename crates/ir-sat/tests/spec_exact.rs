@@ -4,13 +4,20 @@ use ir_core::{
     text::parse,
 };
 use ir_sat::spec::{
-    BinaryExit, Bus, Byte, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region,
+    BinaryExit, Bus, Byte, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region,
     RegionKind, Source, Verdict, WordInit, exact,
 };
 
+/// Proves in both modes: word-level `sat-smt`, and the eager DRAT-certified encoding.
 fn prove(binary: &Function, spec: &Function, contract: &Contract, limits: ExactLimits) -> Result<(), String> {
-    let Verdict::ProvedEquivalent { proof } = exact(binary, spec, contract, limits)? else {
-        return Err("expected a certified proof of equivalence".into());
+    let Verdict::ProvedEquivalent { certificate } = exact(binary, spec, contract, limits)? else {
+        return Err("expected a proof of equivalence".into());
+    };
+    assert!(matches!(certificate, Certificate::SmtUnsat | Certificate::Exhaustive { .. }), "{certificate:?}");
+    let Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) } =
+        exact(binary, spec, contract, ExactLimits { drat: true, ..limits })?
+    else {
+        return Err("expected a DRAT-certified proof of equivalence".into());
     };
     assert!(proof.dimacs.starts_with(b"p cnf "));
     assert!(proof.drat.ends_with(b"0\n"));
@@ -57,7 +64,10 @@ fn one_bit_equivalence_and_model() -> Result<(), String> {
     assert_eq!(witness.inputs.registers[&RegId(1)], one);
     assert_eq!(witness.binary_outputs.outputs, [one]);
     assert_eq!(witness.spec_outputs.outputs, [Bits::from_u64(Width::B1, 0)]);
-    assert!(exact(&binary, &spec, &contract, ExactLimits { max_gates: 1, ..ExactLimits::default() }).is_err());
+    // Gate budgets are errors, not verdicts (in both modes; no exhaustive shortcut).
+    let starved = ExactLimits { max_gates: 1, exhaustive_limit: 0, ..ExactLimits::default() };
+    assert!(exact(&binary, &spec, &contract, starved).is_err());
+    assert!(exact(&binary, &spec, &contract, ExactLimits { drat: true, ..starved }).is_err());
     Ok(())
 }
 
