@@ -1,7 +1,7 @@
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use ir_analysis::{discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets, discover, discover_with_observed}, Pc};
-use ir_index::{FunctionSummary, Header, Index, whole};
+use ir_analysis::{discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets, discover, discover_with_observed}, effects::DelegationLimits, Pc};
+use ir_index::{FunctionSummary, Header, Index, VIA_CALL_TRUNCATED, whole};
 use ir_core::{ast::BlockId, provenance::{Address, Site, SourceInst}, text::parse};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -547,5 +547,123 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
         assert!(profile.memory_bytes <= limits.memory_bytes && profile.spool_bytes <= limits.spool_bytes);
         assert_eq!((profile.codec_rejections, profile.io_errors), (0, 0));
     }
+    Ok(())
+}
+
+fn snapshot(mut functions: Vec<FunctionSummary>) -> Result<(Index, Vec<u8>), String> {
+    functions.sort_unstable_by_key(|f| f.entry);
+    let index = Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
+        view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() };
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let read = Index::read(bytes.as_slice())?;
+    assert_eq!(read.functions, index.functions);
+    Ok((index, bytes))
+}
+
+fn borrowed(programs: &[(u64, String)]) -> Vec<(u64, &str)> {
+    programs.iter().map(|(pc, text)| (*pc, text.as_str())).collect()
+}
+
+fn truncated(f: &FunctionSummary) -> bool {
+    f.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED))
+}
+
+#[test]
+fn exhausted_via_call_budget_keeps_primary_summaries_and_reports_truncation() -> Result<(), String> {
+    // A complete recursive SCC: each member reads its own field of the forwarded
+    // pointer and calls every other member; MAIN passes a loaded pointer cell.
+    const MEMBERS: u64 = 5;
+    let member = |i: u64| CALLEE + 0x100 * i;
+    let mut programs = vec![(MAIN, CELL_CALLER.to_owned())];
+    for i in 0..MEMBERS {
+        let mut body = format!("fn @m{i}() -> () {{
+            entry:
+                %p: bv32 = read_reg[0, bv32]
+                %f: bv32 = add %p, {}:bv32
+                %v: bv8 = read_mem[bv8, le, align=1] %f
+                %x: bv32 = zext[bv32] %v
+                write_reg[2, bv32] %x
+                jump c0
+        ", 4 * i);
+        let others: Vec<_> = (0..MEMBERS).filter(|&j| j != i).collect();
+        for (n, &j) in others.iter().enumerate() {
+            body += &format!("c{n}:
+                write_reg[0, bv32] %p
+                call 0:bv32, {}:bv32, c{}
+            ", member(j), n + 1);
+        }
+        body += &format!("c{}: ret\n}}", others.len());
+        programs.push((member(i), body));
+    }
+    let programs = borrowed(&programs);
+    let build = |delegation| whole::build_with_options(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+        Limits::default(), whole::BuildOptions { delegation, ..Default::default() }, |entry| root(entry, &programs));
+    let (complete, _) = build(DelegationLimits::default())?;
+    let (complete, _) = snapshot(complete)?;
+    assert!(!complete.functions.iter().any(truncated));
+    assert_eq!(summary(&complete.functions, MAIN).delegated_accesses.len(), MEMBERS as usize);
+    for limits in [
+        DelegationLimits { root_work: 4, ..DelegationLimits::default() },
+        DelegationLimits { region_work: 4, root_work: 4 },
+    ] {
+        let (degraded, profile) = build(limits)?;
+        assert_eq!((profile.analyzed_functions, profile.failed_functions, profile.largest_scc), (6, 0, MEMBERS as usize));
+        // The degraded snapshot still publishes and reads back.
+        let (degraded, _) = snapshot(degraded)?;
+        for (full, cut) in complete.functions.iter().zip(&degraded.functions) {
+            assert!(cut.failure.is_none() && truncated(cut), "{limits:?}: {cut:?}");
+            assert!(cut.delegated_accesses.iter().all(|w| full.delegated_accesses.contains(w)));
+            let primary = |f: &FunctionSummary| FunctionSummary {
+                delegated_accesses: Vec::new(),
+                diagnostics: f.diagnostics.iter().filter(|d| !d.starts_with(VIA_CALL_TRUNCATED)).cloned().collect(),
+                ..f.clone()
+            };
+            assert_eq!(primary(cut), primary(full), "{limits:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn high_fanout_delegated_witnesses_are_capped_deterministically() -> Result<(), String> {
+    // 64 calls to a callee reading 65 fields: 4160 witnesses, 64 over the cap.
+    const CALLS: usize = 64;
+    const FIELDS: i64 = 65;
+    const CAP: usize = 4096;
+    let mut caller = format!("fn @fanout() -> () {{\nentry:\n    %p: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32\n    jump c0\n");
+    for n in 0..CALLS {
+        caller += &format!("c{n}:\n    write_reg[0, bv32] %p\n    call 0:bv32, {CALLEE}:bv32, c{}\n", n + 1);
+    }
+    caller += &format!("c{CALLS}: ret\n}}");
+    let mut callee = String::from("fn @fields() -> () {\nentry:\n    %p: bv32 = read_reg[0, bv32]\n");
+    for j in 0..FIELDS {
+        callee += &format!("    %f{j}: bv32 = add %p, {}:bv32\n    %v{j}: bv8 = read_mem[bv8, le, align=1] %f{j}\n    \
+            %x{j}: bv32 = zext[bv32] %v{j}\n    write_reg[2, bv32] %x{j}\n", 4 * j);
+    }
+    callee += "    ret\n}";
+    let programs = [(MAIN, caller), (CALLEE, callee)];
+    let programs = borrowed(&programs);
+    let build = || whole::build(&BTreeMap::from([named(MAIN, "fanout")]), &AAPCS, &[], Limits::default(),
+        |entry| root(entry, &programs));
+    let (first, profile) = build()?;
+    assert_eq!(profile.failed_functions, 0);
+    let (index, _) = snapshot(first)?;
+    let fanout = summary(&index.functions, MAIN);
+    assert_eq!(fanout.delegated_accesses.len(), CAP);
+    let note = fanout.diagnostics.iter().find(|d| d.starts_with(VIA_CALL_TRUNCATED)).ok_or("missing cap diagnostic")?;
+    assert!(note.contains(&format!("omitted 64 of {} delegated witnesses", CALLS * FIELDS as usize)), "{note}");
+    // Every field keeps witnesses: retention is round-robin across fields.
+    let mut per_field = BTreeMap::<i64, usize>::new();
+    for w in &fanout.delegated_accesses {
+        *per_field.entry(w.access.offset).or_default() += 1;
+    }
+    assert_eq!(per_field.keys().copied().collect::<Vec<_>>(), (0..FIELDS).map(|j| 4 * j).collect::<Vec<_>>());
+    assert!(per_field.values().all(|&n| n == CALLS - 1 || n == CALLS), "{per_field:?}");
+    // Retention is reproducible, and the capped record stays far below the record limit.
+    let (again, _) = build()?;
+    assert_eq!(summary(&again, MAIN).delegated_accesses, fanout.delegated_accesses);
+    let record = serde_json::to_vec(fanout).map_err(|e| e.to_string())?;
+    assert!(record.len() < 4 << 20, "{} bytes", record.len());
     Ok(())
 }

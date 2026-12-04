@@ -1,5 +1,5 @@
 use super::*;
-use ir_index::{Access, FunctionSummary, Header, Index, ObjectName};
+use ir_index::{Access, DelegatedAccess, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED};
 use ir_analysis::project::{FunctionAnnotation, ObjectAnnotation, ObjectKind, Project, StructAnnotation};
 
 #[test]
@@ -102,5 +102,74 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
     assert!(io.contains("KEYINPUT") && !io.contains("KEYCNT") && io.contains("\"IoObject\"+0x2 [ELF]"), "{io}");
     let io_cell = line("pointer-cell 0x4000130:bv32")?;
     assert!(io_cell.contains("KEYINPUT") && io_cell.contains("KEYCNT"), "{io_cell}");
+    Ok(())
+}
+
+#[test]
+fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
+    const CELL: u64 = 0x0300_5d8c;
+    let (target, relay, leaf) = (at(0x24), at(0x100), at(0x200));
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let found = ir_analysis::discover::discover(&[ENTRY], &AAPCS, &[], limits, |address| {
+        let bytes: &[u8] = match address.pc - ENTRY.pc {
+            0 => &[0x00, 0xf0, 0x10, 0xf8],
+            4 => &[0xfe, 0xe7],
+            _ => return Ok(None),
+        };
+        Gba.lift(Window { address, bytes }).map(Some)
+    }, None)?;
+    let analysis = ir_analysis::analyze_with_provenance(&found.functions, &AAPCS, &found.provenance)?;
+    let cell = |offset, write| Access {
+        base: CELL, offset, width: 32, address_bits: 32, arithmetic: "native".into(), write, cell: true,
+        cell_width: Some(32), ..Access::default()
+    };
+    let delegated = |offset, write, op| DelegatedAccess {
+        access: cell(offset, write), block: 0, callee: relay.into(), leaf: leaf.into(), leaf_site: (0, op), leaf_source: None,
+    };
+    let callee = |entry: Address, name: &str| FunctionSummary {
+        entry: entry.into(), name: name.into(), blocks: 1, ops: 4, ..FunctionSummary::default()
+    };
+    let sha1 = "12".repeat(20);
+    let snapshot = Index {
+        header: Header { sha1: sha1.clone(), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), ..Header::default() },
+        functions: vec![
+            FunctionSummary {
+                entry: target.into(), name: "Wrapper".into(), blocks: 2, ops: 2,
+                accesses: vec![cell(8, false)],
+                delegated_accesses: vec![delegated(0x490, false, 1), delegated(0x490, true, 2), delegated(-4, false, 3)],
+                diagnostics: vec![format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"), "unrelated".into()],
+                ..FunctionSummary::default()
+            },
+            callee(relay, "Relay"),
+            callee(leaf, "Leaf"),
+        ],
+        objects: vec![ObjectName { base: CELL, size: 4, name: "gCellPtr".into() }],
+        ..Index::default()
+    };
+    let mut wire = Vec::new();
+    snapshot.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
+    let mut live = input(&found, &analysis);
+    live.image.digest = Some(&sha1);
+    live.limits = limits;
+    live.supplements = Supplements { index: Some(&index), ..Supplements::default() };
+    let mut out = Vec::new();
+    write(&mut out, &live)?;
+    let out = String::from_utf8(out)?;
+    let lines: Vec<_> = out.lines().map(str::trim_start).skip_while(|l| !l.starts_with("indexed callee 0x8000024/1")).collect();
+    let section = |prefix: &str| lines.iter().position(|l| l.starts_with(prefix)).ok_or(format!("missing {prefix}: {out}"));
+    let local = section("local indexed accesses:")?;
+    let via_call = section("delegated indexed accesses (via_call):")?;
+    // Local counts and rows never include callee sites, and the sections do not interleave.
+    assert!(lines[local].ends_with("globals R=0 W=0; through pointer cells R=1 W=0"), "{out}");
+    assert_eq!(via_call, local + 2, "{out}");
+    assert!(lines[local + 1].starts_with("pointer-cell 0x3005d8c:bv32 (referent accesses)") && lines[local + 1].ends_with("R=1 W=0"), "{out}");
+    assert!(lines[via_call].ends_with("through pointer cells R=2 W=1"), "{out}");
+    assert_eq!(lines[via_call + 1],
+        "pointer-cell 0x3005d8c:bv32 field -0x4 access=bv32 \"gCellPtr\" [ELF] R=1 W=0 (witnesses 1; immediate callees 1)");
+    assert_eq!(lines[via_call + 2],
+        "pointer-cell 0x3005d8c:bv32 field +0x490 access=bv32 \"gCellPtr\" [ELF] R=1 W=1 (witnesses 2; immediate callees 1)");
+    assert_eq!(lines[via_call + 3], format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"));
+    assert!(!lines[via_call..].iter().take(5).any(|l| l.contains("unrelated")), "{out}");
     Ok(())
 }

@@ -10,10 +10,33 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, RegionEffects}, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, RegionEffects}, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::{Accesses, Globals};
-use crate::{Access, DelegatedAccess, EffectFlags, FunctionSummary};
+use crate::{Access, DelegatedAccess, EffectFlags, FunctionSummary, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
+
+/// Delegated witnesses kept per function. Each is a few hundred JSON bytes, so
+/// optional evidence alone keeps a record far below the index record limit.
+pub(super) const MAX_DELEGATED_WITNESSES: usize = 4096;
+
+/// Keep at most [`MAX_DELEGATED_WITNESSES`], round-robin over fields (cell, offset,
+/// width, direction) in witness order: every field keeps one witness before any
+/// keeps a second. Returns the kept witnesses in witness order and the omitted count.
+fn bounded_witnesses(witnesses: &BTreeSet<GroundedAccess>) -> (Vec<&GroundedAccess>, usize) {
+    let Some(omitted) = witnesses.len().checked_sub(MAX_DELEGATED_WITNESSES).filter(|&n| n != 0) else {
+        return (witnesses.iter().collect(), 0);
+    };
+    let mut ranks = BTreeMap::<_, usize>::new();
+    let mut ranked: Vec<_> = witnesses.iter().enumerate().map(|(order, w)| {
+        let rank = ranks.entry((w.cell, w.offset, w.leaf.width, w.leaf.write)).or_default();
+        *rank += 1;
+        (*rank, order, w)
+    }).collect();
+    ranked.sort_unstable_by_key(|&(rank, order, _)| (rank, order));
+    ranked.truncate(MAX_DELEGATED_WITNESSES);
+    ranked.sort_unstable_by_key(|&(_, order, _)| order);
+    (ranked.into_iter().map(|(_, _, w)| w).collect(), omitted)
+}
 
 fn source(sources: &BTreeMap<Address, Provenance>, owner: Address, site: Site) -> Option<Pc> {
     // As with immutable-read evidence, an ambiguous bundle is not a single witness.
@@ -278,6 +301,7 @@ pub(super) fn summarize(
     let layout = Layout::build(analysis)?;
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut records = BTreeMap::new();
+    let no_witnesses = BTreeSet::new();
     for (&entry, f) in fs {
         let sig = &analysis.signatures[&entry];
         let frame = &analysis.frames[&entry];
@@ -294,6 +318,17 @@ pub(super) fn summarize(
         let machine_return_sites = frame.machine_returns.keys()
             .filter_map(|&block| source(sources, entry, Site::Term(block)))
             .collect::<BTreeSet<_>>().into_iter().collect();
+        let witnesses = region.delegated.get(&entry).unwrap_or(&no_witnesses);
+        let (kept, omitted) = bounded_witnesses(witnesses);
+        let mut diagnostics = Vec::new();
+        if region.delegation_truncated.contains(&entry) {
+            diagnostics.push(format!("{VIA_CALL_TRUNCATED}: delegated cell grounding or path walk exhausted its dedicated \
+                work budget; recorded witnesses are a subset"));
+        }
+        if omitted != 0 {
+            diagnostics.push(format!("{VIA_CALL_TRUNCATED}: omitted {omitted} of {} delegated witnesses \
+                (per-function cap {MAX_DELEGATED_WITNESSES}; every field keeps one before any keeps two)", witnesses.len()));
+        }
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
@@ -307,7 +342,8 @@ pub(super) fn summarize(
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
             shapes: schemas.finish(),
-            delegated_accesses: region.delegated.get(&entry).into_iter().flatten().map(|witness| {
+            diagnostics,
+            delegated_accesses: kept.into_iter().map(|witness| {
                 let bits = witness.cell.width.bits();
                 DelegatedAccess {
                     access: Access {

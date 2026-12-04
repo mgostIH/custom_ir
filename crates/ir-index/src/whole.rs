@@ -1,6 +1,8 @@
 //! Image-wide analysis: retain the call catalog, but only one SCC's bodies and solver state.
 mod cache;
 mod record;
+#[cfg(test)]
+mod tests;
 
 use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization};
 use crate::{CallEdge, FunctionSummary};
@@ -554,6 +556,8 @@ pub struct BuildOptions {
     pub private_stack_values: bool,
     pub sample_memory: bool,
     pub cache: CacheLimits,
+    /// Dedicated budgets for optional `via_call` evidence; exhaustion only truncates it.
+    pub delegation: effects::DelegationLimits,
 }
 
 /// Analyze immutable canonical inputs. An admitted body may be served from
@@ -564,13 +568,24 @@ pub fn build_with_options(
     readonly: &[(u64, &[u8])],
     limits: Limits,
     options: BuildOptions,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), load)
+}
+
+fn build_cached(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions,
+    mut cache: cache::Cache,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, cache: cache_limits } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, cache: _ } = options;
     if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
         return Err("guarded private stack values require the ABI-private frame contract".into());
     }
-    let mut cache = cache::Cache::new(cache_limits);
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
     let mut peaks=memory::Tracker::new(sample_memory);
@@ -612,15 +627,27 @@ pub fn build_with_options(
             let item = &mut catalog[i];
             let Some(stored) = &item.canonical else { return; };
             let start = Instant::now();
-            let body = cache.body(stored);
+            let body = match cache.body(stored) {
+                Some(f) => Some(f),
+                None => {
+                    // Rediscover instead of planning without the body, so call-site demand
+                    // does not depend on a transient cache failure. The region reload
+                    // rediscovers it again rather than appending to a spool being read.
+                    item.canonical = None;
+                    cache.profile.reloads += 1;
+                    let reloaded = reload_uncached(addresses[i], item, &mut load);
+                    item.wire.diagnostics.push(match &reloaded {
+                        Ok(_) => "specialization planning: canonical cache read failed; planned from a rediscovered body".into(),
+                        Err(err) => format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
+                            call sites keep generic callee summaries"),
+                    });
+                    reloaded.ok().map(|(f, _)| f)
+                }
+            };
             let elapsed = start.elapsed();
             plan_reads += elapsed;
             item.times.lift += elapsed;
-            let Some(f) = body else {
-                item.canonical = None; // Let the normal region reload recover the canonical body.
-                item.wire.diagnostics.push("specialization planning: canonical cache read failed".into());
-                return;
-            };
+            let Some(f) = body else { return; };
             let start = Instant::now();
             hints.resolve(&f, guarded, masks);
             drop(f);
@@ -678,7 +705,7 @@ pub fn build_with_options(
             let start = Instant::now();
             let incomplete = members.iter().filter(|&&i| catalog[i].wire.local_unresolved)
                 .map(|&i| addresses[i]).collect();
-            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &incomplete, &sources)
+            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &incomplete, &sources, delegation)
                 .and_then(|mut region| {
                 let mut records = record::summarize(&fs, &sources, &analysis, &region)?;
                 let effects = &mut region.effects;

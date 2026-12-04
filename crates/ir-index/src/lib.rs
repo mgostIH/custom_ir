@@ -23,6 +23,10 @@ pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
 /// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
 pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects";
 
+/// Prefix of diagnostics that mark a function's `via_call` evidence as truncated:
+/// a dedicated budget or the per-function witness cap omitted some witnesses.
+pub const VIA_CALL_TRUNCATED: &str = "via_call evidence truncated";
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {

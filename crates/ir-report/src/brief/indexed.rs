@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Write},
 };
 
@@ -7,8 +7,8 @@ use ir_core::{ast::{RegId, Width}, provenance::Address};
 
 use super::{Addr, list, regs};
 use crate::dossier::Input;
-use ir_index::{Access, FunctionSummary, Header, Index, ObjectName};
-use ir_analysis::project::ObjectKind;
+use ir_index::{Access, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED};
+use ir_analysis::{Pc, project::ObjectKind};
 
 /// The report-only portion of a snapshot, matched to a live image and target identity.
 pub struct CalleeIndex {
@@ -149,7 +149,40 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         regs(out, input, summary.caller_dead.iter().copied().map(RegId))?;
         writeln!(out, "]")?;
     }
-    write_accesses(out, input, &index.objects, &summary.accesses)
+    write_accesses(out, input, &index.objects, &summary.accesses)?;
+    write_delegated(out, input, &index.objects, summary)
+}
+
+/// Pointer-cell fields accessed in callees on behalf of this function: never
+/// merged into its local accesses, and shown only when recorded or truncated.
+fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels, summary: &FunctionSummary) -> io::Result<()> {
+    let notes = || summary.diagnostics.iter().filter(|d| d.starts_with(VIA_CALL_TRUNCATED));
+    if summary.delegated_accesses.is_empty() && notes().next().is_none() {
+        return Ok(());
+    }
+    let mut totals = [0; 2];
+    let mut fields = BTreeMap::<_, ([usize; 2], BTreeSet<Pc>)>::new();
+    for delegated in &summary.delegated_accesses {
+        let a = &delegated.access;
+        let direction = usize::from(a.write);
+        totals[direction] += 1;
+        let (counts, callees) = fields.entry((a.base, a.cell_width.unwrap_or(a.address_bits), a.offset, a.width))
+            .or_default();
+        counts[direction] += 1;
+        callees.insert(delegated.callee);
+    }
+    writeln!(out, "      delegated indexed accesses (via_call): callee sites, not local operations; through pointer cells R={} W={}",
+        totals[0], totals[1])?;
+    for ((cell, cell_width, offset, width), ([read, write], callees)) in fields {
+        let sign = if offset < 0 { '-' } else { '+' };
+        write!(out, "        pointer-cell {cell:#x}:bv{cell_width} field {sign}{:#x} access=bv{width}", offset.unsigned_abs())?;
+        write_labels(out, input, objects, cell, ObjectKind::Cell, Width::new(cell_width))?;
+        writeln!(out, " R={read} W={write} (witnesses {}; immediate callees {})", read + write, callees.len())?;
+    }
+    for note in notes() {
+        writeln!(out, "        {note}")?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]

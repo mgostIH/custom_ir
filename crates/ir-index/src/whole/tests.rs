@@ -1,0 +1,126 @@
+//! Degraded modes of whole-image indexing that need a faulty run-local cache.
+use super::*;
+use arch_common::Lifted;
+use arch_gba::{AAPCS, ARM};
+use ir_analysis::discover::discover;
+use ir_core::{provenance::SourceInst, text::parse};
+use std::sync::Arc;
+
+const GETTER: Address = Address { context: ARM, pc: 0x1000 };
+const CALLER: Address = Address { context: ARM, pc: 0x2000 };
+const RECOVERED: &str = "specialization planning: canonical cache read failed; planned from a rediscovered body";
+
+fn lift(address: Address) -> Result<Option<Lifted>, String> {
+    let body = match address {
+        // A selector-dependent field write makes the caller's constant worth planning.
+        GETTER => "fn @getter() -> () {
+            entry:
+                %selector: bv32 = read_reg[1, bv32]
+                %base: bv32 = read_reg[0, bv32]
+                %zero: bv1 = eq %selector, 0:bv32
+                br_if %zero, near, far
+            near:
+                %low: bv32 = add %base, 4:bv32
+                write_mem[bv32, le, align=4] %low, 1:bv32
+                ret
+            far:
+                %high: bv32 = add %base, 8:bv32
+                write_mem[bv32, le, align=4] %high, 2:bv32
+                ret
+        }",
+        CALLER => "fn @caller() -> () {
+            entry:
+                write_reg[1, bv32] 0:bv32
+                call 0:bv32, 4096:bv32, done
+            done:
+                ret
+        }",
+        _ => return Ok(None),
+    };
+    let function = parse(body)?;
+    let mut provenance = Provenance::new();
+    for (b, block) in function.blocks.iter().enumerate() {
+        let id = BlockId(b as u32);
+        let source = |i: usize| Arc::from([SourceInst { address: Address { pc: address.pc + (32 * b + i) as u64, ..address }, bytes: Box::new([0]) }]);
+        provenance.insert(Site::Term(id), source(block.insts.len()));
+        for i in 0..block.insts.len() {
+            provenance.insert(Site::Inst(id, i), source(i));
+        }
+    }
+    Ok(Some(Lifted { function, provenance, direct_call: None, len: 4 }))
+}
+
+fn root(entry: Address) -> Result<Discovery, String> {
+    discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, lift, None)
+}
+
+/// Build with a default cache whose next `faults` planner reads fail.
+fn build(faults: usize, load: impl FnMut(Address) -> Result<Discovery, String>) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    let mut cache = cache::Cache::new(CacheLimits::default());
+    cache.planner_faults = faults;
+    let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
+    build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions::default(), cache, load)
+}
+
+fn without(diagnostic: &str, mut functions: Vec<FunctionSummary>) -> Vec<FunctionSummary> {
+    for f in &mut functions {
+        f.diagnostics.retain(|d| !d.starts_with(diagnostic));
+    }
+    functions
+}
+
+fn caller(functions: &[FunctionSummary]) -> &FunctionSummary {
+    functions.iter().find(|f| f.entry == CALLER.into()).expect("caller summary")
+}
+
+#[test]
+fn planner_cache_read_failure_recovers_the_body_by_rediscovery() -> Result<(), String> {
+    let (clean, expected) = build(0, root)?;
+    assert_eq!(expected.canonical_cache.planner_memory_hits, 1, "the fixture must plan from a cached body");
+    assert!(expected.specialization_used > 0, "the fixture must select a specialization");
+    let mut loads = BTreeMap::<Address, usize>::new();
+    let (recovered, profile) = build(1, |entry| {
+        *loads.entry(entry).or_default() += 1;
+        root(entry)
+    })?;
+    assert_eq!(profile.canonical_cache.planner_read_errors, 1);
+    // Catalog, planning recovery and the region reload of the uncached body.
+    assert_eq!(loads[&CALLER], 3);
+    assert_eq!(loads[&GETTER], 1);
+    assert!(caller(&recovered).diagnostics.iter().any(|d| d == RECOVERED), "{recovered:?}");
+    assert_eq!(without(RECOVERED, recovered), clean);
+    assert_eq!(profile.failed_functions, 0);
+    assert_eq!((profile.specialization_built, profile.specialization_used, profile.specialization_fallback),
+        (expected.specialization_built, expected.specialization_used, expected.specialization_fallback));
+    Ok(())
+}
+
+#[test]
+fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Result<(), String> {
+    let (clean, _) = build(0, root)?;
+    let mut caller_loads = 0;
+    let (degraded, profile) = build(1, |entry| {
+        if entry == CALLER {
+            caller_loads += 1;
+            if caller_loads == 2 {
+                return Err("transient discovery failure".into());
+            }
+        }
+        root(entry)
+    })?;
+    assert_eq!(caller_loads, 3, "the region reload still rediscovers the body");
+    assert_eq!(profile.failed_functions, 0);
+    assert!(degraded.iter().all(|f| f.failure.is_none()), "{degraded:?}");
+    const GENERIC: &str = "specialization planning: canonical cache read failed and rediscovery failed";
+    let note = caller(&degraded).diagnostics.iter().find(|d| d.starts_with(GENERIC)).ok_or("missing diagnostic")?;
+    assert!(note.contains("transient discovery failure") && note.ends_with("call sites keep generic callee summaries"), "{note}");
+    // No exact demand reaches the callee: it is not specialized for this caller.
+    assert_eq!(profile.specialization_used, 0);
+    // The generic summaries are exactly those of a run that never specializes this site.
+    let generic = without(GENERIC, degraded);
+    assert_eq!(generic.len(), clean.len());
+    for (generic, clean) in generic.iter().zip(&clean) {
+        assert_eq!((generic.entry, &generic.effects, &generic.calls), (clean.entry, &clean.effects, &clean.calls));
+    }
+    Ok(())
+}

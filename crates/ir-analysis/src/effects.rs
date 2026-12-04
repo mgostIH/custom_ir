@@ -14,7 +14,7 @@ use ir_core::{
     memory::{MemoryContract, RegisterEffect},
     provenance::{Address, Provenance, Site},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RegionBase {
@@ -108,6 +108,26 @@ pub struct RegionEffects {
     pub effects: BTreeMap<Address, Effects>,
     pub globals: Globals,
     pub delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
+    /// Functions whose delegated evidence stopped at its dedicated budget. Their
+    /// `delegated` witnesses and exported parameter accesses are a deterministic subset.
+    pub delegation_truncated: BTreeSet<Address>,
+}
+
+/// Dedicated work for optional `via_call` evidence, independent of the primary
+/// effect budget: call-cell grounding and the delegated path walks of one region.
+/// Exhaustion truncates the evidence of the affected roots; it never fails a summary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DelegationLimits {
+    /// Work shared by grounding and every root walk in a region.
+    pub region_work: usize,
+    /// Work any single root walk may spend, so one branching root cannot starve its peers.
+    pub root_work: usize,
+}
+
+impl Default for DelegationLimits {
+    fn default() -> Self {
+        Self { region_work: MAX_WORK, root_work: MAX_WORK / 8 }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -158,6 +178,9 @@ pub struct Effects {
     // Site-bearing proofs, separate from the may-region lattice and its widening.
     // Values are the shortest known simple forwarding distances to the leaf.
     pub parameter_accesses: BTreeMap<ParameterAccess, u8>,
+    /// `parameter_accesses` omits witnesses: a delegated walk stopped at its
+    /// dedicated budget here or in an observed callee, or the export cap applied.
+    pub parameter_accesses_truncated: bool,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -187,7 +210,7 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            parameter_accesses, ..
+            parameter_accesses, parameter_accesses_truncated, ..
         } = self;
         let bounded = |regions: BTreeSet<_>, unknown| {
             if regions.len() > PROPAGATED_REGIONS {
@@ -203,6 +226,8 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            parameter_accesses_truncated: parameter_accesses_truncated
+                || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
             ..Self::default()
         }
@@ -1141,51 +1166,92 @@ pub fn summarize_region(
     imports: &BTreeMap<Address, Effects>,
     incomplete: &BTreeSet<Address>,
     sources: &BTreeMap<Address, Provenance>,
+    limits: DelegationLimits,
 ) -> Result<RegionEffects, String> {
-    let Run { mut effects, calls, components, component, mut budget } =
+    let Run { mut effects, calls, components, component } =
         summarize_impl(functions, analysis, abi, Some(imports), incomplete, Some(sources), MemoryContract::Normal)?;
     let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())
         || calls.iter().flatten().any(|call| matches!(call.callee, Callee::Imported(addr)
             if !imports[&addr].parameter_accesses.is_empty()));
+    let addresses: Vec<_> = functions.keys().copied().collect();
+    // Grounding and walks spend only this pool: delegated evidence is optional.
+    let mut pool = Budget(limits.region_work);
     let (globals, ground) = globals::aggregate_with_call_cells(
         analysis, functions, &effects,
-        (has_leaf && calls.iter().any(|c| !c.is_empty())).then_some(&mut budget),
-    )?;
+        (has_leaf && calls.iter().any(|c| !c.is_empty())).then_some(&mut pool),
+    );
+    let mut delegation_truncated = BTreeSet::new();
+    let ground = ground.unwrap_or_else(|| {
+        // Without grounding no delegated witness can name its pointer cell.
+        delegation_truncated.extend(addresses.iter().zip(&calls).filter(|(_, c)| !c.is_empty()).map(|(&a, _)| a));
+        CellGround::default()
+    });
     let mut delegated = BTreeMap::new();
     if has_leaf {
-        let addresses: Vec<_> = functions.keys().copied().collect();
         let eligible: Vec<_> = addresses.iter().map(|a| {
             let e = &effects[a];
             !incomplete.contains(a) && !e.unknown_call && !e.unresolved_indirect
         }).collect();
-        let mut path = Vec::new();
         let mut seen = vec![false; effects.len()];
         for members in components {
             for root in members {
                 let owner = addresses[root];
-                let mut relative = BTreeMap::new();
+                // The root's own sites (distance 0) never depend on the walk or its budget.
+                let local = &mut effects.get_mut(&owner).expect("resident effects").parameter_accesses;
+                let mut relative = if eligible[root] { std::mem::take(local) } else { BTreeMap::new() };
                 let mut concrete = BTreeSet::new();
-                let mut walk = Delegation {
-                    analysis, imports, calls: &calls, addresses: &addresses, effects: &effects,
-                    component: &component, eligible: &eligible, root, ground: &ground,
-                    width: abi.pointer_width, budget: &mut budget,
-                    relative: &mut relative, concrete: &mut concrete,
-                };
-                walk.visit(root, &mut seen, &mut path)?;
-                effects.get_mut(&owner).expect("resident effects").parameter_accesses = relative;
+                let mut truncated = false;
+                if !calls[root].is_empty() {
+                    let mut budget = Budget(limits.root_work.min(pool.0));
+                    let granted = budget.0;
+                    let mut walk = Delegation {
+                        analysis, imports, calls: &calls, addresses: &addresses, effects: &effects,
+                        component: &component, eligible: &eligible, root, ground: &ground,
+                        width: abi.pointer_width, budget: &mut budget,
+                        relative: &mut relative, concrete: &mut concrete,
+                        frame: BTreeMap::new(), expanded: HashMap::new(), tainted: false,
+                    };
+                    truncated = walk.walk(&mut seen).is_err() || walk.tainted;
+                    pool.0 -= granted - budget.0;
+                    if truncated {
+                        delegation_truncated.insert(owner);
+                    }
+                }
+                let summary = effects.get_mut(&owner).expect("resident effects");
+                summary.parameter_accesses = relative;
+                summary.parameter_accesses_truncated = truncated && eligible[root];
                 if !concrete.is_empty() {
                     delegated.insert(owner, concrete);
                 }
             }
         }
     }
-    Ok(RegionEffects { effects, globals, delegated })
+    Ok(RegionEffects { effects, globals, delegated, delegation_truncated })
 }
 
-struct Delegation<'a, 'sites, 'call> {
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Node {
+    Resident(usize),
+    Imported(Address),
+}
+
+/// Composed forwarding from a walked function's entry registers to the entry
+/// registers of the first callee: sorted `(register, first-callee register, offset)`.
+type Forwarding = Box<[(RegId, RegId, i64)]>;
+
+/// `None` is the identity, at the first callee itself.
+type Projection = Option<Forwarding>;
+
+/// Nonrepeating direct call paths of at most [`DELEGATED_HOPS`] hops from one root.
+/// Each distinct first callee is expanded once into its own entry frame; every root
+/// call site to it then grounds and forwards that frame. Below a first callee, a
+/// state (function, projection) is expanded again only from a shallower depth: when
+/// forwarding is the same along every route this keeps each shortest simple path, and
+/// otherwise the witnesses stay a deterministic subset of the nonrepeating paths.
+struct Delegation<'a, 'call> {
     analysis: &'a Analysis,
     imports: &'a BTreeMap<Address, Effects>,
-    calls: &'sites [Vec<Call<'call>>],
+    calls: &'a [Vec<Call<'call>>],
     addresses: &'a [Address],
     effects: &'a BTreeMap<Address, Effects>,
     component: &'a [usize],
@@ -1196,71 +1262,154 @@ struct Delegation<'a, 'sites, 'call> {
     budget: &'a mut Budget,
     relative: &'a mut BTreeMap<ParameterAccess, u8>,
     concrete: &'a mut BTreeSet<GroundedAccess>,
+    /// Accesses in the current first callee's entry frame, at their shortest distance from the root.
+    frame: BTreeMap<ParameterAccess, u8>,
+    /// Shallowest depth at which each state below the current first callee was expanded.
+    expanded: HashMap<(Node, Projection), usize>,
+    /// An observed callee export was itself truncated.
+    tainted: bool,
 }
 
-impl<'sites, 'call> Delegation<'_, 'sites, 'call> {
-    fn visit(&mut self, at: usize, seen: &mut [bool], path: &mut Vec<&'sites Call<'call>>) -> Result<(), String> {
-        seen[at] = true;
+impl Delegation<'_, '_> {
+    fn walk(&mut self, seen: &mut [bool]) -> Result<(), String> {
+        seen[self.root] = true;
+        let result = self.walk_calls(seen);
+        seen[self.root] = false;
+        result
+    }
+
+    fn walk_calls(&mut self, seen: &mut [bool]) -> Result<(), String> {
+        let calls = self.calls;
+        let mut frames = HashMap::<Node, BTreeMap<ParameterAccess, u8>>::new();
+        for first in &calls[self.root] {
+            self.budget.spend(1)?;
+            let Some(node) = self.node(first, seen) else { continue };
+            let frame = match frames.entry(node) {
+                hash_map::Entry::Occupied(frame) => frame.into_mut(),
+                hash_map::Entry::Vacant(slot) => {
+                    self.frame.clear();
+                    self.expanded.clear();
+                    self.enter(node, None, 1, seen)?;
+                    slot.insert(std::mem::take(&mut self.frame))
+                }
+            };
+            for (&access, &distance) in frame.iter() {
+                self.budget.spend(1)?;
+                self.forward(first, access, distance);
+            }
+        }
+        Ok(())
+    }
+
+    fn node(&self, call: &Call<'_>, seen: &[bool]) -> Option<Node> {
+        match call.callee {
+            Callee::Resident(callee) if self.eligible[callee] && !seen[callee] => Some(Node::Resident(callee)),
+            Callee::Imported(addr) => Some(Node::Imported(addr)),
+            Callee::Resident(_) | Callee::Stateful(_) => None,
+        }
+    }
+
+    /// Expand `node`, reached `depth` hops from the root, unless the same state
+    /// was already expanded at no greater depth below this first callee.
+    fn enter(&mut self, node: Node, projection: Projection, depth: usize, seen: &mut [bool]) -> Result<(), String> {
+        self.budget.spend(1)?;
+        match self.expanded.entry((node, projection.clone())) {
+            hash_map::Entry::Occupied(shallower) if *shallower.get() <= depth => return Ok(()),
+            hash_map::Entry::Occupied(mut deeper) => {
+                deeper.insert(depth);
+            }
+            hash_map::Entry::Vacant(state) => {
+                state.insert(depth);
+            }
+        }
+        let (effects, imports) = (self.effects, self.imports);
+        match node {
+            Node::Resident(callee) if self.component[callee] == self.component[self.root] => {
+                seen[callee] = true;
+                let result = self.expand(callee, &projection, depth, seen);
+                seen[callee] = false;
+                result
+            }
+            Node::Resident(callee) => {
+                let callee = &effects[&self.addresses[callee]];
+                self.tainted |= callee.parameter_accesses_truncated;
+                self.observe(callee, &projection, depth, false)
+            }
+            Node::Imported(addr) => {
+                self.tainted |= imports[&addr].parameter_accesses_truncated;
+                self.observe(&imports[&addr], &projection, depth, false)
+            }
+        }
+    }
+
+    fn expand(&mut self, at: usize, projection: &Projection, depth: usize, seen: &mut [bool]) -> Result<(), String> {
+        let (effects, calls) = (self.effects, self.calls);
         // A peer in this SCC might already have its own expanded export. Use
         // only its actual local sites here; the current walk owns the path.
-        self.observe(&self.effects[&self.addresses[at]], path, true)?;
-        if path.len() < DELEGATED_HOPS {
-            for call in &self.calls[at] {
-                self.budget.spend(1)?;
-                path.push(call);
-                match call.callee {
-                    Callee::Resident(callee) if self.eligible[callee] && !seen[callee] => {
-                        if self.component[at] == self.component[callee] {
-                            self.visit(callee, seen, path)?;
-                        } else {
-                            self.observe(&self.effects[&call.target], path, false)?;
-                        }
-                    }
-                    Callee::Imported(addr) => self.observe(&self.imports[&addr], path, false)?,
-                    Callee::Resident(_) | Callee::Stateful(_) => {}
-                }
-                path.pop();
-            }
+        self.observe(&effects[&self.addresses[at]], projection, depth, true)?;
+        if depth >= DELEGATED_HOPS {
+            return Ok(());
         }
-        seen[at] = false;
+        for call in &calls[at] {
+            self.budget.spend(1)?;
+            let Some(node) = self.node(call, seen) else { continue };
+            // No register reaches the first callee: nothing below can project.
+            let Some(next) = self.compose(projection, call)? else { continue };
+            self.enter(node, Some(next), depth + 1, seen)?;
+        }
         Ok(())
     }
 
-    fn observe(&mut self, effects: &Effects, path: &[&Call<'_>], local_only: bool) -> Result<(), String> {
+    /// Forwarding from `call`'s callee to the first callee, as [`Call::parameter`]
+    /// followed by `projection`; `None` if no register survives.
+    fn compose(&mut self, projection: &Projection, call: &Call<'_>) -> Result<Option<Forwarding>, String> {
+        self.budget.spend(1 + call.state.regs.len())?;
+        let mut next: Vec<_> = call.state.regs.iter().filter_map(|(&reg, loc)| {
+            let RegionBase::Register(from) = loc.base else { return None };
+            if loc.width != self.width || loc.arithmetic != AddressArithmetic::Native {
+                return None;
+            }
+            let Some(projection) = projection else { return Some((reg, from, loc.offset)) };
+            let &(_, to, delta) = projection.iter().find(|&&(r, ..)| r == from)?;
+            Some((reg, to, signed(self.width, loc.offset.wrapping_add(delta) as u64)))
+        }).collect();
+        next.sort_unstable();
+        Ok((!next.is_empty()).then(|| next.into_boxed_slice()))
+    }
+
+    fn observe(&mut self, effects: &Effects, projection: &Projection, depth: usize, local_only: bool) -> Result<(), String> {
         for (&access, &distance) in &effects.parameter_accesses {
             self.budget.spend(1)?;
-            let depth = usize::from(distance) + path.len();
-            if depth <= DELEGATED_HOPS && (!local_only || distance == 0) {
-                self.project(access, path, depth as u8)?;
+            let total = usize::from(distance) + depth;
+            if total > DELEGATED_HOPS || (local_only && distance != 0) {
+                continue;
             }
+            let mut access = access;
+            if let Some(projection) = projection {
+                let Some(&(_, reg, delta)) = projection.iter().find(|&&(r, ..)| r == access.reg) else { continue };
+                access.reg = reg;
+                access.offset = signed(self.width, access.offset.wrapping_add(delta) as u64);
+            }
+            let total = total as u8;
+            self.frame.entry(access).and_modify(|d| *d = (*d).min(total)).or_insert(total);
         }
         Ok(())
     }
 
-    fn project(
-        &mut self, mut access: ParameterAccess, path: &[&Call<'_>], distance: u8,
-    ) -> Result<(), String> {
-        if let Some((first, rest)) = path.split_first() {
-            for call in rest.iter().rev() {
-                self.budget.spend(1)?;
-                let Some(next) = call.parameter(access, self.width) else { return Ok(()) };
-                access = next;
-            }
-            let node = self.analysis.calls.get(&(self.addresses[self.root], first.block))
-                .and_then(|call| call.signature.inputs.get(&access.reg));
-            if let Some((cell, offset)) = node.and_then(|&node| self.ground.at(node, self.width)) {
-                self.concrete.insert(GroundedAccess {
-                    cell, offset: signed(self.width, offset.wrapping_add(access.offset) as u64),
-                    block: first.block, callee: first.target, leaf: access.leaf,
-                });
-            }
-            let Some(next) = first.parameter(access, self.width) else { return Ok(()) };
-            access = next;
+    /// Ground an access in `first`'s callee frame at the root's call site and
+    /// forward it into the root's own entry frame.
+    fn forward(&mut self, first: &Call<'_>, access: ParameterAccess, distance: u8) {
+        let node = self.analysis.calls.get(&(self.addresses[self.root], first.block))
+            .and_then(|call| call.signature.inputs.get(&access.reg));
+        if let Some((cell, offset)) = node.and_then(|&node| self.ground.at(node, self.width)) {
+            self.concrete.insert(GroundedAccess {
+                cell, offset: signed(self.width, offset.wrapping_add(access.offset) as u64),
+                block: first.block, callee: first.target, leaf: access.leaf,
+            });
         }
-        if self.eligible[self.root] {
-            self.relative.entry(access).and_modify(|d| *d = (*d).min(distance)).or_insert(distance);
+        if self.eligible[self.root] && let Some(next) = first.parameter(access, self.width) {
+            self.relative.entry(next).and_modify(|d| *d = (*d).min(distance)).or_insert(distance);
         }
-        Ok(())
     }
 }
 
@@ -1269,7 +1418,6 @@ struct Run<'a> {
     calls: Vec<Vec<Call<'a>>>,
     components: Vec<Vec<usize>>,
     component: Vec<usize>,
-    budget: Budget,
 }
 
 fn summarize_impl<'a>(
@@ -1406,7 +1554,7 @@ fn summarize_impl<'a>(
     for e in &mut effects {
         if !e.register_transfer_safe() { e.must_write_regs.clear(); }
     }
-    Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component, budget })
+    Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
 }
 
 #[cfg(test)]
@@ -1438,6 +1586,7 @@ mod tests {
         let imported = effects.for_import();
         assert_eq!(imported.parameter_accesses.len(), PROPAGATED_PARAMETER_ACCESSES);
         assert!(!imported.unknown_memory_read && !imported.unknown_memory_write);
+        assert!(imported.parameter_accesses_truncated, "the export cap omits witnesses");
         let worst_kept = imported.parameter_accesses.values().max().copied().expect("nonempty");
         for (access, distance) in &accesses {
             if *distance < worst_kept {
@@ -1450,5 +1599,120 @@ mod tests {
         let small: BTreeMap<_, _> = (0..4).map(|n| (access(n), 3)).collect();
         let kept = Effects { parameter_accesses: small.clone(), ..Effects::default() }.for_import();
         assert_eq!(kept.parameter_accesses, small);
+        assert!(!kept.parameter_accesses_truncated);
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+    use arch_gba::{AAPCS, ARM};
+    use ir_core::text::parse;
+
+    const CELL: u64 = 0x0300_5d8c;
+    const MEMBERS: u64 = 10;
+
+    fn member(i: u64) -> Address {
+        Address { context: ARM, pc: 0x1000 + 0x100 * i }
+    }
+
+    const CALLER: Address = Address { context: ARM, pc: 0x8000 };
+
+    /// A complete recursive SCC: every member reads its own field of the
+    /// forwarded pointer and calls every other member with that pointer. An
+    /// outer caller passes a loaded pointer cell. Simple paths of eight hops
+    /// number in the hundreds of thousands per root.
+    fn branching_scc() -> Result<BTreeMap<Address, Function>, String> {
+        let mut fs = BTreeMap::new();
+        for i in 0..MEMBERS {
+            let mut body = format!("fn @m{i}() -> () {{
+                entry:
+                    %p: bv32 = read_reg[0, bv32]
+                    %f: bv32 = add %p, {}:bv32
+                    %v: bv8 = read_mem[bv8, le, align=1] %f
+                    %x: bv32 = zext[bv32] %v
+                    write_reg[2, bv32] %x
+                    jump c0
+            ", 4 * i);
+            let others: Vec<_> = (0..MEMBERS).filter(|&j| j != i).collect();
+            for (n, j) in others.iter().enumerate() {
+                body.push_str(&format!("c{n}:
+                    write_reg[0, bv32] %p
+                    call 0:bv32, {}:bv32, c{}
+                ", member(*j).pc, n + 1));
+            }
+            body.push_str(&format!("c{}: ret\n}}", others.len()));
+            fs.insert(member(i), parse(&body)?);
+        }
+        fs.insert(CALLER, parse(&format!("fn @caller() -> () {{
+            entry:
+                %c: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+                write_reg[0, bv32] %c
+                call 0:bv32, {}:bv32, done
+            done: ret
+        }}", member(0).pc))?);
+        Ok(fs)
+    }
+
+    fn region(fs: &BTreeMap<Address, Function>, limits: DelegationLimits) -> Result<RegionEffects, String> {
+        let analysis = crate::analyze(fs, &AAPCS)?;
+        summarize_region(fs, &analysis, &AAPCS, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), limits)
+    }
+
+    fn fields(accesses: &BTreeMap<ParameterAccess, u8>) -> BTreeMap<i64, u8> {
+        accesses.iter().map(|(a, &d)| (a.offset, d)).collect()
+    }
+
+    #[test]
+    fn branching_recursive_scc_walk_is_memoized_within_the_default_budget() -> Result<(), String> {
+        let fs = branching_scc()?;
+        let region = region(&fs, DelegationLimits::default())?;
+        assert!(region.delegation_truncated.is_empty(), "{:?}", region.delegation_truncated);
+        // Every field is one forwarding hop from any member, or local.
+        for i in 0..MEMBERS {
+            let expected = (0..MEMBERS).map(|j| (4 * j as i64, u8::from(i != j))).collect::<BTreeMap<_, _>>();
+            assert_eq!(fields(&region.effects[&member(i)].parameter_accesses), expected, "member {i}");
+        }
+        let witnesses = &region.delegated[&CALLER];
+        assert_eq!(witnesses.len(), MEMBERS as usize);
+        for (w, j) in witnesses.iter().zip(0..) {
+            assert_eq!((w.cell.address, w.offset, w.callee, w.leaf.function), (CELL, 4 * j, member(0), member(j as u64)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_delegation_budgets_truncate_evidence_but_keep_primary_effects() -> Result<(), String> {
+        let fs = branching_scc()?;
+        let strip = |region: RegionEffects| -> BTreeMap<Address, Effects> {
+            region.effects.into_iter().map(|(a, mut e)| {
+                e.parameter_accesses.clear();
+                e.parameter_accesses_truncated = false;
+                (a, e)
+            }).collect()
+        };
+        let complete = region(&fs, DelegationLimits::default())?;
+        let witnesses = complete.delegated[&CALLER].clone();
+        let primary = strip(complete);
+        let all: BTreeSet<_> = fs.keys().copied().collect();
+        for (limits, grounded) in [
+            // Each root walk stops early; grounding still fits the region pool.
+            (DelegationLimits { root_work: 12, ..DelegationLimits::default() }, true),
+            // Grounding cannot fit: no witness can name a cell, and walks share what is left.
+            (DelegationLimits { region_work: 12, root_work: 12 }, false),
+        ] {
+            let truncated = region(&fs, limits)?;
+            assert_eq!(truncated.delegation_truncated, all, "{limits:?}");
+            for i in 0..MEMBERS {
+                // Local sites never depend on the walk.
+                let local = fields(&truncated.effects[&member(i)].parameter_accesses);
+                assert_eq!(local.get(&(4 * i as i64)), Some(&0), "{limits:?} member {i}");
+            }
+            let kept = truncated.delegated.get(&CALLER).cloned().unwrap_or_default();
+            assert!(kept.is_subset(&witnesses) && kept.len() < witnesses.len(), "{limits:?}");
+            assert!(grounded || kept.is_empty(), "{limits:?}");
+            assert_eq!(strip(truncated), primary, "{limits:?}");
+        }
+        Ok(())
     }
 }

@@ -712,24 +712,24 @@ pub fn aggregate(
     functions: &BTreeMap<Address, Function>,
     effects: &BTreeMap<Address, Effects>,
 ) -> Globals {
-    aggregate_with_call_cells(analysis, functions, effects, None)
-        .expect("local aggregation has no work-budget check").0
+    aggregate_with_call_cells(analysis, functions, effects, None).0
 }
 
+/// Also ground call-argument cells for delegated evidence when `call_budget` is
+/// given. That grounding is optional evidence: `None` once the budget is exhausted.
 pub(crate) fn aggregate_with_call_cells(
     analysis: &Analysis,
     functions: &BTreeMap<Address, Function>,
     effects: &BTreeMap<Address, Effects>,
     call_budget: Option<&mut Budget>,
-) -> Result<(Globals, CellGround), String> {
+) -> (Globals, Option<CellGround>) {
     let (memory, nonidentity, additional) = collect(analysis, functions, effects);
-    let ground = if call_budget.is_some() {
-        ground_cells(analysis, &memory, &nonidentity, &additional, call_budget)?
-    } else {
-        CellGround::default()
+    let ground = match call_budget {
+        Some(budget) => ground_cells(analysis, &memory, &nonidentity, &additional, Some(budget)).ok(),
+        None => Some(CellGround::default()),
     };
-    Ok((Globals {
+    (Globals {
         clusters: clusters(&memory),
         pointer_cells: pointer_cells(analysis, &memory, &nonidentity, &additional),
-    }, ground))
+    }, ground)
 }

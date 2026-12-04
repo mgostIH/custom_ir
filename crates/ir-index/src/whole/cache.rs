@@ -65,6 +65,9 @@ pub(super) struct Cache {
     spool_writable: bool,
     scratch: Vec<u8>,
     pub profile: CacheProfile,
+    /// Fail this many upcoming planner reads, as an unreadable spool would.
+    #[cfg(test)]
+    pub planner_faults: usize,
 }
 
 impl Cache {
@@ -73,7 +76,11 @@ impl Cache {
     }
 
     pub fn new(limits: CacheLimits) -> Self {
-        Self { limits, spool: None, spool_writable: true, scratch: Vec::new(), profile: CacheProfile::default() }
+        Self {
+            limits, spool: None, spool_writable: true, scratch: Vec::new(), profile: CacheProfile::default(),
+            #[cfg(test)]
+            planner_faults: 0,
+        }
     }
 
     pub fn store(&mut self, f: &Function, source: Option<&Provenance>) -> Option<Stored> {
@@ -123,6 +130,12 @@ impl Cache {
     }
 
     pub fn body(&mut self, stored: &Stored) -> Option<Function> {
+        #[cfg(test)]
+        if self.planner_faults != 0 {
+            self.planner_faults -= 1;
+            self.profile.planner_read_errors += 1;
+            return None;
+        }
         let body = match self.bytes(stored) {
             Some(mut bytes) => {
                 let body = body_text(&mut bytes).and_then(|text| text::parse(text).ok());
