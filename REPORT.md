@@ -28,6 +28,7 @@ blocks publication.
 | `0d949232d3` | M6 re-profile and docs | 888 / 24 |
 | `3c2d6c3086` `788ee18ef0` `d2e15a9544` `6ffe8bb41d` | Review round 1 fixes (M1–M4) | 891 / 24 |
 | `afa5ceecb5` `4436202f7f` `61cce28688` `4724006f3f` | Review round 2 fixes (M1–M4) | 893 / 24 |
+| `fae50ae06c` | Review round 3 fix (M4 reader byte budget) | 893 / 24 |
 
 | Emerald full sweep | `38c5a602fc` | `4724006f3f` |
 |---|---:|---:|
@@ -87,8 +88,10 @@ What each milestone decided:
 
 ### Review findings
 
-Round 1 reviewed each milestone commit and the docs; round 2 reviewed the
-fixes. Resolved:
+Round 1 reviewed each milestone commit and the docs; rounds 2 and 3 reviewed
+the fixes. Round 3 found the M1–M3 fixes correct and one reader asymmetry in
+M4 (rows could use the trailer's byte allowance on read), fixed in
+`fae50ae06c`. Resolved:
 
 | Area | Finding | Resolution |
 |---|---|---|
