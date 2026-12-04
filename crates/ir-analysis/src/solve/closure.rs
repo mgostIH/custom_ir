@@ -1,11 +1,16 @@
 //! Delta evaluation of the field Horn rules. Bases are quotiented by mutual
 //! subtyping, but projection targets and derived variance pairs are never quotiented.
+//!
+//! Storage is compact and indexed: node and component ids are `u32`, labels are
+//! interned, target sets are sorted vectors and the queues hold 16-byte facts.
+//! Every set iterates in ascending order, exactly like the ordered sets it replaces.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use ir_core::ast::Width;
 
 use super::{FieldLimits, FieldWork, Observation, Subtypes, relation_space};
+use crate::fx::{FxHashMap, FxHashSet};
 use crate::model::{AccessKind, Node};
 
 const STAGE: &str = "field closure";
@@ -15,13 +20,112 @@ const BOTH: u8 = FORWARD | BACKWARD;
 const ACCESSES: [AccessKind; 2] = [AccessKind::Load, AccessKind::Store];
 /// Offset, width and big-endian view: different byte orders never pair.
 type Label = (i64, Width, bool);
+type Id = u32;
+
+fn node(id: Id) -> Node {
+    Node(id as usize)
+}
+
+/// Sets up to this size stay sorted vectors; larger ones become trees so an
+/// insertion never shifts more than this many ids.
+const SMALL: usize = 256;
+
+/// A duplicate-free set of ids iterating in ascending order like a `BTreeSet`.
+enum Ids {
+    Small(Vec<Id>),
+    Large(BTreeSet<Id>),
+}
+
+impl Default for Ids {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+enum IdsIter<'a> {
+    Small(std::slice::Iter<'a, Id>),
+    Large(std::collections::btree_set::Iter<'a, Id>),
+}
+
+impl Iterator for IdsIter<'_> {
+    type Item = Id;
+
+    fn next(&mut self) -> Option<Id> {
+        match self {
+            Self::Small(ids) => ids.next().copied(),
+            Self::Large(ids) => ids.next().copied(),
+        }
+    }
+}
+
+impl Ids {
+    fn contains(&self, id: Id) -> bool {
+        match self {
+            Self::Small(ids) => ids.binary_search(&id).is_ok(),
+            Self::Large(ids) => ids.contains(&id),
+        }
+    }
+
+    fn insert(&mut self, id: Id) -> bool {
+        match self {
+            Self::Small(ids) => match ids.binary_search(&id) {
+                Ok(_) => false,
+                Err(_) if ids.len() >= SMALL => {
+                    let mut large: BTreeSet<Id> = ids.drain(..).collect();
+                    large.insert(id);
+                    *self = Self::Large(large);
+                    true
+                }
+                Err(at) => {
+                    ids.insert(at, id);
+                    true
+                }
+            },
+            Self::Large(ids) => ids.insert(id),
+        }
+    }
+
+    fn remove(&mut self, id: Id) {
+        match self {
+            Self::Small(ids) => {
+                if let Ok(at) = ids.binary_search(&id) {
+                    ids.remove(at);
+                }
+            }
+            Self::Large(ids) => {
+                ids.remove(&id);
+            }
+        }
+    }
+
+    fn iter(&self) -> IdsIter<'_> {
+        match self {
+            Self::Small(ids) => IdsIter::Small(ids.iter()),
+            Self::Large(ids) => IdsIter::Large(ids.iter()),
+        }
+    }
+
+    fn into_vec(self) -> Vec<Id> {
+        match self {
+            Self::Small(ids) => ids,
+            Self::Large(ids) => ids.into_iter().collect(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(ids) => ids.len(),
+            Self::Large(ids) => ids.len(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Fact {
-    base: usize,
-    label: Label,
+    base: Id,
+    target: Id,
+    label: Id,
     access: AccessKind,
-    target: Node,
 }
 
 impl Fact {
@@ -29,7 +133,7 @@ impl Fact {
         usize::from(self.access == AccessKind::Store)
     }
 
-    fn variance_as_super(self, other: Node) -> (Node, Node) {
+    fn variance_as_super(self, other: Id) -> (Id, Id) {
         match self.access {
             AccessKind::Load => (other, self.target),
             AccessKind::Store => (self.target, other),
@@ -39,20 +143,20 @@ impl Fact {
 
 #[derive(Default)]
 struct Bucket {
-    own: [BTreeSet<Node>; 2],
-    supers: [BTreeSet<Node>; 2],
+    own: [Ids; 2],
+    supers: [Ids; 2],
 }
 
 impl Bucket {
     fn own(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), String> {
         work.charge(1, STAGE)?;
         let slot = fact.slot();
-        if self.own[slot].contains(&fact.target) {
+        if self.own[slot].contains(fact.target) {
             return Ok(());
         }
         pending.reserve(1)?;
         self.own[slot].insert(fact.target);
-        for &target in &self.supers[slot] {
+        for target in self.supers[slot].iter() {
             // Own load <: super load; super store <: own store.
             let (a, b) = fact.variance_as_super(target);
             pending.variance((b, a), work)?;
@@ -68,13 +172,13 @@ impl Bucket {
     ) -> Result<(), String> {
         work.charge(1, STAGE)?;
         let slot = fact.slot();
-        if self.supers[slot].contains(&fact.target) {
+        if self.supers[slot].contains(fact.target) {
             return Ok(());
         }
         pending.reserve(2)?; // the fact and its propagation delta
         self.supers[slot].insert(fact.target);
         pending.fields.push_back(fact);
-        for &target in self.own[slot].iter().chain(&self.supers[1 - slot]) {
+        for target in self.own[slot].iter().chain(self.supers[1 - slot].iter()) {
             // Own load <: super load; super store <: own store. In the
             // other-access bucket, pair super store <: super load instead.
             pending.variance(fact.variance_as_super(target), work)?;
@@ -82,40 +186,48 @@ impl Bucket {
         Ok(())
     }
 
-    fn super_facts(&self, base: usize, label: Label) -> impl Iterator<Item = Fact> + '_ {
+    fn super_facts(&self, base: Id, label: Id) -> impl Iterator<Item = Fact> + '_ {
         self.supers.iter().zip(ACCESSES).flat_map(move |(targets, access)| {
-            targets.iter().map(move |&target| Fact { base, label, access, target })
+            targets.iter().map(move |target| Fact { base, target, label, access })
         })
     }
 }
 
 struct Component {
-    parent: usize,
-    size: usize,
-    rank: usize,
-    incoming: BTreeSet<usize>,
-    outgoing: BTreeSet<usize>,
-    buckets: BTreeMap<Label, Bucket>,
+    parent: Id,
+    size: Id,
+    rank: Id,
+    incoming: Ids,
+    outgoing: Ids,
+    /// Sorted by label value, so iteration matches label order.
+    buckets: Vec<(Label, Id, Bucket)>,
 }
 
 impl Component {
-    fn new(id: usize, size: usize) -> Self {
+    fn new(id: Id, size: Id) -> Self {
         Self {
             parent: id,
             size,
             rank: id,
-            incoming: BTreeSet::new(),
-            outgoing: BTreeSet::new(),
-            buckets: BTreeMap::new(),
+            incoming: Ids::default(),
+            outgoing: Ids::default(),
+            buckets: Vec::new(),
         }
     }
 
-    fn add_super(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), String> {
-        self.buckets.entry(fact.label).or_default().add_super(fact, pending, work)
+    fn bucket(&mut self, label: Label, id: Id) -> &mut Bucket {
+        let at = match self.buckets.binary_search_by(|(other, ..)| other.cmp(&label)) {
+            Ok(at) => at,
+            Err(at) => {
+                self.buckets.insert(at, (label, id, Bucket::default()));
+                at
+            }
+        };
+        &mut self.buckets[at].2
     }
 
-    fn supers(&self, base: usize) -> impl Iterator<Item = Fact> + '_ {
-        self.buckets.iter().flat_map(move |(&label, bucket)| bucket.super_facts(base, label))
+    fn supers(&self, base: Id) -> impl Iterator<Item = Fact> + '_ {
+        self.buckets.iter().flat_map(move |(_, label, bucket)| bucket.super_facts(base, *label))
     }
 }
 
@@ -124,8 +236,8 @@ struct Pending {
     /// variance, and outstanding deltas each have their own row.
     rows: usize,
     limit: usize,
-    seen: Subtypes,
-    edges: VecDeque<(Node, Node)>,
+    seen: FxHashSet<(Id, Id)>,
+    edges: VecDeque<(Id, Id)>,
     fields: VecDeque<Fact>,
 }
 
@@ -137,7 +249,7 @@ impl Pending {
         Ok(())
     }
 
-    fn variance(&mut self, edge: (Node, Node), work: &mut FieldWork) -> Result<(), String> {
+    fn variance(&mut self, edge: (Id, Id), work: &mut FieldWork) -> Result<(), String> {
         work.charge(1, STAGE)?;
         if edge.0 != edge.1 && !self.seen.contains(&edge) {
             self.reserve(2)?; // canonical variance and its edge/output delta
@@ -149,12 +261,14 @@ impl Pending {
 }
 
 pub(super) struct Closure {
-    component_of: Vec<usize>,
+    component_of: Vec<Id>,
     components: Vec<Component>,
+    labels: Vec<Label>,
+    label_ids: FxHashMap<Label, Id>,
     marks: Vec<u8>,
     // Reused for bounded topological searches; entries retain their old ranks
     // while the affected vertices receive new ones.
-    affected: Vec<(usize, usize)>,
+    affected: Vec<(Id, Id)>,
     pending: Pending,
     failed: bool,
 }
@@ -167,24 +281,27 @@ impl Closure {
         work: &mut FieldWork,
     ) -> Result<Self, String> {
         relation_space(sub.len(), limits.relation_rows)?;
+        let count = Id::try_from(count).map_err(|_| format!("{STAGE}: {count} nodes exceed 32-bit ids"))?;
         let (component_of, components) = if sub.is_empty() {
-            work.charge(count, STAGE)?;
+            work.charge(count as usize, STAGE)?;
             ((0..count).collect(), (0..count).map(|id| Component::new(id, 1)).collect())
         } else {
             // Both iterative SCC traversals, constructing their adjacency, and
             // building the quotient all have linear scans of nodes/seed edges.
-            work.charge(count.saturating_mul(4).saturating_add(sub.len().saturating_mul(4)), STAGE)?;
+            work.charge((count as usize).saturating_mul(4).saturating_add(sub.len().saturating_mul(4)), STAGE)?;
             initial_components(count, sub)
         };
         let mut closure = Self {
             component_of,
             marks: vec![0; components.len()],
             components,
+            labels: Vec::new(),
+            label_ids: FxHashMap::default(),
             affected: Vec::new(),
             pending: Pending {
                 rows: 0,
                 limit: limits.relation_rows,
-                seen: Subtypes::new(),
+                seen: FxHashSet::default(),
                 edges: VecDeque::new(),
                 fields: VecDeque::new(),
             },
@@ -200,6 +317,13 @@ impl Closure {
         Ok(closure)
     }
 
+    fn label(&mut self, label: Label) -> Id {
+        *self.label_ids.entry(label).or_insert_with(|| {
+            self.labels.push(label);
+            (self.labels.len() - 1) as Id
+        })
+    }
+
     /// An inherited affine observation seeds only SuperField; a direct one
     /// also seeds the own-field side of the same-access joins.
     pub(super) fn field(
@@ -210,9 +334,10 @@ impl Closure {
     ) -> Result<(), String> {
         self.check_live()?;
         let result = (|| {
-            let base = self.root(base, work)?;
-            let fact = Fact { base, label: (field.offset, field.width, field.big_endian), access: field.access, target };
-            let bucket = self.components[base].buckets.entry(fact.label).or_default();
+            let base = self.root(base.0 as Id, work)?;
+            let label = (field.offset, field.width, field.big_endian);
+            let fact = Fact { base, target: target.0 as Id, label: self.label(label), access: field.access };
+            let bucket = self.components[base as usize].bucket(label, fact.label);
             if direct {
                 bucket.own(fact, &mut self.pending, work)?;
             }
@@ -248,7 +373,7 @@ impl Closure {
                 let to = self.root(edge.1, work)?;
                 self.add_edge(from, to, work)?;
                 // Transfer the outstanding edge delta's row to the output.
-                delta.insert(edge);
+                delta.insert((node(edge.0), node(edge.1)));
             } else if let Some(fact) = self.pending.fields.pop_front() {
                 self.pending.rows -= 1;
                 self.propagate(fact, work)?;
@@ -259,35 +384,35 @@ impl Closure {
         }
     }
 
-    fn root(&mut self, node: Node, work: &mut FieldWork) -> Result<usize, String> {
+    fn root(&mut self, node: Id, work: &mut FieldWork) -> Result<Id, String> {
         work.charge(1, STAGE)?;
-        let mut base = self.component_of[node.0];
-        while self.components[base].parent != base {
+        let mut base = self.component_of[node as usize];
+        while self.components[base as usize].parent != base {
             work.charge(1, STAGE)?;
-            let parent = self.components[base].parent;
-            self.components[base].parent = self.components[parent].parent;
+            let parent = self.components[base as usize].parent;
+            self.components[base as usize].parent = self.components[parent as usize].parent;
             base = parent;
         }
-        self.component_of[node.0] = base;
+        self.component_of[node as usize] = base;
         Ok(base)
     }
 
-    fn link(&mut self, from: usize, to: usize) -> Result<bool, String> {
-        debug_assert!(self.components[from].rank < self.components[to].rank);
-        if self.components[from].outgoing.contains(&to) {
+    fn link(&mut self, from: Id, to: Id) -> Result<bool, String> {
+        debug_assert!(self.components[from as usize].rank < self.components[to as usize].rank);
+        if self.components[from as usize].outgoing.contains(to) {
             return Ok(false);
         }
         self.pending.reserve(1)?;
-        self.components[from].outgoing.insert(to);
-        self.components[to].incoming.insert(from);
+        self.components[from as usize].outgoing.insert(to);
+        self.components[to as usize].incoming.insert(from);
         Ok(true)
     }
 
-    fn add_edge(&mut self, from: usize, to: usize, work: &mut FieldWork) -> Result<(), String> {
+    fn add_edge(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<(), String> {
         if from == to {
             return Ok(());
         }
-        if self.components[from].rank > self.components[to].rank
+        if self.components[from as usize].rank > self.components[to as usize].rank
             && let Some(survivor) = self.reorder(from, to, work)?
         {
             return self.merge(survivor, work);
@@ -298,29 +423,30 @@ impl Closure {
         Ok(())
     }
 
-    fn backfill(&mut self, from: usize, to: usize, work: &mut FieldWork) -> Result<(), String> {
-        let [receiver, source] = self.components.get_disjoint_mut([from, to]).expect("quotient edge");
+    fn backfill(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<(), String> {
+        let [receiver, source] = self.components.get_disjoint_mut([from as usize, to as usize]).expect("quotient edge");
         for fact in source.supers(from) {
-            receiver.add_super(fact, &mut self.pending, work)?;
+            receiver.bucket(self.labels[fact.label as usize], fact.label).add_super(fact, &mut self.pending, work)?;
         }
         Ok(())
     }
 
     fn propagate(&mut self, fact: Fact, work: &mut FieldWork) -> Result<(), String> {
         work.charge(1, STAGE)?;
-        let (before, tail) = self.components.split_at_mut(fact.base);
+        let (before, tail) = self.components.split_at_mut(fact.base as usize);
         let (source, after) = tail.split_first_mut().expect("field component");
         if source.parent != fact.base {
             // Merging requeues newly acquired super facts at the survivor.
             return Ok(());
         }
-        for &base in &source.incoming {
+        let label = self.labels[fact.label as usize];
+        for base in source.incoming.iter() {
             let receiver = if base < fact.base {
-                &mut before[base]
+                &mut before[base as usize]
             } else {
-                &mut after[base - fact.base - 1]
+                &mut after[(base - fact.base - 1) as usize]
             };
-            receiver.add_super(Fact { base, ..fact }, &mut self.pending, work)?;
+            receiver.bucket(label, fact.label).add_super(Fact { base, ..fact }, &mut self.pending, work)?;
         }
         Ok(())
     }
@@ -328,10 +454,10 @@ impl Closure {
     // A backward edge from `from` to `to` can only affect the closed rank
     // interval [to, from]. F reaches forward from `to`, B backwards from
     // `from`; exactly F ∩ B becomes strongly connected after insertion.
-    fn reorder(&mut self, from: usize, to: usize, work: &mut FieldWork) -> Result<Option<usize>, String> {
+    fn reorder(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<Option<Id>, String> {
         self.affected.clear();
-        let high = self.components[from].rank;
-        let low = self.components[to].rank;
+        let high = self.components[from as usize].rank;
+        let low = self.components[to as usize].rank;
         self.visit(to, high, FORWARD, work)?;
         self.visit(from, low, BACKWARD, work)?;
         let visits = self.affected.len();
@@ -341,8 +467,8 @@ impl Closure {
         self.affected.sort_unstable();
         self.affected.dedup();
         let survivor = self.affected.iter().map(|&(_, id)| id)
-            .filter(|&id| self.marks[id] == BOTH)
-            .max_by_key(|&id| self.components[id].size);
+            .filter(|&id| self.marks[id as usize] == BOTH)
+            .max_by_key(|&id| self.components[id as usize].size);
 
         // Use the lowest affected ranks for B\F and the highest for F\B,
         // preserving order within each. Neither group crosses an unaffected
@@ -350,48 +476,48 @@ impl Closure {
         let mut left = 0;
         let mut right = self.affected.len();
         for &(_, id) in &self.affected {
-            if self.marks[id] == BACKWARD {
-                self.components[id].rank = self.affected[left].0;
+            if self.marks[id as usize] == BACKWARD {
+                self.components[id as usize].rank = self.affected[left].0;
                 left += 1;
             }
         }
         for &(_, id) in self.affected.iter().rev() {
-            if self.marks[id] == FORWARD {
+            if self.marks[id as usize] == FORWARD {
                 right -= 1;
-                self.components[id].rank = self.affected[right].0;
+                self.components[id as usize].rank = self.affected[right].0;
             }
         }
         if let Some(survivor) = survivor {
-            self.components[survivor].rank = self.affected[left].0;
+            self.components[survivor as usize].rank = self.affected[left].0;
             for &(_, id) in &self.affected {
-                if id != survivor && self.marks[id] == BOTH {
-                    self.components[id].parent = survivor;
-                    self.components[survivor].size += self.components[id].size;
+                if id != survivor && self.marks[id as usize] == BOTH {
+                    self.components[id as usize].parent = survivor;
+                    self.components[survivor as usize].size += self.components[id as usize].size;
                 }
             }
         }
         for &(_, id) in &self.affected {
-            self.marks[id] = 0;
+            self.marks[id as usize] = 0;
         }
         Ok(survivor)
     }
 
-    fn visit(&mut self, start: usize, bound: usize, direction: u8, work: &mut FieldWork) -> Result<(), String> {
+    fn visit(&mut self, start: Id, bound: Id, direction: u8, work: &mut FieldWork) -> Result<(), String> {
         work.charge(1, STAGE)?;
         let forward = direction == FORWARD;
         let mut cursor = self.affected.len();
-        self.marks[start] |= direction;
-        self.affected.push((self.components[start].rank, start));
+        self.marks[start as usize] |= direction;
+        self.affected.push((self.components[start as usize].rank, start));
         while let Some(&(_, id)) = self.affected.get(cursor) {
             cursor += 1;
-            let c = &self.components[id];
+            let c = &self.components[id as usize];
             let neighbors = if forward { &c.outgoing } else { &c.incoming };
             work.charge(1usize.saturating_add(neighbors.len()), STAGE)?;
-            for &next in neighbors {
-                let rank = self.components[next].rank;
+            for next in neighbors.iter() {
+                let rank = self.components[next as usize].rank;
                 let in_range = if forward { rank <= bound } else { rank >= bound };
-                if in_range && self.marks[next] & direction == 0 {
-                    self.marks[next] |= direction;
+                if in_range && self.marks[next as usize] & direction == 0 {
+                    self.marks[next as usize] |= direction;
                     self.affected.push((rank, next));
                 }
             }
@@ -399,17 +525,17 @@ impl Closure {
         Ok(())
     }
 
-    fn merge(&mut self, survivor: usize, work: &mut FieldWork) -> Result<(), String> {
+    fn merge(&mut self, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
         for i in 0..self.affected.len() {
             let (_, dead) = self.affected[i];
-            if dead == survivor || self.components[dead].parent != survivor {
+            if dead == survivor || self.components[dead as usize].parent != survivor {
                 continue;
             }
             self.redirect(dead, survivor, work)?;
         }
         for i in 0..self.affected.len() {
             let (_, dead) = self.affected[i];
-            if dead == survivor || self.components[dead].parent != survivor {
+            if dead == survivor || self.components[dead as usize].parent != survivor {
                 continue;
             }
             self.merge_fields(dead, survivor, work)?;
@@ -417,55 +543,54 @@ impl Closure {
         Ok(())
     }
 
-    fn redirect(&mut self, dead: usize, survivor: usize, work: &mut FieldWork) -> Result<(), String> {
-        for to in std::mem::take(&mut self.components[dead].outgoing) {
+    fn redirect(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
+        for to in std::mem::take(&mut self.components[dead as usize].outgoing).into_vec() {
             work.charge(1, STAGE)?;
-            self.components[to].incoming.remove(&dead);
+            self.components[to as usize].incoming.remove(dead);
             self.pending.rows -= 1;
-            if to != survivor && self.components[to].parent == to {
+            if to != survivor && self.components[to as usize].parent == to {
                 // The old edge already copied these super facts to `dead`,
                 // except for pending deltas which will now find `survivor`.
                 self.link(survivor, to)?;
             }
         }
-        for from in std::mem::take(&mut self.components[dead].incoming) {
+        for from in std::mem::take(&mut self.components[dead as usize].incoming).into_vec() {
             work.charge(1, STAGE)?;
-            self.components[from].outgoing.remove(&dead);
+            self.components[from as usize].outgoing.remove(dead);
             self.pending.rows -= 1;
-            if from != survivor && self.components[from].parent == from && self.link(from, survivor)? {
+            if from != survivor && self.components[from as usize].parent == from && self.link(from, survivor)? {
                 self.backfill(from, survivor, work)?;
             }
         }
         Ok(())
     }
 
-    fn merge_fields(&mut self, dead: usize, survivor: usize, work: &mut FieldWork) -> Result<(), String> {
-        use std::collections::btree_map::Entry;
-
-        for (label, bucket) in std::mem::take(&mut self.components[dead].buckets) {
+    fn merge_fields(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
+        for (label, id, bucket) in std::mem::take(&mut self.components[dead as usize].buckets) {
             work.charge(1, STAGE)?;
-            match self.components[survivor].buckets.entry(label) {
-                Entry::Vacant(slot) => {
+            let into = &mut self.components[survivor as usize];
+            match into.buckets.binary_search_by(|(other, ..)| other.cmp(&label)) {
+                Err(at) => {
                     // A whole bucket can move without repeating its joins;
                     // every super row is a new delta for the survivor's predecessors.
-                    let count = bucket.supers.iter().map(BTreeSet::len).sum();
+                    let count = bucket.supers.iter().map(Ids::len).sum();
                     work.charge(count, STAGE)?;
                     self.pending.reserve(count)?;
-                    self.pending.fields.extend(bucket.super_facts(survivor, label));
-                    slot.insert(bucket);
+                    self.pending.fields.extend(bucket.super_facts(survivor, id));
+                    into.buckets.insert(at, (label, id, bucket));
                 }
-                Entry::Occupied(mut slot) => {
-                    let into = slot.get_mut();
+                Ok(at) => {
+                    let into = &mut into.buckets[at].2;
                     for (targets, access) in bucket.own.into_iter().zip(ACCESSES) {
-                        for target in targets {
+                        for target in targets.into_vec() {
                             self.pending.rows -= 1;
-                            into.own(Fact { base: survivor, label, access, target }, &mut self.pending, work)?;
+                            into.own(Fact { base: survivor, target, label: id, access }, &mut self.pending, work)?;
                         }
                     }
                     for (targets, access) in bucket.supers.into_iter().zip(ACCESSES) {
-                        for target in targets {
+                        for target in targets.into_vec() {
                             self.pending.rows -= 1;
-                            into.add_super(Fact { base: survivor, label, access, target }, &mut self.pending, work)?;
+                            into.add_super(Fact { base: survivor, target, label: id, access }, &mut self.pending, work)?;
                         }
                     }
                 }
@@ -480,12 +605,12 @@ impl Closure {
 
         self.component_of.iter().enumerate().flat_map(|(base, &id)| {
             let mut root = id;
-            while self.components[root].parent != root {
-                root = self.components[root].parent;
+            while self.components[root as usize].parent != root {
+                root = self.components[root as usize].parent;
             }
-            self.components[root].supers(root).map(move |fact| {
-                let (offset, width, big_endian) = fact.label;
-                (Node(base), Field { offset, width, access: fact.access, big_endian }, fact.target)
+            self.components[root as usize].supers(root).map(move |fact| {
+                let (offset, width, big_endian) = self.labels[fact.label as usize];
+                (Node(base), Field { offset, width, access: fact.access, big_endian }, node(fact.target))
             })
         }).collect()
     }
@@ -493,7 +618,8 @@ impl Closure {
 
 // Iterative Kosaraju. The reverse-finish pass produces components in
 // topological order (from subtype towards supertype).
-fn initial_components(count: usize, sub: &Subtypes) -> (Vec<usize>, Vec<Component>) {
+fn initial_components(count: Id, sub: &Subtypes) -> (Vec<Id>, Vec<Component>) {
+    let count = count as usize;
     let mut outgoing = vec![Vec::new(); count];
     let mut incoming = vec![Vec::new(); count];
     for &(from, to) in sub {
@@ -524,21 +650,21 @@ fn initial_components(count: usize, sub: &Subtypes) -> (Vec<usize>, Vec<Componen
         }
     }
     drop(outgoing);
-    let mut component_of = vec![usize::MAX; count];
+    let mut component_of = vec![Id::MAX; count];
     let mut sizes = Vec::new();
     let mut stack = Vec::new();
     for start in finished.into_iter().rev() {
-        if component_of[start] != usize::MAX {
+        if component_of[start] != Id::MAX {
             continue;
         }
-        let component = sizes.len();
+        let component = sizes.len() as Id;
         let mut size = 0;
         component_of[start] = component;
         stack.push(start);
         while let Some(id) = stack.pop() {
             size += 1;
             for &next in &incoming[id] {
-                if component_of[next] == usize::MAX {
+                if component_of[next] == Id::MAX {
                     component_of[next] = component;
                     stack.push(next);
                 }
@@ -547,6 +673,6 @@ fn initial_components(count: usize, sub: &Subtypes) -> (Vec<usize>, Vec<Componen
         sizes.push(size);
     }
     drop(incoming);
-    let components = sizes.into_iter().enumerate().map(|(id, size)| Component::new(id, size)).collect();
+    let components = sizes.into_iter().enumerate().map(|(id, size)| Component::new(id as Id, size)).collect();
     (component_of, components)
 }

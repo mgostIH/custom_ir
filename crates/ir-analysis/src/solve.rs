@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
+use crate::fx::FxHashMap;
 use crate::model::{Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
 
 use crate::timing::{KernelPhases, Timer};
@@ -301,7 +302,7 @@ impl Projected {
     }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ProjectionKind {
     Direct,
     Inherited,
@@ -345,7 +346,7 @@ impl Step<'_> {
     }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Demand {
     at: Node,
     offset: i64,
@@ -592,16 +593,26 @@ impl<'a> AddressGraph<'a> {
         // widening only removes transitions. It does NOT cover a visit that can
         // bypass one of its original blockers. Keep the result until the deepest
         // such ancestor leaves the stack (all shallower ancestors stay with it).
-        let mut memo = BTreeMap::new();
+        let mut memo = FxHashMap::default();
+        // The traversal reads only the base and offset. Observations sharing both
+        // (adjacent in field order) share one traversal and emit their own rows.
+        let mut group: Vec<(Field, Node, Option<&Witnesses>)> = Vec::new();
+        let mut observations = observations.peekable();
         let ProjectionScratch { pending, on_path } = scratch;
-        for observation @ &(at, field, target) in observations {
+        while let Some(&(at, field, target)) = observations.next() {
+            group.clear();
+            group.push((field, target, g.field_origins.get(&(at, field, target))));
+            while let Some(&(_, next, target)) =
+                observations.next_if(|&&(base, next, _)| base == at && next.offset == field.offset)
+            {
+                group.push((next, target, g.field_origins.get(&(at, next, target))));
+            }
             if self.component[at.0] == OUTSIDE {
                 continue;
             }
             if on_path.is_empty() {
                 on_path.resize(self.component.len(), None);
             }
-            let origins = g.field_origins.get(observation);
             memo.clear();
             debug_assert!(pending.is_empty());
             let seed = Demand {
@@ -638,16 +649,18 @@ impl<'a> AddressGraph<'a> {
                             ProjectionKind::Inherited => &mut out.inherited,
                             ProjectionKind::Aligned | ProjectionKind::Logical => &mut out.sketches,
                         };
-                        let witness = match dest.entry((step.to, Field { offset, ..field }, target)) {
-                            Entry::Occupied(slot) => slot.into_mut(),
-                            Entry::Vacant(slot) => {
-                                rows += 1;
-                                projection_space(rows, limit)?;
-                                slot.insert(Witnesses::default())
+                        for &(field, target, origins) in &group {
+                            let witness = match dest.entry((step.to, Field { offset, ..field }, target)) {
+                                Entry::Occupied(slot) => slot.into_mut(),
+                                Entry::Vacant(slot) => {
+                                    rows += 1;
+                                    projection_space(rows, limit)?;
+                                    slot.insert(Witnesses::default())
+                                }
+                            };
+                            if let Some(origins) = origins {
+                                witness.merge(origins);
                             }
-                        };
-                        if let Some(origins) = origins {
-                            witness.merge(origins);
                         }
                     }
                     if there == OUTSIDE {

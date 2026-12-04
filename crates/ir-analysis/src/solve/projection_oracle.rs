@@ -431,3 +431,72 @@ fn seeded_cyclic_graphs_match_the_path_reference() -> Result<(), String> {
         "traversed cycle classes {classes:?}");
     Ok(())
 }
+
+fn random_affine(g: &mut Graph, base: Node, result: Node, choose: &mut dyn FnMut(usize) -> usize) {
+    let kind = [AffineKind::Exact, AffineKind::Exact, AffineKind::AbiWord, AffineKind::Alignment][choose(4)];
+    let delta = if kind == AffineKind::Alignment { 0 } else { [-8, -4, 4, 8, 12][choose(5)] };
+    g.affine(Affine { base, result, delta, width: Width::B32, kind });
+}
+
+/// Larger graphs: a chain of cyclic clusters, so walks cross several SCCs of
+/// different classes, with mixed widths, accesses and targets sharing offsets.
+#[test]
+fn chained_cyclic_clusters_match_the_path_reference() -> Result<(), String> {
+    const CLUSTERS: usize = 4;
+    const SIZE: usize = 5;
+    let mut classes = BTreeMap::<Class, usize>::new();
+    let mut shared = 0;
+    for seed in 0..400u64 {
+        let mut state = seed.wrapping_mul(0xd1b5_4a32_d192_ed03) | 1;
+        let mut choose = |len: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % len
+        };
+        let targets = [Node(CLUSTERS * SIZE), Node(CLUSTERS * SIZE + 1)];
+        let mut g = Graph { count: CLUSTERS * SIZE + 2, ..Graph::default() };
+        for cluster in 0..CLUSTERS {
+            let node = |i: usize| Node(cluster * SIZE + i);
+            for _ in 0..2 + choose(3) {
+                g.flow(node(choose(SIZE)), node(choose(SIZE)));
+            }
+            for _ in 0..1 + choose(3) {
+                let (base, result) = (node(choose(SIZE)), node(choose(SIZE)));
+                random_affine(&mut g, base, result, &mut choose);
+            }
+            // Walks run from results to bases: link this cluster's bases to the next one's results.
+            if cluster + 1 < CLUSTERS {
+                let (base, result) = (Node((cluster + 1) * SIZE + choose(SIZE)), node(choose(SIZE)));
+                if choose(2) == 0 {
+                    g.flow(base, result);
+                } else {
+                    random_affine(&mut g, base, result, &mut choose);
+                }
+            }
+        }
+        for index in 0..3 + choose(4) {
+            let at = Node(choose(SIZE));
+            let field = Field {
+                offset: [0, 4, 8][choose(3)],
+                width: [Width::B8, Width::B16, Width::B32][choose(3)],
+                access: [AccessKind::Load, AccessKind::Store][choose(2)],
+                big_endian: false,
+            };
+            let target = targets[choose(2)];
+            g.field(at, field, target);
+            if choose(3) != 0 {
+                g.field_origins.entry((at, field, target)).or_default().insert(origin(index));
+            }
+        }
+        let fields: Vec<_> = g.fields.iter().collect();
+        shared += fields.windows(2).filter(|w| w[0].0 == w[1].0 && w[0].1.offset == w[1].1.offset).count();
+        for class in Reference::new(&g).traversed_classes() {
+            *classes.entry(class).or_default() += 1;
+        }
+        agree(&g, &format!("clustered seed {seed}"))?;
+    }
+    assert!([Class::NoShift, Class::OneSource, Class::General].iter().all(|c| classes.get(c).is_some_and(|&n| n >= 20)),
+        "traversed cycle classes {classes:?}");
+    // Observations sharing a base and offset share one production traversal.
+    assert!(shared >= 50, "only {shared} adjacent observations share a base and offset");
+    Ok(())
+}

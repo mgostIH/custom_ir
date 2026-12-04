@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 pub mod discover;
 pub mod effects;
+mod fx;
 pub mod extract;
 pub mod frame;
 pub mod globals;

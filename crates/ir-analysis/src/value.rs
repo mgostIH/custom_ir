@@ -16,18 +16,15 @@ use arch_common::Abi;
 use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, verify::verify};
 use ir_passes::ReadOnlyImage;
 use relations::{Comparison, Phi, Relations, Work as RelationWork};
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-    ops::Range,
-};
+use crate::fx::FxHashMap;
+use std::{cmp::Reverse, collections::BinaryHeap, ops::Range};
 
 const MIN_WORK: usize = 2_000_000;
 const MAX_WORK: usize = 32_000_000;
 const WIDEN_AFTER: u8 = 2;
 const NARROW_PASSES: usize = 2;
-type Env = HashMap<ValueId, AbsVal>;
-type RegisterEnv = HashMap<RegId, RegisterValue>;
+type Env = FxHashMap<ValueId, AbsVal>;
+type RegisterEnv = FxHashMap<RegId, RegisterValue>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct RegisterValue {
@@ -108,7 +105,7 @@ impl Site {
 
 #[derive(Debug)]
 pub struct ValueAnalysis {
-    definitions: HashMap<ValueId, (Width, Site)>,
+    definitions: FxHashMap<ValueId, (Width, Site)>,
     dominance: Vec<Range<usize>>,
     order: Vec<usize>,
     exits: Vec<Option<State>>,
@@ -583,7 +580,7 @@ impl ValueAnalysis {
         } else {
             budget.spend(env.capacity() + params.len())?;
             budget.spend(registers.len())?;
-            let mut first = Env::new();
+            let mut first = Env::default();
             for (&id, &value) in env {
                 if self.live_in(id, to) {
                     first.insert(id, value);
@@ -925,7 +922,7 @@ pub(crate) fn analyze_guarded_registers<'a>(
     let stack_reads = stack_read_facts(f, abi)?;
     let assumptions = Assumptions { stack_reads: Some(&stack_reads), ..assumptions };
     let base = analyze_verified_with(f, assumptions)?;
-    let mut stack_loads = Env::new();
+    let mut stack_loads = Env::default();
     for web in webs {
         let Site::Inst(block, idx) = web.writes[0] else { continue };
         let write = &f.blocks[block.0 as usize].insts[idx];
@@ -974,7 +971,7 @@ fn analyze_verified_with_abi_stack(f: &Function, abi: &Abi<'_>) -> Result<ValueA
 
 fn stack_read_facts(f: &Function, abi: &Abi<'_>) -> Result<Env, String> {
     let (mask, reads) = crate::frame::stack_read_residues(f, abi)?;
-    if mask == 0 { return Ok(Env::new()); }
+    if mask == 0 { return Ok(Env::default()); }
     let top = AbsVal::top(abi.pointer_width);
     Ok(reads
         .map(|(id, low)| {
@@ -1009,7 +1006,7 @@ fn analyze_with_budget(
         rank,
         dominance,
     } = cfg(f, &mut budget)?;
-    let mut definitions = HashMap::new();
+    let mut definitions = FxHashMap::default();
     budget.spend(f.params.len())?;
     for param in &f.params {
         definitions.insert(param.id, (param.width, Site::Function));
