@@ -487,6 +487,7 @@ fn finalize(
             }
             same
         });
+        record::fit_record(&mut item.wire);
         item.wire.diagnostics.sort();
         item.wire.diagnostics.dedup();
         item.times.aggregation += start.elapsed();
@@ -625,15 +626,14 @@ fn build_cached(
     let demands = specialization::plan(&mut hints, &indices, &components, &component, abi,
         |i, hints, masks, lanes| {
             let item = &mut catalog[i];
-            let Some(stored) = &item.canonical else { return; };
+            let Some(stored) = item.canonical.as_ref() else { return; };
             let start = Instant::now();
             let body = match cache.body(stored) {
                 Some(f) => Some(f),
                 None => {
                     // Rediscover instead of planning without the body, so call-site demand
-                    // does not depend on a transient cache failure. The region reload
-                    // rediscovers it again rather than appending to a spool being read.
-                    item.canonical = None;
+                    // does not depend on a transient cache failure. The cached record stays:
+                    // the region pass retries it and rediscovers only if that read fails too.
                     cache.profile.reloads += 1;
                     let reloaded = reload_uncached(addresses[i], item, &mut load);
                     item.wire.diagnostics.push(match &reloaded {

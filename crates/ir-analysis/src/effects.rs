@@ -108,9 +108,19 @@ pub struct RegionEffects {
     pub effects: BTreeMap<Address, Effects>,
     pub globals: Globals,
     pub delegated: BTreeMap<Address, BTreeSet<GroundedAccess>>,
-    /// Functions whose delegated evidence stopped at its dedicated budget. Their
-    /// `delegated` witnesses and exported parameter accesses are a deterministic subset.
-    pub delegation_truncated: BTreeSet<Address>,
+    /// Functions whose delegated evidence is a deterministic subset, and why.
+    /// Their `delegated` witnesses and exported parameter accesses are affected.
+    pub delegation_truncated: BTreeMap<Address, Truncation>,
+}
+
+/// Why a function's delegated `via_call` evidence is incomplete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Truncation {
+    /// Cell grounding or this function's path walk exhausted the dedicated budget.
+    Budget,
+    /// An observed callee export was already incomplete: its own walk budget or
+    /// the per-summary export cap ([`Effects::export_omits`]).
+    Inherited,
 }
 
 /// Dedicated work for optional `via_call` evidence, independent of the primary
@@ -231,6 +241,12 @@ impl Effects {
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
             ..Self::default()
         }
+    }
+
+    /// Parameter-access witnesses [`Self::for_import`] omits under the
+    /// per-summary export cap; callers then see a truncated export.
+    pub fn export_omits(&self) -> usize {
+        self.parameter_accesses.len().saturating_sub(PROPAGATED_PARAMETER_ACCESSES)
     }
 }
 
@@ -916,7 +932,8 @@ fn local<'a>(
                 let source = sources.get(&key).and_then(|p| p.get(&site)).and_then(|bundle| {
                     if let [inst] = bundle.as_ref() { Some(inst.address) } else { None }
                 });
-                budget.spend(1)?;
+                // Bounded by the instructions already charged above: optional
+                // evidence spends nothing more from the primary budget.
                 effects.parameter_accesses.insert(ParameterAccess {
                     reg,
                     offset: loc.offset,
@@ -1170,9 +1187,10 @@ pub fn summarize_region(
 ) -> Result<RegionEffects, String> {
     let Run { mut effects, calls, components, component } =
         summarize_impl(functions, analysis, abi, Some(imports), incomplete, Some(sources), MemoryContract::Normal)?;
+    // A truncated import counts even when empty: callers must inherit its marker.
     let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())
         || calls.iter().flatten().any(|call| matches!(call.callee, Callee::Imported(addr)
-            if !imports[&addr].parameter_accesses.is_empty()));
+            if !imports[&addr].parameter_accesses.is_empty() || imports[&addr].parameter_accesses_truncated));
     let addresses: Vec<_> = functions.keys().copied().collect();
     // Grounding and walks spend only this pool: delegated evidence is optional.
     let mut pool = Budget(limits.region_work);
@@ -1180,10 +1198,11 @@ pub fn summarize_region(
         analysis, functions, &effects,
         (has_leaf && calls.iter().any(|c| !c.is_empty())).then_some(&mut pool),
     );
-    let mut delegation_truncated = BTreeSet::new();
+    let mut delegation_truncated = BTreeMap::new();
     let ground = ground.unwrap_or_else(|| {
         // Without grounding no delegated witness can name its pointer cell.
-        delegation_truncated.extend(addresses.iter().zip(&calls).filter(|(_, c)| !c.is_empty()).map(|(&a, _)| a));
+        delegation_truncated.extend(addresses.iter().zip(&calls)
+            .filter(|(_, c)| !c.is_empty()).map(|(&a, _)| (a, Truncation::Budget)));
         CellGround::default()
     });
     let mut delegated = BTreeMap::new();
@@ -1200,7 +1219,7 @@ pub fn summarize_region(
                 let local = &mut effects.get_mut(&owner).expect("resident effects").parameter_accesses;
                 let mut relative = if eligible[root] { std::mem::take(local) } else { BTreeMap::new() };
                 let mut concrete = BTreeSet::new();
-                let mut truncated = false;
+                let mut truncated = None;
                 if !calls[root].is_empty() {
                     let mut budget = Budget(limits.root_work.min(pool.0));
                     let granted = budget.0;
@@ -1211,15 +1230,20 @@ pub fn summarize_region(
                         relative: &mut relative, concrete: &mut concrete,
                         frame: BTreeMap::new(), expanded: HashMap::new(), tainted: false,
                     };
-                    truncated = walk.walk(&mut seen).is_err() || walk.tainted;
+                    truncated = if walk.walk(&mut seen).is_err() {
+                        Some(Truncation::Budget)
+                    } else {
+                        walk.tainted.then_some(Truncation::Inherited)
+                    };
                     pool.0 -= granted - budget.0;
-                    if truncated {
-                        delegation_truncated.insert(owner);
+                    if let Some(cause) = truncated {
+                        // Grounding failure (Budget) dominates an inherited cut.
+                        delegation_truncated.entry(owner).or_insert(cause);
                     }
                 }
                 let summary = effects.get_mut(&owner).expect("resident effects");
                 summary.parameter_accesses = relative;
-                summary.parameter_accesses_truncated = truncated && eligible[root];
+                summary.parameter_accesses_truncated = truncated.is_some() && eligible[root];
                 if !concrete.is_empty() {
                     delegated.insert(owner, concrete);
                 }
@@ -1702,7 +1726,10 @@ mod delegation_tests {
             (DelegationLimits { region_work: 12, root_work: 12 }, false),
         ] {
             let truncated = region(&fs, limits)?;
-            assert_eq!(truncated.delegation_truncated, all, "{limits:?}");
+            assert_eq!(truncated.delegation_truncated.keys().copied().collect::<BTreeSet<_>>(), all, "{limits:?}");
+            for i in 0..MEMBERS {
+                assert_eq!(truncated.delegation_truncated[&member(i)], Truncation::Budget, "{limits:?} member {i}");
+            }
             for i in 0..MEMBERS {
                 // Local sites never depend on the walk.
                 let local = fields(&truncated.effects[&member(i)].parameter_accesses);
@@ -1713,6 +1740,47 @@ mod delegation_tests {
             assert!(grounded || kept.is_empty(), "{limits:?}");
             assert_eq!(strip(truncated), primary, "{limits:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn truncation_reaches_callers_through_an_empty_export() -> Result<(), String> {
+        // leaf reads [r0 + 4]; wrapper only forwards r0; the caller passes a pointer cell.
+        let (leaf, wrapper) = (member(0), member(1));
+        let inner = BTreeMap::from([
+            (leaf, parse("fn @leaf() -> () {
+                entry:
+                    %p: bv32 = read_reg[0, bv32]
+                    %f: bv32 = add %p, 4:bv32
+                    %v: bv32 = read_mem[bv32, le, align=4] %f
+                    write_reg[2, bv32] %v
+                    ret
+            }")?),
+            (wrapper, parse(&format!("fn @wrapper() -> () {{
+                entry:
+                    call 0:bv32, {}:bv32, done
+                done: ret
+            }}", leaf.pc))?),
+        ]);
+        // The wrapper's walk is cut before it reaches the leaf: it exports nothing, marked.
+        let cut = region(&inner, DelegationLimits { root_work: 0, ..DelegationLimits::default() })?;
+        assert_eq!(cut.delegation_truncated.get(&wrapper), Some(&Truncation::Budget));
+        let export = cut.effects.into_iter().find(|(a, _)| *a == wrapper).ok_or("wrapper effects")?.1.for_import();
+        assert!(export.parameter_accesses.is_empty() && export.parameter_accesses_truncated);
+
+        let outer = BTreeMap::from([(CALLER, parse(&format!("fn @caller() -> () {{
+            entry:
+                %c: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+                write_reg[0, bv32] %c
+                call 0:bv32, {}:bv32, done
+            done: ret
+        }}", wrapper.pc))?)]);
+        let analysis = crate::analyze(&outer, &AAPCS)?;
+        let imports = BTreeMap::from([(wrapper, export)]);
+        let region = summarize_region(&outer, &analysis, &AAPCS, &imports, &BTreeSet::new(), &BTreeMap::new(),
+            DelegationLimits::default())?;
+        assert_eq!(region.delegation_truncated.get(&CALLER), Some(&Truncation::Inherited));
+        assert!(region.effects[&CALLER].parameter_accesses_truncated);
         Ok(())
     }
 }

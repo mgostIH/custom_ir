@@ -267,6 +267,17 @@ fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row
     out.write_all(buffer).map_err(|e| e.to_string())
 }
 
+/// Serialized bytes of `summary` as an index row, before its newline.
+pub(crate) fn record_bytes(summary: &FunctionSummary) -> Option<usize> {
+    let row: BorrowedRecord<'_> = Record::Function { data: summary };
+    serde_json::to_vec(&row).ok().map(|bytes| bytes.len())
+}
+
+/// Whether `summary` fits the per-record limit [`Index::write`] enforces.
+pub(crate) fn fits_record(summary: &FunctionSummary) -> bool {
+    record_bytes(summary).is_some_and(|bytes| bytes < MAX_RECORD_BYTES)
+}
+
 fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut usize, line: usize) -> Result<Option<OwnedRecord>, String> {
     if line > MAX_INDEX_RECORDS {
         return Err("index exceeds total record limit".into());

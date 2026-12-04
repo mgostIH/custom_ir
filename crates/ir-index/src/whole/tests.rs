@@ -80,12 +80,17 @@ fn planner_cache_read_failure_recovers_the_body_by_rediscovery() -> Result<(), S
     assert!(expected.specialization_used > 0, "the fixture must select a specialization");
     let mut loads = BTreeMap::<Address, usize>::new();
     let (recovered, profile) = build(1, |entry| {
-        *loads.entry(entry).or_default() += 1;
+        let count = loads.entry(entry).or_default();
+        *count += 1;
+        // Only the catalog and the planning recovery may rediscover the caller:
+        // the region pass must read the cached record that planning left in place.
+        if entry == CALLER && *count > 2 {
+            return Err("no third discovery".into());
+        }
         root(entry)
     })?;
     assert_eq!(profile.canonical_cache.planner_read_errors, 1);
-    // Catalog, planning recovery and the region reload of the uncached body.
-    assert_eq!(loads[&CALLER], 3);
+    assert_eq!(loads[&CALLER], 2);
     assert_eq!(loads[&GETTER], 1);
     assert!(caller(&recovered).diagnostics.iter().any(|d| d == RECOVERED), "{recovered:?}");
     assert_eq!(without(RECOVERED, recovered), clean);
@@ -108,7 +113,7 @@ fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Res
         }
         root(entry)
     })?;
-    assert_eq!(caller_loads, 3, "the region reload still rediscovers the body");
+    assert_eq!(caller_loads, 2, "the region pass reads the cached body");
     assert_eq!(profile.failed_functions, 0);
     assert!(degraded.iter().all(|f| f.failure.is_none()), "{degraded:?}");
     const GENERIC: &str = "specialization planning: canonical cache read failed and rediscovery failed";
@@ -123,4 +128,40 @@ fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Res
         assert_eq!((generic.entry, &generic.effects, &generic.calls), (clean.entry, &clean.effects, &clean.calls));
     }
     Ok(())
+}
+
+#[test]
+fn delegated_witnesses_shrink_to_fit_a_record_near_the_limit() {
+    // Two fields with three witnesses each, in witness order.
+    let witness = |offset: i64, leaf: u32| crate::DelegatedAccess {
+        access: crate::Access {
+            base: 0x0300_5d8c, offset, width: 8, address_bits: 32, arithmetic: "native".into(),
+            cell: true, cell_width: Some(32), ..crate::Access::default()
+        },
+        block: 0,
+        callee: GETTER.into(),
+        leaf: GETTER.into(),
+        leaf_site: (0, leaf),
+        leaf_source: None,
+    };
+    let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
+    let base = FunctionSummary { entry: CALLER.into(), ..FunctionSummary::default() };
+    let note = format!("{}: omitted 2 more delegated witnesses so the record fits the index record limit", crate::VIA_CALL_TRUNCATED);
+    let bytes = |delegated_accesses: &[crate::DelegatedAccess], diagnostics: Vec<String>| crate::record_bytes(&FunctionSummary {
+        delegated_accesses: delegated_accesses.to_vec(), diagnostics, ..base.clone()
+    }).expect("serializable");
+    // Pad the name so that every witness overflows the record but two per field fit with the note.
+    let two_per_field = bytes(&witnesses[..4], vec![note.clone()]);
+    assert!(bytes(&witnesses, Vec::new()) > two_per_field);
+    let name = "n".repeat(crate::MAX_RECORD_BYTES - 1 - two_per_field);
+    let mut summary = FunctionSummary { name, delegated_accesses: witnesses.clone(), ..base.clone() };
+    assert!(!crate::fits_record(&summary));
+    record::fit_record(&mut summary);
+    assert!(crate::fits_record(&summary));
+    assert_eq!(summary.delegated_accesses, witnesses[..4]);
+    assert_eq!(summary.diagnostics, [note]);
+    // A record that already fits keeps every witness and gains no note.
+    let mut small = FunctionSummary { delegated_accesses: witnesses.clone(), ..base };
+    record::fit_record(&mut small);
+    assert_eq!((small.delegated_accesses, small.diagnostics), (witnesses, Vec::new()));
 }
