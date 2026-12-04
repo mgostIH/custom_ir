@@ -1,7 +1,7 @@
 //! Reachability and assertions at block terminators over the path projection.
 use ir_analysis::value::analyze;
 use ir_core::{
-    ast::{BlockId, Function, Operand, ValueId},
+    ast::{BlockId, Bits, Function, Operand, ValueId, Width},
     text::parse,
 };
 use ir_passes::ReadOnlyImage;
@@ -45,7 +45,26 @@ fn reachability_is_proved_or_witnessed() -> Result<(), String> {
         .try_into().map_err(|_| "two verdicts")?;
     assert_eq!(impossible, Verdict::Proved);
     let Verdict::Witnessed(Witness { params, .. }) = large else { return Err(format!("{large:?}")) };
-    assert!(params[0] > 200, "{params:?}");
+    assert!(params[0].low_u64() > 200, "{params:?}");
+    Ok(())
+}
+
+#[test]
+fn wide_witnesses_keep_every_bit() -> Result<(), String> {
+    let f = parse("fn @wide(%x: bv128) -> () {
+      entry:
+        %hit: bv1 = eq %x, 0x10000000000000000:bv128
+        br_if %hit, yes, no
+      yes:
+        ret
+      no:
+        ret
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let [hit] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(1))?]))?.try_into().map_err(|_| "one verdict")?;
+    let Verdict::Witnessed(Witness { params, .. }) = hit else { return Err(format!("{hit:?}")) };
+    let width = Width::new(128).ok_or("width")?;
+    assert_eq!(params, [Bits::parse(width, "0x10000000000000000")?]);
     Ok(())
 }
 
@@ -61,8 +80,9 @@ fn assertions_are_proved_or_refuted_with_the_value() -> Result<(), String> {
         assert(scope, BlockId(3), &value(0), Cmp::Ugt, 200)?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved);
-    let Verdict::Witnessed(Witness { value: Some(1), params, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
-    assert_eq!(params[0] % 2, 1, "odd squares are 1 modulo 4");
+    let Verdict::Witnessed(Witness { value: Some(v), params, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    assert_eq!(v.low_u64(), 1);
+    assert_eq!(params[0].low_u64() % 2, 1, "odd squares are 1 modulo 4");
     assert_eq!(results[2], Verdict::Proved);
     assert!(verdicts(&f, &image, |scope| Ok(vec![assert(scope, BlockId(4), &low, Cmp::Eq, 256)?])).is_err());
     Ok(())
@@ -89,8 +109,8 @@ fn immutable_table_loads_are_rom_reads() -> Result<(), String> {
         assert(scope, BlockId(0), &entry, Cmp::Ne, 2)?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved, "the largest entry is 3 * 255 + 1");
-    let Verdict::Witnessed(Witness { params, value: Some(232), .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
-    assert_eq!(params[0], 77);
+    let Verdict::Witnessed(Witness { params, value: Some(v), .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    assert_eq!((params[0].low_u64(), v.low_u64()), (77, 232));
     assert_eq!(results[2], Verdict::Proved, "no entry is 2");
     Ok(())
 }

@@ -269,6 +269,28 @@ fn faults_and_host_events_are_observations() -> Result<(), String> {
 }
 
 #[test]
+fn an_empty_private_frame_excludes_no_access() -> Result<(), String> {
+    // A read exactly at the entry SP only differs when SP is 0x1000; an empty frame
+    // must not assume that access away.
+    let reads_at_sp = parse("fn @f() -> bv8 {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %hit: bv1 = eq %sp, 0x1000:bv32
+            br_if %hit, hit, miss
+        hit:
+            %x: bv8 = read_mem[bv8, le, align=1] 0x1000:bv32
+            ret 1:bv8
+        miss:
+            ret 0:bv8
+    }")?;
+    let zero = parse("fn @f() -> bv8 { entry: ret 0:bv8 }")?;
+    let empty = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 0, alignment: 8 }) };
+    let cex = mismatch(&reads_at_sp, &zero, &empty)?;
+    assert_eq!(cex.registers[&SP].low_u64(), 0x1000);
+    Ok(())
+}
+
+#[test]
 fn unbounded_loops_are_inconclusive_not_equivalent() -> Result<(), String> {
     let spin = parse("fn @spin(%n: bv32) -> bv32 {
         entry:

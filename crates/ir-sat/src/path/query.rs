@@ -1,6 +1,7 @@
 //! A bounded family of incremental queries over one projection's terms. Exhaustion
 //! is neither UNSAT nor a counterexample.
-use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms};
+use ir_core::ast::Bits;
+use sat_smt::{BvVal, Model, Reason, SolveResult, Solver, Term, Terms};
 
 /// Largest input domain a single query may enumerate instead of solving.
 const EXHAUSTIVE_POINTS: u128 = 1 << 16;
@@ -66,6 +67,12 @@ impl Queries {
     /// The value of a word of at most 64 bits in `model`.
     pub(crate) fn value(&self, model: &Model, word: Term) -> u64 {
         model.eval_bv(&self.solver, word).map_or(0, |v| v.low_u64())
+    }
+
+    /// The value of a word of any width in `model`.
+    pub(crate) fn bits(&self, model: &Model, word: Term) -> Result<Bits, String> {
+        let value = model.eval_bv(&self.solver, word).unwrap_or_else(|| BvVal::zero(self.solver.terms().width(word)));
+        crate::word::bits_of(&value)
     }
 }
 

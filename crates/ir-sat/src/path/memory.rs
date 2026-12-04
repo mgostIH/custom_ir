@@ -237,6 +237,10 @@ impl<'a, 'i> Memory<'a, 'i> {
             return Some(Load { word: s.bv_zero(u32::from(access.width.bits())), covered: s.ff(), complete: false });
         }
         let aligned = s.aligned(address, align);
+        // The IR reads bytes `address + k` of the zero-extended address; ROM reads wrap
+        // at their address width, so give them all 64 bits.
+        let narrow = s.width(address);
+        let address = if narrow < 64 { s.zext(address, 64 - narrow) } else { address };
         let mut word = None;
         let mut hits = Vec::new();
         for rom in tables.into_iter().rev() {
@@ -430,6 +434,20 @@ mod tests {
         // The eight bytes used up the budget.
         assert!(memory.load(&mut s, &State::default(), READ, BIG, addr, Some(fact)).is_none());
         assert!(memory.exhausted());
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_addresses_read_consecutive_image_bytes() -> Result<(), String> {
+        // A 1-bit address must not wrap the 4-byte read back onto bytes 0 and 1.
+        let ranges = [(0, [1u8, 2, 3, 4].as_slice())];
+        let image = ReadOnlyImage::new(&ranges)?;
+        let mut memory = Memory::new(&image, None, Limits::default());
+        let mut s = Terms::new();
+        let a = s.declare_bv("a", 1);
+        let load = memory.load(&mut s, &State::default(), READ, LITTLE, a, None).ok_or("expected a table read")?;
+        assert_eq!(load_value(&mut s, &load, &[(a, 0)]), (true, 0x0403_0201));
+        assert!(!load_value(&mut s, &load, &[(a, 1)]).0, "misaligned");
         Ok(())
     }
 

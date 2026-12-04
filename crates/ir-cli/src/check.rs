@@ -13,7 +13,7 @@ use ir_analysis::{
     value::{AbsVal, ValueAnalysis},
     view::{IrView, SupportInputs, prepare_module},
 };
-use ir_core::ast::{BlockId, Function, Operand, ValueId};
+use ir_core::ast::{BlockId, Bits, Function, Operand, ValueId};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     check::{self, Cmp, Scope, Verdict, Witness},
@@ -115,8 +115,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     }
 }
 
-/// The canonical discovery L1 of `symbol` alone (calls stay calls), analyzed as
-/// `custom-ir inspect` analyzes it.
+/// The canonical discovery L1 of `symbol` alone (calls stay calls), as `custom-ir
+/// inspect` lifts it.
 fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool) -> Result<Subject, String> {
     let selection = cartridge.select(&[symbol.to_owned()], &[], None)?;
     let &[root] = selection.roots.as_slice() else {
@@ -126,18 +126,20 @@ fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool) ->
     let mut resolver = PathSatResolver::default();
     let discovered =
         discover(&[root], &AAPCS, cartridge.readonly(), limits, |at| cartridge.decode(at, &Gba), Some(&mut resolver))?;
-    let contract = FrameContract::AbiPrivateLocals;
-    let prepared = prepare_module(&discovered, &AAPCS, contract, IrView::Canonical, None, SupportInputs::default())?;
-    let mut analysis = prepared.analyze(&AAPCS, 100_000, contract, cartridge.readonly())?;
-    let function = prepared.functions.get(&root).ok_or("discovery did not lift the symbol")?.clone();
+    let function = discovered.functions.get(&root).ok_or("discovery did not lift the symbol")?.clone();
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
     let label = format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)", root.pc);
-    let frame = if private_stack {
-        Some(analysis.frames.remove(&root).ok_or("no private stack frame was proved for the function")?)
+    let (facts, frame) = if private_stack {
+        // Under the frame contract the facts may also use values of proved private spills.
+        let contract = FrameContract::AbiPrivateLocals;
+        let prepared = prepare_module(&discovered, &AAPCS, contract, IrView::Canonical, None, SupportInputs::default())?;
+        let mut analysis = prepared.analyze(&AAPCS, 100_000, contract, cartridge.readonly())?;
+        let frame = analysis.frames.remove(&root).ok_or("no private stack frame was proved for the function")?;
+        (analysis.ranges.remove(&root).ok_or("missing value analysis")?, Some(frame))
     } else {
-        None
+        // No contract beyond the immutable image, which the projection models itself.
+        (ir_analysis::value::analyze(&function)?, None)
     };
-    let facts = analysis.ranges.remove(&root).ok_or("missing value analysis")?;
     Ok(Subject { label, function, facts, frame })
 }
 
@@ -145,8 +147,9 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     let Subject { label, function, facts, frame } = subject;
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
+    let image = if readonly.is_empty() { "none (every load unmodeled)" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "none (stack memory unmodeled)" };
-    writeln!(out, "Contracts: immutable image bytes as ROM tables; private stack: {stack}").map_err(w)?;
+    writeln!(out, "Contracts: image: {image}; private stack: {stack}").map_err(w)?;
     if options.emit_ir {
         write!(out, "{function}").map_err(w)?;
     }
@@ -195,7 +198,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 let (text, result) = match check::assert(&scope, *at, &operand, cmp, constant)? {
                     Verdict::Proved => ("PROVED".to_owned(), Outcome::Holds),
                     Verdict::Witnessed(witness) => {
-                        let got = witness.value.map_or_else(String::new, |v| format!("%{} = {v:#x}; ", value.0));
+                        let got = witness.value.as_ref().map_or_else(String::new, |v| format!("%{} = {}; ", value.0, hex(v)));
                         (format!("COUNTEREXAMPLE {got}{}", entry(&witness)), Outcome::Refuted)
                     }
                     Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
@@ -210,14 +213,21 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
 }
 
 fn entry(witness: &Witness) -> String {
-    let params: Vec<String> = witness.params.iter().map(|v| format!("{v:#x}")).collect();
-    let registers: Vec<String> = witness.registers.iter().map(|(reg, v)| format!("reg{}={v:#x}", reg.0)).collect();
+    let params: Vec<String> = witness.params.iter().map(hex).collect();
+    let registers: Vec<String> = witness.registers.iter().map(|(reg, v)| format!("reg{}={}", reg.0, hex(v))).collect();
     match (params.is_empty(), registers.is_empty()) {
         (true, true) => "(any entry state)".to_owned(),
         (false, true) => format!("params [{}]", params.join(", ")),
         (true, false) => format!("entry registers {}", registers.join(" ")),
         (false, false) => format!("params [{}], entry registers {}", params.join(", "), registers.join(" ")),
     }
+}
+
+/// `0x`-prefixed hexadecimal of a value of any width.
+fn hex(value: &Bits) -> String {
+    let digits: String = value.to_le_bytes().iter().rev().map(|b| format!("{b:02x}")).collect();
+    let digits = digits.trim_start_matches('0');
+    format!("0x{}", if digits.is_empty() { "0" } else { digits })
 }
 
 fn bounds(value: AbsVal) -> String {
@@ -270,7 +280,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--max-ops" => limits.max_ops = size(value()?, flag)?,
             "--max-gates" => limits.max_gates = size(value()?, flag)?,
             "--max-calls" => limits.max_calls = size(value()?, flag)?,
-            "--max-ticks" => limits.max_ticks = number(value()?, flag)?,
+            "--max-ticks" => limits.max_ticks = positive(value()?, flag)?,
             "--max-table-bytes" => limits.max_table_cells = size(value()?, flag)?,
             _ => return Err(format!("unknown option {flag:?}; try custom-ir help check")),
         }
@@ -327,12 +337,16 @@ fn number(text: &str, what: &str) -> Result<u64, String> {
     u64::from_str_radix(digits, radix).map_err(|error| format!("invalid {what} {text:?}: {error}"))
 }
 
-fn size(text: &str, flag: &str) -> Result<usize, String> {
+fn positive(text: &str, flag: &str) -> Result<u64, String> {
     let value = number(text, flag)?;
     if value == 0 {
         return Err(format!("{flag} must be positive"));
     }
-    usize::try_from(value).map_err(|_| format!("{flag} does not fit the host size"))
+    Ok(value)
+}
+
+fn size(text: &str, flag: &str) -> Result<usize, String> {
+    usize::try_from(positive(text, flag)?).map_err(|_| format!("{flag} does not fit the host size"))
 }
 
 #[cfg(test)]

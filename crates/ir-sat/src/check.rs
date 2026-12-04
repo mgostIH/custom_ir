@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use ir_analysis::{frame::Frame, value::ValueAnalysis};
-use ir_core::ast::{BlockId, Function, Operand, RegId};
+use ir_core::ast::{BlockId, Bits, Function, Operand, RegId};
 use ir_passes::ReadOnlyImage;
 use sat_smt::{Model, Term};
 
@@ -28,10 +28,10 @@ pub enum Cmp {
 /// Concrete entry values of a witness execution prefix.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Witness {
-    pub params: Vec<u64>,
-    pub registers: BTreeMap<RegId, u64>,
+    pub params: Vec<Bits>,
+    pub registers: BTreeMap<RegId, Bits>,
     /// The checked operand's value, for assertions.
-    pub value: Option<u64>,
+    pub value: Option<Bits>,
 }
 
 /// The function, its analysis, and the memory contracts a check runs under. `facts`
@@ -78,7 +78,7 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, v
         return Ok(Verdict::Proved);
     }
     let width = scope.facts.operand(at, operand).ok_or("asserted operand is out of scope")?.width().bits();
-    if width > 64 || (width < 64 && value >> width != 0) {
+    if width < 64 && value >> width != 0 {
         return Err(format!("constant {value:#x} does not fit the operand's {width} bits"));
     }
     let params: Vec<Operand> = scope.function.params.iter().map(|p| Operand::Value(p.id)).collect();
@@ -126,15 +126,20 @@ fn search(
     }
     // Outside the imprecise part, models describe real executions.
     let precise = if exact { None } else { Some(q.terms().not(imprecise)) };
-    let witness = |q: &Queries, model: &Model| Witness {
-        params: words.iter().take(f.params.len()).map(|&w| q.value(model, w)).collect(),
-        registers: entry.iter().map(|&(reg, w)| (reg, q.value(model, w))).collect(),
-        value: (outputs.len() > f.params.len()).then(|| words.last().map(|&w| q.value(model, w))).flatten(),
+    let witness = |q: &Queries, model: &Model| -> Result<Witness, String> {
+        Ok(Witness {
+            params: words.iter().take(f.params.len()).map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
+            registers: entry.iter().map(|&(reg, w)| Ok((reg, q.bits(model, w)?))).collect::<Result<_, String>>()?,
+            value: match words.last() {
+                Some(&w) if outputs.len() > f.params.len() => Some(q.bits(model, w)?),
+                Some(_) | None => None,
+            },
+        })
     };
     let mut tried = goal.clone();
     tried.extend(precise);
     match q.solve(&tried)? {
-        Answer::Sat(model) => return Ok(Verdict::Witnessed(witness(&q, &model))),
+        Answer::Sat(model) => return Ok(Verdict::Witnessed(witness(&q, &model)?)),
         Answer::Limit => return Ok(Verdict::Unknown("query budget exhausted".into())),
         Answer::Unsat if precise.is_none() => return Ok(Verdict::Proved),
         Answer::Unsat => {}

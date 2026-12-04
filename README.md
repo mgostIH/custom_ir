@@ -3,8 +3,9 @@
 A pure-Rust, multi-level binary IR for lossless lifting, verified simplification
 and static analysis of machine code. The first real target is the Game Boy
 Advance (ARM7TDMI: ARM and Thumb); VR4300 (N64, big-endian MIPS III) and an
-x86-64 subset share the same core. `cargo test` needs no ROM, emulator, solver,
-prover, compiler or Python.
+x86-64 subset share the same core. `cargo test` needs no ROM, emulator, external
+solver, prover, compiler or Python: SAT and SMT queries run in-process on the
+sibling pure-Rust `sat_solver` checkout.
 
 ## The four levels
 
@@ -60,11 +61,11 @@ graph LR
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
 | `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
-| `ir-sat` | Bit-blasting, pure-Rust SAT (sibling `../sat_solver`), equivalence, contract verification |
+| `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `n64` |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `verify`, `check`, `n64` |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
@@ -81,6 +82,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo run --release -p ir-cli --bin custom-ir -- inspect --fixture thumb --format brief
 cargo run --release -p ir-cli --bin custom-ir -- n64 --fixture --format brief
 cargo run --release -p ir-cli --bin custom-ir -- verify --demo GetCameraCoords --sat   # embedded ELF fixture
+cargo run --release -p ir-cli --bin custom-ir -- check \
+  --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --bounds bb0:%3 --assert 'bb0:%3 <= 376'
 ```
 
 ### Real Emerald ROM
@@ -107,31 +110,49 @@ custom-ir inspect --real --symbol CalculateMonStats --max-functions 1 --format b
   --summary-only --index emerald.index               # evidence without L1 blocks
 custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
 custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
+custom-ir check --real --symbol SanitizeItemId --emit-ir     # bbN / %N numbering for queries
+custom-ir check --real --symbol SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'   # exit 0
+custom-ir check --real --symbol GetMenuCursorDimensionByFont --bounds bb0:%37   # ROM-table bounds
 ```
+
+`custom-ir check` decides reachability (`--reach bbN`), bounds (`--bounds
+bbN:%V`) and unsigned assertions (`--assert 'bbN:%V OP C'`) at a block
+terminator over every normal execution from entry, using the bounded SAT/SMT
+path projection with the image's immutable bytes as ROM tables. Exit status: 0
+when every query is reachable, bounded or proved; 1 when one is unreachable or
+has a counterexample (printed with its entry registers); 2 when one is unknown
+(a budget, a call or another unmodeled operation on the only satisfying paths)
+or on an error. Witnesses come only from the exact part of a projection.
 
 `custom-ir help COMMAND` lists every option.
 
 ### Formal and oracle checks (CI tier 2)
 
-These need Lean 4 (elan, or `LEAN_BIN`), the `z3` CLI and `uv`; no ROM.
+These need Lean 4 (elan, or `LEAN_BIN`), the `z3` CLI and `uv`; no ROM. The
+SMT-LIB2 suites themselves run offline in tier 1 on `sat-smt`; Z3 is an
+independent cross-check here.
 
 ```sh
 cargo test --locked -p ir-lean -- --ignored          # Lean 4 kernel suite
-cargo test --locked -p ir-core --test smt -- --ignored               # Z3 CLI checks (3)
+cargo test --locked -p ir-core --test smt -- --ignored               # Z3 cross-check of the offline queries (3)
 cargo test --locked -p arch-mips --test control -- --ignored         # Z3 delay-slot controls (1)
 uv run tools/verify_rules.py                         # Z3 over all rewrite rules + pack registry check
-uv run tools/verify_equiv.py                         # Z3 translation-validation cases
+uv run tools/verify_equiv.py                         # Z3 translation-validation cases (offline: ir-sat --test equiv_suite)
 IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture
+# in ../sat_solver: sat-smt against Z3 on random QF_AUFBV scripts
+SAT_SMT_Z3=$(command -v z3) SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored
 ```
 
 The differential fuzzer drives `ir-eval`, the Cranelift JIT (callback and fast
-memory-window paths), the SAT bit-blaster, Z3 and the Lean semantics on the same
-generated functions, including traps, the host input stream and floating point
-(which SAT, Z3 and Lean do not model; the report counts eligible and agreeing
-runs per oracle). Z3 runs as one `z3 -in` process (`IR_FUZZ_Z3` overrides the
-executable). A failure prints the seed, case and IR, plus the input of a
-concrete run and, for Z3, the query kind (a translation-validation query
-covers every input); reproduce it with `IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
+memory-window paths), the SAT bit-blaster, the SMT-LIB2 exporter (solved by
+`sat-smt` offline, and also by Z3 in the deep test, which must agree), and the
+Lean semantics on the same generated functions, including traps, the host input
+stream and floating point (which SAT, SMT and Lean do not model; the report
+counts eligible and agreeing runs per oracle). Z3 runs as one `z3 -in` process
+(`IR_FUZZ_Z3` overrides the executable). A failure prints the seed, case and IR,
+plus the input of a concrete run and, for SMT, the query kind (a
+translation-validation query covers every input); reproduce it with
+`IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
 
 ### Manual / local sweeps
 
@@ -152,9 +173,10 @@ cargo test --locked -p emerald-save -- --ignored     # real-ROM damage_alignment
 
 ### The sibling SAT solver
 
-`ir-sat` depends on `../sat_solver/crates/{sat-cdcl,sat-types}` by path. The two
-repositories co-evolve locally; check out `sat_solver` next to this workspace
-before building. Cargo's two lint-inheritance notices come from that checkout.
+`ir-sat` depends on `../sat_solver/crates/{sat-cdcl,sat-smt,sat-types}` by path.
+The two repositories co-evolve locally; check out `sat_solver` next to this
+workspace before building. Cargo's three lint-inheritance notices come from that
+checkout.
 
 ## Glossary
 

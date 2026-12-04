@@ -351,7 +351,9 @@ impl Engine {
         let wraps = is_set(s, carry);
         let misaligned = s.not(aligned);
         let fault = s.or2(misaligned, wraps);
+        // An empty frame has nothing to keep other accesses out of.
         if let Some((lo, size, sp)) = self.window
+            && size != 0
             && !self.stack_derived(raw, sp)
         {
             // Contract: this access stays outside the private frame.

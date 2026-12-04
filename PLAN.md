@@ -11,7 +11,7 @@ verification results and [`docs/HISTORY.md`](docs/HISTORY.md) the per-milestone 
 | 0 Smoke test | Done, then removed | (`crates/smoke_ir` deleted) | Scaffolding only, as intended |
 | 1 L0 core, text format, verifier, evaluator | Done | `ir-core`, `ir-eval` | Arbitrary widths up to 65,535 bits |
 | 2 GBA lifter + Unicorn oracle | Done | `arch-gba`, `tools/diff_gba.py` | Plus ARM7-specific Rust goldens and live mGBA bus replay where Unicorn is not a hardware oracle |
-| 3 L0→L1 + Z3 translation validation | Done | `ir-passes`, `ir-core::smt`, `ir-sat::equiv` | Also pure-Rust SAT equivalence; cyclic CFGs are rejected, never weakened |
+| 3 L0→L1 + Z3 translation validation | Done | `ir-passes`, `ir-core::smt`, `ir-sat::equiv` | Also pure-Rust SAT equivalence; the exported SMT-LIB2 queries are solved offline by `sat-smt`, with Z3 as a cross-check; cyclic CFGs are rejected, never weakened |
 | 4 FP IR + softfloat | Done | `ir-core::fp`, `ir-eval::softfloat` | Checked against Berkeley TestFloat (3,456,000 results) |
 | 5 egglog + second architecture | Done | `ir-passes::saturate` (5 rule packs, 140 rules), `arch-mips`, `arch-x86` | Rules proved in Z3 and Lean; per-ISA packs never imply ABI or alignment |
 | 6 L2 + Retypd-style types | Done (finite, observed-label solver) | `ir-analysis` (core), `ir-index` (whole ROM), `ir-report` (briefs, dossiers) | Not Retypd's full pushdown inference; a whole-ROM streaming index and queries were added |
@@ -19,6 +19,7 @@ verification results and [`docs/HISTORY.md`](docs/HISTORY.md) the per-milestone 
 | Hardening round | Done | `ir-fuzz`, `ir-cli` | Five-oracle differential fuzzer; one `custom-ir` CLI; `--checkout`/`POKEEMERALD_DIR` |
 | Stabilization round | Done | `ir-index` (optional evidence), `ir-cli`, `ir-fuzz`, `gba-image`, `gba-replay` | Isolated optional evidence, honest five-oracle fuzzer, `emerald-save` made a leaf crate |
 | Round 3 | Done | `ir-passes::simplify`/`returns`, `ir-analysis` (stride, frame, closure, effects), `ir-index` queries, `ir-lean` | Zero-identity folding, prologue-spill isolation, compact closure, name/function/failure queries, exact `via_call` memoization; whole round vs `38c5a602fc` on Emerald: −16% wall, −22% peak RSS |
+| SAT/SMT round 1 | Done | `../sat_solver/crates/sat-smt`, `ir-sat` (`smtlib`, `word`, `spec::exact`, `equiv::ram`, `path`, `check`), `custom-ir check` | Word-level `QF_AUFBV` solver with ROM tables replaces Z3 in tests; exact proofs with certificates; RAM translation validation; path projections read immutable bytes as ROM tables; reachability/bounds/assertion CLI |
 
 Crate DAG (acyclic): `ir-core → ir-eval → ir-passes → ir-analysis → ir-index →
 ir-report`, with `ir-sat`, `ir-lean` and `ir-cranelift` beside them, `gba-image`
