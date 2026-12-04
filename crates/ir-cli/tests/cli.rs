@@ -258,6 +258,8 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
         (&["--assert", "bb4:%2==256"], "does not fit"),
         (&["--bounds", "bb4:%9"], "not in scope"),
         (&["--reach", "4"], "expected a block bbN"),
+        (&["--reach", "bb1", "--inline-depth", "1"], "--inline-depth require --real"),
+        (&["--reach", "bb1", "--inline-depth", "deep"], "--inline-depth"),
         (&[], "no query"),
     ] {
         let error = run(args);
@@ -268,4 +270,49 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
     let real = custom_ir(&["check", "--real", "--symbol", "CalculateChecksum", "--reach", "bb0"]);
     assert_eq!(real.status.code(), Some(2));
     assert!(text(&real.stderr).contains("POKEEMERALD_DIR"), "{}", text(&real.stderr));
+}
+
+#[test]
+fn check_accepts_source_labels_and_value_names() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-check-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let ir = dir.join("squares.ir");
+    std::fs::write(&ir, SQUARES).expect("write IR");
+    // The label `bb2` names the fourth block, so `bb2` is ambiguous in this file.
+    let ambiguous = dir.join("ambiguous.ir");
+    std::fs::write(
+        &ambiguous,
+        "fn @f(%x: bv1) -> bv8 {\n entry:\n br_if %x, bb2, other\n other:\n jump spare\n spare:\n ret 2:bv8\n bb2:\n ret 1:bv8\n}",
+    )
+        .expect("write IR");
+    let ir = ir.to_str().expect("UTF-8 temporary path");
+    let run = |file: &str, queries: &[&str]| custom_ir(&[&["check", "--ir", file][..], queries].concat());
+
+    let named = run(ir, &["--reach", "large", "--bounds", "small:%low", "--assert", "large:%x > 200", "--assert", "bb4:%2<=1"]);
+    let body = text(&named.stdout);
+    assert_eq!(named.status.code(), Some(0), "{body}{}", text(&named.stderr));
+    for line in ["reach bb3 (large): REACHABLE; witness params [", "bounds bb4 (small):%2 (%low): unsigned [0x0, 0x1]",
+        "assert bb3 (large): %0 (%x) > 0xc8: PROVED", "assert bb4: %2 <= 0x1: PROVED"] {
+        assert!(body.contains(line), "lacks {line:?}:\n{body}");
+    }
+    let refuted = run(ir, &["--reach", "impossible", "--assert", "small:%low == 0"]);
+    let body = text(&refuted.stdout);
+    assert_eq!(refuted.status.code(), Some(1), "{body}");
+    assert!(body.contains("reach bb1 (impossible): UNREACHABLE (proved)"), "{body}");
+    assert!(body.contains("assert bb4 (small): %2 (%low) == 0x0: COUNTEREXAMPLE %2 = 0x1"), "{body}");
+    let ambiguous = ambiguous.to_str().expect("UTF-8 temporary path");
+    for (file, args, reason) in [
+        (ir, &["--reach", "nowhere"][..], "expected a block bbN or a block label"),
+        (ir, &["--bounds", "small:%nothing"], "unknown value \"%nothing\""),
+        (ir, &["--assert", "small:low"], "expected a value %N"),
+        (ambiguous, &["--reach", "bb2"], "ambiguous block \"bb2\""),
+    ] {
+        let error = run(file, args);
+        assert_eq!(error.status.code(), Some(2), "{args:?}");
+        assert!(text(&error.stderr).contains(reason), "{args:?}: {}", text(&error.stderr));
+    }
+    // Labels that match their own printed number are not ambiguous.
+    let same = run(ambiguous, &["--reach", "bb3", "--reach", "other"]);
+    assert_eq!(same.status.code(), Some(0), "{}{}", text(&same.stdout), text(&same.stderr));
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
 }

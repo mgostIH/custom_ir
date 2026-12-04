@@ -5,6 +5,7 @@ pub use ir_core::MemoryContract;
 use ir_core::{ast::Function, verify::verify};
 pub mod cfg;
 mod cse;
+pub mod inline;
 pub mod promote;
 mod readonly;
 pub use readonly::{

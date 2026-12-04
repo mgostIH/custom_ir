@@ -1,0 +1,165 @@
+//! Inlining one `call` terminator: the callee's blocks join the caller, and the callee's
+//! return to the call's return address continues at the call's continuation.
+//!
+//! A lifted callee returns with an `indirect_jump` to the return address the caller
+//! passed it. Each such exit becomes a branch: to the continuation when the jump goes to
+//! `return_to`, otherwise to a new block that keeps the original exit, so a callee that
+//! returns elsewhere still leaves the function exactly as before.
+use std::collections::BTreeMap;
+
+use ir_core::{
+    ast::{Binary, Binding, Bits, Block, BlockId, Edge, Function, Inst, Op, Operand, Term, ValueId, Width},
+    provenance::Address,
+    verify::verify,
+};
+
+/// The caller with the `call` terminator of `at` replaced by `callee`'s body, and the
+/// new index of each callee block. `callee` takes no parameters and leaves only through
+/// `indirect_jump`, `call` or `trap_exit` (a `ret` has no caller-side meaning here).
+pub fn inline_call(
+    caller: &Function,
+    at: BlockId,
+    callee: &Function,
+    return_to: Address,
+) -> Result<(Function, Vec<BlockId>), String> {
+    let Some(Term::Call { continuation, .. }) = caller.blocks.get(at.0 as usize).map(|b| &b.term) else {
+        return Err(format!("bb{} does not end in a call", at.0));
+    };
+    let continuation = continuation.clone();
+    if !callee.params.is_empty() || callee.blocks.first().is_none_or(|entry| !entry.params.is_empty()) {
+        return Err(format!("callee @{} takes parameters", callee.name));
+    }
+    if callee.blocks.iter().any(|b| matches!(b.term, Term::Return(_))) {
+        return Err(format!("callee @{} returns with ret", callee.name));
+    }
+    let shift = next_value(caller);
+    let widths = value_widths(callee);
+    let mut next = shift.checked_add(next_value(callee)).ok_or("value IDs exhausted")?;
+    let mut fresh = |width: Width, out: &mut Vec<Binding>| -> Result<Operand, String> {
+        let id = ValueId(next);
+        next = next.checked_add(1).ok_or("value IDs exhausted")?;
+        out.push(Binding { id, width });
+        Ok(Operand::Value(id))
+    };
+    let base = u32::try_from(caller.blocks.len()).map_err(|_| "too many blocks")?;
+    let renumber = |b: BlockId| -> Result<BlockId, String> {
+        b.0.checked_add(base).map(BlockId).ok_or_else(|| "too many blocks".to_owned())
+    };
+    let value = |op: &Operand| -> Result<Operand, String> {
+        Ok(match op {
+            Operand::Imm(bits) => Operand::Imm(bits.clone()),
+            Operand::Value(id) => Operand::Value(ValueId(id.0.checked_add(shift).ok_or("value IDs exhausted")?)),
+        })
+    };
+    let binding = |b: &Binding| -> Result<Binding, String> {
+        Ok(Binding { id: ValueId(b.id.0.checked_add(shift).ok_or("value IDs exhausted")?), width: b.width })
+    };
+    let mut out = caller.clone();
+    out.blocks[at.0 as usize].term = Term::Jump(Edge { block: BlockId(base), args: Vec::new() });
+    let mut exits = Vec::new();
+    let mut map = Vec::with_capacity(callee.blocks.len());
+    for (index, block) in callee.blocks.iter().enumerate() {
+        map.push(renumber(BlockId(u32::try_from(index).map_err(|_| "too many blocks")?))?);
+        let params = block.params.iter().map(binding).collect::<Result<_, _>>()?;
+        let mut insts = Vec::with_capacity(block.insts.len() + 3);
+        for inst in &block.insts {
+            insts.push(Inst {
+                results: inst.results.iter().map(binding).collect::<Result<_, _>>()?,
+                op: inst.op.clone(),
+                args: inst.args.iter().map(value).collect::<Result<_, _>>()?,
+            });
+        }
+        let edge = |e: &Edge| -> Result<Edge, String> {
+            Ok(Edge { block: renumber(e.block)?, args: e.args.iter().map(value).collect::<Result<_, _>>()? })
+        };
+        let term = match &block.term {
+            Term::Jump(e) => Term::Jump(edge(e)?),
+            Term::BranchIf { cond, yes, no } => Term::BranchIf { cond: value(cond)?, yes: edge(yes)?, no: edge(no)? },
+            Term::Call { context, target, continuation } => {
+                Term::Call { context: value(context)?, target: value(target)?, continuation: edge(continuation)? }
+            }
+            Term::TrapExit(reason) => Term::TrapExit(*reason),
+            Term::Return(_) => return Err(format!("callee @{} returns with ret", callee.name)),
+            Term::IndirectJump { context, target } => {
+                let (context, target) = (value(context)?, value(target)?);
+                let mut equal = |operand: &Operand, expected: u64, insts: &mut Vec<Inst>| -> Result<Operand, String> {
+                    let width = operand_width(operand, &widths, shift)?;
+                    let mut results = Vec::new();
+                    let flag = fresh(Width::B1, &mut results)?;
+                    let constant = Bits::from_u64(width, expected);
+                    if width.bits() < 64 && expected >> width.bits() != 0 {
+                        insts.push(Inst { results, op: Op::Const(Bits::from_u64(Width::B1, 0)), args: Vec::new() });
+                    } else {
+                        insts.push(Inst { results, op: Op::Binary(Binary::Eq), args: vec![operand.clone(), Operand::Imm(constant)] });
+                    }
+                    Ok(flag)
+                };
+                let same_context = equal(&context, u64::from(return_to.context.0), &mut insts)?;
+                let same_target = equal(&target, return_to.pc, &mut insts)?;
+                let mut results = Vec::new();
+                let returns = fresh(Width::B1, &mut results)?;
+                insts.push(Inst { results, op: Op::Binary(Binary::And), args: vec![same_context, same_target] });
+                let exit = BlockId(base + u32::try_from(callee.blocks.len() + exits.len()).map_err(|_| "too many blocks")?);
+                exits.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::IndirectJump { context, target } });
+                Term::BranchIf { cond: returns, yes: continuation.clone(), no: Edge { block: exit, args: Vec::new() } }
+            }
+        };
+        out.blocks.push(Block { params, insts, term });
+    }
+    out.blocks.extend(exits);
+    verify(&out).map_err(|e| format!("inlining @{} at bb{}: {e}", callee.name, at.0))?;
+    Ok((out, map))
+}
+
+/// Whether `f`'s control-flow graph has no cycle reachable from the entry block.
+pub fn is_acyclic(f: &Function) -> bool {
+    // 0: unvisited, 1: on the depth-first path, 2: finished.
+    let mut state = vec![0u8; f.blocks.len()];
+    let mut stack = vec![(0usize, 0usize)];
+    if f.blocks.is_empty() {
+        return true;
+    }
+    state[0] = 1;
+    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+        let successor = f.blocks[block].term.edges().nth(*next).map(|e| e.block.0 as usize);
+        *next += 1;
+        match successor {
+            Some(to) if to >= f.blocks.len() => return false,
+            Some(to) => match state[to] {
+                0 => {
+                    state[to] = 1;
+                    stack.push((to, 0));
+                }
+                1 => return false,
+                _ => {}
+            },
+            None => {
+                state[block] = 2;
+                stack.pop();
+            }
+        }
+    }
+    true
+}
+
+/// One more than the largest value ID of `f`.
+fn next_value(f: &Function) -> u32 {
+    value_widths(f).keys().next_back().map_or(0, |id| id.0 + 1)
+}
+
+fn value_widths(f: &Function) -> BTreeMap<ValueId, Width> {
+    let params = f.params.iter().chain(f.blocks.iter().flat_map(|b| &b.params));
+    let results = f.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| &i.results);
+    params.chain(results).map(|b| (b.id, b.width)).collect()
+}
+
+/// The width of a renumbered callee operand.
+fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>, shift: u32) -> Result<Width, String> {
+    match op {
+        Operand::Imm(bits) => Ok(bits.width()),
+        Operand::Value(id) => widths.get(&ValueId(id.0 - shift)).copied().ok_or_else(|| format!("undefined value %{}", id.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

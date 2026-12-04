@@ -132,3 +132,78 @@ fn unmodeled_values_never_yield_witnesses() -> Result<(), String> {
     assert!(matches!(results[1], Verdict::Unknown(_)), "{:?}", results[1]);
     Ok(())
 }
+
+/// A callee-style spill below the entry stack pointer before the branch; nothing reads
+/// the spilled value, but the store's address decides whether the path is valid.
+const SPILL: &str = "fn @spill(%x: bv32) -> bv32 {
+  entry:
+    %sp: bv32 = read_reg[13, bv32]
+    %slot: bv32 = sub %sp, 8:bv32
+    write_mem[bv32, le, align=4] %slot, %x
+    %big: bv1 = ult 100:bv32, %x
+    br_if %big, large, small
+  large:
+    ret %x
+  small:
+    ret 0:bv32
+}";
+
+fn frame_verdicts(f: &Function, private: bool, run: impl FnOnce(&Scope<'_, '_>) -> Result<Vec<Verdict>, String>) -> Result<Vec<Verdict>, String> {
+    let facts = analyze(f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let frame = ir_analysis::frame::recover(f, &arch_gba::AAPCS)?;
+    run(&Scope { function: f, facts: &facts, readonly: &image, frame: private.then_some(&frame), limits: Limits::default() })
+}
+
+#[test]
+fn private_stack_stores_keep_later_queries_exact() -> Result<(), String> {
+    let f = parse(SPILL)?;
+    let queries = |scope: &Scope<'_, '_>| Ok(vec![
+        reach(scope, BlockId(1))?,
+        assert(scope, BlockId(1), &value(0), Cmp::Ugt, 100)?,
+        assert(scope, BlockId(1), &value(0), Cmp::Ugt, 200)?,
+    ]);
+    let [reached, proved, refuted] = frame_verdicts(&f, true, queries)?.try_into().map_err(|_| "three verdicts")?;
+    let Verdict::Witnessed(Witness { params, .. }) = reached else { return Err(format!("{reached:?}")) };
+    assert!(params[0].low_u64() > 100, "{params:?}");
+    assert_eq!(proved, Verdict::Proved);
+    let Verdict::Witnessed(Witness { value: Some(v), .. }) = refuted else { return Err(format!("{refuted:?}")) };
+    assert!((101..=200).contains(&v.low_u64()), "{v:?}");
+    // Spilled and reloaded: exact through the frame, an unmodeled load without it.
+    let reload = parse(&SPILL.replace(
+        "%big: bv1 = ult 100:bv32, %x",
+        "%back: bv32 = read_mem[bv32, le, align=4] %slot\n    %big: bv1 = ult 100:bv32, %back",
+    ))?;
+    let [exact] = frame_verdicts(&reload, true, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    let Verdict::Witnessed(Witness { params, .. }) = exact else { return Err(format!("{exact:?}")) };
+    assert!(params[0].low_u64() > 100, "{params:?}");
+    let [unmodeled] = frame_verdicts(&reload, false, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert!(matches!(unmodeled, Verdict::Unknown(_)), "{unmodeled:?}");
+    Ok(())
+}
+
+/// An unused load (a literal-pool read, say) only constrains a path by whether it
+/// faults, which an aligned constant address never does under the RAM contract.
+#[test]
+fn unused_loads_constrain_private_stack_paths_by_their_faults() -> Result<(), String> {
+    let load = |address: &str| SPILL.replace(
+        "%big: bv1 = ult 100:bv32, %x",
+        &format!("%pool: bv32 = read_mem[bv32, le, align=4] {address}\n    %big: bv1 = ult 100:bv32, %x"),
+    );
+    // A constant address, and one the value facts prove aligned (outside the slice).
+    for address in ["0x1000:bv32", "%scaled"] {
+        let text = load(address).replace("  entry:\n", "  entry:\n    %scaled: bv32 = shl %x, 2:bv32\n");
+        let [reached] = frame_verdicts(&parse(&text)?, true, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
+            .try_into().map_err(|_| "one verdict")?;
+        let Verdict::Witnessed(Witness { params, .. }) = reached else { return Err(format!("{reached:?}")) };
+        assert!(params[0].low_u64() > 100, "{params:?}");
+    }
+    // A misaligned word load faults on every path.
+    let misaligned = parse(&load("0x1002:bv32"))?;
+    let [never] = frame_verdicts(&misaligned, true, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert_eq!(never, Verdict::Proved);
+    Ok(())
+}

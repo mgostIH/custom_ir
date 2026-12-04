@@ -127,7 +127,7 @@ impl<'a, 'i> Memory<'a, 'i> {
                 return None;
             }
             let word = byte_order(s, *state.0.get(&cell)?, access.endian);
-            let covered = valid_stack_access(s, address, access)?;
+            let covered = valid_ram_access(s, address, access)?;
             return Some(Load { word, covered, complete: true });
         }
         self.table_load(s, access, address, fact)
@@ -155,7 +155,7 @@ impl<'a, 'i> Memory<'a, 'i> {
                     return None;
                 }
                 let address = (*operands.first()?)?;
-                let valid = valid_stack_access(s, address, access)?;
+                let valid = valid_ram_access(s, address, access)?;
                 if let Some(&Some(word)) = operands.get(1)
                     && s.width(word) == u32::from(access.width.bits())
                 {
@@ -333,7 +333,22 @@ fn byte_count(access: Access) -> Option<u64> {
         .then_some(u64::from(access.width.bits() / 8))
 }
 
-fn valid_stack_access(s: &mut Terms, address: Term, access: Access) -> Option<Term> {
+/// Whether an access completes in ordinary byte RAM at every address `fact` admits
+/// (see [`valid_ram_access`]).
+pub(super) fn never_faults(fact: AbsVal, access: Access) -> bool {
+    let Some(bytes) = byte_count(access) else { return false };
+    let width = fact.width().bits();
+    let mask = u64::from(access.align) - 1;
+    let aligned = mask == 0 || fact.known_bits().is_some_and(|(zero, _)| zero & mask == mask);
+    let nonwrapping = width < 64
+        || bytes <= u64::from(access.align)
+        || fact.unsigned().is_some_and(|(_, hi)| hi <= u64::MAX - (bytes - 1));
+    (1..=64).contains(&width) && aligned && nonwrapping
+}
+
+/// Where an access to ordinary byte RAM completes: aligned, and within the 64-bit
+/// address space. `None` for accesses the model does not describe.
+pub(super) fn valid_ram_access(s: &mut Terms, address: Term, access: Access) -> Option<Term> {
     let bytes = byte_count(access)?;
     let width = s.width(address);
     if !(1..=64).contains(&width) {
@@ -592,7 +607,7 @@ mod tests {
         let at_limit = s.bv_u64(u64::MAX - 3, 64);
         let wraps = s.bv_u64(u64::MAX - 2, 64);
         let (tt, ff) = (s.tt(), s.ff());
-        assert_eq!(valid_stack_access(&mut s, at_limit, access), Some(tt));
-        assert_eq!(valid_stack_access(&mut s, wraps, access), Some(ff));
+        assert_eq!(valid_ram_access(&mut s, at_limit, access), Some(tt));
+        assert_eq!(valid_ram_access(&mut s, wraps, access), Some(ff));
     }
 }

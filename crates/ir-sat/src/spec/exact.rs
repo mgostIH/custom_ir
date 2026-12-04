@@ -11,7 +11,7 @@ use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region, RegionKind,
     Source, Verdict, native::replay, proof::{Certified, query},
 };
-use crate::frontier::{Frontier, back_edge, rpo_ranks};
+use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
 
 // Term construction work: bounds scans and constant-folded, wide bitvector operations.
@@ -188,8 +188,8 @@ fn is_false(s: &Terms, t: Term) -> bool {
 struct Cursor {
     state: State,
     block: usize,
-    /// Most block entries along any path the state stands for.
-    depth: usize,
+    /// Block entries along each path the state stands for.
+    depths: Depths,
     next_inst: usize,
     epoch: usize,
 }
@@ -206,14 +206,12 @@ struct Paths {
 }
 
 impl Paths {
-    /// Queues `cursor`, merged into a waiting state at the same point if possible; a
-    /// path over the block budget is clipped first. Returns the merge work.
-    fn push(&mut self, s: &mut Terms, cursor: Cursor) -> usize {
-        if is_false(s, cursor.state.path) {
-            return 0;
-        }
-        if cursor.depth > self.max_blocks {
-            self.clipped = s.or2(self.clipped, cursor.state.path);
+    /// Queues `cursor`, merged into a waiting state at the same point if possible; the
+    /// part of its path over the block budget is clipped first. Returns the merge work.
+    fn push(&mut self, s: &mut Terms, mut cursor: Cursor) -> usize {
+        if is_false(s, cursor.state.path)
+            || !cursor.depths.clip(s, self.max_blocks, &mut cursor.state.path, &mut self.clipped)
+        {
             return 0;
         }
         let key = (cursor.epoch, self.rank[cursor.block], cursor.next_inst, cursor.state.stores.len());
@@ -223,7 +221,7 @@ impl Paths {
                 return Some(cursor);
             }
             work += queued.state.size();
-            queued.depth = queued.depth.max(cursor.depth);
+            queued.depths.join(s, queued.state.path, cursor.state.path, cursor.depths);
             queued.state.join(s, cursor.state);
             None
         });
@@ -243,9 +241,9 @@ impl Paths {
         None
     }
 
-    /// Follows `edge` out of block `from` (entered `depth` times, in `epoch`). Returns the
-    /// merge work.
-    fn edge(&mut self, s: &mut Terms, f: &Function, (from, depth, epoch): (usize, usize, usize), mut state: State, edge: &Edge) -> usize {
+    /// Follows `edge` out of block `from` (in `epoch`), one more block entry on each
+    /// path. Returns the merge work.
+    fn edge(&mut self, s: &mut Terms, f: &Function, (from, epoch): (usize, usize), mut depths: Depths, mut state: State, edge: &Edge) -> usize {
         if is_false(s, state.path) {
             return 0;
         }
@@ -254,7 +252,8 @@ impl Paths {
         let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
         state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
         let epoch = epoch + usize::from(back_edge(&self.rank, from, block));
-        self.push(s, Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0, epoch })
+        depths.step();
+        self.push(s, Cursor { state, depths, block, next_inst: 0, epoch })
     }
 }
 
@@ -394,10 +393,11 @@ impl Engine<'_> {
             frontier: Frontier::new(), rank: rpo_ranks(function), clipped: self.s.ff(),
             max_blocks: limits.max_blocks, remaining: limits.max_states,
         };
-        paths.push(&mut self.s, Cursor { state, block: 0, depth: 1, next_inst: 0, epoch: 0 });
+        let depths = Depths::new(&mut self.s, 1);
+        paths.push(&mut self.s, Cursor { state, block: 0, depths, next_inst: 0, epoch: 0 });
         let mut result = Summary::new(&mut self.s);
-        'path: while let Some(Cursor { mut state, block, depth, next_inst, epoch }) = paths.pop(&mut self.s) {
-            let from = (block, depth, epoch);
+        'path: while let Some(Cursor { mut state, block, depths, next_inst, epoch }) = paths.pop(&mut self.s) {
+            let from = (block, epoch);
             let body = &function.blocks[block];
             for (index, inst) in body.insts.iter().enumerate().skip(next_inst) {
                 self.spend(1)?;
@@ -430,7 +430,7 @@ impl Engine<'_> {
                                 // Events advance ordinals only on paths where this store is observable.
                                 let mut other = self.fork(&state)?;
                                 other.path = skipped;
-                                let cursor = Cursor { state: other, block, depth, next_inst: index + 1, epoch };
+                                let cursor = Cursor { state: other, block, depths: depths.clone(), next_inst: index + 1, epoch };
                                 let work = paths.push(&mut self.s, cursor);
                                 self.spend(work)?;
                             }
@@ -458,7 +458,7 @@ impl Engine<'_> {
             }
             match (&body.term, exit) {
                 (ast::Term::Jump(edge), _) => {
-                    let work = paths.edge(&mut self.s, function, from, state, edge);
+                    let work = paths.edge(&mut self.s, function, from, depths, state, edge);
                     self.spend(work)?;
                 }
                 (ast::Term::BranchIf { cond, yes, no }, _) => {
@@ -469,17 +469,17 @@ impl Engine<'_> {
                     let skipped = self.s.and2(state.path, not_cond);
                     if is_false(&self.s, taken) {
                         state.path = skipped;
-                        let work = paths.edge(&mut self.s, function, from, state, no);
+                        let work = paths.edge(&mut self.s, function, from, depths, state, no);
                         self.spend(work)?;
                     } else {
                         if !is_false(&self.s, skipped) {
                             let mut other = self.fork(&state)?;
                             other.path = skipped;
-                            let work = paths.edge(&mut self.s, function, from, other, no);
+                            let work = paths.edge(&mut self.s, function, from, depths.clone(), other, no);
                             self.spend(work)?;
                         }
                         state.path = taken;
-                        let work = paths.edge(&mut self.s, function, from, state, yes);
+                        let work = paths.edge(&mut self.s, function, from, depths, state, yes);
                         self.spend(work)?;
                     }
                 }

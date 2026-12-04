@@ -22,7 +22,7 @@ use ir_eval::{Event, Executable, Exit, MachineEnv};
 use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 
 use super::ObservationKind;
-use crate::frontier::{Frontier, back_edge, rpo_ranks};
+use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
 
 /// The callee-private stack frame `[sp - frame, sp)` below the entry stack pointer, as in
@@ -227,40 +227,101 @@ impl State {
 
     /// Folds in `other`, which reached the same point along a disjoint path with as many
     /// events and the same `sp_branched`: each differing term becomes
-    /// `ite(other.path, theirs, ours)`. Values defined on only one side are dropped;
-    /// verified SSA makes every value used later dominate the join. Hands `other` back
-    /// when the register sets differ.
-    fn join(&mut self, s: &mut Terms, other: State) -> Result<(), State> {
+    /// `ite(choice, theirs, ours)`, `choice` holding on `other`'s path. Values defined on
+    /// only one side are dropped; verified SSA makes every value used later dominate the
+    /// join. Hands `other` back when the register sets differ.
+    ///
+    /// Under a private stack, which accesses the contract keeps out of the frame is read
+    /// off each path's own address terms. The states then stay apart when a differing
+    /// term mentions the entry stack pointer on one side only, and `choice` is a fresh
+    /// variable (its definition goes into `defined`), so a merged term mentions the stack
+    /// pointer exactly when the terms it chooses between do.
+    fn join(&mut self, s: &mut Terms, other: State, deps: Option<&mut SpDeps>, defined: &mut Term) -> Result<(), State> {
         if !self.registers.keys().eq(other.registers.keys()) {
             return Err(other);
         }
-        let path = other.path;
+        let choice = match deps {
+            None => other.path,
+            Some(deps) => {
+                if !self.same_provenance(s, &other, deps) {
+                    return Err(other);
+                }
+                let choice = s.declare_bool("merge");
+                let definition = s.eq(choice, other.path);
+                *defined = s.and2(*defined, definition);
+                choice
+            }
+        };
         self.values.retain(|id, _| other.values.contains_key(id));
         let mut ids: Vec<ValueId> = self.values.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
             if let Some(ours) = self.values.get_mut(&id) {
-                merge(s, path, ours, other.values[&id]);
+                merge(s, choice, ours, other.values[&id]);
             }
         }
         for (id, ours) in &mut self.registers {
-            merge(s, path, ours, other.registers[id]);
+            merge(s, choice, ours, other.registers[id]);
         }
-        merge(s, path, &mut self.memory, other.memory);
+        merge(s, choice, &mut self.memory, other.memory);
         for ((tag, value), (their_tag, their_value)) in self.events.iter_mut().zip(other.events) {
-            merge(s, path, tag, their_tag);
-            merge(s, path, value, their_value);
+            merge(s, choice, tag, their_tag);
+            merge(s, choice, value, their_value);
         }
-        self.path = s.or2(self.path, path);
+        self.path = s.or2(self.path, other.path);
         Ok(())
+    }
+
+    /// Whether every term that differs between the states mentions the entry stack
+    /// pointer on both sides or on neither.
+    fn same_provenance(&self, s: &Terms, other: &State, deps: &mut SpDeps) -> bool {
+        let values = self.values.iter().filter_map(|(id, &ours)| Some((ours, *other.values.get(id)?)));
+        let registers = self.registers.iter().map(|(id, &ours)| (ours, other.registers[id]));
+        let events = self.events.iter().zip(&other.events)
+            .flat_map(|(&(tag, value), &(their_tag, their_value))| [(tag, their_tag), (value, their_value)]);
+        let mut pairs = values.chain(registers).chain(events).chain([(self.memory, other.memory)]);
+        pairs.all(|(ours, theirs)| ours == theirs || deps.derived(s, ours) == deps.derived(s, theirs))
+    }
+}
+
+/// Which terms mention the entry stack pointer, memoized (see `PrivateStack`).
+struct SpDeps {
+    sp: Term,
+    memo: HashMap<Term, bool>,
+}
+
+impl SpDeps {
+    fn derived(&mut self, s: &Terms, t: Term) -> bool {
+        let mut stack = vec![t];
+        while let Some(&x) = stack.last() {
+            if self.memo.contains_key(&x) {
+                stack.pop();
+                continue;
+            }
+            if x == self.sp {
+                self.memo.insert(x, true);
+                stack.pop();
+                continue;
+            }
+            let args = s.args(x);
+            let pending: Vec<Term> = args.iter().copied().filter(|a| !self.memo.contains_key(a)).collect();
+            if pending.is_empty() {
+                let derived = args.iter().any(|a| self.memo[a]);
+                self.memo.insert(x, derived);
+                stack.pop();
+            } else {
+                stack.extend(pending);
+            }
+        }
+        self.memo[&t]
     }
 }
 
 struct Cursor {
     state: State,
     block: usize,
-    /// Most block entries along any path the state stands for.
-    depth: usize,
+    /// Block entries along each path the state stands for.
+    depths: Depths,
     epoch: usize,
 }
 
@@ -273,13 +334,17 @@ struct Paths {
     clipped: Term,
     max_blocks: usize,
     remaining: usize,
+    /// Definitions of the merge choices (see `State::join`).
+    defined: Term,
 }
 
 impl Paths {
-    /// Follows `edge` out of block `from` (entered `depth` times, in `epoch`): queues
-    /// the state, merged into a waiting one at the same point if possible; a path over
-    /// the block budget is clipped first.
-    fn enter(&mut self, s: &mut Terms, f: &Function, (from, depth, epoch): (usize, usize, usize), mut state: State, edge: &Edge) {
+    /// Follows `edge` out of block `from` (in `epoch`, with the block counts `depths`),
+    /// one more block entry on each path, and queues the state.
+    fn enter(
+        &mut self, s: &mut Terms, deps: &mut Option<SpDeps>, f: &Function,
+        (from, epoch, mut depths): (usize, usize, Depths), mut state: State, edge: &Edge,
+    ) {
         if is_false(s, state.path) {
             return;
         }
@@ -288,28 +353,29 @@ impl Paths {
         let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
         state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
         let epoch = epoch + usize::from(back_edge(&self.rank, from, block));
-        self.push(s, Cursor { state, depth: depth.saturating_add(1), block, epoch });
+        depths.step();
+        self.push(s, deps, Cursor { state, depths, block, epoch });
     }
 
-    /// Queues `cursor`, merged into a waiting state at the same point if possible. States
-    /// that branched on the stack pointer stay apart: merging puts their path conditions,
-    /// which mention the stack pointer, into every merged address, and a phi of constant
-    /// addresses would then read as stack-derived, changing which frame assumptions hold.
-    fn push(&mut self, s: &mut Terms, cursor: Cursor) {
-        if cursor.depth > self.max_blocks {
-            self.clipped = s.or2(self.clipped, cursor.state.path);
+    /// Queues `cursor`, merged into a waiting state at the same point if possible; the
+    /// part of its path over the block budget is clipped first. States that branched on
+    /// the stack pointer stay apart: their path conditions mention the stack pointer, and
+    /// so would every merged term, changing which frame assumptions hold.
+    fn push(&mut self, s: &mut Terms, deps: &mut Option<SpDeps>, mut cursor: Cursor) {
+        if !cursor.depths.clip(s, self.max_blocks, &mut cursor.state.path, &mut self.clipped) {
             return;
         }
         let branched = cursor.state.sp_branched;
         let key = (cursor.epoch, self.rank[cursor.block], cursor.state.events.len(), branched);
+        let defined = &mut self.defined;
         self.frontier.insert(key, cursor, |queued, cursor| {
             if branched {
                 return Some(cursor);
             }
-            let depth = cursor.depth;
-            match queued.state.join(s, cursor.state) {
+            let (ours, theirs) = (queued.state.path, cursor.state.path);
+            match queued.state.join(s, cursor.state, deps.as_mut(), defined) {
                 Ok(()) => {
-                    queued.depth = queued.depth.max(depth);
+                    queued.depths.join(s, ours, theirs, cursor.depths);
                     None
                 }
                 Err(state) => Some(Cursor { state, ..cursor }),
@@ -363,7 +429,8 @@ struct Engine {
     relaxed: Term,
     /// `(low, size)` of the private frame over 64-bit addresses, with the entry SP.
     window: Option<(Term, u64, Term)>,
-    sp_memo: HashMap<Term, bool>,
+    /// Present with `window`.
+    deps: Option<SpDeps>,
 }
 
 impl Engine {
@@ -398,7 +465,7 @@ impl Engine {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, reads: BTreeMap::new(), tags: HashMap::new(), domain, window,
-            sp_memo: HashMap::new(),
+            deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
         })
     }
 
@@ -414,30 +481,14 @@ impl Engine {
             .or_insert_with(|| s.declare_bv(&format!("host{ordinal}_{}", width.bits()), u32::from(width.bits())))
     }
 
-    /// Whether `t` depends on the entry stack pointer.
-    fn stack_derived(&mut self, t: Term, sp: Term) -> bool {
-        let mut stack = vec![t];
-        while let Some(&x) = stack.last() {
-            if self.sp_memo.contains_key(&x) {
-                stack.pop();
-                continue;
-            }
-            if x == sp {
-                self.sp_memo.insert(x, true);
-                stack.pop();
-                continue;
-            }
-            let args = self.s.args(x);
-            let pending: Vec<Term> = args.iter().copied().filter(|a| !self.sp_memo.contains_key(a)).collect();
-            if pending.is_empty() {
-                let derived = args.iter().any(|a| self.sp_memo[a]);
-                self.sp_memo.insert(x, derived);
-                stack.pop();
-            } else {
-                stack.extend(pending);
-            }
+    /// Drops a path that reaches an operation outside the model when no input takes it
+    /// (a merged state can carry an arm that no single path reaches); otherwise reports
+    /// `what`.
+    fn unreachable_or(&mut self, path: Term, defined: Term, what: &str) -> Result<(), String> {
+        match self.s.check_sat_assuming(&[self.domain, defined, path]) {
+            SolveResult::Unsat(_) => Ok(()),
+            SolveResult::Sat(_) | SolveResult::Unknown(_) => Err(what.into()),
         }
-        self.sp_memo[&t]
     }
 
     /// A transfer of `count` bytes at 64-bit `address`. Returns the fault condition.
@@ -457,9 +508,9 @@ impl Engine {
         let misaligned = s.not(aligned);
         let fault = s.or2(misaligned, wraps);
         // An empty frame has nothing to keep other accesses out of.
-        if let Some((lo, size, sp)) = self.window
+        if let Some((lo, size, _)) = self.window
             && size != 0
-            && !self.stack_derived(raw, sp)
+            && !self.deps.as_mut().is_some_and(|deps| deps.derived(&self.s, raw))
         {
             // Contract: this access stays outside the private frame.
             let s = &mut self.s;
@@ -499,11 +550,11 @@ impl Engine {
         };
         let mut paths = Paths {
             frontier: Frontier::new(), rank: rpo_ranks(f), clipped: none, max_blocks: limits.max_blocks,
-            remaining: limits.max_states,
+            remaining: limits.max_states, defined: s.tt(),
         };
-        paths.push(s, Cursor { state: start, block: 0, depth: 1, epoch: 0 });
-        'path: while let Some(Cursor { mut state, block, depth, epoch }) = paths.pop(&mut self.s) {
-            let from = (block, depth, epoch);
+        let depths = Depths::new(s, 1);
+        paths.push(s, &mut self.deps, Cursor { state: start, block: 0, depths, epoch: 0 });
+        'path: while let Some(Cursor { mut state, block, depths, epoch }) = paths.pop(&mut self.s) {
             let body = &f.blocks[block];
             for inst in &body.insts {
                 let s = &mut self.s;
@@ -573,8 +624,14 @@ impl Engine {
                         let none = self.s.bv_zero(1);
                         state.events.push((tag, none));
                     }
-                    Op::Trap(_) => return Err("RAM equivalence does not model trap events".into()),
-                    Op::Fp(_) => return Err("RAM equivalence does not support floating point".into()),
+                    Op::Trap(_) => {
+                        self.unreachable_or(state.path, paths.defined, "RAM equivalence does not model trap events")?;
+                        continue 'path;
+                    }
+                    Op::Fp(_) => {
+                        self.unreachable_or(state.path, paths.defined, "RAM equivalence does not support floating point")?;
+                        continue 'path;
+                    }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect) => {
@@ -589,18 +646,18 @@ impl Engine {
             }
             let s = &mut self.s;
             match &body.term {
-                ast::Term::Jump(edge) => paths.enter(s, f, from, state, edge),
+                ast::Term::Jump(edge) => paths.enter(s, &mut self.deps, f, (block, epoch, depths), state, edge),
                 ast::Term::BranchIf { cond, yes, no } => {
                     let cond = state.operand(s, cond);
                     let cond = is_set(s, cond);
-                    state.sp_branched |= self.window.is_some_and(|(_, _, sp)| self.stack_derived(cond, sp));
+                    state.sp_branched |= self.deps.as_mut().is_some_and(|deps| deps.derived(&self.s, cond));
                     let s = &mut self.s;
                     let not_cond = s.not(cond);
                     let mut other = state.clone();
                     other.path = s.and2(state.path, not_cond);
                     state.path = s.and2(state.path, cond);
-                    paths.enter(s, f, from, other, no);
-                    paths.enter(s, f, from, state, yes);
+                    paths.enter(s, &mut self.deps, f, (block, epoch, depths.clone()), other, no);
+                    paths.enter(s, &mut self.deps, f, (block, epoch, depths), state, yes);
                 }
                 ast::Term::Return(values) => {
                     let values: Vec<Term> = values.iter().map(|v| state.operand(s, v)).collect();
@@ -613,11 +670,16 @@ impl Engine {
                     let target = low(s, target, 64);
                     finish(s, &mut summary, state, JUMP, &[], Some((context, target)));
                 }
-                ast::Term::Call { .. } => return Err("RAM equivalence does not model calls".into()),
-                ast::Term::TrapExit(_) => return Err("RAM equivalence does not model trap exits".into()),
+                ast::Term::Call { .. } => {
+                    self.unreachable_or(state.path, paths.defined, "RAM equivalence does not model calls")?;
+                }
+                ast::Term::TrapExit(_) => {
+                    self.unreachable_or(state.path, paths.defined, "RAM equivalence does not model trap exits")?;
+                }
             }
         }
         summary.clipped = paths.clipped;
+        self.domain = self.s.and2(self.domain, paths.defined);
         Ok(summary)
     }
 

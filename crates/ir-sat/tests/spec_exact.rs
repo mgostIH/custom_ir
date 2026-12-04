@@ -496,3 +496,34 @@ fn restoring_division_loop_matches_udiv_and_urem() -> Result<(), String> {
     assert_ne!(witness.binary_outputs.outputs[1], witness.spec_outputs.outputs[1]);
     Ok(())
 }
+
+#[test]
+fn merged_paths_keep_their_own_block_counts() -> Result<(), String> {
+    // Both paths enter four blocks, through prefixes of three and two blocks.
+    let binary = parse("fn @skip(%x: bv1) -> bv1 {
+        entry:
+            br_if %x, long, join(0:bv1)
+        long:
+            jump join(1:bv1)
+        join(%skip: bv1):
+            br_if %skip, end, extra
+        extra:
+            jump end
+        end:
+            ret 0:bv1
+    }")?;
+    let spec = parse("fn @spec(%x: bv1) -> bv1 { entry: ret 0:bv1 }")?;
+    let args = vec![Source::Register(RegId(0))];
+    let contract = Contract {
+        registers: [(RegId(0), range(Width::B1, 0, 1))].into(),
+        binary_args: args.clone(),
+        spec_args: args,
+        outputs: vec![(Output::Return(0), Output::Return(0))],
+        ..Contract::default()
+    };
+    prove(&binary, &spec, &contract, ExactLimits { max_blocks: 4, ..ExactLimits::default() })?;
+    let short = ExactLimits { max_blocks: 3, ..ExactLimits::default() };
+    let err = exact(&binary, &spec, &contract, short).expect_err("clipped paths are not equivalence");
+    assert!(err.contains("incomplete"), "{err}");
+    Ok(())
+}

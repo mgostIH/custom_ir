@@ -156,7 +156,7 @@ fn build(
         return Err(Stop::Unsupported);
     }
     let frame = frame.filter(|f| f.contract() == FrameContract::AbiPrivateLocals);
-    let needed = dependencies(f, at, outputs, &plan, frame, graph_work)?;
+    let needed = dependencies(f, at, outputs, &plan, frame.map(|frame| (frame, &memory)), graph_work)?;
     let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
     let mut s = Solver::with_config(config);
     let lost = s.ff();
@@ -204,13 +204,12 @@ fn dependencies(
     at: BlockId,
     outputs: &[&Operand],
     plan: &cfg::Plan<'_>,
-    frame: Option<&Frame>,
+    frame: Option<(&Frame, &memory::Memory<'_, '_>)>,
     graph_work: usize,
 ) -> ResultOf<Slice> {
-    let policy = if frame.is_some() {
-        MemoryPolicy::PlainRam { frame }
-    } else {
-        MemoryPolicy::Generic
+    let policy = match frame {
+        Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
+        None => MemoryPolicy::Generic,
     };
     let graph = SliceGraph::build_bounded(f, policy, graph_work).map_err(|_| Stop::Limit)?;
     let mut needed = Slice::default();
@@ -239,6 +238,21 @@ fn dependencies(
             && !needed.sites.contains(&Site::Term(block_id))
         {
             extend(&mut needed, Seed::BranchCondition(block_id))?;
+        }
+    }
+    // A store to the private frame narrows the path by its address and replaces a
+    // frame cell: its address is needed even when no output reads the stored value.
+    if let Some((_, memory)) = frame {
+        for &block in &plan.order {
+            let block_id = BlockId(block as u32);
+            for (i, inst) in f.blocks[block].insts.iter().enumerate() {
+                if let (Op::WriteMem(_), Some(address @ Operand::Value(id))) = (&inst.op, inst.args.first())
+                    && memory.stack_offset((block_id, i)).is_some()
+                    && seen.insert(*id)
+                {
+                    extend(&mut needed, Seed::Operand(address))?;
+                }
+            }
         }
     }
     Ok(needed)
@@ -583,8 +597,19 @@ impl Encoder<'_, '_> {
                 if selected {
                     self.load(facts, site, inst, *access, state, reach)?;
                 } else if self.plain_ram {
-                    // Its omitted address may fault under the RAM contract.
-                    self.lose(*reach);
+                    // Its value is unused, but under the RAM contract the access may
+                    // fault: the path goes on only where it does not.
+                    let valid = match self.operand(&inst.args[0]) {
+                        Ok(address) => memory::valid_ram_access(&mut self.s, address, *access),
+                        Err(Stop::Limit) => return Err(Stop::Limit),
+                        Err(Stop::Unsupported | Stop::Invalid(_)) => facts.operand(site.0, &inst.args[0])
+                            .filter(|&fact| memory::never_faults(fact, *access))
+                            .map(|_| self.s.tt()),
+                    };
+                    match valid {
+                        Some(valid) => *reach = self.s.and2(*reach, valid),
+                        None => self.lose(*reach),
+                    }
                 }
             }
             Op::WriteMem(access) => {

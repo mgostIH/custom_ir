@@ -475,3 +475,94 @@ fn conditional_stores_in_a_loop_merge_per_iteration() -> Result<(), String> {
     assert_ne!(cex.left, cex.right);
     Ok(())
 }
+
+/// Merged states keep each path's own reading of stack provenance: the constant address
+/// on one arm stays outside the frame although the other arm's address is a frame slot.
+#[test]
+fn joins_keep_per_path_stack_provenance() -> Result<(), String> {
+    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let probe = parse("fn @probe(%x: bv1) -> bv1 {
+        entry:
+            %sp: bv64 = read_reg[13, bv64]
+            %slot: bv64 = sub %sp, 8:bv64
+            br_if %x, load(%slot), load(0:bv64)
+        load(%p: bv64):
+            %byte: bv8 = read_mem[bv8, le, align=1] %p
+            %low: bv1 = eq %sp, 8:bv64
+            %other: bv1 = not %x
+            %r: bv1 = and %low, %other
+            ret %r
+    }")?;
+    let zero = parse("fn @zero(%x: bv1) -> bv1 { entry: ret 0:bv1 }")?;
+    equivalent(&probe, &zero, &tight)
+}
+
+/// Both paths enter four blocks, through prefixes of three and two blocks.
+const SKIP: &str = "fn @skip(%x: bv1) -> bv1 {
+    entry:
+        br_if %x, long, join(0:bv1)
+    long:
+        jump join(1:bv1)
+    join(%skip: bv1):
+        br_if %skip, end, extra
+    extra:
+        jump end
+    end:
+        ret 0:bv1
+}";
+
+#[test]
+fn merged_paths_keep_their_own_block_counts() -> Result<(), String> {
+    let skip = parse(SKIP)?;
+    let zero = parse("fn @zero(%x: bv1) -> bv1 { entry: ret 0:bv1 }")?;
+    let limits = RamLimits { max_blocks: 4, ..RamLimits::default() };
+    assert!(verify_ram_equivalence(&skip, &zero, &FLAT, limits)?.is_none());
+    let short = RamLimits { max_blocks: 3, ..RamLimits::default() };
+    let error = verify_ram_equivalence(&skip, &zero, &FLAT, short).expect_err("clipped paths are not equivalence");
+    assert!(error.contains("incomplete"), "{error}");
+    Ok(())
+}
+
+/// A merged state can carry an arm that no single path takes: reaching an operation
+/// outside the model there is no error, and an arm that folds away costs no states.
+#[test]
+fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
+    let zero = parse("fn @zero(%x: bv1, %v: bv8, %w: bv8) -> bv1 { entry: ret 0:bv1 }")?;
+    // 5 * 9 and 7 * 11 are never 55.
+    let constant = "fn @constant(%x: bv1, %v: bv8, %w: bv8) -> bv1 {
+        entry:
+            br_if %x, join(5:bv8, 9:bv8), join(7:bv8, 11:bv8)
+        join(%a: bv8, %b: bv8):
+            %product: bv8 = mul %a, %b
+            %hit: bv1 = eq %product, 55:bv8
+            br_if %hit, trap, ok
+        ok:
+            ret 0:bv1
+        trap:
+            trap_exit[7]
+    }";
+    equivalent(&parse(constant)?, &zero, &FLAT)?;
+    let long = parse(&constant.replace("trap_exit[7]", "jump d1\n d1:\n jump d2\n d2:\n jump d3\n d3:\n ret 1:bv1"))?;
+    let limits = RamLimits { max_states: 5, ..RamLimits::default() };
+    assert!(verify_ram_equivalence(&long, &zero, &FLAT, limits)?.is_none());
+    // b - a is 1 on both arms, though not as one constant.
+    let symbolic = "fn @symbolic(%x: bv1, %v: bv8, %w: bv8) -> bv1 {
+        entry:
+            %v1: bv8 = add %v, 1:bv8
+            %w1: bv8 = add %w, 1:bv8
+            br_if %x, join(%v, %v1), join(%w, %w1)
+        join(%a: bv8, %b: bv8):
+            %gap: bv8 = sub %b, %a
+            %one: bv1 = eq %gap, 1:bv8
+            br_if %one, ok, trap
+        ok:
+            ret 0:bv1
+        trap:
+            trap_exit[7]
+    }";
+    equivalent(&parse(symbolic)?, &zero, &FLAT)?;
+    let reachable = parse(&symbolic.replace("eq %gap, 1:bv8", "eq %gap, 2:bv8"))?;
+    let error = verify_ram_equivalence(&reachable, &zero, &FLAT, RamLimits::default()).expect_err("a reachable trap exit");
+    assert!(error.contains("trap exits"), "{error}");
+    Ok(())
+}

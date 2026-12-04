@@ -1,6 +1,6 @@
 //! Mnemonic-first IR text. Source locations are tracked independently of the AST.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter, Write};
 use std::str::FromStr;
 
@@ -31,6 +31,20 @@ use crate::span::Span;
 /// `itof[unsigned, bv64, f64, ieee]`, and `fconvert[f32, f64, ieee]`.
 /// The final operand is a `bv3` rounding mode, and the final result is `bv5` flags.
 pub fn parse(source: &str) -> Result<Function, String> {
+    Ok(parse_with_names(source)?.0)
+}
+
+/// The source names of a parsed function: block labels and named (`%name`) values, with
+/// the IDs the parser gave them. Numbered values (`%7`) keep their numbers and are not
+/// listed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Names {
+    pub blocks: BTreeMap<String, BlockId>,
+    pub values: BTreeMap<String, ValueId>,
+}
+
+/// [`parse`], also returning the source names.
+pub fn parse_with_names(source: &str) -> Result<(Function, Names), String> {
     Parser::new(source).function()
 }
 
@@ -764,7 +778,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn function(mut self) -> Result<Function, String> {
+    fn function(mut self) -> Result<(Function, Names), String> {
         self.expect("fn")?;
         let name = self.name()?;
         let params = self.parens(Self::binding)?;
@@ -795,12 +809,23 @@ impl<'a> Parser<'a> {
                 Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {}
             }
         }
-        Ok(Function {
-            name,
-            params,
-            returns,
-            blocks,
-        })
+        let names = Names {
+            blocks: self.block_defs.iter().map(|(&name, &id)| (name.to_owned(), id)).collect(),
+            values: self
+                .value_names
+                .iter()
+                .flat_map(|v| v.names.iter().map(|(&name, &id)| (name.to_owned(), id)))
+                .collect(),
+        };
+        Ok((
+            Function {
+                name,
+                params,
+                returns,
+                blocks,
+            },
+            names,
+        ))
     }
 }
 
