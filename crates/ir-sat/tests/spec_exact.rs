@@ -341,3 +341,158 @@ fn rejected_memory_operations_cannot_count_as_successful_returns() -> Result<(),
     assert!(exact(&func, &func, &contract, ExactLimits::default()).is_err());
     Ok(())
 }
+
+/// One full-range 32-bit register argument and one returned word.
+fn word_contract() -> Contract {
+    let args = vec![Source::Register(RegId(0))];
+    Contract {
+        registers: [(RegId(0), range(Width::B32, 0, u64::from(u32::MAX)))].into(),
+        binary_args: args.clone(),
+        spec_args: args,
+        outputs: vec![(Output::Return(0), Output::Return(0))],
+        ..Contract::default()
+    }
+}
+
+/// A bit-serial CRC step with an `if` per iteration: 2^32 paths, unless the arms (one
+/// block against two) merge before the back edge.
+const CRC_BRANCHING: &str = "fn @crc(%x: bv32) -> bv32 {
+    entry:
+        jump head(0:bv8, %x)
+    head(%i: bv8, %v: bv32):
+        %done: bv1 = eq %i, ITER:bv8
+        br_if %done, end(%v), body
+    body:
+        %low: bv1 = trunc[bv1] %v
+        %shifted: bv32 = lshr %v, 1:bv32
+        br_if %low, odd, even(%shifted)
+    odd:
+        %mixed: bv32 = xor %shifted, 0xedb88320:bv32
+        jump even(%mixed)
+    even(%next: bv32):
+        %step: bv8 = add %i, 1:bv8
+        jump head(%step, %next)
+    end(%r: bv32):
+        ret %r
+}";
+
+const CRC_MASKED: &str = "fn @crc(%x: bv32) -> bv32 {
+    entry:
+        jump head(0:bv8, %x)
+    head(%i: bv8, %v: bv32):
+        %done: bv1 = eq %i, ITER:bv8
+        br_if %done, end(%v), body
+    body:
+        %low: bv32 = and %v, 1:bv32
+        %mask: bv32 = sub 0:bv32, %low
+        %poly: bv32 = and %mask, POLY:bv32
+        %shifted: bv32 = lshr %v, 1:bv32
+        %next: bv32 = xor %shifted, %poly
+        %step: bv8 = add %i, 1:bv8
+        jump head(%step, %next)
+    end(%r: bv32):
+        ret %r
+}";
+
+#[test]
+fn branching_loops_merge_their_arms_before_the_back_edge() -> Result<(), String> {
+    let contract = word_contract();
+    for iterations in ["16", "32"] {
+        let binary = parse(&CRC_BRANCHING.replace("ITER", iterations))?;
+        let spec_text = CRC_MASKED.replace("ITER", iterations);
+        let spec = parse(&spec_text.replace("POLY", "0xedb88320"))?;
+        prove(&binary, &spec, &contract, ExactLimits::default())?;
+        let wrong = parse(&spec_text.replace("POLY", "0xedb88321"))?;
+        let witness = mismatch(&binary, &wrong, &contract)?;
+        assert_ne!(witness.binary_outputs, witness.spec_outputs);
+    }
+    // Merged states still respect the block budget: 32 iterations need more than 64.
+    let binary = parse(&CRC_BRANCHING.replace("ITER", "32"))?;
+    let limits = ExactLimits { max_blocks: 64, ..ExactLimits::default() };
+    let err = exact(&binary, &binary, &contract, limits).expect_err("clipped paths are not equivalence");
+    assert!(err.contains("incomplete"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn sequential_diamonds_merge_at_each_join() -> Result<(), String> {
+    // Twelve diamonds that each add a constant when one bit of x is set (4096 paths).
+    let mut binary = String::from("fn @bits(%x: bv32) -> bv32 {\n entry:\n jump d0(0:bv32)\n");
+    let mut spec = String::from("fn @bits(%x: bv32) -> bv32 {\n entry:\n");
+    let mut acc = "0:bv32".to_string();
+    for i in 0..12 {
+        let c = 3 * i + 1;
+        binary.push_str(&format!(
+            " d{i}(%a{i}: bv32):\n %s{i}: bv32 = lshr %x, {i}:bv32\n %t{i}: bv1 = trunc[bv1] %s{i}\n \
+             br_if %t{i}, y{i}, d{n}(%a{i})\n y{i}:\n %n{i}: bv32 = add %a{i}, {c}:bv32\n jump d{n}(%n{i})\n",
+            n = i + 1
+        ));
+        spec.push_str(&format!(
+            " %s{i}: bv32 = lshr %x, {i}:bv32\n %t{i}: bv1 = trunc[bv1] %s{i}\n \
+             %c{i}: bv32 = select %t{i}, {c}:bv32, 0:bv32\n %acc{i}: bv32 = add {acc}, %c{i}\n"
+        ));
+        acc = format!("%acc{i}");
+    }
+    binary.push_str(" d12(%a12: bv32):\n ret %a12\n}");
+    spec.push_str(&format!(" ret {acc}\n}}"));
+    let (binary, spec_fn) = (parse(&binary)?, parse(&spec)?);
+    let contract = word_contract();
+    // The state budget is far below the path count.
+    let limits = ExactLimits { max_states: 64, ..ExactLimits::default() };
+    prove(&binary, &spec_fn, &contract, limits)?;
+    let wrong = parse(&spec.replace("%c11: bv32 = select %t11, 34:bv32", "%c11: bv32 = select %t11, 35:bv32"))?;
+    mismatch(&binary, &wrong, &contract)?;
+    Ok(())
+}
+
+#[test]
+fn restoring_division_loop_matches_udiv_and_urem() -> Result<(), String> {
+    // Arms of one and two blocks per iteration; the remainder stays below the divisor,
+    // so a divisor below 2^7 keeps 2r + 1 within 8 bits.
+    let binary = parse("fn @div(%n: bv8, %d: bv8) -> (bv8, bv8) {
+        entry:
+            jump head(0:bv8, 0:bv8, 0:bv8)
+        head(%i: bv8, %q: bv8, %r: bv8):
+            %done: bv1 = eq %i, 8:bv8
+            br_if %done, end(%q, %r), body
+        body:
+            %k: bv8 = sub 7:bv8, %i
+            %shifted: bv8 = lshr %n, %k
+            %bit: bv8 = and %shifted, 1:bv8
+            %r2: bv8 = shl %r, 1:bv8
+            %r3: bv8 = or %r2, %bit
+            %q2: bv8 = shl %q, 1:bv8
+            %fits: bv1 = ule %d, %r3
+            br_if %fits, take, next(%q2, %r3)
+        take:
+            %r4: bv8 = sub %r3, %d
+            %q3: bv8 = or %q2, 1:bv8
+            jump next(%q3, %r4)
+        next(%qn: bv8, %rn: bv8):
+            %step: bv8 = add %i, 1:bv8
+            jump head(%step, %qn, %rn)
+        end(%qq: bv8, %rr: bv8):
+            ret %qq, %rr
+    }")?;
+    let spec_text = "fn @div(%n: bv8, %d: bv8) -> (bv8, bv8) {
+        entry:
+            %q: bv8 = udiv %n, %d
+            %r: bv8 = urem %n, %d
+            ret %q, %r
+    }";
+    let spec = parse(spec_text)?;
+    let args = vec![Source::Register(RegId(0)), Source::Register(RegId(1))];
+    let contract = Contract {
+        registers: [(RegId(0), range(Width::B8, 0, 0xff)), (RegId(1), range(Width::B8, 1, 0x7f))].into(),
+        binary_args: args.clone(),
+        spec_args: args,
+        outputs: (0..2).map(|i| (Output::Return(i), Output::Return(i))).collect(),
+        ..Contract::default()
+    };
+    let limits = ExactLimits { exhaustive_limit: 0, ..ExactLimits::default() };
+    prove(&binary, &spec, &contract, limits)?;
+    let wrong = parse(&spec_text.replace("%r: bv8 = urem %n, %d", "%r: bv8 = sub %n, %d"))?;
+    let witness = mismatch(&binary, &wrong, &contract)?;
+    assert_ne!(witness.binary_outputs.outputs[1], witness.spec_outputs.outputs[1]);
+    Ok(())
+}

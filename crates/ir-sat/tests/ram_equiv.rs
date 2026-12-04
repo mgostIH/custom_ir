@@ -411,3 +411,67 @@ fn unbounded_loops_are_inconclusive_not_equivalent() -> Result<(), String> {
     assert!(error.contains("incomplete"), "{error}");
     Ok(())
 }
+
+/// Sixteen iterations, each storing to `p` only when one bit of `x` is set: 2^16 paths
+/// unless the arms merge at the join before the back edge.
+const CONDITIONAL_STORES: &str = "fn @stores(%x: bv32, %p: bv32) -> bv32 {
+    entry:
+        jump head(0:bv8, 0:bv32)
+    head(%i: bv8, %acc: bv32):
+        %done: bv1 = eq %i, 10:bv8
+        br_if %done, end(%acc), body
+    body:
+        %wide: bv32 = zext[bv32] %i
+        %shifted: bv32 = lshr %x, %wide
+        %set: bv1 = trunc[bv1] %shifted
+        br_if %set, store, next(%acc)
+    store:
+        write_mem[bv8, le, align=1] %p, %i
+        %seen: bv8 = read_mem[bv8, le, align=1] %p
+        %seen32: bv32 = zext[bv32] %seen
+        %sum: bv32 = xor %acc, %seen32
+        jump next(%sum)
+    next(%a: bv32):
+        %step: bv8 = add %i, 1:bv8
+        jump head(%step, %a)
+    end(%r: bv32):
+        ret %r
+}";
+
+/// The same effect without a branch: read the byte, store it back or replace it.
+const SELECTED_STORES: &str = "fn @stores(%x: bv32, %p: bv32) -> bv32 {
+    entry:
+        jump head(0:bv8, 0:bv32)
+    head(%i: bv8, %acc: bv32):
+        %done: bv1 = eq %i, 10:bv8
+        br_if %done, end(%acc), body
+    body:
+        %wide: bv32 = zext[bv32] %i
+        %shifted: bv32 = lshr %x, %wide
+        %set: bv1 = trunc[bv1] %shifted
+        %old: bv8 = read_mem[bv8, le, align=1] %p
+        %new: bv8 = select %set, STORED, %old
+        write_mem[bv8, le, align=1] %p, %new
+        %add: bv32 = select %set, %wide, 0:bv32
+        %sum: bv32 = xor %acc, %add
+        %step: bv8 = add %i, 1:bv8
+        jump head(%step, %sum)
+    end(%r: bv32):
+        ret %r
+}";
+
+#[test]
+fn conditional_stores_in_a_loop_merge_per_iteration() -> Result<(), String> {
+    let branching = parse(CONDITIONAL_STORES)?;
+    let selected = parse(&SELECTED_STORES.replace("STORED", "%i"))?;
+    // Far fewer states than paths are explored.
+    let limits = RamLimits { max_states: 256, ..RamLimits::default() };
+    assert!(verify_ram_equivalence(&branching, &selected, &FLAT, limits)?.is_none());
+    let off_by_one = parse(&SELECTED_STORES.replace("STORED", "%i1").replace(
+        "%new: bv8 = select",
+        "%i1: bv8 = add %i, 1:bv8\n        %new: bv8 = select",
+    ))?;
+    let cex = verify_ram_equivalence(&branching, &off_by_one, &FLAT, limits)?.ok_or("expected a difference")?;
+    assert_ne!(cex.left, cex.right);
+    Ok(())
+}

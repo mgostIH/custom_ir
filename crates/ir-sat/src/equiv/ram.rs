@@ -22,6 +22,7 @@ use ir_eval::{Event, Executable, Exit, MachineEnv};
 use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 
 use super::ObservationKind;
+use crate::frontier::{Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
 
 /// The callee-private stack frame `[sp - frame, sp)` below the entry stack pointer, as in
@@ -223,33 +224,110 @@ impl State {
             Operand::Value(id) => self.values[id],
         }
     }
+
+    /// Folds in `other`, which reached the same point along a disjoint path with as many
+    /// events and the same `sp_branched`: each differing term becomes
+    /// `ite(other.path, theirs, ours)`. Values defined on only one side are dropped;
+    /// verified SSA makes every value used later dominate the join. Hands `other` back
+    /// when the register sets differ.
+    fn join(&mut self, s: &mut Terms, other: State) -> Result<(), State> {
+        if !self.registers.keys().eq(other.registers.keys()) {
+            return Err(other);
+        }
+        let path = other.path;
+        self.values.retain(|id, _| other.values.contains_key(id));
+        let mut ids: Vec<ValueId> = self.values.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(ours) = self.values.get_mut(&id) {
+                merge(s, path, ours, other.values[&id]);
+            }
+        }
+        for (id, ours) in &mut self.registers {
+            merge(s, path, ours, other.registers[id]);
+        }
+        merge(s, path, &mut self.memory, other.memory);
+        for ((tag, value), (their_tag, their_value)) in self.events.iter_mut().zip(other.events) {
+            merge(s, path, tag, their_tag);
+            merge(s, path, value, their_value);
+        }
+        self.path = s.or2(self.path, path);
+        Ok(())
+    }
 }
 
 struct Cursor {
     state: State,
     block: usize,
+    /// Most block entries along any path the state stands for.
     depth: usize,
-    next_inst: usize,
+    epoch: usize,
 }
 
+/// `(epoch, rank, events, sp_branched)`: see [`crate::frontier`].
+type Key = (usize, usize, usize, bool);
+
 struct Paths {
-    pending: Vec<Cursor>,
+    frontier: Frontier<Key, Cursor>,
+    rank: Vec<usize>,
     clipped: Term,
     max_blocks: usize,
     remaining: usize,
 }
 
 impl Paths {
-    fn push(&mut self, s: &mut Terms, cursor: Cursor) {
-        if is_false(s, cursor.state.path) {
+    /// Follows `edge` out of block `from` (entered `depth` times, in `epoch`): queues
+    /// the state, merged into a waiting one at the same point if possible; a path over
+    /// the block budget is clipped first.
+    fn enter(&mut self, s: &mut Terms, f: &Function, (from, depth, epoch): (usize, usize, usize), mut state: State, edge: &Edge) {
+        if is_false(s, state.path) {
             return;
         }
-        if cursor.depth > self.max_blocks || self.remaining == 0 {
+        let block = edge.block.0 as usize;
+        // Evaluate all incoming values before replacing any parameter (including loop phis).
+        let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
+        state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
+        let epoch = epoch + usize::from(back_edge(&self.rank, from, block));
+        self.push(s, Cursor { state, depth: depth.saturating_add(1), block, epoch });
+    }
+
+    /// Queues `cursor`, merged into a waiting state at the same point if possible. States
+    /// that branched on the stack pointer stay apart: merging puts their path conditions,
+    /// which mention the stack pointer, into every merged address, and a phi of constant
+    /// addresses would then read as stack-derived, changing which frame assumptions hold.
+    fn push(&mut self, s: &mut Terms, cursor: Cursor) {
+        if cursor.depth > self.max_blocks {
             self.clipped = s.or2(self.clipped, cursor.state.path);
-        } else {
-            self.remaining -= 1;
-            self.pending.push(cursor);
+            return;
         }
+        let branched = cursor.state.sp_branched;
+        let key = (cursor.epoch, self.rank[cursor.block], cursor.state.events.len(), branched);
+        self.frontier.insert(key, cursor, |queued, cursor| {
+            if branched {
+                return Some(cursor);
+            }
+            let depth = cursor.depth;
+            match queued.state.join(s, cursor.state) {
+                Ok(()) => {
+                    queued.depth = queued.depth.max(depth);
+                    None
+                }
+                Err(state) => Some(Cursor { state, ..cursor }),
+            }
+        });
+    }
+
+    /// The next state to expand; past the state budget, waiting states are clipped.
+    fn pop(&mut self, s: &mut Terms) -> Option<Cursor> {
+        while let Some(cursor) = self.frontier.pop() {
+            if self.remaining == 0 {
+                self.clipped = s.or2(self.clipped, cursor.state.path);
+                continue;
+            }
+            self.remaining -= 1;
+            return Some(cursor);
+        }
+        None
     }
 }
 
@@ -419,11 +497,15 @@ impl Engine {
             path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new(),
             sp_branched: false,
         };
-        let mut paths = Paths { pending: Vec::new(), clipped: none, max_blocks: limits.max_blocks, remaining: limits.max_states };
-        paths.push(s, Cursor { state: start, block: 0, depth: 1, next_inst: 0 });
-        'path: while let Some(Cursor { mut state, block, depth, next_inst }) = paths.pending.pop() {
+        let mut paths = Paths {
+            frontier: Frontier::new(), rank: rpo_ranks(f), clipped: none, max_blocks: limits.max_blocks,
+            remaining: limits.max_states,
+        };
+        paths.push(s, Cursor { state: start, block: 0, depth: 1, epoch: 0 });
+        'path: while let Some(Cursor { mut state, block, depth, epoch }) = paths.pop(&mut self.s) {
+            let from = (block, depth, epoch);
             let body = &f.blocks[block];
-            for inst in body.insts.iter().skip(next_inst) {
+            for inst in &body.insts {
                 let s = &mut self.s;
                 match &inst.op {
                     Op::ReadReg(id, _) => {
@@ -507,10 +589,7 @@ impl Engine {
             }
             let s = &mut self.s;
             match &body.term {
-                ast::Term::Jump(edge) => {
-                    let cursor = enter(s, f, depth, state, edge);
-                    paths.push(s, cursor);
-                }
+                ast::Term::Jump(edge) => paths.enter(s, f, from, state, edge),
                 ast::Term::BranchIf { cond, yes, no } => {
                     let cond = state.operand(s, cond);
                     let cond = is_set(s, cond);
@@ -520,10 +599,8 @@ impl Engine {
                     let mut other = state.clone();
                     other.path = s.and2(state.path, not_cond);
                     state.path = s.and2(state.path, cond);
-                    let cursor = enter(s, f, depth, other, no);
-                    paths.push(s, cursor);
-                    let cursor = enter(s, f, depth, state, yes);
-                    paths.push(s, cursor);
+                    paths.enter(s, f, from, other, no);
+                    paths.enter(s, f, from, state, yes);
                 }
                 ast::Term::Return(values) => {
                     let values: Vec<Term> = values.iter().map(|v| state.operand(s, v)).collect();
@@ -589,14 +666,6 @@ impl Engine {
         let (left, right) = (outcome(l, le), outcome(r, re));
         Ok(RamCounterexample { inputs, registers, memory, default_byte, host_reads, left, right })
     }
-}
-
-fn enter(s: &mut Terms, f: &Function, depth: usize, mut state: State, edge: &Edge) -> Cursor {
-    let block = edge.block.0 as usize;
-    // Evaluate all incoming values before replacing any parameter (including loop phis).
-    let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
-    state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
-    Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0 }
 }
 
 fn finish(s: &mut Terms, summary: &mut Summary, state: State, kind: u64, returns: &[Term], jump: Option<(Term, Term)>) {
