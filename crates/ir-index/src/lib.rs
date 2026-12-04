@@ -260,6 +260,10 @@ const OLDEST_READABLE: u32 = 2;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
+/// Extra bytes for the trailer beyond [`MAX_INDEX_BYTES`]. A trailer marker
+/// exists only for a row within a few bytes of [`MAX_RECORD_BYTES`], so at most
+/// 128 fit in the rows' budget; each takes under 32 bytes.
+const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -420,6 +424,8 @@ impl Index {
             }
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
         }
+        // Markers moved off oversize rows never compete with the rows for bytes.
+        remaining += TRAILER_ALLOWANCE;
         record(&mut out, &mut buffer, &mut remaining, Record::End {
             objects: self.objects.len(), functions: self.functions.len(), delegation_truncated: trailer,
         })?;
@@ -438,7 +444,7 @@ impl Index {
 
     fn read_jsonl(mut input: impl BufRead) -> Result<Self, String> {
         let mut buffer = Vec::new();
-        let mut remaining = MAX_INDEX_BYTES;
+        let mut remaining = MAX_INDEX_BYTES + TRAILER_ALLOWANCE;
         let Some(Record::Header { version, header, annotations }) = next_record(&mut input, &mut buffer, &mut remaining, 1)? else {
             return Err("missing index header".into());
         };
@@ -459,11 +465,15 @@ impl Index {
                     {
                         return Err(format!("index version {version} cannot carry a typed delegation marker"));
                     }
-                    for entry in delegation_truncated {
-                        let row = index.functions.iter_mut().find(|f| f.entry == entry)
-                            .ok_or_else(|| format!("index trailer marks unindexed function {entry}"))?;
-                        if std::mem::replace(&mut row.delegation_truncated, true) {
-                            return Err(format!("index marks function {entry} truncated twice"));
+                    if !delegation_truncated.is_empty() {
+                        let rows: BTreeMap<Pc, usize> =
+                            index.functions.iter().enumerate().map(|(n, f)| (f.entry, n)).collect();
+                        for entry in delegation_truncated {
+                            let row = rows.get(&entry)
+                                .ok_or_else(|| format!("index trailer marks unindexed function {entry}"))?;
+                            if std::mem::replace(&mut index.functions[*row].delegation_truncated, true) {
+                                return Err(format!("index marks function {entry} truncated twice"));
+                            }
                         }
                     }
                     if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {

@@ -1033,8 +1033,9 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
         }
         write!(out, " ")?;
         // Title the pointee row when there is one; its storage is broken out below.
-        let (title, _) = tally.layouts.iter().find(|(l, _)| l.cell.is_some()).unwrap_or(&tally.layouts[0]);
-        layout_title(names, symbols, title, true, out)?;
+        let &(title, part) = tally.layouts.iter().find(|(l, _)| l.cell.is_some()).unwrap_or(&tally.layouts[0]);
+        // A table part excludes the layout's direct bytes, so it does not take their labels.
+        layout_title(names, symbols, title, !matches!(part, Part::Table), out)?;
         if tally.layouts.len() > 1 {
             let mut pointee = Tally::default();
             for &(layout, part) in tally.layouts.iter().filter(|(l, _)| l.cell.is_some()) {

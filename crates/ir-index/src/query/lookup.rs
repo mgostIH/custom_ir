@@ -131,9 +131,9 @@ impl Index {
         let functions = names.indexed_functions();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let Some(f) = functions.get(&entry).copied() else {
-            let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry));
-            let what = if called { "referenced as a call target" } else { "named in the annotations" };
-            return writeln!(out, "Function {}: {what}, no indexed body", FnName(names, None, entry));
+            let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry && is_call(edge)));
+            let what = if called { ": referenced as a call target," } else { ":" };
+            return writeln!(out, "Function {}{what} no indexed body", FnName(names, None, entry));
         };
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), entry), tags(f))?;
         writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.machine_returns)?;
