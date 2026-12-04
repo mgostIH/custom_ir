@@ -332,6 +332,21 @@ fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<()
     let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
     let cex = mismatch(&picked, &never, &frame)?;
     assert_eq!(cex.registers[&SP].low_u64(), 8);
+    // The same choice made twice, once through a block argument and once by `select`,
+    // cancels in the terms; the address still depends on the stack pointer.
+    let cancelled = parse("fn @f() -> bv1 {
+        entry:
+            %sp: bv64 = read_reg[13, bv64]
+            %hit: bv1 = eq %sp, 8:bv64
+            %mask: bv64 = select %hit, 0:bv64, 0xffffffffffffffff:bv64
+            br_if %hit, load(0:bv64), load(1:bv64)
+        load(%p: bv64):
+            %at: bv64 = xor %p, %mask
+            %x: bv8 = read_mem[bv8, le, align=1] %at
+            ret %hit
+    }")?;
+    let cex = mismatch(&cancelled, &never, &frame)?;
+    assert_eq!(cex.registers[&SP].low_u64(), 8);
     // A stack pointer wider than 64 bits has no frame in the 64-bit address space.
     let wide = parse("fn @f() -> bv8 { entry: %sp: bv128 = read_reg[13, bv128]\n ret 0:bv8 }")?;
     let error = verify_ram_equivalence(&wide, &wide, &frame, RamLimits::default()).err().ok_or("expected an error")?;

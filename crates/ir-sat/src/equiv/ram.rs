@@ -11,7 +11,7 @@
 //! Loops are unrolled up to [`RamLimits::max_blocks`] block entries per path. A path cut by
 //! a budget makes the check inconclusive (an error), never an equivalence. Counterexamples
 //! are replayed concretely in `ir-eval` before they are returned.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ir_core::{
     ast::{self, Access, Bits, Edge, Endian, Function, Op, Operand, RegId, ValueId, Width},
@@ -196,9 +196,15 @@ struct State {
     memory: Term,
     /// (tag, value) per ordered host event.
     events: Vec<(Term, Term)>,
-    /// The conjunction of the branch conditions on this path that depend on the entry
-    /// stack pointer, once there is one (see `enter`).
-    sp_guard: Option<Term>,
+    /// Whether this path took a branch that depends on the entry stack pointer: every
+    /// block argument bound after it depends on the stack pointer as well.
+    sp_control: bool,
+    /// Values, registers and RAM contents that depend on the entry stack pointer through
+    /// such a choice. This is tracked beside the terms: hash-consing and rewriting can
+    /// fold a choice away (a value XORed with an equal selection becomes a constant).
+    sp_values: HashSet<ValueId>,
+    sp_registers: BTreeSet<RegId>,
+    sp_memory: bool,
 }
 
 impl State {
@@ -206,6 +212,21 @@ impl State {
         match op {
             Operand::Imm(bits) => word::constant(s, bits),
             Operand::Value(id) => self.values[id],
+        }
+    }
+
+    fn sp_chosen(&self, op: &Operand) -> bool {
+        matches!(op, Operand::Value(id) if self.sp_values.contains(id))
+    }
+
+    /// Records whether the (re)defined values depend on a stack-pointer choice.
+    fn define(&mut self, ids: impl IntoIterator<Item = ValueId>, chosen: bool) {
+        for id in ids {
+            if chosen {
+                self.sp_values.insert(id);
+            } else {
+                self.sp_values.remove(&id);
+            }
         }
     }
 }
@@ -345,7 +366,8 @@ impl Engine {
     }
 
     /// A transfer of `count` bytes at 64-bit `address`. Returns the fault condition.
-    fn access(&mut self, path: Term, address: Term, raw: Term, access: Access) -> Result<Term, String> {
+    /// `chosen`: the address depends on the entry stack pointer through a branch.
+    fn access(&mut self, path: Term, address: Term, raw: Term, chosen: bool, access: Access) -> Result<Term, String> {
         if !access.width.bits().is_multiple_of(8) || !access.align.is_power_of_two() {
             return Err(format!("unsupported memory access {access:?}"));
         }
@@ -362,6 +384,7 @@ impl Engine {
         // An empty frame has nothing to keep other accesses out of.
         if let Some((lo, size, sp)) = self.window
             && size != 0
+            && !chosen
             && !self.stack_derived(raw, sp)
         {
             // Contract: this access stays outside the private frame.
@@ -393,7 +416,8 @@ impl Engine {
         };
         let values = f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect();
         let start = State {
-            path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new(), sp_guard: None,
+            path: s.tt(), values, registers: self.initial.clone(), memory: self.memory, events: Vec::new(),
+            sp_control: false, sp_values: HashSet::new(), sp_registers: BTreeSet::new(), sp_memory: false,
         };
         let mut paths = Paths { pending: Vec::new(), clipped: none, max_blocks: limits.max_blocks, remaining: limits.max_states };
         paths.push(s, Cursor { state: start, block: 0, depth: 1, next_inst: 0 });
@@ -404,15 +428,23 @@ impl Engine {
                 match &inst.op {
                     Op::ReadReg(id, _) => {
                         state.values.insert(inst.results[0].id, state.registers[id]);
+                        let chosen = state.sp_registers.contains(id);
+                        state.define([inst.results[0].id], chosen);
                     }
                     Op::WriteReg(id, _) => {
                         let value = state.operand(s, &inst.args[0]);
                         state.registers.insert(*id, value);
+                        if state.sp_chosen(&inst.args[0]) {
+                            state.sp_registers.insert(*id);
+                        } else {
+                            state.sp_registers.remove(id);
+                        }
                     }
                     Op::ReadMem(access) | Op::WriteMem(access) => {
                         let raw = state.operand(s, &inst.args[0]);
                         let address = low(s, raw, 64);
-                        let fault = self.access(state.path, address, raw, *access)?;
+                        let chosen = state.sp_chosen(&inst.args[0]);
+                        let fault = self.access(state.path, address, raw, chosen, *access)?;
                         let s = &mut self.s;
                         let faulted = s.and2(state.path, fault);
                         if !is_false(s, faulted) {
@@ -424,6 +456,7 @@ impl Engine {
                         state.path = s.and2(state.path, fine);
                         let count = usize::from(access.width.bits() / 8);
                         if let Op::WriteMem(_) = inst.op {
+                            state.sp_memory |= chosen || state.sp_chosen(&inst.args[1]);
                             let value = state.operand(s, &inst.args[1]);
                             for i in 0..count {
                                 let shift = 8 * match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u32;
@@ -443,6 +476,8 @@ impl Engine {
                             }
                             let value = value.ok_or("empty memory access")?;
                             state.values.insert(inst.results[0].id, value);
+                            let loaded = chosen || state.sp_memory;
+                            state.define([inst.results[0].id], loaded);
                         }
                     }
                     Op::ReadInput(id, width) | Op::DeviceRead(id, width) => {
@@ -456,6 +491,7 @@ impl Engine {
                         let none = self.s.bv_zero(1);
                         state.events.push((tag, none));
                         state.values.insert(inst.results[0].id, value);
+                        state.define([inst.results[0].id], false);
                     }
                     Op::DeviceWrite(id, width) => {
                         let value = state.operand(s, &inst.args[0]);
@@ -475,6 +511,8 @@ impl Engine {
                         let args: Vec<Term> = inst.args.iter().map(|a| state.operand(s, a)).collect();
                         let values = word::lower(s, pure, &args)?;
                         state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
+                        let chosen = inst.args.iter().any(|a| state.sp_chosen(a));
+                        state.define(inst.results.iter().map(|r| r.id), chosen);
                     }
                 }
                 if is_false(&self.s, state.path) {
@@ -487,19 +525,17 @@ impl Engine {
                     let cursor = enter(s, f, depth, state, edge);
                     paths.push(s, cursor);
                 }
-                ast::Term::BranchIf { cond, yes, no } => {
-                    let cond = state.operand(s, cond);
+                ast::Term::BranchIf { cond: operand, yes, no } => {
+                    let cond = state.operand(s, operand);
                     let cond = is_set(s, cond);
-                    let on_sp = self.window.is_some_and(|(_, _, sp)| self.stack_derived(cond, sp));
+                    let on_sp = state.sp_chosen(operand)
+                        || self.window.is_some_and(|(_, _, sp)| self.stack_derived(cond, sp));
                     let s = &mut self.s;
                     let not_cond = s.not(cond);
+                    state.sp_control |= on_sp;
                     let mut other = state.clone();
                     other.path = s.and2(state.path, not_cond);
                     state.path = s.and2(state.path, cond);
-                    if on_sp {
-                        other.sp_guard = Some(other.sp_guard.map_or(not_cond, |g| s.and2(g, not_cond)));
-                        state.sp_guard = Some(state.sp_guard.map_or(cond, |g| s.and2(g, cond)));
-                    }
                     let cursor = enter(s, f, depth, other, no);
                     paths.push(s, cursor);
                     let cursor = enter(s, f, depth, state, yes);
@@ -574,20 +610,14 @@ impl Engine {
 fn enter(s: &mut Terms, f: &Function, depth: usize, mut state: State, edge: &Edge) -> Cursor {
     let block = edge.block.0 as usize;
     // Evaluate all incoming values before replacing any parameter (including loop phis).
-    // After a branch on the entry stack pointer, an argument is `ite(guard, v, !v)`:
-    // equal to `v` on this path, and dependent on the stack pointer like the choice of
-    // value a `select` would make.
-    let args: Vec<_> = edge.args.iter().map(|arg| {
-        let value = state.operand(s, arg);
-        match state.sp_guard {
-            Some(guard) => {
-                let flipped = s.bvnot(value);
-                s.ite(guard, value, flipped)
-            }
-            None => value,
-        }
-    }).collect();
-    state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
+    // After a branch on the entry stack pointer, every argument depends on it, as the
+    // value a `select` on that branch's condition would pick does.
+    let args: Vec<(Term, bool)> =
+        edge.args.iter().map(|arg| (state.operand(s, arg), state.sp_control || state.sp_chosen(arg))).collect();
+    for (param, (value, chosen)) in f.blocks[block].params.iter().zip(args) {
+        state.values.insert(param.id, value);
+        state.define([param.id], chosen);
+    }
     Cursor { state, depth: depth.saturating_add(1), block, next_inst: 0 }
 }
 
