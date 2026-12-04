@@ -74,6 +74,8 @@ struct Reference<'g> {
     into: Vec<Vec<(Node, Edge)>>,
     /// Mutual reachability; a node is always in its own SCC.
     reach: Vec<Vec<bool>>,
+    /// Forward-reachable from some affine result: the only nodes production projects from.
+    affected: Vec<bool>,
 }
 
 impl<'g> Reference<'g> {
@@ -88,7 +90,7 @@ impl<'g> Reference<'g> {
             into[a.result.0].push((a.base, Edge::Affine(a)));
             forward[a.base.0].push(a.result.0);
         }
-        let reach = (0..g.count).map(|from| {
+        let reach: Vec<Vec<bool>> = (0..g.count).map(|from| {
             let mut seen = vec![false; g.count];
             let mut stack = vec![from];
             seen[from] = true;
@@ -102,7 +104,8 @@ impl<'g> Reference<'g> {
             }
             seen
         }).collect();
-        Self { g, into, reach }
+        let affected = (0..g.count).map(|n| g.affines.iter().any(|a| reach[a.result.0][n])).collect();
+        Self { g, into, reach, affected }
     }
 
     fn same(&self, a: Node, b: Node) -> bool {
@@ -186,7 +189,7 @@ impl Walk<'_, '_> {
                 continue;
             }
             let Some((next, next_kind)) = transfer(edge, offset, kind) else { continue };
-            if same {
+            if same && r.affected[at.0] {
                 self.traversed.insert(r.representative(at));
             }
             if matches!(edge, Edge::Affine(_)) {
@@ -269,13 +272,17 @@ fn golden(g: &Graph, target: Node, case: &str, rows: &[(Kind, Node, i64, &[usize
 #[test]
 fn copy_and_alignment_cycle_has_no_displacing_edge() -> Result<(), String> {
     let mut g = Graph::default();
-    let [p, x, y, t] = std::array::from_fn(|_| g.fresh());
+    let [p, x, y, u, v, t] = std::array::from_fn(|_| g.fresh());
     g.flow(x, y);
     g.flow(y, x);
     affine(&mut g, x, y, 0, AffineKind::Alignment);
     affine(&mut g, p, x, 8, AffineKind::Exact);
     observe(&mut g, y, 4, t, Some(0));
     observe(&mut g, x, 0, t, Some(1));
+    // A copy cycle no affine result reaches: production never projects it.
+    g.flow(u, v);
+    g.flow(v, u);
+    observe(&mut g, u, 0, t, Some(2));
     assert_eq!(Reference::new(&g).traversed_classes(), [Class::NoShift]);
     golden(&g, t, "no shift", &[
         (Kind::Direct, p, 8, &[1]),
