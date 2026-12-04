@@ -156,8 +156,13 @@ pub struct Effects {
     pub nested_clobbers: BTreeSet<RegId>,
     /// `nested_clobbers` includes SP or an ABI callee-saved register. Frame
     /// recovery keeps those registers across every call, so this function's
-    /// own restoration proofs (`preserved_registers`) may rest on a false premise.
+    /// own restoration proofs (`preserved_registers`, `restored_outputs`) may
+    /// rest on a false premise.
     pub nested_saved_clobber: bool,
+    /// Registers written here only as frame-proved restorations of their entry
+    /// value, so not in `register_outputs`. Moved there once
+    /// `nested_saved_clobber` voids that proof.
+    pub restored_outputs: BTreeSet<RegId>,
     pub memory_reads: BTreeSet<MemoryRegion>,
     /// Originating sites of ordered immutable reads, including known callees.
     /// These reads are not also included in `memory_reads`.
@@ -223,14 +228,18 @@ impl Effects {
     /// transfer, trap or opaque register observer below; no nested callee may
     /// write `reg` except as a proved restoration; and this function either
     /// never writes it (nor does any callee), or restores it at every normal
-    /// exit (`preserved_registers`, a frame proof that assumes every nested call
-    /// keeps SP and the callee-saved registers, so only while no nested callee
-    /// is known to break that).
+    /// exit (`preserved_registers`). Restoration proofs assume every nested call
+    /// keeps SP and the callee-saved registers, so once a nested callee is known
+    /// to break that, only a register nothing writes (restorations included) counts.
     pub fn preserves(&self, reg: RegId) -> bool {
+        let written = self.register_outputs.contains(&reg);
         self.register_transfer_safe()
             && !self.nested_clobbers.contains(&reg)
-            && (!self.register_outputs.contains(&reg)
-                || (self.preserved_registers.contains(&reg) && !self.nested_saved_clobber))
+            && if self.nested_saved_clobber {
+                !written && !self.restored_outputs.contains(&reg)
+            } else {
+                !written || self.preserved_registers.contains(&reg)
+            }
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
@@ -870,7 +879,9 @@ fn local<'a>(
                     continue;
                 }
                 Op::WriteReg(reg, _) => {
-                    if !frame.restore_writes.contains(&site) {
+                    if frame.restore_writes.contains(&site) {
+                        effects.restored_outputs.insert(reg);
+                    } else {
                         effects.register_outputs.insert(reg);
                     }
                     continue;
@@ -1066,15 +1077,29 @@ struct TransferPolicy {
     legacy_register_inputs: bool,
 }
 
+/// SP and the ABI callee-saved registers: what frame recovery keeps across every call.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    stack: RegId,
+    callee_saved: &'a [RegId],
+}
+
+impl Kept<'_> {
+    fn contains(self, reg: RegId) -> bool {
+        reg == self.stack || self.callee_saved.contains(&reg)
+    }
+}
+
 fn transfer(
     into: &mut Effects,
     from: &Effects,
     call: &Call<'_>,
-    stack: RegId,
+    kept: Kept<'_>,
     limits: (usize, usize),
     policy: TransferPolicy,
     budget: &mut Budget,
 ) -> Result<bool, String> {
+    let stack = kept.stack;
     let TransferPolicy { keep_origins, legacy_register_inputs } = policy;
     budget.spend(
         1 + (if legacy_register_inputs { from.register_inputs.len() } else { 0 })
@@ -1102,7 +1127,11 @@ fn transfer(
         );
     }
     into.register_outputs.extend(&from.register_outputs);
-    into.nested_clobbers.extend(from.register_outputs.iter().filter(|&&r| !from.preserves(r)));
+    for &reg in from.register_outputs.iter().filter(|&&r| !from.preserves(r)) {
+        if into.nested_clobbers.insert(reg) && kept.contains(reg) {
+            into.nested_saved_clobber = true;
+        }
+    }
     into.stateful_callees.extend(&from.stateful_callees);
     if keep_origins {
         into.transitive_callees.extend(&from.transitive_callees);
@@ -1149,7 +1178,7 @@ fn transfer(
 fn transfer_self(
     into: &mut Effects,
     call: &Call<'_>,
-    stack: RegId,
+    kept: Kept<'_>,
     limits: (usize, usize),
     scratch: &mut Vec<Option<MemoryRegion>>,
     budget: &mut Budget,
@@ -1161,7 +1190,11 @@ fn transfer_self(
     budget.spend(into.register_outputs.len())?;
     let unrestored: Vec<_> = into.register_outputs.iter().copied().filter(|&r| !into.preserves(r)).collect();
     let before = into.nested_clobbers.len();
-    into.nested_clobbers.extend(unrestored);
+    for reg in unrestored {
+        if into.nested_clobbers.insert(reg) && kept.contains(reg) {
+            into.nested_saved_clobber = true;
+        }
+    }
     let mut changed = into.nested_clobbers.len() != before;
     for (regions, unknown, limit) in [
         (
@@ -1176,7 +1209,7 @@ fn transfer_self(
         ),
     ] {
         budget.spend(1 + regions.len())?;
-        scratch.extend(regions.iter().map(|&region| call.rebase(region, stack)));
+        scratch.extend(regions.iter().map(|&region| call.rebase(region, kept.stack)));
         for region in scratch.drain(..) {
             changed |= insert_region(regions, unknown, region, limit);
         }
@@ -1596,6 +1629,7 @@ fn summarize_impl<'a>(
     }
     let mut work = Work::new(effects.len());
     let mut scratch = Vec::new();
+    let kept = Kept { stack: abi.stack_pointer, callee_saved: abi.callee_saved };
     for members in &components {
         for &caller in members {
             work.push(caller);
@@ -1607,13 +1641,13 @@ fn summarize_impl<'a>(
                     Callee::Imported(addr) => {
                         let from = imports.and_then(|m| m.get(&addr)).ok_or("missing callee effects")?;
                         changed |= transfer(
-                            &mut effects[caller], from, call, abi.stack_pointer,
+                            &mut effects[caller], from, call, kept,
                             limits[caller], policy, &mut budget,
                         )?;
                     }
                     Callee::Stateful(from) => {
                         changed |= transfer(
-                            &mut effects[caller], from, call, abi.stack_pointer,
+                            &mut effects[caller], from, call, kept,
                             limits[caller], policy, &mut budget,
                         )?;
                     }
@@ -1621,20 +1655,24 @@ fn summarize_impl<'a>(
                         let [into, from] = effects.get_disjoint_mut([caller, callee])
                             .expect("distinct resident function indices");
                         changed |= transfer(
-                            into, from, call, abi.stack_pointer,
+                            into, from, call, kept,
                             limits[caller], policy, &mut budget,
                         )?;
                     }
                     Callee::Resident(_) => {
                         changed |= transfer_self(
-                            &mut effects[caller], call, abi.stack_pointer,
+                            &mut effects[caller], call, kept,
                             limits[caller], &mut scratch, &mut budget,
                         )?;
                     }
                 }
                 let e = &mut effects[caller];
-                e.nested_saved_clobber =
-                    e.nested_clobbers.iter().any(|r| *r == abi.stack_pointer || abi.callee_saved.contains(r));
+                if e.nested_saved_clobber && !e.restored_outputs.is_empty() {
+                    // The frame proof that made these writes restorations no longer holds.
+                    let restored = std::mem::take(&mut e.restored_outputs);
+                    e.register_outputs.extend(restored);
+                    changed = true;
+                }
             }
             if changed {
                 for &parent in &callers[caller] {

@@ -168,3 +168,42 @@ fn a_nested_callee_saved_clobber_voids_restore_proofs() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The only r4 write copies entry r4 back from r8 after a call, a restoration
+/// only if the callee keeps r8. A callee that clobbers r8 turns it into a real
+/// write: the function no longer preserves r4, and its caller sees the clobber.
+#[test]
+fn a_voided_restoration_becomes_a_may_write_for_callers() -> Result<(), String> {
+    let at = |pc| Address { context: THUMB, pc };
+    let body = "fn @copy() -> () {
+        entry:
+            %r4: bv32 = read_reg[4, bv32]
+            write_reg[8, bv32] %r4
+            call 1:bv32, 0x2000:bv32, resume
+        resume:
+            %back: bv32 = read_reg[8, bv32]
+            write_reg[4, bv32] %back
+            ret
+    }";
+    let outer = "fn @outer() -> () {
+        entry:
+            call 1:bv32, 0x1000:bv32, done
+        done:
+            ret
+    }";
+    for (clobbered, kept) in [(0, true), (8, false)] {
+        let leaf = parse(&format!("fn @leaf() -> () {{
+            entry:
+                write_reg[{clobbered}, bv32] 0:bv32
+                ret
+        }}"))?;
+        let fs = BTreeMap::from([(at(0x1000), parse(body)?), (at(0x2000), leaf), (at(0x3000), parse(outer)?)]);
+        let analysis = analyze(&fs, &AAPCS)?;
+        let effects = summarize(&fs, &analysis, &AAPCS)?;
+        let copy = &effects[&at(0x1000)];
+        assert_eq!(copy.preserves(RegId(4)), kept, "r{clobbered}");
+        assert_eq!(copy.register_outputs.contains(&RegId(4)), !kept, "r{clobbered}");
+        assert_eq!(effects[&at(0x3000)].nested_clobbers.contains(&RegId(4)), !kept, "r{clobbered}");
+    }
+    Ok(())
+}
