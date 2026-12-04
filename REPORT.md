@@ -8,6 +8,75 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 3 (from `38c5a602fc`)
+
+Six milestones on precision, cost and ergonomics, measured on the full Emerald
+sweep ([`PROFILE.md` §5](PROFILE.md#5-round-3-copy-folding-spill-isolation-and-a-compact-closure)).
+No budget or limit was raised; every optional-evidence path still degrades to a
+marker and never fails an SCC.
+
+| Commit | Milestone | Offline passed / ignored |
+|---|---|---:|
+| `fe71dcafd5` | M1 zero-identity copy folding; strides through aliases and proved-preserved registers | 875 / 24 |
+| `c67947e5f7` | M2 prologue-spill isolation, 128 indirect targets, `ir-passes::returns` | 881 / 24 |
+| `0134d338ea` | M4 `query --find/--function/--failures`, grouped `--top-globals`, typed `delegation_truncated`, brief `--summary-only` | 885 / 24 |
+| `1abe47f046` | M3 compact field closure, shared projection traversals, Fx-hashed solver keys | 886 / 24 |
+| `d038f9634c` | M5 exact `via_call` memoization, Lean prelude-name guard | 888 / 24 |
+
+| Emerald full sweep | `38c5a602fc` | `d038f9634c` |
+|---|---:|---:|
+| Analyzed / failed | 15,886 / 27 | 15,890 / 23 |
+| Wall, s | 72.907 | **59.456** (−18.4%) |
+| Peak RSS, KiB | 774,260 | **602,688** (−22.2%) |
+| Retypd / affine projection / variance closure, s | 44.792 / 14.273 / 4.422 | 32.908 / 6.488 / 4.619 |
+| Functions with unresolved local transfers | 1,441 | 749 |
+| Functions with an unresolved indirect effect | 9,412 | 8,259 |
+| Proved machine-return sites | 14,494 | 15,184 |
+| Strided observations | 22,172 | 24,545 |
+
+What each milestone decided:
+
+1. **M1.** `add x,0`, `add 0,x` and `sub x,0` fold as copies; `adc x,0,0`,
+   `adc 0,x,0` and `sbb x,0,0` fold to `x` with constant-zero flags only after
+   the branch idioms are rewritten (`cmp x,#0` is `sbb x,0,0`; folding earlier
+   broke signed comparisons). Stride recovery unifies identity aliases and traces
+   a register read backwards over ordinary edges, and across a call only when the
+   callee's imported effects prove it preserves that register; cycles, differing
+   writes and unproved calls fail closed.
+2. **M2.** Under `AbiPrivateLocals`, callee-saved and return-address spills
+   above every published local offset no longer count as escaped by a pointer
+   to a lower local. The assumption is printed with every index
+   (`conforming callees do not clobber the caller's prologue return-address or
+   callee-saved spill slots through an unrelated lower-local pointer`).
+   `Effects::preserves` requires the callee's own restore proof and no nested
+   clobber (`nested_clobbers`), not ABI conformance of its callees. Discovery and
+   the auxiliary L3 scan close switch tables up to 128 targets. The return-address
+   proof moved from the `rewrite_corpus` example to `ir-passes::returns`.
+3. **M3.** Page-fault sampling put 58% of heap growth in the field closure.
+   Storage became `u32` ids, interned labels, 16-byte facts and sorted id sets
+   (trees past 256); projection shares one traversal per base and offset. The
+   index is byte-identical. Callee-interface trimming was measured (0.2% of
+   appended scheme nodes removable) and not added.
+4. **M4.** `query --find` searches function and object names; `--function`
+   prints one record's signature, accesses, transfers and failure; `--failures`
+   groups failures by reason. `--top-globals` gives a pointer cell and its
+   pointee one row. `FunctionSummary.delegation_truncated` replaces the
+   diagnostic-string test (old indexes fall back to it); `--stats` counts it.
+   `--slice-only` with no slice omits bodies instead of printing all of L1;
+   `--summary-only` keeps the evidence and drops L1 blocks.
+5. **M5.** A delegated state is skipped only when an earlier expansion was no
+   deeper **and** blocked a subset of the SCC members on the current path; the
+   old depth-only test lost witnesses reachable only along a second diamond
+   route. `ir-lean::definition` also rejects names the prelude and semantics
+   declare in `namespace CustomIR` (types, defs, private helpers, derived
+   instances).
+
+Not achieved: the 18 live-row failures in the Pokémon-construction cluster
+(`CreateBoxMon`, `CalculateMonStats`, party builders) remain; `--function` takes
+0.14 s cold because the whole index is read and validated first; five of six
+`__divsi3` sites in `CalculateMonStats` stay retained because the continuation
+may read `r3`.
+
 ## Stabilization round (from `4f032b5`)
 
 A second independent review of `4f032b5` found no IR-semantics or core-solver
@@ -139,23 +208,26 @@ scoping or zero-step shortcut. Hand-derived golden rows cover:
 The goldens check offsets, all four kinds (`Direct`, `Inherited`, `Aligned`,
 `Logical`) and merged witnesses. A 600-seed comparison asserts that walks
 traverse cycles of every production class at least 20 times; SCCs no affine
-result reaches are excluded. Two classifier mutants fail these tests.
+result reaches are excluded. Two classifier mutants fail these tests. Round 3
+added 400 larger graphs: four chained 5-node cyclic clusters, mixed widths,
+accesses and targets at shared offsets, so production's shared per-offset
+traversal is compared with the per-observation reference walk.
 
 ### Crates (Rust lines)
 
-| Crate | `4f032b5` | Now | Workspace dependencies |
+| Crate | `4f032b5` | Now (`d038f9634c`) | Workspace dependencies |
 |---|---:|---:|---|
 | `ir-core` | 4,840 | 4,840 | — |
 | `ir-eval` | 3,912 | 3,912 | `ir-core` |
-| `ir-passes` | 7,633 | 8,037 | `arch-common`, `ir-core`, `ir-eval` |
-| `ir-analysis` | 33,950 | 34,799 | `arch-common`, `ir-core`, `ir-passes` |
-| `ir-index` | 5,685 | 6,170 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
-| `ir-report` | 4,930 | 5,032 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
+| `ir-passes` | 7,633 | 8,194 | `arch-common`, `ir-core`, `ir-eval` |
+| `ir-analysis` | 33,950 | 35,783 | `arch-common`, `ir-core`, `ir-passes` |
+| `ir-index` | 5,685 | 6,636 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-report` | 4,930 | 5,065 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
 | `ir-sat` | 11,562 | 11,562 | `arch-common`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes`, `../sat_solver` |
 | `ir-cranelift` | 5,138 | 5,218 | `ir-core`, `ir-eval` |
-| `ir-lean` | 2,295 | 2,342 | `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-lean` | 2,295 | 2,402 | `ir-analysis`, `ir-core`, `ir-passes` |
 | `ir-fuzz` | 1,329 | 2,019 | `ir-core` (oracles as dev-dependencies) |
-| `ir-cli` | 10,144 | 10,277 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
+| `ir-cli` | 10,144 | 10,358 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
 | `gba-image` | — | 363 | `arch-common`, `arch-gba`, `ir-core` |
 | `gba-replay` | — | 1,344 | `arch-common`, `arch-gba`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes` |
 | `emerald-save` | 4,991 | 3,293 | leaf: no crate depends on it |
@@ -171,20 +243,22 @@ rather than widening `gba-image`'s dependencies.
 
 Commands ran with `CARGO_NET_OFFLINE=true` where offline, the pinned Rust
 1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and `POKEEMERALD_DIR=../Github/pokeemerald`
-for ROM runs. Wall times are one serial run each.
+for ROM runs. Wall times are one serial run each. The `z3` CLI on this host is
+the one shipped in the `z3-solver==4.15.3.0` wheel that `verify_rules.py` pins,
+put on `PATH` for the Z3 tests.
 
 | Check | Result | Time |
 |---|---|---:|
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | cached |
-| `cargo test --locked --workspace` | 869 passed, 0 failed, 24 ignored | 62.8 s |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 16.7 s |
-| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.2 s |
-| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; counts above; 0 mismatches | 131.3 s |
+| `cargo test --locked --workspace` | 888 passed, 0 failed, 24 ignored | 71.2 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 23.7 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.1 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, Cranelift 768/768 (both paths); deep controls 2/2 killed | 132.6 s |
 | `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
-| `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.2 s |
-| `cargo build --locked --release -p ir-cli` | exit 0 | 19.5 s |
-| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | — |
-| Full Emerald index, release `custom-ir` | 15,913 records (15,882 analyzed, 31 failed), 1,875,993 bytes, no `via_call` truncation marker; 78.4 s wall, 805,528 KiB peak RSS | 78.4 s |
+| `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.3 s |
+| `cargo build --locked --release -p ir-cli` | exit 0 | 29.2 s |
+| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 1.1 s |
+| Full Emerald index, release `custom-ir` | 15,913 records (15,890 analyzed, 23 failed), 1,897,462 bytes, 0 delegation-truncated functions; 59.5 s wall, 602,688 KiB peak RSS | 59.5 s |
 | `cargo metadata` | no crate depends on `emerald-save` | — |
 
 ### `custom-ir` smoke checks
@@ -208,6 +282,16 @@ $ custom-ir inspect --real --symbol TakeBerryPowder --max-functions 1 --format b
 
 $ custom-ir query emerald.index --global-struct gSaveBlock1Ptr --offset +0x490 --witness-limit 1
   field +0x490 bv32 R0 W0; via_call R20 W10
+
+$ custom-ir query emerald.index --find Encrypt          # exit 0
+Matches for "Encrypt" (case-insensitive): 8 functions, 1 objects
+$ custom-ir query emerald.index --function Random       # exit 0
+Function Random@0x806f5cc/ctx1 [analyzed, returns 1]
+$ custom-ir query emerald.index --function NoSuchFunctionXyz   # exit 1
+$ custom-ir query emerald.index --failures             # exit 0
+Failed functions: 23 of 15913 in 4 reasons
+$ custom-ir inspect --real --symbol VBlankIntr --max-functions 1 --format brief --summary-only --slice-only   # exit 1
+custom-ir inspect: --summary-only and --slice-only are mutually exclusive
 ```
 
 Before this round the closed-pipe `--mutant` run exited 0 and `help query`
@@ -235,10 +319,14 @@ printed the `inspect` usage.
   observed labels. Shapes, clusters and witnesses do not prove alias identity,
   object bounds or source types. Delegated witnesses are capped per function and
   per export; caps and budget cuts are marked.
-- **The ABI return proof** in `rewrite_corpus` assumes an ABI-private frame:
-  stores through pointers this function did not derive from SP (or reload from
-  where it stored one) do not alias its frame, and callees do not write the
-  caller's return-address slot.
+- **The ABI return proof** (`ir-passes::returns`, used by `rewrite_corpus`)
+  assumes an ABI-private frame: stores through pointers this function did not
+  derive from SP (or reload from where it stored one) do not alias its frame,
+  and callees do not write the caller's return-address slot.
+- **Prologue-spill isolation** holds only under `AbiPrivateLocals`: a pointer
+  to a lower local is assumed not to reach the return-address and callee-saved
+  spill slots above it through a conforming callee. The index prints this
+  contract.
 - **Differential receipts are tests, not proofs**; L3 applies only receipts
   issued for exact bytes in a byte-matched project image.
 - **CI** needs the sibling `sat_solver` checkout; the workflow marks where it

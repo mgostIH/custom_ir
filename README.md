@@ -100,6 +100,11 @@ custom-ir inspect --real --symbol CalculateBaseDamage --max-functions 1 --format
   --view clean --mem2reg --use-summaries --project project --index emerald.index
 custom-ir query emerald.index --global-struct gSaveBlock1Ptr --offset +0x490 --witness-limit 5
 custom-ir query emerald.index --callees SetBoxMonData
+custom-ir query emerald.index --find Encrypt          # function and object names
+custom-ir query emerald.index --function Random       # one record: signature, accesses, transfers
+custom-ir query emerald.index --failures             # failed records grouped by reason
+custom-ir inspect --real --symbol CalculateMonStats --max-functions 1 --format brief \
+  --summary-only --index emerald.index               # evidence without L1 blocks
 custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
 custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
 ```
