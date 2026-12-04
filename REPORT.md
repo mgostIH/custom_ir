@@ -9,6 +9,167 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## SAT/SMT round 2 (from `d243300589`)
+
+Four milestones on `sat-smt` and `ir-sat`. Wide division was the slow tail of
+`sat-smt`, and it is now generic: lazy, cheaper and rewritten. Exact
+verification and RAM translation validation (RAM-TV) merge paths that
+reconverge. `custom-ir check` gains source names, private-stack store slices and
+`--inline-depth`. RAM-TV checks calls against explicit callee contracts. Five
+rounds of scoped `reviewer` subagents followed; the last found nothing.
+
+| Repository | Commit | Milestone |
+|---|---|---|
+| `sat_solver` | `7bf602730f` | M1: lazy dividers of 32+ bits with symbolic divisors; `(q, r)` sharing; dividers on significant bits; relational constant-divisor encoding; division rewrites; read-over-write through ite arrays |
+| `custom_ir` | `6a08f6d70e` | M2: `crate::frontier` (states keyed by back-edge epoch and RPO rank); merging in `spec::exact` and RAM-TV |
+| `sat_solver` | `2b8a883823` `66b877b4eb` `9129b89054` `23a0303306` | Merged-state support: memoized ite-array reads; folding over ite trees of constants; `(x + c1) − (x + c2)`, also branch by branch through ites |
+| `custom_ir` | `f960446c09` | Merge review fixes; M3: private-stack store slices, `text::parse_with_names`, `inline::inline_call`, `check --inline-depth` |
+| `custom_ir` | `7d6d6456e3` | M4: `RamContract::calls` (callee bodies, opaque calls), replay of both |
+| `sat_solver` | `92bd517a87` `7b5c62faef` `073eb0f1e8` | Review fixes (lazy-division refinement, offset folds, eager ROM reads) |
+| `custom_ir` | `b3eca7f8cd` `ff69792209` `46f8e6c9e6` | Review fixes (see below) |
+
+Offline gate at the end: `cargo test --locked --workspace` 941 passed, 24
+ignored; `sat_solver` `cargo test --workspace` 279 passed.
+
+**Interface changes.**
+- `sat_smt::Config::lazy_division_width` (default 32; `certified_cnf` stays
+  eager). New counters `Stats::div_refinements` and `div_congruence_lemmas`, and
+  `RomTable::touching`.
+- `RamContract` gains `calls: Option<CallContract>`:
+  `CallContract { bodies: BTreeMap<Address, Function>, opaque: Option<OpaqueCalls> }`
+  and `OpaqueCalls { arguments, preserved }`. `RamOutcome` gains `calls` and
+  `RamCounterexample` gains `call_results`.
+- `ir_passes::inline::{inline_call, Inlined, CalleeReturn, is_acyclic}`;
+  `ir_core::text::parse_with_names`.
+- `custom-ir check --ir` accepts block labels and `%names` besides `bbN`/`%N`;
+  `check --real --inline-depth N`.
+- `ExactLimits::max_states` and `RamLimits::max_states` count expanded (possibly
+  merged) states. `max_blocks` clips each path at its own block count, even
+  inside a merged state.
+
+### Emerald `verify`
+
+Both columns are release builds on the same machine: "before" is `d243300589`
+with `sat_solver` `ba91b50090`; "after" is `46f8e6c9e6` with `073eb0f1e8`. Each
+row is one serial run. Rows marked † come from a batch of 12 concurrent
+processes. "Big" means `--max-blocks 4096 --max-states 200000 --max-ticks 20000000000`.
+
+| `custom-ir verify --demo … --real` | Before | After |
+|---|---|---|
+| `__udivsi3` | inconclusive (path budget), 0.13 s | inconclusive (tick limit), 7.5 s |
+| `__udivsi3`, big † | inconclusive (symbolic work budget), 1.0 s | inconclusive (tick limit), 80 s |
+| `__divsi3`, big † | inconclusive (symbolic work budget), 1.2 s | inconclusive (tick limit), 85 s |
+| `__modsi3`, big | inconclusive (path budget), 2.4 s | **counterexample**, 12.1 s |
+| `__udivsi3` / `__divsi3` / `__modsi3 --mutant` | inconclusive (path budget), ≈0.1 s each | counterexamples, 2.9 / 1.9 / 3.1 s |
+| the same mutants, big | inconclusive / inconclusive / counterexample, 0.9 / 1.1 / 2.6 s | counterexamples, 0.8 / 0.7 / 0.5 s |
+| `GetItemHoldEffect` (DRAT) | 0.29 s (0.34 s) | 0.30 s (0.38 s) |
+| `CalculateChecksum`, length bound 256 | proved, 0.14 s | proved, 0.13 s |
+| `CalculateChecksum`, length bound 1024, big | proved, 1.30 s | proved, 1.26 s |
+| `CalculateChecksum`, whole 4096-byte buffer, big | proved, 32.6 s | proved, 26.9 s |
+| `CalculateChecksum --mutant`, big | counterexample, 1.88 s | counterexample, 1.63 s |
+
+Merging lets the division helpers explore every path. The tick limit is now
+the solver's, not a path or work budget, so `__udivsi3` and `__divsi3` remain
+unproved.
+
+The `__modsi3` counterexample is replayed concretely in `ir-eval`. With r0 =
+0x60000000 and r1 = 1, the ROM routine returns 0x60000000, but the remainder is
+0. An earlier run found r0 = 0x28000000 returning 0x20000000. A hand check of
+the disassembly confirmed it: this image's libgcc `__modsi3` lacks the
+early-termination test of later libgcc. This is a property of the ROM, not of
+the lift. The bounded runs (256, and 1024 without big limits) and
+`GetItemHoldEffect --mutant` ("spec replay: unmapped access") behave as before.
+
+### `custom-ir check`
+
+`--reach bb1` on the real ROM, for `GetItemHoldEffect`,
+`GetItemHoldEffectParam`, `GetItemPrice`, `GetItemPocket`, `GetItemType` and
+`GetItemImportance` (each 0.05–0.07 s; every getter behaves the same):
+
+| Flags | Before | After |
+|---|---|---|
+| none | unknown (exit 2) | unknown (exit 2) |
+| `--private-stack` | unknown | unknown |
+| `--inline-depth 1` | — | unknown |
+| `--inline-depth 1 --private-stack` | — | **reachable** (r0 = 0x81), exit 0 |
+
+Each getter's entry block calls `SanitizeItemId`, and bb1 is the call's
+continuation. Without inlining, the call makes the path inexact. With the callee
+inlined, the path still crosses the getter's stack spills, which stay exact only
+with `--private-stack`.
+
+### RAM-TV with calls
+
+Before this round, RAM-TV rejected every call. The `ram_equiv` cases (all 21
+run in 1.1 s):
+
+| Case | Contract | Result |
+|---|---|---|
+| mem2reg promotion of a spill across an opaque call | private frame | equivalent |
+| the same | flat RAM | mismatch (the callee may overwrite the spill), replayed |
+| argument register, visible RAM, clobbered register differ at the call | opaque | mismatch each, replayed |
+| helper call vs inline `sdiv` | callee body supplied | equivalent; unguarded or wrong body: replayed mismatches |
+| 128-byte frame on an 8-bit SP, spill at the frame's bottom | opaque, private frame | difference found; SP below the frame is an error unless no input reaches it |
+| computed target equal to a supplied body | opaque | error ("a computed call target may name a callee body") |
+| call without a contract, recursive body | — | rejected |
+
+### `sat-smt` against Z3 and round 1
+
+On the 1,096-query corpus, regenerated at `d243300589`, all three solvers gave
+identical answers. Times are sequential, best of three.
+
+| | Round 1 `sat-smt` | Round 2 `sat-smt` | Z3 4.15.3 |
+|---|---:|---:|---:|
+| Total | 4.74 s | 2.30 s | 11.32 s |
+| p50 / p99 / max | 1.0 / 116.1 / 303.0 ms | 1.0 / 16.5 / 133.8 ms | 9.2 / 28.3 / 49.2 ms |
+| Slower than Z3 | 40 queries (20 above 50 ms) | 14 (4 above 50 ms) | — |
+
+The four queries still above 50 ms have no division work left. They are
+conflict-free refutations that spend 29–56 M `sat-cdcl` work ticks. With 12
+concurrent processes the totals are 6.32, 2.88 and 15.50 s. Setup, the
+constant-divisor encoding comparison and raw rows:
+[`sat_solver/docs/experiments/2026-12-04-sat-smt-round2-division.md`](../sat_solver/docs/experiments/2026-12-04-sat-smt-round2-division.md).
+
+### Review findings, SAT/SMT round 2
+
+Each scoped reviewer had its own worktree and a neutral brief covering
+semantics, contracts and invariants. Three first-round reviewers (state
+merging, path merging, division) stopped on the provider's content filter.
+Their areas were reviewed again with narrower briefs that completed. Every row
+below has a regression test that fails on the commit before its fix.
+
+| Area | Finding | Resolution |
+|---|---|---|
+| merge depth | A merged state charged its longest path's block count to every path | `frontier::Depths` keeps each count with its condition and clips exactly the paths a per-path run clips |
+| RAM-TV merge under a private stack | Frame assumptions are read off address terms, and a merged term does not fold like a per-path one. A phi of constant addresses looked stack-derived; `ite(c, sp, sp + 8) − sp` kept SP. A fresh merge variable with a provenance check fixed the first case only | Under a private stack, RAM-TV does not merge |
+| merged dead arms | Arms only a solver rules out reached unsupported operations (errors), spent state budget, lost ROM address bounds in DRAT mode, and lowered a 65,535-bit `adc` whose carry exceeds the solver width | `unreachable_or` drops arms no input reaches and reports an inconclusive solver as inconclusive. Same-base offset folds also apply through ites. Eager ROM reads fall back to the addresses that touch the table. Carry chains at the width limit have no lowering |
+| `sat-smt` ite reads | Nested ite arrays sharing a base were read once per path (exponential) | Memoized per (array, index) |
+| `sat-smt` lazy division | Retiring the lazy terms of earlier checks left UF and array model entries keyed by wrong quotients. Later, a congruence lemma that simplifies to true repeated the same candidate forever after `pop`. A deep ite chain overflowed the offset fold's recursion | Every lazy term is checked, but only the current check's terms are charged. Each pair gets one lemma, else a divider is encoded. The fold has a node budget |
+| RAM-TV calls | A computed target naming a body was treated as opaque. Frame bytes kept at a call were derived from the sign bit, beyond the frame. A dead call below the frame was rejected. Packing call arguments into one word overflowed the solver width | Error unless no input reaches it; depth must lie inside the frame; frame checks go through `unreachable_or`; event values are separate words |
+| `inline_call` | A callee that never returns left an unreachable continuation. Value IDs overflowed, and later ran out while lower ones were free. `check` did not remap queued call sites | Unreachable blocks pruned; free IDs allocated lowest first; sites remapped |
+| `check` under a private frame | Stores outside tracked cells did not narrow the path by their faults, so a store that always faults still allowed a witness after it. Unused narrow addresses ignored zero-extension | Both narrow the path by RAM validity, or the path is marked imprecise |
+| `check` names | A label spelled `bbN` counted as ambiguous with no block N; `bb4294967296` failed to parse | Ambiguous only if block N exists; an unparsable number resolves as a label |
+
+Rounds: the first area reviews found 3 (merging) and 2 (division) defects. The
+follow-ups (solver, merging, calls/`check`) found 1 + 3 + 6, then 2 + 3 + 4,
+then a documentation note + 0 + 1, then nothing. Checked and found consistent:
+per-path clipping, fault snapshots, event ordinals, exact store resumptions,
+the concrete replays, SMT-LIB2 division semantics of the lazy dividers, and the
+touching-address ROM encoding (multi-byte reads, both byte orders, tables past
+2⁶⁴ − 1).
+
+Not achieved or deferred:
+- `__udivsi3` and `__divsi3` stay unproved at the tick limit.
+- RAM-TV does not merge under a private stack, so per-path validation is the
+  route to re-enabling it.
+- Arms only a solver rules out still count against the state budget of merged
+  exploration.
+- Opaque calls assume the callee touches no frame bytes the caller keeps
+  (`[sp, entry sp)`), and that the caller has published no frame address.
+  No escape analysis checks either assumption.
+- Loads after a push still over-approximate their SP dependence structurally,
+  as before this round.
+
 ## SAT/SMT round 1 (from `b52c4f0a1e`)
 
 Z3 left the offline tiers. The sibling `sat_solver` checkout gained `sat-smt`,
@@ -436,8 +597,8 @@ traversal is compared with the per-observation reference walk.
 | `emerald-save` | 4,991 | 3,293 | 3,293 | leaf: no crate depends on it |
 | `arch-common` / `arch-gba` / `arch-mips` / `arch-x86` | 188 / 4,859 / 3,140 / 2,810 | 188 / 4,917 / 3,140 / 2,810 | 188 / 4,917 / 3,152 / 2,810 | `ir-core` (`arch-gba` also `ir-eval`) |
 
-`sat-smt` in the sibling checkout is 8,463 lines including its tests, plus 66 for
-`sat-solver smt`.
+`sat-smt` in the sibling checkout is 10,029 lines including its tests at
+`073eb0f1e8` (8,463 after round 1), plus 66 for `sat-solver smt`.
 
 `gba-image` holds cartridge parsing, verified ROM/ELF agreement, executable
 ARM/Thumb ranges and `--checkout` resolution; `ir-cli` builds the report's
@@ -447,29 +608,31 @@ rather than widening `gba-image`'s dependencies.
 
 ## Verification on the final tree
 
-Commands ran with `CARGO_NET_OFFLINE=true` where offline, the pinned Rust
-1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and `POKEEMERALD_DIR=../Github/pokeemerald`
-for ROM runs, with `sat_solver` at `ba91b50090`. Wall times are one serial run
-each. The `z3` CLI on this host is the one shipped in the `z3-solver==4.15.3.0`
-wheel that `verify_rules.py` pins, put on `PATH` for the Z3 tests. The Lean,
-Z3 CLI, `emerald-save` and Python tool rows are from `b8fa163a53`; the follow-up
-changed none of the code they run.
+Every command ran once on the final tree after the last code change: `custom_ir`
+`46f8e6c9e6` with `sat_solver` `073eb0f1e8`. Settings: `CARGO_NET_OFFLINE=true`
+where offline, the pinned Rust 1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and
+`POKEEMERALD_DIR=../Github/pokeemerald` for ROM runs. Wall times are one serial
+run each. The `z3` CLI on this host is the one shipped in the
+`z3-solver==4.15.3.0` wheel that `verify_rules.py` pins, put on `PATH` for the
+Z3 tests.
 
 | Check | Result | Time |
 |---|---|---:|
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | — |
-| `cargo test --locked --workspace` | 917 passed, 0 failed, 24 ignored | 77 s |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 24.3 s |
-| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.5 s |
-| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 142.0 s |
-| `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.8 s |
-| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
+| `cargo test --locked --workspace` | 941 passed, 0 failed, 24 ignored | 64.0 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 26.8 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 3.1 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 138.2 s |
+| `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.7 s |
+| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 3.1 s |
 | `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.3 s |
-| `sat_solver`: `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; 267 passed | — |
-| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3,000 random scripts agree with Z3 | 14.8 s |
-| `cargo build --locked --release -p ir-cli` | exit 0 | 22.2 s |
-| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 0.2 s |
-| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `b8fa163a53`'s (with `sat_solver` `86776561b9`); 60.0 s wall, 601,256 KiB peak RSS | 60.0 s |
+| `sat_solver`: `cargo fmt -p sat-smt --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; exit 0; 279 passed, 1 ignored | 18.2 s |
+| `sat_solver`: `cargo fmt --check` (whole workspace) | exit 1: one pre-existing diff in `sat-cdcl/tests/differential.rs`, from `de9c6df` (before this round); `sat-smt` is clean | — |
+| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3,000 random scripts agree with Z3 | 16.6 s |
+| `cargo build --locked --release -p ir-cli` | exit 0 | 22.9 s |
+| Release `custom-ir` smoke checks (below) | 31/31 expected exit codes | 0.4 s |
+| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 1.3 s |
+| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `d243300589`'s (with `sat_solver` `ba91b50090`); 61.5 s wall, 600,992 KiB peak RSS | 61.5 s |
 | `cargo metadata` | no crate depends on `emerald-save` | — |
 
 ### `custom-ir` smoke checks
@@ -483,12 +646,18 @@ $ custom-ir verify --demo GetCameraCoords --mutant | head -n 0   # exit 1 (count
 $ custom-ir verify --demo GetCameraCoords --mutant | true        # exit 1
 $ custom-ir verify --demo GetCameraCoords | head -n 0            # exit 0 (proof)
 $ custom-ir verify --demo GetCameraCoords --replay /nonexistent.json | head -n 0   # exit 2
+$ custom-ir verify --demo GetItemHoldEffect --real               # exit 0 (proof)
 
 $ custom-ir check --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --bounds bb0:%3 --assert 'bb0:%3 <= 376'   # exit 0
 bounds bb0:%3: unsigned [0x0, 0x178], signed [0, 376], known zero 0xfffffe00 one 0x0; complete: optimal for the projection; 20 solver calls; …
 assert bb0: %3 <= 0x178: PROVED
 $ custom-ir check --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --assert 'bb0:%3 < 376'   # exit 1
 assert bb0: %3 < 0x178: COUNTEREXAMPLE %3 = 0x178; params [0x178]
+$ custom-ir check --real --symbol SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'   # exit 0
+$ custom-ir check --real --symbol Sin --reach bb2                # exit 1 (proved unreachable)
+$ custom-ir check --real --symbol GetItemHoldEffect --reach bb1  # exit 2 (unknown)
+$ custom-ir check --real --symbol GetItemHoldEffect --inline-depth 1 --private-stack --reach bb1   # exit 0
+reach bb1: REACHABLE; witness entry registers reg0=0x81 reg13=0x10 reg14=0x0
 
 $ custom-ir inspect --real --symbol TakeBerryPowder --max-functions 1 --format brief --index emerald.index
     indexed callee 0x80246ac/1 "HasEnoughBerryPowder_" (snapshot evidence only):
@@ -508,11 +677,12 @@ $ custom-ir query emerald.index --function NoSuchFunctionXyz   # exit 1
 $ custom-ir query emerald.index --failures             # exit 0
 Failed functions: 23 of 15913 in 4 reasons
 $ custom-ir inspect --real --symbol VBlankIntr --max-functions 1 --format brief --summary-only --slice-only   # exit 1
-custom-ir inspect: --summary-only and --slice-only are mutually exclusive
+custom-ir inspect: --slice-only requires --format brief and an explicit --slice
 ```
 
-Before this round the closed-pipe `--mutant` run exited 0 and `help query`
-printed the `inspect` usage.
+Exit codes are exactly as listed (the harness takes `custom-ir`'s own status in
+pipelines). In an earlier round, the closed-pipe `--mutant` run exited 0 and
+`help query` printed the `inspect` usage.
 
 ### Invariants
 
@@ -536,18 +706,33 @@ printed the `inspect` usage.
   to 65,535 bits (its domains and exhaustive evaluator up to 64), has no `QF_FP`,
   and its UNSAT answers carry a DRAT proof only in `verify --proof-dir` mode.
 - **`custom-ir check` and SAT samples are bounded projections** of acyclic
-  slices from entry (a loop on the way is unknown). Only immutable image bytes
-  are modeled as memory (plus the proved private frame with `--private-stack`);
-  calls, device accesses, floating point and values loaded from other memory make
+  slices from entry; a loop on the way gives unknown. Only immutable image bytes
+  are modeled as memory, plus the proved private frame with `--private-stack`.
+  Calls, device accesses, floating point and values loaded from other memory make
   the paths through them inexact, so witnesses never come from them and
-  reachability that needs them is unknown.
+  reachability that needs them is unknown. `--inline-depth N` first replaces
+  direct calls to acyclic callees of at most 64 blocks by their bodies. Under
+  `--private-stack`, every ordinary RAM access, used or not, narrows a path to
+  where the access completes (aligned and not wrapping).
 - **RAM translation validation** compares final RAM, returns and ordered host
-  events of two functions over one flat 64-bit byte RAM; it rejects calls,
-  traps and floating point. A private-frame contract assumes an aligned entry SP
-  of at most 64 bits, at least the frame size above zero, and keeps out of the
-  frame completed accesses whose address term does not mention the entry SP;
-  after a branch on SP that assumption only serves the search for a difference,
-  so a difference that needs such an access inside the frame is inconclusive.
+  events of two functions over one flat 64-bit byte RAM.
+  - **Calls** need a `CallContract`. Supplied callee bodies run in place.
+    Opaque calls are ordered events that observe the target, the argument
+    registers and the RAM outside the private frame. Afterwards both sides get
+    the same fresh values for non-preserved registers and for all RAM except
+    the frame bytes the caller keeps, `[sp, entry sp)`. SP must be at a
+    constant depth inside the frame. The callee is assumed not to touch those
+    bytes, and the caller is assumed not to have published a frame address;
+    nothing checks either.
+  - **Rejected operations.** A computed target that may name a supplied body,
+    traps and floating point are rejected unless no input reaches them.
+  - **Private-frame contract.** It assumes an aligned entry SP of at most 64
+    bits, at least the frame size above zero. It keeps out of the frame
+    completed accesses whose address term does not mention the entry SP. After
+    a branch on SP, that assumption only serves the search for a difference, so
+    a difference that needs such an access inside the frame is inconclusive.
+  - **Merging.** Paths that reconverge are merged in flat RAM, and never
+    under a private-frame contract.
 - **L2 is evidence, not a C declaration**: a finite Retypd-style solver over
   observed labels. Shapes, clusters and witnesses do not prove alias identity,
   object bounds or source types. Delegated witnesses are capped per function and
