@@ -151,6 +151,9 @@ pub struct Effects {
     pub register_outputs: BTreeSet<RegId>,
     /// Touched ABI callee-saved registers proved preserved at every normal exit of this function.
     pub preserved_registers: BTreeSet<RegId>,
+    /// May-writes some nested callee (including a recursive activation) does
+    /// not prove it restores ([`Self::preserves`]), whatever this function restores.
+    pub nested_clobbers: BTreeSet<RegId>,
     pub memory_reads: BTreeSet<MemoryRegion>,
     /// Originating sites of ordered immutable reads, including known callees.
     /// These reads are not also included in `memory_reads`.
@@ -212,18 +215,24 @@ impl Effects {
         !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
     }
 
-    /// Proved to return with `reg` unchanged: no transitive may-write other
-    /// than a proved entry-value restoration, and no unknown call, unresolved
-    /// transfer, trap or opaque register observer anywhere below.
+    /// Proved to return with `reg` unchanged, without the ABI callee-saved
+    /// assumption for any nested call: no unknown call, unresolved transfer,
+    /// trap or opaque register observer below; no nested callee may write
+    /// `reg` except as a proved restoration; and this function either never
+    /// writes it or restores it at every normal exit (`preserved_registers`,
+    /// a frame proof under the recovery frame contract).
     pub fn preserves(&self, reg: RegId) -> bool {
-        self.register_transfer_safe() && !self.register_outputs.contains(&reg)
+        self.register_transfer_safe()
+            && !self.nested_clobbers.contains(&reg)
+            && (!self.register_outputs.contains(&reg) || self.preserved_registers.contains(&reg))
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
     /// not SSA values or the transitive closure of call edges.
     pub fn for_import(self) -> Self {
         let Self {
-            register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
+            register_inputs, register_outputs, preserved_registers, nested_clobbers,
+            memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
@@ -239,7 +248,8 @@ impl Effects {
         let (memory_reads, unknown_memory_read) = bounded(memory_reads, unknown_memory_read);
         let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
         Self {
-            register_inputs, register_outputs, memory_reads, memory_writes, unresolved_indirect,
+            register_inputs, register_outputs, preserved_registers, nested_clobbers,
+            memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
@@ -1075,6 +1085,7 @@ fn transfer(
     let before = (
         into.register_inputs.len(),
         into.register_outputs.len(),
+        into.nested_clobbers.len(),
         into.transitive_callees.len(),
         into.immutable_reads.len(),
         into.stateful_callees.len(),
@@ -1085,6 +1096,7 @@ fn transfer(
         );
     }
     into.register_outputs.extend(&from.register_outputs);
+    into.nested_clobbers.extend(from.register_outputs.iter().filter(|&&r| !from.preserves(r)));
     into.stateful_callees.extend(&from.stateful_callees);
     if keep_origins {
         into.transitive_callees.extend(&from.transitive_callees);
@@ -1094,6 +1106,7 @@ fn transfer(
         != (
             into.register_inputs.len(),
             into.register_outputs.len(),
+            into.nested_clobbers.len(),
             into.transitive_callees.len(),
             into.immutable_reads.len(),
             into.stateful_callees.len(),
@@ -1137,7 +1150,12 @@ fn transfer_self(
 ) -> Result<bool, String> {
     // All non-memory information from a self-edge is already included. Stage only
     // the rebased regions so a single edge observes the previous iteration's set.
-    let mut changed = false;
+    // The nested activation writes what this one may write and, by induction on
+    // the recursion depth, restores what this one proves it restores.
+    let unrestored: Vec<_> = into.register_outputs.iter().copied().filter(|&r| !into.preserves(r)).collect();
+    let before = into.nested_clobbers.len();
+    into.nested_clobbers.extend(unrestored);
+    let mut changed = into.nested_clobbers.len() != before;
     for (regions, unknown, limit) in [
         (
             &mut into.memory_reads,

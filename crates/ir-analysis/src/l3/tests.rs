@@ -452,3 +452,76 @@ fn report_tracks_a_guard_fallback_eliminated_by_regenerated_register_ssa() -> Re
     assert!(f.blocks.iter().all(|b| !matches!(b.term, Term::Call { .. })));
     Ok(())
 }
+
+/// A Thumb `GetMonData2`-style switch: `cmp r0,#n-1; bhi; lsls r0,#2; ldr r1,=table;
+/// ldr r0,[r1,r0]; bx r0`, each arm `movs r0,#k; bx lr`. Its only ABI input is r0.
+fn thumb_switch(arms: usize) -> (Address, Vec<u8>, Vec<u8>, Vec<u8>) {
+    const SWITCH: u64 = 0x0800_0200;
+    const TABLE: u32 = 0x0800_1000;
+    let mut code: Vec<u16> = vec![
+        0x2800 | (arms as u16 - 1), // cmp r0, #arms-1
+        0xd803,                     // bhi fallback
+        0x0080,                     // lsls r0, r0, #2
+        0x4902,                     // ldr r1, [pc, #8]
+        0x5808,                     // ldr r0, [r1, r0]
+        0x4700,                     // bx r0
+        0x4770,                     // fallback: bx lr
+        0x46c0,                     // nop
+        0, 0,                       // literal (readonly below)
+        0x46c0, 0x46c0, 0x46c0, 0x46c0, 0x46c0, 0x46c0,
+    ];
+    let first_arm = SWITCH + 2 * code.len() as u64;
+    let mut table = Vec::new();
+    for k in 0..arms {
+        table.extend(((first_arm + 4 * k as u64) as u32 | 1).to_le_bytes());
+        code.extend([0x2000 | k as u16, 0x4770]); // movs r0, #k; bx lr
+    }
+    let bytes = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    (Address { context: arch_gba::THUMB, pc: SWITCH }, bytes, TABLE.to_le_bytes().to_vec(), table)
+}
+
+#[test]
+fn wide_switch_tables_close_in_the_auxiliary_scan_and_unblock_scalar_substitution() -> Result<(), String> {
+    let abi = &arch_gba::AAPCS;
+    let summaries = bound(abi, GBA_HELPER, THUMB_SWAP,
+        "fn @swap(%a: bv32, %b: bv32) -> (bv32, bv32) { entry: ret %b, %a }", contract(abi, 2, 2), vec![])?;
+    for arms in [17, 70] {
+        let (switch, code, literal, table) = thumb_switch(arms);
+        let readonly: &[(u64, &[u8])] = &[(switch.pc + 16, &literal), (0x0800_1000, &table)];
+        let decode = |address: Address| -> Result<Option<arch_common::Lifted>, String> {
+            let Some(offset) = address.pc.checked_sub(switch.pc).filter(|&o| (o as usize) < code.len()) else {
+                return Ok(None);
+            };
+            arch_gba::Gba.lift(Window { address, bytes: &code[offset as usize..] }).map(Some)
+        };
+        // The old 16-target auxiliary bound fails closed: every ABI argument may be read.
+        let narrow = crate::discover::Limits { max_indirect_targets: 16, ..crate::view::SUPPORT_LIMITS };
+        let found = crate::discover::discover(&[switch], abi, readonly, narrow, decode, None)?;
+        assert!(CalleeInputs::recover(&found, abi)?.get(&switch).is_none(), "{arms} arms");
+        // The current bound closes the table and proves only r0 is consumed.
+        let mut caller = crate::discover::Discovery::default();
+        caller.functions.insert(GBA_CALLER, parse(&format!("fn @caller() -> () {{
+            entry:
+                call 1:bv32, 0x08000120:bv32, second
+            second:
+                write_reg[14, bv32] 0x08000105:bv32
+                call 1:bv32, {:#x}:bv32, after
+            after:
+                ret
+        }}", switch.pc))?);
+        let support = crate::view::support_inputs(&caller, abi, crate::frame::FrameContract::AbiPrivateLocals, Some(&summaries),
+            |roots, limits| crate::discover::discover(roots, abi, readonly, limits, decode, None));
+        assert_eq!(support.diagnostic, None);
+        assert_eq!(support.limits, Some(crate::view::SUPPORT_LIMITS));
+        assert_eq!(support.direct, [(switch, vec![0])], "{arms} arms");
+        let found = crate::discover::discover(&[switch], abi, readonly, crate::view::SUPPORT_LIMITS, decode, None)?;
+        let inputs = CalleeInputs::recover(&found, abi)?;
+        assert_eq!(inputs.get(&switch), Some(&BTreeSet::from([RegId(0)])));
+        let mut f = caller.functions[&GBA_CALLER].clone();
+        let blocked = substitute_with_projection(&mut f.clone(), &Provenance::new(), abi, &summaries, Projection::AbiPrivate)?;
+        assert!(blocked.applied.is_empty(), "unproved residual accepts every ABI argument");
+        let report = substitute_with_inputs(&mut f, &Provenance::new(), abi, &summaries, Projection::AbiPrivate, &inputs)?;
+        assert_eq!(report.applied.len(), 1, "{arms} arms: {:?}", report.retained);
+    }
+    Ok(())
+}

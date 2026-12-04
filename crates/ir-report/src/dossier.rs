@@ -193,7 +193,9 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "base_ir": input.view.name(),
         "l3_auxiliary_inputs": input.supplements.summary.map(|log|json!({
             "scope":"static incoming ABI argument reads only; not an exhaustive callee/body or substitution proof",
-            "max_functions":64,"max_blocks_per_function":512,"max_indirect_targets":16,
+            "max_functions":log.support.limits.map(|l|l.max_functions),
+            "max_blocks_per_function":log.support.limits.map(|l|l.max_blocks_per_function),
+            "max_indirect_targets":log.support.limits.map(|l|l.max_indirect_targets),
             "scanned":log.support.scanned,"diagnostic":log.support.diagnostic,
             "read_sets":log.support.direct.iter().map(|(at,regs)|json!({"target":address(*at),"regs":regs})).collect::<Vec<_>>(),
         })),
@@ -231,7 +233,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
                 .then_some(ir_analysis::view::PRIVATE_STACK_CONTRACT),
             "frame": frame_contract(input.frame),
             "frame_isolation": match input.frame {
-                FrameContract::AbiPrivateLocals => "ABI-conforming calls and unrelated ordinary stores cannot alias proved private allocated locals outside the call home area; no unmodeled call-accessible stack storage",
+                FrameContract::AbiPrivateLocals => "ABI-conforming calls and unrelated ordinary stores cannot alias proved private allocated locals outside the call home area; no unmodeled call-accessible stack storage; conforming callees do not clobber the caller's prologue return-address or callee-saved spill slots through an unrelated lower-local pointer",
                 FrameContract::StrictFlatMemory => "no private frame isolation assumed; only native-width affine stack addresses recovered",
             },
             "memory": match input.memory {

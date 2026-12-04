@@ -164,7 +164,7 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         MemoryContract::PreciseFaults => "precise-faults (fault register snapshots)",
     };
     let frame_scope = match input.frame {
-        FrameContract::AbiPrivateLocals => "conforming calls/unrelated stores cannot clobber proved private allocated bytes outside call home; no unmodeled call-accessible stack storage",
+        FrameContract::AbiPrivateLocals => "conforming calls/unrelated stores cannot clobber proved private allocated bytes outside call home; no unmodeled call-accessible stack storage; conforming callees do not clobber prologue return-address/callee-saved spills through an unrelated lower-local pointer",
         FrameContract::StrictFlatMemory => "no private frame isolation; native-width affine recovery only",
     };
     let prefix=if input.supplements.summary.is_some() { "L3 projected from " } else { "" };

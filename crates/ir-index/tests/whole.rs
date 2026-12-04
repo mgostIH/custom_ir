@@ -702,12 +702,38 @@ fn a_scaled_index_survives_only_calls_proved_to_preserve_its_register() -> Resul
         write_reg[7, bv32] 0:bv32
         ret
     }";
+    // `push {r7}; ...; pop {r7}`: the body write is restored at every exit.
+    const RESTORES: &str = "fn @leaf() -> () {
+    entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %r7: bv32 = read_reg[7, bv32]
+        %slot: bv32 = sub %sp, 4:bv32
+        write_mem[bv32, le, align=4] %slot, %r7
+        write_reg[7, bv32] 99:bv32
+        %back: bv32 = read_mem[bv32, le, align=4] %slot
+        write_reg[7, bv32] %back
+        ret
+    }";
+    // Restores r7, but a nested callee clobbers it without a restore proof;
+    // the frame's own proof assumes ABI-conforming nested calls, so fail closed.
+    const NESTED: &str = "fn @mid() -> () {
+    entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %r7: bv32 = read_reg[7, bv32]
+        %slot: bv32 = sub %sp, 4:bv32
+        write_mem[bv32, le, align=4] %slot, %r7
+        call 0:bv32, 12288:bv32, back
+    back:
+        %saved: bv32 = read_mem[bv32, le, align=4] %slot
+        write_reg[7, bv32] %saved
+        ret
+    }";
     let entries = BTreeMap::from([named(MAIN, "task")]);
-    for (callee, proved) in [(PRESERVES, true), (CLOBBERS, false)] {
+    for (callee, proved) in [(PRESERVES, true), (RESTORES, true), (CLOBBERS, false), (NESTED, false)] {
         let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
-            root(entry, &[(MAIN, TASK), (CALLEE, callee)])
+            root(entry, &[(MAIN, TASK), (CALLEE, callee), (OTHER, CLOBBERS)])
         })?;
-        assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
+        assert_eq!(profile.failed_functions, 0);
         let task = summary(&index, MAIN);
         let table = task.accesses.iter().find(|a| a.write && a.width == 32);
         if proved {

@@ -1,7 +1,7 @@
 //! Recover stack accesses as side-table metadata over verified IR.
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use arch_common::{Abi, PointerDisplacement};
+use arch_common::{Abi, PointerDisplacement, ReturnAddress};
 use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
@@ -13,6 +13,10 @@ mod returns;
 mod webs;
 pub use returns::MachineReturn;
 pub use webs::ScopedSlot;
+
+/// The ABI assumption behind prologue spill isolation (see [`FrameContract::AbiPrivateLocals`]).
+pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the caller's prologue \
+    return-address or callee-saved spill slots through an unrelated lower-local pointer";
 
 /// Memory and call assumptions used to recover stack def-use webs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -27,10 +31,23 @@ pub enum FrameContract {
     /// callee-addressable storage not described by `Abi`. Bytes below the current
     /// allocation, including a leaf red zone at a call, are never protected this way.
     /// For word-encoded SPs, the private frame must be a contiguous canonical object.
+    ///
+    /// Prologue spill isolation: conforming callees (and stores through pointers
+    /// they return) do not clobber the caller's prologue return-address or
+    /// callee-saved spill slots through an unrelated lower-local pointer. A
+    /// prologue spill slot is written once, in an entry
+    /// block no edge re-enters, with the entry value of the link register or an
+    /// ABI callee-saved register, and no other recovered access overlaps the
+    /// spill region `[lowest spill, entry SP)`. When the only stack addresses a
+    /// function publishes are exact ABI call arguments strictly below that
+    /// region, every other slot escapes but the spill slots stay private. Any
+    /// other publication, an inexact stack address, a published address at or
+    /// above the lowest spill, or a missing spill region taints every slot.
     #[default]
     AbiPrivateLocals,
     /// Do not assume frame isolation: a call or unclassified store may alias any slot.
     /// Only native-width affine stack addresses are recovered under this contract.
+    /// Any published stack address, including a call argument, taints every slot.
     StrictFlatMemory,
 }
 
@@ -621,6 +638,61 @@ struct Exposure {
     // Intersect the private ranges across aliasing events. An unclassified ordinary
     // store can hit incoming bytes; a call can additionally hit bytes below its floor.
     floor: Option<i64>,
+    // Exact entry-SP offsets published only as ABI call arguments (ABI-private only).
+    arguments: Vec<i64>,
+}
+
+/// Prologue spill slots (see [`FrameContract::AbiPrivateLocals`]) and the
+/// lowest offset of their region, or `None` if any condition fails.
+fn prologue_spills(
+    f: &Function,
+    abi: &Abi<'_>,
+    slots: &BTreeMap<(i64, Width), Slot>,
+) -> Option<(i64, BTreeSet<(i64, Width)>)> {
+    let entry = &f.blocks[0];
+    if f.blocks.iter().any(|b| b.term.edges().any(|e| e.block == BlockId(0))) {
+        return None;
+    }
+    let link = match abi.return_address {
+        ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
+        ReturnAddress::None | ReturnAddress::Stack { .. } => None,
+    };
+    let saved = |reg: RegId| reg != abi.stack_pointer && (abi.callee_saved.contains(&reg) || Some(reg) == link);
+    // SSA values still equal to a saved register's entry value, including an
+    // exact low-word truncation (an O32 `sw $ra`).
+    let mut entry_values = HashMap::new();
+    let mut written = BTreeSet::new();
+    for inst in &entry.insts {
+        if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+            break;
+        }
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::ReadReg(reg, _), _) if saved(*reg) && !written.contains(reg) => {
+                entry_values.insert(inst.results[0].id, *reg);
+            }
+            (Op::WriteReg(reg, _), _) => {
+                written.insert(*reg);
+            }
+            (Op::Trunc(_) | Op::Extract { lo: 0, .. }, [Operand::Value(source)]) => {
+                if let Some(&reg) = entry_values.get(source) {
+                    entry_values.insert(inst.results[0].id, reg);
+                }
+            }
+            _ => {}
+        }
+    }
+    let spill = |slot: &Slot| {
+        let [Site::Inst(BlockId(0), store)] = slot.writes[..] else { return false };
+        slot.kind == SlotKind::Local
+            && matches!(&entry.insts[store].args[..], [_, Operand::Value(value)] if entry_values.contains_key(value))
+    };
+    let spills: BTreeSet<_> = slots.iter().filter(|(_, slot)| spill(slot)).map(|(&key, _)| key).collect();
+    let low = spills.iter().map(|&(offset, _)| offset).min()?;
+    // No other recovered access may overlap the region from the lowest spill to entry SP.
+    let overlaps = |&(offset, width): &(i64, Width)| {
+        offset < 0 && offset.saturating_add(i64::from(width.bits() / 8)) > low
+    };
+    slots.keys().filter(|key| overlaps(key)).all(|key| spills.contains(key)).then_some((low, spills))
 }
 
 impl Exposure {
@@ -937,8 +1009,22 @@ pub(crate) fn recover_verified(
             Term::Call {
                 context, target, ..
             } => {
-                exposure.all |=
-                    publishes(context) || publishes(target) || registers_publish(&regs, abi.args);
+                exposure.all |= publishes(context) || publishes(target);
+                if contract == FrameContract::AbiPrivateLocals {
+                    // An exact argument may still leave the prologue spills private.
+                    for reg in abi.args {
+                        match regs.get(reg).copied() {
+                            Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
+                                Some(offset) => exposure.arguments.push(offset),
+                                None => exposure.all = true,
+                            },
+                            Some(Fact::StackUnknown) => exposure.all = true,
+                            Some(Fact::Unknown | Fact::Const(_)) | None => (),
+                        }
+                    }
+                } else {
+                    exposure.all |= registers_publish(&regs, abi.args);
+                }
                 exposure.alias_unowned(contract, call_stack_floor(&regs, abi, contract));
             }
             Term::Return(args) => {
@@ -963,8 +1049,16 @@ pub(crate) fn recover_verified(
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
     }
-    for slot in frame.slots.values_mut() {
-        if exposure.aliases(slot) {
+    // Published arguments taint every slot except proved prologue spills
+    // strictly above all of them; otherwise every slot escapes.
+    let spills = (!exposure.all && !exposure.arguments.is_empty())
+        .then(|| prologue_spills(f, abi, &frame.slots))
+        .flatten()
+        .filter(|&(low, _)| exposure.arguments.iter().all(|&offset| offset < low));
+    exposure.all |= !exposure.arguments.is_empty() && spills.is_none();
+    for (key, slot) in &mut frame.slots {
+        let argument = spills.as_ref().is_some_and(|(_, spills)| !spills.contains(key));
+        if argument || exposure.aliases(slot) {
             slot.lifetime = SlotLifetime::Escaping;
         }
     }

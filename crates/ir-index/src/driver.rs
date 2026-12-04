@@ -97,6 +97,9 @@ pub struct DriverTiming {
 
 impl IndexOptions {
     pub fn build_options(&self, frame: ir_analysis::frame::FrameContract, contracts: &mut Vec<String>) -> Result<crate::whole::BuildOptions, String> {
+        if frame == ir_analysis::frame::FrameContract::AbiPrivateLocals {
+            contracts.push(ir_analysis::frame::PROLOGUE_SPILL_CONTRACT.to_owned());
+        }
         if self.private_stack_values {
             if frame != ir_analysis::frame::FrameContract::AbiPrivateLocals {
                 return Err("--index-private-stack-values requires ABI-private frame isolation".into());

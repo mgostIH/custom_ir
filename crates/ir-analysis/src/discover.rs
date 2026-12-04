@@ -23,9 +23,14 @@ pub struct Limits {
     pub max_indirect_targets: usize,
 }
 
+/// Distinct targets per indirect exit before discovery stops with `IndirectLimit`.
+/// Real switch tables (Emerald's `GetBoxMonData2`, 69 destinations; `SetBoxMonData`, 65)
+/// close below it; block and function budgets still bound each body.
+pub const DEFAULT_INDIRECT_TARGETS: usize = 128;
+
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_functions: 256, max_blocks_per_function: 4096, max_indirect_targets: 64 }
+        Self { max_functions: 256, max_blocks_per_function: 4096, max_indirect_targets: DEFAULT_INDIRECT_TARGETS }
     }
 }
 

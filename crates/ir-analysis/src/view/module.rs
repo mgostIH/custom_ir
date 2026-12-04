@@ -32,10 +32,21 @@ pub struct SummaryLog<'a> {
 #[derive(Default)]
 pub struct SupportInputs {
     inputs: l3::CalleeInputs,
+    /// The bounds the auxiliary scan ran under (absent if none ran).
+    pub limits: Option<Limits>,
     pub scanned: usize,
     pub direct: Vec<(Address, Vec<u16>)>,
     pub diagnostic: Option<String>,
 }
+
+/// Bounds for the auxiliary argument-read scan. A switch-table callee must
+/// close within the target limit or every caller sees all ABI arguments as
+/// possibly read (Emerald `GetMonData2`: 34 arms, `GetBoxMonData2`: 69).
+pub const SUPPORT_LIMITS: Limits = Limits {
+    max_functions: 64,
+    max_blocks_per_function: 512,
+    max_indirect_targets: crate::discover::DEFAULT_INDIRECT_TARGETS,
+};
 
 pub fn support_inputs(
     d: &Discovery,
@@ -63,14 +74,7 @@ pub fn support_inputs(
         return SupportInputs::default();
     }
     let roots: Vec<_> = roots.into_iter().collect();
-    let result = scan(
-        &roots,
-        Limits {
-            max_functions: 64,
-            max_blocks_per_function: 512,
-            max_indirect_targets: 16,
-        },
-    )
+    let result = scan(&roots, SUPPORT_LIMITS)
     .and_then(|d| {
         let scanned = d.functions.len();
         let inputs = l3::CalleeInputs::recover(&d, abi)?;
@@ -80,12 +84,14 @@ pub fn support_inputs(
             .collect();
         Ok(SupportInputs {
             inputs,
+            limits: Some(SUPPORT_LIMITS),
             scanned,
             direct,
             diagnostic: None,
         })
     });
     result.unwrap_or_else(|e| SupportInputs {
+        limits: Some(SUPPORT_LIMITS),
         diagnostic: Some(e),
         ..SupportInputs::default()
     })
@@ -233,10 +239,11 @@ impl SummaryLog<'_> {
             "  Image/target/spec/receipt hashes checked, not authenticated. Verification was recorded for the tested domain; differential is not a proof of the projection."
         )?;
         if self.support.scanned != 0 {
+            let limits = self.support.limits.unwrap_or(SUPPORT_LIMITS);
             writeln!(
                 out,
-                "  Auxiliary static argument-read analysis: {} canonical bodies, limit 64 functions / 512 blocks / 16 targets; no additional call substitution",
-                self.support.scanned
+                "  Auxiliary static argument-read analysis: {} canonical bodies, limit {} functions / {} blocks / {} targets; no additional call substitution",
+                self.support.scanned, limits.max_functions, limits.max_blocks_per_function, limits.max_indirect_targets
             )?;
             for (at, args) in &self.support.direct {
                 writeln!(
