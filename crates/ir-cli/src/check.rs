@@ -19,7 +19,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
     text::{Names, parse_with_names},
 };
-use ir_passes::inline::{inline_call, is_acyclic};
+use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     check::{self, Cmp, Scope, Verdict, Witness},
@@ -188,7 +188,7 @@ fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool, in
             })
         });
         let Some((body, body_provenance)) = body else { continue };
-        let (next, map) = inline_call(&function, at, body, back)?;
+        let (next, map) = inline_call(&function, at, body, CalleeReturn::Jump(back))?;
         function = next;
         let name = selection.names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
         inlined.push(name);

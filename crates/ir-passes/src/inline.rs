@@ -1,10 +1,12 @@
 //! Inlining one `call` terminator: the callee's blocks join the caller, and the callee's
-//! return to the call's return address continues at the call's continuation.
+//! return continues at the call's continuation.
 //!
 //! A lifted callee returns with an `indirect_jump` to the return address the caller
-//! passed it. Each such exit becomes a branch: to the continuation when the jump goes to
-//! `return_to`, otherwise to a new block that keeps the original exit, so a callee that
-//! returns elsewhere still leaves the function exactly as before.
+//! passed it ([`CalleeReturn::Jump`]). Each such exit becomes a branch: to the
+//! continuation when the jump goes to that address, otherwise to a new block that keeps
+//! the original exit, so a callee that returns elsewhere still leaves the function
+//! exactly as before. A callee written against the call convention directly returns with
+//! a value-less `ret` ([`CalleeReturn::Ret`]); its `indirect_jump`s leave the function.
 use std::collections::BTreeMap;
 
 use ir_core::{
@@ -13,14 +15,23 @@ use ir_core::{
     verify::verify,
 };
 
+/// How an inlined callee returns to its caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalleeReturn {
+    /// An `indirect_jump` to this return address; the callee has no `ret`.
+    Jump(Address),
+    /// A `ret` without values; the callee returns nothing.
+    Ret,
+}
+
 /// The caller with the `call` terminator of `at` replaced by `callee`'s body, and the
-/// new index of each callee block. `callee` takes no parameters and leaves only through
-/// `indirect_jump`, `call` or `trap_exit` (a `ret` has no caller-side meaning here).
+/// new index of each callee block. `callee` takes no parameters and returns as `back`
+/// says; its `call`s and `trap_exit`s stay as they are.
 pub fn inline_call(
     caller: &Function,
     at: BlockId,
     callee: &Function,
-    return_to: Address,
+    back: CalleeReturn,
 ) -> Result<(Function, Vec<BlockId>), String> {
     let Some(Term::Call { continuation, .. }) = caller.blocks.get(at.0 as usize).map(|b| &b.term) else {
         return Err(format!("bb{} does not end in a call", at.0));
@@ -29,8 +40,12 @@ pub fn inline_call(
     if !callee.params.is_empty() || callee.blocks.first().is_none_or(|entry| !entry.params.is_empty()) {
         return Err(format!("callee @{} takes parameters", callee.name));
     }
-    if callee.blocks.iter().any(|b| matches!(b.term, Term::Return(_))) {
-        return Err(format!("callee @{} returns with ret", callee.name));
+    match back {
+        CalleeReturn::Jump(_) if callee.blocks.iter().any(|b| matches!(b.term, Term::Return(_))) => {
+            return Err(format!("callee @{} returns with ret", callee.name));
+        }
+        CalleeReturn::Ret if !callee.returns.is_empty() => return Err(format!("callee @{} returns values", callee.name)),
+        CalleeReturn::Jump(_) | CalleeReturn::Ret => {}
     }
     let shift = next_value(caller);
     let widths = value_widths(callee);
@@ -79,9 +94,13 @@ pub fn inline_call(
                 Term::Call { context: value(context)?, target: value(target)?, continuation: edge(continuation)? }
             }
             Term::TrapExit(reason) => Term::TrapExit(*reason),
-            Term::Return(_) => return Err(format!("callee @{} returns with ret", callee.name)),
+            Term::Return(_) => Term::Jump(continuation.clone()),
             Term::IndirectJump { context, target } => {
                 let (context, target) = (value(context)?, value(target)?);
+                let CalleeReturn::Jump(return_to) = back else {
+                    out.blocks.push(Block { params, insts, term: Term::IndirectJump { context, target } });
+                    continue;
+                };
                 let mut equal = |operand: &Operand, expected: u64, insts: &mut Vec<Inst>| -> Result<Operand, String> {
                     let width = operand_width(operand, &widths, shift)?;
                     let mut results = Vec::new();

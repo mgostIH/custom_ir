@@ -1,16 +1,21 @@
 //! RAM-level translation validation: memory passes checked against final RAM state.
+use std::collections::BTreeMap;
+
 use arch_gba::AAPCS;
 use ir_analysis::mem2reg::promote;
 use ir_core::{
-    ast::{Function, Op, RegId},
-    provenance::Provenance,
+    ast::{Bits, ContextId, Function, Op, RegId, Width},
+    provenance::{Address, Provenance},
     text::parse,
 };
-use ir_sat::equiv::{PrivateStack, RamContract, RamCounterexample, RamExit, RamLimits, verify_ram_equivalence};
+use ir_sat::equiv::{
+    CallContract, ObservationKind, OpaqueCalls, PrivateStack, RamContract, RamCounterexample, RamExit, RamLimits,
+    verify_ram_equivalence,
+};
 
 const SP: RegId = RegId(13);
-const PRIVATE: RamContract = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }) };
-const FLAT: RamContract = RamContract { private_stack: None };
+const PRIVATE: RamContract = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }), calls: None };
+const FLAT: RamContract = RamContract { private_stack: None, calls: None };
 
 fn memory_count(f: &Function) -> usize {
     f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_))).count()
@@ -284,7 +289,7 @@ fn an_empty_private_frame_excludes_no_access() -> Result<(), String> {
             ret 0:bv8
     }")?;
     let zero = parse("fn @f() -> bv8 { entry: ret 0:bv8 }")?;
-    let empty = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 0, alignment: 8 }) };
+    let empty = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 0, alignment: 8 }), calls: None };
     let cex = mismatch(&reads_at_sp, &zero, &empty)?;
     assert_eq!(cex.registers[&SP].low_u64(), 0x1000);
     Ok(())
@@ -295,7 +300,7 @@ fn the_frame_contract_never_assumes_a_fault_away() -> Result<(), String> {
     // With sp == frame == 8 the frame is [0, 8). A misaligned read at 1 and a read
     // wrapping past the top both fault before touching memory, so the contract must not
     // exclude them.
-    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: None };
     let quiet = parse("fn @f() -> bv8 { entry: ret 0:bv8 }")?;
     for read in ["read_mem[bv16, le, align=2] 1:bv64", "read_mem[bv16, le, align=1] 0xffffffffffffffff:bv64"] {
         let probe = parse(&format!("fn @f() -> bv8 {{
@@ -321,7 +326,7 @@ fn accesses_after_a_branch_on_the_stack_pointer_are_not_assumed_outside_the_fram
     // on the stack pointer. Each load below reads address 0 at sp == 8, inside the frame
     // [0, 8). Whether the contract allows that run depends on how the address was
     // chosen, so a difference that needs it is inconclusive, never a proof.
-    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: None };
     let inconclusive = |left: &Function, right: &Function| -> Result<(), String> {
         let error = verify_ram_equivalence(left, right, &frame, RamLimits::default())
             .err()
@@ -480,7 +485,7 @@ fn conditional_stores_in_a_loop_merge_per_iteration() -> Result<(), String> {
 /// on one arm stays outside the frame although the other arm's address is a frame slot.
 #[test]
 fn joins_keep_per_path_stack_provenance() -> Result<(), String> {
-    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }) };
+    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: None };
     let probe = parse("fn @probe(%x: bv1) -> bv1 {
         entry:
             %sp: bv64 = read_reg[13, bv64]
@@ -564,5 +569,167 @@ fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
     let reachable = parse(&symbolic.replace("eq %gap, 1:bv8", "eq %gap, 2:bv8"))?;
     let error = verify_ram_equivalence(&reachable, &zero, &FLAT, RamLimits::default()).expect_err("a reachable trap exit");
     assert!(error.contains("trap exits"), "{error}");
+    Ok(())
+}
+
+/// An AAPCS-style opaque call: r0 is the argument, the stack pointer and r4-r11 survive.
+fn opaque_calls(private_stack: Option<PrivateStack>) -> RamContract {
+    let opaque = OpaqueCalls {
+        arguments: [RegId(0)].into(),
+        preserved: [4, 5, 6, 7, 8, 9, 10, 11, 13].map(RegId).into(),
+    };
+    RamContract { private_stack, calls: Some(CallContract { bodies: BTreeMap::new(), opaque: Some(opaque) }) }
+}
+
+/// Spills `x` below the stack pointer, calls out with r0 = x, and adds the reloaded spill
+/// to the callee's r0.
+const SPILL_ACROSS_CALL: &str = "fn @spill(%x: bv32) -> bv32 {
+    entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = sub %sp, 8:bv32
+        %low: bv32 = sub %sp, 16:bv32
+        write_reg[13, bv32] %low
+        write_mem[bv32, le, align=4] %slot, %x
+        write_reg[0, bv32] %x
+        call 1:bv32, 0x2000:bv32, back
+    back:
+        %reload: bv32 = read_mem[bv32, le, align=4] %slot
+        %r0: bv32 = read_reg[0, bv32]
+        %sum: bv32 = add %reload, %r0
+        write_reg[13, bv32] %sp
+        ret %sum
+}";
+
+#[test]
+fn spill_promotion_across_an_opaque_call_holds_only_with_a_private_frame() -> Result<(), String> {
+    let (before, after) = promoted(SPILL_ACROSS_CALL)?;
+    let private = opaque_calls(Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }));
+    equivalent(&before, &after, &private)?;
+    // In flat RAM the callee sees the spill, and may change it before the reload.
+    let cex = mismatch(&before, &after, &opaque_calls(None))?;
+    assert_eq!((cex.left.calls.len(), cex.right.calls.len()), (1, 1), "{cex:#?}");
+    assert_eq!(cex.left.events, [(ObservationKind::Call, None)]);
+    // A different argument is a different call, frame or not.
+    let shifted = parse(&SPILL_ACROSS_CALL.replace(
+        "write_reg[0, bv32] %x",
+        "%x1: bv32 = add %x, 1:bv32\n        write_reg[0, bv32] %x1",
+    ))?;
+    let cex = mismatch(&before, &shifted, &private)?;
+    assert_ne!(cex.left.calls[0].arguments, cex.right.calls[0].arguments, "{cex:#?}");
+    // So is different RAM outside the frame, even when it is overwritten afterwards.
+    let global = |before_call: &str| parse(&format!("fn @global(%x: bv32) -> () {{
+        entry:
+            write_mem[bv32, le, align=4] 0x1000:bv32, {before_call}:bv32
+            call 1:bv32, 0x2000:bv32, back
+        back:
+            write_mem[bv32, le, align=4] 0x1000:bv32, 2:bv32
+            ret
+    }}"));
+    let cex = mismatch(&global("1")?, &global("3")?, &private)?;
+    let (left, right) = (&cex.left.calls[0].memory, &cex.right.calls[0].memory);
+    assert_eq!((left.get(&0x1000), right.get(&0x1000)), (Some(&1), Some(&3)), "{cex:#?}");
+    assert_eq!(cex.left.memory, cex.right.memory);
+    // Only the preserved registers survive the call.
+    let reload = |reg: u32, result: &str| parse(&format!("fn @reg(%x: bv32) -> bv32 {{
+        entry:
+            write_reg[{reg}, bv32] %x
+            call 1:bv32, 0x2000:bv32, back
+        back:
+            %after: bv32 = read_reg[{reg}, bv32]
+            ret {result}
+    }}"));
+    equivalent(&reload(4, "%after")?, &reload(4, "%x")?, &private)?;
+    mismatch(&reload(1, "%after")?, &reload(1, "%x")?, &private)?;
+    Ok(())
+}
+
+/// Divides r0 by r1 through a call; a zero divisor gives 0.
+const DIVIDE_CALL: &str = "fn @quotient(%n: bv32, %d: bv32) -> bv32 {
+    entry:
+        write_reg[0, bv32] %n
+        write_reg[1, bv32] %d
+        call 1:bv32, 0x3000:bv32, back
+    back:
+        %q: bv32 = read_reg[0, bv32]
+        ret %q
+}";
+
+const DIVIDE_BODY: &str = "fn @divide() -> () {
+    entry:
+        %n: bv32 = read_reg[0, bv32]
+        %d: bv32 = read_reg[1, bv32]
+        %zero: bv1 = eq %d, 0:bv32
+        br_if %zero, by_zero, divide
+    by_zero:
+        write_reg[0, bv32] 0:bv32
+        ret
+    divide:
+        %q: bv32 = sdiv %n, %d
+        write_reg[0, bv32] %q
+        ret
+}";
+
+/// The call replaced by an inline `sdiv`, as a pass that knows the helper would.
+const DIVIDE_INLINE: &str = "fn @quotient(%n: bv32, %d: bv32) -> bv32 {
+    entry:
+        write_reg[0, bv32] %n
+        write_reg[1, bv32] %d
+        %zero: bv1 = eq %d, 0:bv32
+        %raw: bv32 = sdiv %n, %d
+        %q: bv32 = select %zero, 0:bv32, %raw
+        write_reg[0, bv32] %q
+        ret %q
+}";
+
+#[test]
+fn a_helper_call_and_its_replacement_are_checked_through_the_callee_body() -> Result<(), String> {
+    let helper = Address { context: ContextId(1), pc: 0x3000 };
+    let contract = RamContract {
+        private_stack: None,
+        calls: Some(CallContract { bodies: [(helper, parse(DIVIDE_BODY)?)].into(), opaque: None }),
+    };
+    let (call, inline) = (parse(DIVIDE_CALL)?, parse(DIVIDE_INLINE)?);
+    equivalent(&call, &inline, &contract)?;
+    // Dropping the zero-divisor case differs at d = 0, replayed through the body.
+    let unguarded = parse(&DIVIDE_INLINE.replace("select %zero, 0:bv32, %raw", "select %zero, %raw, %raw"))?;
+    let cex = mismatch(&call, &unguarded, &contract)?;
+    assert_eq!(cex.inputs[1].low_u64(), 0, "{cex:#?}");
+    assert_eq!(cex.left.exit, RamExit::Return(vec![Bits::from_u64(Width::B32, 0)]));
+    // A helper body that is itself wrong is caught the same way.
+    let wrong = DIVIDE_BODY.replace("sdiv %n, %d", "udiv %n, %d");
+    let contract = RamContract {
+        private_stack: None,
+        calls: Some(CallContract { bodies: [(helper, parse(&wrong)?)].into(), opaque: None }),
+    };
+    mismatch(&call, &inline, &contract)?;
+    Ok(())
+}
+
+#[test]
+fn calls_without_a_callee_contract_are_rejected() -> Result<(), String> {
+    let call = parse(DIVIDE_CALL)?;
+    let error = verify_ram_equivalence(&call, &call, &FLAT, RamLimits::default()).expect_err("no call contract");
+    assert!(error.contains("does not model calls"), "{error}");
+    // Bodies for other targets do not cover this call.
+    let elsewhere = RamContract {
+        private_stack: None,
+        calls: Some(CallContract {
+            bodies: [(Address { context: ContextId(1), pc: 0x4000 }, parse(DIVIDE_BODY)?)].into(),
+            opaque: None,
+        }),
+    };
+    let error = verify_ram_equivalence(&call, &call, &elsewhere, RamLimits::default()).expect_err("no contract here");
+    assert!(error.contains("does not model calls"), "{error}");
+    // A callee that calls itself is cut off, not unrolled forever.
+    let recursive = DIVIDE_BODY.replace("    by_zero:\n", "    by_zero:\n        call 1:bv32, 0x3000:bv32, again\n    again:\n");
+    let looping = RamContract {
+        private_stack: None,
+        calls: Some(CallContract {
+            bodies: [(Address { context: ContextId(1), pc: 0x3000 }, parse(&recursive)?)].into(),
+            opaque: None,
+        }),
+    };
+    let error = verify_ram_equivalence(&call, &call, &looping, RamLimits::default()).expect_err("recursive callee");
+    assert!(error.contains("incomplete"), "{error}");
     Ok(())
 }

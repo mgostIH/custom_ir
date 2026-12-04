@@ -7,7 +7,7 @@ use ir_core::{
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv};
 
-use super::inline_call;
+use super::{CalleeReturn, inline_call};
 
 /// Registers only: the lifted functions below touch nothing else.
 struct Registers(BTreeMap<RegId, Bits>);
@@ -76,11 +76,11 @@ fn calls(f: &Function) -> usize {
 #[test]
 fn nested_callees_continue_at_their_return_addresses() -> Result<(), String> {
     let (caller, middle, leaf) = (parse(CALLER)?, parse(MIDDLE)?, parse(LEAF)?);
-    let (once, map) = inline_call(&caller, BlockId(0), &middle, Address { context: THUMB, pc: 0x1004 })?;
+    let (once, map) = inline_call(&caller, BlockId(0), &middle, CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 }))?;
     assert_eq!(calls(&once), 1, "the middle function's own call stays a call");
     // The middle function's call block, renumbered, is the next call site.
     let site = map[0];
-    let (twice, _) = inline_call(&once, site, &leaf, Address { context: THUMB, pc: 0x2004 })?;
+    let (twice, _) = inline_call(&once, site, &leaf, CalleeReturn::Jump(Address { context: THUMB, pc: 0x2004 }))?;
     assert_eq!(calls(&twice), 0);
     for x in [0, 1, 7, 0x8000_0000, 0xffff_ffff] {
         let (exit, r0) = run(&twice, x)?;
@@ -94,14 +94,41 @@ fn nested_callees_continue_at_their_return_addresses() -> Result<(), String> {
 fn a_callee_that_returns_elsewhere_still_leaves_the_function() -> Result<(), String> {
     let caller = parse(CALLER)?;
     let leaf = parse(&LEAF.replace("%target: bv32 = and %lr, 0xfffffffe:bv32", "%target: bv32 = add %lr, 15:bv32"))?;
-    let (inlined, _) = inline_call(&caller, BlockId(0), &leaf, Address { context: THUMB, pc: 0x1004 })?;
+    let back = CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 });
+    let (inlined, _) = inline_call(&caller, BlockId(0), &leaf, back)?;
     let (exit, r0) = run(&inlined, 5)?;
     assert_eq!(exit, Exit::IndirectJump(Address { context: THUMB, pc: 0x1014 }));
     assert_eq!(r0, 10, "the continuation did not run");
     // Only a call terminator can be inlined, and only a callee without parameters.
-    assert!(inline_call(&caller, BlockId(1), &leaf, Address { context: THUMB, pc: 0x1004 }).is_err());
+    assert!(inline_call(&caller, BlockId(1), &leaf, back).is_err());
     let with_param = parse("fn @p(%x: bv32) -> () { entry:\n indirect_jump 1:bv32, %x\n}")?;
-    assert!(inline_call(&caller, BlockId(0), &with_param, Address { context: THUMB, pc: 0x1004 }).is_err());
+    assert!(inline_call(&caller, BlockId(0), &with_param, back).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_ret_callee_continues_at_the_continuation() -> Result<(), String> {
+    let caller = parse(CALLER)?;
+    let double = parse("fn @double() -> () {
+      entry:
+        %v: bv32 = read_reg[0, bv32]
+        %big: bv1 = ult 100:bv32, %v
+        br_if %big, out, twice
+      twice:
+        %w: bv32 = shl %v, 1:bv32
+        write_reg[0, bv32] %w
+        ret
+      out:
+        indirect_jump 1:bv32, 0x7000:bv32
+    }")?;
+    let (inlined, _) = inline_call(&caller, BlockId(0), &double, CalleeReturn::Ret)?;
+    assert_eq!(run(&inlined, 5)?, (Exit::IndirectJump(Address { context: THUMB, pc: 0x9000 }), 11));
+    // The callee's own exit leaves the function.
+    assert_eq!(run(&inlined, 200)?, (Exit::IndirectJump(Address { context: THUMB, pc: 0x7000 }), 200));
+    // Neither mode accepts the other's return.
+    assert!(inline_call(&caller, BlockId(0), &double, CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 })).is_err());
+    let valued = parse("fn @v() -> bv32 { entry:\n ret 1:bv32\n}")?;
+    assert!(inline_call(&caller, BlockId(0), &valued, CalleeReturn::Ret).is_err());
     Ok(())
 }
 
