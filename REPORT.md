@@ -11,9 +11,12 @@ whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 ## Round 3 (from `38c5a602fc`)
 
 Six milestones on precision, cost and ergonomics, measured on the full Emerald
-sweep ([`PROFILE.md` §5](PROFILE.md#5-round-3-copy-folding-spill-isolation-and-a-compact-closure)).
-No budget or limit was raised; every optional-evidence path still degrades to a
-marker and never fails an SCC.
+sweep ([`PROFILE.md` §5](PROFILE.md#5-round-3-copy-folding-spill-isolation-and-a-compact-closure)),
+then two rounds of scoped review. No solver, closure, projection, delegation or
+record budget was raised. M2 raised the indirect-target limit per exit on
+purpose (discovery 64 → 128, auxiliary L3 scan 16 → 128). Every
+optional-evidence path still degrades to a marker and never fails an SCC or
+blocks publication.
 
 | Commit | Milestone | Offline passed / ignored |
 |---|---|---:|
@@ -22,48 +25,59 @@ marker and never fails an SCC.
 | `0134d338ea` | M4 `query --find/--function/--failures`, grouped `--top-globals`, typed `delegation_truncated`, brief `--summary-only` | 885 / 24 |
 | `1abe47f046` | M3 compact field closure, shared projection traversals, Fx-hashed solver keys | 886 / 24 |
 | `d038f9634c` | M5 exact `via_call` memoization, Lean prelude-name guard | 888 / 24 |
+| `0d949232d3` | M6 re-profile and docs | 888 / 24 |
+| `3c2d6c3086` `788ee18ef0` `d2e15a9544` `6ffe8bb41d` | Review round 1 fixes (M1–M4) | 891 / 24 |
+| `afa5ceecb5` `4436202f7f` `61cce28688` `4724006f3f` | Review round 2 fixes (M1–M4) | 893 / 24 |
 
-| Emerald full sweep | `38c5a602fc` | `d038f9634c` |
+| Emerald full sweep | `38c5a602fc` | `4724006f3f` |
 |---|---:|---:|
 | Analyzed / failed | 15,886 / 27 | 15,890 / 23 |
-| Wall, s | 72.907 | **59.456** (−18.4%) |
-| Peak RSS, KiB | 774,260 | **602,688** (−22.2%) |
-| Retypd / affine projection / variance closure, s | 44.792 / 14.273 / 4.422 | 32.908 / 6.488 / 4.619 |
+| Wall, s | 72.907 | **61.103** (−16.2%) |
+| Peak RSS, KiB | 774,260 | **603,332** (−22.1%) |
+| Retypd / affine projection / variance closure, s | 44.792 / 14.273 / 4.422 | 34.016 / 6.808 / 4.711 |
 | Functions with unresolved local transfers | 1,441 | 749 |
 | Functions with an unresolved indirect effect | 9,412 | 8,259 |
 | Proved machine-return sites | 14,494 | 15,184 |
-| Strided observations | 22,172 | 24,545 |
+| Strided observations | 22,172 | 24,413 |
 
 What each milestone decided:
 
-1. **M1.** `add x,0`, `add 0,x` and `sub x,0` fold as copies; `adc x,0,0`,
-   `adc 0,x,0` and `sbb x,0,0` fold to `x` with constant-zero flags only after
-   the branch idioms are rewritten (`cmp x,#0` is `sbb x,0,0`; folding earlier
-   broke signed comparisons). Stride recovery unifies identity aliases and traces
-   a register read backwards over ordinary edges, and across a call only when the
-   callee's imported effects prove it preserves that register; cycles, differing
-   writes and unproved calls fail closed.
-2. **M2.** Under `AbiPrivateLocals`, callee-saved and return-address spills
-   above every published local offset no longer count as escaped by a pointer
-   to a lower local. The assumption is printed with every index
-   (`conforming callees do not clobber the caller's prologue return-address or
-   callee-saved spill slots through an unrelated lower-local pointer`).
-   `Effects::preserves` requires the callee's own restore proof and no nested
-   clobber (`nested_clobbers`), not ABI conformance of its callees. Discovery and
-   the auxiliary L3 scan close switch tables up to 128 targets. The return-address
-   proof moved from the `rewrite_corpus` example to `ir-passes::returns`.
+1. **M1.** `add x,0` and `add 0,x` fold as copies. `sub x,0` (the data result
+   of `cmp x,#0`) and `adc x,0,0`, `adc 0,x,0`, `sbb x,0,0` fold to `x`, with
+   constant-zero flags, only after the branch idioms are rewritten; an identity
+   exposed by such a fold waits one more round. Stride recovery unifies identity
+   aliases and traces a register read backwards over ordinary edges, and across
+   a call only when the callee's imported effects prove it preserves that
+   register; cycles, differing writes and unproved calls fail closed.
+2. **M2.** Under `AbiPrivateLocals`, prologue spills (entry return address and
+   callee-saved values, each written once) stay private when every stack
+   address published to a callee is an exact ABI call argument strictly below
+   the spill region and no other stack publication occurs. ABI-private index
+   headers print the contract (`conforming callees do not clobber the caller's
+   prologue return-address or callee-saved spill slots through an unrelated
+   lower-local pointer`). `Effects::preserves` accepts a register that nothing
+   below writes, or one this function proves restored; both need transfer-safe
+   effects and no nested clobber of that register, and a restore proof (or a
+   write classified as a restoration) counts only while no nested callee may
+   clobber SP or a callee-saved register. Discovery and the auxiliary L3 scan
+   close switch tables up to 128 targets. The return-address proof moved from
+   the `rewrite_corpus` example to `ir-passes::returns`.
 3. **M3.** Page-fault sampling put 58% of heap growth in the field closure.
-   Storage became `u32` ids, interned labels, 16-byte facts and sorted id sets
-   (trees past 256); projection shares one traversal per base and offset. The
-   index is byte-identical. Callee-interface trimming was measured (0.2% of
-   appended scheme nodes removable) and not added.
+   Storage became `u32` ids, interned labels, 16-byte facts and sorted
+   vectors that become trees past 64 labels or 256 ids; projection shares one
+   traversal per base and offset and charges each observation's rows. The
+   Emerald index was byte-identical. Callee-interface trimming was measured
+   (0.2% of appended scheme nodes removable) and not added.
 4. **M4.** `query --find` searches function and object names; `--function`
-   prints one record's signature, accesses, transfers and failure; `--failures`
-   groups failures by reason. `--top-globals` gives a pointer cell and its
-   pointee one row. `FunctionSummary.delegation_truncated` replaces the
-   diagnostic-string test (old indexes fall back to it); `--stats` counts it.
-   `--slice-only` with no slice omits bodies instead of printing all of L1;
-   `--summary-only` keeps the evidence and drops L1 blocks.
+   prints one record's signature, accesses (field coordinate and address
+   displacement), transfers and failure; `--failures` groups failures by reason.
+   `--top-globals` gives a pointer cell, its pointee and its directly observed
+   storage one row, with the storage's own labels. Index v3 types
+   `delegation_truncated` (on the row, or in the trailer when the row has no
+   room for it); V2 indexes still read through the diagnostic fallback.
+   `--stats` counts it. `--summary-only`, and `--slice-only` with no slice,
+   keep function headers, summaries, entry-parameter notes and SAT samples and
+   omit only block listings.
 5. **M5.** A delegated state is skipped only when an earlier expansion was no
    deeper **and** blocked a subset of the SCC members on the current path; the
    old depth-only test lost witnesses reachable only along a second diamond
@@ -71,11 +85,40 @@ What each milestone decided:
    declare in `namespace CustomIR` (types, defs, private helpers, derived
    instances).
 
+### Review findings
+
+Round 1 reviewed each milestone commit and the docs; round 2 reviewed the
+fixes. Resolved:
+
+| Area | Finding | Resolution |
+|---|---|---|
+| M1 | Folding `sub x,0` early hid `eq x,0` from the branch rewriter | Deferred to the late phase |
+| M1 | A carry made zero by a late fold folded the next `sbb` before its signed test was rewritten; then the deferral broke idempotence | Pre-substitution eligibility, plus one more round when deferred |
+| M1 | Register-read tracing rescanned block prefixes (quadratic) | Per-block access/clobber index |
+| M2 | Restore proofs assume nested calls keep SP and callee-saved registers; a nested clobber (e.g. of r8) made `preserves` and restoration-only writes unsound | `nested_saved_clobber`; voided restorations become may-writes; 29 Emerald records lost 132 strided / 94 pointer-cell observations |
+| M2 | Self-edge register scan and per-call flag rescan were unbudgeted | Charged; flag set on insertion |
+| M3 | Sorted bucket vectors were quadratic for many labels; merges materialized copies | Trees past 64 labels; owned iterators |
+| M3 | Grouped projection did uncharged per-observation row work | Charged per observation |
+| M3 | Fx hashing kept shared low bits of spaced keys | MurmurHash3 finalizer |
+| M4 | The typed marker could push a near-limit row over 16 MiB and block publication; field added without a version bump | Trailer marker with its own allowance; index v3 reads v2 |
+| M4 | `--top-globals` folded a table starting at a cell address into cell storage and hid storage labels | Only direct storage bytes join; labelled storage line |
+| M4 | `--function` hid address displacement; called annotation-only names call targets | Both shown; call-edge check |
+| M4 | Empty `--slice-only` and `--summary-only` dropped summaries, parameter notes and SAT samples | Only block listings omitted |
+| Docs | Limit increase undisclosed; failure transitions, RSS retention, revisions and lookup latency overstated | Corrected here and in `PROFILE.md` §5 |
+
+Declined, with reason: an object published below the spill region but
+spanning into it (a hand-written aggregate overlapping saved registers)
+violates the printed `AbiPrivateLocals` contract, which the exemption relies
+on by design. Discovery's machine-return recognition stays ABI-private in
+strict inspections; briefs label it `proved under ABI`. The index `preserved`
+field and brief "proved under index ABI" lines keep the raw frame claim,
+labelled as ABI-conditional; the stride tracer uses the guarded `preserves`.
+
 Not achieved: the 18 live-row failures in the Pokémon-construction cluster
-(`CreateBoxMon`, `CalculateMonStats`, party builders) remain; `--function` takes
-0.14 s cold because the whole index is read and validated first; five of six
-`__divsi3` sites in `CalculateMonStats` stay retained because the continuation
-may read `r3`.
+(`CreateBoxMon`, `CalculateMonStats`, party builders) remain; `--function`
+and `--find` take about 0.14 s cold, the same as every query that loads and
+validates the whole index; five of six `__divsi3` sites in
+`CalculateMonStats` stay retained because the continuation may read `r3`.
 
 ## Stabilization round (from `4f032b5`)
 
@@ -215,19 +258,19 @@ traversal is compared with the per-observation reference walk.
 
 ### Crates (Rust lines)
 
-| Crate | `4f032b5` | Now (`d038f9634c`) | Workspace dependencies |
+| Crate | `4f032b5` | Now (`4724006f3f`) | Workspace dependencies |
 |---|---:|---:|---|
 | `ir-core` | 4,840 | 4,840 | — |
 | `ir-eval` | 3,912 | 3,912 | `ir-core` |
-| `ir-passes` | 7,633 | 8,194 | `arch-common`, `ir-core`, `ir-eval` |
-| `ir-analysis` | 33,950 | 35,783 | `arch-common`, `ir-core`, `ir-passes` |
-| `ir-index` | 5,685 | 6,636 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
-| `ir-report` | 4,930 | 5,065 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
+| `ir-passes` | 7,633 | 8,270 | `arch-common`, `ir-core`, `ir-eval` |
+| `ir-analysis` | 33,950 | 36,044 | `arch-common`, `ir-core`, `ir-passes` |
+| `ir-index` | 5,685 | 6,753 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-report` | 4,930 | 5,117 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
 | `ir-sat` | 11,562 | 11,562 | `arch-common`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes`, `../sat_solver` |
 | `ir-cranelift` | 5,138 | 5,218 | `ir-core`, `ir-eval` |
 | `ir-lean` | 2,295 | 2,402 | `ir-analysis`, `ir-core`, `ir-passes` |
 | `ir-fuzz` | 1,329 | 2,019 | `ir-core` (oracles as dev-dependencies) |
-| `ir-cli` | 10,144 | 10,358 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
+| `ir-cli` | 10,144 | 10,359 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
 | `gba-image` | — | 363 | `arch-common`, `arch-gba`, `ir-core` |
 | `gba-replay` | — | 1,344 | `arch-common`, `arch-gba`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes` |
 | `emerald-save` | 4,991 | 3,293 | leaf: no crate depends on it |
@@ -250,15 +293,15 @@ put on `PATH` for the Z3 tests.
 | Check | Result | Time |
 |---|---|---:|
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | cached |
-| `cargo test --locked --workspace` | 888 passed, 0 failed, 24 ignored | 71.2 s |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 23.7 s |
-| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.1 s |
-| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, Cranelift 768/768 (both paths); deep controls 2/2 killed | 132.6 s |
+| `cargo test --locked --workspace` | 893 passed, 0 failed, 24 ignored | 73.8 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 17.6 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 1.3 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, Cranelift 768/768 (both paths); deep controls 2/2 killed | 132.3 s |
 | `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
 | `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.3 s |
-| `cargo build --locked --release -p ir-cli` | exit 0 | 29.2 s |
+| `cargo build --locked --release -p ir-cli` | exit 0 | 31.2 s |
 | `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 1.1 s |
-| Full Emerald index, release `custom-ir` | 15,913 records (15,890 analyzed, 23 failed), 1,897,462 bytes, 0 delegation-truncated functions; 59.5 s wall, 602,688 KiB peak RSS | 59.5 s |
+| Full Emerald index, release `custom-ir` | 15,913 records (15,890 analyzed, 23 failed), 1,896,628 bytes, 0 delegation-truncated functions; 61.1 s wall, 603,332 KiB peak RSS | 61.1 s |
 | `cargo metadata` | no crate depends on `emerald-save` | — |
 
 ### `custom-ir` smoke checks

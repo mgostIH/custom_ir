@@ -342,61 +342,63 @@ export POKEEMERALD_DIR=../Github/pokeemerald
 
 ## 5. Round 3: copy folding, spill isolation and a compact closure
 
-Same Emerald image and ELF, release builds, `tools/profile_index.py --private-stack-values`, one serial fresh-process run per column (not a median). `38c5a602fc` was re-measured this round; the first two columns are copied from §4. `d038f9634c` is the round-3 head; its index is byte-identical to M2's (`c67947e5f7`): M3 and M5 changed cost, not Emerald output.
+Same Emerald image and ELF, release builds, `tools/profile_index.py --private-stack-values`, one serial fresh-process run per column (not a median). The first two columns are copied from §4 and were measured at `ef1811b4e6` and `187b6aa24c` (recorded in `bbfdec2138` and `73051a59c4`). `38c5a602fc` was re-measured this round. `d038f9634c` closes the five milestones; `4724006f3f` adds the two review rounds. M3 and M5 left the Emerald index byte-identical to M2's; the review fixes changed 29 records (below).
 
-| Emerald, full sweep | `bbfdec2138` | Condensed `73051a59c4` | `38c5a602fc` | M2 `c67947e5f7` | `d038f9634c` |
-|---|---:|---:|---:|---:|---:|
-| Analyzed / failed | 15,871 / 42 | 15,886 / 27 | 15,886 / 27 | 15,890 / 23 | **15,890 / 23** |
-| Wall, s | 126.819 | 72.779 | 72.907 | 66.160 | **59.456** |
-| Peak RSS, KiB | 580,796 | 768,600 | 774,260 | 654,688 | **602,688** |
-| Gzipped index, bytes | 1,821,802 | 1,875,225 | 1,875,225 | 1,897,462 | 1,897,462 |
-| Value / frame / stride / planning, s | 10.893 | 10.394 | 10.251 | 10.170 | **7.852** |
-| Retypd, s | 98.705 | 44.555 | 44.792 | 37.296 | **32.908** |
-| … variance closure | 51.185 | 4.325 | 4.422 | 5.717 | 4.619 |
-| … affine projection | 22.247 | 14.305 | 14.273 | 8.053 | **6.488** |
-| … rule setup | 6.209 | 0.757 | 0.762 | 1.065 | 1.033 |
-| … sketch recording | 2.702 | 3.875 | 3.993 | 2.726 | 2.519 |
-| … scalar evidence | 5.846 | 7.410 | 7.397 | 6.531 | 6.386 |
-| … scheme projection | 2.618 | 3.968 | 3.929 | 4.035 | 4.003 |
-| SCC aggregation, s | 4.677 | 4.981 | 5.050 | 5.769 | 5.703 |
-| Encode, s | 0.221 | 0.231 | 0.253 | 0.246 | 0.258 |
+| Emerald, full sweep | `ef1811b4e6` | `187b6aa24c` | `38c5a602fc` | M2 `c67947e5f7` | `d038f9634c` | **`4724006f3f`** |
+|---|---:|---:|---:|---:|---:|---:|
+| Analyzed / failed | 15,871 / 42 | 15,886 / 27 | 15,886 / 27 | 15,890 / 23 | 15,890 / 23 | **15,890 / 23** |
+| Wall, s | 126.819 | 72.779 | 72.907 | 66.160 | 59.456 | **61.103** |
+| Peak RSS, KiB | 580,796 | 768,600 | 774,260 | 654,688 | 602,688 | **603,332** |
+| Gzipped index, bytes | 1,821,802 | 1,875,225 | 1,875,225 | 1,897,462 | 1,897,462 | 1,896,628 |
+| Value / frame / stride / planning, s | 10.893 | 10.394 | 10.251 | 10.170 | 7.852 | 8.303 |
+| Retypd, s | 98.705 | 44.555 | 44.792 | 37.296 | 32.908 | 34.016 |
+| … variance closure | 51.185 | 4.325 | 4.422 | 5.717 | 4.619 | 4.711 |
+| … affine projection | 22.247 | 14.305 | 14.273 | 8.053 | 6.488 | 6.808 |
+| … rule setup | 6.209 | 0.757 | 0.762 | 1.065 | 1.033 | 1.067 |
+| … sketch recording | 2.702 | 3.875 | 3.993 | 2.726 | 2.519 | 2.611 |
+| … scalar evidence | 5.846 | 7.410 | 7.397 | 6.531 | 6.386 | 6.567 |
+| … scheme projection | 2.618 | 3.968 | 3.929 | 4.035 | 4.003 | 4.136 |
+| SCC aggregation, s | 4.677 | 4.981 | 5.050 | 5.769 | 5.703 | 5.858 |
+| Encode, s | 0.221 | 0.231 | 0.253 | 0.246 | 0.258 | 0.259 |
 
-Against `38c5a602fc`: wall **−18.4%**, peak RSS **−22.2%**, Retypd −26.5%, value analysis −23.4%. Neither number came from a limit change; every budget is unchanged.
+Against `38c5a602fc` the round cut wall by **16.2%** and peak RSS by **22.1%**; from M2 to the final head, −7.6% wall and −7.8% RSS. The review fixes cost 1.6 s over `d038f9634c` (bounded bucket tables, hash finalizer, the extra charged and checked work). No solver, closure, projection, delegation or record budget changed. M2 raised two limits on purpose: indirect targets per exit from 64 to 128 in discovery and from 16 to 128 in the auxiliary L3 scan. These runs do not isolate the cost of that change.
 
-| Coverage and precision (index and `--stats`) | `38c5a602fc` | M1 `fe71dcafd5` | M2 / `d038f9634c` |
-|---|---:|---:|---:|
-| Failed: live relation rows / affine state / affine work / node budget | 13 / 11 / 2 / 1 | 26 / 2 / 2 / 1 | 18 / 2 / 2 / 1 |
-| Functions with unresolved local transfers | 1,441 | 1,448 | **749** |
-| … of which without a proved machine return | 1,420 | 1,427 | 730 |
-| Functions with an unresolved indirect effect | 9,412 | 9,405 | **8,259** |
-| Proved machine returns (sites) | 14,494 | 14,487 | **15,184** |
-| Preserved-register facts (sum over records) | 36,901 | 36,881 | **39,840** |
-| Strided observations (incl. strided pointees) | 22,172 | 23,826 | **24,545** |
-| Pointer-cell observations | 17,718 | 17,826 | 18,085 |
-| Ops in indexed canonical bodies | 1,958,382 | 1,906,341 | 1,906,700 |
-| `via_call` R / W (pointer-cell layouts) | 2,179 / 1,326 (155) | 2,179 / 1,326 (155) | 2,204 / 1,337 (156) |
-| Delegation-truncated functions | — | — | 0 |
+| Coverage and precision (index and `--stats`) | `38c5a602fc` | M1 `fe71dcafd5` | M2 / `d038f9634c` | `4724006f3f` |
+|---|---:|---:|---:|---:|
+| Failed: live relation rows / affine state / affine work / node budget | 13 / 11 / 2 / 1 | 26 / 2 / 2 / 1 | 18 / 2 / 2 / 1 | 18 / 2 / 2 / 1 |
+| Functions with unresolved local transfers | 1,441 | 1,448 | **749** | 749 |
+| … of which without a proved machine return | 1,420 | 1,427 | 730 | 730 |
+| Functions with an unresolved indirect effect | 9,412 | 9,405 | **8,259** | 8,259 |
+| Proved machine returns (sites) | 14,494 | 14,487 | **15,184** | 15,184 |
+| Preserved-register facts (sum over records) | 36,901 | 36,881 | **39,840** | 39,840 |
+| Strided observations (incl. strided pointees) | 22,172 | 23,826 | 24,545 | **24,413** |
+| Pointer-cell observations | 17,718 | 17,826 | 18,085 | 17,991 |
+| Ops in indexed canonical bodies | 1,958,382 | 1,906,341 | 1,906,700 | 1,906,700 |
+| `via_call` R / W (pointer-cell layouts) | 2,179 / 1,326 (155) | 2,179 / 1,326 (155) | 2,204 / 1,337 (156) | 2,204 / 1,337 (156) |
+| Delegation-truncated functions | — | — | 0 | 0 |
 
-M1 folds zero-identity copies (`add x,0`, `sub x,0`, and `adc`/`sbb` with zero operands once the branch idioms are rewritten) and lets stride recovery follow aliases and registers across calls whose imported effects prove preservation. M2 exempts prologue spills from lower-local argument escapes under `AbiPrivateLocals` (new contract printed with the index), raises the discovery and auxiliary indirect-target limit to 128, and moves the return-address proof into `ir-passes::returns`. The machine-return and unresolved-indirect rows moved at M2: callers whose return-address spill was previously treated as escaped now prove a machine return.
+M1 folds zero-identity copies (`add x,0`; after branch idioms are rewritten, `sub x,0` and `adc`/`sbb` with zero operands) and lets stride recovery follow aliases and registers across calls whose imported effects prove preservation. M2 keeps prologue spills private under `AbiPrivateLocals` when every stack address published to a callee is an exact ABI call argument below the spill region, prints that contract in ABI-private index headers, raises the two indirect-target limits and moves the return-address proof into `ir-passes::returns`. The machine-return and unresolved-indirect rows moved at M2: callers whose return-address spill used to count as escaped now prove a machine return.
 
-**Failures moved, they did not disappear.** M1 made 9 affine-state failures succeed but 13 more functions hit the live-row limit: more precise copies connect more fields. M2 recovered 8 of them. All 18 relation-budget failures sit in the `CreateBoxMon` / `CalculateMonStats` / party-construction cluster, whose `GetMonData2`/`SetMonData` schemes are instantiated dozens of times per caller. `CalculateMonStats` proves a machine return in the single-function brief and in `--symbol CalculateMonStats --max-functions 256` (19 functions), but the full sweep still fails it at the row limit; cluster runs import different callee schemes than the full sweep.
+**The review fixes withdrew 132 strided and 94 pointer-cell observations in 29 functions.** Frame recovery keeps SP and the callee-saved registers across every call, so a callee's restoration proof is now trusted only while no callee below it may clobber one of them. The withdrawn observations had followed a register across such a call.
 
-| Stride histogram, R+W by stride (`--global-struct`) | `38c5a602fc` | `d038f9634c` |
+**Failures moved, they did not disappear.** From `38c5a602fc` to M1, 9 functions left the affine-state category: 2 now succeed and 7 hit the live-row limit. Another 13 successful functions also hit it, and 7 earlier live-row failures succeed. Live-row failures went from 13 to 26: 20 entered, 7 left. More precise copies connect more fields. M2 then recovered 14 live-row failures and introduced 6, a net reduction of 8. All 18 remaining live-row failures sit in the `CreateBoxMon` / `CalculateMonStats` / party-construction cluster, whose `GetMonData2`/`SetMonData` schemes are instantiated dozens of times per caller. `CalculateMonStats` proves a machine return in the single-function brief and in a `--symbol CalculateMonStats --max-functions 256` cluster run (19 functions, measured at M2), but the full sweep still fails it at the row limit. Cluster runs import different callee schemes than the full sweep.
+
+| Stride histogram, R+W by stride (`--global-struct`) | `38c5a602fc` | `4724006f3f` |
 |---|---|---|
-| `gTasks` (40-byte `Task`) | 40: 6,232 · 8: 486 · 1: 39 | 40: **7,423** · 8: 289 · 1: 38 |
+| `gTasks` (40-byte `Task`) | 40: 6,232 · 8: 486 · 1: 39 | 40: **7,393** · 8: 289 · 1: 38 |
 | `gSprites` (68-byte `Sprite`) | 68: 4,224 · 4: 78 · 1: 41 | 68: **4,735** · 4: 62 · 1: 15 |
 | `gBattleMons` (88-byte `BattlePokemon`) | 88: 616 · 1: 51 | 88: **656** · 1: 30 |
 | `gRngValue` withheld possible overlaps | R180 W246 | R190 W246 |
 
-| Independent run | `38c5a602fc` wall · RSS | `d038f9634c` wall · RSS |
+| Independent run | `38c5a602fc` wall · RSS | `4724006f3f` wall · RSS |
 |---|---|---|
-| CB2_Overworld | 0.740 s · 108,828 KiB | 0.662 s · 105,944 KiB |
-| AgbMain | 0.503 s · 105,276 KiB | 0.456 s · 104,688 KiB |
-| ExtractMonDataToSummaryStruct cluster | 0.419 s · 175,792 KiB | 0.354 s · 128,380 KiB |
-| CalculateBaseDamage alone | 0.151 s · 107,948 KiB | 0.135 s · 106,960 KiB |
-| SM64 boot | 0.039 s · 23,396 KiB | 0.037 s · 22,512 KiB |
+| CB2_Overworld | 0.740 s · 108,828 KiB | 0.709 s · 107,212 KiB |
+| AgbMain | 0.503 s · 105,276 KiB | 0.473 s · 105,572 KiB |
+| ExtractMonDataToSummaryStruct cluster | 0.419 s · 175,792 KiB | 0.381 s · 128,580 KiB |
+| CalculateBaseDamage alone | 0.151 s · 107,948 KiB | 0.136 s · 108,104 KiB |
+| SM64 boot | 0.039 s · 23,396 KiB | 0.040 s · 21,692 KiB |
 
-Fresh-process queries are unchanged at 0.14–0.19 s (`--callers ReadKeys` 0.142 s, `--global-struct` 0.164–0.175 s, `--stats --top-globals` 0.192 s). The new `--function Random` answers in 0.143 s and `--find Encrypt` in 0.139 s. Both read, CRC-check and validate the whole 1.9 MB index before answering, which is where the time goes; a sub-0.1 s lookup would have to skip validation of the other records, and it does not.
+Fresh-process queries stay at 0.14–0.20 s (`--callers ReadKeys` 0.148 s, `--global-struct` 0.167–0.176 s, `--stats --top-globals` 0.196 s). The new lookups take the same time in three shell-timed runs each (not in `timings.json`): `--function Random` 0.141–0.143 s, `--find Encrypt` 0.139–0.144 s, `--failures` 0.137–0.140 s. Every query first loads the whole 1.9 MB index (decompress, CRC check, full validation); that equal floor suggests loading dominates [INFERENCE: not profiled]. A sub-0.1 s lookup would need a reader that skips the other records; none was built.
 
 ### Where the memory went
 
@@ -404,29 +406,29 @@ Perf sampling of the M2 build over the full sweep (`perf record -e page-faults -
 
 M3 changed only storage and traversal sharing:
 
-- the closure uses `u32` ids, interned labels and 16-byte facts (from 40), keeps buckets in a label-sorted vector and target/edge sets as sorted vectors that become trees past 256 ids; iteration order is unchanged;
-- affine projection reads only the base node and offset, so adjacent observations with the same base and offset share one traversal and each still emits its own rows and witnesses (a 400-seed clustered-cycle oracle checks this against the path reference);
-- the projection memo and the value-analysis environments use an in-crate multiplicative hasher where no iteration order is observable.
+- the closure uses `u32` ids, interned labels and 16-byte facts (from 40); bucket tables and target/edge sets are sorted vectors that become trees past 64 labels or 256 ids; iteration order is unchanged;
+- affine projection reads only the base node and offset, so adjacent observations with the same base and offset share one traversal; each still emits, and is charged for, its own rows and witnesses (a 400-seed clustered-cycle oracle checks this against the path reference);
+- the projection memo and the value-analysis environments use an in-crate multiplicative hasher with a MurmurHash3 finalizer where no iteration order is observable.
 
-The full sweep's RSS still rises in steps at the heaviest solves and is never returned (`current_kib == hwm_kib` at every sample; glibc keeps the freed arenas). The largest step, entering the `CreateBoxMon` type region, fell from 161 MB to 109 MB.
+The profiler records RSS only at new high-water marks, after each region. Current RSS stays at or near the mark (15 of 76 final samples below it), so freed memory mostly stays with the process. The largest step, at the `CreateBoxMon` type region, fell from 161,320 KiB (M2) to 108,444 KiB.
 
 **Callee-interface trimming was measured and not adopted.** Over the full sweep, 56,538 scheme instantiations appended 5,441,873 nodes. Only 11,430 (0.2%, at 12 sites) are weakly disconnected from every bound port, and no formal port was ever left unbound. Projection already keeps only port-reachable nodes, so trimming cannot pay for its code.
 
-### Live checks on the round-3 head
+### Live checks on the final head
 
 - `CalculateMonStats`, `--view clean --mem2reg --use-summaries --project project --index`: `machine-return (proved under ABI)` at `0x8069002` (absent before); `__divsi3` **1 of 6** sites inlined (before 0); potentially aliased local slots 30 → 22; L1 `read_mem` 43 → 35, `write_mem` 33 → 25. The other five `__divsi3` sites stay retained: the continuation may read `r3`, which the summary does not model.
 - `ApplyNewEncryptionKeyToAllEncryptedData`, `--view clean --mem2reg`: five `adc x, 0, 0` before, none now.
-- `VBlankIntr --slice mmio --slice-only`: no MMIO site in the function, so it prints `Slice-only selection has no available slice; L1 bodies omitted.` in 58 lines (before: the full L1, 303 lines).
-- `query --global-struct gSaveBlock1Ptr --offset +0x490` still reports `field +0x490 bv32 R0 W0; via_call R20 W10`; `--failures` lists the 23 failures under 4 reasons; `--function NoSuchFunctionXyz` exits 1.
+- `VBlankIntr --slice mmio --slice-only`: no MMIO site in the function, so it prints `Slice-only selection has no available slice; L1 blocks omitted.`, then the function header and summary with `L1 blocks omitted (no available slice)`: 68 lines (before: the full L1, 303 lines).
+- `query --global-struct gSaveBlock1Ptr --offset +0x490` still reports `field +0x490 bv32 R0 W0; via_call R20 W10`; `--failures` lists the 23 failures under 4 reasons; `--function NoSuchFunctionXyz` exits 1; `--top-globals` gives `gSaveBlock1Ptr` one row with separate pointee and labelled cell-storage lines.
 
-**Assessment.** The closure and projection are no longer the dominant costs: Retypd is 55% of wall, with the closure at 4.6 s and projection at 6.5 s; scalar evidence, scheme projection, aggregation and canonical discovery are now comparable. The remaining failures are a precision/budget trade in one Pokémon-construction cluster, not a general limit: measure its relation rows per instantiated `GetMonData2`/`SetMonData` scheme before raising the row limit. Peak RSS now tracks the single largest solve plus allocator retention; a further cut needs a smaller live set for that one solve (region graph sets, projected maps), not more compaction of the closure.
+**Assessment.** The closure and projection are no longer the dominant costs: Retypd is 56% of wall, with the closure at 4.7 s and projection at 6.8 s; scalar evidence, scheme projection, aggregation and canonical discovery are now comparable. The remaining failures are a precision/budget trade in one Pokémon-construction cluster, not a general limit: measure its relation rows per instantiated `GetMonData2`/`SetMonData` scheme before raising the row limit. Peak RSS now tracks the single largest solve plus allocator retention; a further cut needs a smaller live set for that one solve (region graph sets, projected maps), not more compaction of the closure.
 
 ```sh
 CARGO_NET_OFFLINE=true cargo build --locked --release -p ir-cli
 mkdir -p target/round3-profile/bin-after && cp target/release/custom-ir target/round3-profile/bin-after/
-python3 tools/profile_index.py --out target/round3-profile/after --bin-dir target/round3-profile/bin-after \
+python3 tools/profile_index.py --out target/round3-profile/final --bin-dir target/round3-profile/bin-after \
   --private-stack-values --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
-I=target/release/custom-ir; DB=target/round3-profile/after/emerald-all.index
+I=target/release/custom-ir; DB=target/round3-profile/final/emerald-all.index
 export POKEEMERALD_DIR=../Github/pokeemerald
 "$I" query "$DB" --stats; "$I" query "$DB" --failures; "$I" query "$DB" --global-struct gTasks
 "$I" inspect --real --symbol CalculateMonStats --max-functions 1 --format brief --view clean \

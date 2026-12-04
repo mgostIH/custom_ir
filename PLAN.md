@@ -18,7 +18,7 @@ verification results and [`docs/HISTORY.md`](docs/HISTORY.md) the per-milestone 
 | 7 Hooks: Lean, SAT, native, concolic | Shipped beyond hooks | `ir-lean`, `ir-sat`, `ir-cranelift`, `ir-sat::concolic` | Lean exports semantics, proofs and certificates; L3 contract-bound summaries |
 | Hardening round | Done | `ir-fuzz`, `ir-cli` | Five-oracle differential fuzzer; one `custom-ir` CLI; `--checkout`/`POKEEMERALD_DIR` |
 | Stabilization round | Done | `ir-index` (optional evidence), `ir-cli`, `ir-fuzz`, `gba-image`, `gba-replay` | Isolated optional evidence, honest five-oracle fuzzer, `emerald-save` made a leaf crate |
-| Round 3 | Done | `ir-passes::simplify`/`returns`, `ir-analysis` (stride, frame, closure, effects), `ir-index` queries, `ir-lean` | Zero-identity folding, prologue-spill isolation, compact closure (−18% wall, −22% RSS on Emerald), name/function/failure queries, exact `via_call` memoization |
+| Round 3 | Done | `ir-passes::simplify`/`returns`, `ir-analysis` (stride, frame, closure, effects), `ir-index` queries, `ir-lean` | Zero-identity folding, prologue-spill isolation, compact closure, name/function/failure queries, exact `via_call` memoization; whole round vs `38c5a602fc` on Emerald: −16% wall, −22% peak RSS |
 
 Crate DAG (acyclic): `ir-core → ir-eval → ir-passes → ir-analysis → ir-index →
 ir-report`, with `ir-sat`, `ir-lean` and `ir-cranelift` beside them, `gba-image`
