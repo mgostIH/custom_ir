@@ -7,8 +7,10 @@
 //! semantic corners: `bv1`, narrow and odd widths, the 64-bit limb boundary,
 //! shift and rotate counts at or above the width, division by zero and
 //! `INT_MIN / -1`, carry/borrow overflow, width conversions, phi merges, bounded
-//! loops, calls with resumed continuations, and little/big-endian memory over a
-//! window the JIT maps directly and one it reaches only through host callbacks.
+//! loops, calls with resumed continuations, little/big-endian memory over a
+//! window the JIT maps directly and one it reaches only through host callbacks,
+//! host trap notifications and `trap_exit`, the host's deterministic input stream
+//! ([`input_word`]), and IEEE floating point under every rounding mode and policy.
 //! Every generated function passes [`ir_core::verify::verify`], every memory
 //! access is in bounds and meets its declared alignment, and every loop is
 //! bounded, so no oracle has to agree on a fault or an exhausted budget.
@@ -17,8 +19,9 @@ use std::collections::BTreeMap;
 
 use ir_core::{
     ast::{
-        Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand,
-        RegId, Term, Unary, ValueId, Width,
+        Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst, FpKind,
+        FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, TrapReason, Unary,
+        ValueId, Width,
     },
     verify::{result_widths, verify},
 };
@@ -115,16 +118,25 @@ pub enum Shape {
     Registers,
     /// Calls whose continuations resume after the host changes registers.
     Call,
+    /// Host trap notifications, usually with a branch to a `trap_exit`.
+    Trap,
+    /// Reads from the host's deterministic input stream.
+    Input,
+    /// IEEE floating-point operations under random formats, policies and rounding.
+    Float,
 }
 
 impl Shape {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Straight,
         Self::Diamond,
         Self::Loop,
         Self::Memory,
         Self::Registers,
         Self::Call,
+        Self::Trap,
+        Self::Input,
+        Self::Float,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -135,8 +147,20 @@ impl Shape {
             Self::Memory => "memory",
             Self::Registers => "registers",
             Self::Call => "call",
+            Self::Trap => "trap",
+            Self::Input => "input",
+            Self::Float => "float",
         }
     }
+}
+
+/// The replay host's deterministic input stream: the `n`th `read_input` of a run
+/// (counting every source, from zero) for source `id` and `width`. The 64-bit
+/// word repeats in every limb, so wide reads also have nonzero high limbs.
+pub fn input_word(n: u64, id: u32, width: Width) -> Bits {
+    let word = (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(id).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let bytes: Vec<u8> = (0..width.bits().div_ceil(64)).flat_map(|_| word.to_le_bytes()).collect();
+    Bits::from_le_bytes(width, &bytes)
 }
 
 /// One concrete input: arguments, the full register bank, and both memory windows.
@@ -165,6 +189,24 @@ impl Case {
     /// No register or memory instructions.
     pub fn is_pure(&self) -> bool {
         self.function.blocks.iter().flat_map(|b| &b.insts).all(|i| i.op.is_pure())
+    }
+
+    fn ops(&self) -> impl Iterator<Item = &Op> {
+        self.function.blocks.iter().flat_map(|b| &b.insts).map(|i| &i.op)
+    }
+
+    pub fn has_float(&self) -> bool {
+        self.ops().any(|op| matches!(op, Op::Fp(_)))
+    }
+
+    pub fn has_input(&self) -> bool {
+        self.ops().any(|op| matches!(op, Op::ReadInput(..)))
+    }
+
+    /// A host trap notification or a `trap_exit` terminator.
+    pub fn has_trap(&self) -> bool {
+        self.ops().any(|op| matches!(op, Op::Trap(_)))
+            || self.function.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(_)))
     }
 
     /// No block is reachable from itself (the SMT exporter and SAT equivalence
@@ -219,7 +261,10 @@ pub fn generate(seed: u64, index: usize) -> Case {
         Shape::Straight => Cfg::Straight,
         Shape::Diamond => Cfg::Diamond,
         Shape::Loop => Cfg::Loop,
-        Shape::Memory | Shape::Registers => rng.pick(&[Cfg::Straight, Cfg::Diamond, Cfg::Loop]),
+        Shape::Memory | Shape::Registers | Shape::Input | Shape::Float => {
+            rng.pick(&[Cfg::Straight, Cfg::Diamond, Cfg::Loop])
+        }
+        Shape::Trap => rng.pick(&[Cfg::Trap, Cfg::Trap, Cfg::Straight, Cfg::Diamond, Cfg::Loop]),
         Shape::Call => Cfg::Call,
     };
     let params: Vec<Width> = (0..1 + rng.below(4)).map(|_| width(rng.pick(&WIDTHS))).collect();
@@ -230,6 +275,9 @@ pub fn generate(seed: u64, index: usize) -> Case {
         insts: Vec::new(),
         memory,
         registers,
+        traps: shape == Shape::Trap,
+        inputs: shape == Shape::Input,
+        float: shape == Shape::Float,
     };
     let params: Vec<Binding> = params.into_iter().map(|w| g.bind(w)).collect();
     let (blocks, returns) = match cfg {
@@ -237,6 +285,7 @@ pub fn generate(seed: u64, index: usize) -> Case {
         Cfg::Diamond => g.diamond(),
         Cfg::Loop => g.bounded_loop(),
         Cfg::Call => g.call(),
+        Cfg::Trap => g.trap_exit(),
     };
     let function = Function {
         name: format!("fuzz_{seed:x}_{index}"),
@@ -263,6 +312,7 @@ enum Cfg {
     Diamond,
     Loop,
     Call,
+    Trap,
 }
 
 struct Gen {
@@ -274,6 +324,9 @@ struct Gen {
     insts: Vec<Inst>,
     memory: bool,
     registers: bool,
+    traps: bool,
+    inputs: bool,
+    float: bool,
 }
 
 impl Gen {
@@ -371,6 +424,9 @@ impl Gen {
     }
 
     fn pure(&mut self) {
+        if self.float && self.rng.chance(30) {
+            return self.fp();
+        }
         let w = self.some_width();
         let bits = w.bits();
         match self.rng.below(19) {
@@ -503,6 +559,51 @@ impl Gen {
         }
     }
 
+    /// One IEEE operation: random kind, format and policy; mostly a valid
+    /// rounding mode, sometimes a computed one (4..=7 traps).
+    fn fp(&mut self) {
+        let format = if self.rng.chance(50) { FpFormat::F32 } else { FpFormat::F64 };
+        let integer = width(self.rng.pick(&[8, 16, 17, 32, 33, 64]));
+        let signed = self.rng.chance(50);
+        let kind = match self.rng.below(13) {
+            0 => FpKind::Add,
+            1 => FpKind::Sub,
+            2 => FpKind::Mul,
+            3 => FpKind::Div,
+            4 => FpKind::Sqrt,
+            5 => FpKind::Fma,
+            6 => FpKind::Eq,
+            7 => FpKind::Lt,
+            8 => FpKind::Le,
+            9 => FpKind::Unordered,
+            10 => FpKind::ToInt { width: integer, signed },
+            11 => FpKind::FromInt { width: integer, signed },
+            _ => FpKind::Convert(if format == FpFormat::F32 { FpFormat::F64 } else { FpFormat::F32 }),
+        };
+        let policy = FpPolicy {
+            daz: self.rng.chance(15),
+            ftz: self.rng.chance(15),
+            nan: self.rng.pick(&[NanPolicy::First, NanPolicy::FirstNegative, NanPolicy::Canonical]),
+            tininess: if self.rng.chance(50) { Tininess::Before } else { Tininess::After },
+            trap_subnormal: self.rng.chance(10),
+        };
+        let float = format.width();
+        let (input, count) = match kind {
+            FpKind::Fma => (float, 3),
+            FpKind::Sqrt | FpKind::Convert(_) | FpKind::ToInt { .. } => (float, 1),
+            FpKind::FromInt { width, .. } => (width, 1),
+            FpKind::Add | FpKind::Sub | FpKind::Mul | FpKind::Div | FpKind::Eq | FpKind::Lt
+            | FpKind::Le | FpKind::Unordered => (float, 2),
+        };
+        let mut args: Vec<Operand> = (0..count).map(|_| self.value(input)).collect();
+        args.push(if self.rng.chance(90) {
+            Self::imm(Width::B3, self.rng.below(4) as u64)
+        } else {
+            self.value(Width::B3)
+        });
+        self.emit(Op::Fp(FpInst { kind, format, policy }), args);
+    }
+
     /// An in-bounds address meeting the access's alignment, in one of the two windows.
     fn address(&mut self) -> (Access, Operand) {
         let size = self.rng.pick(&[1usize, 1, 2, 2, 4, 4, 8, 8, 3, 16]);
@@ -543,6 +644,18 @@ impl Gen {
     }
 
     fn event(&mut self) {
+        let other = self.memory || self.registers;
+        if self.inputs && (!other || self.rng.chance(60)) {
+            let w = self.some_width();
+            let source = self.rng.below(3) as u32;
+            self.emit(Op::ReadInput(source, w), Vec::new());
+            return;
+        }
+        if self.traps && (!other || self.rng.chance(60)) {
+            let code = self.rng.below(16) as u32;
+            self.emit(Op::Trap(TrapReason::Arch(code)), Vec::new());
+            return;
+        }
         let memory = self.memory && (!self.registers || self.rng.chance(60));
         let write = self.rng.chance(45);
         if memory {
@@ -566,7 +679,7 @@ impl Gen {
 
     fn ops(&mut self, count: usize) {
         for _ in 0..count {
-            if (self.memory || self.registers) && self.rng.chance(35) {
+            if (self.memory || self.registers || self.traps || self.inputs) && self.rng.chance(35) {
                 self.event();
             } else {
                 self.pure();
@@ -595,22 +708,26 @@ impl Gen {
     }
 
     /// Fold every value defined at `pool[from..]` into one `bv64`, so a wrong
-    /// result anywhere is observable: rotate, then xor in each value's low and
-    /// (for wide values) high 64 bits.
+    /// result anywhere is observable: rotate, then xor in each 64-bit limb of
+    /// each value (a partial top limb zero-extended), low limb first.
     fn digest(&mut self, from: usize) -> Operand {
         let ids = self.pool[from..].to_vec();
         let mut acc = Self::imm(Width::B64, 0x9e37_79b9_7f4a_7c15);
         for id in ids {
             let value = Operand::Value(id);
             let bits = self.widths[id.0 as usize].bits();
-            let parts = match bits.cmp(&64) {
-                std::cmp::Ordering::Less => vec![self.emit1(Op::ZExt(Width::B64), vec![value])],
-                std::cmp::Ordering::Equal => vec![value],
-                std::cmp::Ordering::Greater => vec![
-                    self.emit1(Op::Trunc(Width::B64), vec![value.clone()]),
-                    self.emit1(Op::Extract { lo: bits - 64, width: Width::B64 }, vec![value]),
-                ],
-            };
+            let mut parts = Vec::new();
+            if bits == 64 {
+                parts.push(value);
+            } else if bits < 64 {
+                parts.push(self.emit1(Op::ZExt(Width::B64), vec![value]));
+            } else {
+                for lo in (0..bits).step_by(64) {
+                    let take = (bits - lo).min(64);
+                    let limb = self.emit1(Op::Extract { lo, width: width(take) }, vec![value.clone()]);
+                    parts.push(if take < 64 { self.emit1(Op::ZExt(Width::B64), vec![limb]) } else { limb });
+                }
+            }
             for part in parts {
                 let rotated =
                     self.emit1(Op::Binary(Binary::Rol), vec![acc, Self::imm(Width::B64, 5)]);
@@ -654,6 +771,26 @@ impl Gen {
         self.ops(count);
         let (term, returns) = self.returns();
         (vec![self.close(Vec::new(), term)], returns)
+    }
+
+    /// A branch to a block ending in `trap_exit`, else to a normal return.
+    fn trap_exit(&mut self) -> (Vec<Block>, Vec<Width>) {
+        // Logical order: entry, return, trap.
+        let layout = self.layout(3);
+        self.some_ops();
+        let cond = self.condition();
+        let yes = Edge { block: layout[1], args: Vec::new() };
+        let no = Edge { block: layout[2], args: Vec::new() };
+        let mut blocks = vec![self.close(Vec::new(), Term::BranchIf { cond, yes, no })];
+        let mark = self.pool.len();
+        self.some_ops();
+        let (term, returns) = self.returns();
+        blocks.push(self.close(Vec::new(), term));
+        self.pool.truncate(mark);
+        self.some_ops();
+        let code = self.rng.below(16) as u32;
+        blocks.push(self.close(Vec::new(), Term::TrapExit(TrapReason::Arch(code))));
+        (Self::place(&layout, blocks), returns)
     }
 
     fn diamond(&mut self) -> (Vec<Block>, Vec<Width>) {
@@ -787,5 +924,62 @@ impl Gen {
             fast: (0..REGION_LEN).map(|_| rng.next_u64() as u8).collect(),
             slow: (0..REGION_LEN).map(|_| rng.next_u64() as u8).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_eval::{Executable, Exit, memory::Ram};
+
+    /// Run the generator's digest of a single parameter on `value`.
+    fn digest_of(value: &Bits) -> Result<Bits, String> {
+        let mut g = Gen {
+            rng: Rng::new(0),
+            widths: Vec::new(),
+            pool: Vec::new(),
+            insts: Vec::new(),
+            memory: false,
+            registers: false,
+            traps: false,
+            inputs: false,
+            float: false,
+        };
+        let param = g.bind(value.width());
+        let digest = g.digest(0);
+        let block = g.close(Vec::new(), Term::Return(vec![digest]));
+        let f = Function { name: "digest".into(), params: vec![param], returns: vec![Width::B64], blocks: vec![block] };
+        verify(&f)?;
+        let exit = Executable::new(&f)?.start(std::slice::from_ref(value))?.run(&mut Ram::default(), 1 << 12)?;
+        let Exit::Return(mut values) = exit else { return Err(format!("digest did not return: {exit:?}")) };
+        values.pop().ok_or_else(|| "no digest".into())
+    }
+
+    #[test]
+    fn digest_observes_every_bit_of_every_limb() -> Result<(), String> {
+        // Including middle limbs (bit 64 of bv129, bit 96 of bv192) and partial top limbs.
+        for bits in [1, 63, 64, 65, 96, 129, 192, 256] {
+            let w = width(bits);
+            let bytes: Vec<u8> = (0..bits.div_ceil(8)).map(|i| (i as u8).wrapping_mul(0x3b) ^ 0xa5).collect();
+            let value = Bits::from_le_bytes(w, &bytes);
+            let reference = digest_of(&value)?;
+            for bit in 0..usize::from(bits) {
+                let mut flipped = bytes.clone();
+                flipped[bit / 8] ^= 1 << (bit % 8);
+                assert_ne!(digest_of(&Bits::from_le_bytes(w, &flipped))?, reference, "bit {bit} of bv{bits}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn input_stream_fills_every_limb_and_depends_on_position_and_source() {
+        let wide = input_word(0, 0, width(192));
+        let bytes = wide.to_le_bytes();
+        assert_eq!(bytes[..8], bytes[8..16]);
+        assert_eq!(bytes[..8], bytes[16..24]);
+        assert_ne!(input_word(0, 0, Width::B64), input_word(1, 0, Width::B64));
+        assert_ne!(input_word(0, 0, Width::B64), input_word(0, 1, Width::B64));
+        assert_eq!(input_word(3, 2, Width::B8), Bits::from_u64(Width::B8, input_word(3, 2, Width::B64).low_u64()));
     }
 }

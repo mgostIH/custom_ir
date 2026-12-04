@@ -134,35 +134,46 @@ def evalPure (op : Op) (args : List Word) : Option (List Word) :=
 /-! ## Function-level operational semantics
 
 A fuel-bounded concrete interpreter for verified functions over the integer
-operations above, block parameters, branches, register cells and byte memory.
-It is the Lean oracle of the differential IR fuzzer. Registers and memory are
-association lists: every accessed register and byte must already exist, as in
-the bounded replay host. `none` means a fault, an operation outside this model
-(floating point, input, device, trap and barrier events, trap exits), or
-exhausted fuel; it is never a successful run. Fuel counts entered blocks. A
-`call` stops the run at its target, like a suspension without a resume. -/
+operations above, block parameters, branches, register cells, byte memory, the
+host's input stream and its trap notifications. It is the Lean oracle of the
+differential IR fuzzer. Registers and memory are association lists: every
+accessed register and byte must already exist, as in the bounded replay host.
+`none` means a fault, an operation outside this model (floating point, device
+and barrier events), or exhausted fuel; it is never a successful run. Fuel counts
+entered blocks. A `call` suspends the run at its target; `runSegment` also
+returns the state that resumes at its continuation. -/
 
 /-- Disjoint memory regions: a base address and its byte values. -/
 abbrev Memory := List (Nat × List Nat)
 /-- Register or SSA cells by numeric ID. -/
 abbrev Cells := List (Nat × Word)
+/-- The host's input stream: the word for the `n`th `read_input` of a run
+    (counting every source), by source ID and width. -/
+abbrev InputStream := Nat → Nat → Nat → Word
 
 inductive Exit where
   | ret (values : List Word)
   | indirectJump (context target : Nat)
   | call (context target : Nat)
+  | trap (reason : TrapReason)
   deriving DecidableEq, Repr
 
+/-- The exit and the host-visible state: registers, memory and every trap
+    notification so far, oldest first. -/
 structure Final where
   exit : Exit
   regs : Cells
   memory : Memory
+  traps : List TrapReason
   deriving DecidableEq, Repr
 
 structure State where
   values : Cells
   regs : Cells
   memory : Memory
+  /-- How many `read_input` events the host has answered. -/
+  consumed : Nat
+  traps : List TrapReason
 
 private def lookup (cells : Cells) (key : Nat) : Option Word :=
   (cells.find? (·.1 == key)).map (·.2)
@@ -217,29 +228,35 @@ private def writeMem (memory : Memory) (a : Access) (address : Nat) (value : Wor
 /-- Host addresses and control targets are the low 64 bits of their operand. -/
 private def low64 (word : Word) : Nat := word.bits.toNat % 2 ^ 64
 
-private def event (st : State) : Event → List Word → Option (List Word × Cells × Memory)
+/-- A host trap notification is recorded and execution continues. -/
+private def event (input : InputStream) (st : State) : Event → List Word → Option (List Word × State)
   | .readReg reg w, [] => do
     let v ← lookup st.regs reg
     guard (v.width = w)
-    pure ([v], st.regs, st.memory)
+    pure ([v], st)
   | .writeReg reg w, [v] => do
     guard (v.width = w ∧ st.regs.any (·.1 == reg) = true)
-    pure ([], st.regs.map (fun p => if p.1 = reg then (reg, v) else p), st.memory)
+    pure ([], { st with regs := st.regs.map (fun p => if p.1 = reg then (reg, v) else p) })
   | .readMem a, [address] => do
     let v ← readMem st.memory a (low64 address)
-    pure ([v], st.regs, st.memory)
+    pure ([v], st)
   | .writeMem a, [address, v] => do
     let memory ← writeMem st.memory a (low64 address) v
-    pure ([], st.regs, memory)
+    pure ([], { st with memory })
+  | .readInput source w, [] => do
+    let v := input st.consumed source w
+    guard (v.width = w)
+    pure ([v], { st with consumed := st.consumed + 1 })
+  | .trap reason, [] => pure ([], { st with traps := st.traps ++ [reason] })
   | _, _ => none
 
-private def stepInst (st : State) (inst : Inst) : Option State := do
+private def stepInst (input : InputStream) (st : State) (inst : Inst) : Option State := do
   let args ← inst.args.mapM (operand st.values)
-  let (results, regs, memory) ← match inst.op with
-    | .event e => event st e args
-    | op => (evalPure op args).map fun words => (words, st.regs, st.memory)
+  let (results, next) ← match inst.op with
+    | .event e => event input st e args
+    | op => (evalPure op args).map fun words => (words, st)
   let values ← bindAll st.values inst.results results
-  pure { values, regs, memory }
+  pure { next with values }
 
 /-- Assign an edge's arguments in the source environment, then bind the target's parameters. -/
 private def enter (f : Function) (st : State) (edge : Edge) : Option State := do
@@ -253,30 +270,44 @@ private def address (st : State) (context target : Operand) : Option (Nat × Nat
   let t ← operand st.values target
   pure (c.bits.toNat % 2 ^ 32, low64 t)
 
-def runBlocks (f : Function) : Nat → State → Nat → Option Final
+private def final (st : State) (exit : Exit) : Final := ⟨exit, st.regs, st.memory, st.traps⟩
+
+/-- One run to an exit. A `call` also yields the state entering its continuation
+    (edge arguments bound in the caller's environment) and that block's index;
+    a host resumes there after any register changes of its own. -/
+structure Segment where
+  final : Final
+  resume : Option (State × Nat)
+
+def runSegment (f : Function) (input : InputStream) : Nat → State → Nat → Option Segment
   | 0, _, _ => none
   | fuel + 1, st, index => do
     let block ← f.blocks[index]?
-    let st ← block.insts.foldlM stepInst st
+    let st ← block.insts.foldlM (stepInst input) st
     match block.term with
-    | .jump edge => runBlocks f fuel (← enter f st edge) edge.block
+    | .jump edge => runSegment f input fuel (← enter f st edge) edge.block
     | .branchIf cond yes no =>
       let c ← operand st.values cond
       let edge := if c.bits.toNat = 0 then no else yes
-      runBlocks f fuel (← enter f st edge) edge.block
-    | .ret values => pure ⟨.ret (← values.mapM (operand st.values)), st.regs, st.memory⟩
+      runSegment f input fuel (← enter f st edge) edge.block
+    | .ret values => pure ⟨final st (.ret (← values.mapM (operand st.values))), none⟩
     | .indirectJump context target =>
       let (c, t) ← address st context target
-      pure ⟨.indirectJump c t, st.regs, st.memory⟩
-    | .call context target _ =>
+      pure ⟨final st (.indirectJump c t), none⟩
+    | .call context target continuation =>
       let (c, t) ← address st context target
-      pure ⟨.call c t, st.regs, st.memory⟩
-    | .trapExit _ => none
+      pure ⟨final st (.call c t), some (← enter f st continuation, continuation.block)⟩
+    | .trapExit reason => pure ⟨final st (.trap reason), none⟩
 
-/-- Run `f` from its entry block on `args` with initial register cells and memory. -/
-def runFunction (f : Function) (fuel : Nat) (args : List Word) (regs : Cells) (memory : Memory) :
-    Option Final := do
+/-- The state entering `f`'s entry block on `args`, with an unread input stream. -/
+def entryState (f : Function) (args : List Word) (regs : Cells) (memory : Memory) : Option State := do
   let values ← bindAll [] f.params args
-  runBlocks f fuel { values, regs, memory } 0
+  pure { values, regs, memory, consumed := 0, traps := [] }
+
+/-- Run `f` from its entry block to its first exit. -/
+def runFunction (f : Function) (input : InputStream) (fuel : Nat) (args : List Word) (regs : Cells)
+    (memory : Memory) : Option Final := do
+  let segment ← runSegment f input fuel (← entryState f args regs memory) 0
+  pure segment.final
 
 end CustomIR

@@ -38,7 +38,7 @@ structure Access where
 inductive TrapReason where
   | unimplemented | fpSubnormal | fpRoundingMode
   | arch (code : Nat)
-  deriving Repr
+  deriving DecidableEq, Repr
 
 inductive BarrierReason where
   | fence
