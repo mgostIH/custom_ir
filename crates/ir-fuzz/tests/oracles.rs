@@ -425,7 +425,9 @@ impl Tally {
             assert_eq!(count.agreeing, count.eligible, "{name}: agreeing runs");
         }
         assert_eq!((self.native.eligible, self.native_fast.eligible), (self.runs, self.runs));
-        assert!(self.fast_callbacks < self.fast_accesses, "no direct fast-window access");
+        // A corpus without fast-window accesses has nothing to check here; the
+        // offline test requires that its corpus has some.
+        assert!(self.fast_accesses == 0 || self.fast_callbacks < self.fast_accesses, "no direct fast-window access");
     }
 
     fn report(&self, label: &str, seed: u64) -> String {
@@ -815,13 +817,18 @@ fn deep_five_oracle_differential() {
     tally.lean.agreeing = checked.runs;
     eprintln!("{}", tally.report("deep", seed));
     tally.assert_agreement();
-    let killed = deep_mutant_controls(seed);
+}
+
+#[test]
+#[ignore = "requires Lean 4 (elan) and the z3 CLI (or IR_FUZZ_Z3)"]
+fn deep_solver_controls_are_killed() {
+    let killed = deep_mutant_controls(env_number("IR_FUZZ_SEED", DEEP_SEED));
     eprintln!("deep mutant controls killed: {killed}/2 (z3 concrete constant, lean later-input call exit)");
 }
 
 /// The two solver mutants, on their own cases of the seed's stream so that any
-/// `IR_FUZZ_CASES` reaches them: a wrong concrete return constant must be `sat`
-/// for Z3, and a corrupted exit trace must fail Lean's kernel check.
+/// `IR_FUZZ_CASES` leaves them reachable: a wrong concrete return constant must be
+/// `sat` for Z3, and a corrupted exit trace must fail Lean's kernel check.
 fn deep_mutant_controls(seed: u64) -> usize {
     let candidates = || (0..CONTROL_SEARCH).map(move |index| {
         let case = generate(seed, index);
