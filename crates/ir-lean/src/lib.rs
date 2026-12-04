@@ -29,14 +29,15 @@ pub fn export(function: &Function) -> Result<String, String> {
 /// Lean 4 keywords, commands and core sorts an emitted `def` name must not take:
 /// each would either fail to parse or silently mean something else.
 const RESERVED: &[&str] = &[
-    "Prop", "Sort", "Type", "abbrev", "admit", "at", "attribute", "axiom", "break", "by", "calc", "catch",
-    "class", "continue", "decreasing_by", "def", "deriving", "do", "elab", "else", "end", "example", "export",
-    "extends", "false", "finally", "for", "forall", "from", "fun", "have", "if", "import", "in", "inductive",
-    "infix", "infixl", "infixr", "instance", "let", "local", "macro", "macro_rules", "match", "mut", "mutual",
-    "namespace", "nofun", "nomatch", "noncomputable", "notation", "opaque", "open", "partial", "postfix",
-    "prefix", "private", "protected", "return", "scoped", "section", "set_option", "show", "sorry",
-    "structure", "suffices", "syntax", "termination_by", "then", "theorem", "true", "try", "universe",
-    "unless", "unsafe", "variable", "where", "while", "with",
+    "Prop", "Sort", "Type", "abbrev", "admit", "at", "attribute", "axiom", "break", "builtin_initialize", "by",
+    "calc", "catch", "class", "continue", "declare_syntax_cat", "decreasing_by", "def", "deriving", "do", "elab",
+    "elab_rules", "else", "end", "example", "export", "extends", "false", "finally", "for", "forall", "from", "fun",
+    "have", "if", "import", "in", "include", "inductive", "infix", "infixl", "infixr", "initialize", "instance",
+    "let", "local", "macro", "macro_rules", "match", "mut", "mutual", "namespace", "nofun", "nomatch",
+    "noncomputable", "notation", "omit", "opaque", "open", "partial", "postfix", "prefix", "private", "protected",
+    "return", "scoped", "section", "set_option", "show", "sorry", "structure", "suffices", "syntax",
+    "termination_by", "then", "theorem", "true", "try", "universe", "unless", "unsafe", "variable", "where",
+    "while", "with",
 ];
 
 /// Verify `function`, then emit only `def <ident> : Function := …`, to be placed
@@ -458,6 +459,14 @@ mod tests {
     fn definition_names_reject_lean_keywords_but_not_lookalikes() -> Result<(), String> {
         let f = parse("fn @f() -> () { entry: ret }")?;
         assert!(definition(&f, "if").is_err());
+        // Command and term tokens of Lean 4.35, listed here independently of `RESERVED`.
+        for keyword in ["builtin_initialize", "initialize", "if", "then", "else", "match", "with", "fun", "let",
+            "in", "def", "theorem", "example", "structure", "inductive", "where", "do", "by", "import", "namespace",
+            "end", "open", "set_option", "section", "variable", "universe", "axiom", "opaque", "abbrev", "class",
+            "instance", "deriving", "macro", "syntax", "elab", "return", "for", "while", "mut", "true", "false",
+            "Type", "Prop", "Sort"] {
+            assert!(RESERVED.contains(&keyword), "{keyword} missing from RESERVED");
+        }
         for keyword in RESERVED {
             let error = definition(&f, keyword).expect_err(keyword);
             assert!(error.contains("Lean keyword"), "{error}");

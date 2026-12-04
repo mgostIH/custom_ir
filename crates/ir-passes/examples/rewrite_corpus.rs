@@ -15,7 +15,7 @@ use arch_gba::{ARM, Gba, THUMB};
 use arch_mips::{MIPS, Vr4300};
 use arch_x86::{LONG, X86, assume_canonical_memory_and_control_targets};
 use ir_core::{
-    ast::{Access, Binary, Endian, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
+    ast::{Access, Binary, Bits, Endian, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
     provenance::Address,
     verify::verify,
 };
@@ -340,7 +340,7 @@ fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Fun
             .into());
         }
     }
-    residual_register_branch(&canonicalize(&l0)?, mode.abi()).map_or(Ok(()), |block| {
+    residual_register_branch(&canonicalize(&l0)?, mode).map_or(Ok(()), |block| {
         Err(format!("{name}: register-targeted branch in canonical bb{block} is not an ABI return; refusing partial metrics"))
     })?;
     Ok(l0)
@@ -350,8 +350,8 @@ fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Fun
 /// but the ABI entry return address: the entry link register, or a load from an
 /// entry-SP slot proved to hold it ([`ReturnSlots`]). Jump tables, tail calls
 /// through registers, and computed branches leave the intraprocedural CFG partial.
-fn residual_register_branch(f: &Function, abi: &Abi<'_>) -> Option<usize> {
-    let slots = ReturnSlots::new(f, abi);
+fn residual_register_branch(f: &Function, mode: Mode) -> Option<usize> {
+    let slots = ReturnSlots::new(f, mode.abi(), mode == Mode::Mips);
     let derives = |target: &Operand| {
         let mut work = vec![target];
         let mut seen = BTreeSet::new();
@@ -395,28 +395,58 @@ fn residual_register_branch(f: &Function, abi: &Abi<'_>) -> Option<usize> {
 /// (modulo the pointer width), byte size, and whether it is big-endian.
 type Slot = (u64, u32, bool);
 
+/// The offset of an SSA value from the entry SP: not yet constrained, one
+/// constant on every path, or anything else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpOffset {
+    Unknown,
+    At(u64),
+    Varying,
+}
+
+impl SpOffset {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, x) | (x, Self::Unknown) => x,
+            (Self::At(a), Self::At(b)) if a == b => self,
+            (Self::At(_) | Self::Varying, _) => Self::Varying,
+        }
+    }
+}
+
 /// A forward must-analysis of the entry-SP slots that hold the entry return
-/// address: the entry SP slot of a stack-return ABI, or a word stored there from
-/// the entry link register. Under the ABI-private frame contract only addresses
-/// derived from SP reach the frame: a store at entry SP plus a constant forgets
-/// the slots it may overlap, any other SP-derived store forgets every slot, and
-/// a store through a pointer not derived from SP is assumed not to alias the
-/// frame. A slot survives a join only if it holds on every incoming path.
+/// address: the entry SP slot of a stack-return ABI, or a slot stored from the
+/// entry link register, whole or truncated to the store width (O32 `sw $ra`).
+/// Under the ABI-private frame contract only addresses this function derives
+/// from SP reach its frame, including SP-derived values it stored to memory and
+/// may load back. A store at entry SP plus a constant forgets the slots it may
+/// overlap, any other possibly SP-derived store forgets every slot, and a store
+/// through any other pointer is assumed not to alias the frame (callees given
+/// an SP-derived register never write the caller's return-address slot). A slot
+/// survives a join only if it holds on every incoming path.
 struct ReturnSlots<'f> {
     f: &'f Function,
     link: Option<RegId>,
     stack: RegId,
     word: Width,
+    /// O32: 32-bit stack arithmetic on sign-extended 64-bit registers.
+    words32: bool,
     defs: HashMap<ValueId, (usize, usize)>,
     incoming: HashMap<ValueId, Vec<&'f Operand>>,
     /// Registers written on some path from the entry to each block.
     written_before: Vec<BTreeSet<RegId>>,
+    /// Values at one constant offset from the entry SP on every path.
+    offsets: HashMap<ValueId, u64>,
+    /// Entry-SP slots that may hold an SP-derived value this function stored.
+    spilled: BTreeSet<Slot>,
+    /// An SP-derived value may have been stored outside the known frame slots.
+    escaped: bool,
     /// Slots at each block entry; `None` if the block is unreachable.
     entry: Vec<Option<BTreeSet<Slot>>>,
 }
 
 impl<'f> ReturnSlots<'f> {
-    fn new(f: &'f Function, abi: &Abi<'_>) -> Self {
+    fn new(f: &'f Function, abi: &Abi<'_>, words32: bool) -> Self {
         let (link, initial) = match abi.return_address {
             ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => (Some(reg), BTreeSet::new()),
             ReturnAddress::Stack { endian, .. } => {
@@ -459,12 +489,15 @@ impl<'f> ReturnSlots<'f> {
             }
         }
         let mut slots = Self {
-            f, link, stack: abi.stack_pointer, word: abi.pointer_width, defs, incoming, written_before,
+            f, link, stack: abi.stack_pointer, word: abi.pointer_width, words32, defs, incoming, written_before,
+            offsets: HashMap::new(), spilled: BTreeSet::new(), escaped: false,
             entry: vec![None; f.blocks.len()],
         };
         if f.blocks.is_empty() {
             return slots;
         }
+        slots.offsets = slots.sp_offsets();
+        slots.find_escapes();
         slots.entry[0] = Some(initial);
         let mut work = VecDeque::from([0]);
         while let Some(b) = work.pop_front() {
@@ -487,6 +520,97 @@ impl<'f> ReturnSlots<'f> {
         slots
     }
 
+    /// Offsets from the entry SP, by an optimistic fixpoint over constant adds
+    /// and subtracts, block arguments that agree on every incoming edge, and
+    /// (O32) `sext64(trunc32(sp) + k)` under the ABI's sign-extended stack addresses.
+    fn sp_offsets(&self) -> HashMap<ValueId, u64> {
+        let mask = u64::MAX >> (64 - self.word.bits());
+        let get = |known: &HashMap<ValueId, SpOffset>, operand: &Operand| match operand {
+            Operand::Value(id) => known.get(id).copied().unwrap_or(SpOffset::Unknown),
+            Operand::Imm(_) => SpOffset::Varying,
+        };
+        let shift = |base: SpOffset, k: &Bits, negate: bool| match base {
+            SpOffset::At(at) if k.width().bits() <= 64 => {
+                let unused = 64 - u32::from(k.width().bits());
+                let delta = ((k.low_u64() << unused) as i64 >> unused) as u64;
+                SpOffset::At(at.wrapping_add(if negate { delta.wrapping_neg() } else { delta }) & mask)
+            }
+            SpOffset::At(_) | SpOffset::Varying => SpOffset::Varying,
+            SpOffset::Unknown => SpOffset::Unknown,
+        };
+        let mut known: HashMap<ValueId, SpOffset> = self.f.params.iter().map(|p| (p.id, SpOffset::Varying)).collect();
+        loop {
+            let mut changed = false;
+            let mut update = |known: &mut HashMap<ValueId, SpOffset>, id: ValueId, value: SpOffset| {
+                let old = known.get(&id).copied().unwrap_or(SpOffset::Unknown);
+                let new = old.meet(value);
+                if new != old {
+                    known.insert(id, new);
+                    changed = true;
+                }
+            };
+            for block in &self.f.blocks {
+                for param in &block.params {
+                    let value = self.incoming.get(&param.id).map_or(SpOffset::Varying, |args| {
+                        args.iter().fold(SpOffset::Unknown, |acc, arg| acc.meet(get(&known, arg)))
+                    });
+                    update(&mut known, param.id, value);
+                }
+                for inst in &block.insts {
+                    let [result] = inst.results.as_slice() else {
+                        for result in &inst.results {
+                            update(&mut known, result.id, SpOffset::Varying);
+                        }
+                        continue;
+                    };
+                    let value = match (&inst.op, inst.args.as_slice()) {
+                        (Op::ReadReg(reg, width), _) if *reg == self.stack && *width == self.word
+                            && self.entry_read(result.id, *reg) => SpOffset::At(0),
+                        (Op::Binary(Binary::Add), [base, Operand::Imm(k)] | [Operand::Imm(k), base]) => {
+                            shift(get(&known, base), k, false)
+                        }
+                        (Op::Binary(Binary::Sub), [base, Operand::Imm(k)]) => shift(get(&known, base), k, true),
+                        (Op::Trunc(Width::B32) | Op::SExt(Width::B64), [base]) if self.words32 => get(&known, base),
+                        _ => SpOffset::Varying,
+                    };
+                    update(&mut known, result.id, value);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        known.into_iter().filter_map(|(id, offset)| match offset {
+            SpOffset::At(at) => Some((id, at)),
+            SpOffset::Unknown | SpOffset::Varying => None,
+        }).collect()
+    }
+
+    /// Where this function stores SP-derived values, to a fixpoint: a reload of
+    /// such a value is itself SP-derived.
+    fn find_escapes(&mut self) {
+        loop {
+            let mut found = Vec::new();
+            let mut escaped = false;
+            for inst in self.f.blocks.iter().flat_map(|b| &b.insts) {
+                let Op::WriteMem(access) = inst.op else { continue };
+                if !self.stack_derived(&inst.args[1]) {
+                    continue;
+                }
+                match self.offset(&inst.args[0]) {
+                    Some(at) => found.push((at, u32::from(access.width.bits() / 8), false)),
+                    None => escaped = true,
+                }
+            }
+            let before = (self.spilled.len(), self.escaped);
+            self.spilled.extend(found);
+            self.escaped |= escaped;
+            if (self.spilled.len(), self.escaped) == before {
+                return;
+            }
+        }
+    }
+
     /// A read of `reg` that no write to it can precede on any path from the entry.
     fn entry_read(&self, id: ValueId, reg: RegId) -> bool {
         let Some(&(block, index)) = self.defs.get(&id) else { return false };
@@ -496,10 +620,22 @@ impl<'f> ReturnSlots<'f> {
             && !insts[..index].iter().any(|inst| matches!(inst.op, Op::WriteReg(r, _) if r == reg))
     }
 
-    /// Whether any value the address depends on (through pure operations and
-    /// block arguments, not memory) is a read of SP.
-    fn stack_derived(&self, address: &Operand) -> bool {
-        let mut work = vec![address];
+    /// The entry link register, whole or truncated to `width` (O32 `sw $ra`).
+    fn link_value(&self, operand: &Operand, width: Width) -> bool {
+        let (Some(link), Operand::Value(id)) = (self.link, operand) else { return false };
+        let Some(&(block, index)) = self.defs.get(id) else { return false };
+        let inst = &self.f.blocks[block].insts[index];
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::ReadReg(reg, read), _) => *reg == link && *read == width && self.entry_read(*id, link),
+            (Op::Trunc(to), [Operand::Value(read)]) => *to == width && self.entry_read(*read, link),
+            _ => false,
+        }
+    }
+
+    /// Whether any value the operand depends on (through pure operations, block
+    /// arguments, and reloads of SP-derived values this function stored) is a read of SP.
+    fn stack_derived(&self, operand: &Operand) -> bool {
+        let mut work = vec![operand];
         let mut seen = BTreeSet::new();
         while let Some(operand) = work.pop() {
             let Operand::Value(id) = operand else { continue };
@@ -515,36 +651,29 @@ impl<'f> ReturnSlots<'f> {
             if let Op::ReadReg(reg, _) = inst.op && reg == self.stack {
                 return true;
             }
-            if inst.op.is_total_pure() {
+            if let Op::ReadMem(access) = inst.op {
+                if self.escaped {
+                    return true;
+                }
+                let bytes = u32::from(access.width.bits() / 8);
+                match self.offset(&inst.args[0]) {
+                    Some(at) if self.spilled.iter().any(|&slot| !self.disjoint(slot, (at, bytes))) => return true,
+                    Some(_) => {}
+                    // An unknown frame address may read any spilled slot.
+                    None if !self.spilled.is_empty() => work.push(&inst.args[0]),
+                    None => {}
+                }
+            } else if inst.op.is_total_pure() {
                 work.extend(&inst.args);
             }
         }
         false
     }
 
-    /// The offset of an address from the entry SP, through constant adds and subtracts.
+    /// The offset of an address from the entry SP, if it is one constant on every path.
     fn offset(&self, address: &Operand) -> Option<u64> {
-        let Operand::Value(mut id) = *address else { return None };
-        let mut offset = 0u64;
-        loop {
-            let &(block, index) = self.defs.get(&id)?;
-            let inst = &self.f.blocks[block].insts[index];
-            let (step, base) = match (&inst.op, inst.args.as_slice()) {
-                (Op::ReadReg(reg, width), _) => {
-                    let entry_sp = *reg == self.stack && *width == self.word && self.entry_read(id, *reg);
-                    return entry_sp.then_some(offset & (u64::MAX >> (64 - self.word.bits())));
-                }
-                (Op::Binary(Binary::Add), [base, Operand::Imm(k)] | [Operand::Imm(k), base]) => (k.low_u64(), base),
-                (Op::Binary(Binary::Sub), [base, Operand::Imm(k)]) => (k.low_u64().wrapping_neg(), base),
-                _ => return None,
-            };
-            if inst.results.first().is_none_or(|r| r.width != self.word) {
-                return None;
-            }
-            offset = offset.wrapping_add(step);
-            let Operand::Value(next) = *base else { return None };
-            id = next;
-        }
+        let Operand::Value(id) = address else { return None };
+        self.offsets.get(id).copied()
     }
 
     fn disjoint(&self, (at, bytes, _): Slot, (other, size): (u64, u32)) -> bool {
@@ -563,9 +692,7 @@ impl<'f> ReturnSlots<'f> {
             return;
         };
         state.retain(|&slot| self.disjoint(slot, (at, bytes)));
-        let stores_link = matches!(inst.args[1], Operand::Value(id)
-            if self.link.is_some_and(|link| self.entry_read(id, link)));
-        if stores_link && access.width == self.word {
+        if self.link_value(&inst.args[1], access.width) {
             state.insert((at, bytes, access.endian == Endian::Big));
         }
     }
@@ -706,6 +833,9 @@ mod tests {
         // push {r4,lr}; cmp r0,#0; beq L; movs r0,#1; L: pop {r4}; pop {r1}; bx r1:
         // the saved LR slot holds on both paths into the return block.
         assert!(link(&[0xb510, 0x2800, 0xd000, 0x2001, 0xbc10, 0xbc02, 0x4708])?.is_ok());
+        // cmp r0,#0; beq L; push {lr}; b J; L: push {lr}; J: pop {r1}; bx r1: both arms
+        // spill LR at the same entry-SP offset through distinct SP values.
+        assert!(link(&[0x2800, 0xd001, 0xb500, 0xe000, 0xb500, 0xbc02, 0x4708])?.is_ok());
         for case in [
             // movs r0,#1; bx r1: a register tail call, not a return.
             &[0x2001, 0x4708][..],
@@ -717,10 +847,31 @@ mod tests {
             &[0xb500, 0x9000, 0xbc02, 0x4708],
             // push {r4,lr}; cmp r0,#0; beq L; movs r0,#1; L: pop {r1,r4}; bx r1: the saved r4 slot.
             &[0xb510, 0x2800, 0xd000, 0x2001, 0xbc12, 0x4708],
+            // push {lr}; mov r1,sp; push {r1}; pop {r2}; str r0,[r2]; pop {r1}; bx r1: SP laundered
+            // through memory still addresses the saved LR slot.
+            &[0xb500, 0x4669, 0xb402, 0xbc04, 0x6010, 0xbc02, 0x4708],
         ] {
             let error = link(case)?.expect_err("register-targeted branch rejected").to_string();
             assert!(error.contains("register-targeted branch"), "{case:x?}: {error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn o32_link_spills_are_word_sized_returns() -> Result<()> {
+        let pc = 0x8000_0400;
+        let link = |words: &[u32]| -> Result<Result<Function>> {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            let mut units = Windows::new();
+            lift_region(&mut units, Mode::Mips, pc, &code)?;
+            Ok(link_complete("case", Mode::Mips, pc, &units))
+        };
+        // addiu sp,sp,-24; sw ra,20(sp); lw ra,20(sp); jr ra; addiu sp,sp,24
+        assert!(link(&[0x27bd_ffe8, 0xafbf_0014, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018])?.is_ok());
+        // ... with sw zero,20(sp) before the reload: the saved $ra was overwritten.
+        let error = link(&[0x27bd_ffe8, 0xafbf_0014, 0xafa0_0014, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018])?
+            .expect_err("overwritten $ra slot").to_string();
+        assert!(error.contains("register-targeted branch"), "{error}");
         Ok(())
     }
 
