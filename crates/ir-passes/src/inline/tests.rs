@@ -76,11 +76,11 @@ fn calls(f: &Function) -> usize {
 #[test]
 fn nested_callees_continue_at_their_return_addresses() -> Result<(), String> {
     let (caller, middle, leaf) = (parse(CALLER)?, parse(MIDDLE)?, parse(LEAF)?);
-    let (once, map) = inline_call(&caller, BlockId(0), &middle, CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 }))?;
-    assert_eq!(calls(&once), 1, "the middle function's own call stays a call");
+    let once = inline_call(&caller, BlockId(0), &middle, CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 }))?;
+    assert_eq!(calls(&once.function), 1, "the middle function's own call stays a call");
     // The middle function's call block, renumbered, is the next call site.
-    let site = map[0];
-    let (twice, _) = inline_call(&once, site, &leaf, CalleeReturn::Jump(Address { context: THUMB, pc: 0x2004 }))?;
+    let site = once.callee[0];
+    let twice = inline_call(&once.function, site, &leaf, CalleeReturn::Jump(Address { context: THUMB, pc: 0x2004 }))?.function;
     assert_eq!(calls(&twice), 0);
     for x in [0, 1, 7, 0x8000_0000, 0xffff_ffff] {
         let (exit, r0) = run(&twice, x)?;
@@ -95,7 +95,7 @@ fn a_callee_that_returns_elsewhere_still_leaves_the_function() -> Result<(), Str
     let caller = parse(CALLER)?;
     let leaf = parse(&LEAF.replace("%target: bv32 = and %lr, 0xfffffffe:bv32", "%target: bv32 = add %lr, 15:bv32"))?;
     let back = CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 });
-    let (inlined, _) = inline_call(&caller, BlockId(0), &leaf, back)?;
+    let inlined = inline_call(&caller, BlockId(0), &leaf, back)?.function;
     let (exit, r0) = run(&inlined, 5)?;
     assert_eq!(exit, Exit::IndirectJump(Address { context: THUMB, pc: 0x1014 }));
     assert_eq!(r0, 10, "the continuation did not run");
@@ -121,7 +121,7 @@ fn a_ret_callee_continues_at_the_continuation() -> Result<(), String> {
       out:
         indirect_jump 1:bv32, 0x7000:bv32
     }")?;
-    let (inlined, _) = inline_call(&caller, BlockId(0), &double, CalleeReturn::Ret)?;
+    let inlined = inline_call(&caller, BlockId(0), &double, CalleeReturn::Ret)?.function;
     assert_eq!(run(&inlined, 5)?, (Exit::IndirectJump(Address { context: THUMB, pc: 0x9000 }), 11));
     // The callee's own exit leaves the function.
     assert_eq!(run(&inlined, 200)?, (Exit::IndirectJump(Address { context: THUMB, pc: 0x7000 }), 200));
@@ -129,6 +129,36 @@ fn a_ret_callee_continues_at_the_continuation() -> Result<(), String> {
     assert!(inline_call(&caller, BlockId(0), &double, CalleeReturn::Jump(Address { context: THUMB, pc: 0x1004 })).is_err());
     let valued = parse("fn @v() -> bv32 { entry:\n ret 1:bv32\n}")?;
     assert!(inline_call(&caller, BlockId(0), &valued, CalleeReturn::Ret).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_callee_that_never_returns_drops_the_continuation() -> Result<(), String> {
+    let caller = parse("fn @caller(%c: bv1) -> () {
+      entry:
+        br_if %c, out, calling
+      calling:
+        call 1:bv32, 0x2000:bv32, back
+      back:
+        ret
+      out:
+        ret
+    }")?;
+    let away = parse("fn @away() -> () { entry:\n indirect_jump 1:bv32, 0x3000:bv32\n}")?;
+    let inlined = inline_call(&caller, BlockId(1), &away, CalleeReturn::Ret)?;
+    assert_eq!(inlined.caller, [Some(BlockId(0)), Some(BlockId(1)), None, Some(BlockId(2))]);
+    assert_eq!(inlined.callee, [BlockId(3)]);
+    let mut host = Registers(BTreeMap::new());
+    let exit = Executable::new(&inlined.function)?.start(&[Bits::from_u64(Width::B1, 0)])?.run(&mut host, 100)?;
+    assert_eq!(exit, Exit::IndirectJump(Address { context: THUMB, pc: 0x3000 }));
+    // The largest value ID needs no renumbering for a callee without values.
+    let numbered = parse("fn @f() -> () {\n entry:\n %4294967295: bv8 = const 0:bv8\n call 1:bv32, 0x2000:bv32, back\n back:\n ret\n}")?;
+    let empty = parse("fn @e() -> () { entry:\n ret\n}")?;
+    let inlined = inline_call(&numbered, BlockId(0), &empty, CalleeReturn::Ret)?;
+    assert_eq!(inlined.function.blocks.len(), 3);
+    let valued = parse("fn @v() -> () {\n entry:\n %0: bv8 = const 1:bv8\n ret\n}")?;
+    let exhausted = inline_call(&numbered, BlockId(0), &valued, CalleeReturn::Ret).expect_err("no ID left to renumber %0");
+    assert!(exhausted.contains("value IDs exhausted"), "{exhausted}");
     Ok(())
 }
 

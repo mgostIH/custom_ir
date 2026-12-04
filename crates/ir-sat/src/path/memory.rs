@@ -339,7 +339,9 @@ pub(super) fn never_faults(fact: AbsVal, access: Access) -> bool {
     let Some(bytes) = byte_count(access) else { return false };
     let width = fact.width().bits();
     let mask = u64::from(access.align) - 1;
-    let aligned = mask == 0 || fact.known_bits().is_some_and(|(zero, _)| zero & mask == mask);
+    // Address bits above the operand's width are zero (the address is zero-extended).
+    let above = if width >= 64 { 0 } else { u64::MAX << width };
+    let aligned = mask == 0 || fact.known_bits().is_some_and(|(zero, _)| (zero | above) & mask == mask);
     let nonwrapping = width < 64
         || bytes <= u64::from(access.align)
         || fact.unsigned().is_some_and(|(_, hi)| hi <= u64::MAX - (bytes - 1));

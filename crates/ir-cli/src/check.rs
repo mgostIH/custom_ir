@@ -188,12 +188,17 @@ fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool, in
             })
         });
         let Some((body, body_provenance)) = body else { continue };
-        let (next, map) = inline_call(&function, at, body, CalleeReturn::Jump(back))?;
-        function = next;
+        let next = inline_call(&function, at, body, CalleeReturn::Jump(back))?;
+        function = next.function;
         let name = selection.names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
         inlined.push(name);
+        // Earlier call sites move with their blocks (or vanish when only this callee's
+        // return reached them).
+        pending = pending.into_iter()
+            .filter_map(|(site, inner, inner_back, depth)| Some((next.caller[site.0 as usize]?, inner, inner_back, depth)))
+            .collect();
         for (site, inner, inner_back) in direct_calls(body, body_provenance) {
-            pending.push_back((map[site.0 as usize], inner, inner_back, level + 1));
+            pending.push_back((next.callee[site.0 as usize], inner, inner_back, level + 1));
         }
     }
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
@@ -235,11 +240,12 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
         write!(out, "{function}").map_err(w)?;
     }
     let scope = Scope { function, facts, readonly, frame: frame.as_ref(), limits: options.limits };
+    let blocks = function.blocks.len();
     let mut outcome = Outcome::Holds;
     for query in &options.queries {
         let (line, result) = match query {
             Query::Reach(at_text) => {
-                let at = resolve_block(names, at_text)?;
+                let at = resolve_block(names, blocks, at_text)?;
                 let (text, result) = match check::reach(&scope, at)? {
                     Verdict::Witnessed(witness) => (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds),
                     Verdict::Proved => ("UNREACHABLE (proved)".to_owned(), Outcome::Refuted),
@@ -248,7 +254,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
             Query::Bounds(at_text, value_text) => {
-                let (at, value) = (resolve_block(names, at_text)?, resolve_value(names, value_text)?);
+                let (at, value) = (resolve_block(names, blocks, at_text)?, resolve_value(names, value_text)?);
                 let operand = Operand::Value(value);
                 if facts.operand(at, &operand).is_none() && facts.reachable(at) {
                     return Err(format!("%{} is not in scope at the terminator of bb{}", value.0, at.0));
@@ -273,7 +279,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 (text, result)
             }
             Query::Assert(at_text, value_text, relation) => {
-                let (at, value) = (resolve_block(names, at_text)?, resolve_value(names, value_text)?);
+                let (at, value) = (resolve_block(names, blocks, at_text)?, resolve_value(names, value_text)?);
                 let operand = Operand::Value(value);
                 let name = shown_value(value, value_text);
                 let (cmp, constant, shown) = match *relation {
@@ -390,18 +396,19 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     Ok(Some(Options { source, queries, limits, emit_ir, private_stack, inline_depth }))
 }
 
-/// `bbN` or, with source names, a block label. A label spelled like another block's
-/// printed number is ambiguous.
-fn resolve_block(names: Option<&Names>, text: &str) -> Result<BlockId, String> {
+/// `bbN` or, with source names, a block label. A label spelled like the printed number
+/// of another of the `blocks` blocks is ambiguous.
+fn resolve_block(names: Option<&Names>, blocks: usize, text: &str) -> Result<BlockId, String> {
     let printed = match text.strip_prefix("bb").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
         Some(digits) => Some(BlockId(digits.parse().map_err(|_| format!("block number {text:?} is out of range"))?)),
         None => None,
     };
-    match (printed, names.and_then(|names| names.blocks.get(text).copied())) {
-        (Some(number), Some(label)) if number != label => {
+    let label = names.and_then(|names| names.blocks.get(text).copied());
+    match (printed, label) {
+        (Some(number), Some(label)) if number != label && (number.0 as usize) < blocks => {
             Err(format!("ambiguous block {text:?}: the label of bb{}, or the printed block bb{}", label.0, number.0))
         }
-        (Some(id), _) | (None, Some(id)) => Ok(id),
+        (_, Some(id)) | (Some(id), None) => Ok(id),
         (None, None) if names.is_some() => Err(format!("expected a block bbN or a block label, got {text:?}")),
         (None, None) => Err(format!("expected a block bbN, got {text:?}")),
     }
@@ -483,7 +490,7 @@ mod tests {
         assert!(matches!(assertion("bb0", "%4")?, Query::Assert(_, "%4", None)));
         assert!(assertion("bb0", "%4 <").is_err());
         assert!(site("bb4").is_err());
-        assert!(resolve_block(None, "4").is_err());
+        assert!(resolve_block(None, 8, "4").is_err());
         Ok(())
     }
 }

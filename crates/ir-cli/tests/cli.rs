@@ -314,5 +314,11 @@ fn check_accepts_source_labels_and_value_names() {
     // Labels that match their own printed number are not ambiguous.
     let same = run(ambiguous, &["--reach", "bb3", "--reach", "other"]);
     assert_eq!(same.status.code(), Some(0), "{}{}", text(&same.stdout), text(&same.stderr));
+    // Nor are labels spelled like a block number that does not exist.
+    let lone = dir.join("lone.ir");
+    std::fs::write(&lone, "fn @f() -> () {\n bb9:\n ret\n}").expect("write IR");
+    let lone = run(lone.to_str().expect("UTF-8 temporary path"), &["--reach", "bb9"]);
+    assert_eq!(lone.status.code(), Some(0), "{}{}", text(&lone.stdout), text(&lone.stderr));
+    assert!(text(&lone.stdout).contains("reach bb0 (bb9): REACHABLE"), "{}", text(&lone.stdout));
     std::fs::remove_dir_all(&dir).expect("remove temporary directory");
 }

@@ -24,15 +24,21 @@ pub enum CalleeReturn {
     Ret,
 }
 
-/// The caller with the `call` terminator of `at` replaced by `callee`'s body, and the
-/// new index of each callee block. `callee` takes no parameters and returns as `back`
-/// says; its `call`s and `trap_exit`s stay as they are.
-pub fn inline_call(
-    caller: &Function,
-    at: BlockId,
-    callee: &Function,
-    back: CalleeReturn,
-) -> Result<(Function, Vec<BlockId>), String> {
+/// An inlined call: the new function and where the old blocks went.
+#[derive(Clone, Debug)]
+pub struct Inlined {
+    pub function: Function,
+    /// New index of each callee block.
+    pub callee: Vec<BlockId>,
+    /// New index of each caller block; `None` for a block that only the callee's return
+    /// reached and that a callee without returns leaves unreachable.
+    pub caller: Vec<Option<BlockId>>,
+}
+
+/// The caller with the `call` terminator of `at` replaced by `callee`'s body. `callee`
+/// takes no parameters and returns as `back` says; its `call`s and `trap_exit`s stay as
+/// they are.
+pub fn inline_call(caller: &Function, at: BlockId, callee: &Function, back: CalleeReturn) -> Result<Inlined, String> {
     let Some(Term::Call { continuation, .. }) = caller.blocks.get(at.0 as usize).map(|b| &b.term) else {
         return Err(format!("bb{} does not end in a call", at.0));
     };
@@ -47,14 +53,16 @@ pub fn inline_call(
         CalleeReturn::Ret if !callee.returns.is_empty() => return Err(format!("callee @{} returns values", callee.name)),
         CalleeReturn::Jump(_) | CalleeReturn::Ret => {}
     }
+    // Value IDs as u64, so only an ID that is actually renumbered can run out.
     let shift = next_value(caller);
     let widths = value_widths(callee);
-    let mut next = shift.checked_add(next_value(callee)).ok_or("value IDs exhausted")?;
+    let mut next = shift + next_value(callee);
+    let id = |n: u64| u32::try_from(n).map(ValueId).map_err(|_| "value IDs exhausted".to_owned());
     let mut fresh = |width: Width, out: &mut Vec<Binding>| -> Result<Operand, String> {
-        let id = ValueId(next);
-        next = next.checked_add(1).ok_or("value IDs exhausted")?;
-        out.push(Binding { id, width });
-        Ok(Operand::Value(id))
+        let fresh = id(next)?;
+        next += 1;
+        out.push(Binding { id: fresh, width });
+        Ok(Operand::Value(fresh))
     };
     let base = u32::try_from(caller.blocks.len()).map_err(|_| "too many blocks")?;
     let renumber = |b: BlockId| -> Result<BlockId, String> {
@@ -63,12 +71,10 @@ pub fn inline_call(
     let value = |op: &Operand| -> Result<Operand, String> {
         Ok(match op {
             Operand::Imm(bits) => Operand::Imm(bits.clone()),
-            Operand::Value(id) => Operand::Value(ValueId(id.0.checked_add(shift).ok_or("value IDs exhausted")?)),
+            Operand::Value(value) => Operand::Value(id(u64::from(value.0) + shift)?),
         })
     };
-    let binding = |b: &Binding| -> Result<Binding, String> {
-        Ok(Binding { id: ValueId(b.id.0.checked_add(shift).ok_or("value IDs exhausted")?), width: b.width })
-    };
+    let binding = |b: &Binding| -> Result<Binding, String> { Ok(Binding { id: id(u64::from(b.id.0) + shift)?, width: b.width }) };
     let mut out = caller.clone();
     out.blocks[at.0 as usize].term = Term::Jump(Edge { block: BlockId(base), args: Vec::new() });
     let mut exits = Vec::new();
@@ -126,8 +132,48 @@ pub fn inline_call(
         out.blocks.push(Block { params, insts, term });
     }
     out.blocks.extend(exits);
+    // A callee that never returns leaves caller blocks only its return reached.
+    let index = prune(&mut out);
+    let callee_blocks = map.iter().map(|b| index[b.0 as usize].ok_or("an inlined callee block is unreachable"))
+        .collect::<Result<_, _>>()?;
     verify(&out).map_err(|e| format!("inlining @{} at bb{}: {e}", callee.name, at.0))?;
-    Ok((out, map))
+    Ok(Inlined { function: out, callee: callee_blocks, caller: index[..base as usize].to_vec() })
+}
+
+/// Removes the blocks no path from the entry reaches; returns each old block's new index.
+fn prune(f: &mut Function) -> Vec<Option<BlockId>> {
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack = Vec::new();
+    if !f.blocks.is_empty() {
+        seen[0] = true;
+        stack.push(0);
+    }
+    while let Some(block) = stack.pop() {
+        for edge in f.blocks[block].term.edges() {
+            let to = edge.block.0 as usize;
+            if to < seen.len() && !seen[to] {
+                seen[to] = true;
+                stack.push(to);
+            }
+        }
+    }
+    let mut kept = 0u32;
+    let index: Vec<Option<BlockId>> = seen.iter().map(|&live| live.then(|| {
+        kept += 1;
+        BlockId(kept - 1)
+    })).collect();
+    if index.iter().all(Option::is_some) {
+        return index;
+    }
+    let blocks = std::mem::take(&mut f.blocks);
+    f.blocks = blocks.into_iter().zip(&index).filter_map(|(mut block, at)| {
+        at.as_ref()?;
+        for edge in block.term.edges_mut() {
+            edge.block = index[edge.block.0 as usize].unwrap_or(edge.block);
+        }
+        Some(block)
+    }).collect();
+    index
 }
 
 /// Whether `f`'s control-flow graph has no cycle reachable from the entry block.
@@ -162,8 +208,8 @@ pub fn is_acyclic(f: &Function) -> bool {
 }
 
 /// One more than the largest value ID of `f`.
-fn next_value(f: &Function) -> u32 {
-    value_widths(f).keys().next_back().map_or(0, |id| id.0 + 1)
+fn next_value(f: &Function) -> u64 {
+    value_widths(f).keys().next_back().map_or(0, |id| u64::from(id.0) + 1)
 }
 
 fn value_widths(f: &Function) -> BTreeMap<ValueId, Width> {
@@ -173,10 +219,12 @@ fn value_widths(f: &Function) -> BTreeMap<ValueId, Width> {
 }
 
 /// The width of a renumbered callee operand.
-fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>, shift: u32) -> Result<Width, String> {
+fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>, shift: u64) -> Result<Width, String> {
     match op {
         Operand::Imm(bits) => Ok(bits.width()),
-        Operand::Value(id) => widths.get(&ValueId(id.0 - shift)).copied().ok_or_else(|| format!("undefined value %{}", id.0)),
+        Operand::Value(id) => u64::from(id.0).checked_sub(shift).and_then(|original| u32::try_from(original).ok())
+            .and_then(|original| widths.get(&ValueId(original)).copied())
+            .ok_or_else(|| format!("undefined value %{}", id.0)),
     }
 }
 

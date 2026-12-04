@@ -1,5 +1,5 @@
 //! RAM-level translation validation: memory passes checked against final RAM state.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arch_gba::AAPCS;
 use ir_analysis::mem2reg::promote;
@@ -499,7 +499,21 @@ fn joins_keep_per_path_stack_provenance() -> Result<(), String> {
             ret %r
     }")?;
     let zero = parse("fn @zero(%x: bv1) -> bv1 { entry: ret 0:bv1 }")?;
-    equivalent(&probe, &zero, &tight)
+    equivalent(&probe, &zero, &tight)?;
+    // Each path's address folds (to 0 or 8, neither mentioning SP); a merged one would not.
+    let folded = parse("fn @folded(%x: bv1) -> bv1 {
+        entry:
+            %sp: bv64 = read_reg[13, bv64]
+            %above: bv64 = add %sp, 8:bv64
+            br_if %x, load(%sp), load(%above)
+        load(%a: bv64):
+            %p: bv64 = sub %a, %sp
+            %byte: bv8 = read_mem[bv8, le, align=1] %p
+            %low: bv1 = eq %sp, 8:bv64
+            %r: bv1 = and %x, %low
+            ret %r
+    }")?;
+    equivalent(&folded, &zero, &tight)
 }
 
 /// Both paths enter four blocks, through prefixes of three and two blocks.
@@ -569,6 +583,10 @@ fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
     let reachable = parse(&symbolic.replace("eq %gap, 1:bv8", "eq %gap, 2:bv8"))?;
     let error = verify_ram_equivalence(&reachable, &zero, &FLAT, RamLimits::default()).expect_err("a reachable trap exit");
     assert!(error.contains("trap exits"), "{error}");
+    // An arm that folds away on each path does not spend the state budget when merged.
+    let long = parse(&symbolic.replace("trap_exit[7]", "jump d1\n d1:\n jump d2\n d2:\n ret 0:bv1"))?;
+    let limits = RamLimits { max_states: 5, max_blocks: 5, ..RamLimits::default() };
+    assert!(verify_ram_equivalence(&long, &zero, &FLAT, limits)?.is_none());
     Ok(())
 }
 
@@ -731,5 +749,63 @@ fn calls_without_a_callee_contract_are_rejected() -> Result<(), String> {
     };
     let error = verify_ram_equivalence(&call, &call, &looping, RamLimits::default()).expect_err("recursive callee");
     assert!(error.contains("incomplete"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn opaque_calls_keep_the_whole_allocated_frame() -> Result<(), String> {
+    // An 8-bit stack pointer whose entry value is 128: the frame [0, 128) is fully
+    // allocated at the call, and the spill at its bottom survives.
+    let stack = PrivateStack { sp: SP, frame: 128, alignment: 128 };
+    let contract = RamContract {
+        private_stack: Some(stack),
+        calls: Some(CallContract {
+            bodies: BTreeMap::new(),
+            opaque: Some(OpaqueCalls { arguments: BTreeSet::new(), preserved: [SP].into() }),
+        }),
+    };
+    let deep = |depth: u32, value: u32| parse(&format!("fn @deep() -> bv8 {{
+        entry:
+            %sp: bv8 = read_reg[13, bv8]
+            %low: bv8 = sub %sp, {depth}:bv8
+            write_reg[13, bv8] %low
+            write_mem[bv8, le, align=1] %low, {value}:bv8
+            call 1:bv32, 0x2000:bv32, back
+        back:
+            %v: bv8 = read_mem[bv8, le, align=1] %low
+            write_reg[13, bv8] %sp
+            ret %v
+    }}"));
+    let cex = mismatch(&deep(128, 1)?, &deep(128, 2)?, &contract)?;
+    assert_eq!(cex.left.exit, RamExit::Return(vec![Bits::from_u64(Width::B8, 1)]), "{cex:#?}");
+    // Below the frame, which bytes survive is not modeled.
+    let error = verify_ram_equivalence(&deep(130, 1)?, &deep(130, 1)?, &contract, RamLimits::default())
+        .expect_err("stack pointer below the frame");
+    assert!(error.contains("outside the private frame"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_computed_call_target_that_names_a_body_is_not_treated_as_opaque() -> Result<(), String> {
+    let contract = RamContract {
+        private_stack: None,
+        calls: Some(CallContract {
+            bodies: [(Address { context: ContextId(1), pc: 0x3000 }, parse("fn @nothing() -> () { entry:\n ret\n}")?)].into(),
+            opaque: Some(OpaqueCalls::default()),
+        }),
+    };
+    let computed = |r0: u32| parse(&format!("fn @computed() -> bv32 {{
+        entry:
+            %t: bv32 = add 0x2ff0:bv32, 16:bv32
+            write_reg[0, bv32] {r0}:bv32
+            call 1:bv32, %t, back
+        back:
+            %r: bv32 = read_reg[0, bv32]
+            ret %r
+    }}"));
+    // The body keeps r0, so these differ; an opaque call would clobber r0 on both sides.
+    let error = verify_ram_equivalence(&computed(1)?, &computed(2)?, &contract, RamLimits::default())
+        .expect_err("a computed target that runs a body");
+    assert!(error.contains("computed call target"), "{error}");
     Ok(())
 }

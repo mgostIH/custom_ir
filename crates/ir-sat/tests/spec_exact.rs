@@ -527,3 +527,61 @@ fn merged_paths_keep_their_own_block_counts() -> Result<(), String> {
     assert!(err.contains("incomplete"), "{err}");
     Ok(())
 }
+
+/// Two values per arm whose difference is the same on both paths but not one constant.
+fn arms_contract(bits: Width) -> Contract {
+    let args = vec![Source::Register(RegId(0)), Source::Register(RegId(1)), Source::Register(RegId(2))];
+    let full = if bits == Width::B64 { u64::MAX } else { (1 << bits.bits()) - 1 };
+    Contract {
+        registers: [(RegId(0), range(Width::B1, 0, 1)), (RegId(1), range(bits, 0, full)), (RegId(2), range(bits, 0, full))].into(),
+        binary_args: args.clone(),
+        spec_args: args,
+        outputs: vec![(Output::Return(0), Output::Return(0))],
+        ..Contract::default()
+    }
+}
+
+#[test]
+fn arms_that_fold_on_each_path_fold_when_merged() -> Result<(), String> {
+    // An arm no input reaches does not spend the state budget.
+    let binary = parse("fn @arms(%x: bv1, %v: bv8, %w: bv8) -> bv8 {
+        entry:
+            %v1: bv8 = add %v, 1:bv8
+            %w1: bv8 = add %w, 1:bv8
+            br_if %x, join(%v, %v1), join(%w, %w1)
+        join(%a: bv8, %b: bv8):
+            %gap: bv8 = sub %b, %a
+            %one: bv1 = eq %gap, 1:bv8
+            br_if %one, done, dead0
+        done:
+            ret 0:bv8
+        dead0:
+            jump dead1
+        dead1:
+            jump dead2
+        dead2:
+            ret 0:bv8
+    }")?;
+    let spec = parse("fn @spec(%x: bv1, %v: bv8, %w: bv8) -> bv8 { entry: ret 0:bv8 }")?;
+    prove(&binary, &spec, &arms_contract(Width::B8), ExactLimits { max_states: 5, max_blocks: 5, ..ExactLimits::default() })?;
+    // A table read at an address each path folds to a constant stays within the table
+    // (the eager DRAT encoding needs the address range).
+    let binary = parse("fn @rom(%x: bv1, %v: bv64, %u: bv64) -> bv8 {
+        entry:
+            %v2: bv64 = sub %v, 2:bv64
+            %v3: bv64 = sub %v, 3:bv64
+            br_if %x, join(%v2), join(%v3)
+        join(%a: bv64):
+            %at: bv64 = sub %a, %v
+            %byte: bv8 = read_mem[bv8, le, align=1] %at
+            ret %byte
+    }")?;
+    let spec = parse("fn @spec(%x: bv1, %v: bv64, %u: bv64) -> bv8 { entry: ret 0:bv8 }")?;
+    let mut contract = arms_contract(Width::B64);
+    contract.regions = vec![Region {
+        base: 0xffff_ffff_ffff_fffd,
+        bytes: vec![Byte { value: 0, free: 0 }, Byte { value: 0, free: 0 }, Byte { value: 1, free: 0 }],
+        kind: RegionKind::ReadOnly,
+    }];
+    prove(&binary, &spec, &contract, ExactLimits::default())
+}

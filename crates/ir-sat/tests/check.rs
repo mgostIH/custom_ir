@@ -205,5 +205,15 @@ fn unused_loads_constrain_private_stack_paths_by_their_faults() -> Result<(), St
     let [never] = frame_verdicts(&misaligned, true, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
         .try_into().map_err(|_| "one verdict")?;
     assert_eq!(never, Verdict::Proved);
+    // Address bits above a narrow operand are zero once it is zero-extended.
+    let narrow = parse("fn @narrow() -> () {
+  entry:
+    %a: bv1 = and 0:bv1, 1:bv1
+    %pool: bv32 = read_mem[bv32, le, align=4] %a
+    ret
+}")?;
+    let [reached] = frame_verdicts(&narrow, true, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert!(matches!(reached, Verdict::Witnessed(_)), "{reached:?}");
     Ok(())
 }
