@@ -16,7 +16,8 @@ use crate::word::{self, bits_of, is_set};
 
 // Term construction work: bounds scans and constant-folded, wide bitvector operations.
 const MAX_SYMBOLIC_WORK: usize = 32_000_000;
-/// Largest ROM-read address domain that the DRAT mode instantiates eagerly.
+/// Most addresses per ROM read (its domain, or those touching its table) that the DRAT
+/// mode instantiates eagerly.
 const DRAT_ROM_LIMIT: u64 = 1 << 16;
 type Registers = BTreeMap<RegId, Term>;
 /// One byte-array term per region (unused for write-only MMIO).

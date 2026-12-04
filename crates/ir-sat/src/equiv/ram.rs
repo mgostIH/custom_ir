@@ -333,22 +333,43 @@ impl State {
         }
         merge(s, path, &mut self.memory, other.memory);
         for (ours, theirs) in self.events.iter_mut().zip(other.events) {
-            merge(s, path, &mut ours.tag, theirs.tag);
-            merge(s, path, &mut ours.value, theirs.value);
-            merge(s, path, &mut ours.ram, theirs.ram);
+            ours.merge(s, path, theirs);
         }
         self.path = s.or2(self.path, other.path);
         Ok(())
     }
 }
 
-/// One ordered host event: its tag and value, and for an opaque call the RAM the callee
-/// observes (the initial RAM for every other event).
-#[derive(Clone, Copy)]
+/// One ordered host event: its tag, its values (an opaque call's address and arguments
+/// as separate words), and for an opaque call the RAM the callee observes (the initial
+/// RAM for every other event). A missing value counts as a zero bit.
+#[derive(Clone)]
 struct Observed {
     tag: Term,
-    value: Term,
+    values: Vec<Term>,
     ram: Term,
+}
+
+impl Observed {
+    /// Folds in `other`, from the disjoint `path` (see [`merge`]).
+    fn merge(&mut self, s: &mut Terms, path: Term, other: Observed) {
+        merge(s, path, &mut self.tag, other.tag);
+        let zero = s.bv_zero(1);
+        self.values.resize(self.values.len().max(other.values.len()), zero);
+        for (k, ours) in self.values.iter_mut().enumerate() {
+            merge(s, path, ours, other.values.get(k).copied().unwrap_or(zero));
+        }
+        merge(s, path, &mut self.ram, other.ram);
+    }
+
+    fn values_differ(&self, s: &mut Terms, other: &Observed) -> Term {
+        let zero = s.bv_zero(1);
+        let differ: Vec<Term> = (0..self.values.len().max(other.values.len())).map(|k| {
+            let (ours, theirs) = (self.values.get(k).copied().unwrap_or(zero), other.values.get(k).copied().unwrap_or(zero));
+            unequal(s, ours, theirs)
+        }).collect();
+        s.or(&differ)
+    }
 }
 
 /// Which terms mention the entry stack pointer, memoized (see `PrivateStack`).
@@ -585,14 +606,14 @@ impl Engine {
         let s = &mut self.s;
         let context = low(s, context, 32);
         let target = low(s, target, 64);
-        let mut value = s.concat(context, target);
+        let mut values = vec![context, target];
         for id in &opaque.arguments {
             if let Some(&argument) = state.registers.get(id) {
-                value = s.concat(value, argument);
+                values.push(argument);
             }
         }
         let tag = self.tag(ObservationKind::Call);
-        state.events.push(Observed { tag, value, ram: state.memory });
+        state.events.push(Observed { tag, values, ram: state.memory });
         let (registers, fresh) = self.after_call(ordinal);
         let s = &mut self.s;
         let mut ram = fresh;
@@ -776,19 +797,17 @@ impl Engine {
                         };
                         let tag = self.tag(kind);
                         let value = self.read_value(state.events.len(), *width);
-                        let none = self.s.bv_zero(1);
-                        state.events.push(Observed { tag, value: none, ram: self.memory });
+                        state.events.push(Observed { tag, values: Vec::new(), ram: self.memory });
                         state.values.insert(inst.results[0].id, value);
                     }
                     Op::DeviceWrite(id, width) => {
                         let value = state.operand(s, &inst.args[0]);
                         let tag = self.tag(ObservationKind::DeviceWrite(*id, *width));
-                        state.events.push(Observed { tag, value, ram: self.memory });
+                        state.events.push(Observed { tag, values: vec![value], ram: self.memory });
                     }
                     Op::Barrier(reason) => {
                         let tag = self.tag(ObservationKind::Barrier(*reason));
-                        let none = self.s.bv_zero(1);
-                        state.events.push(Observed { tag, value: none, ram: self.memory });
+                        state.events.push(Observed { tag, values: Vec::new(), ram: self.memory });
                     }
                     Op::Trap(_) => {
                         self.unreachable_or(state.path, "RAM equivalence does not model trap events")?;
@@ -1011,9 +1030,7 @@ fn finish(s: &mut Terms, summary: &mut Summary, state: State, kind: u64, returns
     for (i, event) in state.events.into_iter().enumerate() {
         if let Some((present, out)) = summary.events.get_mut(i) {
             *present = s.or2(*present, path);
-            merge(s, path, &mut out.tag, event.tag);
-            merge(s, path, &mut out.value, event.value);
-            merge(s, path, &mut out.ram, event.ram);
+            out.merge(s, path, event);
         } else {
             summary.events.push((path, event));
         }
@@ -1069,7 +1086,7 @@ fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Te
     for (i, ((lp, left), (rp, right))) in l.events.iter().zip(&r.events).enumerate() {
         let presence = s.xor(*lp, *rp);
         let tag = unequal(s, left.tag, right.tag);
-        let value = unequal(s, left.value, right.value);
+        let value = left.values_differ(s, right);
         // The RAM an opaque call observes (the initial RAM on both sides otherwise).
         let ram = visible_difference(s, left.ram, right.ram, window, &format!("call{i}_ram_witness"));
         let changed = s.or(&[tag, value, ram]);

@@ -849,3 +849,16 @@ fn a_computed_call_target_that_names_a_body_is_not_treated_as_opaque() -> Result
     assert!(error.contains("computed call target"), "{error}");
     Ok(())
 }
+
+#[test]
+fn opaque_call_arguments_are_compared_word_by_word() -> Result<(), String> {
+    // Packed behind the call's 96-bit address, this argument would not fit a bitvector.
+    let wide = parse("fn @wide() -> () {
+        entry:
+            %x: bv65535 = read_reg[0, bv65535]
+            call 1:bv32, 0x2000:bv32, back
+        back:
+            ret
+    }")?;
+    equivalent(&wide, &wide, &opaque_calls(None))
+}
