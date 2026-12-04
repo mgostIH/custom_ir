@@ -16,7 +16,8 @@ a word-level `QF_AUFBV` solver over `sat-cdcl` with first-class ROM tables, and
 `ir-sat` now runs every SMT-LIB2 suite, exact contract verification, a new RAM
 translation validator, path projections and the new `custom-ir check` on it.
 Z3 stays an independent cross-check in tier 2; `tools/verify_rules.py` and
-`tools/verify_equiv.py` are unchanged. Two scoped review rounds followed.
+`tools/verify_equiv.py` are unchanged. Two scoped review rounds followed, then
+an independent audit and a blind re-review.
 
 | Repository | Commit | Milestone |
 |---|---|---|
@@ -29,9 +30,10 @@ Z3 stays an independent cross-check in tier 2; `tools/verify_rules.py` and
 | `custom_ir` | `9e3e5eb734` | M5 path projections on `sat-smt` with ROM tables; `ir_sat::check`; `custom-ir check` |
 | `sat_solver` | `c89fbf6811` | M6 corpus comparison with Z3, README |
 | `sat_solver` / `custom_ir` | `86776561b9` / `3b68435b93` | Review fixes (the latter also carries the README and PLAN updates) |
+| `sat_solver` / `custom_ir` | `a0feeea4ba` `0464e2a27a` `55ad974a22` `ba91b50090` / `2e5cc2e4eb` `b61b25218b` `65ed7a229b` `f196e63bca` | Audit and re-review fixes (see the follow-up below) |
 
-Offline gate at the end: `cargo test --locked --workspace` 915 passed, 24
-ignored (152 suites); `sat_solver` `cargo test --workspace` 260 passed.
+Offline gate at the end: `cargo test --locked --workspace` 917 passed, 24
+ignored (152 suites); `sat_solver` `cargo test --workspace` 267 passed.
 
 **Interface changes.** `spec::Verdict::ProvedEquivalent` carries a
 `Certificate` (`Drat(Proof)`, `SmtUnsat` or `Exhaustive { domain_size }`)
@@ -124,8 +126,40 @@ the indirect-target resolver publishes targets only from exact projections.
 
 Not achieved or deferred: GPU word evaluation and `QF_FP`; wide division is the
 slow tail; reachability under `--private-stack` past stores and loads the slice
-omits is reported unknown; equality of arrays with ROM backgrounds can answer
-`unknown`; RAM translation validation rejects calls, traps and floating point.
+omits is reported unknown; an equality of ROM-backed arrays answers `unknown`
+when its tables cover more than 65,536 indices, or leave no index free in a sort
+wider than 16 bits; RAM translation validation rejects calls, traps and floating
+point, and is inconclusive when every difference needs an access after a branch
+on SP to touch the private frame.
+
+### Follow-up: audit and blind re-review
+
+An independent audit reported the first three rows; blind `reviewer` runs on
+each fixed tree found the rest, including defects in the first fixes. Each
+row's regression test fails on the commit before its fix.
+
+| Area | Finding | Resolution |
+|---|---|---|
+| `sat-smt` domains | A domain with no members (known bits contradicting the interval, as in `x & 3 = 3` with `x ∈ [0xfc, 0xfe]`) reached interval arithmetic: `y / ~x` aborted on a division by zero; `urem`, `sub` and `values` could overflow the same way | `normalize` clamps the interval to the extreme members or returns one canonical empty domain, which every transfer propagates |
+| `sat-smt` concat rewrite | Merging adjacent table reads through addresses of different widths aborted | Merged only at equal widths |
+| RAM-TV frame contract | Accesses that fault (misaligned or wrapping) end the run without touching memory, yet were kept out of the frame, which hid runs the contract allows | Only completed accesses are constrained |
+| `sat-smt` array equalities | Wide arrays with ROM backgrounds were compared only at index terms, missing table contents elsewhere (models then failed validation: `unknown`) | Every index a table covers is instantiated, up to 65,536 per equality |
+| `sat-smt` generic index | The index that stands for all unmentioned ones is shared per width, but it avoided each equality's tables separately: two true equalities covering `[0, 256)` and `[256, 512)` of a 9-bit sort answered `unsat`. Then constant index terms inside the tables were counted twice, so two tables splitting `[0, 65536)` of a 17-bit sort answered `unknown` | Avoidance is checked against every table so far, counting each index once; without room, sorts up to 16 bits instantiate every index, wider ones answer `unknown` |
+| `sat-smt` full instantiation | An equality covering a whole 16-bit sort instantiated 65,536 constant reads, which the eager encoding paired up (2³¹ congruence lemmas) and the lazy engine met one per refinement through the extensionality witness | Constant pairs need no lemma; the full instantiation keeps the symbolic index terms (about 1 s for `A = ROM` over 16 bits) |
+| `sat-smt` ROM reads in equalities | With a table of one-address runs (alternating 1, 2), a read at a symbolic index took one refinement per address, so a 15-bit contradiction ran into the 10,000-refinement limit | Table reads at the symbolic indices of an equality are grouped by value on their first refinement, over up to 65,536 addresses (0.4 s) |
+| `sat-smt` `RomTable::contains` | A read crossing 2⁶⁴ counted as inside | Outside |
+| `sat-smt` `Domain` | `count` was an upper bound, so `values` gave up on enumerable domains; `max_member` accepted a required bit above the width; the first exact count overflowed above 64 bits | Exact counts over the low 64 bits; such bits leave no member |
+| RAM-TV SP choices | An address picked by a branch on SP and passed as a block argument counted as SP-independent. Two attempts to track such choices beside the terms both fell short: an `ite(guard, v, ¬v)` encoding cancelled under hash-consing (`p xor mask` folded to 0), and labels on values, registers and RAM bytes missed a register written on one arm only, a store that missed a byte and the order of host reads, while over-labelling loads gave false counterexamples | Dependence is read off the address term until a path branches on SP. Later accesses are kept out of the frame only while searching for a difference: such a difference is reported, equivalence is proved without that assumption, and a difference that needs such an access inside the frame is inconclusive |
+| RAM-TV SP width | An SP register wider than 64 bits was truncated | Rejected |
+
+The domain re-review agreed with Z3 on 1,728 random scripts (Z3 validated the
+629 models), and a unit test now checks every membership query against every
+1- to 4-bit domain, masks and bounds one bit wider included; the array review
+agreed with brute force on 404 queries over 9- to 12-bit indices.
+The provider's content filter stopped a reviewer told to hunt for crashes on its
+first request, and the neutral domain brief after it reproduced the division
+abort on the unfixed tree; the same brief completed on the fixed tree, as did
+the table-read, RAM-TV and all later reviews.
 
 ## Round 3 (from `38c5a602fc`)
 
@@ -415,25 +449,27 @@ rather than widening `gba-image`'s dependencies.
 
 Commands ran with `CARGO_NET_OFFLINE=true` where offline, the pinned Rust
 1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and `POKEEMERALD_DIR=../Github/pokeemerald`
-for ROM runs, with `sat_solver` at `86776561b9`. Wall times are one serial run
+for ROM runs, with `sat_solver` at `ba91b50090`. Wall times are one serial run
 each. The `z3` CLI on this host is the one shipped in the `z3-solver==4.15.3.0`
-wheel that `verify_rules.py` pins, put on `PATH` for the Z3 tests.
+wheel that `verify_rules.py` pins, put on `PATH` for the Z3 tests. The Lean,
+Z3 CLI, `emerald-save` and Python tool rows are from `b8fa163a53`; the follow-up
+changed none of the code they run.
 
 | Check | Result | Time |
 |---|---|---:|
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | — |
-| `cargo test --locked --workspace` | 915 passed, 0 failed, 24 ignored | 73.3 s |
+| `cargo test --locked --workspace` | 917 passed, 0 failed, 24 ignored | 77 s |
 | `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 24.3 s |
 | Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.5 s |
 | `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 142.0 s |
 | `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.8 s |
 | `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
 | `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.3 s |
-| `sat_solver`: `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; 260 passed | — |
-| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3,000 random scripts agree with Z3 | 14.1 s |
-| `cargo build --locked --release -p ir-cli` | exit 0 | 17.3 s |
-| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 2.3 s |
-| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `b52c4f0a1e`'s; 60.1 s wall, 601,048 KiB peak RSS | 60.1 s |
+| `sat_solver`: `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; 267 passed | — |
+| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3,000 random scripts agree with Z3 | 14.8 s |
+| `cargo build --locked --release -p ir-cli` | exit 0 | 22.2 s |
+| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 0.2 s |
+| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `b8fa163a53`'s (with `sat_solver` `86776561b9`); 60.0 s wall, 601,256 KiB peak RSS | 60.0 s |
 | `cargo metadata` | no crate depends on `emerald-save` | — |
 
 ### `custom-ir` smoke checks
@@ -507,8 +543,11 @@ printed the `inspect` usage.
   reachability that needs them is unknown.
 - **RAM translation validation** compares final RAM, returns and ordered host
   events of two functions over one flat 64-bit byte RAM; it rejects calls,
-  traps and floating point, and a private-frame contract assumes an aligned
-  entry SP at least the frame size above zero.
+  traps and floating point. A private-frame contract assumes an aligned entry SP
+  of at most 64 bits, at least the frame size above zero, and keeps out of the
+  frame completed accesses whose address term does not mention the entry SP;
+  after a branch on SP that assumption only serves the search for a difference,
+  so a difference that needs such an access inside the frame is inconclusive.
 - **L2 is evidence, not a C declaration**: a finite Retypd-style solver over
   observed labels. Shapes, clusters and witnesses do not prove alias identity,
   object bounds or source types. Delegated witnesses are capped per function and
