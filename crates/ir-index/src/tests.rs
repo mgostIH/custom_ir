@@ -109,8 +109,9 @@ fn cold_snapshot_merges_site_fields_and_keeps_real_witnesses() -> Result<(), Str
     let top = query(&cold, "--top-globals", Some("2"))?;
     assert!(top.contains("R3 W2 (2 functions) global 0x8040"), "{top}");
     assert!(top.contains("R3 W2 (2 functions) pointer-cell 0x3020"), "{top}");
-    assert!(top.contains("    pointee R2 W2; via_call R0 W0; cell storage R1 W0 (1 functions)"), "{top}");
-    assert_eq!(top.matches("gPointer [ELF]").count(), 1, "{top}");
+    assert!(top.contains("    pointee R2 W2; via_call R0 W0\n"), "{top}");
+    assert!(top.contains("    cell storage R1 W0 (1 functions) global 0x3020 gPointer [ELF] gPointerAlias [ELF]"), "{top}");
+    assert_eq!(top.lines().filter(|line| line.starts_with("  R") && line.contains("0x3020")).count(), 1, "{top}");
     Ok(())
 }
 
@@ -228,7 +229,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":2", "\"version\":1", "version"),
+        ("\"version\":3", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
@@ -322,6 +323,9 @@ fn groups_keep_exact_counts_and_sample_each_field() -> Result<(), String> {
         let missing = witnesses(&index, option, span, all)?;
         assert!(!missing.contains("witness="), "{missing}");
     }
+    // `--function` shows both the field coordinate and the displacement the address adds.
+    let owner = query(&index, "--function", Some("Owner"))?;
+    assert!(owner.contains("W pointer-cell 0x500 +0x2 (address displacement +0x12) bv16 stride 8 @0x128/ctx0"), "{owner}");
     Ok(())
 }
 
@@ -412,12 +416,16 @@ fn cold_delegated_witnesses_keep_separate_counts_and_provenance() -> Result<(), 
 fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String> {
     let mut legacy = delegation_fixture();
     legacy.functions[0].delegated_accesses.clear();
-    let bytes = wire(&legacy);
-    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
-    assert!(text.contains("\"version\":2") && !text.contains("delegated_accesses"), "{text}");
+    let current = wire(&legacy);
+    let text = std::str::from_utf8(&current).expect("UTF-8 index records");
+    assert!(text.contains("\"version\":3") && !text.contains("delegated_accesses"), "{text}");
+    let bytes = text.replacen("\"version\":3", "\"version\":2", 1);
     let cold = Index::read(Cursor::new(&bytes))?;
     assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
-    assert_eq!(wire(&cold), bytes);
+    assert_eq!(wire(&cold), current);
+    // A V2 snapshot cannot carry the typed marker that V3 introduced.
+    let marked = bytes.replacen("\"blocks\":", "\"delegation_truncated\":true,\"blocks\":", 1);
+    assert!(Index::read(Cursor::new(&marked)).expect_err("typed marker in V2").contains("version 2"));
     let output = query(&cold, "--who-touches", Some("Pointer"))?;
     assert!(output.contains("field +0x2 bv16 R1 W0") && !output.contains("via_call"), "{output}");
     Ok(())
@@ -610,6 +618,17 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
     assert!(row.delegated_accesses.is_empty() && row.delegation_truncated);
     assert_eq!(row.diagnostics, [VIA_CALL_TRUNCATED]);
+    // Padded so that only the bare primary row fits: the trailer carries the marker.
+    let bare = record_bytes(&FunctionSummary { delegated_accesses: Vec::new(), ..base.clone() }).expect("serializable");
+    let summary = FunctionSummary { name: "n".repeat(MAX_RECORD_BYTES - 1 - bare), ..base.clone() };
+    let callee = FunctionSummary { entry: Pc(0, 0x1000), blocks: 1, ops: 3, ..FunctionSummary::default() };
+    let index = Index { functions: vec![callee, summary.clone()], ..make_index() };
+    let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
+    let end = text.lines().last().expect("trailer");
+    assert!(end.contains("\"delegation_truncated\":[[0,8192]]"), "{end}");
+    let row = published(summary)?;
+    assert!(row.delegated_accesses.is_empty() && row.diagnostics.is_empty());
+    assert!(row.delegation_truncated && row.via_call_truncated());
     // A row that fits is published unchanged.
     assert_eq!(published(base.clone())?, base);
     assert!(!base.via_call_truncated());
@@ -638,17 +657,24 @@ fn delegation_truncation_is_typed_and_counted_with_a_legacy_fallback() -> Result
 #[test]
 fn top_globals_lists_a_pointer_cell_once_with_storage_and_pointee() -> Result<(), String> {
     let mut index = delegation_fixture();
-    // Two loads of the cell's own storage, besides the pointee field reads.
-    index.functions[1].accesses = vec![access(0x500, 0, 32, false, Some(Pc(0, 0x204))), access(0x500, 0, 32, false, None)];
+    // Two loads of the cell's own storage, besides the pointee field reads, and
+    // one strided element at 0x508 of a table that starts at the cell's address.
+    index.functions[1].accesses = vec![
+        access(0x500, 0, 32, false, Some(Pc(0, 0x204))), access(0x500, 0, 32, false, None),
+        Access { stride: 8, bounds: Some((1, 1)), ..access(0x500, 0, 32, false, Some(Pc(0, 0x208))) },
+    ];
     index.objects.push(object(0x700, 2, "Counter"));
     index.functions[2].accesses = vec![access(0x700, 0, 16, true, Some(Pc(1, 0x308)))];
-    let top = query(&index, "--top-globals", Some("2"))?;
+    let top = query(&index, "--top-globals", Some("3"))?;
     let rows: Vec<_> = top.lines().filter(|line| line.starts_with("  R")).collect();
-    assert_eq!(rows.len(), 2, "{top}");
+    assert_eq!(rows.len(), 3, "{top}");
     assert!(rows[0].starts_with("  R3 W0 (2 functions); via_call R3 W1 (1 callers) pointer-cell 0x500"), "{top}");
-    assert!(top.contains("    pointee R1 W0; via_call R3 W1; cell storage R2 W0 (1 functions)"), "{top}");
-    assert!(rows[1].contains("global 0x700 Counter [ELF]"), "{top}");
-    assert_eq!(top.matches("Pointer [ELF]").count(), 1, "one row per object: {top}");
+    assert!(top.contains("    pointee R1 W0; via_call R3 W1\n"), "{top}");
+    // The storage row keeps its own ELF label; the strided element is not cell storage.
+    assert!(top.contains("    cell storage R2 W0 (1 functions) global 0x500 Pointer [ELF]"), "{top}");
+    assert!(rows.iter().any(|row| row.starts_with("  R1 W0 (1 functions) global 0x500")), "{top}");
+    assert!(rows.iter().any(|row| row.contains("global 0x700 Counter [ELF]")), "{top}");
+    assert_eq!(rows.iter().filter(|row| row.contains("pointer-cell 0x500")).count(), 1, "one row per object: {top}");
     Ok(())
 }
 

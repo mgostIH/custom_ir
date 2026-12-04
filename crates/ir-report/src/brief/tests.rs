@@ -157,6 +157,13 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let strided = ir.lines().find(|line| line.contains("; strided ")).ok_or("missing indexed IR annotation")?;
     assert!(strided.contains(&bundle), "{strided}");
     assert_eq!(full.matches("immutable [0x2000] =>").count(), 1);
+    // Without blocks, the SAT sample still appears, keyed by its block.
+    let summary = Input { supplements: Supplements { summary_only: true, ..input.supplements }, ..input };
+    let mut text = Vec::new();
+    write(&mut text, &summary)?;
+    let text = String::from_utf8(text)?;
+    assert!(text.contains("L1 blocks omitted (--summary-only)") && !text.contains(" = add "), "{text}");
+    assert!(text.lines().any(|line| line.starts_with("  bb1:") && line.contains("SAT %")), "{text}");
     Ok(())
 }
 

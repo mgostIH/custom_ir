@@ -35,18 +35,18 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     if let Some(project) = input.supplements.project {
         crate::render::write_brief(out, project, &globals, input.analysis)?;
     }
-    let restricted = slice_only(out, input, &focus)?;
+    let mode = slice_only(out, input, &focus)?;
     for (&function, body) in input.functions {
         let marks = SliceMarks::for_function(&focus, function);
-        if restricted && marks.is_none() { continue; }
+        if mode == SliceOnly::Excerpts && marks.is_none() { continue; }
         writeln!(out)?;
         ir::header(out, input, function, body)?;
         function_summary(out, input, &layout, function, &effects[&function])?;
-        if input.supplements.summary_only {
-            writeln!(out, "  L1 blocks omitted (--summary-only)\n}}")?;
+        if let Some(reason) = omitted_blocks(input, mode) {
+            ir::summary(out, input, function, body, &layout, reason)?;
             continue;
         }
-        ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)?;
+        ir::body(out, input, function, body, &layout, marks.as_ref(), mode == SliceOnly::Excerpts)?;
     }
     write_focus_results(out, input, &focus)
 }
@@ -56,13 +56,28 @@ pub fn write_ir(out: &mut impl Write, input: &Input<'_>, function: Address) -> i
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let body = ir_function(input, function)?;
     let focus = compute_focus(input, Some(function));
-    let restricted = slice_only(out, input, &focus)?;
+    let mode = slice_only(out, input, &focus)?;
     let marks = SliceMarks::for_function(&focus, function);
-    if restricted && marks.is_none() {
+    if mode == SliceOnly::Excerpts && marks.is_none() {
         return Ok(());
     }
     ir::header(out, input, function, body)?;
-    ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)
+    if let Some(reason) = omitted_blocks(input, mode) {
+        return ir::summary(out, input, function, body, &layout, reason);
+    }
+    ir::body(out, input, function, body, &layout, marks.as_ref(), mode == SliceOnly::Excerpts)
+}
+
+/// Why block listings are left out, if they are: `--summary-only`, or a
+/// slice-only request with no slice to excerpt. Function evidence stays.
+fn omitted_blocks(input: &Input<'_>, mode: SliceOnly) -> Option<&'static str> {
+    if input.supplements.summary_only {
+        Some("--summary-only")
+    } else if mode == SliceOnly::Unavailable {
+        Some("no available slice")
+    } else {
+        None
+    }
 }
 
 /// Write annotated L1 for all analyzed functions using a shared module layout.
@@ -467,16 +482,26 @@ impl<'a> SliceMarks<'a> {
     }
 }
 
-/// Whether L1 listings are restricted to slice marks. A slice-only request
-/// with no available slice lists no body rather than the unfiltered L1.
-fn slice_only(out: &mut impl Write, input: &Input<'_>, focus: &[FocusResult<'_>]) -> io::Result<bool> {
-    if !input.supplements.slice_only { return Ok(false); }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceOnly {
+    /// Full listings.
+    Off,
+    /// Listings restricted to slice marks; unmarked functions are skipped.
+    Excerpts,
+    /// A slice-only request with no available slice: function evidence
+    /// without blocks, never the unfiltered L1.
+    Unavailable,
+}
+
+fn slice_only(out: &mut impl Write, input: &Input<'_>, focus: &[FocusResult<'_>]) -> io::Result<SliceOnly> {
+    if !input.supplements.slice_only { return Ok(SliceOnly::Off); }
     if focus.iter().any(|(_, result)| result.is_ok()) {
         writeln!(out, "\nSlice-only L1 excerpts (may-dependence, not executable IR; operands or targets may refer to omitted lines):")?;
+        Ok(SliceOnly::Excerpts)
     } else {
-        writeln!(out, "\nSlice-only selection has no available slice; L1 bodies omitted.")?;
+        writeln!(out, "\nSlice-only selection has no available slice; L1 blocks omitted.")?;
+        Ok(SliceOnly::Unavailable)
     }
-    Ok(true)
 }
 
 fn write_focus_results(out: &mut impl Write, input: &Input<'_>, results: &[FocusResult<'_>]) -> io::Result<()> {

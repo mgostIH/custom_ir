@@ -158,9 +158,9 @@ fn brief_slice_only_preserves_reported_sites_and_handles_no_matches() -> Result<
     assert!(only.contains("not executable IR") && only.contains("in-slice bb0.term"), "{only}");
     let unmatched = render("reg:65535")?;
     assert!(unmatched.contains("Focus reg:65535: no matching site"), "{unmatched}");
-    // The summary sections remain; the unfiltered L1 body is suppressed.
-    assert!(unmatched.contains("L1 bodies omitted") && !unmatched.contains("  bb0:"), "{unmatched}");
-    assert!(unmatched.contains("Discovery"), "{unmatched}");
+    // The summary sections and function evidence remain; no block is listed.
+    assert!(unmatched.contains("L1 blocks omitted (no available slice)") && !unmatched.contains("  bb0:"), "{unmatched}");
+    assert!(unmatched.contains("Discovery") && unmatched.contains("L1 @"), "{unmatched}");
     Ok(())
 }
 

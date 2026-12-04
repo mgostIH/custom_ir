@@ -693,8 +693,9 @@ mod tests {
 
         let (unmatched, _) = cli(&["--fixture", "--format", "brief", "--slice-only", "--slice", "reg:65535"])?;
         assert!(unmatched.contains("Focus reg:65535: no matching site"), "{unmatched}");
-        assert!(unmatched.contains("L1 bodies omitted") && !helper_load(&unmatched), "{unmatched}");
-        assert!(!unmatched.contains("  bb0:"), "an empty slice-only selection lists no L1 body: {unmatched}");
+        assert!(unmatched.contains("L1 blocks omitted (no available slice)") && !helper_load(&unmatched), "{unmatched}");
+        assert!(!unmatched.contains("  bb0:"), "an empty slice-only selection lists no L1 block: {unmatched}");
+        assert!(unmatched.contains("L1 @"), "function headers and summaries remain: {unmatched}");
         Ok(())
     }
 

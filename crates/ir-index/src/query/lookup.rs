@@ -54,7 +54,13 @@ fn write_access(out: &mut impl Write, access: &Access) -> io::Result<()> {
     if let Some(width) = access.cell_width {
         write!(out, ":bv{width}")?;
     }
-    write!(out, " {} bv{}", Offset(i128::from(access.field_offset.unwrap_or(access.offset))), access.width)?;
+    let field = access.field_offset.unwrap_or(access.offset);
+    write!(out, " {}", Offset(i128::from(field)))?;
+    if field != access.offset {
+        // The field coordinate and the displacement the address actually adds differ.
+        write!(out, " (address displacement {})", Offset(i128::from(access.offset)))?;
+    }
+    write!(out, " bv{}", access.width)?;
     if access.stride != 0 {
         write!(out, " stride {}", access.stride)?;
         if let Some((lo, hi)) = access.bounds {
@@ -125,7 +131,9 @@ impl Index {
         let functions = names.indexed_functions();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let Some(f) = functions.get(&entry).copied() else {
-            return writeln!(out, "Function {}: referenced as a call target, no indexed body", FnName(names, None, entry));
+            let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry));
+            let what = if called { "referenced as a call target" } else { "named in the annotations" };
+            return writeln!(out, "Function {}: {what}, no indexed body", FnName(names, None, entry));
         };
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), entry), tags(f))?;
         writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.machine_returns)?;

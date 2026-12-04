@@ -253,7 +253,10 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 // V1 omitted both unknown and proved-empty continuation reads. Do not silently upgrade.
-const VERSION: u32 = 2;
+// V3 adds the typed `delegation_truncated` marker, on the row or in the trailer;
+// a V2 snapshot has neither and still reads (its notes are the only marker).
+const VERSION: u32 = 3;
+const OLDEST_READABLE: u32 = 2;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -264,7 +267,13 @@ enum Record<H, A, O, F> {
     Header { version: u32, header: H, annotations: A },
     Object { data: O },
     Function { data: F },
-    End { objects: usize, functions: usize },
+    End {
+        objects: usize,
+        functions: usize,
+        /// Rows whose `delegation_truncated` marker alone would not fit the record limit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delegation_truncated: Vec<Pc>,
+    },
 }
 
 type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary>;
@@ -295,11 +304,13 @@ fn fits_record(summary: &FunctionSummary) -> bool {
 /// Optional `via_call` evidence never stops a row from publishing. Delegated
 /// witnesses go first, by per-field retention depth with a note saying how many;
 /// then every `via_call` note shrinks to the bare marker, which is itself dropped
-/// only if even it does not fit. Primary content is never changed: a row that is
-/// still too large fails [`Index::write`] as before.
-fn fit_record(summary: &FunctionSummary) -> Cow<'_, FunctionSummary> {
+/// only if even it does not fit. The typed marker goes last: where it alone does
+/// not fit, the second result is true and [`Index::write`] lists the row in the
+/// trailer instead. Primary content is never changed: a row that is still too
+/// large fails [`Index::write`] as before.
+fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
     if fits_record(summary) {
-        return Cow::Borrowed(summary);
+        return (Cow::Borrowed(summary), false);
     }
     let mut fitted = summary.clone();
     let all = std::mem::take(&mut fitted.delegated_accesses);
@@ -334,8 +345,10 @@ fn fit_record(summary: &FunctionSummary) -> Cow<'_, FunctionSummary> {
             fitted.diagnostics.pop();
         }
     }
+    let trailer = !fits_record(&fitted);
+    fitted.delegation_truncated = !trailer;
     fitted.diagnostics.sort();
-    Cow::Owned(fitted)
+    (Cow::Owned(fitted), trailer)
 }
 
 fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut usize, line: usize) -> Result<Option<OwnedRecord>, String> {
@@ -363,13 +376,19 @@ fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut u
 }
 
 impl Index {
-    /// This index as [`Index::write`] publishes it: every function row fitted
-    /// to the record limit by dropping optional `via_call` evidence.
+    /// This index as [`Index::write`] publishes it and [`Index::read`] returns
+    /// it: every function row fitted to the record limit by dropping optional
+    /// `via_call` evidence, still marked as truncated.
     pub fn fitted(&self) -> Cow<'_, Self> {
         if self.functions.iter().all(fits_record) {
             return Cow::Borrowed(self);
         }
-        let functions = self.functions.iter().map(|f| fit_record(f).into_owned()).collect();
+        let functions = self.functions.iter().map(|f| {
+            let (row, trailer) = fit_record(f);
+            let mut row = row.into_owned();
+            row.delegation_truncated |= trailer;
+            row
+        }).collect();
         Cow::Owned(Self {
             header: self.header.clone(),
             functions,
@@ -393,11 +412,17 @@ impl Index {
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
+        let mut trailer = Vec::new();
         for data in functions {
-            let data = fit_record(data);
+            let (data, moved) = fit_record(data);
+            if moved {
+                trailer.push(data.entry);
+            }
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
         }
-        record(&mut out, &mut buffer, &mut remaining, Record::End { objects: self.objects.len(), functions: self.functions.len() })?;
+        record(&mut out, &mut buffer, &mut remaining, Record::End {
+            objects: self.objects.len(), functions: self.functions.len(), delegation_truncated: trailer,
+        })?;
         out.flush().map_err(|e| e.to_string())
     }
 
@@ -417,17 +442,29 @@ impl Index {
         let Some(Record::Header { version, header, annotations }) = next_record(&mut input, &mut buffer, &mut remaining, 1)? else {
             return Err("missing index header".into());
         };
-        if version != VERSION {
-            return Err(format!("unsupported index version {version} (expected {VERSION})"));
+        if !(OLDEST_READABLE..=VERSION).contains(&version) {
+            return Err(format!("unsupported index version {version} (expected {OLDEST_READABLE} to {VERSION})"));
         }
         let mut index = Self { header, annotations, ..Self::default() };
         for line in 2.. {
             match next_record(&mut input, &mut buffer, &mut remaining, line)? {
                 Some(Record::Object { data }) => index.objects.push(data),
                 Some(Record::Function { data }) => index.functions.push(data),
-                Some(Record::End { objects, functions }) => {
+                Some(Record::End { objects, functions, delegation_truncated }) => {
                     if objects != index.objects.len() || functions != index.functions.len() {
                         return Err("index trailer counts do not match records".into());
+                    }
+                    if version < VERSION
+                        && (!delegation_truncated.is_empty() || index.functions.iter().any(|f| f.delegation_truncated))
+                    {
+                        return Err(format!("index version {version} cannot carry a typed delegation marker"));
+                    }
+                    for entry in delegation_truncated {
+                        let row = index.functions.iter_mut().find(|f| f.entry == entry)
+                            .ok_or_else(|| format!("index trailer marks unindexed function {entry}"))?;
+                        if std::mem::replace(&mut row.delegation_truncated, true) {
+                            return Err(format!("index marks function {entry} truncated twice"));
+                        }
                     }
                     if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
                         return Err("unexpected bytes after index trailer".into());

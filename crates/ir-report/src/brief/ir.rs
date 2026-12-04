@@ -194,6 +194,26 @@ pub(super) fn body(
     writeln!(out, "}}")
 }
 
+/// The function-level parts of [`body`] without any block listing: entry
+/// parameter notes and supplied SAT samples (by block), then the omission line.
+pub(super) fn summary(
+    out: &mut impl Write, input: &Input<'_>, function: Address, body: &Function, layout: &Layout<'_>, reason: &str,
+) -> io::Result<()> {
+    for param in &body.params {
+        let mut notes = Notes::new(out);
+        binding(&mut notes, input, layout, function, param, false, None)?;
+        if notes.started { writeln!(out)?; }
+    }
+    let mut samples: Vec<_> = input.supplements.sat.iter().filter(|sample| sample.function == function).collect();
+    samples.sort_by_key(|sample| sample.block);
+    for sample in samples {
+        write!(out, "  bb{}:", sample.block.0)?;
+        sat_note(Notes::new(out).next()?, sample)?;
+        writeln!(out)?;
+    }
+    writeln!(out, "  L1 blocks omitted ({reason})\n}}")
+}
+
 fn value_id(operand: &Operand) -> Option<ValueId> {
     match operand { Operand::Value(id) => Some(*id), Operand::Imm(_) => None }
 }

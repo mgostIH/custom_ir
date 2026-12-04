@@ -929,6 +929,26 @@ fn render_layout_notes(names: &Names<'_>, layout: &Layout<'_>, out: &mut impl Wr
     Ok(())
 }
 
+/// Which observations of a layout belong to one ranked object.
+#[derive(Clone, Copy)]
+enum Part {
+    All,
+    /// Direct byte observations: a pointer cell's storage.
+    Direct,
+    /// Everything else, e.g. a strided table that merely starts at a cell's address.
+    Table,
+}
+
+impl Part {
+    fn keeps(self, site: &globals::Observation<'_>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Direct => site.bytes().is_some(),
+            Self::Table => site.bytes().is_none(),
+        }
+    }
+}
+
 /// Local and `via_call` observation totals of one object's layouts.
 #[derive(Default)]
 struct Tally<'l, 'a> {
@@ -936,12 +956,12 @@ struct Tally<'l, 'a> {
     functions: BTreeSet<Pc>,
     delegated: Counts,
     callers: BTreeSet<Pc>,
-    layouts: Vec<&'l Layout<'a>>,
+    layouts: Vec<(&'l Layout<'a>, Part)>,
 }
 
 impl<'l, 'a> Tally<'l, 'a> {
-    fn add(&mut self, layout: &'l Layout<'a>) {
-        for site in layout.observations() {
+    fn add(&mut self, layout: &'l Layout<'a>, part: Part) {
+        for site in layout.observations().filter(|site| part.keeps(site)) {
             if site.via_call.is_some() {
                 self.callers.insert(site.function.entry);
                 self.delegated.add(site.access.write);
@@ -950,17 +970,19 @@ impl<'l, 'a> Tally<'l, 'a> {
                 self.local.add(site.access.write);
             }
         }
-        self.layouts.push(layout);
+        self.layouts.push((layout, part));
     }
 }
 
 /// The pointer cell whose storage holds every direct byte (and the ELF extent,
 /// if any) of this global layout: the same object as that cell's pointee row.
+/// A layout without direct bytes is no evidence of touching the storage.
 fn storage_of(layout: &Layout<'_>, cells: &BTreeMap<u64, globals::Cell>) -> Option<u64> {
     let cell = cells.get(&layout.base)?;
     let storage = cell.storage();
     let within = |bytes: &Range<u128>| storage.start <= bytes.start && bytes.end <= storage.end;
-    (layout.direct_bytes.iter().all(within) && layout.extent.is_none_or(|extent| within(&extent.bytes())))
+    (!layout.direct_bytes.is_empty() && layout.direct_bytes.iter().all(within)
+        && layout.extent.is_none_or(|extent| within(&extent.bytes())))
         .then_some(cell.0)
 }
 
@@ -970,14 +992,20 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
         return Ok(());
     }
     let cells: BTreeMap<u64, globals::Cell> = layouts.iter().filter_map(|l| l.cell.map(|c| (c.0, c))).collect();
-    // One object per pointer-cell address; any other layout stands alone.
+    // One object per pointer-cell address; any other layout stands alone, except
+    // that a cell's direct storage observations join the cell's object.
     let mut objects = BTreeMap::<(u64, usize), Tally<'_, '_>>::new();
     for (n, layout) in layouts.iter().enumerate() {
-        let key = match layout.cell {
-            Some(cell) => (cell.0, usize::MAX),
-            None => storage_of(layout, &cells).map_or((layout.base, n), |cell| (cell, usize::MAX)),
-        };
-        objects.entry(key).or_default().add(layout);
+        if let Some(cell) = layout.cell {
+            objects.entry((cell.0, usize::MAX)).or_default().add(layout, Part::All);
+        } else if let Some(cell) = storage_of(layout, &cells) {
+            objects.entry((cell, usize::MAX)).or_default().add(layout, Part::Direct);
+            if layout.observations().any(|site| Part::Table.keeps(site)) {
+                objects.entry((layout.base, n)).or_default().add(layout, Part::Table);
+            }
+        } else {
+            objects.entry((layout.base, n)).or_default().add(layout, Part::All);
+        }
     }
     let tallies: Vec<_> = objects.into_values().collect();
     let mut ranked = BinaryHeap::new();
@@ -1005,16 +1033,23 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
         }
         write!(out, " ")?;
         // Title the pointee row when there is one; its storage is broken out below.
-        let title = tally.layouts.iter().find(|l| l.cell.is_some()).unwrap_or(&tally.layouts[0]);
+        let (title, _) = tally.layouts.iter().find(|(l, _)| l.cell.is_some()).unwrap_or(&tally.layouts[0]);
         layout_title(names, symbols, title, true, out)?;
         if tally.layouts.len() > 1 {
-            let (mut pointee, mut storage) = (Tally::default(), Tally::default());
-            for &layout in &tally.layouts {
-                if layout.cell.is_some() { pointee.add(layout) } else { storage.add(layout) }
+            let mut pointee = Tally::default();
+            for &(layout, part) in tally.layouts.iter().filter(|(l, _)| l.cell.is_some()) {
+                pointee.add(layout, part);
             }
-            writeln!(out, "    pointee R{} W{}; via_call R{} W{}; cell storage R{} W{} ({} functions)",
-                pointee.local.reads, pointee.local.writes, pointee.delegated.reads, pointee.delegated.writes,
-                storage.local.reads, storage.local.writes, storage.functions.len())?;
+            writeln!(out, "    pointee R{} W{}; via_call R{} W{}",
+                pointee.local.reads, pointee.local.writes, pointee.delegated.reads, pointee.delegated.writes)?;
+            // The storage keeps its own labels, which the pointee title does not show.
+            for &(layout, part) in tally.layouts.iter().filter(|(l, _)| l.cell.is_none()) {
+                let mut storage = Tally::default();
+                storage.add(layout, part);
+                write!(out, "    cell storage R{} W{} ({} functions) ", storage.local.reads, storage.local.writes,
+                    storage.functions.len())?;
+                layout_title(names, symbols, layout, true, out)?;
+            }
         }
     }
     Ok(())
