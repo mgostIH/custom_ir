@@ -47,6 +47,8 @@ const OFFLINE_SEED: u64 = 0x5eed_0ff1;
 const OFFLINE_CASES: usize = 108;
 const DEEP_SEED: u64 = 0xdee9_5eed;
 const DEEP_CASES: usize = 128;
+/// Cases of the seed's stream searched for each deep solver control.
+const CONTROL_SEARCH: usize = 256;
 const EVAL_FUEL: usize = 1 << 16;
 const BLOCK_BUDGET: u64 = 4096;
 const LEAN_FUEL: usize = 4096;
@@ -813,29 +815,33 @@ fn deep_five_oracle_differential() {
     tally.lean.agreeing = checked.runs;
     eprintln!("{}", tally.report("deep", seed));
     tally.assert_agreement();
-    let killed = deep_mutant_controls(&cases, &traces);
+    let killed = deep_mutant_controls(seed);
     eprintln!("deep mutant controls killed: {killed}/2 (z3 concrete constant, lean later-input call exit)");
 }
 
-/// The two solver mutants: a wrong concrete return constant must be `sat` for
-/// Z3, and a corrupted exit trace must fail Lean's kernel check.
-fn deep_mutant_controls(cases: &[Case], traces: &[Vec<Vec<Snapshot>>]) -> usize {
-    let (case, trace, input) = cases.iter().zip(traces)
+/// The two solver mutants, on their own cases of the seed's stream so that any
+/// `IR_FUZZ_CASES` reaches them: a wrong concrete return constant must be `sat`
+/// for Z3, and a corrupted exit trace must fail Lean's kernel check.
+fn deep_mutant_controls(seed: u64) -> usize {
+    let candidates = || (0..CONTROL_SEARCH).map(move |index| {
+        let case = generate(seed, index);
+        let traces: Vec<_> = case.inputs.iter().map(|input| reference(&case, input).trace).collect();
+        (case, traces)
+    });
+    let (case, trace) = candidates()
         .filter(|(c, _)| smt_kind(c) == Some(Kind::Concrete))
-        .find_map(|(c, t)| match &t[0][0].exit {
-            Ok(Exit::Return(values)) if !values.is_empty() => Some((c, t, &c.inputs[0])),
-            _ => None,
-        })
+        .find(|(_, t)| matches!(&t[0][0].exit, Ok(Exit::Return(values)) if !values.is_empty()))
         .expect("a concrete-query case");
+    let input = &case.inputs[0];
     let Ok(Exit::Return(mut values)) = trace[0][0].exit.clone() else { unreachable!("selected above") };
     values[0] = flip_low_bit(&values[0]);
-    let wrong = smt_query(case, Kind::Concrete, input, &values).expect("mutant query");
+    let wrong = smt_query(&case, Kind::Concrete, input, &values).expect("mutant query");
     let status = z3_statuses(&[&wrong]).expect("Z3 mutant");
     assert_eq!(status, ["sat"], "Z3 accepted a wrong return constant\n{}", case.describe());
 
     // Corrupt the final exit of a later input's multi-exit (call) trace: Lean must
     // reject exactly that example, which needs every input and every exit checked.
-    let (case, trace, j) = cases.iter().zip(traces)
+    let (case, trace, j) = candidates()
         .filter(|(c, _)| !c.has_float())
         .find_map(|(c, t)| (1..t.len()).find(|&j| t[j].len() > 1).map(|j| (c, t, j)))
         .expect("a Lean case whose later input takes a call");
@@ -843,7 +849,7 @@ fn deep_mutant_controls(cases: &[Case], traces: &[Vec<Vec<Snapshot>>]) -> usize 
     let last = corrupted[j].last_mut().expect("nonempty trace");
     let (&reg, value) = last.regs.iter().next().expect("registers");
     last.regs.insert(reg, flip_low_bit(value));
-    let (source, _) = lean_source(&[(case, corrupted.as_slice())]);
+    let (source, _) = lean_source(&[(&case, corrupted.as_slice())]);
     let marker = format!("-- case {} input {j}", case.index);
     let line = source.lines().position(|l| l == marker).expect("example marker") + 2;
     let error = run_lean(&source).expect_err("Lean accepted a corrupted call-continuation exit");
