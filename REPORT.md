@@ -3,10 +3,129 @@
 The executable pipeline is L0 lift/replay → L1 canonicalization and equality
 saturation → additive L2 evidence → opt-in L3 contract-bound summaries (see the
 [README](README.md) for the levels, crates and glossary). `cargo test` invokes
-no Python, assembler, guest compiler, emulator, solver or prover, and no ROM or
+no Python, assembler, guest compiler, emulator, external solver or prover (SAT
+and SMT run in-process on the sibling `sat_solver` crates), and no ROM or
 third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
+
+## SAT/SMT round 1 (from `b52c4f0a1e`)
+
+Z3 left the offline tiers. The sibling `sat_solver` checkout gained `sat-smt`,
+a word-level `QF_AUFBV` solver over `sat-cdcl` with first-class ROM tables, and
+`ir-sat` now runs every SMT-LIB2 suite, exact contract verification, a new RAM
+translation validator, path projections and the new `custom-ir check` on it.
+Z3 stays an independent cross-check in tier 2; `tools/verify_rules.py` and
+`tools/verify_equiv.py` are unchanged. Two scoped review rounds followed.
+
+| Repository | Commit | Milestone |
+|---|---|---|
+| `sat_solver` | `89f7bf7623` | M1–M2 `sat-smt`: hash-consed terms with simplifying constructors (SMT-LIB2 total semantics, known bits and intervals, static read-over-write, ROM folding), bit-blasting into `sat-cdcl`, lazy arrays with extensionality, lazy UF, ROM-table theory, exhaustive CPU word evaluator, validated models, UNSAT certificate kinds; budgets answer `unknown` |
+| `sat_solver` | `cef1d02e9d` | `sat-solver smt FILE` |
+| `custom_ir` | `15d89993e8` | M3 `ir_sat::smtlib`: the `ir-core` SMT suites, the MIPS delay-slot controls and the 17 translation-validation cases offline; fuzzer oracles `sat-smt-concrete` / `sat-smt-tv` offline, Z3 in the deep tier |
+| `custom_ir` | `0edc8bab13` | M4.1 budgeted SAT queries on `sat-cdcl`'s default configuration under deterministic tick limits |
+| `custom_ir` | `7a72c6c8b5` | M4 `spec::exact` on `sat-smt` with certificates; `ir_sat::word` lowering; `equiv::verify_ram_equivalence` |
+| `sat_solver` | `26b8aced50` `69a4c980e4` | static disequality of offset-form indices; singleton-domain folding |
+| `custom_ir` | `9e3e5eb734` | M5 path projections on `sat-smt` with ROM tables; `ir_sat::check`; `custom-ir check` |
+| `sat_solver` | `c89fbf6811` | M6 corpus comparison with Z3, README |
+| `sat_solver` / `custom_ir` | `86776561b9` / `3b68435b93` | Review fixes (the latter also carries the README and PLAN updates) |
+
+Offline gate at the end: `cargo test --locked --workspace` 915 passed, 24
+ignored (152 suites); `sat_solver` `cargo test --workspace` 260 passed.
+
+**Interface changes.** `spec::Verdict::ProvedEquivalent` carries a
+`Certificate` (`Drat(Proof)`, `SmtUnsat` or `Exhaustive { domain_size }`)
+instead of always a DRAT proof; `custom-ir verify --sat` prints it, and
+`--proof-dir` selects the DRAT-certified eager encoding. `--max-conflicts` became
+`--max-ticks` (deterministic `sat-cdcl` work plus four per bit-blasted gate).
+`path::Limits::max_table_cells` now counts immutable image bytes per projection
+(default 64 KiB), not table rows. Path projections no longer fail with a budget
+when a load's address domain reaches more image bytes than the whole budget:
+such a load is unmodeled, which makes the projection inexact. `symabs`
+structural bits come from `sat-smt`'s word-level domains, so bit-level XOR
+identities the old AIG exposed for free now take a solver call.
+
+### Emerald results
+
+Release builds; "before" is `b52c4f0a1e` on the same machine.
+
+| `custom-ir verify --demo … --real` | Before | After |
+|---|---:|---:|
+| `GetItemHoldEffect` (the 377-entry `gItems` ROM table) | 3.58 s | 0.27 s |
+| same, `--proof-dir` (DRAT) | 3.97 s | 0.36 s |
+| `CalculateChecksum`, buffer length bound 256 / 1024 | 1.30 s / 42.2 s | 0.108 s / 1.27 s |
+| `CalculateChecksum`, whole 4096-byte buffer (`--max-blocks 4096 --max-states 200000 --max-ticks 20000000000`) | inconclusive after 352 s (conflict limit) | proved, 30.7–35.6 s |
+| `CalculateChecksum --mutant` | — | counterexample, 1.98 s |
+
+The DRAT proofs of `GetCameraCoords`, `SetCameraCoords`, `SanitizeItemId` and
+`GetItemHoldEffect` (the largest: 112,330 lemmas, 21.8 s) were checked with
+`sat-testkit`'s DRUP checker. Unchanged: the division helpers stay inconclusive
+on path and work budgets, and `GetItemHoldEffect --mutant` stays inconclusive
+("spec replay: unmapped access") before and after.
+
+| `inspect --real --symbol AgbMain --max-functions 1024 --format dossier` | Before | After |
+|---|---:|---:|
+| Wall | 8.58 s | 8.84 s |
+| SAT samples complete / partial / not projected (of 654) | 212 / 32 / 410 | 291 / 178 / 185 |
+| Solver calls | 1,616 | 6,606 |
+| Samples tighter than value analysis | 3 | 3 |
+
+The dossier's SAT sampler now gives each projection 4 KiB of table bytes. Every
+non-SAT dossier row (12,790) is byte-identical, so discovery and its SAT
+indirect-target resolution are unchanged. Before the unmodeled-load rule, 227 of
+the not-projected samples stopped on image-wide loads. The whole-ROM index does
+not use `ir-sat`: it is byte-identical (15,913 records), 61.5 s → 60.9 s.
+
+`custom-ir check` on the real ROM (each about 0.03 s after loading the ELF):
+
+| Query | Result | Exit |
+|---|---|---:|
+| `SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'` | reachable (r0 = 0x81); proved | 0 |
+| `SanitizeItemId --assert 'bb2:%136 < 0x178'` | counterexample r0 = 0x178 | 1 |
+| `GetMenuCursorDimensionByFont --bounds bb0:%37` | [0, 0xaa], complete in 11 calls over the 766 table bytes the index reaches | 0 |
+| `Sin --reach bb2` (odd-address halfword path) | proved unreachable | 1 |
+| `GetItemHoldEffect --reach bb1` (after a call) | unknown: only the inexact part reaches it | 2 |
+
+### `sat-smt` against Z3
+
+On 1,096 SMT-LIB2 queries emitted by `custom_ir` (1,041 fuzzer translation
+validations, the 17 equivalence cases, 38 `ir-core` suite queries), `sat-solver
+smt` and Z3 4.15.3 gave identical answers (1,060 `unsat`, 36 `sat`). Process
+wall time, best of three: 4.7 s against 11.2 s in total, median 1.0 ms against
+9.1 ms; `sat-smt` was slower on 40 queries, all dominated by 64- and 128-bit
+`bvurem`/`bvsdiv`, by up to 25×. Setup, per-query data and caveats:
+[`sat_solver/docs/experiments/2026-12-04-sat-smt-custom-ir-corpus.md`](../sat_solver/docs/experiments/2026-12-04-sat-smt-custom-ir-corpus.md).
+`sat-smt`'s own ignored differential test agreed with Z3 on 3,000 random
+`QF_AUFBV` scripts.
+
+### Review findings, SAT/SMT round 1
+
+The `reviewer` subagents stopped on a provider content filter partway through
+round 1; their open leads were reproduced and closed by hand, and round 2
+re-ran every reproducer and the 1,096-query corpus on the fixes.
+
+| Area | Finding | Resolution |
+|---|---|---|
+| path ROM tables | A load at an address narrower than the read wrapped inside `sat-smt` (a 4-byte read at a 1-bit address returned bytes 1,2,1,2): `check` printed a wrong witness value | Table reads use the zero-extended address |
+| `sat-smt` `rom_in_bounds` | A read wider than the address space counted as in bounds | Never in bounds; no overflow for tables near 2⁶⁴ |
+| RAM-TV | An empty private frame (`frame: 0`) excluded accesses at the entry SP, so a real difference was proved equivalent | Empty frames exclude nothing |
+| `check` | 128-bit witnesses printed their low 64 bits | Witnesses are `Bits`; wide assertions allowed |
+| `check --real` | Facts came from the frame-guarded analysis even without `--private-stack` | Contract-free value facts unless `--private-stack` |
+| `sat-smt` exhaustive path | Constants only defining assertions mention took the interval's low end, which can violate known bits (`x` odd and `x ≥ 2` answered `unknown`) | Smallest domain member; `Domain::value` returns members only |
+| `sat-smt` refinement | Lemmas found at the refinement limit were marked asserted but not added, so a later check answered `unknown` (internal) | Added before stopping |
+| SMT-LIB2 front end | Macro bodies resolved names at use (dynamic scoping), self-reference overflowed the stack, redeclaration shadowed silently, a `let` variable could be applied | Bodies elaborated at definition; these are errors |
+
+Checked and found consistent with Z3 or brute force: bit-blasted division,
+remainder, shifts and comparisons at widths 3, 5 and 7; arrays with scopes and
+assumptions; rotate, repeat and nested extract edge cases; 6,000 random ROM reads
+(1- to 64-bit addresses, both byte orders); exact verification only proves on
+UNSAT of a miter that includes clipped paths and replays every counterexample;
+the indirect-target resolver publishes targets only from exact projections.
+
+Not achieved or deferred: GPU word evaluation and `QF_FP`; wide division is the
+slow tail; reachability under `--private-stack` past stores and loads the slice
+omits is reported unknown; equality of arrays with ROM backgrounds can answer
+`unknown`; RAM translation validation rejects calls, traps and floating point.
 
 ## Round 3 (from `38c5a602fc`)
 
@@ -200,17 +319,19 @@ agree; agreement equal to eligibility is asserted.
 | Cranelift, callbacks | 324 / 324 | 768 / 768 | runs |
 | Cranelift, fast window | 324 / 324 | 768 / 768 | runs |
 | SAT exact (`f(x) == y`) | 61 / 61 | 438 / 438 | returning runs without FP, input or traps |
-| Z3 concrete | 78 emitted / not run | 186 / 186 `unsat` | one query per event-free acyclic run |
-| Z3 translation validation | 48 emitted / not run | 111 / 111 `unsat` | one query per acyclic function |
+| `sat-smt` concrete (SMT-LIB2 exporter) | 78 / 78 `unsat` | 186 / 186 `unsat` | one query per event-free acyclic run |
+| `sat-smt` translation validation | 48 / 48 `unsat` | 111 / 111 `unsat` | one query per acyclic function |
+| Z3 concrete / translation validation | emitted, not run | 186 / 186, 111 / 111 `unsat` | the same queries, which must agree with `sat-smt` |
 | Lean (`decide`, full traces) | 288 runs emitted / not run | 687 / 687 runs (229 cases, 825 exits) | every exit, calls resumed as `drive` does |
 
 Fast window: offline 80 accesses, 68 direct; deep 193 accesses, 163 direct.
-Offline runs 108 cases with one SAT input per case, in 1.4 s; the deep tier runs
-all inputs. Z3 runs in one `z3 -in` process (`IR_FUZZ_Z3` overrides the
-executable) with strict per-query markers. Lean checks one kernel `example` per
-run over its entire exit trace. FP cases are counted ineligible for SAT, Z3 and
-Lean rather than weakened. A failure prints seed, case, input, Z3 query kind
-and IR.
+Offline runs 108 cases with one SAT input per case; the deep tier runs all
+inputs. The exported SMT-LIB2 queries are solved in-process by `sat-smt`
+offline; the deep tier also runs them in one `z3 -in` process (`IR_FUZZ_Z3`
+overrides the executable) with strict per-query markers. Lean checks one kernel
+`example` per run over its entire exit trace. FP cases are counted ineligible
+for SAT, SMT and Lean rather than weakened. A failure prints seed, case, input,
+SMT query kind and IR.
 
 **Mutation checks.** `cargo-mutants` is not installed offline, so a
 deterministic mutant-control table stands in for it. Each row injects one fault
@@ -229,10 +350,12 @@ solver or execution error does not count as a kill.
 | trap notification dropped | Cranelift | 6 |
 | FP rounding mode | Cranelift | 197 |
 | input stream source | Cranelift | 7 |
-| wrong concrete return constant (deep) | Z3: `sat` | first concrete case |
+| wrong concrete return constant | `sat-smt`: `sat` | 0 |
+| function perturbed against its canonical L1 | `sat-smt`: `sat` | 3 |
+| wrong concrete return constant (deep) | Z3 and `sat-smt`: `sat` | first concrete case |
 | corrupted final exit of a later input's call trace (deep) | Lean: `decide` fails at that example | first call case |
 
-Offline kill rate: 9/9; deep: 2/2. The deep controls draw their own cases from
+Offline kill rate: 11/11; deep: 2/2. The deep controls draw their own cases from
 the seed's stream (`deep_solver_controls_are_killed`), so any `IR_FUZZ_CASES`
 leaves them reachable.
 
@@ -261,23 +384,26 @@ traversal is compared with the per-observation reference walk.
 
 ### Crates (Rust lines)
 
-| Crate | `4f032b5` | Now (`4724006f3f`) | Workspace dependencies |
-|---|---:|---:|---|
-| `ir-core` | 4,840 | 4,840 | — |
-| `ir-eval` | 3,912 | 3,912 | `ir-core` |
-| `ir-passes` | 7,633 | 8,270 | `arch-common`, `ir-core`, `ir-eval` |
-| `ir-analysis` | 33,950 | 36,044 | `arch-common`, `ir-core`, `ir-passes` |
-| `ir-index` | 5,685 | 6,753 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
-| `ir-report` | 4,930 | 5,117 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
-| `ir-sat` | 11,562 | 11,562 | `arch-common`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes`, `../sat_solver` |
-| `ir-cranelift` | 5,138 | 5,218 | `ir-core`, `ir-eval` |
-| `ir-lean` | 2,295 | 2,402 | `ir-analysis`, `ir-core`, `ir-passes` |
-| `ir-fuzz` | 1,329 | 2,019 | `ir-core` (oracles as dev-dependencies) |
-| `ir-cli` | 10,144 | 10,359 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
-| `gba-image` | — | 363 | `arch-common`, `arch-gba`, `ir-core` |
-| `gba-replay` | — | 1,344 | `arch-common`, `arch-gba`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes` |
-| `emerald-save` | 4,991 | 3,293 | leaf: no crate depends on it |
-| `arch-common` / `arch-gba` / `arch-mips` / `arch-x86` | 188 / 4,859 / 3,140 / 2,810 | 188 / 4,917 / 3,140 / 2,810 | `ir-core` (`arch-gba` also `ir-eval`) |
+| Crate | `4f032b5` | `4724006f3f` | Now (`3b68435b93`) | Workspace dependencies |
+|---|---:|---:|---:|---|
+| `ir-core` | 4,840 | 4,840 | 4,873 | — |
+| `ir-eval` | 3,912 | 3,912 | 3,912 | `ir-core` |
+| `ir-passes` | 7,633 | 8,270 | 8,287 | `arch-common`, `ir-core`, `ir-eval` |
+| `ir-analysis` | 33,950 | 36,044 | 36,044 | `arch-common`, `ir-core`, `ir-passes` |
+| `ir-index` | 5,685 | 6,753 | 6,765 | `arch-common`, `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-report` | 4,930 | 5,117 | 5,117 | `arch-common`, `ir-analysis`, `ir-core`, `ir-index`, `ir-passes` |
+| `ir-sat` | 11,562 | 11,562 | 13,394 | `arch-common`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes`, `../sat_solver` (`sat-cdcl`, `sat-smt`, `sat-types`) |
+| `ir-cranelift` | 5,138 | 5,218 | 5,218 | `ir-core`, `ir-eval` |
+| `ir-lean` | 2,295 | 2,402 | 2,402 | `ir-analysis`, `ir-core`, `ir-passes` |
+| `ir-fuzz` | 1,329 | 2,019 | 2,068 | `ir-core` (oracles as dev-dependencies) |
+| `ir-cli` | 10,144 | 10,359 | 10,822 | the lifters, `gba-image`, `gba-replay`, `ir-analysis`, `ir-core`, `ir-eval`, `ir-index`, `ir-passes`, `ir-report`, `ir-sat` |
+| `gba-image` | — | 363 | 363 | `arch-common`, `arch-gba`, `ir-core` |
+| `gba-replay` | — | 1,344 | 1,344 | `arch-common`, `arch-gba`, `ir-analysis`, `ir-core`, `ir-cranelift`, `ir-eval`, `ir-passes` |
+| `emerald-save` | 4,991 | 3,293 | 3,293 | leaf: no crate depends on it |
+| `arch-common` / `arch-gba` / `arch-mips` / `arch-x86` | 188 / 4,859 / 3,140 / 2,810 | 188 / 4,917 / 3,140 / 2,810 | 188 / 4,917 / 3,152 / 2,810 | `ir-core` (`arch-gba` also `ir-eval`) |
+
+`sat-smt` in the sibling checkout is 8,463 lines including its tests, plus 66 for
+`sat-solver smt`.
 
 `gba-image` holds cartridge parsing, verified ROM/ELF agreement, executable
 ARM/Thumb ranges and `--checkout` resolution; `ir-cli` builds the report's
@@ -289,35 +415,44 @@ rather than widening `gba-image`'s dependencies.
 
 Commands ran with `CARGO_NET_OFFLINE=true` where offline, the pinned Rust
 1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and `POKEEMERALD_DIR=../Github/pokeemerald`
-for ROM runs. Wall times are one serial run each. The `z3` CLI on this host is
-the one shipped in the `z3-solver==4.15.3.0` wheel that `verify_rules.py` pins,
-put on `PATH` for the Z3 tests.
+for ROM runs, with `sat_solver` at `86776561b9`. Wall times are one serial run
+each. The `z3` CLI on this host is the one shipped in the `z3-solver==4.15.3.0`
+wheel that `verify_rules.py` pins, put on `PATH` for the Z3 tests.
 
 | Check | Result | Time |
 |---|---|---:|
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | cached |
-| `cargo test --locked --workspace` | 893 passed, 0 failed, 24 ignored | 73.8 s |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 17.6 s |
-| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 1.3 s |
-| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, Cranelift 768/768 (both paths); deep controls 2/2 killed | 132.3 s |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | — |
+| `cargo test --locked --workspace` | 915 passed, 0 failed, 24 ignored | 73.3 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 24.3 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.5 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 142.0 s |
+| `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.8 s |
 | `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
 | `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.3 s |
-| `cargo build --locked --release -p ir-cli` | exit 0 | 31.2 s |
-| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 1.1 s |
-| Full Emerald index, release `custom-ir` | 15,913 records (15,890 analyzed, 23 failed), 1,896,628 bytes, 0 delegation-truncated functions; 61.1 s wall, 603,332 KiB peak RSS | 61.1 s |
+| `sat_solver`: `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; 260 passed | — |
+| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3,000 random scripts agree with Z3 | 14.1 s |
+| `cargo build --locked --release -p ir-cli` | exit 0 | 17.3 s |
+| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 2.3 s |
+| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `b52c4f0a1e`'s; 60.1 s wall, 601,048 KiB peak RSS | 60.1 s |
 | `cargo metadata` | no crate depends on `emerald-save` | — |
 
 ### `custom-ir` smoke checks
 
 ```text
-$ custom-ir help | help inspect | help query | help verify | help n64     # each exit 0
-$ custom-ir {inspect,query,verify,n64} {--help,-h}                         # each exit 0
+$ custom-ir help | help inspect | help query | help verify | help check | help n64     # each exit 0
+$ custom-ir {inspect,query,verify,check,n64} {--help,-h}                         # each exit 0
 help query == query --help; help n64 == n64 --help; help query != help inspect
 
 $ custom-ir verify --demo GetCameraCoords --mutant | head -n 0   # exit 1 (counterexample)
 $ custom-ir verify --demo GetCameraCoords --mutant | true        # exit 1
 $ custom-ir verify --demo GetCameraCoords | head -n 0            # exit 0 (proof)
 $ custom-ir verify --demo GetCameraCoords --replay /nonexistent.json | head -n 0   # exit 2
+
+$ custom-ir check --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --bounds bb0:%3 --assert 'bb0:%3 <= 376'   # exit 0
+bounds bb0:%3: unsigned [0x0, 0x178], signed [0, 376], known zero 0xfffffe00 one 0x0; complete: optimal for the projection; 20 solver calls; …
+assert bb0: %3 <= 0x178: PROVED
+$ custom-ir check --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --assert 'bb0:%3 < 376'   # exit 1
+assert bb0: %3 < 0x178: COUNTEREXAMPLE %3 = 0x178; params [0x178]
 
 $ custom-ir inspect --real --symbol TakeBerryPowder --max-functions 1 --format brief --index emerald.index
     indexed callee 0x80246ac/1 "HasEnoughBerryPowder_" (snapshot evidence only):
@@ -347,10 +482,11 @@ printed the `inspect` usage.
 
 - The only `unsafe` code is `crates/ir-cranelift/src/lib.rs`
   (`#[allow(unsafe_code)]` at line 226, the block at line 253);
-  `unsafe_code = "forbid"` elsewhere.
+  `unsafe_code = "forbid"` elsewhere. `sat-smt` is `#![forbid(unsafe_code)]`.
 - `crates/ir-lean/src/` contains no `sorry`, `admit`, `axiom` or `native_decide`
   outside the list of reserved identifiers it rejects.
-- No Rust code in `crates/` runs Python; Z3 and Lean are invoked directly.
+- No Rust code in `crates/` runs Python; Z3 (ignored tests only) and Lean are
+  invoked directly.
 - The crate graph is acyclic; `rust-toolchain.toml` pins 1.100.0 with clippy.
 
 ## Boundaries
@@ -358,9 +494,21 @@ printed the `inspect` usage.
 - **Lossless is a replay contract** against a supplied host, not a hardware
   proof. The GBA lifter models the ARM7TDMI, not a cycle-accurate console.
 - **SMT and SAT equivalence** reject cyclic CFGs and floating point rather than
-  prove weakened substitutes; the fuzzer's Z3 tier covers acyclic cases, and
-  calls only through translation validation. FP runs are checked by `ir-eval`
-  and Cranelift only.
+  prove weakened substitutes; the fuzzer's SMT tier (`sat-smt` offline, Z3 deep)
+  covers acyclic cases, and calls only through translation validation. FP runs
+  are checked by `ir-eval` and Cranelift only. `sat-smt` handles bit-vectors up
+  to 65,535 bits (its domains and exhaustive evaluator up to 64), has no `QF_FP`,
+  and its UNSAT answers carry a DRAT proof only in `verify --proof-dir` mode.
+- **`custom-ir check` and SAT samples are bounded projections** of acyclic
+  slices from entry (a loop on the way is unknown). Only immutable image bytes
+  are modeled as memory (plus the proved private frame with `--private-stack`);
+  calls, device accesses, floating point and values loaded from other memory make
+  the paths through them inexact, so witnesses never come from them and
+  reachability that needs them is unknown.
+- **RAM translation validation** compares final RAM, returns and ordered host
+  events of two functions over one flat 64-bit byte RAM; it rejects calls,
+  traps and floating point, and a private-frame contract assumes an aligned
+  entry SP at least the frame size above zero.
 - **L2 is evidence, not a C declaration**: a finite Retypd-style solver over
   observed labels. Shapes, clusters and witnesses do not prove alias identity,
   object bounds or source types. Delegated witnesses are capped per function and
