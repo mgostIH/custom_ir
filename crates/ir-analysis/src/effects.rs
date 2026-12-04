@@ -154,6 +154,10 @@ pub struct Effects {
     /// May-writes some nested callee (including a recursive activation) does
     /// not prove it restores ([`Self::preserves`]), whatever this function restores.
     pub nested_clobbers: BTreeSet<RegId>,
+    /// `nested_clobbers` includes SP or an ABI callee-saved register. Frame
+    /// recovery keeps those registers across every call, so this function's
+    /// own restoration proofs (`preserved_registers`) may rest on a false premise.
+    pub nested_saved_clobber: bool,
     pub memory_reads: BTreeSet<MemoryRegion>,
     /// Originating sites of ordered immutable reads, including known callees.
     /// These reads are not also included in `memory_reads`.
@@ -215,23 +219,25 @@ impl Effects {
         !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
     }
 
-    /// Proved to return with `reg` unchanged, without the ABI callee-saved
-    /// assumption for any nested call: no unknown call, unresolved transfer,
-    /// trap or opaque register observer below; no nested callee may write
-    /// `reg` except as a proved restoration; and this function either never
-    /// writes it or restores it at every normal exit (`preserved_registers`,
-    /// a frame proof under the recovery frame contract).
+    /// Proved to return with `reg` unchanged: no unknown call, unresolved
+    /// transfer, trap or opaque register observer below; no nested callee may
+    /// write `reg` except as a proved restoration; and this function either
+    /// never writes it (nor does any callee), or restores it at every normal
+    /// exit (`preserved_registers`, a frame proof that assumes every nested call
+    /// keeps SP and the callee-saved registers, so only while no nested callee
+    /// is known to break that).
     pub fn preserves(&self, reg: RegId) -> bool {
         self.register_transfer_safe()
             && !self.nested_clobbers.contains(&reg)
-            && (!self.register_outputs.contains(&reg) || self.preserved_registers.contains(&reg))
+            && (!self.register_outputs.contains(&reg)
+                || (self.preserved_registers.contains(&reg) && !self.nested_saved_clobber))
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
     /// not SSA values or the transitive closure of call edges.
     pub fn for_import(self) -> Self {
         let Self {
-            register_inputs, register_outputs, preserved_registers, nested_clobbers,
+            register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
@@ -248,7 +254,7 @@ impl Effects {
         let (memory_reads, unknown_memory_read) = bounded(memory_reads, unknown_memory_read);
         let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
         Self {
-            register_inputs, register_outputs, preserved_registers, nested_clobbers,
+            register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
@@ -1152,6 +1158,7 @@ fn transfer_self(
     // the rebased regions so a single edge observes the previous iteration's set.
     // The nested activation writes what this one may write and, by induction on
     // the recursion depth, restores what this one proves it restores.
+    budget.spend(into.register_outputs.len())?;
     let unrestored: Vec<_> = into.register_outputs.iter().copied().filter(|&r| !into.preserves(r)).collect();
     let before = into.nested_clobbers.len();
     into.nested_clobbers.extend(unrestored);
@@ -1625,6 +1632,9 @@ fn summarize_impl<'a>(
                         )?;
                     }
                 }
+                let e = &mut effects[caller];
+                e.nested_saved_clobber =
+                    e.nested_clobbers.iter().any(|r| *r == abi.stack_pointer || abi.callee_saved.contains(r));
             }
             if changed {
                 for &parent in &callers[caller] {

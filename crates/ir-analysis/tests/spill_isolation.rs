@@ -146,3 +146,25 @@ fn strict_flat_memory_lets_any_argument_taint_every_slot() -> Result<(), String>
     assert!(frame.preserved_registers.is_empty());
     Ok(())
 }
+
+/// The r4 restore proof keeps SP and callee-saved values across the call, as
+/// the ABI promises. A callee that breaks that promise for any of them (here r8)
+/// voids the caller's restore claims; one that only writes a scratch register does not.
+#[test]
+fn a_nested_callee_saved_clobber_voids_restore_proofs() -> Result<(), String> {
+    let (caller_at, callee_at) = (Address { context: THUMB, pc: 0x1000 }, Address { context: THUMB, pc: 0x2000 });
+    for (clobbered, preserved) in [(0, true), (8, false)] {
+        let callee = parse(&format!("fn @leaf() -> () {{
+            entry:
+                write_reg[{clobbered}, bv32] 0:bv32
+                ret
+        }}"))?;
+        let fs = BTreeMap::from([(caller_at, caller("", "%mon")?), (callee_at, callee)]);
+        let analysis = analyze(&fs, &AAPCS)?;
+        let effects = &summarize(&fs, &analysis, &AAPCS)?[&caller_at];
+        assert!(effects.preserved_registers.contains(&RegId(4)) && !effects.unknown_call, "r{clobbered}");
+        assert_eq!(effects.nested_saved_clobber, !preserved, "r{clobbered}");
+        assert_eq!(effects.preserves(RegId(4)), preserved, "r{clobbered}");
+    }
+    Ok(())
+}
