@@ -348,6 +348,21 @@ fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut u
 }
 
 impl Index {
+    /// This index as [`Index::write`] publishes it: every function row fitted
+    /// to the record limit by dropping optional `via_call` evidence.
+    pub fn fitted(&self) -> Cow<'_, Self> {
+        if self.functions.iter().all(fits_record) {
+            return Cow::Borrowed(self);
+        }
+        let functions = self.functions.iter().map(|f| fit_record(f).into_owned()).collect();
+        Cow::Owned(Self {
+            header: self.header.clone(),
+            functions,
+            objects: self.objects.clone(),
+            annotations: self.annotations.clone(),
+        })
+    }
+
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         if self.functions.len().saturating_add(self.objects.len()) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());

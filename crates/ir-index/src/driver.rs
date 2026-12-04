@@ -289,9 +289,11 @@ impl IndexOptions {
         // Measure the full cross-image merge separately from the SCC-local
         // shape projection. Persist site evidence once rather than duplicating
         // potentially huge field memberships in both layouts and functions.
+        // The census counts the rows as published, after record fitting.
         let census = self.profile_out.as_ref().map(|_| {
             let start=Instant::now();
-            let layouts=super::globals::synthesize(index)?;
+            let published = index.fitted();
+            let layouts=super::globals::synthesize(&published)?;
             let counts=super::globals::counts(&layouts);
             Ok::<_,String>((counts,start.elapsed().as_micros()))
         }).transpose()?;

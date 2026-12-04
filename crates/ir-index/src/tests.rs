@@ -590,8 +590,10 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
         // The delegating callee is also the leaf of every witness.
         let callee = FunctionSummary { entry: Pc(0, 0x1000), blocks: 1, ops: 3, ..FunctionSummary::default() };
         let index = Index { functions: vec![callee, summary], ..make_index() };
-        let mut read = Index::read(wire(&index).as_slice())?;
-        read.functions.pop().ok_or_else(|| "missing function row".into())
+        let read = Index::read(wire(&index).as_slice())?;
+        // The census sees exactly the published rows.
+        assert_eq!(read.functions, index.fitted().functions);
+        read.functions.last().cloned().ok_or_else(|| "missing function row".into())
     };
     // Padded so that all witnesses overflow the row but two per field fit with a note.
     let note = format!("{VIA_CALL_TRUNCATED}: omitted 2 more delegated witnesses so the record fits the index record limit");
