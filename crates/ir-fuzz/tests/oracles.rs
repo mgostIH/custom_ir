@@ -5,15 +5,17 @@
 //! 2. the Cranelift JIT, both through host callbacks and with a fast memory window;
 //! 3. the SAT bit-blaster (`ir_sat::spec::exact` proves `f(x) == y` for the
 //!    interpreter's outputs, final registers and memory);
-//! 4. the SMT-LIB2 exporter, solved by `z3 -in`: concretely for event-free acyclic
-//!    functions (one query per run), as `f == canonicalize(f)` translation
-//!    validation otherwise (one query per function);
+//! 4. the SMT-LIB2 exporter, solved offline by `sat-smt` (`ir_sat::smtlib`) and, in
+//!    the deep test, also by `z3 -in`: concretely for event-free acyclic functions
+//!    (one query per run), as `f == canonicalize(f)` translation validation
+//!    otherwise (one query per function);
 //! 5. the Lean 4 operational semantics (`CustomIR.runSegment`), checked by the
 //!    kernel with `decide` on every exit of each run, resuming after calls as
 //!    `drive` does.
 //!
-//! The default tests run oracles 1-3 plus SMT-LIB2 emission and the mutant
-//! controls offline. The ignored deep test adds Z3 and Lean; configure it with
+//! The default tests run oracles 1-4 offline (the SMT-LIB2 queries through
+//! `sat-smt`) and the mutant controls. The ignored deep test adds Z3, which must
+//! agree with `sat-smt` on every query, and Lean; configure it with
 //! `IR_FUZZ_SEED`, `IR_FUZZ_CASES` and `IR_FUZZ_Z3` (the Z3 executable, default
 //! `z3`). Every report counts eligible and agreeing checks per oracle; every
 //! mismatch reports the seed, case index and printed IR.
@@ -400,6 +402,8 @@ struct Tally {
     native: Count,
     native_fast: Count,
     sat: Count,
+    sat_smt_concrete: Count,
+    sat_smt_tv: Count,
     z3_concrete: Count,
     z3_tv: Count,
     lean: Count,
@@ -417,7 +421,13 @@ impl Tally {
     /// Every oracle agreed wherever it was eligible, both JIT paths ran every
     /// input, and the fast-window JIT reached its window directly at least once.
     fn assert_agreement(&self) {
-        let mut rows = vec![("cranelift", self.native), ("cranelift-fast", self.native_fast), ("sat-exact", self.sat)];
+        let mut rows = vec![
+            ("cranelift", self.native),
+            ("cranelift-fast", self.native_fast),
+            ("sat-exact", self.sat),
+            ("sat-smt-concrete", self.sat_smt_concrete),
+            ("sat-smt-tv", self.sat_smt_tv),
+        ];
         if self.solved {
             rows.extend([("z3-concrete", self.z3_concrete), ("z3-tv", self.z3_tv), ("lean", self.lean)]);
         }
@@ -437,11 +447,11 @@ impl Tally {
             } else {
                 "not run".into()
             };
-            format!("\n  {name:<14} {:>8} {agreeing:>9}  {unit}", count.eligible)
+            format!("\n  {name:<16} {:>8} {agreeing:>9}  {unit}", count.eligible)
         };
         let all = Count { eligible: self.runs, agreeing: self.runs };
         format!(
-            "{label} seed={seed:#x}: {} cases {:?}, {} concrete runs\n  {:<14} {:>8} {:>9}{}{}{}{}{}{}{}\n  \
+            "{label} seed={seed:#x}: {} cases {:?}, {} concrete runs\n  {:<16} {:>8} {:>9}{}{}{}{}{}{}{}{}{}\n  \
              fast window: {} accesses in reference runs, {} still through callbacks, {} direct",
             self.cases,
             self.shapes,
@@ -453,6 +463,8 @@ impl Tally {
             row("cranelift", self.native, "runs"),
             row("cranelift-fast", self.native_fast, "runs"),
             row("sat-exact", self.sat, "runs (returning; no float, input or trap)"),
+            row("sat-smt-concrete", self.sat_smt_concrete, "queries, one per event-free acyclic run (offline)"),
+            row("sat-smt-tv", self.sat_smt_tv, "queries, one per acyclic function (offline)"),
             row("z3-concrete", self.z3_concrete, "queries, one per event-free acyclic run"),
             row("z3-tv", self.z3_tv, "queries, one per acyclic function (f == canonicalize(f))"),
             row("lean", self.lean, &format!("runs ({} cases, {} exits; no float)", self.lean_cases, self.lean_steps)),
@@ -520,6 +532,14 @@ fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, 
                 Kind::Concrete => tally.z3_concrete.eligible += 1,
                 Kind::Tv => tally.z3_tv.eligible += 1,
             }
+            let count = match kind {
+                Kind::Concrete => &mut tally.sat_smt_concrete,
+                Kind::Tv => &mut tally.sat_smt_tv,
+            };
+            count.check(|| match sat_smt_status(&text) {
+                Ok("unsat") => {}
+                other => fail(case, input, &format!("sat-smt ({kind:?} query)"), &other),
+            });
             queries.push(Query { case: case.index, input: input_index, kind, text });
         }
         traces.push(expected.trace);
@@ -546,6 +566,11 @@ fn offline_three_oracle_differential() {
     // Five of the nine shapes are SAT-eligible; one input per case offline.
     assert!(tally.sat.eligible >= OFFLINE_CASES * 5 / 9 && tally.sat.agreeing == tally.sat.eligible);
     assert!(tally.z3_concrete.eligible > 0 && tally.z3_tv.eligible > 0);
+    // Every emitted query was solved offline, and proved `unsat`.
+    assert_eq!(
+        (tally.sat_smt_concrete.agreeing, tally.sat_smt_tv.agreeing),
+        (tally.z3_concrete.eligible, tally.z3_tv.eligible)
+    );
     // The corpus reaches the fast window, so `assert_agreement` saw direct accesses.
     assert!(tally.fast_accesses > 0);
 }
@@ -758,6 +783,14 @@ fn z3_statuses(queries: &[&str]) -> Result<Vec<String>, String> {
     Ok(statuses)
 }
 
+/// The offline `sat-smt` answer to one exported query (`sat`, `unsat` or `unknown`).
+fn sat_smt_status(query: &str) -> Result<&'static str, String> {
+    match ir_sat::smtlib::solve(query)?.as_slice() {
+        [answer] => Ok(answer.word()),
+        other => Err(format!("expected one check-sat answer, got {other:?}")),
+    }
+}
+
 #[test]
 #[ignore = "requires Lean 4 (elan) and the z3 CLI (or IR_FUZZ_Z3)"]
 fn deep_five_oracle_differential() {
@@ -823,7 +856,7 @@ fn deep_five_oracle_differential() {
 #[ignore = "requires Lean 4 (elan) and the z3 CLI (or IR_FUZZ_Z3)"]
 fn deep_solver_controls_are_killed() {
     let killed = deep_mutant_controls(env_number("IR_FUZZ_SEED", DEEP_SEED));
-    eprintln!("deep mutant controls killed: {killed}/2 (z3 concrete constant, lean later-input call exit)");
+    eprintln!("deep mutant controls killed: {killed}/2 (z3 and sat-smt concrete constant, lean later-input call exit)");
 }
 
 /// The two solver mutants, on their own cases of the seed's stream so that any
@@ -845,6 +878,7 @@ fn deep_mutant_controls(seed: u64) -> usize {
     let wrong = smt_query(&case, Kind::Concrete, input, &values).expect("mutant query");
     let status = z3_statuses(&[&wrong]).expect("Z3 mutant");
     assert_eq!(status, ["sat"], "Z3 accepted a wrong return constant\n{}", case.describe());
+    assert_eq!(sat_smt_status(&wrong), Ok("sat"), "sat-smt accepted a wrong return constant\n{}", case.describe());
 
     // Corrupt the final exit of a later input's multi-exit (call) trace: Lean must
     // reject exactly that example, which needs every input and every exit checked.
@@ -951,7 +985,7 @@ fn sat_kills(case: &Case, mutant: Function) -> bool {
 
 type Row = (&'static str, &'static str, fn(&Case) -> Option<bool>);
 
-const MUTANTS: [Row; 9] = [
+const MUTANTS: [Row; 11] = [
     ("wide value, middle limb (bit 64)", "cranelift", |case| {
         let mutant = perturb(&case.function, |inst| (inst.results[0].width.bits() > 128).then(|| bit(inst.results[0].width, 64)).flatten())?;
         Some(native_kills(case, Some(mutant), Window::Callbacks))
@@ -1004,6 +1038,21 @@ const MUTANTS: [Row; 9] = [
             Some(Inst { args, ..inst.clone() })
         })?;
         Some(native_kills(case, Some(mutant), Window::Callbacks))
+    }),
+    ("wrong concrete return constant", "sat-smt", |case| {
+        if smt_kind(case) != Some(Kind::Concrete) { return None; }
+        let input = &case.inputs[0];
+        let Ok(Exit::Return(mut values)) = reference(case, input).trace[0].exit.clone() else { return None };
+        let first = values.first_mut()?;
+        *first = flip_low_bit(first);
+        let wrong = smt_query(case, Kind::Concrete, input, &values).ok()?;
+        Some(sat_smt_status(&wrong) == Ok("sat"))
+    }),
+    ("perturbed function vs canonical L1", "sat-smt", |case| {
+        if smt_kind(case) != Some(Kind::Tv) { return None; }
+        let mutant = perturb(&case.function, |inst| bit(inst.results[0].width, 0))?;
+        let query = smt::equivalence(&case.function, &ir_passes::canonicalize(&mutant).ok()?).ok()?;
+        Some(sat_smt_status(&query) == Ok("sat"))
     }),
     ("input stream source", "cranelift", |case| {
         let mutant = rewrite(&case.function, |inst| {

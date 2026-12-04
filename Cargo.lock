@@ -1139,12 +1139,14 @@ name = "ir-sat"
 version = "0.1.0"
 dependencies = [
  "arch-common",
+ "arch-gba",
  "ir-analysis",
  "ir-core",
  "ir-cranelift",
  "ir-eval",
  "ir-passes",
  "sat-cdcl",
+ "sat-smt",
  "sat-types",
 ]
 
@@ -1615,6 +1617,14 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "sat-cdcl"
 version = "0.1.0"
 dependencies = [
+ "sat-types",
+]
+
+[[package]]
+name = "sat-smt"
+version = "0.1.0"
+dependencies = [
+ "sat-cdcl",
  "sat-types",
 ]
 

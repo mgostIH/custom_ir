@@ -10,6 +10,7 @@ pub mod spec;
 pub mod symabs;
 pub(crate) use aig::query;
 pub mod rules;
+pub mod smtlib;
 mod solver;
 
 pub use aig::{Aig, Encoded, Lit, Model, Word};

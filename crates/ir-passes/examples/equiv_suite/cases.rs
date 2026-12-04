@@ -1,8 +1,8 @@
-//! Emit counterexample queries for the optional Z3 translation validator.
-use std::{
-    collections::BTreeMap,
-    io::{self, Write},
-};
+//! The translation-validation cases: one SMT-LIB2 counterexample query per case.
+//!
+//! `main.rs` prints them for `tools/verify_equiv.py` (Z3); `ir-sat/tests/equiv_suite.rs`
+//! solves them offline with `sat-smt`. Both keep their own expected verdicts.
+use std::collections::BTreeMap;
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB};
@@ -80,8 +80,11 @@ fn diamond<const N: usize>(context: ContextId, code: &[[u8; N]]) -> Result<Funct
     Ok(f)
 }
 
+/// `(case name, SMT-LIB2 query)`.
+pub type Query = (String, String);
+
 fn emit(
-    out: &mut impl Write,
+    out: &mut Vec<Query>,
     name: &str,
     lifted: &Function,
     candidate: &Function,
@@ -89,10 +92,11 @@ fn emit(
     let query = canonicalize(candidate)
         .and_then(|l1| smt::equivalence(lifted, &l1))
         .map_err(|error| format!("{name}: {error}"))?;
-    writeln!(out, "; case {name}\n{query}").map_err(|error| format!("{name}: {error}"))
+    out.push((name.to_owned(), query));
+    Ok(())
 }
 
-fn host_state_cases(out: &mut impl Write) -> Result<(), String> {
+fn host_state_cases(out: &mut Vec<Query>) -> Result<(), String> {
     let reg = RegId(0);
     let after_event = ValueId(0);
     let value = Operand::Imm(Bits::from_u64(Width::B32, 7));
@@ -138,7 +142,7 @@ fn host_state_cases(out: &mut impl Write) -> Result<(), String> {
     emit(out, "host-stale-read", &f, &stale)
 }
 
-fn memory_cases(out: &mut impl Write) -> Result<(), String> {
+fn memory_cases(out: &mut Vec<Query>) -> Result<(), String> {
     use ir_core::{
         MemoryContract::{Normal, PreciseFaults},
         text::parse,
@@ -162,12 +166,7 @@ fn memory_cases(out: &mut impl Write) -> Result<(), String> {
         ("mem-precise", PreciseFaults, &precise),
         ("mem-missing-fault-snapshot", PreciseFaults, &normal),
     ] {
-        writeln!(
-            out,
-            "; case {name}\n{}",
-            smt::equivalence_with_contract(&f, rhs, contract)?
-        )
-        .map_err(|e| e.to_string())?;
+        out.push((name.to_owned(), smt::equivalence_with_contract(&f, rhs, contract)?));
     }
     let before = parse(
         "fn @caller() -> bv8 {
@@ -185,7 +184,7 @@ fn memory_cases(out: &mut impl Write) -> Result<(), String> {
     emit(out, "call-clobber", &before, &stale)
 }
 
-fn trap_sink_cases(out: &mut impl Write) -> Result<(), String> {
+fn trap_sink_cases(out: &mut Vec<Query>) -> Result<(), String> {
     let f = ir_core::text::parse(
         "fn @trap_sink(%cold: bv1, %a: bv8, %b: bv8, %in: bv1) -> bv8 {
         entry:
@@ -211,8 +210,9 @@ fn trap_sink_cases(out: &mut impl Write) -> Result<(), String> {
     emit(out, "trap-sink-ignored-hot-use", &hot, &f)
 }
 
-fn main() -> Result<(), String> {
-    let mut out = io::BufWriter::new(io::stdout().lock());
+/// Every case, in a fixed order.
+pub fn all() -> Result<Vec<Query>, String> {
+    let mut out = Vec::new();
 
     let arm = single(ARM, &0xe091_0102u32.to_le_bytes())?; // adds r0, r1, r2, lsl #2
     let thumb = single(THUMB, &0x791au16.to_le_bytes())?; // ldrb r2, [r3, #4]
@@ -251,6 +251,5 @@ fn main() -> Result<(), String> {
     host_state_cases(&mut out)?;
     memory_cases(&mut out)?;
     trap_sink_cases(&mut out)?;
-
-    out.flush().map_err(|error| error.to_string())
+    Ok(out)
 }

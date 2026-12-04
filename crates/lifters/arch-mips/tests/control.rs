@@ -148,6 +148,18 @@ fn delay_slot_miter_accepts_optimization_and_rejects_lost_annulment() -> Result<
     Ok(())
 }
 #[test]
+fn native_smt_delay_slot_controls() -> Result<(), String> {
+    // The exported SMT-LIB2 miter, solved offline by `sat-smt`.
+    let (f, l1, wrong) = miter()?;
+    for (other, want) in [(&l1, "unsat"), (&wrong, "sat")] {
+        let query =
+            ir_core::smt::equivalence_with_contract(&f, other, MemoryContract::PreciseFaults)?;
+        let answers = ir_sat::smtlib::solve(&query)?;
+        assert_eq!(answers.iter().map(|a| a.word()).collect::<Vec<_>>(), [want]);
+    }
+    Ok(())
+}
+#[test]
 #[ignore = "optional external Z3 executable"]
 fn z3_delay_slot_controls() -> Result<(), String> {
     use std::{

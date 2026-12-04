@@ -12,6 +12,10 @@ ir-eval = { path = "../ir-eval" }
 ir-passes = { path = "../ir-passes" }
 sat-cdcl = { path = "../../../sat_solver/crates/sat-cdcl" }
 sat-types = { path = "../../../sat_solver/crates/sat-types" }
+sat-smt = { path = "../../../sat_solver/crates/sat-smt" }
+
+[dev-dependencies]
+arch-gba = { path = "../lifters/arch-gba" }
 
 [lints]
 workspace = true
