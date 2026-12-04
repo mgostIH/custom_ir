@@ -241,10 +241,10 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                 index: callee_index.as_ref(),
             }, |address| fixture.decode(address, lifter), true)
         }),
-        Source::Real => real::run(&emerald_save::checkout(options.checkout.clone())?, &mut options, out),
+        Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
         Source::Rom(path) => rom::run(&path, &mut options, out),
         Source::Hardware { traces } => {
-            hybrid::run(&emerald_save::checkout(options.checkout.clone())?, traces, &mut options, out)
+            hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }
     }
 }

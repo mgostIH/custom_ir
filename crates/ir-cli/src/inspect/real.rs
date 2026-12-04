@@ -7,7 +7,7 @@ use std::{
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, THUMB, assume_aligned_loads};
-use emerald_save::cartridge::{
+use gba_image::{
     Elf, ExecutableRom, HEADER_END, Images, Mappings, ROM, ROM_END,
     allocated, parse_elf, read_images, read_mappings, rom_bytes, verified_rom,
 };
@@ -43,6 +43,20 @@ pub(super) fn bind_summaries(
     })
 }
 
+/// Cartridge file-to-address identity for the modes the ELF admits.
+fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<ImageMapping> {
+    cartridge.code_contexts().into_iter().map(|context| ImageMapping {
+        guest: Address { context, pc: ROM }, file_offset: 0, len: cartridge.rom_len(),
+    }).collect()
+}
+
+/// ELF data symbols as index names for observations, not bounds or types.
+fn object_names(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_index::ObjectName> {
+    cartridge.data_objects()
+        .map(|object| ir_index::ObjectName { base: object.base, size: object.size, name: object.name.into() })
+        .collect()
+}
+
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
@@ -75,7 +89,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             && let Some(at)=extra.keys().find(|pc| !s.roots.contains(pc)) {
             return Err(format!("project entry mode disagrees with ELF at {at:?}"));
         }
-        let mappings = cartridge.mappings();
+        let mappings = cartridge_mappings(cartridge);
         let aligned = assume_aligned_loads();
         let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
         if options.index.index_out.is_some() {
@@ -87,7 +101,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             } else {catalog_names.clone()};
             let image = Image {origin:"pokeemerald ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly()};
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
-                image,roots,names:&catalog_names,objects:cartridge.object_names(),start:started},|root, at| {
+                image,roots,names:&catalog_names,objects:object_names(cartridge),start:started},|root, at| {
                 let extent=catalog.get(&root).map(|(_,size)|*size).filter(|&size|size!=0);
                 if extent.is_some_and(|size|at.pc.wrapping_sub(root.pc)>=size) {return Ok(None);}
                 let unit=cartridge.decode(at,lifter)?;

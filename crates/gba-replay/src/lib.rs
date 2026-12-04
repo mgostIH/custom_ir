@@ -1,8 +1,10 @@
 //! Replay an mGBA observation through the GBA lifter, interpreter, and native backend.
-pub(crate) mod cpu;
+//! Separate from `gba-image` because its checked levels need the canonicalizer,
+//! fact-guided optimization and Cranelift.
+pub mod cpu;
 mod machine;
 mod native;
-pub(crate) mod ram;
+pub mod ram;
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, trace::{Boundary, Step, Trace}};
@@ -117,7 +119,7 @@ struct Programs {
     audit: Function,
 }
 
-pub(crate) fn lift_step(step: &Step) -> Result<Lifted, String> {
+pub fn lift_step(step: &Step) -> Result<Lifted, String> {
     let count = match step.address.context {
         ARM => 4,
         THUMB if step.opcode <= u32::from(u16::MAX) => 2,
@@ -268,14 +270,14 @@ pub fn verify(trace: &Trace) -> Result<Stats, String> {
 }
 
 #[cfg(test)]
-pub(super) fn audit_test(f: &Function, trace: &Trace) -> Result<Vec<usize>, String> {
+pub(crate) fn audit_test(f: &Function, trace: &Trace) -> Result<Vec<usize>, String> {
     let mut hits = Vec::new();
     native_test(f, trace, Observe::Audit(&mut hits))?;
     Ok(hits)
 }
 
 #[cfg(test)]
-pub(super) fn fast_test(f: &Function, trace: &Trace, hits: &[usize]) -> Result<(), String> {
+pub(crate) fn fast_test(f: &Function, trace: &Trace, hits: &[usize]) -> Result<(), String> {
     native_test(f, trace, Observe::Fast(hits))
 }
 

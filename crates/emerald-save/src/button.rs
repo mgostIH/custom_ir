@@ -10,7 +10,7 @@ use ir_passes::{ReadOnlyImage, canonicalize_with_sources, cfg::{link_with_source
 use ir_sat::concolic::{Branch, Concolic, Config, Coverage, Goal, Inputs};
 use std::collections::BTreeMap;
 
-use crate::trace_replay::{lift_step, verify};
+use gba_replay::{lift_step, verify};
 use window::{Host, KEY_BITS, KEYINPUT, Outcome, Window, check_context, same_access};
 
 // The GBA lifter presents the effective address and accepts unaligned CPU accesses.

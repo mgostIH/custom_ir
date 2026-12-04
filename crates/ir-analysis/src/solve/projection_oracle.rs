@@ -1,0 +1,381 @@
+//! Golden and differential checks of cyclic affine field projection against an
+//! independent reference. The reference enumerates every backward walk with its
+//! explicit path; it has its own SCCs (mutual reachability), its own transfer
+//! table and no cycle classification, memo scoping or zero-step shortcut.
+//!
+//! Walk semantics: from an observed field, follow copy (subtype) and affine
+//! edges from result to base. Within one SCC the walk is a simple path until it
+//! returns to a node already on that path; from then on it is *widened* and may
+//! not take another displacing step inside the SCC. Leaving the SCC starts a
+//! fresh path. Every affine step records the translated field on its base.
+use super::{FIELD_LIMITS, FieldWork, Observation, Projected, project_fields};
+use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Node, Origin, Witnesses};
+use arch_gba::ARM;
+use ir_core::{
+    ast::{BlockId, Width},
+    provenance::{Address, Site},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Kind {
+    /// Reached through exact affine steps only.
+    Direct,
+    /// Reached through at least one copy, without alignment or ABI-word steps.
+    Inherited,
+    /// Behind an alignment step: a shape for the unmasked address.
+    Aligned,
+    /// Behind an ABI-word step: a logical object offset.
+    Logical,
+}
+
+#[derive(Clone, Copy)]
+enum Edge {
+    Copy,
+    Affine(Affine),
+}
+
+/// The documented transfer table, written out case by case.
+fn transfer(edge: Edge, offset: i64, kind: Kind) -> Option<(i64, Kind)> {
+    match (edge, kind) {
+        (Edge::Copy, Kind::Aligned) => None,
+        (Edge::Copy, Kind::Logical) => Some((offset, Kind::Logical)),
+        (Edge::Copy, Kind::Direct | Kind::Inherited) => Some((offset, Kind::Inherited)),
+        (Edge::Affine(a), kind) => match a.kind {
+            AffineKind::Exact => Some((a.shift(offset), kind)),
+            AffineKind::Alignment => matches!(kind, Kind::Direct | Kind::Aligned).then_some((offset, Kind::Aligned)),
+            AffineKind::AbiWord => {
+                // The offset must be a canonical word displacement, and the
+                // logical sum must not wrap within the word.
+                let bits = u32::from(a.width.bits());
+                let canonical = bits >= 64 || {
+                    let half = 1i64 << (bits - 1);
+                    (-half..half).contains(&offset)
+                };
+                let sum = offset.checked_add(a.delta)?;
+                (kind != Kind::Aligned && canonical && a.shift(offset) == sum).then_some((sum, Kind::Logical))
+            }
+        },
+    }
+}
+
+fn displaces(edge: Edge) -> bool {
+    match edge {
+        Edge::Copy => false,
+        Edge::Affine(a) => a.kind != AffineKind::Alignment && a.shift(0) != 0,
+    }
+}
+
+type Rows = BTreeMap<(Kind, Observation), Witnesses>;
+
+struct Reference<'g> {
+    g: &'g Graph,
+    /// Backward edges into each node: (base, edge).
+    into: Vec<Vec<(Node, Edge)>>,
+    /// Mutual reachability; a node is always in its own SCC.
+    reach: Vec<Vec<bool>>,
+}
+
+impl<'g> Reference<'g> {
+    fn new(g: &'g Graph) -> Self {
+        let mut into = vec![Vec::new(); g.count];
+        let mut forward = vec![Vec::new(); g.count];
+        for &(sub, sup) in &g.subtypes {
+            into[sup.0].push((sub, Edge::Copy));
+            forward[sub.0].push(sup.0);
+        }
+        for &a in &g.affines {
+            into[a.result.0].push((a.base, Edge::Affine(a)));
+            forward[a.base.0].push(a.result.0);
+        }
+        let reach = (0..g.count).map(|from| {
+            let mut seen = vec![false; g.count];
+            let mut stack = vec![from];
+            seen[from] = true;
+            while let Some(at) = stack.pop() {
+                for &next in &forward[at] {
+                    if !seen[next] {
+                        seen[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+            seen
+        }).collect();
+        Self { g, into, reach }
+    }
+
+    fn same(&self, a: Node, b: Node) -> bool {
+        self.reach[a.0][b.0] && self.reach[b.0][a.0]
+    }
+
+    /// SCCs with their number of distinct nodes receiving an internal displacing
+    /// affine edge: 0 (copy or alignment cycles), 1 (one source) or more.
+    fn cyclic_sources(&self) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for n in (0..self.g.count).map(Node) {
+            let members: Vec<Node> = (0..self.g.count).map(Node).filter(|&m| self.same(n, m)).collect();
+            let cyclic = members.len() > 1 || self.into[n.0].iter().any(|&(base, _)| base == n);
+            if !cyclic || !seen.insert(members[0]) {
+                continue;
+            }
+            out.push(members.iter().filter(|&&m| {
+                self.into[m.0].iter().any(|&(base, edge)| self.same(base, m) && displaces(edge))
+            }).count());
+        }
+        out
+    }
+
+    fn project(&self) -> Rows {
+        let mut rows = Rows::new();
+        for observation @ &(at, field, target) in &self.g.fields {
+            let origins = self.g.field_origins.get(observation).cloned().unwrap_or_default();
+            let mut widened = BTreeSet::new();
+            let mut walk = Walk { reference: self, field, target, origins: &origins, rows: &mut rows, widened: &mut widened };
+            walk.visit(at, field.offset, Kind::Direct, Some(&[at]));
+        }
+        rows
+    }
+}
+
+struct Walk<'a, 'g> {
+    reference: &'a Reference<'g>,
+    field: Field,
+    target: Node,
+    origins: &'a Witnesses,
+    rows: &'a mut Rows,
+    /// Widened states continue independently of their path, so they are visited once.
+    widened: &'a mut BTreeSet<(Node, i64, Kind)>,
+}
+
+impl Walk<'_, '_> {
+    /// `path` is the current simple path inside `at`'s SCC, or `None` once widened.
+    fn visit(&mut self, at: Node, offset: i64, kind: Kind, path: Option<&[Node]>) {
+        let r = self.reference;
+        for &(base, edge) in &r.into[at.0] {
+            let same = r.same(base, at);
+            if same && path.is_none() && displaces(edge) {
+                continue;
+            }
+            let Some((next, next_kind)) = transfer(edge, offset, kind) else { continue };
+            if matches!(edge, Edge::Affine(_)) {
+                let row = (next_kind, (base, Field { offset: next, ..self.field }, self.target));
+                self.rows.entry(row).or_default().merge(self.origins);
+            }
+            match path {
+                Some(path) if same && !path.contains(&base) => {
+                    let longer = [path, &[base]].concat();
+                    self.visit(base, next, next_kind, Some(&longer));
+                }
+                Some(_) | None if same => {
+                    if self.widened.insert((base, next, next_kind)) {
+                        self.visit(base, next, next_kind, None);
+                    }
+                }
+                Some(_) | None => self.visit(base, next, next_kind, Some(&[base])),
+            }
+        }
+    }
+}
+
+fn origin(index: usize) -> Origin {
+    Origin { function: Address { context: ARM, pc: 0 }, site: Site::Inst(BlockId(0), index), address: None }
+}
+
+fn load(offset: i64) -> Field {
+    Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false }
+}
+
+fn affine(g: &mut Graph, base: Node, result: Node, delta: i64, kind: AffineKind) {
+    g.affine(Affine { base, result, delta, width: Width::B32, kind });
+}
+
+fn observe(g: &mut Graph, at: Node, offset: i64, target: Node, witness: Option<usize>) {
+    g.field(at, load(offset), target);
+    if let Some(index) = witness {
+        g.field_origins.entry((at, load(offset), target)).or_default().insert(origin(index));
+    }
+}
+
+/// Production rows, bucketed the way `Projected` stores them.
+fn production(g: &Graph) -> Result<Projected, String> {
+    let mut work = FieldWork { limit: FIELD_LIMITS.work, remaining: FIELD_LIMITS.work };
+    project_fields(g, &g.subtypes, FIELD_LIMITS, &mut work)
+}
+
+fn bucket(rows: &Rows, kinds: &[Kind]) -> BTreeMap<Observation, Witnesses> {
+    let mut out = BTreeMap::<_, Witnesses>::new();
+    for ((kind, observation), witnesses) in rows {
+        if kinds.contains(kind) {
+            out.entry(*observation).or_default().merge(witnesses);
+        }
+    }
+    out
+}
+
+fn agree(g: &Graph, case: &str) -> Result<Rows, String> {
+    let expected = Reference::new(g).project();
+    let actual = production(g)?;
+    assert_eq!(actual.direct, bucket(&expected, &[Kind::Direct]), "{case}: direct rows");
+    assert_eq!(actual.inherited, bucket(&expected, &[Kind::Inherited]), "{case}: inherited rows");
+    assert_eq!(actual.sketches, bucket(&expected, &[Kind::Aligned, Kind::Logical]), "{case}: sketch rows");
+    Ok(expected)
+}
+
+/// Hand-derived rows: (kind, base, offset, witness indices), all for `target`.
+fn golden(g: &Graph, target: Node, case: &str, rows: &[(Kind, Node, i64, &[usize])]) -> Result<(), String> {
+    let expected: Rows = rows.iter().map(|&(kind, base, offset, witnesses)| {
+        let mut set = Witnesses::default();
+        for &index in witnesses {
+            set.insert(origin(index));
+        }
+        ((kind, (base, load(offset), target)), set)
+    }).collect();
+    assert_eq!(agree(g, case)?, expected, "{case}: golden rows");
+    Ok(())
+}
+
+#[test]
+fn copy_and_alignment_cycle_has_no_displacing_edge() -> Result<(), String> {
+    let mut g = Graph::default();
+    let [p, x, y, t] = std::array::from_fn(|_| g.fresh());
+    g.flow(x, y);
+    g.flow(y, x);
+    affine(&mut g, x, y, 0, AffineKind::Alignment);
+    affine(&mut g, p, x, 8, AffineKind::Exact);
+    observe(&mut g, y, 4, t, Some(0));
+    observe(&mut g, x, 0, t, Some(1));
+    assert_eq!(Reference::new(&g).cyclic_sources(), [0]);
+    golden(&g, t, "no shift", &[
+        (Kind::Direct, p, 8, &[1]),
+        (Kind::Inherited, p, 8, &[1]),
+        (Kind::Inherited, p, 12, &[0]),
+        (Kind::Aligned, x, 4, &[0]),
+        (Kind::Aligned, p, 12, &[0]),
+    ])
+}
+
+#[test]
+fn one_source_cycle_shifts_once_per_visit() -> Result<(), String> {
+    // y = x + 4 and x = y: the only displacing edge enters y.
+    let mut g = Graph::default();
+    let [p, x, y, t] = std::array::from_fn(|_| g.fresh());
+    affine(&mut g, x, y, 4, AffineKind::Exact);
+    g.flow(y, x);
+    affine(&mut g, p, x, 16, AffineKind::Exact);
+    observe(&mut g, y, 0, t, Some(0));
+    observe(&mut g, x, 0, t, Some(1));
+    assert_eq!(Reference::new(&g).cyclic_sources(), [1]);
+    golden(&g, t, "one exact source", &[
+        (Kind::Direct, x, 4, &[0]),
+        (Kind::Direct, p, 16, &[1]),
+        (Kind::Direct, p, 20, &[0]),
+        (Kind::Inherited, x, 4, &[1]),
+        (Kind::Inherited, p, 20, &[1]),
+    ])?;
+
+    // The same cycle through an ABI word: a logical offset, never past the word.
+    let mut g = Graph::default();
+    let [x, y, t] = std::array::from_fn(|_| g.fresh());
+    affine(&mut g, x, y, 4, AffineKind::AbiWord);
+    g.flow(y, x);
+    observe(&mut g, y, 0, t, Some(0));
+    observe(&mut g, y, 0x7fff_fffe, t, Some(1)); // Wraps within the word.
+    observe(&mut g, y, 1 << 32, t, Some(2)); // Not a canonical word offset.
+    assert_eq!(Reference::new(&g).cyclic_sources(), [1]);
+    golden(&g, t, "one ABI-word source", &[(Kind::Logical, x, 4, &[0])])
+}
+
+#[test]
+fn general_cycle_with_two_sources_closes_at_any_revisited_node() -> Result<(), String> {
+    // y = x + 4, z = y + 8, x = z and x = y; p enters with +100.
+    let mut g = Graph::default();
+    let [p, x, y, z, t] = std::array::from_fn(|_| g.fresh());
+    affine(&mut g, x, y, 4, AffineKind::Exact);
+    affine(&mut g, y, z, 8, AffineKind::Exact);
+    g.flow(z, x);
+    g.flow(y, x);
+    affine(&mut g, p, x, 100, AffineKind::Exact);
+    observe(&mut g, z, 0, t, Some(0));
+    observe(&mut g, y, 8, t, Some(1));
+    observe(&mut g, x, 0, t, None);
+    assert_eq!(Reference::new(&g).cyclic_sources(), [2]);
+    golden(&g, t, "general", &[
+        (Kind::Direct, y, 8, &[0]),
+        (Kind::Direct, x, 12, &[0, 1]),
+        (Kind::Direct, p, 100, &[]),
+        (Kind::Direct, p, 112, &[0, 1]),
+        (Kind::Inherited, y, 8, &[]),
+        (Kind::Inherited, y, 20, &[1]),
+        (Kind::Inherited, x, 4, &[]),
+        (Kind::Inherited, x, 12, &[]),
+        (Kind::Inherited, p, 104, &[]),
+        (Kind::Inherited, p, 112, &[]),
+    ])
+}
+
+#[test]
+fn mixed_alignment_exact_and_abi_word_cycle() -> Result<(), String> {
+    // y = x + 4 (exact), z = align(y), x = word(z + 8) and x = z; q enters z with +16.
+    let mut g = Graph::default();
+    let [q, x, y, z, t] = std::array::from_fn(|_| g.fresh());
+    affine(&mut g, x, y, 4, AffineKind::Exact);
+    affine(&mut g, y, z, 0, AffineKind::Alignment);
+    affine(&mut g, z, x, 8, AffineKind::AbiWord);
+    g.flow(z, x);
+    affine(&mut g, q, z, 16, AffineKind::Exact);
+    observe(&mut g, x, 0, t, Some(0));
+    observe(&mut g, y, 0, t, Some(1));
+    observe(&mut g, z, 0, t, Some(2));
+    assert_eq!(Reference::new(&g).cyclic_sources(), [2]);
+    golden(&g, t, "mixed", &[
+        (Kind::Direct, x, 4, &[1]),
+        (Kind::Direct, q, 16, &[2]),
+        (Kind::Inherited, q, 16, &[0]),
+        (Kind::Inherited, q, 20, &[1]),
+        (Kind::Aligned, y, 0, &[2]),
+        (Kind::Aligned, x, 4, &[2]),
+        (Kind::Logical, z, 8, &[0]),
+        (Kind::Logical, z, 12, &[1]),
+        (Kind::Logical, q, 24, &[0]),
+        (Kind::Logical, q, 28, &[1]),
+    ])
+}
+
+#[test]
+fn seeded_cyclic_graphs_match_the_path_reference() -> Result<(), String> {
+    let mut classes = [0usize; 3];
+    for seed in 0..600u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut choose = |len: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % len
+        };
+        let mut g = Graph { count: 7, ..Graph::default() };
+        for _ in 0..3 + choose(4) {
+            g.flow(Node(choose(6)), Node(choose(6)));
+        }
+        for _ in 0..2 + choose(4) {
+            let kind = [AffineKind::Exact, AffineKind::Exact, AffineKind::AbiWord, AffineKind::Alignment][choose(4)];
+            let delta = if kind == AffineKind::Alignment { 0 } else { [-8, -4, 0, 4, 8, 124][choose(6)] };
+            let width = [Width::B32, Width::B8][choose(2)];
+            g.affine(Affine { base: Node(choose(6)), result: Node(choose(6)), delta, width, kind });
+        }
+        for index in 0..1 + choose(3) {
+            let at = Node(choose(6));
+            let field = load([-4, 0, 4, 124][choose(4)]);
+            g.field(at, field, Node(6));
+            if choose(2) == 0 {
+                g.field_origins.entry((at, field, Node(6))).or_default().insert(origin(index));
+            }
+        }
+        for sources in Reference::new(&g).cyclic_sources() {
+            classes[sources.min(2)] += 1;
+        }
+        agree(&g, &format!("seed {seed}"))?;
+    }
+    // Every cycle class is exercised, as counted by the reference itself.
+    assert!(classes.iter().all(|&count| count >= 20), "cycle classes {classes:?}");
+    Ok(())
+}

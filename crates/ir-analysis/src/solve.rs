@@ -11,6 +11,8 @@ use crate::timing::{KernelPhases, Timer};
 mod closure;
 #[cfg(test)]
 mod closure_oracle;
+#[cfg(test)]
+mod projection_oracle;
 mod evidence;
 mod shape;
 pub use shape::Disjoint;

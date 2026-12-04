@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 
-use emerald_save::cartridge::entry_address;
+use gba_image::entry_address;
 use ir_core::{ast::{Bits, ContextId, Endian, RegId, Width}, provenance::Address};
 use ir_sat::spec::{BinaryExit, Bus, Byte, Case, Contract, Counterexample, MemoryWord, Observations, Output, Region, RegionKind, Source, WordInit};
 use serde::{Deserialize, Serialize};

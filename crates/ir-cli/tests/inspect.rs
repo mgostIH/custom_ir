@@ -559,10 +559,10 @@ fn offline_project_receipt_replays_its_thumb_machine_return() -> Result<(),Strin
     let project=Project::load(path)?;
     let summaries=project.bind_summaries(&bytes,"gba","aapcs",&AAPCS,|at,len| {
         if !project.admits_code(at,len) {return Err("not admitted".into());}
-        emerald_save::cartridge::rom_bytes(&bytes,at.pc,len as usize)
+        gba_image::rom_bytes(&bytes,at.pc,len as usize)
     })?;
     let (&at,bound)=summaries.iter().next().ok_or("missing fixture summary")?;
-    let code=emerald_save::cartridge::rom_bytes(&bytes,at.pc,bound.record.body_len as usize)?;
+    let code=gba_image::rom_bytes(&bytes,at.pc,bound.record.body_len as usize)?;
     let binary=Gba.lift(Window {address:at,bytes:code})?.function;
     let ret=Address {context:THUMB,pc:0x0800_ff00};
     let c=Contract {

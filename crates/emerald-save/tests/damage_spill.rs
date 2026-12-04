@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_gba::{AAPCS, Gba, THUMB};
-use emerald_save::cartridge::{ExecutableRom, ROM, ROM_END, parse_elf, read_images, rom_bytes};
+use gba_image::{ExecutableRom, ROM, ROM_END, parse_elf, read_images, rom_bytes};
 use ir_analysis::mem2reg::promote;
 use ir_core::{ast::{Bits, Endian, Function, Op, RegId, Width}, provenance::{Address, Provenance, Site}};
 use ir_cranelift::Native;
@@ -70,7 +70,7 @@ fn memory_sources(f: &Function, source: &Provenance) -> BTreeSet<Address> {
 #[ignore = "requires the matched pokeemerald ELF and ROM"]
 fn calculate_base_damage_spill_slice_native_differential() -> Result<(), String> {
     // Running ignored tests is an explicit request for the real ROM: never skip.
-    let dir = emerald_save::checkout(None)?;
+    let dir = gba_image::checkout(None)?;
     let images = read_images(&dir)?
         .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;

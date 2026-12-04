@@ -171,7 +171,7 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace_replay::{audit_test, fast_test};
+    use crate::{audit_test, fast_test};
     use arch_gba::{PC, THUMB, trace::Trace};
     use ir_core::ast::{Bits, Term};
 

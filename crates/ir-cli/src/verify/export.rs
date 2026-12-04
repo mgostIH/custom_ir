@@ -6,7 +6,7 @@ use std::{
 };
 
 use arch_gba::AAPCS;
-use emerald_save::cartridge::rom_bytes;
+use gba_image::rom_bytes;
 use ir_analysis::project::{Manifest, Project, SummaryContract, SummaryFootprint, Verification, VerifiedSummary};
 use ir_core::provenance::Address;
 

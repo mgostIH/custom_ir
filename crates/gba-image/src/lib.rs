@@ -1,13 +1,14 @@
-//! Verified GBA ROM bytes and independent ELF code admission for static analysis.
+//! Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement,
+//! independent ARM/Thumb code ranges and explicit checkout resolution. Analysis,
+//! index and report types are built from these by their consumers.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, THUMB};
-use ir_report::dossier::ImageMapping;
 use ir_core::{ast::ContextId, provenance::Address};
 use object::{
     Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol,
@@ -26,6 +27,18 @@ pub const FOLDABLE_START: u64 = ROM + 0x100;
 pub type Elf<'a> = ElfFile32<'a, LittleEndian>;
 pub type Readonly<'a> = Vec<(u64, &'a [u8])>;
 pub type Mappings = HashMap<SectionIndex, BTreeMap<u64, Option<ContextId>>>;
+
+/// Environment variable naming the pokeemerald checkout for explicit real runs.
+pub const CHECKOUT_ENV: &str = "POKEEMERALD_DIR";
+
+/// The directory holding `pokeemerald.elf` and `pokeemerald.gba` for an explicit
+/// real run: `--checkout DIR` when given, else `$POKEEMERALD_DIR`. No path is
+/// guessed, and a missing image is an error for the caller, never a skip.
+pub fn checkout(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    explicit
+        .or_else(|| std::env::var_os(CHECKOUT_ENV).filter(|dir| !dir.is_empty()).map(PathBuf::from))
+        .ok_or_else(|| format!("a real Emerald run needs --checkout DIR or the {CHECKOUT_ENV} environment variable"))
+}
 
 pub struct Images {
     pub elf: Vec<u8>,
@@ -164,6 +177,13 @@ pub struct ExecutableRom<'elf, 'rom> {
     readonly: Readonly<'rom>,
 }
 
+/// An allocated `STT_OBJECT` symbol: a name for observed data, not a type or bound proof.
+pub struct DataObject<'elf> {
+    pub base: u64,
+    pub size: u64,
+    pub name: &'elf str,
+}
+
 pub struct Selection {
     pub roots: Vec<Address>,
     pub names: BTreeMap<Address, String>,
@@ -210,14 +230,15 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
 
     pub fn readonly(&self) -> &[(u64, &'rom [u8])] { &self.readonly }
 
-    /// Cartridge file-to-address identity for modes admitted by the ELF.
-    /// Neither the file mapping nor the readonly ranges admit execution.
-    pub fn mappings(&self) -> Vec<ImageMapping> {
+    /// Byte length of the cartridge file, mapped one-to-one at [`ROM`].
+    pub fn rom_len(&self) -> u64 { self.len }
+
+    /// Execution modes the ELF admits somewhere in the cartridge. Neither the
+    /// file mapping nor the readonly ranges admit execution by themselves.
+    pub fn code_contexts(&self) -> Vec<ContextId> {
         [ARM, THUMB].into_iter()
             .filter(|&context| self.code.iter().any(|range| range.start.context == context))
-            .map(|context| ImageMapping {
-                guest: Address { context, pc: ROM }, file_offset: 0, len: self.len,
-            }).collect()
+            .collect()
     }
 
     fn code_at(&self, pc: u64) -> Option<&Code<'rom>> {
@@ -256,14 +277,14 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
 
     /// ELF-declared data bounds for naming observations. These do not imply
     /// immutability or authorize new executable windows.
-    pub fn object_names(&self) -> Vec<ir_index::ObjectName> {
+    pub fn data_objects(&self) -> impl Iterator<Item = DataObject<'elf>> + '_ {
         self.elf.symbols().filter_map(|s| {
             if s.elf_symbol().st_type() != STT_OBJECT { return None; }
             let sec = self.elf.section_by_index(s.section_index()?).ok()?;
             let name = s.name().ok()?;
             if !allocated(sec.flags()) || name.is_empty() { return None; }
-            Some(ir_index::ObjectName { base: s.address(), size: s.size(), name: name.into() })
-        }).collect()
+            Some(DataObject { base: s.address(), size: s.size(), name })
+        })
     }
 
     /// `mode` constrains the requested roots, not interworking discovered later.

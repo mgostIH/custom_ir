@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use arch_gba::{AAPCS, Gba, THUMB};
-use emerald_save::cartridge::{ExecutableRom, parse_elf, read_images};
+use gba_image::{ExecutableRom, parse_elf, read_images};
 use ir_analysis::{AccessKind, Field, analyze_with_readonly, discover::{Limits, discover}, view::IrView, frame::FrameContract, view::prepare};
 use ir_core::{
     ast::{Binary, Function, Op, Operand, RegId, Term, ValueId, Width},
@@ -29,7 +29,7 @@ fn rotated(f: &Function, raw: ValueId) -> bool {
 #[ignore = "requires the matched pokeemerald ELF and ROM"]
 fn calculate_base_damage_unifies_defender_across_calls() -> Result<(), String> {
     // Running ignored tests is an explicit request for the real ROM: never skip.
-    let dir = emerald_save::checkout(None)?;
+    let dir = gba_image::checkout(None)?;
     let images = read_images(&dir)?
         .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;

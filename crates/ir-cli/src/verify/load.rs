@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, fs, path::Path};
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, checked_assume_aligned_loads};
-use emerald_save::cartridge::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address, parse_elf};
+use gba_image::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address, parse_elf};
 use ir_core::{
     ast::{Binary, Binding, Bits, Block, BlockId, ContextId, Edge, Function, Inst, Op, Operand, Term, ValueId, Width},
     provenance::Address,

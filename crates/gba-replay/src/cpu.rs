@@ -5,7 +5,7 @@ const THUMB_BIT: u32 = 0x20;
 const IRQ_MASK: u32 = 0x80;
 const IRQ_MODE: u32 = 0x12;
 
-pub(crate) struct CpuFile {
+pub struct CpuFile {
     regs: RegisterFile,
     // The wire has the active register view, not initial values of hidden banks.
     seen: u16,
@@ -38,7 +38,7 @@ fn check_pc(cpu: &Cpu) -> Result<(), String> {
 }
 
 impl CpuFile {
-    pub(crate) fn new(initial: &Cpu) -> Result<Self, String> {
+    pub fn new(initial: &Cpu) -> Result<Self, String> {
         check_pc(initial)?;
         let mut file = Self {
             regs: RegisterFile::new(initial.cpsr)?,
@@ -52,7 +52,7 @@ impl CpuFile {
         Ok(file)
     }
 
-    pub(crate) fn read(&self, reg: RegId, width: Width) -> Result<Bits, String> {
+    pub fn read(&self, reg: RegId, width: Width) -> Result<Bits, String> {
         let value = self.regs.read(reg)?;
         if value.width() != width {
             return Err(format!("wrong read width for ARM7 register {}", reg.0));
@@ -60,7 +60,7 @@ impl CpuFile {
         Ok(value)
     }
 
-    pub(crate) fn write(&mut self, reg: RegId, value: &Bits) -> Result<(), String> {
+    pub fn write(&mut self, reg: RegId, value: &Bits) -> Result<(), String> {
         self.regs.write(reg, value)
     }
 
@@ -90,7 +90,7 @@ impl CpuFile {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&self) -> Result<Cpu, String> {
+    pub fn snapshot(&self) -> Result<Cpu, String> {
         let mut regs = [0; 16];
         for (reg, value) in (0..16).zip(&mut regs) {
             *value = self.word(reg)?;

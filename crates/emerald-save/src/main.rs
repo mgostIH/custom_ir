@@ -60,7 +60,7 @@ fn main() -> Result<(), String> {
             Some("--help" | "-h") => {
                 println!(
                     "emerald-save [--real [--checkout DIR]] [--iterations N] [--oracle-out DIR]\nDefault: self-contained Thumb fixture. --real: the pokeemerald ELF and ROM in --checkout DIR, else ${}.",
-                    emerald_save::CHECKOUT_ENV
+                    gba_image::CHECKOUT_ENV
                 );
                 return Ok(());
             }
@@ -68,7 +68,7 @@ fn main() -> Result<(), String> {
         }
     }
     let (image, name) = if real_run {
-        (real(&emerald_save::checkout(dir)?)?, "pokeemerald")
+        (real(&gba_image::checkout(dir)?)?, "pokeemerald")
     } else {
         (Image::fixture()?, "offline fixture")
     };

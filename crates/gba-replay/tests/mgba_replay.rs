@@ -1,5 +1,5 @@
 use arch_gba::trace::{Boundary, Step, Trace};
-use emerald_save::trace_replay::{Stats, verify};
+use gba_replay::{Stats, verify};
 
 const THUMB_ARM_IRQ: &str = include_str!("../../lifters/arch-gba/tests/fixtures/mgba-trace-v1.txt");
 

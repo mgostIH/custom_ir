@@ -12,8 +12,8 @@ use arch_gba::{
     hardware::{Label, registers_at},
     trace::{Boundary, Bus, Step, Trace},
 };
-use emerald_save::trace_replay::{Stats, verify};
-use emerald_save::cartridge::{ExecutableRom, Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
+use gba_replay::{Stats, verify};
+use gba_image::{ExecutableRom, Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
 use ir_analysis::{AccessKind, discover::{
         DiagnosticKind, Discovery, EdgeEvidence, ObservedTargetKind, ObservedTargets,
         discover_with_observed,

@@ -9,7 +9,7 @@ use ir_eval::{Event, Exit, MachineEnv};
 use ir_sat::concolic::Inputs;
 use std::{collections::BTreeMap, ops::RangeInclusive};
 
-use crate::trace_replay::{cpu::CpuFile, ram::check_bus};
+use gba_replay::{cpu::CpuFile, ram::check_bus};
 
 pub(super) const KEYINPUT: u32 = IO_BASE + 0x130;
 pub(super) const KEY_BITS: u16 = 0x03ff;

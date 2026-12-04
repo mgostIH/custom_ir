@@ -2,7 +2,7 @@
 //! (GBA/Emerald [`inspect`], N64 [`n64`], contract [`verify`]); they share the
 //! BrokenPipe-safe [`output::CliOutput`], [`format::Format`] and the index driver
 //! in `ir_index::driver`. Real Emerald runs resolve their checkout with
-//! [`emerald_save::checkout`]: `--checkout DIR`, else `$POKEEMERALD_DIR`.
+//! [`gba_image::checkout`]: `--checkout DIR`, else `$POKEEMERALD_DIR`.
 use std::{
     ffi::OsString,
     io::{self, Write},

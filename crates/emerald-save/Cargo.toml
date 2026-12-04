@@ -7,13 +7,13 @@ publish = false
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
 arch-gba = { path = "../lifters/arch-gba" }
+gba-image = { path = "../gba-image" }
+gba-replay = { path = "../gba-replay" }
 ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
 ir-cranelift = { path = "../ir-cranelift" }
 ir-eval = { path = "../ir-eval" }
-ir-index = { path = "../ir-index" }
 ir-passes = { path = "../ir-passes" }
-ir-report = { path = "../ir-report" }
 ir-sat = { path = "../ir-sat" }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 

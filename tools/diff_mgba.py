@@ -41,9 +41,9 @@ CASES = (
 )
 
 
-def example(name, *args, env, collect=False):
+def example(name, *args, env, collect=False, package="emerald-save"):
     return subprocess.run(
-        ["cargo", "run", "--quiet", "--release", "--locked", "-p", "emerald-save",
+        ["cargo", "run", "--quiet", "--release", "--locked", "-p", package,
          "--example", name, "--", *args],
         cwd=ROOT, env=env, check=True, text=True, stdout=subprocess.PIPE if collect else None,
     ).stdout
@@ -109,7 +109,7 @@ def run(args, out):
         if args.mgba_build:
             capture += ["--mgba-build", args.mgba_build]
         subprocess.run(capture, check=True, cwd=ROOT, env=env)
-        example("replay_mgba", trace, env=env)
+        example("replay_mgba", trace, env=env, package="gba-replay")
         if label == "menu-keys":
             counterfactual(capture, trace, out, env)
         if label in ("sound-init", "title-keys", "title-ppu", "palette-dma", "title-callback", "menu-keys", "menu-callback", "menu-task"):

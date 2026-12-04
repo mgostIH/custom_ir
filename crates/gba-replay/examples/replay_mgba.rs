@@ -10,7 +10,7 @@ fn main() -> Result<(), String> {
     if args.next().is_some() { return Err(usage.into()); }
     if path == "--help" { println!("{usage}"); return Ok(()); }
     let trace = Trace::parse(BufReader::new(File::open(&path).map_err(|e| format!("{path:?}: {e}"))?))?;
-    let stats = emerald_save::trace_replay::verify(&trace)?;
+    let stats = gba_replay::verify(&trace)?;
     print!("mGBA {} ROM SHA-1 ", trace.version);
     for b in trace.rom_sha1 { print!("{b:02x}"); }
     println!("; frame {} keys={:#05x}", trace.frame, trace.keys);

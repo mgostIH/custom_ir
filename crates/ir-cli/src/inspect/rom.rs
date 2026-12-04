@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_gba::{AAPCS, ARM, Gba, THUMB, assume_aligned_loads};
-use emerald_save::cartridge::{FOLDABLE_START, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address};
+use gba_image::{FOLDABLE_START, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address};
 use ir_report::{dossier::Image, dossier::ImageMapping};
 use ir_analysis::frame::FrameContract;
 use ir_core::{ast::ContextId, provenance::Address};
@@ -62,7 +62,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         let project = options.project.as_ref().ok_or("--use-summaries requires --project")?;
         options.bound = Some(project.bind_summaries(&bytes,"gba","aapcs",&AAPCS,|entry,len| {
             if entry.pc < HEADER_END || !project.admits_code(entry,len) {return Err(format!("summary lacks a mapped raw ROM code range: {entry:?}"));}
-            emerald_save::cartridge::rom_bytes(&bytes,entry.pc,usize::try_from(len).map_err(|e|e.to_string())?)
+            gba_image::rom_bytes(&bytes,entry.pc,usize::try_from(len).map_err(|e|e.to_string())?)
         })?);
         project.manifest.sha1.clone()
     } else {hex_digest(image_sha1(&bytes))};

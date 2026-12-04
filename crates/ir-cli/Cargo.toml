@@ -13,7 +13,8 @@ arch-common = { path = "../lifters/arch-common" }
 arch-gba = { path = "../lifters/arch-gba" }
 arch-mips = { path = "../lifters/arch-mips" }
 arch-x86 = { path = "../lifters/arch-x86" }
-emerald-save = { path = "../emerald-save" }
+gba-image = { path = "../gba-image" }
+gba-replay = { path = "../gba-replay" }
 ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
 ir-eval = { path = "../ir-eval" }

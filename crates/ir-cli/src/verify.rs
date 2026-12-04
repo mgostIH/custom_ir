@@ -43,7 +43,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         Input::Demo { name, real, mutant } => {
             let (domain, layer) = demo::domain(name, aligned)?;
             // An explicit real checkout must exist; the embedded fixture is never substituted.
-            let checkout = real.map(|dir| emerald_save::checkout(dir.map(Path::to_path_buf))).transpose()?;
+            let checkout = real.map(|dir| gba_image::checkout(dir.map(Path::to_path_buf))).transpose()?;
             let checkout = checkout.as_deref();
             let demo::Loaded { binary, spec, contract, samples, export } = demo::load(
                 name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(),
@@ -224,7 +224,7 @@ entry:
         assert_eq!(status, Outcome::Success);
         assert!(out.contains("PROVED EQUIVALENT"));
 
-        let mut raw = vec![0; (load::FIXTURE_ENTRY - emerald_save::cartridge::ROM) as usize];
+        let mut raw = vec![0; (load::FIXTURE_ENTRY - gba_image::ROM) as usize];
         raw.extend([0x01, 0x30, 0x70, 0x47]);
         let rom = tmp.file("game.gba", raw)?;
         let (status, out) = run(&["--rom", &rom, "--entry", "0x080000c1", "--mode", "thumb", "--spec", &spec, "--contract", &contract, "--fuzz", "--seed", "42", "--cases", "8"])?;
@@ -247,7 +247,7 @@ entry:
             "binary_exit": {"indirect": {"address": "0x03007f00", "mode": "thumb"}},
             "binary_bus": "gba", "spec_bus": "flat"
         }"#)?;
-        let mut raw = vec![0; (load::FIXTURE_ENTRY - emerald_save::cartridge::ROM) as usize];
+        let mut raw = vec![0; (load::FIXTURE_ENTRY - gba_image::ROM) as usize];
         raw.extend([0x00, 0x68, 0x70, 0x47]); // ldr r0,[r0]; bx lr
         let rom = tmp.file("unaligned.gba", raw)?;
         let mut args = vec!["--rom", &rom, "--entry", "0x080000c0", "--mode", "thumb", "--spec", &spec, "--contract", &contract];
@@ -300,7 +300,7 @@ entry:
             (&[0x4671, 0x2201, 0x4391, 0x4708][..], Some("ContextId(0)")), // ARM, same aligned PC
             (&[0x4671, 0x3102, 0x4708][..], Some("134217930")),     // Thumb, decoded PC + 2
         ] {
-            let mut rom = vec![0; (load::FIXTURE_ENTRY - emerald_save::cartridge::ROM) as usize];
+            let mut rom = vec![0; (load::FIXTURE_ENTRY - gba_image::ROM) as usize];
             rom.extend(base.iter().chain(tail).flat_map(|op| op.to_le_bytes()));
             let path = tmp.file("nested.gba", rom)?;
             let result = run(&["--rom", &path, "--entry", "0x080000c0", "--mode", "thumb", "--spec", &spec,
@@ -317,7 +317,7 @@ entry:
 
     #[test]
     fn paired_verdict_export_is_idempotent_and_rejects_conflicts() -> Result<()> {
-        use emerald_save::cartridge::parse_elf;
+        use gba_image::parse_elf;
         use ir_analysis::project::{Project, Verification};
 
         let tmp = Temp::new()?;
