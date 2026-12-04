@@ -5,7 +5,7 @@
 //! interned, target sets are sorted vectors and the queues hold 16-byte facts.
 //! Every set iterates in ascending order, exactly like the ordered sets it replaces.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ir_core::ast::Width;
 
@@ -193,14 +193,88 @@ impl Bucket {
     }
 }
 
+/// Bucket tables up to this many labels stay sorted vectors; larger ones
+/// become trees so inserting a label never shifts more than this many buckets.
+const SMALL_BUCKETS: usize = 64;
+
+/// Field buckets by label value, iterating in label order.
+enum Buckets {
+    Small(Vec<(Label, Id, Bucket)>),
+    Large(BTreeMap<Label, (Id, Bucket)>),
+}
+
+impl Default for Buckets {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl Buckets {
+    fn get_mut(&mut self, label: Label) -> Option<&mut Bucket> {
+        match self {
+            Self::Small(buckets) => buckets
+                .binary_search_by(|(other, ..)| other.cmp(&label))
+                .ok()
+                .map(|at| &mut buckets[at].2),
+            Self::Large(buckets) => buckets.get_mut(&label).map(|(_, bucket)| bucket),
+        }
+    }
+
+    /// Insert `bucket` under a label not yet present.
+    fn insert(&mut self, label: Label, id: Id, bucket: Bucket) -> &mut Bucket {
+        if let Self::Small(buckets) = self
+            && buckets.len() >= SMALL_BUCKETS
+        {
+            *self = Self::Large(buckets.drain(..).map(|(label, id, bucket)| (label, (id, bucket))).collect());
+        }
+        match self {
+            Self::Small(buckets) => {
+                let at = buckets.binary_search_by(|(other, ..)| other.cmp(&label)).unwrap_or_else(|at| at);
+                buckets.insert(at, (label, id, bucket));
+                &mut buckets[at].2
+            }
+            Self::Large(buckets) => &mut buckets.entry(label).or_insert((id, bucket)).1,
+        }
+    }
+
+    fn iter(&self) -> BucketsIter<'_> {
+        match self {
+            Self::Small(buckets) => BucketsIter::Small(buckets.iter()),
+            Self::Large(buckets) => BucketsIter::Large(buckets.iter()),
+        }
+    }
+
+    fn into_vec(self) -> Vec<(Label, Id, Bucket)> {
+        match self {
+            Self::Small(buckets) => buckets,
+            Self::Large(buckets) => buckets.into_iter().map(|(label, (id, bucket))| (label, id, bucket)).collect(),
+        }
+    }
+}
+
+enum BucketsIter<'a> {
+    Small(std::slice::Iter<'a, (Label, Id, Bucket)>),
+    Large(std::collections::btree_map::Iter<'a, Label, (Id, Bucket)>),
+}
+
+impl<'a> Iterator for BucketsIter<'a> {
+    type Item = (Id, &'a Bucket);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(buckets) => buckets.next().map(|(_, id, bucket)| (*id, bucket)),
+            Self::Large(buckets) => buckets.next().map(|(_, (id, bucket))| (*id, bucket)),
+        }
+    }
+}
+
 struct Component {
     parent: Id,
     size: Id,
     rank: Id,
     incoming: Ids,
     outgoing: Ids,
-    /// Sorted by label value, so iteration matches label order.
-    buckets: Vec<(Label, Id, Bucket)>,
+    buckets: Buckets,
 }
 
 impl Component {
@@ -211,23 +285,19 @@ impl Component {
             rank: id,
             incoming: Ids::default(),
             outgoing: Ids::default(),
-            buckets: Vec::new(),
+            buckets: Buckets::default(),
         }
     }
 
     fn bucket(&mut self, label: Label, id: Id) -> &mut Bucket {
-        let at = match self.buckets.binary_search_by(|(other, ..)| other.cmp(&label)) {
-            Ok(at) => at,
-            Err(at) => {
-                self.buckets.insert(at, (label, id, Bucket::default()));
-                at
-            }
-        };
-        &mut self.buckets[at].2
+        if self.buckets.get_mut(label).is_none() {
+            return self.buckets.insert(label, id, Bucket::default());
+        }
+        self.buckets.get_mut(label).expect("present bucket")
     }
 
     fn supers(&self, base: Id) -> impl Iterator<Item = Fact> + '_ {
-        self.buckets.iter().flat_map(move |(_, label, bucket)| bucket.super_facts(base, *label))
+        self.buckets.iter().flat_map(move |(label, bucket)| bucket.super_facts(base, label))
     }
 }
 
@@ -566,21 +636,20 @@ impl Closure {
     }
 
     fn merge_fields(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
-        for (label, id, bucket) in std::mem::take(&mut self.components[dead as usize].buckets) {
+        for (label, id, bucket) in std::mem::take(&mut self.components[dead as usize].buckets).into_vec() {
             work.charge(1, STAGE)?;
-            let into = &mut self.components[survivor as usize];
-            match into.buckets.binary_search_by(|(other, ..)| other.cmp(&label)) {
-                Err(at) => {
+            let into = &mut self.components[survivor as usize].buckets;
+            match into.get_mut(label) {
+                None => {
                     // A whole bucket can move without repeating its joins;
                     // every super row is a new delta for the survivor's predecessors.
                     let count = bucket.supers.iter().map(Ids::len).sum();
                     work.charge(count, STAGE)?;
                     self.pending.reserve(count)?;
                     self.pending.fields.extend(bucket.super_facts(survivor, id));
-                    into.buckets.insert(at, (label, id, bucket));
+                    into.insert(label, id, bucket);
                 }
-                Ok(at) => {
-                    let into = &mut into.buckets[at].2;
+                Some(into) => {
                     for (targets, access) in bucket.own.into_iter().zip(ACCESSES) {
                         for target in targets.into_vec() {
                             self.pending.rows -= 1;

@@ -649,6 +649,8 @@ impl<'a> AddressGraph<'a> {
                             ProjectionKind::Inherited => &mut out.inherited,
                             ProjectionKind::Aligned | ProjectionKind::Logical => &mut out.sketches,
                         };
+                        // The walk is shared; each observation's row attempt is not.
+                        work.charge(group.len(), AFFINE_STAGE)?;
                         for &(field, target, origins) in &group {
                             let witness = match dest.entry((step.to, Field { offset, ..field }, target)) {
                                 Entry::Occupied(slot) => slot.into_mut(),
