@@ -238,12 +238,21 @@ fn fail(case: &Case, input: &Input, oracle: &str, detail: &dyn std::fmt::Debug) 
 /// The SAT oracle models neither floating point nor host input and trap events,
 /// and needs a returning run.
 fn sat_eligible(case: &Case) -> bool {
-    case.shape != Shape::Call && !case.has_float() && !case.has_input() && !case.has_trap()
+    case.returns_only() && !case.has_float() && !case.has_input() && !case.has_trap()
 }
 
 /// `f(x) == y` by exact bit-blasting: the binary runs on fixed inputs, registers
 /// and bytes; the spec only writes the interpreter's final state and returns.
 fn sat_check(case: &Case, input: &Input, expected: &Snapshot) -> Result<(), String> {
+    match sat_verdict(case, input, expected)? {
+        Verdict::ProvedEquivalent { .. } => Ok(()),
+        Verdict::Counterexample(counterexample) => Err(format!("SAT counterexample: {counterexample:?}")),
+        Verdict::DifferentialPassed { .. } => Err("exact check returned a differential verdict".into()),
+    }
+}
+
+/// The exact verdict, or an infrastructure error (budget, export, a non-returning run).
+fn sat_verdict(case: &Case, input: &Input, expected: &Snapshot) -> Result<Verdict, String> {
     let Ok(Exit::Return(values)) = &expected.exit else {
         return Err(format!("SAT oracle needs a returning run, got {:?}", expected.exit));
     };
@@ -302,11 +311,7 @@ fn sat_check(case: &Case, input: &Input, expected: &Snapshot) -> Result<(), Stri
             term: Term::Return(values.iter().cloned().map(Operand::Imm).collect()),
         }],
     };
-    match exact(&case.function, &spec, &contract, ExactLimits::default())? {
-        Verdict::ProvedEquivalent { .. } => Ok(()),
-        Verdict::Counterexample(counterexample) => Err(format!("SAT counterexample: {counterexample:?}")),
-        Verdict::DifferentialPassed { .. } => Err("exact check returned a differential verdict".into()),
-    }
+    exact(&case.function, &spec, &contract, ExactLimits::default())
 }
 
 /// Replace function parameters by literal arguments.
@@ -339,7 +344,7 @@ enum Kind {
 fn smt_kind(case: &Case) -> Option<Kind> {
     if !case.is_acyclic() || case.has_float() {
         None
-    } else if case.is_pure() && !case.has_calls() {
+    } else if case.is_pure() && case.returns_only() {
         Some(Kind::Concrete)
     } else {
         Some(Kind::Tv)
@@ -407,6 +412,20 @@ struct Tally {
 }
 
 impl Tally {
+    /// Every oracle agreed wherever it was eligible, both JIT paths ran every
+    /// input, and the fast-window JIT reached its window directly at least once.
+    fn assert_agreement(&self) {
+        let mut rows = vec![("cranelift", self.native), ("cranelift-fast", self.native_fast), ("sat-exact", self.sat)];
+        if self.solved {
+            rows.extend([("z3-concrete", self.z3_concrete), ("z3-tv", self.z3_tv), ("lean", self.lean)]);
+        }
+        for (name, count) in rows {
+            assert_eq!(count.agreeing, count.eligible, "{name}: agreeing runs");
+        }
+        assert_eq!((self.native.eligible, self.native_fast.eligible), (self.runs, self.runs));
+        assert!(self.fast_callbacks < self.fast_accesses, "no direct fast-window access");
+    }
+
     fn report(&self, label: &str, seed: u64) -> String {
         let row = |name: &str, count: Count, unit: &str| {
             let agreeing = if self.solved || !matches!(name, "z3-concrete" | "z3-tv" | "lean") {
@@ -519,13 +538,12 @@ fn offline_three_oracle_differential() {
     }
     eprintln!("{}", tally.report("offline", OFFLINE_SEED));
     assert!(Shape::ALL.iter().all(|s| tally.shapes.contains_key(s.name())));
-    assert_eq!(tally.native.agreeing, tally.runs);
-    assert_eq!(tally.native_fast.agreeing, tally.runs);
+    tally.assert_agreement();
     // Five of the nine shapes are SAT-eligible; one input per case offline.
     assert!(tally.sat.eligible >= OFFLINE_CASES * 5 / 9 && tally.sat.agreeing == tally.sat.eligible);
     assert!(tally.z3_concrete.eligible > 0 && tally.z3_tv.eligible > 0);
-    // A guard that always fell back to callbacks would leave no direct accesses.
-    assert!(tally.fast_callbacks < tally.fast_accesses, "no direct fast-window access");
+    // The corpus reaches the fast window, so `assert_agreement` saw direct accesses.
+    assert!(tally.fast_accesses > 0);
 }
 
 fn env_number(name: &str, default: u64) -> u64 {
@@ -629,7 +647,15 @@ fn lean_example(name: &str, input: &Input, trace: &[Snapshot]) -> String {
     )
 }
 
-fn lean_source(cases: &[(&Case, &[Vec<Snapshot>])]) -> String {
+/// What a Lean source checks: one `example` per run, over every exit.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct LeanCounts {
+    cases: usize,
+    runs: usize,
+    exits: usize,
+}
+
+fn lean_source(cases: &[(&Case, &[Vec<Snapshot>])]) -> (String, LeanCounts) {
     let mut source = String::from(ir_lean::PRELUDE);
     for (case, _) in cases {
         let definition = ir_lean::definition(&case.function, &format!("case{}", case.index))
@@ -639,29 +665,49 @@ fn lean_source(cases: &[(&Case, &[Vec<Snapshot>])]) -> String {
     source.push_str("\nend CustomIR\n");
     source.push_str(ir_lean::SEMANTICS);
     source.push_str(&lean_host());
+    let mut counts = LeanCounts::default();
     for (case, traces) in cases {
+        assert_eq!(case.inputs.len(), traces.len(), "case {}: one trace per input", case.index);
+        counts.cases += 1;
         for (j, (input, trace)) in case.inputs.iter().zip(*traces).enumerate() {
+            counts.runs += 1;
+            counts.exits += trace.len();
             let _ = writeln!(source, "-- case {} input {j}", case.index);
             source.push_str(&lean_example(&format!("case{}", case.index), input, trace));
         }
     }
-    source
+    (source, counts)
+}
+
+/// Run `command` with `input` on stdin. A second thread writes while the output
+/// drains, so neither process can block on a full pipe.
+fn run_piped(command: &mut Command, input: &str) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start {:?}: {e}", command.get_program()))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let written = writer.join().map_err(|_| "stdin writer panicked".to_string())?;
+        // A process that stopped reading reports its own failure below.
+        if let Err(error) = written && output.status.success() {
+            return Err(format!("writing stdin: {error}"));
+        }
+        Ok(output)
+    })
 }
 
 fn run_lean(source: &str) -> Result<(), String> {
     let lean = std::env::var_os("LEAN_BIN").unwrap_or_else(|| "lean".into());
     // Run from ir-lean so elan selects its pinned toolchain.
-    let mut child = Command::new(&lean)
-        .arg("--stdin")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-lean"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not start {lean:?}: {e}"))?;
-    let sent = child.stdin.take().map(|mut stdin| stdin.write_all(source.as_bytes()));
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    sent.transpose().map_err(|e| e.to_string())?;
+    let output = run_piped(
+        Command::new(&lean).arg("--stdin").current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-lean")),
+        source,
+    )?;
     if output.status.success() {
         Ok(())
     } else {
@@ -674,35 +720,36 @@ fn run_lean(source: &str) -> Result<(), String> {
 }
 
 /// Solve every query in one `z3 -in` process (`IR_FUZZ_Z3` names another Z3
-/// executable); returns each query's status line in order.
+/// executable). Each query must answer with its own marker and one status, in
+/// order, and nothing else.
 fn z3_statuses(queries: &[&str]) -> Result<Vec<String>, String> {
     let z3 = std::env::var("IR_FUZZ_Z3").unwrap_or_else(|_| "z3".into());
-    let mut child = Command::new(&z3)
-        .args(["-in", "-smt2", "-t:60000"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not start {z3:?}: {e}"))?;
     let mut script = String::new();
     for (i, query) in queries.iter().enumerate() {
         let _ = write!(script, "(echo \"query {i}\")\n{query}\n(reset)\n");
     }
-    let sent = child.stdin.take().map(|mut stdin| stdin.write_all(script.as_bytes()));
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    sent.transpose().map_err(|e| e.to_string())?;
+    let output = run_piped(Command::new(&z3).args(["-in", "-smt2", "-t:60000"]), &script)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut statuses = vec![String::from("no answer"); queries.len()];
-    let mut current = None;
-    for line in stdout.lines() {
-        if let Some(index) = line.strip_prefix("query ").and_then(|n| n.parse::<usize>().ok()) {
-            current = Some(index);
-        } else if let Some(index) = current.take() {
-            statuses[index] = line.to_owned();
+    let failed = |why: String| {
+        format!("{z3:?} {why} ({}):\n{stdout}{}", output.status, String::from_utf8_lossy(&output.stderr))
+    };
+    if !output.status.success() {
+        return Err(failed("failed".into()));
+    }
+    let mut lines = stdout.lines();
+    let mut statuses = Vec::with_capacity(queries.len());
+    for i in 0..queries.len() {
+        let marker = lines.next();
+        if marker != Some(format!("query {i}").as_str()) {
+            return Err(failed(format!("answered {marker:?} where the marker of query {i} belongs")));
+        }
+        match lines.next() {
+            Some(status @ ("sat" | "unsat" | "unknown")) => statuses.push(status.to_owned()),
+            other => return Err(failed(format!("answered query {i} with {other:?}"))),
         }
     }
-    if statuses.iter().any(|s| s == "no answer") && !output.status.success() {
-        return Err(format!("{z3:?} failed: {}\n{stdout}{}", output.status, String::from_utf8_lossy(&output.stderr)));
+    if let Some(extra) = lines.next() {
+        return Err(failed(format!("printed {extra:?} after the last query")));
     }
     Ok(statuses)
 }
@@ -722,7 +769,18 @@ fn deep_five_oracle_differential() {
         traces.push(t);
     }
     let texts: Vec<&str> = queries.iter().map(|q| q.text.as_str()).collect();
-    let statuses = z3_statuses(&texts).unwrap_or_else(|e| panic!("Z3 oracle: {e}"));
+    let statuses = z3_statuses(&texts).unwrap_or_else(|error| {
+        // Isolate the first failing query for its case, input and kind.
+        for query in &queries {
+            if let Err(detail) = z3_statuses(&[&query.text]) {
+                panic!(
+                    "Z3 failed: {detail}\nseed={seed:#x} case={} input={:?} kind={:?}\n{}",
+                    query.case, query.input, query.kind, cases[query.case].describe()
+                );
+            }
+        }
+        panic!("Z3 batch failed but no single query did:\n{error}");
+    });
     for (query, status) in queries.iter().zip(&statuses) {
         if status != "unsat" {
             panic!(
@@ -740,20 +798,23 @@ fn deep_five_oracle_differential() {
         .filter(|(c, _)| !c.has_float())
         .map(|(c, t)| (c, t.as_slice()))
         .collect();
-    if let Err(error) = run_lean(&lean_source(&batch)) {
+    let (source, checked) = lean_source(&batch);
+    if let Err(error) = run_lean(&source) {
         // Isolate the first disagreeing case for a one-command reproduction.
         for item in &batch {
-            if let Err(detail) = run_lean(&lean_source(std::slice::from_ref(item))) {
+            if let Err(detail) = run_lean(&lean_source(std::slice::from_ref(item)).0) {
                 panic!("Lean semantics disagrees with ir-eval:\n{detail}\n{}", item.0.describe());
             }
         }
         panic!("Lean batch failed but no single case did:\n{error}");
     }
-    tally.lean.agreeing = tally.lean.eligible;
+    // Every eligible run, case and exit was an example the kernel checked.
+    assert_eq!(checked, LeanCounts { cases: tally.lean_cases, runs: tally.lean.eligible, exits: tally.lean_steps });
+    tally.lean.agreeing = checked.runs;
     eprintln!("{}", tally.report("deep", seed));
-    assert!(tally.fast_callbacks < tally.fast_accesses, "no direct fast-window access");
+    tally.assert_agreement();
     let killed = deep_mutant_controls(&cases, &traces);
-    eprintln!("deep mutant controls killed: {killed}/2 (z3 concrete constant, lean exit trace)");
+    eprintln!("deep mutant controls killed: {killed}/2 (z3 concrete constant, lean later-input call exit)");
 }
 
 /// The two solver mutants: a wrong concrete return constant must be `sat` for
@@ -772,13 +833,25 @@ fn deep_mutant_controls(cases: &[Case], traces: &[Vec<Vec<Snapshot>>]) -> usize 
     let status = z3_statuses(&[&wrong]).expect("Z3 mutant");
     assert_eq!(status, ["sat"], "Z3 accepted a wrong return constant\n{}", case.describe());
 
-    let (case, trace) = cases.iter().zip(traces).find(|(c, _)| !c.has_float()).expect("a Lean case");
+    // Corrupt the final exit of a later input's multi-exit (call) trace: Lean must
+    // reject exactly that example, which needs every input and every exit checked.
+    let (case, trace, j) = cases.iter().zip(traces)
+        .filter(|(c, _)| !c.has_float())
+        .find_map(|(c, t)| (1..t.len()).find(|&j| t[j].len() > 1).map(|j| (c, t, j)))
+        .expect("a Lean case whose later input takes a call");
     let mut corrupted = trace.clone();
-    let last = corrupted[0].last_mut().expect("nonempty trace");
+    let last = corrupted[j].last_mut().expect("nonempty trace");
     let (&reg, value) = last.regs.iter().next().expect("registers");
     last.regs.insert(reg, flip_low_bit(value));
-    let source = lean_source(&[(case, corrupted.as_slice())]);
-    assert!(run_lean(&source).is_err(), "Lean accepted a corrupted register\n{}", case.describe());
+    let (source, _) = lean_source(&[(case, corrupted.as_slice())]);
+    let marker = format!("-- case {} input {j}", case.index);
+    let line = source.lines().position(|l| l == marker).expect("example marker") + 2;
+    let error = run_lean(&source).expect_err("Lean accepted a corrupted call-continuation exit");
+    assert!(
+        error.contains(&format!(":{line}:")) && error.contains("decide"),
+        "Lean must reject the corrupted example at line {line} by `decide`:\n{error}\n{}",
+        case.describe()
+    );
     2
 }
 
@@ -841,19 +914,26 @@ fn bit(width: Width, index: u16) -> Option<Bits> {
     Bits::one_hot(width, index)
 }
 
-/// A JIT built from `mutant` (or, with `Detached`, the original wiring) disagrees
-/// with the reference run of the original on some input.
+/// A JIT built from `mutant` (or, with `Detached`, the original wiring) completes
+/// every exit of some input and still disagrees with the reference run of the
+/// original: an execution error is not a semantic kill.
 fn native_kills(case: &Case, mutant: Option<Function>, window: Window) -> bool {
     let faulty = with(case, mutant.unwrap_or_else(|| case.function.clone()));
     let options = CompileOptions { fast_regions: usize::from(window != Window::Callbacks) };
     let Ok(jit) = Native::compile_with(&faulty.function, options) else { return false };
-    case.inputs.iter().any(|input| native(&faulty, input, &jit, window).trace != reference(case, input).trace)
+    case.inputs.iter().any(|input| {
+        let trace = native(&faulty, input, &jit, window).trace;
+        trace.iter().all(|snapshot| snapshot.exit.is_ok()) && trace != reference(case, input).trace
+    })
 }
 
-/// The SAT oracle refutes `mutant` against the reference run of the original.
+/// The SAT oracle returns a counterexample for `mutant` against the reference
+/// run of the original; a budget or export error is not a kill.
 fn sat_kills(case: &Case, mutant: Function) -> bool {
     let faulty = with(case, mutant);
-    case.inputs.iter().any(|input| sat_check(&faulty, input, &reference(case, input).trace[0]).is_err())
+    case.inputs.iter().any(|input| {
+        matches!(sat_verdict(&faulty, input, &reference(case, input).trace[0]), Ok(Verdict::Counterexample(_)))
+    })
 }
 
 type Row = (&'static str, &'static str, fn(&Case) -> Option<bool>);

@@ -182,8 +182,12 @@ pub struct Case {
 }
 
 impl Case {
-    pub fn has_calls(&self) -> bool {
-        self.function.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }))
+    /// Every exit is a `return`: no call, indirect jump or trap exit.
+    pub fn returns_only(&self) -> bool {
+        self.function.blocks.iter().all(|b| match b.term {
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => true,
+            Term::Call { .. } | Term::IndirectJump { .. } | Term::TrapExit(_) => false,
+        })
     }
 
     /// No register or memory instructions.
