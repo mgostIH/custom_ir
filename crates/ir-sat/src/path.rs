@@ -82,7 +82,6 @@ pub(crate) enum Encode {
 enum Stop {
     Unsupported,
     Limit,
-    Invalid(String),
 }
 
 type ResultOf<T> = Result<T, Stop>;
@@ -118,7 +117,6 @@ pub(crate) fn encode_detailed(
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
         Err(Stop::Limit) => Ok(Encode::Limit),
-        Err(Stop::Invalid(error)) => Err(error),
     }
 }
 
@@ -559,6 +557,28 @@ impl Encoder<'_, '_> {
         self.check()
     }
 
+    /// Narrows `reach` to where an ordinary RAM access completes (see
+    /// [`memory::valid_ram_access`]): by its `address` term when encoded, otherwise by
+    /// the address facts; neither deciding it makes the path imprecise.
+    fn complete_in_ram(
+        &mut self,
+        facts: &ValueAnalysis,
+        site: (BlockId, usize),
+        arg: &Operand,
+        address: Option<Expr>,
+        access: Access,
+        reach: &mut Expr,
+    ) {
+        let valid = match address {
+            Some(address) => memory::valid_ram_access(&mut self.s, address, access),
+            None => facts.operand(site.0, arg).filter(|&fact| memory::never_faults(fact, access)).map(|_| self.s.tt()),
+        };
+        match valid {
+            Some(valid) => *reach = self.s.and2(*reach, valid),
+            None => self.lose(*reach),
+        }
+    }
+
     fn lose(&mut self, reach: Expr) {
         self.lost = self.s.or2(self.lost, reach);
     }
@@ -599,17 +619,12 @@ impl Encoder<'_, '_> {
                 } else if self.plain_ram {
                     // Its value is unused, but under the RAM contract the access may
                     // fault: the path goes on only where it does not.
-                    let valid = match self.operand(&inst.args[0]) {
-                        Ok(address) => memory::valid_ram_access(&mut self.s, address, *access),
+                    let address = match self.operand(&inst.args[0]) {
+                        Ok(address) => Some(address),
                         Err(Stop::Limit) => return Err(Stop::Limit),
-                        Err(Stop::Unsupported | Stop::Invalid(_)) => facts.operand(site.0, &inst.args[0])
-                            .filter(|&fact| memory::never_faults(fact, *access))
-                            .map(|_| self.s.tt()),
+                        Err(Stop::Unsupported) => None,
                     };
-                    match valid {
-                        Some(valid) => *reach = self.s.and2(*reach, valid),
-                        None => self.lose(*reach),
-                    }
+                    self.complete_in_ram(facts, site, &inst.args[0], address, *access, reach);
                 }
             }
             Op::WriteMem(access) => {
@@ -627,7 +642,7 @@ impl Encoder<'_, '_> {
                     operands.push(match self.operand(arg) {
                         Ok(word) => Some(word),
                         Err(Stop::Limit) => return Err(Stop::Limit),
-                        Err(Stop::Unsupported | Stop::Invalid(_)) => None,
+                        Err(Stop::Unsupported) => None,
                     });
                 }
                 let effect = self.memory.store(&mut self.s, &mut state.memory, site, *access, &operands);
@@ -635,6 +650,10 @@ impl Encoder<'_, '_> {
                     *reach = self.s.and2(*reach, valid);
                 } else {
                     self.lose(*reach);
+                }
+                // A store to a tracked cell carries its own validity in `effect`.
+                if self.plain_ram && offset.is_none() {
+                    self.complete_in_ram(facts, site, &inst.args[0], operands[0], *access, reach);
                 }
             }
             Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
@@ -667,7 +686,8 @@ impl Encoder<'_, '_> {
         };
         self.work.charge(work)?;
         for result in &inst.results { self.work.charge(usize::from(result.width.bits()))?; }
-        let words = word::lower(&mut self.s, &inst.op, &args).map_err(Stop::Invalid)?;
+        // Operations that reach here always lower, except carry chains too wide to lower.
+        let words = word::lower(&mut self.s, &inst.op, &args).map_err(|_| Stop::Unsupported)?;
         for (binding, word) in inst.results.iter().zip(words) {
             self.values.insert(binding.id, word);
         }

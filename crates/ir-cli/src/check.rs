@@ -399,16 +399,15 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
 /// `bbN` or, with source names, a block label. A label spelled like the printed number
 /// of another of the `blocks` blocks is ambiguous.
 fn resolve_block(names: Option<&Names>, blocks: usize, text: &str) -> Result<BlockId, String> {
-    let printed = match text.strip_prefix("bb").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
-        Some(digits) => Some(BlockId(digits.parse().map_err(|_| format!("block number {text:?} is out of range"))?)),
-        None => None,
-    };
+    let digits = text.strip_prefix("bb").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    let printed = digits.and_then(|digits| digits.parse().ok()).map(BlockId);
     let label = names.and_then(|names| names.blocks.get(text).copied());
     match (printed, label) {
         (Some(number), Some(label)) if number != label && (number.0 as usize) < blocks => {
             Err(format!("ambiguous block {text:?}: the label of bb{}, or the printed block bb{}", label.0, number.0))
         }
         (_, Some(id)) | (Some(id), None) => Ok(id),
+        (None, None) if digits.is_some() => Err(format!("block number {text:?} is out of range")),
         (None, None) if names.is_some() => Err(format!("expected a block bbN or a block label, got {text:?}")),
         (None, None) => Err(format!("expected a block bbN, got {text:?}")),
     }

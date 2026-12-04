@@ -570,9 +570,17 @@ impl Engine {
     }
 
     /// Applies an opaque call (see [`OpaqueCalls`]) to `state`: records the observation
-    /// and installs the shared post-call registers and RAM.
-    fn opaque_call(&mut self, state: &mut State, context: Term, target: Term) -> Result<(), String> {
+    /// and installs the shared post-call registers and RAM. Returns `false` for a call
+    /// outside the model that no input reaches (the path ends there).
+    fn opaque_call(&mut self, state: &mut State, context: Term, target: Term) -> Result<bool, String> {
         let Some(opaque) = self.opaque.clone() else { return Err("RAM equivalence does not model calls".into()) };
+        let kept = match self.frame_at_call(state) {
+            Ok(kept) => kept,
+            Err(what) => {
+                self.unreachable_or(state.path, &what)?;
+                return Ok(false);
+            }
+        };
         let ordinal = state.events.len();
         let s = &mut self.s;
         let context = low(s, context, 32);
@@ -587,19 +595,8 @@ impl Engine {
         state.events.push(Observed { tag, value, ram: state.memory });
         let (registers, fresh) = self.after_call(ordinal);
         let s = &mut self.s;
-        // The frame bytes still allocated at the call, `[sp, entry sp)`.
         let mut ram = fresh;
-        if let (Some((_, size, entry)), Some(sp)) = (self.window, self.sp_reg) {
-            let width = s.width(entry);
-            let depth = s.bvsub(entry, state.registers[&sp]);
-            let depth = s.bv_value(depth).and_then(|d| d.to_u64())
-                .ok_or("RAM equivalence: an opaque call with the stack pointer at no constant offset from entry")?;
-            let kept = kept_frame(depth, width, size)
-                .ok_or("RAM equivalence: an opaque call with the stack pointer outside the private frame")?;
-            let entry = low(s, entry, 64);
-            if kept > MAX_KEPT_FRAME {
-                return Err(format!("RAM equivalence: an opaque call keeps {kept} frame bytes (at most {MAX_KEPT_FRAME})"));
-            }
+        if let Some((kept, entry)) = kept {
             for k in 1..=kept {
                 let offset = s.bv_u64(k, 64);
                 let at = s.bvsub(entry, offset);
@@ -613,16 +610,36 @@ impl Engine {
                 *value = registers[id];
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// The frame bytes still allocated at an opaque call, `[sp, entry sp)`, as their count
+    /// and the 64-bit entry stack pointer; `None` without a private stack.
+    fn frame_at_call(&mut self, state: &State) -> Result<Option<(u64, Term)>, String> {
+        let (Some((_, size, entry)), Some(sp)) = (self.window, self.sp_reg) else { return Ok(None) };
+        let s = &mut self.s;
+        let width = s.width(entry);
+        let depth = s.bvsub(entry, state.registers[&sp]);
+        let depth = s.bv_value(depth).and_then(|d| d.to_u64())
+            .ok_or("RAM equivalence: an opaque call with the stack pointer at no constant offset from entry")?;
+        let kept = kept_frame(depth, width, size)
+            .ok_or("RAM equivalence: an opaque call with the stack pointer outside the private frame")?;
+        if kept > MAX_KEPT_FRAME {
+            return Err(format!("RAM equivalence: an opaque call keeps {kept} frame bytes (at most {MAX_KEPT_FRAME})"));
+        }
+        Ok(Some((kept, low(s, entry, 64))))
     }
 
     /// Drops a path that reaches an operation outside the model when no input takes it
-    /// (a merged state can carry an arm that no single path reaches); otherwise reports
-    /// `what`.
+    /// (a path condition need not fold to false where none does: merged states, or arms
+    /// excluded only by the contract's domain); otherwise reports `what`.
     fn unreachable_or(&mut self, path: Term, what: &str) -> Result<(), String> {
         match self.s.check_sat_assuming(&[self.domain, path]) {
             SolveResult::Unsat(_) => Ok(()),
-            SolveResult::Sat(_) | SolveResult::Unknown(_) => Err(what.into()),
+            SolveResult::Sat(_) => Err(what.into()),
+            SolveResult::Unknown(reason) => {
+                Err(format!("RAM equivalence inconclusive: {reason}, deciding whether a path reaches this: {what}"))
+            }
         }
     }
 
@@ -785,8 +802,13 @@ impl Engine {
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect) => {
                         let args: Vec<Term> = inst.args.iter().map(|a| state.operand(s, a)).collect();
-                        let values = word::lower(s, pure, &args)?;
-                        state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
+                        match word::lower(s, pure, &args) {
+                            Ok(values) => state.values.extend(inst.results.iter().map(|r| r.id).zip(values)),
+                            Err(what) => {
+                                self.unreachable_or(state.path, &format!("RAM equivalence: {what}"))?;
+                                continue 'path;
+                            }
+                        }
                     }
                 }
                 if is_false(&self.s, state.path) {
@@ -835,7 +857,9 @@ impl Engine {
                         let elsewhere = self.s.not(named);
                         state.path = self.s.and2(state.path, elsewhere);
                     }
-                    self.opaque_call(&mut state, context, target)?;
+                    if !self.opaque_call(&mut state, context, target)? {
+                        continue;
+                    }
                     paths.enter(&mut self.s, f, (block, epoch, depths), state, continuation);
                 }
                 ast::Term::TrapExit(_) => {

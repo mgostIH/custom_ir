@@ -7,7 +7,7 @@
 //! the original exit, so a callee that returns elsewhere still leaves the function
 //! exactly as before. A callee written against the call convention directly returns with
 //! a value-less `ret` ([`CalleeReturn::Ret`]); its `indirect_jump`s leave the function.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ir_core::{
     ast::{Binary, Binding, Bits, Block, BlockId, Edge, Function, Inst, Op, Operand, Term, ValueId, Width},
@@ -53,14 +53,18 @@ pub fn inline_call(caller: &Function, at: BlockId, callee: &Function, back: Call
         CalleeReturn::Ret if !callee.returns.is_empty() => return Err(format!("callee @{} returns values", callee.name)),
         CalleeReturn::Jump(_) | CalleeReturn::Ret => {}
     }
-    // Value IDs as u64, so only an ID that is actually renumbered can run out.
-    let shift = next_value(caller);
-    let widths = value_widths(callee);
-    let mut next = shift + next_value(callee);
-    let id = |n: u64| u32::try_from(n).map(ValueId).map_err(|_| "value IDs exhausted".to_owned());
+    // Callee values, then new flags, take the lowest IDs the caller does not use.
+    let mut ids = FreeIds { used: value_widths(caller).into_keys().map(|id| id.0).collect(), next: 0 };
+    let mut renamed = BTreeMap::new();
+    let mut widths = BTreeMap::new();
+    for (old, width) in value_widths(callee) {
+        let new = ids.take()?;
+        renamed.insert(old, new);
+        widths.insert(new, width);
+    }
+    let id = |old: ValueId| renamed.get(&old).copied().ok_or_else(|| format!("undefined value %{}", old.0));
     let mut fresh = |width: Width, out: &mut Vec<Binding>| -> Result<Operand, String> {
-        let fresh = id(next)?;
-        next += 1;
+        let fresh = ids.take()?;
         out.push(Binding { id: fresh, width });
         Ok(Operand::Value(fresh))
     };
@@ -71,10 +75,10 @@ pub fn inline_call(caller: &Function, at: BlockId, callee: &Function, back: Call
     let value = |op: &Operand| -> Result<Operand, String> {
         Ok(match op {
             Operand::Imm(bits) => Operand::Imm(bits.clone()),
-            Operand::Value(value) => Operand::Value(id(u64::from(value.0) + shift)?),
+            Operand::Value(value) => Operand::Value(id(*value)?),
         })
     };
-    let binding = |b: &Binding| -> Result<Binding, String> { Ok(Binding { id: id(u64::from(b.id.0) + shift)?, width: b.width }) };
+    let binding = |b: &Binding| -> Result<Binding, String> { Ok(Binding { id: id(b.id)?, width: b.width }) };
     let mut out = caller.clone();
     out.blocks[at.0 as usize].term = Term::Jump(Edge { block: BlockId(base), args: Vec::new() });
     let mut exits = Vec::new();
@@ -108,7 +112,7 @@ pub fn inline_call(caller: &Function, at: BlockId, callee: &Function, back: Call
                     continue;
                 };
                 let mut equal = |operand: &Operand, expected: u64, insts: &mut Vec<Inst>| -> Result<Operand, String> {
-                    let width = operand_width(operand, &widths, shift)?;
+                    let width = operand_width(operand, &widths)?;
                     let mut results = Vec::new();
                     let flag = fresh(Width::B1, &mut results)?;
                     let constant = Bits::from_u64(width, expected);
@@ -207,9 +211,22 @@ pub fn is_acyclic(f: &Function) -> bool {
     true
 }
 
-/// One more than the largest value ID of `f`.
-fn next_value(f: &Function) -> u64 {
-    value_widths(f).keys().next_back().map_or(0, |id| u64::from(id.0) + 1)
+/// Value IDs outside `used`, lowest first.
+struct FreeIds {
+    used: BTreeSet<u32>,
+    next: u64,
+}
+
+impl FreeIds {
+    fn take(&mut self) -> Result<ValueId, String> {
+        while let Ok(id) = u32::try_from(self.next) {
+            self.next += 1;
+            if !self.used.contains(&id) {
+                return Ok(ValueId(id));
+            }
+        }
+        Err("value IDs exhausted".into())
+    }
 }
 
 fn value_widths(f: &Function) -> BTreeMap<ValueId, Width> {
@@ -218,13 +235,11 @@ fn value_widths(f: &Function) -> BTreeMap<ValueId, Width> {
     params.chain(results).map(|b| (b.id, b.width)).collect()
 }
 
-/// The width of a renumbered callee operand.
-fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>, shift: u64) -> Result<Width, String> {
+/// The width of an inlined callee operand (`widths` by new value ID).
+fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>) -> Result<Width, String> {
     match op {
         Operand::Imm(bits) => Ok(bits.width()),
-        Operand::Value(id) => u64::from(id.0).checked_sub(shift).and_then(|original| u32::try_from(original).ok())
-            .and_then(|original| widths.get(&ValueId(original)).copied())
-            .ok_or_else(|| format!("undefined value %{}", id.0)),
+        Operand::Value(id) => widths.get(id).copied().ok_or_else(|| format!("undefined value %{}", id.0)),
     }
 }
 

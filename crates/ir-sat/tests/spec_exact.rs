@@ -585,3 +585,35 @@ fn arms_that_fold_on_each_path_fold_when_merged() -> Result<(), String> {
     }];
     prove(&binary, &spec, &contract, ExactLimits::default())
 }
+
+#[test]
+fn merged_arms_only_a_solver_rules_out_still_verify() -> Result<(), String> {
+    // `and %a, %b` is zero on each arm, which the merged operands do not fold to.
+    let masked = |tail: &str| parse(&format!("fn @masked(%x: bv1, %v: bv64, %w: bv64) -> bv8 {{
+        entry:
+            %nv: bv64 = not %v
+            %nw: bv64 = not %w
+            br_if %x, join(%v, %nv), join(%w, %nw)
+        join(%a: bv64, %b: bv64):
+            %mask: bv64 = and %a, %b
+            {tail}
+    }}"));
+    let spec = |value: u8| parse(&format!("fn @spec(%x: bv1, %v: bv64, %w: bv64) -> bv8 {{ entry: ret {value}:bv8 }}"));
+    // An operation without a lowering on the dead arm.
+    let wide = masked("%zero: bv1 = eq %mask, 0:bv64
+            br_if %zero, done, dead
+        done:
+            ret 0:bv8
+        dead:
+            %s: bv65535, %c: bv1, %o: bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
+            ret 0:bv8")?;
+    prove(&wide, &spec(0)?, &arms_contract(Width::B64), ExactLimits::default())?;
+    // A table read at an address with no small domain once merged: the eager DRAT
+    // encoding covers the one mapped byte instead of the domain.
+    let rom = masked("%at: bv64 = add %mask, 0xffffffffffffffff:bv64
+            %byte: bv8 = read_mem[bv8, le, align=1] %at
+            ret %byte")?;
+    let mut contract = arms_contract(Width::B64);
+    contract.regions = vec![Region { base: u64::MAX, bytes: vec![Byte { value: 1, free: 0 }], kind: RegionKind::ReadOnly }];
+    prove(&rom, &spec(1)?, &contract, ExactLimits::default())
+}

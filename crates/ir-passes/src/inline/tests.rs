@@ -151,14 +151,12 @@ fn a_callee_that_never_returns_drops_the_continuation() -> Result<(), String> {
     let mut host = Registers(BTreeMap::new());
     let exit = Executable::new(&inlined.function)?.start(&[Bits::from_u64(Width::B1, 0)])?.run(&mut host, 100)?;
     assert_eq!(exit, Exit::IndirectJump(Address { context: THUMB, pc: 0x3000 }));
-    // The largest value ID needs no renumbering for a callee without values.
+    // Callee values take IDs the caller leaves free, even below its largest one.
     let numbered = parse("fn @f() -> () {\n entry:\n %4294967295: bv8 = const 0:bv8\n call 1:bv32, 0x2000:bv32, back\n back:\n ret\n}")?;
-    let empty = parse("fn @e() -> () { entry:\n ret\n}")?;
-    let inlined = inline_call(&numbered, BlockId(0), &empty, CalleeReturn::Ret)?;
-    assert_eq!(inlined.function.blocks.len(), 3);
     let valued = parse("fn @v() -> () {\n entry:\n %0: bv8 = const 1:bv8\n ret\n}")?;
-    let exhausted = inline_call(&numbered, BlockId(0), &valued, CalleeReturn::Ret).expect_err("no ID left to renumber %0");
-    assert!(exhausted.contains("value IDs exhausted"), "{exhausted}");
+    let inlined = inline_call(&numbered, BlockId(0), &valued, CalleeReturn::Ret)?;
+    let ids: Vec<u32> = inlined.function.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| &i.results).map(|r| r.id.0).collect();
+    assert_eq!(ids, [u32::MAX, 0]);
     Ok(())
 }
 

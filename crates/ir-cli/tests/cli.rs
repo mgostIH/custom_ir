@@ -320,5 +320,11 @@ fn check_accepts_source_labels_and_value_names() {
     let lone = run(lone.to_str().expect("UTF-8 temporary path"), &["--reach", "bb9"]);
     assert_eq!(lone.status.code(), Some(0), "{}{}", text(&lone.stdout), text(&lone.stderr));
     assert!(text(&lone.stdout).contains("reach bb0 (bb9): REACHABLE"), "{}", text(&lone.stdout));
+    // Or a block number too large to print.
+    let huge = dir.join("huge.ir");
+    std::fs::write(&huge, "fn @f() -> () {\n bb4294967296:\n ret\n}").expect("write IR");
+    let huge = run(huge.to_str().expect("UTF-8 temporary path"), &["--reach", "bb4294967296"]);
+    assert_eq!(huge.status.code(), Some(0), "{}{}", text(&huge.stdout), text(&huge.stderr));
+    assert!(text(&huge.stdout).contains("reach bb0 (bb4294967296): REACHABLE"), "{}", text(&huge.stdout));
     std::fs::remove_dir_all(&dir).expect("remove temporary directory");
 }

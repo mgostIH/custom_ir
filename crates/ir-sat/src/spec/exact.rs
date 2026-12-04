@@ -448,7 +448,9 @@ impl Engine<'_> {
                             + inst.results.iter().map(|r| usize::from(r.width.bits())).sum::<usize>();
                         let factor = operation_factor(&self.s, pure, &args);
                         self.spend(bits.saturating_mul(factor))?;
-                        let values = word::lower(&mut self.s, pure, &args)?;
+                        // Like floating point, an operation without a lowering ends the path
+                        // unsuccessfully (an arm no input reaches, on a merged state).
+                        let Ok(values) = word::lower(&mut self.s, pure, &args) else { continue 'path };
                         state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
                     }
                 }

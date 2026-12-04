@@ -5,7 +5,7 @@
 //! oversized shifts follow SMT-LIB2, `clz`/`ctz` of zero is the width, `byte_select`
 //! reads zero for an index past the source (or past its first 256 bytes).
 use ir_core::ast::{Binary, Bits, Op, Unary, Width};
-use sat_smt::{BvVal, Term, Terms};
+use sat_smt::{BvVal, MAX_WIDTH, Term, Terms};
 
 pub(crate) fn bv_of(bits: &Bits) -> BvVal {
     BvVal::from_le_bytes(&bits.to_le_bytes(), u32::from(bits.width().bits()))
@@ -148,8 +148,12 @@ fn concat_high_first(t: &mut Terms, parts: impl Iterator<Item = Term>) -> Term {
     out.unwrap_or_else(|| t.bv_zero(1))
 }
 
-fn carry(t: &mut Terms, a: Term, b: Term, input: Term, subtract: bool) -> Vec<Term> {
+fn carry(t: &mut Terms, a: Term, b: Term, input: Term, subtract: bool) -> Result<Vec<Term>, String> {
     let w = t.width(a);
+    // The carry out is the top bit of a sum one bit wider.
+    if w >= MAX_WIDTH {
+        return Err(format!("a {w}-bit carry chain exceeds the solver's width limit"));
+    }
     let (wa, wb, wi) = (t.zext(a, 1), t.zext(b, 1), t.zext(input, w));
     let wide = if subtract {
         let d = t.bvsub(wa, wb);
@@ -167,18 +171,19 @@ fn carry(t: &mut Terms, a: Term, b: Term, input: Term, subtract: bool) -> Vec<Te
     let flipped = t.not(flipped);
     let overflow = t.and2(related, flipped);
     let overflow = flag(t, overflow);
-    vec![result, out, overflow]
+    Ok(vec![result, out, overflow])
 }
 
 /// The results of a total pure operation, in binding order. Floating point and
-/// architectural operations have no lowering.
+/// architectural operations have no lowering, nor do carry chains as wide as the
+/// solver's widest bitvector.
 pub(crate) fn lower(t: &mut Terms, op: &Op, args: &[Term]) -> Result<Vec<Term>, String> {
     let arg = |i: usize| args.get(i).copied().ok_or_else(|| format!("missing operand {i}"));
     Ok(vec![match op {
         Op::Const(bits) => constant(t, bits),
         Op::Unary(u) => unary(t, *u, arg(0)?),
         Op::Binary(b) => binary(t, *b, arg(0)?, arg(1)?),
-        Op::Adc | Op::Sbb => return Ok(carry(t, arg(0)?, arg(1)?, arg(2)?, matches!(op, Op::Sbb))),
+        Op::Adc | Op::Sbb => return carry(t, arg(0)?, arg(1)?, arg(2)?, matches!(op, Op::Sbb)),
         Op::Select => {
             let c = is_set(t, arg(0)?);
             t.ite(c, arg(1)?, arg(2)?)

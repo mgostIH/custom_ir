@@ -587,6 +587,29 @@ fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
     let long = parse(&symbolic.replace("trap_exit[7]", "jump d1\n d1:\n jump d2\n d2:\n ret 0:bv1"))?;
     let limits = RamLimits { max_states: 5, max_blocks: 5, ..RamLimits::default() };
     assert!(verify_ram_equivalence(&long, &zero, &FLAT, limits)?.is_none());
+    // `and %a, %b` is zero on each arm, which the merged operands do not fold to.
+    let masked = |dead: &str| parse(&format!("fn @masked(%x: bv1, %v: bv64, %w: bv64) -> bv1 {{
+        entry:
+            %nv: bv64 = not %v
+            %nw: bv64 = not %w
+            br_if %x, join(%v, %nv), join(%w, %nw)
+        join(%a: bv64, %b: bv64):
+            %mask: bv64 = and %a, %b
+            %zero: bv1 = eq %mask, 0:bv64
+            br_if %zero, ok, dead
+        ok:
+            ret 0:bv1
+        dead:
+            {dead}
+    }}"));
+    let zero = parse("fn @zero(%x: bv1, %v: bv64, %w: bv64) -> bv1 { entry: ret 0:bv1 }")?;
+    // An operation without a lowering on the dead arm.
+    let wide = masked("%s: bv65535, %c: bv1, %o: bv1 = adc 0:bv65535, 0:bv65535, 0:bv1\n ret 0:bv1")?;
+    equivalent(&wide, &zero, &FLAT)?;
+    // Deciding the arm is dead needs gates; without them the check is inconclusive.
+    let limits = RamLimits { max_gates: 0, ..RamLimits::default() };
+    let error = verify_ram_equivalence(&masked("trap_exit[7]")?, &zero, &FLAT, limits).expect_err("no gates");
+    assert!(error.contains("inconclusive"), "{error}");
     Ok(())
 }
 
@@ -782,6 +805,23 @@ fn opaque_calls_keep_the_whole_allocated_frame() -> Result<(), String> {
     let error = verify_ram_equivalence(&deep(130, 1)?, &deep(130, 1)?, &contract, RamLimits::default())
         .expect_err("stack pointer below the frame");
     assert!(error.contains("outside the private frame"), "{error}");
+    // Unless no input reaches the call: entry SP is 128 in every input of this contract.
+    let dead = parse("fn @dead() -> bv8 {
+        entry:
+            %sp: bv8 = read_reg[13, bv8]
+            %bottom: bv1 = eq %sp, 0:bv8
+            br_if %bottom, low, done
+        low:
+            %up: bv8 = add %sp, 1:bv8
+            write_reg[13, bv8] %up
+            call 1:bv32, 0x2000:bv32, back
+        back:
+            write_reg[13, bv8] %sp
+            ret 0:bv8
+        done:
+            ret 0:bv8
+    }")?;
+    equivalent(&dead, &dead, &contract)?;
     Ok(())
 }
 
