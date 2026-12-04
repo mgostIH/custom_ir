@@ -347,6 +347,44 @@ fn addresses_chosen_by_a_branch_on_the_stack_pointer_depend_on_it() -> Result<()
     }")?;
     let cex = mismatch(&cancelled, &never, &frame)?;
     assert_eq!(cex.registers[&SP].low_u64(), 8);
+    // A register written differently on each side of the branch carries the choice
+    // past the join, without block arguments.
+    let arms = |tail: &str| format!("fn @f() -> bv1 {{
+        entry:
+            %sp: bv64 = read_reg[13, bv64]
+            %hit: bv1 = eq %sp, 8:bv64
+            br_if %hit, low, high
+        low:
+            write_reg[14, bv64] 0:bv64
+            jump join
+        high:
+            write_reg[14, bv64] 0xffffffffffffffff:bv64
+            jump join
+        join:
+            {tail}
+    }}");
+    let through_register = parse(&arms("%p: bv64 = read_reg[14, bv64]
+            %x: bv8 = read_mem[bv8, le, align=1] %p
+            ret %hit"))?;
+    let cex = mismatch(&through_register, &parse(&arms("ret 0:bv1"))?, &frame)?;
+    assert_eq!(cex.registers[&SP].low_u64(), 8);
+    // After the join, an overwrite of the byte that held a chosen value is chosen by
+    // nobody: the load through it stays out of the frame, as in the base case.
+    let overwritten = |tail: &str| format!("fn @f() -> bv1 {{
+        entry:
+            %sp: bv64 = read_reg[13, bv64]
+            %hit: bv1 = eq %sp, 8:bv64
+            br_if %hit, join(1:bv8), join(2:bv8)
+        join(%v: bv8):
+            write_mem[bv8, le, align=1] 16:bv64, %v
+            write_mem[bv8, le, align=1] 16:bv64, 0:bv8
+            {tail}
+    }}");
+    let reload = parse(&overwritten("%q: bv8 = read_mem[bv8, le, align=1] 16:bv64
+            %p: bv64 = zext[bv64] %q
+            %x: bv8 = read_mem[bv8, le, align=1] %p
+            ret %hit"))?;
+    equivalent(&reload, &parse(&overwritten("ret 0:bv1"))?, &frame)?;
     // A stack pointer wider than 64 bits has no frame in the 64-bit address space.
     let wide = parse("fn @f() -> bv8 { entry: %sp: bv128 = read_reg[13, bv128]\n ret 0:bv8 }")?;
     let error = verify_ram_equivalence(&wide, &wide, &frame, RamLimits::default()).err().ok_or("expected an error")?;
