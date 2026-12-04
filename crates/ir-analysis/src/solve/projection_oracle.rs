@@ -109,34 +109,60 @@ impl<'g> Reference<'g> {
         self.reach[a.0][b.0] && self.reach[b.0][a.0]
     }
 
-    /// SCCs with their number of distinct nodes receiving an internal displacing
-    /// affine edge: 0 (copy or alignment cycles), 1 (one source) or more.
-    fn cyclic_sources(&self) -> Vec<usize> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for n in (0..self.g.count).map(Node) {
-            let members: Vec<Node> = (0..self.g.count).map(Node).filter(|&m| self.same(n, m)).collect();
-            let cyclic = members.len() > 1 || self.into[n.0].iter().any(|&(base, _)| base == n);
-            if !cyclic || !seen.insert(members[0]) {
-                continue;
-            }
-            out.push(members.iter().filter(|&&m| {
-                self.into[m.0].iter().any(|&(base, edge)| self.same(base, m) && displaces(edge))
-            }).count());
-        }
-        out
+    /// The SCC's least node, as its identity.
+    fn representative(&self, n: Node) -> Node {
+        (0..self.g.count).map(Node).find(|&m| self.same(n, m)).expect("a node is in its own SCC")
     }
 
-    fn project(&self) -> Rows {
+    /// The class production's classifier should give an SCC, for coverage
+    /// accounting only: the walks never consult it. Its sources are the distinct
+    /// nodes receiving an internal affine edge; it shifts if any of those edges
+    /// displaces.
+    fn class(&self, representative: Node) -> Class {
+        let mut sources = 0;
+        let mut shifts = false;
+        for m in (0..self.g.count).map(Node).filter(|&m| self.same(m, representative)) {
+            let internal: Vec<Edge> = self.into[m.0].iter()
+                .filter(|&&(base, edge)| self.same(base, m) && matches!(edge, Edge::Affine(_)))
+                .map(|&(_, edge)| edge)
+                .collect();
+            sources += usize::from(!internal.is_empty());
+            shifts |= internal.into_iter().any(displaces);
+        }
+        match (shifts, sources) {
+            (false, _) => Class::NoShift,
+            (true, 1) => Class::OneSource,
+            (true, _) => Class::General,
+        }
+    }
+
+    /// Projected rows, and the SCCs whose internal edges some walk took.
+    fn project(&self) -> (Rows, BTreeSet<Node>) {
         let mut rows = Rows::new();
+        let mut traversed = BTreeSet::new();
         for observation @ &(at, field, target) in &self.g.fields {
             let origins = self.g.field_origins.get(observation).cloned().unwrap_or_default();
             let mut widened = BTreeSet::new();
-            let mut walk = Walk { reference: self, field, target, origins: &origins, rows: &mut rows, widened: &mut widened };
+            let mut walk = Walk {
+                reference: self, field, target, origins: &origins, rows: &mut rows,
+                widened: &mut widened, traversed: &mut traversed,
+            };
             walk.visit(at, field.offset, Kind::Direct, Some(&[at]));
         }
-        rows
+        (rows, traversed)
     }
+
+    /// Classes of the cycles the walks traversed, in SCC order.
+    fn traversed_classes(&self) -> Vec<Class> {
+        self.project().1.into_iter().map(|rep| self.class(rep)).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Class {
+    NoShift,
+    OneSource,
+    General,
 }
 
 struct Walk<'a, 'g> {
@@ -147,6 +173,7 @@ struct Walk<'a, 'g> {
     rows: &'a mut Rows,
     /// Widened states continue independently of their path, so they are visited once.
     widened: &'a mut BTreeSet<(Node, i64, Kind)>,
+    traversed: &'a mut BTreeSet<Node>,
 }
 
 impl Walk<'_, '_> {
@@ -159,6 +186,9 @@ impl Walk<'_, '_> {
                 continue;
             }
             let Some((next, next_kind)) = transfer(edge, offset, kind) else { continue };
+            if same {
+                self.traversed.insert(r.representative(at));
+            }
             if matches!(edge, Edge::Affine(_)) {
                 let row = (next_kind, (base, Field { offset: next, ..self.field }, self.target));
                 self.rows.entry(row).or_default().merge(self.origins);
@@ -215,7 +245,7 @@ fn bucket(rows: &Rows, kinds: &[Kind]) -> BTreeMap<Observation, Witnesses> {
 }
 
 fn agree(g: &Graph, case: &str) -> Result<Rows, String> {
-    let expected = Reference::new(g).project();
+    let (expected, _) = Reference::new(g).project();
     let actual = production(g)?;
     assert_eq!(actual.direct, bucket(&expected, &[Kind::Direct]), "{case}: direct rows");
     assert_eq!(actual.inherited, bucket(&expected, &[Kind::Inherited]), "{case}: inherited rows");
@@ -246,7 +276,7 @@ fn copy_and_alignment_cycle_has_no_displacing_edge() -> Result<(), String> {
     affine(&mut g, p, x, 8, AffineKind::Exact);
     observe(&mut g, y, 4, t, Some(0));
     observe(&mut g, x, 0, t, Some(1));
-    assert_eq!(Reference::new(&g).cyclic_sources(), [0]);
+    assert_eq!(Reference::new(&g).traversed_classes(), [Class::NoShift]);
     golden(&g, t, "no shift", &[
         (Kind::Direct, p, 8, &[1]),
         (Kind::Inherited, p, 8, &[1]),
@@ -266,7 +296,7 @@ fn one_source_cycle_shifts_once_per_visit() -> Result<(), String> {
     affine(&mut g, p, x, 16, AffineKind::Exact);
     observe(&mut g, y, 0, t, Some(0));
     observe(&mut g, x, 0, t, Some(1));
-    assert_eq!(Reference::new(&g).cyclic_sources(), [1]);
+    assert_eq!(Reference::new(&g).traversed_classes(), [Class::OneSource]);
     golden(&g, t, "one exact source", &[
         (Kind::Direct, x, 4, &[0]),
         (Kind::Direct, p, 16, &[1]),
@@ -283,7 +313,7 @@ fn one_source_cycle_shifts_once_per_visit() -> Result<(), String> {
     observe(&mut g, y, 0, t, Some(0));
     observe(&mut g, y, 0x7fff_fffe, t, Some(1)); // Wraps within the word.
     observe(&mut g, y, 1 << 32, t, Some(2)); // Not a canonical word offset.
-    assert_eq!(Reference::new(&g).cyclic_sources(), [1]);
+    assert_eq!(Reference::new(&g).traversed_classes(), [Class::OneSource]);
     golden(&g, t, "one ABI-word source", &[(Kind::Logical, x, 4, &[0])])
 }
 
@@ -300,7 +330,7 @@ fn general_cycle_with_two_sources_closes_at_any_revisited_node() -> Result<(), S
     observe(&mut g, z, 0, t, Some(0));
     observe(&mut g, y, 8, t, Some(1));
     observe(&mut g, x, 0, t, None);
-    assert_eq!(Reference::new(&g).cyclic_sources(), [2]);
+    assert_eq!(Reference::new(&g).traversed_classes(), [Class::General]);
     golden(&g, t, "general", &[
         (Kind::Direct, y, 8, &[0]),
         (Kind::Direct, x, 12, &[0, 1]),
@@ -317,35 +347,49 @@ fn general_cycle_with_two_sources_closes_at_any_revisited_node() -> Result<(), S
 
 #[test]
 fn mixed_alignment_exact_and_abi_word_cycle() -> Result<(), String> {
-    // y = x + 4 (exact), z = align(y), x = word(z + 8) and x = z; q enters z with +16.
+    // y = x + 4 (exact), z = align(y), x = word(z + 8) and x = z inside the cycle.
+    // Entering it: z = q + 16 (exact), z = word(r + 32), x = align(s); w = align(z) leaves it.
     let mut g = Graph::default();
-    let [q, x, y, z, t] = std::array::from_fn(|_| g.fresh());
+    let [q, r, s, w, x, y, z, t] = std::array::from_fn(|_| g.fresh());
     affine(&mut g, x, y, 4, AffineKind::Exact);
     affine(&mut g, y, z, 0, AffineKind::Alignment);
     affine(&mut g, z, x, 8, AffineKind::AbiWord);
     g.flow(z, x);
     affine(&mut g, q, z, 16, AffineKind::Exact);
+    affine(&mut g, r, z, 32, AffineKind::AbiWord);
+    affine(&mut g, s, x, 0, AffineKind::Alignment);
+    affine(&mut g, z, w, 0, AffineKind::Alignment);
     observe(&mut g, x, 0, t, Some(0));
     observe(&mut g, y, 0, t, Some(1));
     observe(&mut g, z, 0, t, Some(2));
-    assert_eq!(Reference::new(&g).cyclic_sources(), [2]);
+    // An aligned demand reaches z here: it continues through q but never through r's ABI word.
+    observe(&mut g, w, 0, t, Some(3));
+    assert_eq!(Reference::new(&g).traversed_classes(), [Class::General]);
     golden(&g, t, "mixed", &[
         (Kind::Direct, x, 4, &[1]),
         (Kind::Direct, q, 16, &[2]),
         (Kind::Inherited, q, 16, &[0]),
         (Kind::Inherited, q, 20, &[1]),
-        (Kind::Aligned, y, 0, &[2]),
-        (Kind::Aligned, x, 4, &[2]),
+        (Kind::Aligned, s, 0, &[0]),
+        (Kind::Aligned, s, 4, &[1, 2, 3]),
+        (Kind::Aligned, x, 4, &[2, 3]),
+        (Kind::Aligned, y, 0, &[2, 3]),
+        (Kind::Aligned, z, 0, &[3]),
+        (Kind::Aligned, q, 16, &[3]),
         (Kind::Logical, z, 8, &[0]),
         (Kind::Logical, z, 12, &[1]),
         (Kind::Logical, q, 24, &[0]),
         (Kind::Logical, q, 28, &[1]),
+        (Kind::Logical, r, 32, &[0, 2]),
+        (Kind::Logical, r, 36, &[1]),
+        (Kind::Logical, r, 40, &[0]),
+        (Kind::Logical, r, 44, &[1]),
     ])
 }
 
 #[test]
 fn seeded_cyclic_graphs_match_the_path_reference() -> Result<(), String> {
-    let mut classes = [0usize; 3];
+    let mut classes = BTreeMap::<Class, usize>::new();
     for seed in 0..600u64 {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut choose = |len: usize| {
@@ -370,12 +414,13 @@ fn seeded_cyclic_graphs_match_the_path_reference() -> Result<(), String> {
                 g.field_origins.entry((at, field, Node(6))).or_default().insert(origin(index));
             }
         }
-        for sources in Reference::new(&g).cyclic_sources() {
-            classes[sources.min(2)] += 1;
+        for class in Reference::new(&g).traversed_classes() {
+            *classes.entry(class).or_default() += 1;
         }
         agree(&g, &format!("seed {seed}"))?;
     }
-    // Every cycle class is exercised, as counted by the reference itself.
-    assert!(classes.iter().all(|&count| count >= 20), "cycle classes {classes:?}");
+    // Walks traverse cycles of every class, as production's rules would classify them.
+    assert!([Class::NoShift, Class::OneSource, Class::General].iter().all(|c| classes.get(c).is_some_and(|&n| n >= 20)),
+        "traversed cycle classes {classes:?}");
     Ok(())
 }
