@@ -312,3 +312,88 @@ fn pointer_and_counter_must_advance_together_on_every_backedge() -> Result<(), S
     assert_eq!((access.count_bound, access.symbolic_bound), (None, None));
     Ok(())
 }
+
+/// `DestroyTask`/`gSprites`/`gBattleMons`: an identity copy (`movs`, lifted
+/// as `x + 0`) is scaled and then added back to its own source. Both spellings
+/// are one index, so the element stride is 40/68/88, not 8/4/8.
+#[test]
+fn identity_copies_combine_into_one_scaled_index() -> Result<(), String> {
+    for (scale, stride) in [
+        ("%a: bv32 = shl %copy, 2:bv32
+          %sum: bv32 = add %a, %copy
+          %scaled: bv32 = shl %sum, 3:bv32", 40),
+        ("%a: bv32 = shl %copy, 4:bv32
+          %sum: bv32 = add %a, %copy
+          %scaled: bv32 = shl %sum, 2:bv32", 68),
+        ("%a: bv32 = shl %copy, 3:bv32
+          %b: bv32 = shl %copy, 1:bv32
+          %ten: bv32 = add %a, %b
+          %sum: bv32 = add %ten, %copy
+          %scaled: bv32 = shl %sum, 3:bv32", 88),
+    ] {
+        let f = parse(&format!(
+            "fn @destroy(%raw: bv32) -> () {{
+            entry:
+                %x: bv32 = and %raw, 15:bv32
+                %copy: bv32, %c: bv1, %v: bv1 = adc %x, 0:bv32, 0:bv1
+                {scale}
+                %addr: bv32 = add %scaled, 0x03005e00:bv32
+                %field: bv32 = add %addr, 8:bv32
+                %h: bv16 = read_mem[bv16, le, align=2] %field
+                ret
+        }}"
+        ))?;
+        let site = Site::Inst(BlockId(0), f.blocks[0].insts.len() - 1);
+        let ids = [f.blocks[0].insts[0].results[0].id, f.blocks[0].insts[1].results[0].id];
+        let a = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+        let access = a.strided[&(ENTRY, site)];
+        assert_eq!(
+            (access.constant_base, access.offset, access.stride, access.count_bound),
+            (Some(0x0300_5e00), 8, stride, Some((0, 15))),
+            "{scale}"
+        );
+        assert!(ids.contains(&access.index), "{scale}");
+    }
+    Ok(())
+}
+
+/// A register written with a scaled index and read back in a successor is the
+/// same SSA value; a call that is not proved to preserve it cuts the trace.
+#[test]
+fn register_reads_trace_ordinary_edges_but_not_unproved_calls() -> Result<(), String> {
+    for (edge, traced) in [("jump after", true), ("call 0:bv32, 8192:bv32, after", false)] {
+        let f = parse(&format!(
+            "fn @task() -> () {{
+            entry:
+                %raw: bv32 = read_reg[0, bv32]
+                %x: bv32 = and %raw, 255:bv32
+                %a: bv32 = shl %x, 2:bv32
+                %sum: bv32 = add %a, %x
+                %scaled: bv32 = shl %sum, 3:bv32
+                write_reg[7, bv32] %scaled
+                write_reg[8, bv32] 0x03005e08:bv32
+                {edge}
+            after:
+                %kept: bv32 = read_reg[7, bv32]
+                %table: bv32 = read_reg[8, bv32]
+                %base: bv32 = sub %table, 8:bv32
+                %addr: bv32, %carry: bv1, %overflow: bv1 = adc %kept, %base, 0:bv1
+                write_mem[bv32, le, align=4] %addr, 0:bv32
+                ret
+        }}"
+        ))?;
+        let x = f.blocks[0].insts[1].results[0].id;
+        let a = analyze(&BTreeMap::from([(ENTRY, f)]), &AAPCS)?;
+        let access = a.strided.get(&(ENTRY, Site::Inst(BlockId(1), 4)));
+        if traced {
+            let access = access.expect("traced register table access");
+            assert_eq!(
+                (access.constant_base, access.offset, access.stride, access.index, access.count_bound),
+                (Some(0x0300_5e00), 0, 40, x, Some((0, 255)))
+            );
+        } else {
+            assert!(access.is_none_or(|access| access.stride != 40), "{access:?}");
+        }
+    }
+    Ok(())
+}

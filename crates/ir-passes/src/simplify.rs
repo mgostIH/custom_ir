@@ -24,11 +24,14 @@ pub(super) fn simplify_tracked(
     mut substituted: impl FnMut(ValueId),
     mut origins: Option<&mut Vec<BlockOrigin>>,
 ) -> Result<(), String> {
+    // Branch idioms read the flags and data result of `sbb x, 0, 0` (`cmp x, #0`).
+    // Fold carry identities only once those tests have been rewritten.
+    let mut carry_identities = false;
     loop {
         let cfg = Cfg::new(f);
         let mut defs = definitions(f);
         let mut fresh = 0;
-        propagate(f, &cfg, &defs, &read, &mut substituted)?;
+        propagate(f, &cfg, &defs, &read, &mut substituted, carry_identities)?;
         let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
         if changed_edges {
             let reachable = Cfg::new(f);
@@ -39,16 +42,19 @@ pub(super) fn simplify_tracked(
             compact_blocks(f, &keep, origins.as_deref_mut());
             continue;
         }
-        if !changed_tests {
-            normalize_addresses(f, &cfg);
-        }
-        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests {
+        let zero_copies = !changed_tests && normalize_addresses(f, &cfg);
+        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests && !zero_copies {
             let merged = merge_jumps(f, &cfg, origins.as_deref_mut());
             let rebuilt = merged.then(|| Cfg::new(f));
             let cfg = rebuilt.as_ref().unwrap_or(&cfg);
             sink_trap_only(f, cfg, &defs, merged);
             if !forward_jumps(f, cfg, origins.as_deref_mut()) {
-                return Ok(());
+                if carry_identities
+                    || !f.blocks.iter().flat_map(|b| &b.insts).any(|i| carry_identity(i).is_some())
+                {
+                    return Ok(());
+                }
+                carry_identities = true;
             }
         }
     }
@@ -193,9 +199,22 @@ fn copy_source<'a>(i: &'a Inst, defs: &Defs) -> Option<&'a Operand> {
         {
             Some(a)
         }
-        (Op::Binary(Or | Xor), [a, b]) if is_zero(a) => Some(b),
-        (Op::Binary(Or | Xor | Shl | LShr | AShr | Rol | Ror), [a, b]) if is_zero(b) => Some(a),
+        (Op::Binary(Or | Xor | Add), [a, b]) if is_zero(a) => Some(b),
+        (Op::Binary(Or | Xor | Add | Sub | Shl | LShr | AShr | Rol | Ror), [a, b]) if is_zero(b) => {
+            Some(a)
+        }
         (Op::Binary(Or | And), [a, b]) if a == b => Some(a),
+        _ => None,
+    }
+}
+
+/// `adc x, 0, 0`, `adc 0, x, 0` and `sbb x, 0, 0` produce `x` exactly, with a
+/// zero carry/borrow and no signed overflow. Live flag uses see those constants.
+fn carry_identity(i: &Inst) -> Option<&Operand> {
+    match (&i.op, i.args.as_slice()) {
+        (Op::Adc, [a, b, carry]) if is_zero(carry) && is_zero(b) => Some(a),
+        (Op::Adc, [a, b, carry]) if is_zero(carry) && is_zero(a) => Some(b),
+        (Op::Sbb, [a, b, borrow]) if is_zero(borrow) && is_zero(b) => Some(a),
         _ => None,
     }
 }
@@ -250,6 +269,7 @@ fn propagate(
     defs: &Defs,
     read: &impl Fn(u64, Access) -> Option<Bits>,
     substituted: &mut impl FnMut(ValueId),
+    carry_identities: bool,
 ) -> Result<(), String> {
     let mut aliases = HashMap::new();
     let mut folded = Vec::new();
@@ -308,6 +328,11 @@ fn propagate(
                 _ => {
                     if let Some(a) = copy_source(i, defs) {
                         aliases.insert(i.results[0].id, a.clone());
+                    } else if let Some(a) = carry_identity(i).filter(|_| carry_identities) {
+                        aliases.insert(i.results[0].id, a.clone());
+                        for flag in &i.results[1..] {
+                            aliases.insert(flag.id, Operand::Imm(Bits::from_u64(flag.width, 0)));
+                        }
                     }
                     continue;
                 }
@@ -730,7 +755,9 @@ fn rewrite_branches(
     Ok((changed_edges, changed_tests))
 }
 
-fn normalize_addresses(f: &mut Function, cfg: &Cfg) {
+/// Returns whether a normalized address became `root + 0`, a copy the next
+/// propagation folds.
+fn normalize_addresses(f: &mut Function, cfg: &Cfg) -> bool {
     let addresses: HashSet<_> = f
         .blocks
         .iter()
@@ -746,8 +773,9 @@ fn normalize_addresses(f: &mut Function, cfg: &Cfg) {
         })
         .collect();
     if addresses.is_empty() {
-        return;
+        return false;
     }
+    let mut zero_copies = false;
     // All verified addresses fit in u64; truncating the aggregate once to the
     // expression's width is the same as truncating each modular addition.
     let mut offsets = HashMap::<ValueId, (ValueId, u64)>::new();
@@ -772,12 +800,15 @@ fn normalize_addresses(f: &mut Function, cfg: &Cfg) {
             let id = i.results[0].id;
             offsets.insert(id, (root, total));
             if addresses.contains(&id) {
+                let total = Bits::from_u64(width, total);
+                zero_copies |= total.low_u64() == 0;
                 i.op = Op::Binary(Binary::Add);
                 i.args[0] = Operand::Value(root);
-                i.args[1] = Operand::Imm(Bits::from_u64(width, total));
+                i.args[1] = Operand::Imm(total);
             }
         }
     }
+    zero_copies
 }
 
 fn mark_live(f: &Function, cfg: &Cfg, defs: &Defs) -> HashSet<ValueId> {

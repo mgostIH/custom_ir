@@ -8,7 +8,7 @@ use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence
 use crate::{CallEdge, FunctionSummary};
 use ir_analysis::Pc;
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Term}, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::{BlockId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
 use ir_passes::ReadOnlyImage;
 use serde::Serialize;
 use std::{
@@ -692,10 +692,11 @@ fn build_cached(
         let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
         let result: Result<(), String> = (|| {
             let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache)?;
+            let preserved = |callee: Address, reg: RegId| imports.get(&callee).is_some_and(|e| e.preserves(reg));
             let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
                 module::Region {
                     imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times,
-                    frame_contract, guard: None, counts: &mut specialization,
+                    frame_contract, guard: None, counts: &mut specialization, preserved: Some(&preserved),
                 });
             peaks.sample("type_region",Some(addresses[members[0]]),members.len());
             let mut analysis=analysis?;
@@ -776,10 +777,11 @@ fn build_cached(
             for &i in &members {
                 let addr = addresses[i];
                 if let Some(export) = exports.get_mut(&addr) {
+                    let preserved = |callee: Address, reg: RegId| imports.get(&callee).is_some_and(|e| e.preserves(reg));
                     specialization::build(specialization::Build {
                         addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
                         context: guarded, frame: &frames[&addr], private_stack_values,
-                        demand: &demands[i], imports: &schemes,
+                        demand: &demands[i], imports: &schemes, preserved: Some(&preserved),
                     }, export, &mut analysis_times, &mut specialization, &mut held_guarded_nodes);
                 }
             }

@@ -11,7 +11,7 @@ use crate::{
     timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Op, Term, TrapReason}, provenance::Address, verify::verify};
+use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason}, provenance::Address, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -201,6 +201,7 @@ struct Context<'a> {
     times: Option<&'a mut AnalysisTimes>,
     guard: Option<Guard<'a>>,
     counts: Option<&'a mut Counts>,
+    preserved: Option<&'a dyn Fn(Address, RegId) -> bool>,
 }
 
 pub(super) fn analyze(
@@ -236,7 +237,7 @@ fn stateful_scheme(
     let contract = &bound.record.contract;
     let spec = &bound.spec;
     let ranges = crate::value::analyze_verified_with_image(spec, None)?;
-    let (_, indexed) = crate::stride::recover_verified(spec, &ranges, abi);
+    let (_, indexed) = crate::stride::recover_verified(spec, &ranges, abi, None);
     let context = crate::extract::ExtractContext {
         indexed,
         ranges: &ranges,
@@ -272,6 +273,10 @@ pub struct Region<'a> {
     pub frame_contract: frame::FrameContract,
     pub guard: Option<Guard<'a>>,
     pub counts: &'a mut Counts,
+    /// Proves an out-of-region callee returns with a register unchanged, so
+    /// stride evidence can trace that register across a call. `None` proves
+    /// nothing: register reads after any call stay opaque.
+    pub preserved: Option<&'a dyn Fn(Address, RegId) -> bool>,
 }
 
 pub fn analyze_region(
@@ -289,6 +294,7 @@ pub fn analyze_region(
         times: Some(region.times),
         guard: region.guard,
         counts: Some(region.counts),
+        preserved: region.preserved,
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
 }
@@ -300,7 +306,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts, preserved }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -431,7 +437,10 @@ fn analyze_impl(
                 crate::value::analyze_verified_with_image(f, image)?
             };
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
-            let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi);
+            let preserved_call = |term: &Term, reg: RegId| {
+                destination(term).is_some_and(|callee| preserved.is_some_and(|proved| proved(callee, reg)))
+            };
+            let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserved_call));
             indexed.retain(|a| !literals.contains_key(&a.access.site));
             result.inductions.insert(addr, ivs);
             let context = crate::extract::ExtractContext {

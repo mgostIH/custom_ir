@@ -212,6 +212,13 @@ impl Effects {
         !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
     }
 
+    /// Proved to return with `reg` unchanged: no transitive may-write other
+    /// than a proved entry-value restoration, and no unknown call, unresolved
+    /// transfer, trap or opaque register observer anywhere below.
+    pub fn preserves(&self, reg: RegId) -> bool {
+        self.register_transfer_safe() && !self.register_outputs.contains(&reg)
+    }
+
     /// Keep transferable effects (including bounded parameter-relative proofs),
     /// not SSA values or the transitive closure of call edges.
     pub fn for_import(self) -> Self {

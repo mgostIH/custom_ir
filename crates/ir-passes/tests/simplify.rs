@@ -586,14 +586,12 @@ fn addresses_keep_one_modular_offset_and_events_keep_order_on_success_and_fault(
     assert_eq!(after.blocks.len(), 1);
     let insts = &after.blocks[0].insts;
     let adds: Vec<_> = insts.iter().filter(|i| i.op.is_pure()).collect();
-    assert_eq!(adds.len(), 2);
-    for (i, offset) in adds.into_iter().zip([13, 0]) {
-        assert_eq!(i.op, Op::Binary(Binary::Add));
-        assert_eq!(
-            i.args,
-            [Operand::Value(after.params[0].id), imm(Width::B16, offset)]
-        );
-    }
+    let base = Operand::Value(after.params[0].id);
+    let [add] = adds[..] else { panic!("one remaining offset: {adds:?}") };
+    assert_eq!((&add.op, &add.args[..]), (&Op::Binary(Binary::Add), &[base.clone(), imm(Width::B16, 13)][..]));
+    // A zero total offset is the base itself, not `add base, 0`.
+    let read = insts.iter().find(|i| matches!(i.op, Op::ReadMem(_))).expect("read event");
+    assert_eq!(read.args, [base]);
     let before = Executable::new(&before)?;
     let after = Executable::new(&after)?;
     for address in [0, 16, 0xfffd] {
@@ -835,6 +833,109 @@ fn cold_user_does_not_sink_non_total_fp() -> Result<(), String> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_identity_arithmetic_folds_to_its_source_with_constant_flags() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @copies(%x: bv8, %y: bv8, %carry: bv1) -> (bv8, bv8, bv8, bv8, bv1, bv1, bv8, bv1, bv1, bv8, bv8, bv1) {
+        entry:
+            %a: bv8 = add %x, 0:bv8
+            %b: bv8 = sub %y, 0:bv8
+            %c: bv8 = add 0:bv8, %x
+            %d: bv8, %dc: bv1, %dv: bv1 = adc 0:bv8, %x, 0:bv1
+            %e: bv8, %eb: bv1, %ev: bv1 = sbb %y, 0:bv8, 0:bv1
+            %neg: bv8, %nb: bv1, %nv: bv1 = sbb 0:bv8, %y, 0:bv1
+            %inc: bv8, %ic: bv1, %iv: bv1 = adc %x, 0:bv8, %carry
+            ret %a, %b, %c, %d, %dc, %dv, %e, %eb, %ev, %neg, %inc, %ic
+    }",
+    )?;
+    let [x, y, _] = after.params[..] else { panic!("three parameters") };
+    let (x, y, zero) = (Operand::Value(x.id), Operand::Value(y.id), imm(Width::B1, 0));
+    let Term::Return(values) = &after.blocks[0].term else { panic!("one returning block") };
+    assert_eq!(values[..9], [x.clone(), y.clone(), x.clone(), x, zero.clone(), zero.clone(), y, zero.clone(), zero]);
+    // Negation and a variable carry-in are not identities.
+    let kept: Vec<_> = after.blocks[0].insts.iter().map(|i| i.op.clone()).collect();
+    assert_eq!(kept, [Op::Binary(Binary::Sub), Op::Adc]);
+    let samples = [0, 1, 127, 128, 255];
+    pure_parity(
+        &before,
+        &after,
+        samples.into_iter().flat_map(|x| {
+            samples.into_iter().flat_map(move |y| {
+                [0, 1].map(|c| [bits(Width::B8, x), bits(Width::B8, y), bits(Width::B1, c)])
+            })
+        }),
+    )
+}
+
+/// Thumb `movs rX, rY` is `adds rX, rY, #0`. Its live CPSR results are the
+/// constants carry 0 and overflow 0; replay still sees every register write.
+#[test]
+fn movs_copy_writes_constant_flags_and_keeps_register_events() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @movs(%x: bv8) -> () {
+        entry:
+            %r: bv8, %c: bv1, %v: bv1 = adc %x, 0:bv8, 0:bv1
+            %n: bv1 = extract[7, bv1] %r
+            %z: bv1 = eq %r, 0:bv8
+            write_reg[0, bv8] %r
+            write_reg[1, bv1] %n
+            write_reg[2, bv1] %z
+            write_reg[3, bv1] %c
+            write_reg[4, bv1] %v
+            ret
+    }",
+    )?;
+    assert!(after.blocks[0].insts.iter().all(|i| !matches!(i.op, Op::Adc | Op::Sbb | Op::Binary(Binary::Add))));
+    let writes: Vec<_> = after.blocks[0].insts.iter().filter(|i| matches!(i.op, Op::WriteReg(..))).collect();
+    assert_eq!(writes.len(), 5);
+    assert_eq!(writes[0].args, [Operand::Value(after.params[0].id)]);
+    assert_eq!((&writes[3].args[..], &writes[4].args[..]), (&[imm(Width::B1, 0)][..], &[imm(Width::B1, 0)][..]));
+    let (before, after) = (Executable::new(&before)?, Executable::new(&after)?);
+    for x in [0, 1, 127, 128, 255] {
+        let args = [bits(Width::B8, x)];
+        let (mut original, mut simplified) = (Host::default(), Host::default());
+        assert_eq!(before.start(&args)?.run(&mut original, 100)?, after.start(&args)?.run(&mut simplified, 100)?);
+        assert_eq!(original.trace, simplified.trace);
+        assert_eq!(original.ram.regs, simplified.ram.regs);
+    }
+    Ok(())
+}
+
+/// `cmp x, #0` lifts to `sbb x, 0, 0`. Its branch idioms must still become
+/// direct comparisons, so carry identities fold only after branch rewriting.
+#[test]
+fn cmp_zero_branch_idioms_still_become_direct_comparisons() -> Result<(), String> {
+    use Binary::*;
+    for (cond, op, swapped) in [("%lt", SLt, false), ("%ge", SLe, true), ("%z", Eq, false), ("%ls", ULe, false)] {
+        let (before, after) = optimized(&format!(
+            "fn @cmp(%x: bv8) -> bv8 {{
+            entry:
+                %sum: bv8, %borrow: bv1, %overflow: bv1 = sbb %x, 0:bv8, 0:bv1
+                %n: bv1 = extract[7, bv1] %sum
+                %z: bv1 = eq %sum, 0:bv8
+                %c: bv1 = not %borrow
+                %nz: bv1 = not %z
+                %hi: bv1 = and %c, %nz
+                %ls: bv1 = not %hi
+                %ge: bv1 = eq %n, %overflow
+                %lt: bv1 = xor %n, %overflow
+                br_if {cond}, taken, fallthrough
+            taken:
+                ret 1:bv8
+            fallthrough:
+                ret 0:bv8
+        }}"
+        ))?;
+        let test = condition_definition(&after);
+        let (x, zero) = (Operand::Value(after.params[0].id), imm(Width::B8, 0));
+        let args = if swapped { [zero, x] } else { [x, zero] };
+        assert_eq!((&test.op, &test.args[..]), (&Op::Binary(op), &args[..]), "{cond}");
+        assert_eq!(after.blocks.iter().map(|b| b.insts.len()).sum::<usize>(), 1, "{cond}");
+        pure_parity(&before, &after, [0, 1, 127, 128, 255].map(|x| [bits(Width::B8, x)]))?;
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Exact bitvector address decompositions and simple SSA loop recurrences.
 use crate::value::ValueAnalysis;
 use arch_common::{Abi, PointerDisplacement};
-use ir_core::{ast::*, provenance::Site, verify::verify};
+use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, provenance::Site, verify::verify};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -273,6 +273,43 @@ impl Values<'_> {
         }
     }
 
+    /// The SSA value an exact identity alias (`1 * root`, no constant, same
+    /// width) copies. A scaled operand is retained as its own atom for site
+    /// bounds; its root lets later sums combine both spellings of one index.
+    fn root(&self, mut id: ValueId) -> ValueId {
+        for _ in 0..64 {
+            let Some(def) = self.0.get(&id) else { break };
+            match def.affine.terms {
+                [Some(TermValue { id: next, coeff: 1 }), None]
+                    if def.affine.constant == 0 && next != id =>
+                {
+                    id = next;
+                }
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// Spell each right term like an aliased left term, so `4 * %copy + %x`
+    /// with `%copy = %x + 0` becomes `5 * %copy`. Prefer the retained scaled
+    /// operand over its root so site-local bounds stay on the actual index.
+    fn unify(&self, left: &mut Affine, right: &mut Affine) {
+        for r in right.terms.iter_mut().flatten() {
+            if left.terms.iter().flatten().any(|l| l.id == r.id) {
+                continue;
+            }
+            let root = self.root(r.id);
+            if let Some(l) = left.terms.iter_mut().flatten().find(|l| self.root(l.id) == root) {
+                if l.id == root {
+                    l.id = r.id;
+                } else {
+                    r.id = l.id;
+                }
+            }
+        }
+    }
+
     fn definition(&self, operand: &Operand) -> Option<&Definition<'_>> {
         let Operand::Value(id) = operand else {
             return None;
@@ -394,7 +431,7 @@ impl Values<'_> {
             Some(a.scale(factor))
         };
         let sum = |sub: bool| {
-            let (lhs, rhs) = pair()?;
+            let (mut lhs, rhs) = pair()?;
             // Match the exact literal preimages that extraction can emit. A
             // scale or a sum of two non-literals cuts that projection chain.
             let source = match (lhs.literal, rhs.literal) {
@@ -409,7 +446,8 @@ impl Values<'_> {
                         .then_some(inst.results[0].id)
                 })
             });
-            let rhs = if sub { rhs.scale(u64::MAX) } else { rhs };
+            let mut rhs = if sub { rhs.scale(u64::MAX) } else { rhs };
+            self.unify(&mut lhs, &mut rhs);
             lhs.add(rhs, barrier)
         };
         match &inst.op {
@@ -547,6 +585,145 @@ impl Recurrence {
     }
 }
 
+/// Decides whether the call ending a block is proved to return with this
+/// register unchanged. Without one, no call preserves any register.
+pub(crate) type PreservedCall<'a> = &'a dyn Fn(&Term, RegId) -> bool;
+
+// Blocks one backward register search may visit before failing closed.
+const REGISTER_TRACE_BLOCKS: usize = 64;
+
+#[derive(Clone)]
+enum Visit {
+    Open,
+    Done(Option<Operand>),
+}
+
+struct Trace {
+    visits: HashMap<usize, Visit>,
+    // Instruction ranges `[from, to)` executed between the write and the read.
+    scanned: Vec<(usize, usize, usize)>,
+}
+
+/// Exact forwarding of a `read_reg` to the operand last written to that
+/// register on every path: across ordinary edges, and across calls only where
+/// `preserved` proves the callee returns with the register unchanged.
+struct Registers<'r> {
+    function: &'r Function,
+    predecessors: Vec<Vec<usize>>,
+    preserved: Option<PreservedCall<'r>>,
+}
+
+impl<'r> Registers<'r> {
+    fn new(f: &'r Function, preserved: Option<PreservedCall<'r>>) -> Self {
+        let mut predecessors = vec![Vec::new(); f.blocks.len()];
+        for (source, block) in f.blocks.iter().enumerate() {
+            for edge in block.term.edges() {
+                let preds: &mut Vec<usize> = &mut predecessors[edge.block.0 as usize];
+                if preds.last() != Some(&source) {
+                    preds.push(source);
+                }
+            }
+        }
+        Self { function: f, predecessors, preserved }
+    }
+
+    /// The last access to `reg` in `block[..end]`: a write's operand or an
+    /// earlier read's result. `Err` if an access of another width or an opaque
+    /// register effect intervenes.
+    fn last_in_block(&self, block: usize, end: usize, reg: RegId, width: Width) -> Result<Option<(usize, Operand)>, ()> {
+        for (position, inst) in self.function.blocks[block].insts[..end].iter().enumerate().rev() {
+            if let Op::WriteReg(r, w) | Op::ReadReg(r, w) = inst.op
+                && r == reg
+            {
+                if w != width {
+                    return Err(());
+                }
+                let source = if matches!(inst.op, Op::WriteReg(..)) {
+                    inst.args[0].clone()
+                } else {
+                    Operand::Value(inst.results[0].id)
+                };
+                return Ok(Some((position, source)));
+            }
+            if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                return Err(());
+            }
+        }
+        Ok(None)
+    }
+
+    fn before(&self, trace: &mut Trace, block: usize, end: usize, reg: RegId, width: Width) -> Option<Operand> {
+        if let Some((position, source)) = self.last_in_block(block, end, reg, width).ok()? {
+            trace.scanned.push((block, position + 1, end));
+            return Some(source);
+        }
+        trace.scanned.push((block, 0, end));
+        // The entry value is not an SSA definition; an orphan block has no paths.
+        if block == 0 || self.predecessors[block].is_empty() {
+            return None;
+        }
+        let mut found: Option<Operand> = None;
+        for &pred in &self.predecessors[block] {
+            let term = &self.function.blocks[pred].term;
+            if matches!(term, Term::Call { .. }) && !self.preserved.is_some_and(|proved| proved(term, reg)) {
+                return None;
+            }
+            let source = match trace.visits.get(&pred) {
+                // A cycle can re-execute the write or its operand's definition.
+                Some(Visit::Open) => return None,
+                Some(Visit::Done(source)) => source.clone()?,
+                None => {
+                    if trace.visits.len() >= REGISTER_TRACE_BLOCKS {
+                        return None;
+                    }
+                    trace.visits.insert(pred, Visit::Open);
+                    let end = self.function.blocks[pred].insts.len();
+                    let source = self.before(trace, pred, end, reg, width);
+                    trace.visits.insert(pred, Visit::Done(source.clone()));
+                    source?
+                }
+            };
+            if found.as_ref().is_some_and(|other| *other != source) {
+                return None;
+            }
+            found = Some(source);
+        }
+        found
+    }
+
+    /// The affine form of the read at `(block, position)`, if one dominating
+    /// SSA instance (or literal) reaches it on every path. Its definition must
+    /// not execute again between the write and the read.
+    fn affine(
+        &self,
+        values: &Values<'_>,
+        ranges: &ValueAnalysis,
+        (block, position): (usize, usize),
+        reg: RegId,
+        width: Width,
+    ) -> Option<Affine> {
+        let mut trace = Trace { visits: HashMap::from([(block, Visit::Open)]), scanned: Vec::new() };
+        let mut affine = match self.before(&mut trace, block, position, reg, width)? {
+            Operand::Imm(bits) => Affine::literal(&bits)?,
+            Operand::Value(id) => {
+                let def = values.0.get(&id)?;
+                if let Some(home) = def.block {
+                    // A block parameter is bound on entry, before any instruction.
+                    let redefined = |&(b, from, to): &(usize, usize, usize)| {
+                        b == home && def.inst.map_or(from == 0, |(at, _)| from <= at && at < to)
+                    };
+                    if !ranges.dominates(home, block) || trace.scanned.iter().any(redefined) {
+                        return None;
+                    }
+                }
+                def.affine
+            }
+        };
+        affine.literal = false;
+        Some(affine)
+    }
+}
+
 struct Recovery<'a> {
     function: &'a Function,
     values: Values<'a>,
@@ -557,8 +734,14 @@ struct Recovery<'a> {
 }
 
 impl<'a> Recovery<'a> {
-    fn new(f: &'a Function, ranges: &'a ValueAnalysis, abi: Option<&Abi<'_>>) -> Self {
+    fn new(
+        f: &'a Function,
+        ranges: &'a ValueAnalysis,
+        abi: Option<&Abi<'_>>,
+        preserved: Option<PreservedCall<'_>>,
+    ) -> Self {
         let preds = Predecessors::new(f);
+        let registers = Registers::new(f, preserved);
         let mut values = Values::default();
         let word_pointer = abi.and_then(|abi| match abi.pointer_displacement {
             PointerDisplacement::SignExtended(word) => Some((word, abi.pointer_width)),
@@ -600,7 +783,10 @@ impl<'a> Recovery<'a> {
             for (position, inst) in body.insts.iter().enumerate() {
                 for (result, &r) in inst.results.iter().enumerate() {
                     if r.width.bits() <= 64 {
-                        let mut affine = values.inst(inst, result);
+                        let mut affine = values.inst(inst, result).or_else(|| {
+                            let Op::ReadReg(reg, width) = inst.op else { return None };
+                            registers.affine(&values, ranges, (block, position), reg, width)
+                        });
                         if let Some((word, pointer)) = word_pointer {
                             if inst.op == Op::SExt(pointer) && r.width == pointer
                                 && let Some(src) = values.affine(&inst.args[0])
@@ -982,7 +1168,7 @@ pub fn recover(f: &Function, values: &ValueAnalysis) -> Result<Vec<IndexedAccess
     if operands.peek().is_none() {
         return Ok(Vec::new());
     }
-    Ok(Recovery::new(f, values, None)
+    Ok(Recovery::new(f, values, None, None)
         .accesses(operands)
         .map(|observation| observation.access)
         .collect())
@@ -995,19 +1181,21 @@ pub fn inductions(f: &Function, values: &ValueAnalysis) -> Result<Vec<Induction>
     if f.blocks.iter().all(|block| block.params.is_empty()) {
         return Ok(Vec::new());
     }
-    Ok(Recovery::new(f, values, None).into_inductions())
+    Ok(Recovery::new(f, values, None, None).into_inductions())
 }
 
+/// `preserved` decides which calls a register read may be traced across.
 pub(crate) fn recover_verified(
     f: &Function,
     values: &ValueAnalysis,
     abi: &Abi<'_>,
+    preserved: Option<PreservedCall<'_>>,
 ) -> (Vec<Induction>, Vec<IndexedObservation>) {
     let mut operands = memory_operands(f).peekable();
     if operands.peek().is_none() && f.blocks.iter().all(|block| block.params.is_empty()) {
         return (Vec::new(), Vec::new());
     }
-    let recovery = Recovery::new(f, values, Some(abi));
+    let recovery = Recovery::new(f, values, Some(abi), preserved);
     let accesses = recovery.accesses(operands).collect();
     (recovery.into_inductions(), accesses)
 }

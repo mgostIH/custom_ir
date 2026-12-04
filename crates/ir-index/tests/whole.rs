@@ -667,3 +667,55 @@ fn high_fanout_delegated_witnesses_are_capped_deterministically() -> Result<(), 
     assert!(record.len() < 4 << 20, "{} bytes", record.len());
     Ok(())
 }
+
+/// `Task_MainMenuCheckSaveFile`: `40 * taskId` and the `gTasks` base live in
+/// callee-saved r7/r8 across a call. The element stride survives only if the
+/// callee's imported effects prove it returns with both registers unchanged.
+#[test]
+fn a_scaled_index_survives_only_calls_proved_to_preserve_its_register() -> Result<(), String> {
+    const TASK: &str = "fn @task() -> () {
+    entry:
+        %raw: bv32 = read_reg[0, bv32]
+        %x: bv32 = and %raw, 255:bv32
+        %a: bv32 = shl %x, 2:bv32
+        %sum: bv32 = add %a, %x
+        %scaled: bv32 = shl %sum, 3:bv32
+        write_reg[7, bv32] %scaled
+        write_reg[8, bv32] 0x03005e08:bv32
+        call 0:bv32, 8192:bv32, after
+    after:
+        %kept: bv32 = read_reg[7, bv32]
+        %table: bv32 = read_reg[8, bv32]
+        %base: bv32 = sub %table, 8:bv32
+        %addr: bv32 = add %kept, %base
+        write_mem[bv32, le, align=4] %addr, 0:bv32
+        ret
+    }";
+    const PRESERVES: &str = "fn @leaf() -> () {
+    entry:
+        %x: bv32 = read_reg[0, bv32]
+        write_reg[0, bv32] %x
+        ret
+    }";
+    const CLOBBERS: &str = "fn @leaf() -> () {
+    entry:
+        write_reg[7, bv32] 0:bv32
+        ret
+    }";
+    let entries = BTreeMap::from([named(MAIN, "task")]);
+    for (callee, proved) in [(PRESERVES, true), (CLOBBERS, false)] {
+        let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+            root(entry, &[(MAIN, TASK), (CALLEE, callee)])
+        })?;
+        assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
+        let task = summary(&index, MAIN);
+        let table = task.accesses.iter().find(|a| a.write && a.width == 32);
+        if proved {
+            let table = table.expect("gTasks element store");
+            assert_eq!((table.base, table.offset, table.stride, table.bounds), (0x0300_5e00, 0, 40, Some((0, 255))));
+        } else {
+            assert!(table.is_none_or(|t| t.stride != 40), "{task:?}");
+        }
+    }
+    Ok(())
+}

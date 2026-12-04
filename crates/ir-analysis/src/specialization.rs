@@ -475,12 +475,14 @@ pub struct Build<'a, 'image> {
     pub private_stack_values: bool,
     pub demand: &'a Demand,
     pub imports: &'a BTreeMap<Address, Scheme>,
+    /// The same callee preservation proofs the generic region used.
+    pub preserved: Option<&'a dyn Fn(Address, ir_core::ast::RegId) -> bool>,
 }
 
 /// Build only against already retained child schemes. Variants are attached to
 /// their generic scheme so the regular cross-region use count releases both.
 pub fn build(
-    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports }: Build<'_, '_>,
+    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, preserved }: Build<'_, '_>,
     export: &mut Scheme,
     times: &mut AnalysisTimes,
     counts: &mut Counts,
@@ -534,6 +536,7 @@ pub fn build(
             module::Region {
                 imports, wanted: &wanted, exports: &mut variants, times, frame_contract: frame.contract(),
                 guard: Some(export.guard(key, &slice.canonical_blocks, private_stack_values)), counts,
+                preserved,
             });
         counts.kernel_solve += times.kernel_solve - kernel_before;
         if result.is_ok() && let Some(scheme) = variants.remove(&addr) {
