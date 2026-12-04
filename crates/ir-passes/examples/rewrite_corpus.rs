@@ -368,7 +368,9 @@ fn residual_register_branch(f: &Function, mode: Mode) -> Option<usize> {
             let inst = &f.blocks[block].insts[index];
             let root = match inst.op {
                 Op::ReadReg(reg, _) => Some(reg) == slots.link && slots.entry_read(*id, reg),
-                Op::ReadMem(access) => slots.holds_return(block, index, access),
+                // A whole-word slot; a narrower O32 slot only through its sign extension below.
+                Op::ReadMem(access) => access.width == slots.word && slots.holds_return(block, index, access),
+                Op::SExt(Width::B64) if slots.sign_extended_reload(&inst.args) => true,
                 ref op if op.is_total_pure() => {
                     work.extend(&inst.args);
                     true
@@ -524,19 +526,25 @@ impl<'f> ReturnSlots<'f> {
     /// and subtracts, block arguments that agree on every incoming edge, and
     /// (O32) `sext64(trunc32(sp) + k)` under the ABI's sign-extended stack addresses.
     fn sp_offsets(&self) -> HashMap<ValueId, u64> {
-        let mask = u64::MAX >> (64 - self.word.bits());
         let get = |known: &HashMap<ValueId, SpOffset>, operand: &Operand| match operand {
             Operand::Value(id) => known.get(id).copied().unwrap_or(SpOffset::Unknown),
             Operand::Imm(_) => SpOffset::Varying,
         };
-        let shift = |base: SpOffset, k: &Bits, negate: bool| match base {
-            SpOffset::At(at) if k.width().bits() <= 64 => {
+        // Offsets are kept modulo the width of the value that carries them, so
+        // 32-bit O32 arithmetic wraps exactly as the hardware's does.
+        let shift = |base: SpOffset, k: &Bits, negate: bool, width: Width| match base {
+            SpOffset::At(at) if k.width().bits() <= 64 && width.bits() <= 64 => {
                 let unused = 64 - u32::from(k.width().bits());
                 let delta = ((k.low_u64() << unused) as i64 >> unused) as u64;
-                SpOffset::At(at.wrapping_add(if negate { delta.wrapping_neg() } else { delta }) & mask)
+                let sum = at.wrapping_add(if negate { delta.wrapping_neg() } else { delta });
+                SpOffset::At(sum & (u64::MAX >> (64 - width.bits())))
             }
             SpOffset::At(_) | SpOffset::Varying => SpOffset::Varying,
             SpOffset::Unknown => SpOffset::Unknown,
+        };
+        let map = |base: SpOffset, f: fn(u64) -> u64| match base {
+            SpOffset::At(at) => SpOffset::At(f(at)),
+            SpOffset::Unknown | SpOffset::Varying => base,
         };
         let mut known: HashMap<ValueId, SpOffset> = self.f.params.iter().map(|p| (p.id, SpOffset::Varying)).collect();
         loop {
@@ -567,10 +575,15 @@ impl<'f> ReturnSlots<'f> {
                         (Op::ReadReg(reg, width), _) if *reg == self.stack && *width == self.word
                             && self.entry_read(result.id, *reg) => SpOffset::At(0),
                         (Op::Binary(Binary::Add), [base, Operand::Imm(k)] | [Operand::Imm(k), base]) => {
-                            shift(get(&known, base), k, false)
+                            shift(get(&known, base), k, false, result.width)
                         }
-                        (Op::Binary(Binary::Sub), [base, Operand::Imm(k)]) => shift(get(&known, base), k, true),
-                        (Op::Trunc(Width::B32) | Op::SExt(Width::B64), [base]) if self.words32 => get(&known, base),
+                        (Op::Binary(Binary::Sub), [base, Operand::Imm(k)]) => {
+                            shift(get(&known, base), k, true, result.width)
+                        }
+                        (Op::Trunc(Width::B32), [base]) if self.words32 => map(get(&known, base), |at| at & 0xffff_ffff),
+                        (Op::SExt(Width::B64), [base]) if self.words32 => {
+                            map(get(&known, base), |at| i64::from(at as u32 as i32) as u64)
+                        }
                         _ => SpOffset::Varying,
                     };
                     update(&mut known, result.id, value);
@@ -620,16 +633,27 @@ impl<'f> ReturnSlots<'f> {
             && !insts[..index].iter().any(|inst| matches!(inst.op, Op::WriteReg(r, _) if r == reg))
     }
 
-    /// The entry link register, whole or truncated to `width` (O32 `sw $ra`).
+    /// The entry link register, whole, or (O32 `sw $ra`) truncated to its low word.
     fn link_value(&self, operand: &Operand, width: Width) -> bool {
         let (Some(link), Operand::Value(id)) = (self.link, operand) else { return false };
         let Some(&(block, index)) = self.defs.get(id) else { return false };
         let inst = &self.f.blocks[block].insts[index];
         match (&inst.op, inst.args.as_slice()) {
             (Op::ReadReg(reg, read), _) => *reg == link && *read == width && self.entry_read(*id, link),
-            (Op::Trunc(to), [Operand::Value(read)]) => *to == width && self.entry_read(*read, link),
+            (Op::Trunc(Width::B32), [Operand::Value(read)]) => {
+                self.words32 && width == Width::B32 && self.entry_read(*read, link)
+            }
             _ => false,
         }
+    }
+
+    /// `sext64(lw slot)` of an O32 word slot holding the truncated entry `$ra`:
+    /// the canonical return address again (a zero-extending `lwu` is not).
+    fn sign_extended_reload(&self, args: &[Operand]) -> bool {
+        let [Operand::Value(id)] = args else { return false };
+        let Some(&(block, index)) = self.defs.get(id) else { return false };
+        let Op::ReadMem(access) = self.f.blocks[block].insts[index].op else { return false };
+        self.words32 && access.width == Width::B32 && self.holds_return(block, index, access)
     }
 
     /// Whether any value the operand depends on (through pure operations, block
@@ -868,9 +892,31 @@ mod tests {
         };
         // addiu sp,sp,-24; sw ra,20(sp); lw ra,20(sp); jr ra; addiu sp,sp,24
         assert!(link(&[0x27bd_ffe8, 0xafbf_0014, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018])?.is_ok());
-        // ... with sw zero,20(sp) before the reload: the saved $ra was overwritten.
-        let error = link(&[0x27bd_ffe8, 0xafbf_0014, 0xafa0_0014, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018])?
-            .expect_err("overwritten $ra slot").to_string();
+        for (case, words) in [
+            ("sw zero,20(sp) before the reload", &[0x27bd_ffe8, 0xafbf_0014, 0xafa0_0014, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018][..]),
+            // lui t0,0x8000; addu t1,sp,t0; addu t1,t1,t0; sw zero,20(t1): 32-bit wraparound back onto the slot.
+            ("a store through sp + 2^32 (mod 2^32)", &[
+                0x27bd_ffe8, 0xafbf_0014, 0x3c08_8000, 0x03a8_4821, 0x0128_4821, 0xad20_0014,
+                0x8fbf_0014, 0x03e0_0008, 0x27bd_0018,
+            ]),
+            // lwu ra,20(sp): the zero-extended low word is not the canonical return address.
+            ("a zero-extending reload", &[0x27bd_ffe8, 0xafbf_0014, 0x9fbf_0014, 0x03e0_0008, 0x27bd_0018]),
+        ] {
+            let error = link(words)?.expect_err(case).to_string();
+            assert!(error.contains("register-targeted branch"), "{case}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_link_spills_are_not_returns() -> Result<()> {
+        let pc = 0x0800_0000;
+        let code: Vec<u8> = [0xe24d_d008u32, 0xe5cd_e000, 0xe5dd_1000, 0xe28d_d008, 0xe12f_ff11]
+            .iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut units = Windows::new();
+        lift_region(&mut units, Mode::Arm, pc, &code)?;
+        // sub sp,sp,#8; strb lr,[sp]; ldrb r1,[sp]; add sp,sp,#8; bx r1: only LR's low byte returns.
+        let error = link_complete("case", Mode::Arm, pc, &units).expect_err("a byte of LR").to_string();
         assert!(error.contains("register-targeted branch"), "{error}");
         Ok(())
     }
