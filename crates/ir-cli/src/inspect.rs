@@ -144,6 +144,7 @@ fn emit(
         reg_names: Some(target.reg_names()),
         emit_ir: options.emit_ir,
         slice_only: options.slice_only,
+        summary_only: options.summary_only,
         ..input.supplements
     };
     let input = Input { supplements, ..input };

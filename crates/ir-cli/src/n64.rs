@@ -28,7 +28,8 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      --help, -h: print usage.\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
-                     --slice-only: non-executable L1 excerpt; requires --format brief and --slice.\n\
+                     --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
+                     --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
 /// The full `custom-ir n64` usage, including the shared index flags.
@@ -80,6 +81,7 @@ struct Output {
     emit_ir: bool,
     slices: Vec<String>,
     slice_only: bool,
+    summary_only: bool,
 }
 
 fn address(s: &str) -> Result<Address, String> {
@@ -150,6 +152,7 @@ fn inspect(
             }
             input.supplements.focus = &focus;
             input.supplements.slice_only = output.slice_only;
+            input.supplements.summary_only = output.summary_only;
             brief::write(out, &input)?;
             for seed in unmatched {
                 writeln!(out, "Focus {seed}: no matching site in the reported L1")?;
@@ -192,6 +195,7 @@ pub fn run(
     let mut emit_ir = false;
     let mut slices = Vec::new();
     let mut slice_only = false;
+    let mut summary_only = false;
     let mut view = None;
     let mut mem2reg = false;
     let mut use_summaries=false;
@@ -212,6 +216,7 @@ pub fn run(
             Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
                 .filter(|seed| !seed.starts_with("--")).ok_or("--slice requires a selector")?),
             Some("--slice-only") => slice_only = true,
+            Some("--summary-only") => summary_only = true,
             Some("--view") if view.is_none() => {
                 view = Some(match args.next().as_deref().and_then(|value| value.to_str()) {
                     Some("canonical") => IrView::Canonical,
@@ -273,13 +278,20 @@ pub fn run(
         emit_ir,
         slices,
         slice_only,
+        summary_only,
     };
     if index.index_out.is_some() && (format.is_some() || emit_ir || output.view != IrView::Canonical
-        || !output.slices.is_empty() || output.slice_only) {
+        || !output.slices.is_empty() || output.slice_only || output.summary_only) {
         return Err("--index-all uses the canonical L1 view and cannot emit inspection formats, IR or slices".into());
     }
     if output.slice_only && (output.format != Format::Brief || output.slices.is_empty()) {
         return Err("--slice-only requires --format brief and an explicit --slice".into());
+    }
+    if output.summary_only && output.slice_only {
+        return Err("--summary-only and --slice-only are mutually exclusive".into());
+    }
+    if output.summary_only && output.format != Format::Brief {
+        return Err("--summary-only requires --format brief".into());
     }
     if !output.slices.is_empty() && output.format != Format::Brief {
         return Err("--slice is supported only with --format brief".into());
@@ -521,6 +533,7 @@ mod tests {
             "--callers", "--callees", "--reads-only", "--writes-only", "--offset", "--include-possible",
             "--all-witnesses", "--witness-limit", "--project", "--index-out", "--index-all",
             "--top-globals", "--stats", "--profile-out", "START..END", "NAME", "+0x",
+            "--summary-only", "--find", "--function", "--failures",
         ] {
             assert!(text.contains(token), "missing {token}: {text}");
         }
@@ -680,7 +693,8 @@ mod tests {
 
         let (unmatched, _) = cli(&["--fixture", "--format", "brief", "--slice-only", "--slice", "reg:65535"])?;
         assert!(unmatched.contains("Focus reg:65535: no matching site"), "{unmatched}");
-        assert!(unmatched.contains("showing full L1") && helper_load(&unmatched), "{unmatched}");
+        assert!(unmatched.contains("L1 bodies omitted") && !helper_load(&unmatched), "{unmatched}");
+        assert!(!unmatched.contains("  bb0:"), "an empty slice-only selection lists no L1 body: {unmatched}");
         Ok(())
     }
 

@@ -42,6 +42,10 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         writeln!(out)?;
         ir::header(out, input, function, body)?;
         function_summary(out, input, &layout, function, &effects[&function])?;
+        if input.supplements.summary_only {
+            writeln!(out, "  L1 blocks omitted (--summary-only)\n}}")?;
+            continue;
+        }
         ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)?;
     }
     write_focus_results(out, input, &focus)
@@ -54,6 +58,9 @@ pub fn write_ir(out: &mut impl Write, input: &Input<'_>, function: Address) -> i
     let focus = compute_focus(input, Some(function));
     let restricted = slice_only(out, input, &focus)?;
     let marks = SliceMarks::for_function(&focus, function);
+    if restricted && marks.is_none() {
+        return Ok(());
+    }
     ir::header(out, input, function, body)?;
     ir::body(out, input, function, body, &layout, marks.as_ref(), restricted)
 }
@@ -460,15 +467,16 @@ impl<'a> SliceMarks<'a> {
     }
 }
 
+/// Whether L1 listings are restricted to slice marks. A slice-only request
+/// with no available slice lists no body rather than the unfiltered L1.
 fn slice_only(out: &mut impl Write, input: &Input<'_>, focus: &[FocusResult<'_>]) -> io::Result<bool> {
     if !input.supplements.slice_only { return Ok(false); }
-    let restricted = focus.iter().any(|(_, result)| result.is_ok());
-    if restricted {
+    if focus.iter().any(|(_, result)| result.is_ok()) {
         writeln!(out, "\nSlice-only L1 excerpts (may-dependence, not executable IR; operands or targets may refer to omitted lines):")?;
     } else {
-        writeln!(out, "\nSlice-only selection has no available slice; showing full L1.")?;
+        writeln!(out, "\nSlice-only selection has no available slice; L1 bodies omitted.")?;
     }
-    Ok(restricted)
+    Ok(true)
 }
 
 fn write_focus_results(out: &mut impl Write, input: &Input<'_>, results: &[FocusResult<'_>]) -> io::Result<()> {

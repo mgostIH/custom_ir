@@ -171,5 +171,22 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
         "pointer-cell 0x3005d8c:bv32 field +0x490 access=bv32 \"gCellPtr\" [ELF] R=1 W=1 (witnesses 2; immediate callees 1)");
     assert_eq!(lines[via_call + 3], format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"));
     assert!(!lines[via_call..].iter().take(5).any(|l| l.contains("unrelated")), "{out}");
+
+    // The typed flag alone (no witnesses or notes left) still shows the marker.
+    let mut typed = snapshot.clone();
+    typed.functions[0].delegated_accesses.clear();
+    typed.functions[0].diagnostics.clear();
+    typed.functions[0].delegation_truncated = true;
+    let mut wire = Vec::new();
+    typed.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
+    live.supplements = Supplements { index: Some(&index), ..Supplements::default() };
+    let mut out = Vec::new();
+    write(&mut out, &live)?;
+    let out = String::from_utf8(out)?;
+    let lines: Vec<_> = out.lines().map(str::trim_start).skip_while(|l| !l.starts_with("indexed callee 0x8000024/1")).collect();
+    let via_call = lines.iter().position(|l| l.starts_with("delegated indexed accesses (via_call):")).ok_or(out.clone())?;
+    assert!(lines[via_call].ends_with("through pointer cells R=0 W=0"), "{out}");
+    assert_eq!(lines[via_call + 1], VIA_CALL_TRUNCATED, "{out}");
     Ok(())
 }

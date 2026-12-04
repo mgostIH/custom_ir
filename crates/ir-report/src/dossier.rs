@@ -59,7 +59,10 @@ pub struct Supplements<'a> {
     pub sat: &'a [SatSample],
     pub focus: &'a [Focus<'a>],
     /// Restrict brief's L1 listing to the union of successful focus slices.
+    /// With no successful slice, brief lists no L1 body at all.
     pub slice_only: bool,
+    /// Brief lists evidence and per-function signature/effect headers, no L1 blocks.
+    pub summary_only: bool,
     pub hardware: Option<&'a HardwareLookup<'a>>,
     pub reg_names: Option<&'a RegNameFn<'a>>,
     /// Analysis-view precondition, not an assertion about the lossless lift.

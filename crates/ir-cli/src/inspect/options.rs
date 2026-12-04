@@ -24,6 +24,9 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --emit-ir                     Include annotated L1 (always included by brief)
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
   --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
+                                (no matching site: summary only, no L1 body)
+  --summary-only                Brief evidence and per-function signature/effect headers, no L1
+                                blocks; requires --format brief; not with --slice-only
   With --hardware, capture replay and bus correlation are separate from selected report views.
   A project can restrict report code/readonly bytes, not replay or the choice of trace roots.";
 
@@ -49,6 +52,7 @@ pub(super) struct Options {
     pub emit_ir: bool,
     pub slices: Vec<String>,
     pub slice_only: bool,
+    pub summary_only: bool,
     pub index: ir_index::driver::IndexOptions,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
@@ -148,6 +152,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--emit-ir" => options.emit_ir = true,
             "--slice" => options.slices.push(value()?),
             "--slice-only" => options.slice_only = true,
+            "--summary-only" => options.summary_only = true,
             "--" if source.is_some() => {
                 positional.extend(args);
                 break;
@@ -159,6 +164,12 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.slice_only && (options.format != Format::Brief || options.slices.is_empty()) {
         return Err("--slice-only requires --format brief and an explicit --slice".into());
+    }
+    if options.summary_only && options.slice_only {
+        return Err("--summary-only and --slice-only are mutually exclusive".into());
+    }
+    if options.summary_only && options.format != Format::Brief {
+        return Err("--summary-only requires --format brief".into());
     }
     if options.index_file.is_some() {
         if options.index.index_out.is_some() {

@@ -1,0 +1,213 @@
+//! Name search, one-function summaries and failure listings over a loaded snapshot.
+use super::{FnName, Names, Offset, Reads, edge_label, is_call};
+use crate::{Access, FunctionSummary, Index};
+use ir_analysis::{Pc, project::ObjectKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
+
+/// Effect and completeness flags recorded for one function.
+fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
+    let e = &f.effects;
+    [
+        (f.local_unresolved, "unresolved-local"),
+        (e.unresolved_indirect, "unresolved-indirect"),
+        (e.unknown_call, "unknown-call"),
+        (e.unknown_read, "unknown-read"),
+        (e.unknown_write, "unknown-write"),
+        (e.device_read, "device-read"),
+        (e.device_write, "device-write"),
+        (e.barrier, "barrier"),
+        (e.trap, "trap"),
+        (e.read_input, "read-input"),
+        (f.via_call_truncated(), "via_call-truncated"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+}
+
+/// Compact, deterministic status tags for one function row.
+fn tags(f: &FunctionSummary) -> String {
+    let mut tags = vec![match &f.failure {
+        Some(_) => "failed".to_owned(),
+        None => "analyzed".to_owned(),
+    }];
+    if f.machine_returns != 0 {
+        tags.push(format!("returns {}", f.machine_returns));
+    }
+    let calls = f.calls.iter().filter(|e| is_call(e)).count();
+    if calls != 0 {
+        tags.push(format!("calls {calls}"));
+    }
+    tags.extend(flags(f).map(str::to_owned));
+    tags.join(", ")
+}
+
+fn regs(list: &[u16]) -> String {
+    format!("{list:?}")
+}
+
+fn write_access(out: &mut impl Write, access: &Access) -> io::Result<()> {
+    let kind = if access.cell { "pointer-cell" } else { "global" };
+    write!(out, "    {} {kind} {:#x}", if access.write { "W" } else { "R" }, access.base)?;
+    if let Some(width) = access.cell_width {
+        write!(out, ":bv{width}")?;
+    }
+    write!(out, " {} bv{}", Offset(i128::from(access.field_offset.unwrap_or(access.offset))), access.width)?;
+    if access.stride != 0 {
+        write!(out, " stride {}", access.stride)?;
+        if let Some((lo, hi)) = access.bounds {
+            write!(out, " index {lo}..={hi}")?;
+        }
+    }
+    if access.arithmetic != "native" {
+        write!(out, " {}", access.arithmetic)?;
+    }
+    match access.source {
+        Some(pc) => writeln!(out, " @{pc}"),
+        None => writeln!(out),
+    }
+}
+
+impl Index {
+    /// Case-insensitive substring search over function names (indexed and
+    /// human) and object labels (ELF and human), functions first.
+    pub(super) fn find(&self, names: &Names<'_>, pattern: &str, out: &mut impl Write) -> io::Result<()> {
+        let needle = pattern.to_lowercase();
+        let hit = |name: &str| name.to_lowercase().contains(&needle);
+        let functions = names.indexed_functions();
+        let mut entries = BTreeSet::new();
+        for f in &self.functions {
+            if hit(&f.name) || names.function(f.entry).is_some_and(hit) {
+                entries.insert(f.entry);
+            }
+        }
+        entries.extend(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)));
+        let mut objects = BTreeSet::new();
+        for object in self.objects.iter().filter(|o| hit(&o.name)) {
+            objects.insert((object.base, object.size, object.name.as_str(), "ELF"));
+        }
+        for annotations in names.overlay.into_iter().chain([names.stored]) {
+            for (base, kind, name, what) in annotations.objects.iter().map(|o| (o.base, o.kind, &o.name, "object"))
+                .chain(annotations.structs.iter().map(|o| (o.base, o.kind, &o.name, "struct")))
+            {
+                if hit(name) {
+                    let label = match (kind, what) {
+                        (ObjectKind::Global, "object") => "human global",
+                        (ObjectKind::Cell, "object") => "human pointer-cell",
+                        (ObjectKind::Global, _) => "human struct",
+                        (ObjectKind::Cell, _) => "human cell struct",
+                    };
+                    objects.insert((base, 0, name.as_str(), label));
+                }
+            }
+        }
+        writeln!(out, "Matches for {pattern:?} (case-insensitive): {} functions, {} objects", entries.len(), objects.len())?;
+        for pc in entries {
+            match functions.get(&pc) {
+                Some(f) => writeln!(out, "  function {} [{}]", FnName(names, Some(f), pc), tags(f))?,
+                None => writeln!(out, "  function {} [no indexed body]", FnName(names, None, pc))?,
+            }
+        }
+        for (base, size, name, origin) in objects {
+            if size == 0 {
+                writeln!(out, "  object {base:#x} {name} [{origin}]")?;
+            } else {
+                writeln!(out, "  object {base:#x}+{size:#x} {name} [{origin}]")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything the snapshot records for one function, without relifting.
+    pub(super) fn describe_function(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
+        let functions = names.indexed_functions();
+        let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
+        let Some(f) = functions.get(&entry).copied() else {
+            return writeln!(out, "Function {}: referenced as a call target, no indexed body", FnName(names, None, entry));
+        };
+        writeln!(out, "Function {} [{}]", FnName(names, Some(f), entry), tags(f))?;
+        writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.machine_returns)?;
+        if !f.machine_return_sites.is_empty() {
+            writeln!(out, "  machine-return sites: {}", f.machine_return_sites.iter().map(Pc::to_string).collect::<Vec<_>>().join(" "))?;
+        }
+        if let Some(failure) = &f.failure {
+            writeln!(out, "  failure: {failure}")?;
+        }
+        let ports = |types: &BTreeMap<u16, String>| {
+            types.iter().map(|(r, ty)| format!("r{r}: {ty}")).collect::<Vec<_>>().join("; ")
+        };
+        writeln!(out, "  inputs {} {{{}}}", regs(&f.inputs), ports(&f.input_types))?;
+        writeln!(out, "  outputs {} {{{}}}", regs(&f.outputs), ports(&f.output_types))?;
+        writeln!(out, "  preserved {}; must-write {}", regs(&f.preserved), regs(&f.must_write_regs))?;
+        let scope = if f.unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
+        writeln!(out, "  caller-dead outputs ({scope}): {}", regs(&f.caller_dead))?;
+        let effects: Vec<_> = flags(f).collect();
+        writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
+        if !f.shapes.is_empty() {
+            writeln!(out, "  shapes ({}):", f.shapes.len())?;
+            for shape in &f.shapes {
+                writeln!(out, "    {shape}")?;
+            }
+        }
+        writeln!(out, "  local accesses ({}):", f.accesses.len())?;
+        for access in &f.accesses {
+            write_access(out, access)?;
+        }
+        writeln!(out, "  delegated accesses (via_call; callee sites, not local operations) ({}){}:",
+            f.delegated_accesses.len(), if f.via_call_truncated() { " [truncated subset]" } else { "" })?;
+        for d in &f.delegated_accesses {
+            let a = &d.access;
+            write!(out, "    {} pointer-cell {:#x}:bv{} field {} bv{} via {} leaf {}",
+                if a.write { "W" } else { "R" }, a.base, a.cell_width.unwrap_or(a.address_bits),
+                Offset(i128::from(a.offset)), a.width,
+                FnName(names, functions.get(&d.callee).copied(), d.callee),
+                FnName(names, functions.get(&d.leaf).copied(), d.leaf))?;
+            if let Some(pc) = d.leaf_source {
+                write!(out, " @{pc}")?;
+            }
+            if let Some(pc) = a.source {
+                write!(out, " (call @{pc})")?;
+            }
+            writeln!(out)?;
+        }
+        let mut calls: Vec<_> = f.calls.iter().collect();
+        calls.sort_unstable();
+        writeln!(out, "  transfers ({}):", calls.len())?;
+        for edge in calls {
+            write!(out, "    {} -> {} at {}", edge_label(edge), FnName(names, functions.get(&edge.target).copied(), edge.target), edge.source)?;
+            if is_call(edge) {
+                write!(out, " continuation-reads={}", Reads(&edge.reads))?;
+            }
+            writeln!(out)?;
+        }
+        writeln!(out, "  diagnostics ({}):", f.diagnostics.len())?;
+        for diagnostic in &f.diagnostics {
+            writeln!(out, "    {diagnostic}")?;
+        }
+        Ok(())
+    }
+
+    /// Failed functions grouped by failure reason, largest group first.
+    pub(super) fn failures(&self, names: &Names<'_>, out: &mut impl Write) -> io::Result<()> {
+        let mut groups = BTreeMap::<&str, Vec<&FunctionSummary>>::new();
+        for f in &self.functions {
+            if let Some(failure) = &f.failure {
+                groups.entry(failure.as_str()).or_default().push(f);
+            }
+        }
+        let total: usize = groups.values().map(Vec::len).sum();
+        writeln!(out, "Failed functions: {total} of {} in {} reasons", self.functions.len(), groups.len())?;
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then(a.cmp(b)));
+        for (reason, mut functions) in groups {
+            functions.sort_unstable_by_key(|f| f.entry);
+            writeln!(out, "  {} x {reason}", functions.len())?;
+            for f in functions {
+                writeln!(out, "    {}", FnName(names, Some(f), f.entry))?;
+            }
+        }
+        Ok(())
+    }
+}

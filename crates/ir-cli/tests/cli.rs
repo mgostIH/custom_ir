@@ -66,6 +66,58 @@ fn query_is_inspect_query_index_without_lifting() {
 }
 
 #[test]
+fn lookup_queries_and_brief_modes_report_exit_status() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-lookup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let index = dir.join("thumb.index");
+    let index_arg = index.to_str().expect("UTF-8 temporary path");
+    let built = custom_ir(&["inspect", "--fixture", "thumb", "--index-all", "--index-out", index_arg]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    for (args, wanted) in [
+        (&["--find", "FIXTURE"][..], "Matches for \"FIXTURE\" (case-insensitive)"),
+        (&["--failures"], "Failed functions: 0 of"),
+        (&["--stats"], "delegation-truncated functions: 0"),
+    ] {
+        let run = custom_ir(&[&["query", index_arg][..], args].concat());
+        assert!(run.status.success(), "{args:?}: {}", text(&run.stderr));
+        assert!(text(&run.stdout).contains(wanted), "{args:?}: {}", text(&run.stdout));
+    }
+    let found = text(&custom_ir(&["query", index_arg, "--find", "inspect_fixture"]).stdout);
+    let entry = found.lines().find_map(|line| line.strip_prefix("  function ")?.split(' ').next())
+        .and_then(|name| name.split_once('@')).map(|(_, pc)| pc.to_owned()).expect("indexed fixture function");
+    let function = custom_ir(&["query", index_arg, "--function", &entry]);
+    assert!(function.status.success(), "{}", text(&function.stderr));
+    assert!(text(&function.stdout).contains("local accesses"), "{}", text(&function.stdout));
+    for args in [&["--function", "no_such_function"][..], &["--failures", "extra"], &["--find"]] {
+        let run = custom_ir(&[&["query", index_arg][..], args].concat());
+        assert_eq!(run.status.code(), Some(1), "{args:?}: {}", text(&run.stdout));
+    }
+    std::fs::remove_dir_all(PathBuf::from(&dir)).expect("remove temporary directory");
+
+    let brief = ["inspect", "--fixture", "thumb", "--max-functions", "1", "--format", "brief"];
+    let summary = custom_ir(&[&brief[..], &["--summary-only"]].concat());
+    assert!(summary.status.success(), "{}", text(&summary.stderr));
+    let body = text(&summary.stdout);
+    assert!(body.contains("L1 blocks omitted (--summary-only)") && body.contains("Discovery"), "{body}");
+    assert!(!body.contains("  bb0:"), "{body}");
+    for (args, reason) in [
+        (&["--summary-only", "--slice-only", "--slice", "return"][..], "mutually exclusive"),
+        (&["--slice-only", "--summary-only", "--slice", "return"], "mutually exclusive"),
+    ] {
+        let run = custom_ir(&[&brief[..], args].concat());
+        assert_eq!(run.status.code(), Some(1), "{args:?}");
+        assert!(text(&run.stderr).contains(reason), "{args:?}: {}", text(&run.stderr));
+    }
+    let text_format = custom_ir(&["inspect", "--fixture", "thumb", "--summary-only"]);
+    assert_eq!(text_format.status.code(), Some(1));
+    assert!(text(&text_format.stderr).contains("requires --format brief"), "{}", text(&text_format.stderr));
+    let n64 = custom_ir(&["n64", "--fixture", "--format", "brief", "--summary-only", "--slice-only", "--slice", "return"]);
+    assert_eq!(n64.status.code(), Some(1));
+    let n64 = custom_ir(&["n64", "--fixture", "--format", "brief", "--summary-only"]);
+    assert!(n64.status.success() && text(&n64.stdout).contains("L1 blocks omitted"), "{}", text(&n64.stderr));
+}
+
+#[test]
 fn help_and_unknown_commands() {
     let help = custom_ir(&["help"]);
     assert!(help.status.success());
@@ -87,7 +139,8 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
     let expected: [(&str, &[&str], &[&str]); 4] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
-            "--witness-limit N"], &["--fixture", "--index-all", "--project DIR"]),
+            "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures"],
+            &["--fixture", "--index-all", "--project DIR"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE"], &["--who-touches"]),
         ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
             "--who-touches SELECTOR"], &[]),

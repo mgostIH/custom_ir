@@ -98,6 +98,11 @@ pub struct FunctionSummary {
     pub accesses: Vec<Access>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_accesses: Vec<DelegatedAccess>,
+    /// `delegated_accesses` is a subset: a dedicated walk budget, an incomplete
+    /// callee export, an export or per-function witness cap, or record fitting cut
+    /// it. The reasons stay in `diagnostics`; older snapshots have only those notes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delegation_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<String>,
     #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
@@ -130,6 +135,14 @@ mod ports {
             }
         }
         d.deserialize_seq(Ports)
+    }
+}
+
+impl FunctionSummary {
+    /// Whether `via_call` evidence is a subset, from the typed field or, for a
+    /// snapshot written before it existed, a [`VIA_CALL_TRUNCATED`] diagnostic.
+    pub fn via_call_truncated(&self) -> bool {
+        self.delegation_truncated || self.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED))
     }
 }
 
@@ -290,6 +303,8 @@ fn fit_record(summary: &FunctionSummary) -> Cow<'_, FunctionSummary> {
     }
     let mut fitted = summary.clone();
     let all = std::mem::take(&mut fitted.delegated_accesses);
+    // Every path below drops a witness or a truncation note.
+    fitted.delegation_truncated = true;
     if !all.is_empty() {
         let mut ranks = BTreeMap::<_, usize>::new();
         let rank: Vec<usize> = all.iter().map(|d| {

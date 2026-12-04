@@ -616,9 +616,11 @@ fn exhausted_via_call_budget_keeps_primary_summaries_and_reports_truncation() ->
             assert!(cut.delegated_accesses.iter().all(|w| full.delegated_accesses.contains(w)));
             let primary = |f: &FunctionSummary| FunctionSummary {
                 delegated_accesses: Vec::new(),
+                delegation_truncated: false,
                 diagnostics: f.diagnostics.iter().filter(|d| !d.starts_with(VIA_CALL_TRUNCATED)).cloned().collect(),
                 ..f.clone()
             };
+            assert!(cut.delegation_truncated && !full.delegation_truncated, "{limits:?}");
             assert_eq!(primary(cut), primary(full), "{limits:?}");
         }
     }

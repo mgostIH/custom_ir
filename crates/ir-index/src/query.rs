@@ -5,6 +5,8 @@ use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
 use ir_core::ast::Width;
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
+mod lookup;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Direction {
     #[default]
@@ -102,6 +104,14 @@ impl Index {
                     return Err("--stats takes no argument".into());
                 }
                 self.stats(&globals::synthesize(self)?, &mut out)
+            }
+            "--find" => self.find(&names, required()?, &mut out),
+            "--function" => self.describe_function(&names, required()?, &mut out),
+            "--failures" => {
+                if arg.is_some() {
+                    return Err("--failures takes no argument".into());
+                }
+                self.failures(&names, &mut out)
             }
             _ => return Err(format!("unknown index query {option}")),
         };
@@ -297,7 +307,9 @@ impl Index {
         let mut dead_open = 0;
         let mut unknown_reads = 0;
         let mut unknown_writes = 0;
+        let mut truncated = 0;
         for function in &self.functions {
+            truncated += usize::from(function.via_call_truncated());
             blocks += u64::from(function.blocks);
             ops += u64::from(function.ops);
             returns += u64::from(function.machine_returns);
@@ -337,7 +349,7 @@ impl Index {
         writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; ELF labels: {}",
             census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees)")?;
-        writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {})",
+        writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {}); delegation-truncated functions: {truncated}",
             delegated.reads, delegated.writes, census.delegated_pointer_cells)?;
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
     }
@@ -917,47 +929,93 @@ fn render_layout_notes(names: &Names<'_>, layout: &Layout<'_>, out: &mut impl Wr
     Ok(())
 }
 
+/// Local and `via_call` observation totals of one object's layouts.
+#[derive(Default)]
+struct Tally<'l, 'a> {
+    local: Counts,
+    functions: BTreeSet<Pc>,
+    delegated: Counts,
+    callers: BTreeSet<Pc>,
+    layouts: Vec<&'l Layout<'a>>,
+}
+
+impl<'l, 'a> Tally<'l, 'a> {
+    fn add(&mut self, layout: &'l Layout<'a>) {
+        for site in layout.observations() {
+            if site.via_call.is_some() {
+                self.callers.insert(site.function.entry);
+                self.delegated.add(site.access.write);
+            } else {
+                self.functions.insert(site.function.entry);
+                self.local.add(site.access.write);
+            }
+        }
+        self.layouts.push(layout);
+    }
+}
+
+/// The pointer cell whose storage holds every direct byte (and the ELF extent,
+/// if any) of this global layout: the same object as that cell's pointee row.
+fn storage_of(layout: &Layout<'_>, cells: &BTreeMap<u64, globals::Cell>) -> Option<u64> {
+    let cell = cells.get(&layout.base)?;
+    let storage = cell.storage();
+    let within = |bytes: &Range<u128>| storage.start <= bytes.start && bytes.end <= storage.end;
+    (layout.direct_bytes.iter().all(within) && layout.extent.is_none_or(|extent| within(&extent.bytes())))
+        .then_some(cell.0)
+}
+
 fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], count: usize, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "Top globals by observation count (local first, then via_call)")?;
+    writeln!(out, "Top globals by observation count (local first, then via_call; a pointer cell's storage and pointee share one row)")?;
     if count == 0 {
         return Ok(());
     }
-    let mut ranked = BinaryHeap::new();
+    let cells: BTreeMap<u64, globals::Cell> = layouts.iter().filter_map(|l| l.cell.map(|c| (c.0, c))).collect();
+    // One object per pointer-cell address; any other layout stands alone.
+    let mut objects = BTreeMap::<(u64, usize), Tally<'_, '_>>::new();
     for (n, layout) in layouts.iter().enumerate() {
-        let mut totals = Counts::default();
-        let mut functions = BTreeSet::new();
-        let mut delegated = Counts::default();
-        let mut delegated_functions = BTreeSet::new();
-        for site in layout.observations() {
-            if site.via_call.is_some() {
-                delegated_functions.insert(site.function.entry);
-                delegated.add(site.access.write);
-            } else {
-                functions.insert(site.function.entry);
-                totals.add(site.access.write);
-            }
+        let key = match layout.cell {
+            Some(cell) => (cell.0, usize::MAX),
+            None => storage_of(layout, &cells).map_or((layout.base, n), |cell| (cell, usize::MAX)),
+        };
+        objects.entry(key).or_default().add(layout);
+    }
+    let tallies: Vec<_> = objects.into_values().collect();
+    let mut ranked = BinaryHeap::new();
+    for (n, tally) in tallies.iter().enumerate() {
+        if tally.local.total() == 0 && tally.delegated.total() == 0 {
+            continue;
         }
-        if totals.total() != 0 || delegated.total() != 0 {
-            // Layouts are already ordered by coordinate. Keep only the best N.
-            let candidate = (
-                Reverse(totals.total()), Reverse(functions.len()),
-                Reverse(delegated.total()), Reverse(delegated_functions.len()),
-                n, totals.reads, totals.writes, delegated.reads, delegated.writes,
-            );
-            if ranked.len() < count {
-                ranked.push(candidate);
-            } else if let Some(mut worst) = ranked.peek_mut() && candidate < *worst {
-                *worst = candidate;
-            }
+        // Objects are ordered by coordinate. Keep only the best N.
+        let candidate = (
+            Reverse(tally.local.total()), Reverse(tally.functions.len()),
+            Reverse(tally.delegated.total()), Reverse(tally.callers.len()), n,
+        );
+        if ranked.len() < count {
+            ranked.push(candidate);
+        } else if let Some(mut worst) = ranked.peek_mut() && candidate < *worst {
+            *worst = candidate;
         }
     }
-    for (_, Reverse(functions), _, Reverse(delegated_functions), n, reads, writes, via_reads, via_writes) in ranked.into_sorted_vec() {
-        write!(out, "  R{reads} W{writes} ({functions} functions)")?;
-        if delegated_functions > 0 {
-            write!(out, "; via_call R{via_reads} W{via_writes} ({delegated_functions} callers)")?;
+    for (.., n) in ranked.into_sorted_vec() {
+        let tally = &tallies[n];
+        let (local, delegated) = (&tally.local, &tally.delegated);
+        write!(out, "  R{} W{} ({} functions)", local.reads, local.writes, tally.functions.len())?;
+        if !tally.callers.is_empty() {
+            write!(out, "; via_call R{} W{} ({} callers)", delegated.reads, delegated.writes, tally.callers.len())?;
         }
         write!(out, " ")?;
-        layout_title(names, symbols, &layouts[n], true, out)?;
+        // Title the pointee row when there is one; its storage is broken out below.
+        let title = tally.layouts.iter().find(|l| l.cell.is_some()).unwrap_or(&tally.layouts[0]);
+        layout_title(names, symbols, title, true, out)?;
+        if tally.layouts.len() > 1 {
+            let (mut pointee, mut storage) = (Tally::default(), Tally::default());
+            for &layout in &tally.layouts {
+                if layout.cell.is_some() { pointee.add(layout) } else { storage.add(layout) }
+            }
+            writeln!(out, "    pointee R{} W{}; via_call R{} W{}; cell storage R{} W{} ({} functions)",
+                pointee.local.reads, pointee.local.writes, pointee.delegated.reads, pointee.delegated.writes,
+                storage.local.reads, storage.local.writes, storage.functions.len())?;
+        }
     }
     Ok(())
 }

@@ -350,6 +350,8 @@ pub(super) fn summarize(
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
             shapes: schemas.finish(),
+            // Every diagnostic recorded so far is a via_call truncation note.
+            delegation_truncated: !diagnostics.is_empty(),
             diagnostics,
             delegated_accesses: kept.into_iter().map(|witness| {
                 let bits = witness.cell.width.bits();

@@ -18,10 +18,15 @@ use std::{
 macro_rules! query_usage {
     () => {
         "    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals N | --stats\n      \
-        SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n    \
-        --callers TARGET | --callees TARGET\n      \
+        SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n      \
+        --top-globals N            N distinct objects; a pointer cell's storage and pointee share a row\n      \
+        --stats                    Totals, including the delegation-truncated function count\n    \
+        --callers TARGET | --callees TARGET | --function TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
+        --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
+        --find PATTERN             Case-insensitive substring over function and object names\n    \
+        --failures                 Failed functions grouped by failure reason\n    \
         Witness filters (only for --who-touches / --global-struct):\n      \
         --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      \
         --all-witnesses            Show every matching witness instead of limiting samples\n      \
@@ -154,9 +159,9 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
-                "--stats" => result.queries.push((flag.into(), None)),
+                "--stats" | "--failures" => result.queries.push((flag.into(), None)),
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--top-globals" => {
+                | "--top-globals" | "--find" | "--function" => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;

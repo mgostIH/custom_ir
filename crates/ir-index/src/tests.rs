@@ -105,9 +105,12 @@ fn cold_snapshot_merges_site_fields_and_keeps_real_witnesses() -> Result<(), Str
     let cell_accesses = query(&cold, "--who-touches", Some("gPointer"))?;
     assert!(cell_accesses.contains("not a touch of the cell's bytes"), "{cell_accesses}");
     assert!(cell_accesses.contains("R bv32 observed direct access"), "{cell_accesses}");
-    let top = query(&cold, "--top-globals", Some("1"))?;
+    // The cell's storage load and its pointee fields are one object.
+    let top = query(&cold, "--top-globals", Some("2"))?;
     assert!(top.contains("R3 W2 (2 functions) global 0x8040"), "{top}");
-    assert!(!top.contains("gPointer"), "{top}");
+    assert!(top.contains("R3 W2 (2 functions) pointer-cell 0x3020"), "{top}");
+    assert!(top.contains("    pointee R2 W2; via_call R0 W0; cell storage R1 W0 (1 functions)"), "{top}");
+    assert_eq!(top.matches("gPointer [ELF]").count(), 1, "{top}");
     Ok(())
 }
 
@@ -584,6 +587,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&FunctionSummary {
         delegated_accesses: delegated_accesses.to_vec(),
         diagnostics: diagnostics.iter().map(|d| (*d).to_owned()).collect(),
+        delegation_truncated: true,
         ..base.clone()
     }).expect("serializable");
     let published = |summary: FunctionSummary| -> Result<FunctionSummary, String> {
@@ -600,12 +604,96 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let padding = MAX_RECORD_BYTES - 1 - bytes(&witnesses[..4], &[&note]);
     let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
     assert_eq!((row.delegated_accesses.as_slice(), row.diagnostics.as_slice()), (&witnesses[..4], &[note][..]));
+    assert!(row.delegation_truncated && row.via_call_truncated());
     // Padded so that not even the note fits once every witness is gone: the bare marker remains.
     let padding = MAX_RECORD_BYTES - 1 - bytes(&[], &[VIA_CALL_TRUNCATED]);
     let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
-    assert!(row.delegated_accesses.is_empty());
+    assert!(row.delegated_accesses.is_empty() && row.delegation_truncated);
     assert_eq!(row.diagnostics, [VIA_CALL_TRUNCATED]);
     // A row that fits is published unchanged.
     assert_eq!(published(base.clone())?, base);
+    assert!(!base.via_call_truncated());
+    Ok(())
+}
+
+#[test]
+fn delegation_truncation_is_typed_and_counted_with_a_legacy_fallback() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    index.functions[0].delegation_truncated = true;
+    let bytes = wire(&index);
+    assert!(std::str::from_utf8(&bytes).expect("UTF-8").contains("\"delegation_truncated\":true"));
+    let cold = Index::read(Cursor::new(&bytes))?;
+    assert!(cold.functions[0].delegation_truncated && !cold.functions[1].delegation_truncated);
+    assert!(query(&cold, "--stats", None)?.contains("delegation-truncated functions: 1"));
+    // A snapshot written before the field existed only carries the diagnostic.
+    let mut legacy = delegation_fixture();
+    legacy.functions[1].diagnostics.push(format!("{VIA_CALL_TRUNCATED}: walk budget"));
+    let legacy = Index::read(Cursor::new(&wire(&legacy)))?;
+    assert!(!legacy.functions[1].delegation_truncated && legacy.functions[1].via_call_truncated());
+    assert!(query(&legacy, "--stats", None)?.contains("delegation-truncated functions: 1"));
+    assert!(query(&delegation_fixture(), "--stats", None)?.contains("delegation-truncated functions: 0"));
+    Ok(())
+}
+
+#[test]
+fn top_globals_lists_a_pointer_cell_once_with_storage_and_pointee() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    // Two loads of the cell's own storage, besides the pointee field reads.
+    index.functions[1].accesses = vec![access(0x500, 0, 32, false, Some(Pc(0, 0x204))), access(0x500, 0, 32, false, None)];
+    index.objects.push(object(0x700, 2, "Counter"));
+    index.functions[2].accesses = vec![access(0x700, 0, 16, true, Some(Pc(1, 0x308)))];
+    let top = query(&index, "--top-globals", Some("2"))?;
+    let rows: Vec<_> = top.lines().filter(|line| line.starts_with("  R")).collect();
+    assert_eq!(rows.len(), 2, "{top}");
+    assert!(rows[0].starts_with("  R3 W0 (2 functions); via_call R3 W1 (1 callers) pointer-cell 0x500"), "{top}");
+    assert!(top.contains("    pointee R1 W0; via_call R3 W1; cell storage R2 W0 (1 functions)"), "{top}");
+    assert!(rows[1].contains("global 0x700 Counter [ELF]"), "{top}");
+    assert_eq!(top.matches("Pointer [ELF]").count(), 1, "one row per object: {top}");
+    Ok(())
+}
+
+#[test]
+fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    let budget = "SCC analysis: field closure exceeds analysis relation budget";
+    for (pc, name) in [(0x400, "Broken"), (0x480, "Shattered")] {
+        index.functions.push(FunctionSummary { failure: Some(budget.into()), ..function(Pc(0, pc), name, Vec::new()) });
+    }
+    index.functions[0].inputs = vec![0];
+    index.functions[0].input_types = BTreeMap::from([(0, "ptr(Shape#0)".into())]);
+    index.functions[0].preserved = vec![4];
+    index.functions[0].effects.unknown_write = true;
+    index.functions[0].calls = vec![CallEdge { target: Pc(0, 0x200), kind: "direct".into(), source: Pc(0, 0x10c), reads: Some(vec![0]) }];
+    index.objects.push(object(0x900, 8, "sRelayState"));
+    let cold = Index::read(Cursor::new(&wire(&index)))?;
+
+    let found = query(&cold, "--find", Some("rElAy"))?;
+    assert!(found.contains("1 functions, 1 objects"), "{found}");
+    assert!(found.contains("function Relay@0x200/ctx0 [analyzed]"), "{found}");
+    assert!(found.contains("object 0x900+0x8 sRelayState [ELF]"), "{found}");
+    assert!(!found.contains("Caller"), "{found}");
+    let none = query(&cold, "--find", Some("absent"))?;
+    assert!(none.contains("0 functions, 0 objects"), "{none}");
+
+    let caller = query(&cold, "--function", Some("Caller"))?;
+    for line in [
+        "Function Caller@0x100/ctx0 [analyzed, calls 1, unknown-write]",
+        "inputs [0] {r0: ptr(Shape#0)}", "preserved [4]; must-write []", "effects: unknown-write",
+        "local accesses (1):", "R pointer-cell 0x500:bv32 +0x2 bv16 @0x104/ctx0",
+        "delegated accesses (via_call; callee sites, not local operations) (5):",
+        "via Relay@0x200/ctx0 leaf Leaf@0x300/ctx1 @0x304/ctx1 (call @0x110/ctx0)",
+        "direct (proved) -> Relay@0x200/ctx0 at 0x10c/ctx0 continuation-reads=[0]",
+    ] {
+        assert!(caller.contains(line), "missing {line:?}:\n{caller}");
+    }
+    let broken = query(&cold, "--function", Some("0x400/ctx0"))?;
+    assert!(broken.contains("Function Broken@0x400/ctx0 [failed]") && broken.contains("failure: SCC analysis: field closure"), "{broken}");
+    assert!(query(&cold, "--function", Some("NoSuchFunction")).is_err());
+
+    let failures = query(&cold, "--failures", None)?;
+    assert!(failures.contains("Failed functions: 2 of 5 in 1 reasons"), "{failures}");
+    assert!(failures.contains("  2 x SCC analysis: field closure exceeds analysis relation budget"), "{failures}");
+    assert!(failures.contains("    Broken@0x400/ctx0\n    Shattered@0x480/ctx0"), "{failures}");
+    assert!(query(&cold, "--failures", Some("x")).is_err());
     Ok(())
 }
