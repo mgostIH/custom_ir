@@ -14,7 +14,7 @@ pub fn sample_facts(
 ) -> Result<Vec<SatSample>, String> {
     const SAMPLE: usize = 3;
     let limits = Limits { max_blocks: 24, max_ops: 128, max_gates: 8192, max_calls: 32,
-        max_conflicts: 500, max_table_cells: 32 };
+        max_ticks: 2_000_000, max_table_cells: 32 };
     let facts = analysis.ranges.get(&function).ok_or("missing function value analysis")?;
     let mut samples = Vec::new();
     let mut consider = |at, arg: &Operand| -> Result<bool, String> {

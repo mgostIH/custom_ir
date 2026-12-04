@@ -44,7 +44,7 @@ pub fn exact(
     let different = binary_summary.different(&mut engine.aig, &spec_summary);
     let miter = engine.aig.or(!both_succeeded, different);
     engine.check_gates()?;
-    match query(&engine.aig, &[domain, miter], limits.max_conflicts)? {
+    match query(&engine.aig, &[domain, miter], limits.max_ticks)? {
         Certified::Unsat(proof) => Ok(Verdict::ProvedEquivalent { proof }),
         Certified::Sat(model) => {
             // A witness for a resource cutoff is not necessarily a behavior difference.

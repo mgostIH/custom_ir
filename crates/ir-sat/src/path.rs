@@ -31,7 +31,8 @@ pub struct Limits {
     pub max_ops: usize,
     pub max_gates: usize,
     pub max_calls: usize,
-    pub max_conflicts: u64,
+    /// Deterministic SAT work for the whole query family (CDCL ticks).
+    pub max_ticks: u64,
     pub max_table_cells: usize,
 }
 
@@ -42,7 +43,7 @@ impl Default for Limits {
             max_ops: 512,
             max_gates: 100_000,
             max_calls: 512,
-            max_conflicts: 50_000,
+            max_ticks: 50_000_000,
             max_table_cells: 256,
         }
     }

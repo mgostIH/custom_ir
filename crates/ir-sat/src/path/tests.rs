@@ -55,7 +55,7 @@ fn same_destination_edges_select_parallel_phi_arguments() -> Result<(), String> 
     let f = function(vec![binding(0, Width::B1)], vec![bits, bits], vec![entry, join]);
     let p = projected(&f, 1, &[&value(0), &value(1), &value(2)])?;
     assert!(p.exact);
-    let mut q = Queries::new(&p.aig, 4, 100)?;
+    let mut q = Queries::new(&p.aig, 4, 1_000_000)?;
     assert!(matches!(q.solve(&outputs_are(&p, &[1, 9, 3]))?, Answer::Sat(_)));
     assert!(matches!(q.solve(&outputs_are(&p, &[0, 3, 9]))?, Answer::Sat(_)));
     assert!(matches!(q.solve(&outputs_are(&p, &[0, 9, 3]))?, Answer::Unsat));
@@ -75,7 +75,7 @@ fn stable_entry_register_survives_arm_without_write() -> Result<(), String> {
     let f = function(vec![binding(0, Width::B1)], vec![width, width], vec![entry, write, skip, join]);
     let p = projected(&f, 3, &[&value(0), &value(1), &value(2)])?;
     assert!(p.exact);
-    let mut q = Queries::new(&p.aig, 4, 100)?;
+    let mut q = Queries::new(&p.aig, 4, 1_000_000)?;
     assert!(matches!(q.solve(&outputs_are(&p, &[0, 6, 6]))?, Answer::Sat(_)));
     assert!(matches!(q.solve(&outputs_are(&p, &[0, 6, 7]))?, Answer::Unsat));
     assert!(matches!(q.solve(&outputs_are(&p, &[1, 6, 42]))?, Answer::Sat(_)));
@@ -91,7 +91,7 @@ fn side_cycle_does_not_remove_other_arm_but_cycle_to_site_is_rejected() -> Resul
     let f = function(vec![binding(0, Width::B1)], vec![Width::B1], vec![branch, closed, exit]);
     let p = projected(&f, 2, &[&value(0)])?;
     assert!(p.exact);
-    let mut q = Queries::new(&p.aig, 2, 100)?;
+    let mut q = Queries::new(&p.aig, 2, 1_000_000)?;
     assert!(matches!(q.solve(&outputs_are(&p, &[0]))?, Answer::Sat(_)));
     assert!(matches!(q.solve(&outputs_are(&p, &[1]))?, Answer::Unsat));
     let facts = analyze(&f)?;
@@ -116,7 +116,7 @@ fn opaque_path_loss_is_guarded() -> Result<(), String> {
     let f = function(vec![binding(0, Width::B1)], vec![Width::B8], vec![branch, read, skip, exit]);
     let p = projected(&f, 3, &[&value(0), &value(2)])?;
     assert!(!p.exact);
-    let mut q = Queries::new(&p.aig, 3, 100)?;
+    let mut q = Queries::new(&p.aig, 3, 1_000_000)?;
     assert!(matches!(q.solve(&[p.imprecise, p.outputs[0][0]])?, Answer::Sat(_)));
     assert!(matches!(q.solve(&[p.imprecise, !p.outputs[0][0]])?, Answer::Unsat));
     assert!(matches!(q.solve(&outputs_are(&p, &[0, 6]))?, Answer::Sat(_)));
@@ -207,7 +207,7 @@ fn rom_holes_are_kept_in_the_imprecise_guard() -> Result<(), String> {
             Limits::default(),
         )?
         .ok_or("expected ROM projection")?;
-        let mut q = Queries::new(&p.aig, 3, 100)?;
+        let mut q = Queries::new(&p.aig, 3, 1_000_000)?;
         assert!(matches!(q.solve(&outputs_are(&p, &[2, 13]))?, Answer::Sat(_)));
         assert!(matches!(q.solve(&outputs_are(&p, &[2, 7]))?, Answer::Unsat));
         if guarded {
@@ -348,7 +348,7 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
         )?
         .ok_or("expected private spill projection")?;
         assert!(p.exact, "{displacement:?}, depth {depth}");
-        let mut q = Queries::new(&p.aig, 1, 100)?;
+        let mut q = Queries::new(&p.aig, 1, 1_000_000)?;
         let answer = q.solve(&outputs_are(&p, &[42]))?;
         assert!(
             if reachable {

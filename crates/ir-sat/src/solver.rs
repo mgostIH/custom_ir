@@ -26,17 +26,11 @@ pub(crate) enum Search {
 }
 
 impl Cdcl {
+    /// The recommended configuration (inprocessing, congruence, sweeping, elimination)
+    /// for budgeted queries. Budgets are deterministic work ticks, which bound the
+    /// preprocessing and inprocessing passes as well as the search.
     pub(crate) fn for_queries(variables: u32) -> Result<Self, String> {
-        // The backend's conflict limit is a search limit. Disable its independent
-        // preprocessing passes for these budgeted queries, not for other users.
-        let config = sat_cdcl::Config {
-            subsume: false,
-            inprocess_int: 0,
-            vivify_int: 0,
-            walk_enabled: false,
-            ..sat_cdcl::Config::baseline()
-        };
-        Self::from_solver(variables, Solver::new(config))
+        Self::from_solver(variables, Solver::new(sat_cdcl::Config::default()))
     }
 
     /// Install proof logging on a fresh solver, before the first input clause.
@@ -49,16 +43,18 @@ impl Cdcl {
         Ok(solver)
     }
 
-    /// A single bounded solve over permanent clauses, never under assumptions.
-    pub(crate) fn search_with_proof(mut self, limit: u64) -> Result<Search, String> {
-        self.backend.set_conflict_limit(Some(limit));
+    /// A single solve over permanent clauses, never under assumptions, within
+    /// `max_ticks` of work (including the work of adding the clauses).
+    pub(crate) fn search_with_proof(mut self, max_ticks: u64) -> Result<Search, String> {
+        self.backend.set_tick_limit(Some(max_ticks));
         let status = self.backend.solve();
         self.backend.finish_proof().map_err(|e| format!("writing DRAT proof: {e}"))?;
         self.answer(status)
     }
 
-    pub(crate) fn conflicts(&self) -> u64 {
-        self.backend.stats().conflicts
+    /// Cumulative deterministic work, including clause addition.
+    pub(crate) fn ticks(&self) -> u64 {
+        self.backend.stats().work_ticks()
     }
 
     fn from_solver(variables: u32, mut backend: Solver) -> Result<Self, String> {
@@ -69,9 +65,11 @@ impl Cdcl {
         Ok(Self { backend, variables, scratch: Vec::new() })
     }
 
-    pub(crate) fn search(&mut self, assumptions: &[i32], limit: Option<u64>) -> Result<Search, String> {
+    /// Solves under `assumptions` with at most `max_ticks` more work (`None`: unlimited).
+    pub(crate) fn search(&mut self, assumptions: &[i32], max_ticks: Option<u64>) -> Result<Search, String> {
         self.convert(assumptions)?;
-        self.backend.set_conflict_limit(limit);
+        let now = self.ticks();
+        self.backend.set_tick_limit(max_ticks.map(|t| now.saturating_add(t)));
         let status = self.backend.solve_with_assumptions(&self.scratch);
         self.answer(status)
     }

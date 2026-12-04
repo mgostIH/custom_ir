@@ -116,10 +116,10 @@ pub fn tighten(
     };
     report.outer = Some(outer);
     report.status = Status::Partial;
-    if limits.max_calls == 0 || limits.max_conflicts == 0 {
+    if limits.max_calls == 0 || limits.max_ticks == 0 {
         return Ok(report);
     }
-    let mut query = Queries::new(&projection.aig, limits.max_calls, limits.max_conflicts)?;
+    let mut query = Queries::new(&projection.aig, limits.max_calls, limits.max_ticks)?;
     let seed = match query.solve(&[guard])? {
         Answer::Sat(model) => model_value(&model, word),
         Answer::Unsat => {

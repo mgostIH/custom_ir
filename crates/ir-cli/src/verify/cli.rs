@@ -23,7 +23,7 @@ Choose one source:\n\
 \n\
 Options:\n\
   --sat (default)                          exact proof under the explicit interface\n\
-  --max-blocks N --max-states N --max-gates N --max-conflicts N --max-bytes N\n\
+  --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
   --proof-dir DIR                          write miter.cnf and proof.drat on proof\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
@@ -119,7 +119,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--max-blocks" => exact.max_blocks = size(value()?, flag)?,
             "--max-states" => exact.max_states = size(value()?, flag)?,
             "--max-gates" => exact.max_gates = size(value()?, flag)?,
-            "--max-conflicts" => exact.max_conflicts = positive(value()?, flag)?,
+            "--max-ticks" => exact.max_ticks = positive(value()?, flag)?,
             "--max-bytes" => exact.max_bytes = size(value()?, flag)?,
             _ => return Err(format!("unknown option {arg:?}; try --help")),
         }

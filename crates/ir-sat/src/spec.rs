@@ -107,12 +107,13 @@ pub struct ExactLimits {
     pub max_blocks: usize,
     pub max_states: usize,
     pub max_gates: usize,
-    pub max_conflicts: u64,
+    /// Deterministic SAT work (CDCL ticks).
+    pub max_ticks: u64,
     pub max_bytes: usize,
 }
 impl Default for ExactLimits {
     fn default() -> Self {
-        Self { max_blocks: 512, max_states: 4096, max_gates: 1_000_000, max_conflicts: 100_000, max_bytes: 64 * 1024 }
+        Self { max_blocks: 512, max_states: 4096, max_gates: 1_000_000, max_ticks: 1_000_000_000, max_bytes: 64 * 1024 }
     }
 }
 #[derive(Clone, Copy, Debug)]

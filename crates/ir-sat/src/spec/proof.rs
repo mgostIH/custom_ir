@@ -24,7 +24,7 @@ impl Write for ProofOutput {
     }
 }
 
-pub(super) fn query(aig: &Aig, assertions: &[Lit], max_conflicts: u64) -> Result<Certified, String> {
+pub(super) fn query(aig: &Aig, assertions: &[Lit], max_ticks: u64) -> Result<Certified, String> {
     let output = Arc::new(Mutex::new(Vec::new()));
     // Record exactly the input given to the solver, before it drops satisfied
     // clauses or simplifies any clause using root propagation.
@@ -44,7 +44,7 @@ pub(super) fn query(aig: &Aig, assertions: &[Lit], max_conflicts: u64) -> Result
             dimacs.write_all(b"0\n").map_err(dimacs_error)
         },
     )?;
-    match solver.search_with_proof(max_conflicts)? {
+    match solver.search_with_proof(max_ticks)? {
         Search::Sat(bits) => Ok(Certified::Sat(Model(bits))),
         Search::Unsat => {
             let drat = Arc::into_inner(output)
@@ -56,7 +56,7 @@ pub(super) fn query(aig: &Aig, assertions: &[Lit], max_conflicts: u64) -> Result
             }
             Ok(Certified::Unsat(Proof { dimacs, drat }))
         }
-        Search::Limit => Err("SAT proof query conflict limit exhausted".into()),
+        Search::Limit => Err("SAT proof query tick limit exhausted".into()),
     }
 }
 

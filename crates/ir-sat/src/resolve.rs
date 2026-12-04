@@ -88,7 +88,7 @@ impl<'abi> PathSatResolver<'abi> {
         let mut queries = Queries::new(
             &projection.aig,
             self.limits.max_calls,
-            self.limits.max_conflicts,
+            self.limits.max_ticks,
         )?;
         if !projection.exact {
             // A hole outside every represented path does not compromise exactness.

@@ -279,9 +279,9 @@ fn exhausted_gates_or_conflicts_never_fabricate_proofs() -> Result<(), String> {
         assert_eq!(report.calls, 0);
         assert!(!report.projection_exact);
     }
-    for max_conflicts in [0, 1, 2, 4] {
+    for max_ticks in [0, 1, 2, 4] {
         let limits = Limits {
-            max_conflicts,
+            max_ticks,
             ..Limits::default()
         };
         let report = solve(&f, &facts, at, target, limits)?;
