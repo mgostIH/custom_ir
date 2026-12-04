@@ -1,6 +1,7 @@
 //! Exact fixed-width reasoning over IR bitvectors. No external solver process.
 mod aig;
 mod blast;
+pub mod check;
 pub mod concolic;
 pub mod dossier;
 pub mod equiv;
@@ -8,7 +9,6 @@ pub mod path;
 pub mod resolve;
 pub mod spec;
 pub mod symabs;
-pub(crate) use aig::query;
 pub mod rules;
 pub mod smtlib;
 mod solver;

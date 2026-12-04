@@ -6,9 +6,10 @@ use ir_analysis::{
 use ir_core::ast::{BlockId, Function, Operand};
 use ir_passes::ReadOnlyImage;
 
-use crate::{
-    Lit, Model,
-    path::{self, Limits},
+use sat_smt::{Model, Term};
+
+use crate::path::{
+    self, Limits, Projection,
     query::{Answer, Queries},
 };
 
@@ -79,32 +80,27 @@ pub fn tighten(
     if width > 64 {
         return Ok(report);
     }
-    let Some(projection) = path::encode(f, facts, at, &[target], readonly, frame, limits)? else {
+    let Some(Projection { solver, guard, outputs, exact, .. }) =
+        path::encode(f, facts, at, &[target], readonly, frame, limits)?
+    else {
         return Ok(report);
     };
-    let [word] = projection.outputs.as_slice() else {
+    let &[word] = outputs.as_slice() else {
         return Err("symbolic abstraction projection must have one output".into());
     };
-    if word.len() != usize::from(width) {
+    if solver.width(word) != u32::from(width) {
         return Err("symbolic abstraction projection has the wrong width".into());
     }
-    report.projection_exact = projection.exact;
-    let guard = projection.guard;
-    if guard == Lit::FALSE {
+    report.projection_exact = exact;
+    if solver.bool_value(guard) == Some(false) {
         report.outer = None;
         report.status = Status::Unreachable;
         return Ok(report);
     }
 
-    // Structural constants are proofs even without a SAT call.
-    let (zero, one) = word.iter().enumerate().fold(
-        (0, 0),
-        |(zero, one), (i, lit)| match lit.as_const() {
-            Some(false) => (zero | 1 << i, one),
-            Some(true) => (zero, one | 1 << i),
-            None => (zero, one),
-        },
-    );
+    // Statically known bits of the term are proofs even without a SAT call.
+    let mask = u64::MAX >> (64 - width);
+    let (zero, one) = solver.domain(word).map_or((0, 0), |d| (d.zeros & mask, d.ones & mask));
     let outer = if (zero | one) == 0 {
         baseline
     } else if let Some(outer) = baseline.restrict_known_bits(zero, one) {
@@ -119,9 +115,9 @@ pub fn tighten(
     if limits.max_calls == 0 || limits.max_ticks == 0 {
         return Ok(report);
     }
-    let mut query = Queries::new(&projection.aig, limits.max_calls, limits.max_ticks)?;
+    let mut query = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let seed = match query.solve(&[guard])? {
-        Answer::Sat(model) => model_value(&model, word),
+        Answer::Sat(model) => query.value(&model, word),
         Answer::Unsat => {
             report.outer = None;
             report.status = Status::Unreachable;
@@ -136,15 +132,13 @@ pub fn tighten(
     if !outer.contains(seed) {
         return Err("symbolic abstraction model contradicts input facts".into());
     }
-    let mut assumptions = [Lit::TRUE; 65];
-    assumptions[0] = guard;
     let mut search = Search {
         word,
-        assumptions,
+        guard,
         outer,
         inner: AbsVal::constant(baseline.width(), seed),
-        witnesses: projection.exact.then_some(&mut report.witnesses),
-        mask: u64::MAX >> (64 - width),
+        witnesses: exact.then_some(&mut report.witnesses),
+        mask,
         sign: 1 << (width - 1),
     };
     if let Some(witnesses) = &mut search.witnesses {
@@ -173,8 +167,8 @@ pub fn tighten(
 }
 
 struct Search<'a> {
-    word: &'a [Lit],
-    assumptions: [Lit; 65],
+    word: Term,
+    guard: Term,
     outer: AbsVal,
     // The abstract hull of all observed models, not a set of reachable values.
     inner: AbsVal,
@@ -184,8 +178,8 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn observe(&mut self, model: &Model) -> Result<(), String> {
-        let value = model_value(model, self.word);
+    fn observe(&mut self, query: &Queries, model: &Model) -> Result<(), String> {
+        let value = query.value(model, self.word);
         if !self.outer.contains(value) {
             return Err("symbolic abstraction model contradicts proved bounds".into());
         }
@@ -204,12 +198,15 @@ impl Search<'_> {
         if not_witnessed == 0 {
             return Ok(true);
         }
-        let idx = not_witnessed.trailing_zeros() as usize;
+        let idx = not_witnessed.trailing_zeros();
         let bit = 1 << idx;
         let try_one = inner_zero & bit != 0;
-        let lit = with_value(self.word[idx], try_one);
-        match query.solve(&[self.assumptions[0], lit])? {
-            Answer::Sat(model) => self.observe(&model)?,
+        let t = query.terms();
+        let value = t.extract(self.word, idx, idx);
+        let wanted = t.bv_u64(u64::from(try_one), 1);
+        let lit = t.eq(value, wanted);
+        match query.solve(&[self.guard, lit])? {
+            Answer::Sat(model) => self.observe(query, &model)?,
             Answer::Unsat => {
                 let (zero, one) = if try_one { (bit, 0) } else { (0, bit) };
                 self.outer = self
@@ -236,25 +233,23 @@ impl Search<'_> {
         if outer == inner {
             return Ok(true);
         }
-        let split = 63 - (outer ^ inner).leading_zeros() as usize;
+        let split = 63 - (outer ^ inner).leading_zeros();
         // Above `split` both keys share a prefix. Try the better half of this
         // prefix: outer's bit at `split` is zero, inner's is one. Everything
         // outside the prefix on the better side was already ruled out by outer.
-        let last = 1 + self.word.len() - split;
+        let width = self.mask.count_ones();
         let pattern = outer ^ flip;
-        for (assumption, (idx, &lit)) in self.assumptions[1..last]
-            .iter_mut()
-            .zip(self.word.iter().enumerate().skip(split))
-        {
-            *assumption = with_value(lit, pattern >> idx & 1 != 0);
-        }
-        match query.solve(&self.assumptions[..last])? {
-            Answer::Sat(model) => self.observe(&model)?,
+        let t = query.terms();
+        let prefix = t.extract(self.word, width - 1, split);
+        let wanted = t.bv_u64(pattern >> split, width - split);
+        let lit = t.eq(prefix, wanted);
+        match query.solve(&[self.guard, lit])? {
+            Answer::Sat(model) => self.observe(query, &model)?,
             Answer::Unsat => {
                 // The worse half starts at inner's prefix followed by zeros.
                 let bound = ((inner >> split) << split) ^ flip;
                 self.outer = if signed {
-                    let shift = 64 - self.word.len();
+                    let shift = 64 - width;
                     let bound = ((bound << shift) as i64) >> shift;
                     if maximum {
                         self.outer.restrict_signed(i64::MIN, bound)
@@ -282,14 +277,4 @@ fn endpoint(value: AbsVal, signed: bool, maximum: bool, mask: u64) -> Result<u64
         let (lo, hi) = value.unsigned().ok_or("missing unsigned interval")?;
         Ok(if maximum { hi } else { lo })
     }
-}
-
-fn with_value(lit: Lit, value: bool) -> Lit {
-    if value { lit } else { !lit }
-}
-
-fn model_value(model: &Model, word: &[Lit]) -> u64 {
-    word.iter().enumerate().fold(0, |value, (i, &lit)| {
-        value | (u64::from(model.get(lit)) << i)
-    })
 }

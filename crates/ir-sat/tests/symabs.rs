@@ -46,6 +46,17 @@ fn @masked(%x: bv4) -> bv4 {
     ret %delta
 }";
 
+/// Word-level rewriting alone shows the low bits are zero (`x ^ x` is zero);
+/// the value analysis does not.
+const STRUCTURAL: &str = "
+fn @structural(%x: bv4) -> bv4 {
+  entry:
+    %same: bv4 = xor %x, %x
+    %sign: bv4 = and %x, 8:bv4
+    %out: bv4 = or %same, %sign
+    ret %out
+}";
+
 const PARITY: &str = "
 fn @parity(%x: bv4) -> bv4 {
   entry:
@@ -236,7 +247,7 @@ fn partial_query_budget_preserves_proofs_and_concrete_inner_values() -> Result<(
     assert_eq!(previous.known_bits(), Some((0, 0)));
 
     // A structural bit proof does not depend on getting a SAT model first.
-    let f = ir(MASKED);
+    let f = ir(STRUCTURAL);
     let target = returned(&f, at);
     let facts = analyze(&f)?;
     let structural = solve(
@@ -260,33 +271,31 @@ fn partial_query_budget_preserves_proofs_and_concrete_inner_values() -> Result<(
 }
 
 #[test]
-fn exhausted_gates_or_conflicts_never_fabricate_proofs() -> Result<(), String> {
+fn exhausted_gates_or_ticks_never_fabricate_proofs() -> Result<(), String> {
     let at = BlockId(0);
-    let f = ir(XOR_SWAP);
-    let target = returned(&f, at);
-    let facts = analyze(&f)?;
-    let baseline = facts.operand(at, target).expect("in-scope return value");
-    let values = outcomes(&f, at, target, &mut Host(0))?;
-    for max_gates in [0, 1, 8, 24] {
-        let limits = Limits {
-            max_gates,
-            ..Limits::default()
-        };
-        let report = solve(&f, &facts, at, target, limits)?;
-        assert_sound(&report, baseline, &values, limits.max_calls);
-        assert_eq!(report.status, Status::NotProjected);
-        assert_eq!(report.outer, Some(baseline));
-        assert_eq!(report.calls, 0);
-        assert!(!report.projection_exact);
-    }
-    for max_ticks in [0, 1, 2, 4] {
-        let limits = Limits {
-            max_ticks,
-            ..Limits::default()
-        };
-        let report = solve(&f, &facts, at, target, limits)?;
-        assert_sound(&report, baseline, &values, limits.max_calls);
-        assert_eq!(report.status, Status::Partial, "{report:?}");
+    for source in [XOR_SWAP, PARITY] {
+        let f = ir(source);
+        let target = returned(&f, at);
+        let facts = analyze(&f)?;
+        let baseline = facts.operand(at, target).expect("in-scope return value");
+        let values = outcomes(&f, at, target, &mut Host(0))?;
+        let exact = hull(baseline.width(), values.iter().copied());
+        let budgets = [0, 1, 8, 24].map(|max_gates| Limits { max_gates, ..Limits::default() })
+            .into_iter()
+            .chain([0, 1, 2, 4].map(|max_ticks| Limits { max_ticks, ..Limits::default() }));
+        for limits in budgets {
+            let report = solve(&f, &facts, at, target, limits)?;
+            assert_sound(&report, baseline, &values, limits.max_calls);
+            // Only a finished search may claim optimal bounds.
+            if report.status == Status::Complete {
+                assert_eq!(report.outer, exact, "{limits:?}: {report:?}");
+            }
+        }
+        // The parity fact needs bit-level search, which four ticks cannot finish.
+        if source == PARITY {
+            let report = solve(&f, &facts, at, target, Limits { max_ticks: 4, ..Limits::default() })?;
+            assert_eq!(report.status, Status::Partial, "{report:?}");
+        }
     }
     Ok(())
 }
@@ -325,9 +334,9 @@ fn infeasible_guard_requires_a_proof_not_a_budget_failure() -> Result<(), String
     let f = ir("
 fn @empty(%x: bv4) -> bv4 {
   entry:
-    %a: bv4 = add %x, 1:bv4
-    %b: bv4 = sub %a, 1:bv4
-    %different: bv1 = ne %x, %b
+    %square: bv4 = mul %x, %x
+    %low: bv4 = and %square, 3:bv4
+    %different: bv1 = eq %low, 2:bv4
     br_if %different, dead, live
   dead:
     ret %x

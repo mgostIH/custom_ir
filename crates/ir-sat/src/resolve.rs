@@ -8,9 +8,8 @@ use ir_analysis::{
 use ir_core::{ast::ContextId, provenance::Address};
 use ir_passes::ReadOnlyImage;
 
-use crate::{
-    Lit, Model,
-    path::{self, Encode, Limits},
+use crate::path::{
+    self, Encode, Limits, Projection,
     query::{Answer, Queries},
 };
 
@@ -65,7 +64,7 @@ impl<'abi> PathSatResolver<'abi> {
             .as_ref()
             .map(|abi| frame::recover(request.function, abi))
             .transpose()?;
-        let projection = match path::encode_detailed(
+        let Projection { solver, guard, outputs, exact, imprecise, .. } = match path::encode_detailed(
             request.function,
             &facts,
             request.block,
@@ -74,46 +73,48 @@ impl<'abi> PathSatResolver<'abi> {
             frame.as_ref(),
             self.limits,
         )? {
-            Encode::Projected(projection) => projection,
+            Encode::Projected(projection) => *projection,
             Encode::Unsupported => return Ok(Resolution::Unsupported),
             Encode::Limit => return Ok(Resolution::BudgetExhausted),
         };
-        let [context, pc] = projection.outputs.as_slice() else {
+        let &[context, pc] = outputs.as_slice() else {
             return Err("indirect path projection did not return context and PC".into());
         };
-        if context.len() != 32 || pc.len() > 64 {
+        let pc_width = solver.width(pc);
+        if solver.width(context) != 32 || pc_width > 64 {
             return Ok(Resolution::Unsupported);
         }
 
-        let mut queries = Queries::new(
-            &projection.aig,
-            self.limits.max_calls,
-            self.limits.max_ticks,
-        )?;
-        if !projection.exact {
+        let mut queries = Queries::new(solver, self.limits.max_calls, self.limits.max_ticks);
+        if !exact {
             // A hole outside every represented path does not compromise exactness.
             // Charge proving that to the same budget as target enumeration.
-            match queries.solve(&[projection.imprecise])? {
+            match queries.solve(&[imprecise])? {
                 Answer::Sat(_) => return Ok(Resolution::Unsupported),
                 Answer::Unsat => {}
                 Answer::Limit => return Ok(Resolution::BudgetExhausted),
             }
         }
         let mut targets = Vec::new();
-        let mut exclude = [Lit::FALSE; 32 + 64];
         loop {
-            match queries.solve(&[projection.guard])? {
+            match queries.solve(&[guard])? {
                 Answer::Sat(model) => {
                     if targets.len() == request.max_targets {
                         return Ok(Resolution::TargetLimit);
                     }
-                    let (mode, ctx_bits) = read_and_block(&model, context, &mut exclude);
-                    let (pc, pc_bits) = read_and_block(&model, pc, &mut exclude[ctx_bits..]);
+                    let (mode, value) = (queries.value(&model, context), queries.value(&model, pc));
                     targets.push(Address {
                         context: ContextId(mode as u32),
-                        pc,
+                        pc: value,
                     });
-                    queries.add_clause(&exclude[..ctx_bits + pc_bits])?;
+                    // Exclude this context/PC pair from later models.
+                    let t = queries.terms();
+                    let (mode, value) = (t.bv_u64(mode, 32), t.bv_u64(value, pc_width));
+                    let same_mode = t.eq(context, mode);
+                    let same_pc = t.eq(pc, value);
+                    let same = t.and2(same_mode, same_pc);
+                    let other = t.not(same);
+                    queries.assert(other);
                 }
                 Answer::Unsat => {
                     targets.sort_unstable();
@@ -141,21 +142,4 @@ impl IndirectResolver for PathSatResolver<'_> {
             }
         }
     }
-}
-
-fn read_and_block(model: &Model, word: &[Lit], exclude: &mut [Lit]) -> (u64, usize) {
-    let mut value = 0;
-    let mut len = 0;
-    for (index, &bit) in word.iter().enumerate() {
-        let set = if let Some(value) = bit.as_const() {
-            value
-        } else {
-            let set = model.get(bit);
-            exclude[len] = if set { !bit } else { bit };
-            len += 1;
-            set
-        };
-        value |= u64::from(set) << index;
-    }
-    (value, len)
 }

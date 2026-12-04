@@ -102,6 +102,11 @@ impl<'a> ReadOnlyImage<'a> {
         self.ranges.is_empty()
     }
 
+    /// The nonempty, disjoint ranges in address order.
+    pub fn ranges(&self) -> &[(u64, &'a [u8])] {
+        &self.ranges
+    }
+
     pub fn read(&self, addr: u64, access: Access) -> Option<Bits> {
         let count = u64::from(access.width.bits() / 8);
         if count == 0 || !addr.is_multiple_of(count) || !addr.is_multiple_of(u64::from(access.align)) {

@@ -1,92 +1,72 @@
 use ir_analysis::value::{AbsVal, Relation};
+use sat_smt::{Term, Terms};
 
-use crate::{Aig, Lit, blast::{not_equal, ordered}};
-
-pub(super) fn scalar(aig: &mut Aig, word: &[Lit], fact: AbsVal) -> Lit {
+/// `word` satisfies the known bits and both intervals of `fact`.
+pub(super) fn scalar(s: &mut Terms, word: Term, fact: AbsVal) -> Term {
     let (Some((zero, one)), Some((lo, hi)), Some((slo, shi))) =
         (fact.known_bits(), fact.unsigned(), fact.signed())
     else {
-        return Lit::TRUE; // The domain has no refined facts at widths above 64.
+        return s.tt(); // The domain has no refined facts at widths above 64.
     };
-    debug_assert_eq!(word.len(), usize::from(fact.width().bits()));
-    let sign = 1 << (word.len() - 1);
-    let mask = sign | (sign - 1);
-    let mut applies = range(aig, word, lo, hi, mask, false);
-    let signed_key = |x: i64| ((x as u64) & mask) ^ sign;
-    let signed = range(aig, word, signed_key(slo), signed_key(shi), mask, true);
-    applies = aig.and(applies, signed);
-    let mut fixed = zero | one;
-    while fixed != 0 {
-        let i = fixed.trailing_zeros() as usize;
-        let bit = if one & (1 << i) != 0 { word[i] } else { !word[i] };
-        applies = aig.and(applies, bit);
-        fixed &= fixed - 1;
+    let width = s.width(word);
+    debug_assert_eq!(width, u32::from(fact.width().bits()));
+    let mask = u64::MAX >> (64 - width);
+    let mut applies = Vec::new();
+    if lo != 0 {
+        let lo = s.bv_u64(lo, width);
+        applies.push(s.bvule(lo, word));
     }
-    applies
+    if hi != mask {
+        let hi = s.bv_u64(hi, width);
+        applies.push(s.bvule(word, hi));
+    }
+    let (min, max) = (i64::MIN >> (64 - width), i64::MAX >> (64 - width));
+    if slo != min {
+        let slo = s.bv_u64(slo as u64 & mask, width);
+        applies.push(s.bvsle(slo, word));
+    }
+    if shi != max {
+        let shi = s.bv_u64(shi as u64 & mask, width);
+        applies.push(s.bvsle(word, shi));
+    }
+    let fixed = (zero | one) & mask;
+    if fixed != 0 {
+        let fixed_t = s.bv_u64(fixed, width);
+        let masked = s.bvand(word, fixed_t);
+        let one = s.bv_u64(one & mask, width);
+        applies.push(s.eq(masked, one));
+    }
+    s.and(&applies)
 }
 
-fn range(aig: &mut Aig, word: &[Lit], lo: u64, hi: u64, mask: u64, signed: bool) -> Lit {
-    let lower = if lo != 0 {
-        at_least(aig, word, lo, signed)
-    } else {
-        Lit::TRUE
-    };
-    let upper = if hi != mask {
-        !at_least(aig, word, hi + 1, signed)
-    } else {
-        Lit::TRUE
-    };
-    aig.and(lower, upper)
-}
-
-fn at_least(aig: &mut Aig, word: &[Lit], bound: u64, signed: bool) -> Lit {
-    let mut ge = Lit::TRUE;
-    for (i, &bit) in word.iter().enumerate() {
-        let bit = if signed && i + 1 == word.len() { !bit } else { bit };
-        ge = if bound & (1 << i) != 0 {
-            aig.and(bit, ge)
-        } else {
-            aig.or(bit, ge)
-        };
+/// The low `bits` bits of `word` are at least `bound` (unsigned).
+pub(super) fn unsigned_at_least(s: &mut Terms, word: Term, bits: u32, bound: u64) -> Term {
+    if bits < 64 && bound >= 1u64 << bits {
+        return s.ff();
     }
-    ge
-}
-
-pub(super) fn unsigned_at_least(aig: &mut Aig, word: &[Lit], bound: u64) -> Lit {
-    if word.len() < 64 && bound >= 1u64 << word.len() {
-        Lit::FALSE
-    } else {
-        at_least(aig, word, bound, false)
-    }
+    let low = s.extract(word, bits - 1, 0);
+    let bound = s.bv_u64(bound, bits);
+    s.bvule(bound, low)
 }
 
 /// Check `base + offset == address` in the address word's bitvector arithmetic.
-pub(super) fn offset_eq(aig: &mut Aig, base: &[Lit], address: &[Lit], offset: i64) -> Lit {
-    let mut carry = Lit::FALSE;
-    let mut eq = Lit::TRUE;
-    for (i, (&bit, &addr)) in base.iter().zip(address).enumerate() {
-        let sum = aig.xor(bit, carry);
-        let sum = if (offset as u64) & (1 << i) != 0 {
-            carry = aig.or(bit, carry);
-            !sum
-        } else {
-            carry = aig.and(bit, carry);
-            sum
-        };
-        let different = aig.xor(sum, addr);
-        eq = aig.and(eq, !different);
-    }
-    eq
+pub(super) fn offset_eq(s: &mut Terms, base: Term, address: Term, offset: i64) -> Term {
+    let width = s.width(base);
+    let offset = s.bv_u64(offset as u64 & (u64::MAX >> (64 - width)), width);
+    let sum = s.bvadd(base, offset);
+    s.eq(sum, address)
 }
 
-pub(super) fn relation(aig: &mut Aig, a: &[Lit], b: &[Lit], rel: Relation) -> Lit {
-    debug_assert_eq!(a.len(), b.len());
+pub(super) fn relation(s: &mut Terms, a: Term, b: Term, rel: Relation) -> Term {
     match rel {
-        Relation::Eq => !not_equal(aig, a, b),
-        Relation::Ne => not_equal(aig, a, b),
-        Relation::Ult => ordered(aig, a, b, false, false),
-        Relation::Ule => ordered(aig, a, b, false, true),
-        Relation::Slt => ordered(aig, a, b, true, false),
-        Relation::Sle => ordered(aig, a, b, true, true),
+        Relation::Eq => s.eq(a, b),
+        Relation::Ne => {
+            let eq = s.eq(a, b);
+            s.not(eq)
+        }
+        Relation::Ult => s.bvult(a, b),
+        Relation::Ule => s.bvule(a, b),
+        Relation::Slt => s.bvslt(a, b),
+        Relation::Sle => s.bvsle(a, b),
     }
 }

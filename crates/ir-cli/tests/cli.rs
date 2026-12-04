@@ -125,7 +125,7 @@ fn help_and_unknown_commands() {
         let same = custom_ir(spelling);
         assert!(same.status.success() && same.stdout == help.stdout, "{spelling:?}");
     }
-    for command in ["inspect", "query", "verify", "n64"] {
+    for command in ["inspect", "query", "verify", "check", "n64"] {
         assert!(text(&help.stdout).contains(command), "{command}");
     }
     let unknown = custom_ir(&["frobnicate"]);
@@ -136,12 +136,13 @@ fn help_and_unknown_commands() {
 
 #[test]
 fn every_help_spelling_prints_the_same_command_specific_usage() {
-    let expected: [(&str, &[&str], &[&str]); 4] = [
+    let expected: [(&str, &[&str], &[&str]); 5] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
             "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures"],
             &["--fixture", "--index-all", "--project DIR"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE"], &["--who-touches"]),
+        ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP C]"], &["--demo"]),
         ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
             "--who-touches SELECTOR"], &[]),
     ];
@@ -203,4 +204,68 @@ fn verify_exit_status_is_the_verdict_even_when_stdout_closes() {
         let failed = custom_ir_into(full, &["verify", "--demo", "GetCameraCoords", "--mutant"]);
         assert_eq!(failed.status.code(), Some(2), "{}", text(&failed.stderr));
     }
+}
+
+/// `x * x` modulo 4 is never 2: only bit-level reasoning shows it. Printed as bb0..bb4
+/// with %0 = x, %1 = x * x, %2 = low bits, %4 = x > 200.
+const SQUARES: &str = "fn @squares(%x: bv8) -> bv8 {
+  entry:
+    %square: bv8 = mul %x, %x
+    %low: bv8 = and %square, 3:bv8
+    %two: bv1 = eq %low, 2:bv8
+    br_if %two, impossible, possible
+  impossible:
+    ret 0:bv8
+  possible:
+    %big: bv1 = ult 200:bv8, %x
+    br_if %big, large, small
+  large:
+    ret %x
+  small:
+    ret %low
+}";
+
+#[test]
+fn check_exit_status_is_proved_refuted_or_unknown() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let ir = dir.join("squares.ir");
+    std::fs::write(&ir, SQUARES).expect("write IR");
+    let ir = ir.to_str().expect("UTF-8 temporary path");
+    let run = |queries: &[&str]| custom_ir(&[&["check", "--ir", ir][..], queries].concat());
+
+    let holds = run(&["--reach", "bb3", "--bounds", "bb4:%2", "--assert", "bb4:%2<=1", "--assert", "bb3:%0 > 200"]);
+    assert_eq!(holds.status.code(), Some(0), "{}{}", text(&holds.stdout), text(&holds.stderr));
+    let body = text(&holds.stdout);
+    for line in ["reach bb3: REACHABLE; witness params [", "bounds bb4:%2: unsigned [0x0, 0x1]", "complete",
+        "assert bb4: %2 <= 0x1: PROVED", "assert bb3: %0 > 0xc8: PROVED"] {
+        assert!(body.contains(line), "lacks {line:?}:\n{body}");
+    }
+    let refuted = run(&["--reach", "bb3", "--reach", "bb1", "--assert", "bb4:%2==0"]);
+    assert_eq!(refuted.status.code(), Some(1), "{}", text(&refuted.stderr));
+    let body = text(&refuted.stdout);
+    assert!(body.contains("reach bb1: UNREACHABLE (proved)"), "{body}");
+    assert!(body.contains("assert bb4: %2 == 0x0: COUNTEREXAMPLE %2 = 0x1; params ["), "{body}");
+    // One query that runs out of budget makes the whole run inconclusive.
+    let unknown = run(&["--reach", "bb1", "--assert", "bb4:%2<=1", "--max-ticks", "1", "--max-calls", "1"]);
+    let body = text(&unknown.stdout);
+    assert_eq!(unknown.status.code(), Some(2), "{body}{}", text(&unknown.stderr));
+    assert!(body.contains("UNKNOWN"), "{body}");
+    let emitted = run(&["--emit-ir"]);
+    assert!(emitted.status.success() && text(&emitted.stdout).contains("  bb4:"), "{}", text(&emitted.stderr));
+    for (args, reason) in [
+        (&["--reach", "bb9"][..], "block 9 does not exist"),
+        (&["--assert", "bb4:%2==256"], "does not fit"),
+        (&["--bounds", "bb4:%9"], "not in scope"),
+        (&["--reach", "4"], "expected a block bbN"),
+        (&[], "no query"),
+    ] {
+        let error = run(args);
+        assert_eq!(error.status.code(), Some(2), "{args:?}");
+        assert!(text(&error.stderr).contains(reason), "{args:?}: {}", text(&error.stderr));
+    }
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
+    let real = custom_ir(&["check", "--real", "--symbol", "CalculateChecksum", "--reach", "bb0"]);
+    assert_eq!(real.status.code(), Some(2));
+    assert!(text(&real.stderr).contains("POKEEMERALD_DIR"), "{}", text(&real.stderr));
 }

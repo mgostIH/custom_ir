@@ -9,6 +9,7 @@ use std::{
     process::ExitCode,
 };
 
+pub mod check;
 pub mod format;
 pub mod inspect;
 pub mod n64;
@@ -25,6 +26,7 @@ Commands:
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
+  check    Decide reachability, bounds and assertions at block terminators of one function
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
   help     Print this help, or the options of one command: custom-ir help COMMAND
 
@@ -40,7 +42,8 @@ Query an existing index snapshot without lifting or loading a ROM; the same as
 custom-ir inspect --query-index INDEX QUERY... Queries and filters:";
 
 /// Run the CLI on `args` (without the program name). Exit status: 0 on success;
-/// 1 on an error or (for `verify`) a counterexample; 2 on a `verify` error.
+/// 1 on an error or (for `verify`/`check`) a counterexample; 2 on a `verify`/`check`
+/// error, and for `check` an unknown query.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let command = args.next();
@@ -77,6 +80,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(verify::Outcome::Counterexample) => ExitCode::from(1),
             }
         }
+        Some(Some("check")) => {
+            let args = match strings(rest) {
+                Ok(args) => args,
+                Err(error) => return check_failed(&error),
+            };
+            match CliOutput::run_to_verdict(io::stdout().lock(), |out| check::run_to(&args, out)) {
+                Err(error) => check_failed(&error),
+                Ok(check::Outcome::Holds) => ExitCode::SUCCESS,
+                Ok(check::Outcome::Refuted) => ExitCode::from(1),
+                Ok(check::Outcome::Unknown) => ExitCode::from(2),
+            }
+        }
         Some(other) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     }
 }
@@ -99,6 +114,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
                 Err(error) => verify_failed(&error.to_string()),
             };
         }
+        Some(Some("check")) => check::USAGE,
         Some(Some("n64")) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
         Some(other) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     };
@@ -128,5 +144,10 @@ fn finish(command: &str, result: Result<(), String>) -> ExitCode {
 
 fn verify_failed(error: &dyn std::fmt::Display) -> ExitCode {
     eprintln!("custom-ir verify: {error}");
+    ExitCode::from(2)
+}
+
+fn check_failed(error: &dyn std::fmt::Display) -> ExitCode {
+    eprintln!("custom-ir check: {error}");
     ExitCode::from(2)
 }

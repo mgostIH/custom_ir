@@ -7,7 +7,6 @@ use ir_core::ast::{Bits, Width};
 
 use crate::{Cdcl, SatSolver};
 
-pub(crate) mod query;
 
 /// An edge in its originating AIG. Node zero is false; bit zero of the
 /// encoding complements the edge (including the two constants).
@@ -74,9 +73,6 @@ impl Aig {
             limit: max_nodes.min(i32::MAX as usize),
             exhausted: false,
         }
-    }
-    pub(crate) fn exhausted(&self) -> bool {
-        self.exhausted
     }
     fn complete(&self) -> Result<(), String> {
         if self.exhausted { Err("AIG construction budget exhausted".into()) } else { Ok(()) }

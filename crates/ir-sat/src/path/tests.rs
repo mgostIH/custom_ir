@@ -2,7 +2,7 @@ use ir_analysis::value::analyze;
 use ir_core::ast::{Binding, Bits, Block, Endian};
 
 use super::*;
-use crate::query::{Answer, Queries};
+use query::{Answer, Queries};
 
 fn value(id: u32) -> Operand {
     Operand::Value(ValueId(id))
@@ -33,14 +33,29 @@ fn projected(f: &Function, at: u32, args: &[&Operand]) -> Result<Projection, Str
         .ok_or_else(|| "expected a bounded projection".into())
 }
 
-fn outputs_are(p: &Projection, want: &[u64]) -> Vec<Lit> {
-    let mut assumptions = vec![p.guard];
-    for (word, &want) in p.outputs.iter().zip(want) {
-        assumptions.extend(word.iter().enumerate().map(|(i, &bit)| {
-            if want & (1 << i) != 0 { bit } else { !bit }
-        }));
+/// The projection's queries, guard and outputs, after checking exactness.
+fn queries(p: Projection, exact: bool, calls: usize) -> (Queries, Expr, Vec<Expr>, Expr) {
+    assert_eq!(p.exact, exact);
+    (Queries::new(p.solver, calls, 1_000_000), p.guard, p.outputs, p.imprecise)
+}
+
+/// Solves for `guard` with the outputs equal to `want`.
+fn holds(q: &mut Queries, guard: Expr, outputs: &[Expr], want: &[u64]) -> Result<Answer, String> {
+    let t = q.terms();
+    let mut assumptions = vec![guard];
+    for (&word, &want) in outputs.iter().zip(want) {
+        let value = t.bv_u64(want, t.width(word));
+        assumptions.push(t.eq(word, value));
     }
-    assumptions
+    q.solve(&assumptions)
+}
+
+/// Evaluates `roots` with `inputs` substituted for their variables.
+fn evaluate(t: &mut Terms, roots: &[Expr], inputs: &[(Expr, u64)]) -> Vec<u64> {
+    let pairs: Vec<(Expr, Expr)> = inputs.iter().map(|&(var, value)| (var, t.bv_u64(value, t.width(var)))).collect();
+    t.substitute_pairs(roots, &pairs).into_iter().map(|r| {
+        t.bool_value(r).map(u64::from).or_else(|| t.bv_value(r).map(|v| v.low_u64())).expect("ground term")
+    }).collect()
 }
 
 #[test]
@@ -54,12 +69,11 @@ fn same_destination_edges_select_parallel_phi_arguments() -> Result<(), String> 
     let join = Block { params: vec![binding(1, bits), binding(2, bits)], ..block(Term::Return(vec![value(1), value(2)])) };
     let f = function(vec![binding(0, Width::B1)], vec![bits, bits], vec![entry, join]);
     let p = projected(&f, 1, &[&value(0), &value(1), &value(2)])?;
-    assert!(p.exact);
-    let mut q = Queries::new(&p.aig, 4, 1_000_000)?;
-    assert!(matches!(q.solve(&outputs_are(&p, &[1, 9, 3]))?, Answer::Sat(_)));
-    assert!(matches!(q.solve(&outputs_are(&p, &[0, 3, 9]))?, Answer::Sat(_)));
-    assert!(matches!(q.solve(&outputs_are(&p, &[0, 9, 3]))?, Answer::Unsat));
-    assert!(matches!(q.solve(&outputs_are(&p, &[1, 9, 9]))?, Answer::Unsat));
+    let (mut q, guard, outputs, _) = queries(p, true, 4);
+    assert!(matches!(holds(&mut q, guard, &outputs, &[1, 9, 3])?, Answer::Sat(_)));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[0, 3, 9])?, Answer::Sat(_)));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[0, 9, 3])?, Answer::Unsat));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[1, 9, 9])?, Answer::Unsat));
     Ok(())
 }
 
@@ -74,12 +88,11 @@ fn stable_entry_register_survives_arm_without_write() -> Result<(), String> {
     let join = Block { insts: vec![read(2)], ..block(Term::Return(vec![value(1), value(2)])) };
     let f = function(vec![binding(0, Width::B1)], vec![width, width], vec![entry, write, skip, join]);
     let p = projected(&f, 3, &[&value(0), &value(1), &value(2)])?;
-    assert!(p.exact);
-    let mut q = Queries::new(&p.aig, 4, 1_000_000)?;
-    assert!(matches!(q.solve(&outputs_are(&p, &[0, 6, 6]))?, Answer::Sat(_)));
-    assert!(matches!(q.solve(&outputs_are(&p, &[0, 6, 7]))?, Answer::Unsat));
-    assert!(matches!(q.solve(&outputs_are(&p, &[1, 6, 42]))?, Answer::Sat(_)));
-    assert!(matches!(q.solve(&outputs_are(&p, &[1, 6, 6]))?, Answer::Unsat));
+    let (mut q, guard, outputs, _) = queries(p, true, 4);
+    assert!(matches!(holds(&mut q, guard, &outputs, &[0, 6, 6])?, Answer::Sat(_)));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[0, 6, 7])?, Answer::Unsat));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[1, 6, 42])?, Answer::Sat(_)));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[1, 6, 6])?, Answer::Unsat));
     Ok(())
 }
 
@@ -90,10 +103,9 @@ fn side_cycle_does_not_remove_other_arm_but_cycle_to_site_is_rejected() -> Resul
     let exit = block(Term::Return(vec![value(0)]));
     let f = function(vec![binding(0, Width::B1)], vec![Width::B1], vec![branch, closed, exit]);
     let p = projected(&f, 2, &[&value(0)])?;
-    assert!(p.exact);
-    let mut q = Queries::new(&p.aig, 2, 1_000_000)?;
-    assert!(matches!(q.solve(&outputs_are(&p, &[0]))?, Answer::Sat(_)));
-    assert!(matches!(q.solve(&outputs_are(&p, &[1]))?, Answer::Unsat));
+    let (mut q, guard, outputs, _) = queries(p, true, 2);
+    assert!(matches!(holds(&mut q, guard, &outputs, &[0])?, Answer::Sat(_)));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[1])?, Answer::Unsat));
     let facts = analyze(&f)?;
     let image = ReadOnlyImage::new(&[])?;
     for at in [BlockId(1), BlockId(3)] {
@@ -115,11 +127,12 @@ fn opaque_path_loss_is_guarded() -> Result<(), String> {
     let exit = Block { params: vec![binding(2, Width::B8)], ..block(Term::Return(vec![value(2)])) };
     let f = function(vec![binding(0, Width::B1)], vec![Width::B8], vec![branch, read, skip, exit]);
     let p = projected(&f, 3, &[&value(0), &value(2)])?;
-    assert!(!p.exact);
-    let mut q = Queries::new(&p.aig, 3, 1_000_000)?;
-    assert!(matches!(q.solve(&[p.imprecise, p.outputs[0][0]])?, Answer::Sat(_)));
-    assert!(matches!(q.solve(&[p.imprecise, !p.outputs[0][0]])?, Answer::Unsat));
-    assert!(matches!(q.solve(&outputs_are(&p, &[0, 6]))?, Answer::Sat(_)));
+    let (mut q, guard, outputs, imprecise) = queries(p, false, 3);
+    let set = crate::word::is_set(q.terms(), outputs[0]);
+    let clear = q.terms().not(set);
+    assert!(matches!(q.solve(&[imprecise, set])?, Answer::Sat(_)));
+    assert!(matches!(q.solve(&[imprecise, clear])?, Answer::Unsat));
+    assert!(matches!(holds(&mut q, guard, &outputs, &[0, 6])?, Answer::Sat(_)));
     Ok(())
 }
 
@@ -140,8 +153,8 @@ fn ordinary_stores_are_not_opaque_events() -> Result<(), String> {
         };
         let f = function(vec![binding(0, b8)], vec![b8], vec![entry]);
         let p = projected(&f, 0, &[&value(0)])?;
-        assert_eq!(p.exact, !opaque, "{:?}", f.blocks[0].insts[0].op);
-        assert_eq!(p.aig.solve(&[p.imprecise])?.is_some(), opaque);
+        let (mut q, _, _, imprecise) = queries(p, !opaque, 1);
+        assert_eq!(matches!(q.solve(&[imprecise])?, Answer::Sat(_)), opaque, "{:?}", f.blocks[0].insts[0].op);
     }
     Ok(())
 }
@@ -207,14 +220,15 @@ fn rom_holes_are_kept_in_the_imprecise_guard() -> Result<(), String> {
             Limits::default(),
         )?
         .ok_or("expected ROM projection")?;
-        let mut q = Queries::new(&p.aig, 3, 1_000_000)?;
-        assert!(matches!(q.solve(&outputs_are(&p, &[2, 13]))?, Answer::Sat(_)));
-        assert!(matches!(q.solve(&outputs_are(&p, &[2, 7]))?, Answer::Unsat));
+        let exact = p.exact;
+        let (mut q, guard, outputs, imprecise) = queries(p, exact, 3);
+        assert!(matches!(holds(&mut q, guard, &outputs, &[2, 13])?, Answer::Sat(_)));
+        assert!(matches!(holds(&mut q, guard, &outputs, &[2, 7])?, Answer::Unsat));
         if guarded {
-            assert!(matches!(q.solve(&[p.imprecise])?, Answer::Unsat));
+            assert!(matches!(q.solve(&[imprecise])?, Answer::Unsat));
         } else {
-            assert!(!p.exact);
-            assert!(matches!(q.solve(&[p.imprecise])?, Answer::Sat(_)));
+            assert!(!exact);
+            assert!(matches!(q.solve(&[imprecise])?, Answer::Sat(_)));
         }
     }
     Ok(())
@@ -244,9 +258,9 @@ fn scalar_and_order_constraints_match_concrete_bits() -> Result<(), String> {
         .and_then(|f| f.restrict_signed(-5, 5))
         .and_then(|f| f.restrict_known_bits(1, 0))
         .ok_or("inconsistent test domain")?;
-    let mut aig = Aig::default();
-    let (a, b) = (aig.fresh(b4), aig.fresh(b4));
-    let scalar = constraints::scalar(&mut aig, &a, fact);
+    let mut t = Terms::new();
+    let (a, b) = (t.declare_bv("a", 4), t.declare_bv("b", 4));
+    let scalar = constraints::scalar(&mut t, a, fact);
     let relations = [
         Relation::Ult,
         Relation::Ule,
@@ -254,13 +268,12 @@ fn scalar_and_order_constraints_match_concrete_bits() -> Result<(), String> {
         Relation::Sle,
         Relation::Eq,
         Relation::Ne,
-    ].map(|r| constraints::relation(&mut aig, &a, &b, r));
+    ].map(|r| constraints::relation(&mut t, a, b, r));
     for lhs in 0..16 {
         for rhs in 0..16 {
-            let inputs = std::array::from_fn::<_, 8, _>(|i| {
-                (if i < 4 { lhs } else { rhs }) & (1 << (i % 4)) != 0
-            });
-            let model = aig.evaluate(&inputs)?;
+            let mut roots = vec![scalar];
+            roots.extend(relations);
+            let values = evaluate(&mut t, &roots, &[(a, lhs), (b, rhs)]);
             let signed = |x| (x ^ 8) as i32 - 8;
             let want = [
                 lhs < rhs,
@@ -270,8 +283,8 @@ fn scalar_and_order_constraints_match_concrete_bits() -> Result<(), String> {
                 lhs == rhs,
                 lhs != rhs,
             ];
-            assert_eq!(model.get(scalar), fact.contains(lhs));
-            assert_eq!(relations.map(|lit| model.get(lit)), want);
+            assert_eq!(values[0] == 1, fact.contains(lhs));
+            assert_eq!(values[1..].iter().map(|&v| v == 1).collect::<Vec<_>>(), want);
         }
     }
     Ok(())
@@ -348,8 +361,8 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
         )?
         .ok_or("expected private spill projection")?;
         assert!(p.exact, "{displacement:?}, depth {depth}");
-        let mut q = Queries::new(&p.aig, 1, 1_000_000)?;
-        let answer = q.solve(&outputs_are(&p, &[42]))?;
+        let (mut q, guard, outputs, _) = queries(p, true, 1);
+        let answer = holds(&mut q, guard, &outputs, &[42])?;
         assert!(
             if reachable {
                 matches!(answer, Answer::Sat(_))

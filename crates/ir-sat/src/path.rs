@@ -1,9 +1,7 @@
-//! Bounded projection at a block terminator, on normal executions from entry.
+//! Bounded projection at a block terminator, on normal executions from entry, as
+//! `sat-smt` terms. Immutable-image loads are ROM-table reads (no row expansion).
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ir_analysis::{
     frame::{Frame, FrameContract},
@@ -15,12 +13,14 @@ use ir_core::{
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
+use sat_smt::{Config, Solver, Term as Expr, Terms};
 
-use crate::{Aig, Lit, Word, blast};
+use crate::word;
 
 mod cfg;
 mod constraints;
 mod memory;
+pub(crate) mod query;
 #[cfg(test)]
 mod tests;
 
@@ -29,10 +29,12 @@ mod tests;
 pub struct Limits {
     pub max_blocks: usize,
     pub max_ops: usize,
+    /// Bit-blasted gates for the whole query family.
     pub max_gates: usize,
     pub max_calls: usize,
-    /// Deterministic SAT work for the whole query family (CDCL ticks).
+    /// Deterministic SAT work for the whole query family (CDCL ticks, plus four per gate).
     pub max_ticks: u64,
+    /// Immutable image bytes a projection may expose to its ROM-table loads.
     pub max_table_cells: usize,
 }
 
@@ -44,15 +46,16 @@ impl Default for Limits {
             max_gates: 100_000,
             max_calls: 512,
             max_ticks: 50_000_000,
-            max_table_cells: 256,
+            max_table_cells: 1 << 16,
         }
     }
 }
 
 pub(crate) struct Projection {
-    pub aig: Aig,
-    pub guard: Lit,
-    pub outputs: Vec<Word>,
+    /// The projection's terms; queries solve over it.
+    pub solver: Solver,
+    pub guard: Expr,
+    pub outputs: Vec<Expr>,
     /// If true, every output tuple under `guard` has a successful execution
     /// under the supplied contract (including immutable ranges and any private
     /// frame). This does not certify unobserved values in a satisfying assignment.
@@ -65,11 +68,13 @@ pub(crate) struct Projection {
     pub exact: bool,
     /// The part of `guard` that may depend on an unmodeled operation, address, or byte.
     /// UNSAT here is sufficient to recover exactness for the whole projection.
-    pub imprecise: Lit,
+    pub imprecise: Expr,
+    /// Entry values of the registers the slice reads, in register order.
+    pub entry: Vec<(RegId, Expr)>,
 }
 
 pub(crate) enum Encode {
-    Projected(Projection),
+    Projected(Box<Projection>),
     Unsupported,
     Limit,
 }
@@ -95,7 +100,7 @@ pub(crate) fn encode(
     limits: Limits,
 ) -> Result<Option<Projection>, String> {
     Ok(match encode_detailed(f, facts, at, outputs, readonly, frame, limits)? {
-        Encode::Projected(projection) => Some(projection),
+        Encode::Projected(projection) => Some(*projection),
         Encode::Unsupported | Encode::Limit => None,
     })
 }
@@ -110,7 +115,7 @@ pub(crate) fn encode_detailed(
     limits: Limits,
 ) -> Result<Encode, String> {
     match build(f, facts, at, outputs, memory::Memory::new(readonly, frame, limits), frame, limits) {
-        Ok(projection) => Ok(Encode::Projected(projection)),
+        Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
         Err(Stop::Limit) => Ok(Encode::Limit),
         Err(Stop::Invalid(error)) => Err(error),
@@ -139,7 +144,7 @@ fn build(
         return Err(Stop::Limit);
     }
     // SliceGraph includes the whole function. Bound its construction separately
-    // from the number of instructions actually encoded and from the AIG nodes.
+    // from the number of instructions actually encoded and from the terms.
     let graph_work = limits.max_ops.saturating_mul(128)
         .saturating_add(limits.max_blocks.saturating_mul(64));
     if f.blocks.len() > graph_work || outputs.len() > limits.max_ops {
@@ -152,20 +157,24 @@ fn build(
     }
     let frame = frame.filter(|f| f.contract() == FrameContract::AbiPrivateLocals);
     let needed = dependencies(f, at, outputs, &plan, frame, graph_work)?;
+    let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
+    let mut s = Solver::with_config(config);
+    let lost = s.ff();
     let mut enc = Encoder {
-        aig: Aig::bounded(limits.max_gates),
-        // Bound time and total allocated word bits even when folding/hash-consing
-        // means the AIG grows slowly (e.g. const-wide multiply or repeated copies).
+        s,
+        // Bound time and total word bits even when folding/hash-consing means the
+        // term graph grows slowly (e.g. const-wide multiply or repeated copies).
         work: Work(limits.max_gates.saturating_mul(8).saturating_add(limits.max_ops)),
         remaining_ops: Work(limits.max_ops),
-        words: Vec::new(),
         values: BTreeMap::new(),
         regs: BTreeMap::new(),
         stack: frame.and_then(Stack::new),
         plain_ram: frame.is_some(),
-        stack_words: BTreeSet::new(),
+        derived: HashMap::new(),
         memory,
-        lost: Lit::FALSE,
+        lost,
+        fresh: 0,
+        entry: Vec::new(),
     };
     for &param in &f.params {
         if needed.params.contains(&param.id) {
@@ -235,83 +244,80 @@ fn dependencies(
     Ok(needed)
 }
 
-type WordId = usize;
-
 #[derive(Default)]
 struct State {
-    regs: Vec<WordId>,
+    regs: Vec<Expr>,
     memory: memory::State,
 }
 
 struct Exit {
-    guards: [Lit; 2],
+    guards: [Expr; 2],
     state: State,
 }
 
-type Live<'a> = (Lit, &'a Edge, &'a State);
+type Live<'a> = (Expr, &'a Edge, &'a State);
 
 struct Stack {
     reg: RegId,
-    aligned_bits: usize,
-    signed_bits: Option<usize>,
-    entry: Option<WordId>,
+    aligned_bits: u32,
+    signed_bits: Option<u32>,
+    /// The entry stack pointer and its free part, once created.
+    entry: Option<(Expr, Expr)>,
 }
 
 impl Stack {
     fn new(frame: &Frame) -> Option<Self> {
         Some(Self {
             reg: frame.stack_pointer()?,
-            aligned_bits: frame.stack_alignment()?.trailing_zeros() as usize,
-            signed_bits: frame.stack_word_width().map(|w| usize::from(w.bits())),
+            aligned_bits: frame.stack_alignment()?.trailing_zeros(),
+            signed_bits: frame.stack_word_width().map(|w| u32::from(w.bits())),
             entry: None,
         })
     }
 
-    fn fresh(&self, aig: &mut Aig, width: usize) -> Word {
+    /// An ABI-aligned, sign-extended entry stack pointer of `width` bits, and its free part.
+    fn fresh(&self, s: &mut Terms, width: u32) -> (Expr, Option<Expr>) {
         let bits = self.signed_bits.map_or(width, |bits| bits.min(width));
         let zeros = self.aligned_bits.min(bits);
-        let mut word = Vec::with_capacity(width);
-        word.resize(zeros, Lit::FALSE);
-        word.extend((zeros..bits).map(|_| aig.input()));
-        word.resize(width, word[bits - 1]);
-        word
+        if zeros == bits {
+            return (s.bv_zero(width), None);
+        }
+        let free = s.declare_bv("entry_sp", bits - zeros);
+        let low = s.bv_zero(zeros.max(1));
+        let word = if zeros == 0 { free } else { s.concat(free, low) };
+        (s.sext(word, width - bits), Some(free))
     }
+}
+
+fn is_false(s: &Terms, t: Expr) -> bool {
+    s.bool_value(t) == Some(false)
 }
 
 struct Encoder<'a, 'i> {
-    aig: Aig,
+    s: Solver,
     work: Work,
     remaining_ops: Work,
-    words: Vec<Word>,
-    values: BTreeMap<ValueId, WordId>,
+    values: BTreeMap<ValueId, Expr>,
     regs: BTreeMap<RegId, (usize, Width)>,
     stack: Option<Stack>,
     plain_ram: bool,
-    stack_words: BTreeSet<WordId>,
+    /// Whether a term depends on the free part of the entry stack pointer.
+    derived: HashMap<Expr, bool>,
     memory: memory::Memory<'a, 'i>,
-    lost: Lit,
+    lost: Expr,
+    fresh: usize,
+    entry: Vec<(RegId, Expr)>,
 }
 
 impl Encoder<'_, '_> {
-    fn save(&mut self, word: Word) -> WordId {
-        let id = self.words.len();
-        self.words.push(word);
-        id
-    }
-
-    fn fresh(&mut self, width: Width) -> ResultOf<WordId> {
+    fn fresh(&mut self, width: Width) -> ResultOf<Expr> {
         self.work.charge(usize::from(width.bits()))?;
-        let word = self.aig.fresh(width);
-        self.check_gates()?;
-        Ok(self.save(word))
+        self.fresh += 1;
+        Ok(self.s.declare_bv(&format!("v{}", self.fresh), u32::from(width.bits())))
     }
 
-    fn check_gates(&self) -> ResultOf<()> {
-        if self.aig.exhausted() || self.memory.exhausted() {
-            Err(Stop::Limit)
-        } else {
-            Ok(())
-        }
+    fn check(&self) -> ResultOf<()> {
+        if self.memory.exhausted() { Err(Stop::Limit) } else { Ok(()) }
     }
 
     fn lower(
@@ -331,7 +337,7 @@ impl Encoder<'_, '_> {
             for pred in &plan.incoming[block] {
                 if let Some(exit) = &exits[pred.from] {
                     let guard = exit.guards[pred.arm];
-                    if guard != Lit::FALSE {
+                    if !is_false(&self.s, guard) {
                         live.push((guard, pred.edge, &exit.state));
                     }
                 }
@@ -339,13 +345,13 @@ impl Encoder<'_, '_> {
             let (mut reach, mut state) = if block == 0 {
                 let mut state = State::default();
                 self.clobber_regs(&mut state, true)?;
-                (Lit::TRUE, state)
+                self.entry = self.regs.iter().map(|(&reg, &(index, _))| (reg, state.regs[index])).collect();
+                (self.s.tt(), state)
             } else if live.is_empty() || !facts.reachable(id) {
-                (Lit::FALSE, State::default())
+                (self.s.ff(), State::default())
             } else {
-                let reach = live.iter().fold(Lit::FALSE, |reach, (guard, _, _)| {
-                    self.aig.or(reach, *guard)
-                });
+                let guards: Vec<Expr> = live.iter().map(|(guard, _, _)| *guard).collect();
+                let reach = self.s.or(&guards);
                 for (p, param) in body.params.iter().enumerate() {
                     if needed.block_params.contains(&(id, param.id)) {
                         let word = self.phi(live.iter().map(|(guard, edge, _)| (*guard, &edge.args[p])))?;
@@ -356,11 +362,11 @@ impl Encoder<'_, '_> {
                 (reach, state)
             };
 
-            if reach != Lit::FALSE {
+            if !is_false(&self.s, reach) {
                 for (i, inst) in body.insts.iter().enumerate() {
                     let selected = needed.sites.contains(&Site::Inst(id, i));
                     self.inst(facts, (id, i), inst, selected, &mut reach, &mut state)?;
-                    if reach == Lit::FALSE { break; }
+                    if is_false(&self.s, reach) { break; }
                 }
                 // Facts describe the terminator, not the block before successful
                 // execution. Conjoin them into this reach only, never globally.
@@ -369,41 +375,44 @@ impl Encoder<'_, '_> {
             if id == at {
                 return self.finish(facts, at, outputs, reach);
             }
-            if reach == Lit::FALSE {
+            if is_false(&self.s, reach) {
                 continue;
             }
+            let none = self.s.ff();
             let guards = match &body.term {
-                Term::Jump(_) => [reach, Lit::FALSE],
+                Term::Jump(_) => [reach, none],
                 Term::BranchIf { cond, yes, no } => {
                     if self.uses_stack(cond) {
                         self.lose(reach);
                     }
-                    let cond = bits(&self.words, &self.values, &mut self.work, cond)?[0];
+                    let cond = self.operand(cond)?;
+                    let cond = word::is_set(&mut self.s, cond);
                     let then = if plan.included[yes.block.0 as usize] {
-                        self.aig.and(reach, cond)
-                    } else { Lit::FALSE };
+                        self.s.and2(reach, cond)
+                    } else { none };
                     let otherwise = if plan.included[no.block.0 as usize] {
-                        self.aig.and(reach, !cond)
-                    } else { Lit::FALSE };
+                        let not = self.s.not(cond);
+                        self.s.and2(reach, not)
+                    } else { none };
                     [then, otherwise]
                 }
                 Term::Call { .. } => {
                     self.lose(reach);
                     self.clobber_regs(&mut state, false)?;
                     state.memory.clear();
-                    [reach, Lit::FALSE]
+                    [reach, none]
                 }
                 Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {
                     return Err(Stop::Unsupported);
                 }
             };
-            self.check_gates()?;
+            self.check()?;
             exits[block] = Some(Exit { guards, state });
         }
         Err(Stop::Unsupported)
     }
 
-    fn phi<'a>(&mut self, mut incoming: impl Iterator<Item = (Lit, &'a Operand)>) -> ResultOf<WordId> {
+    fn phi<'a>(&mut self, mut incoming: impl Iterator<Item = (Expr, &'a Operand)>) -> ResultOf<Expr> {
         let (_, first) = incoming.next().ok_or(Stop::Unsupported)?;
         let mut word = self.operand(first)?;
         for (guard, arg) in incoming {
@@ -413,13 +422,12 @@ impl Encoder<'_, '_> {
         Ok(word)
     }
 
-    fn operand(&mut self, arg: &Operand) -> ResultOf<WordId> {
+    fn operand(&mut self, arg: &Operand) -> ResultOf<Expr> {
         match arg {
             Operand::Value(id) => self.values.get(id).copied().ok_or(Stop::Unsupported),
             Operand::Imm(bits) => {
                 self.work.charge(usize::from(bits.width().bits()))?;
-                let word = Aig::constant(bits);
-                Ok(self.save(word))
+                Ok(word::constant(&mut self.s, bits))
             }
         }
     }
@@ -437,71 +445,82 @@ impl Encoder<'_, '_> {
             first.memory.clone()
         } else {
             let states: Vec<_> = live.iter().map(|(guard, _, state)| (*guard, &state.memory)).collect();
-            self.memory.merge(&mut self.aig, &states).ok_or(Stop::Limit)?
+            self.memory.merge(&mut self.s, &states)
         };
-        self.check_gates()?;
+        self.check()?;
         Ok(State { regs, memory })
     }
 
     fn clobber_regs(&mut self, state: &mut State, entry: bool) -> ResultOf<()> {
-        state.regs.resize(self.regs.len(), 0);
-        for (&reg, &(index, width)) in &self.regs {
-            let bits = usize::from(width.bits());
-            self.work.charge(bits)?;
-            let id = self.words.len();
-            let word = if entry && let Some(stack) = self.stack.as_mut().filter(|s| s.reg == reg) {
-                stack.entry = Some(id);
-                self.stack_words.insert(id);
-                stack.fresh(&mut self.aig, bits)
+        let mut regs: Vec<(usize, RegId, Width)> = self.regs.iter().map(|(&reg, &(index, width))| (index, reg, width)).collect();
+        regs.sort_unstable_by_key(|&(index, _, _)| index);
+        let mut words = Vec::with_capacity(regs.len());
+        for (_, reg, width) in regs {
+            words.push(if entry && let Some(stack) = self.stack.as_ref().filter(|s| s.reg == reg) {
+                self.work.charge(usize::from(width.bits()))?;
+                let (word, free) = stack.fresh(&mut self.s, u32::from(width.bits()));
+                if let (Some(stack), Some(free)) = (self.stack.as_mut(), free) {
+                    stack.entry = Some((word, free));
+                }
+                word
             } else {
-                self.aig.fresh(width)
-            };
-            self.check_gates()?;
-            self.words.push(word);
-            state.regs[index] = id;
+                self.fresh(width)?
+            });
         }
+        // Indices are dense: 0..regs.len() in insertion order.
+        state.regs = words;
         Ok(())
     }
 
-    fn select(&mut self, guard: Lit, yes: WordId, no: WordId) -> ResultOf<WordId> {
-        if yes == no || guard == Lit::TRUE { return Ok(yes); }
-        if guard == Lit::FALSE { return Ok(no); }
-        let stack = self.stack_words.contains(&yes) || self.stack_words.contains(&no);
-        let (yes, no) = (&self.words[yes], &self.words[no]);
-        self.work.charge(yes.len())?;
-        let word = yes.iter().zip(no).map(|(&y, &n)| self.aig.mux(guard, y, n)).collect();
-        self.check_gates()?;
-        Ok(self.save_derived(word, stack))
+    fn select(&mut self, guard: Expr, yes: Expr, no: Expr) -> ResultOf<Expr> {
+        self.work.charge(self.s.width(yes) as usize)?;
+        Ok(self.s.ite(guard, yes, no))
     }
 
-    fn save_derived(&mut self, word: Word, stack: bool) -> WordId {
-        // Alignment can fold an SP-derived rotate count (or a real branch
-        // condition) to a constant; it no longer depends on the chosen SP.
-        let stack = stack && word.iter().any(|bit| bit.as_const().is_none());
-        let id = self.save(word);
-        if stack {
-            self.stack_words.insert(id);
+    /// Whether `t` depends on the chosen entry stack pointer. Alignment can fold an
+    /// SP-derived rotate count (or a real branch condition) to a constant.
+    fn stack_derived(&mut self, t: Expr) -> bool {
+        let Some((_, sp)) = self.stack.as_ref().and_then(|s| s.entry) else { return false };
+        let mut pending = vec![t];
+        while let Some(&x) = pending.last() {
+            if self.derived.contains_key(&x) {
+                pending.pop();
+                continue;
+            }
+            if x == sp {
+                self.derived.insert(x, true);
+                pending.pop();
+                continue;
+            }
+            let args = self.s.args(x);
+            let missing: Vec<Expr> = args.iter().copied().filter(|a| !self.derived.contains_key(a)).collect();
+            if missing.is_empty() {
+                let derived = args.iter().any(|a| self.derived[a]);
+                self.derived.insert(x, derived);
+                pending.pop();
+            } else {
+                pending.extend(missing);
+            }
         }
-        id
+        self.derived[&t]
     }
 
-    fn uses_stack(&self, arg: &Operand) -> bool {
+    fn uses_stack(&mut self, arg: &Operand) -> bool {
         match arg {
             Operand::Imm(_) => false,
-            Operand::Value(id) => self.values.get(id).is_some_and(|id| self.stack_words.contains(id)),
+            Operand::Value(id) => self.values.get(id).copied().is_some_and(|t| self.stack_derived(t)),
         }
     }
 
-    fn guard_stack(&mut self, offset: i64, arg: &Operand, reach: &mut Lit) -> ResultOf<()> {
-        let Some(stack) = &self.stack else {
+    fn guard_stack(&mut self, offset: i64, arg: &Operand, reach: &mut Expr) -> ResultOf<()> {
+        let Some((sp, room)) = self.stack.as_ref().and_then(|stack| {
+            let (sp, _) = stack.entry?;
+            Some((sp, stack.signed_bits))
+        }) else {
             self.lose(*reach);
             return Ok(());
         };
-        let Some(entry) = stack.entry else {
-            self.lose(*reach);
-            return Ok(());
-        };
-        let addr = match bits(&self.words, &self.values, &mut self.work, arg) {
+        let addr = match self.operand(arg) {
             Ok(addr) => addr,
             Err(Stop::Unsupported) => {
                 self.lose(*reach);
@@ -509,26 +528,25 @@ impl Encoder<'_, '_> {
             }
             Err(error) => return Err(error),
         };
-        let sp = &self.words[entry];
-        if sp.len() != addr.len() || sp.len() > 64 {
+        let width = self.s.width(sp);
+        if width != self.s.width(addr) || width > 64 {
             self.lose(*reach);
             return Ok(());
         }
-        self.work.charge(sp.len())?;
+        self.work.charge(width as usize)?;
         // A private frame lies below entry SP without crossing the end of the
         // address space or the hole between sign-extended canonical halves.
         // Check the actual IR address as well: mixed-width arithmetic must not
         // replace an affine access by one across that hole.
-        let room = stack.signed_bits.map_or(sp.len(), |bits| (bits - 1).min(sp.len()));
-        let no_wrap = constraints::unsigned_at_least(&mut self.aig, &sp[..room], offset.unsigned_abs());
-        let matches = constraints::offset_eq(&mut self.aig, sp, &addr, offset);
-        let valid = self.aig.and(no_wrap, matches);
-        *reach = self.aig.and(*reach, valid);
-        self.check_gates()
+        let room = room.map_or(width, |bits| (bits - 1).min(width));
+        let no_wrap = constraints::unsigned_at_least(&mut self.s, sp, room, offset.unsigned_abs());
+        let matches = constraints::offset_eq(&mut self.s, sp, addr, offset);
+        *reach = self.s.and(&[*reach, no_wrap, matches]);
+        self.check()
     }
 
-    fn lose(&mut self, reach: Lit) {
-        self.lost = self.aig.or(self.lost, reach);
+    fn lose(&mut self, reach: Expr) {
+        self.lost = self.s.or2(self.lost, reach);
     }
 
     fn inst(
@@ -537,7 +555,7 @@ impl Encoder<'_, '_> {
         site: (BlockId, usize),
         inst: &Inst,
         selected: bool,
-        reach: &mut Lit,
+        reach: &mut Expr,
         state: &mut State,
     ) -> ResultOf<()> {
         if selected { self.remaining_ops.charge(1)?; }
@@ -579,27 +597,17 @@ impl Encoder<'_, '_> {
                 if let Some(offset) = offset {
                     self.guard_stack(offset, &inst.args[0], reach)?;
                 }
-                let mut exhausted = false;
-                let effect = self.memory.store(&mut self.aig, &mut state.memory, site, *access, &inst.args, |arg| {
-                    let word = match bits(&self.words, &self.values, &mut self.work, arg) {
-                        Ok(word) => word,
-                        Err(Stop::Limit) => {
-                            exhausted = true;
-                            return None;
-                        }
-                        Err(Stop::Unsupported | Stop::Invalid(_)) => return None,
-                    };
-                    if matches!(word, Cow::Borrowed(_)) && self.work.charge(word.len()).is_err() {
-                        exhausted = true;
-                        return None;
-                    }
-                    Some(word.into_owned())
-                });
-                if exhausted {
-                    return Err(Stop::Limit);
+                let mut operands = Vec::with_capacity(inst.args.len());
+                for arg in &inst.args {
+                    operands.push(match self.operand(arg) {
+                        Ok(word) => Some(word),
+                        Err(Stop::Limit) => return Err(Stop::Limit),
+                        Err(Stop::Unsupported | Stop::Invalid(_)) => None,
+                    });
                 }
+                let effect = self.memory.store(&mut self.s, &mut state.memory, site, *access, &operands);
                 if let Some(valid) = effect {
-                    *reach = self.aig.and(*reach, valid);
+                    *reach = self.s.and2(*reach, valid);
                 } else {
                     self.lose(*reach);
                 }
@@ -610,24 +618,18 @@ impl Encoder<'_, '_> {
                 self.clobber_regs(state, false)?;
                 if selected { self.opaque_results(inst)?; }
             }
-            // FP results have no bit-blaster; even an unused FP op may trap.
+            // FP results have no lowering; even an unused FP op may trap.
             Op::Fp(_) => {
                 self.lose(*reach);
                 if selected { self.opaque_results(inst)?; }
             }
         }
-        self.check_gates()
+        self.check()
     }
 
     fn pure(&mut self, inst: &Inst) -> ResultOf<()> {
-        let stack = inst.args.iter().any(|arg| self.uses_stack(arg));
-        let mut args = [const { Cow::Borrowed(&[] as &[Lit]) }; 3];
-        for (dst, arg) in args.iter_mut().zip(&inst.args) {
-            *dst = bits(&self.words, &self.values, &mut self.work, arg)?;
-        }
-        let refs = args.each_ref().map(Cow::as_ref);
-        let args = &refs[..inst.args.len()];
-        let count = args.first().map_or(0, |arg| arg.len());
+        let args = inst.args.iter().map(|arg| self.operand(arg)).collect::<ResultOf<Vec<_>>>()?;
+        let count = args.first().map_or(0, |&arg| self.s.width(arg) as usize);
         let work = match inst.op {
             Op::Binary(op) => binary_work(op, count, count),
             Op::LaneMap { lane, op } => binary_work(op, count, usize::from(lane.bits())),
@@ -640,10 +642,8 @@ impl Encoder<'_, '_> {
         };
         self.work.charge(work)?;
         for result in &inst.results { self.work.charge(usize::from(result.width.bits()))?; }
-        let words = blast(&mut self.aig, &inst.op, args).map_err(Stop::Invalid)?;
-        self.check_gates()?;
+        let words = word::lower(&mut self.s, &inst.op, &args).map_err(Stop::Invalid)?;
         for (binding, word) in inst.results.iter().zip(words) {
-            let word = self.save_derived(word, stack);
             self.values.insert(binding.id, word);
         }
         Ok(())
@@ -664,7 +664,7 @@ impl Encoder<'_, '_> {
         inst: &Inst,
         access: Access,
         state: &State,
-        reach: &mut Lit,
+        reach: &mut Expr,
     ) -> ResultOf<()> {
         let addr = &inst.args[0];
         if let Some(offset) = self.memory.stack_offset(site) {
@@ -673,24 +673,24 @@ impl Encoder<'_, '_> {
             self.lose(*reach);
         }
         let addr_fact = facts.operand(site.0, addr);
-        let addr = bits(&self.words, &self.values, &mut self.work, addr)?;
+        let addr = self.operand(addr)?;
         let result = &inst.results[0];
         self.work.charge(usize::from(result.width.bits()))?;
-        let load = self.memory.load(&mut self.aig, &state.memory, site, access, &addr, addr_fact);
-        self.check_gates()?;
+        let load = self.memory.load(&mut self.s, &state.memory, site, access, addr, addr_fact);
+        self.check()?;
         let word = match load {
             Some(load) if load.complete => {
-                *reach = self.aig.and(*reach, load.covered);
-                self.save(load.word)
+                *reach = self.s.and2(*reach, load.covered);
+                load.word
             }
             Some(load) => {
                 // A missing ROM cell may be impossible under the actual path
                 // guard. Otherwise its value is unknown, not a candidate target.
-                let missing = self.aig.and(*reach, !load.covered);
+                let uncovered = self.s.not(load.covered);
+                let missing = self.s.and2(*reach, uncovered);
                 self.lose(missing);
-                let known = self.save(load.word);
                 let unknown = self.fresh(result.width)?;
-                self.select(load.covered, known, unknown)?
+                self.select(load.covered, load.word, unknown)?
             }
             None => {
                 self.lose(*reach);
@@ -701,30 +701,29 @@ impl Encoder<'_, '_> {
         Ok(())
     }
 
-    fn facts(&mut self, facts: &ValueAnalysis, block: BlockId, mut reach: Lit) -> ResultOf<Lit> {
+    fn facts(&mut self, facts: &ValueAnalysis, block: BlockId, mut reach: Expr) -> ResultOf<Expr> {
         self.work.charge(self.values.len())?;
-        for (&id, &index) in &self.values {
-            if reach == Lit::FALSE { return Ok(reach); }
+        let values: Vec<(ValueId, Expr)> = self.values.iter().map(|(&id, &t)| (id, t)).collect();
+        for (id, word) in values {
+            if is_false(&self.s, reach) { return Ok(reach); }
             if let Some(fact) = facts.operand(block, &Operand::Value(id))
                 && fact != AbsVal::top(fact.width())
             {
-                let word = &self.words[index];
-                self.work.charge(word.len())?;
-                let fact = constraints::scalar(&mut self.aig, word, fact);
-                reach = self.aig.and(reach, fact);
+                self.work.charge(self.s.width(word) as usize)?;
+                let fact = constraints::scalar(&mut self.s, word, fact);
+                reach = self.s.and2(reach, fact);
             }
         }
         for (lhs, rhs, rel) in facts.relations(block) {
-            if reach == Lit::FALSE { return Ok(reach); }
+            if is_false(&self.s, reach) { return Ok(reach); }
             self.work.charge(1)?;
             if let (Some(&lhs), Some(&rhs)) = (self.values.get(&lhs), self.values.get(&rhs)) {
-                let (lhs, rhs) = (&self.words[lhs], &self.words[rhs]);
-                self.work.charge(lhs.len())?;
-                let fact = constraints::relation(&mut self.aig, lhs, rhs, rel);
-                reach = self.aig.and(reach, fact);
+                self.work.charge(self.s.width(lhs) as usize)?;
+                let fact = constraints::relation(&mut self.s, lhs, rhs, rel);
+                reach = self.s.and2(reach, fact);
             }
         }
-        self.check_gates()?;
+        self.check()?;
         Ok(reach)
     }
 
@@ -733,7 +732,7 @@ impl Encoder<'_, '_> {
         facts: &ValueAnalysis,
         at: BlockId,
         outputs: &[&Operand],
-        guard: Lit,
+        guard: Expr,
     ) -> ResultOf<Projection> {
         // Frame metadata doesn't encode the caller's concrete ABI-valid stack
         // pointer domain. Independence from that pointer permits an ABI-valid
@@ -743,37 +742,20 @@ impl Encoder<'_, '_> {
             self.lose(guard);
         }
         let outputs = outputs.iter().map(|arg| {
-            if guard == Lit::FALSE {
+            if is_false(&self.s, guard) {
                 // No value is observed; preserve the output arity and widths.
                 let width = facts.operand(at, arg).ok_or(Stop::Unsupported)?.width();
-                let width = usize::from(width.bits());
-                self.work.charge(width)?;
-                Ok(vec![Lit::FALSE; width])
+                self.work.charge(usize::from(width.bits()))?;
+                Ok(self.s.bv_zero(u32::from(width.bits())))
             } else {
-                let word = bits(&self.words, &self.values, &mut self.work, arg)?;
-                if matches!(word, Cow::Borrowed(_)) { self.work.charge(word.len())?; }
-                Ok(word.into_owned())
+                self.operand(arg)
             }
         }).collect::<ResultOf<Vec<_>>>()?;
-        let imprecise = self.aig.and(guard, self.lost);
-        self.check_gates()?;
-        Ok(Projection { aig: self.aig, guard, outputs, exact: imprecise == Lit::FALSE, imprecise })
+        let imprecise = self.s.and2(guard, self.lost);
+        self.check()?;
+        let exact = is_false(&self.s, imprecise);
+        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, entry: self.entry })
     }
-}
-
-fn bits<'a>(
-    words: &'a [Word],
-    values: &BTreeMap<ValueId, WordId>,
-    work: &mut Work,
-    arg: &Operand,
-) -> ResultOf<Cow<'a, [Lit]>> {
-    Ok(match arg {
-        Operand::Value(id) => Cow::Borrowed(&words[*values.get(id).ok_or(Stop::Unsupported)?]),
-        Operand::Imm(bits) => {
-            work.charge(usize::from(bits.width().bits()))?;
-            Cow::Owned(Aig::constant(bits))
-        }
-    })
 }
 
 fn binary_work(op: Binary, width: usize, lane: usize) -> usize {

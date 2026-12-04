@@ -8,13 +8,13 @@ use ir_analysis::{
     value::AbsVal,
 };
 use ir_core::{
-    ast::{Access, BlockId, Endian, Operand, Width},
+    ast::{Access, BlockId, Endian, Width},
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
+use sat_smt::{Endian as RomEndian, RomTable, Term, Terms};
 
 use super::Limits;
-use crate::{Aig, Lit, Word};
 
 type Cell = (i64, Width);
 
@@ -28,10 +28,10 @@ enum IndexError {
     Limit,
 }
 
-/// Private spill values in ascending address order, least significant bit of each byte first.
+/// Private spill values in address order (byte `k` of the cell in bits `8k..8k+8`).
 /// Missing cells are unknown, not zero or free variables that qualify as exact reads.
 #[derive(Clone, Default)]
-pub(super) struct State(BTreeMap<Cell, Arc<Word>>);
+pub(super) struct State(BTreeMap<Cell, Term>);
 
 impl State {
     pub(super) fn clear(&mut self) {
@@ -40,10 +40,11 @@ impl State {
 }
 
 pub(super) struct Load {
-    pub word: Word,
-    /// A table word is usable only on this union of checked address rows. For a
-    /// private spill this is the alignment and non-wrapping access precondition.
-    pub covered: Lit,
+    pub word: Term,
+    /// A table word is usable only where this holds: the access reads immutable
+    /// bytes. For a private spill this is the alignment and non-wrapping access
+    /// precondition.
+    pub covered: Term,
     /// For tables, every address in the supplied domain was covered. An
     /// incomplete load requires a guarded precision loss on the uncovered arm.
     pub complete: bool,
@@ -53,8 +54,9 @@ pub(super) struct Memory<'a, 'i> {
     readonly: &'a ReadOnlyImage<'i>,
     frame: Option<&'a Frame>,
     sites: HashMap<Site, FrameSite>,
-    table_cells_left: usize,
-    table_bits_left: usize,
+    /// Immutable bytes a single load may expose, and those still available to ROM tables.
+    table_bytes: usize,
+    table_bytes_left: usize,
     exhausted: bool,
 }
 
@@ -72,14 +74,7 @@ impl<'a, 'i> Memory<'a, 'i> {
             Some(Err(IndexError::Limit)) => (None, HashMap::new(), true),
             Some(Err(IndexError::Invalid)) | None => (None, HashMap::new(), false),
         };
-        Self {
-            readonly,
-            frame,
-            sites,
-            table_cells_left: limits.max_table_cells,
-            table_bits_left: limits.max_gates.saturating_mul(8).saturating_add(limits.max_ops),
-            exhausted,
-        }
+        Self { readonly, frame, sites, table_bytes: limits.max_table_cells, table_bytes_left: limits.max_table_cells, exhausted }
     }
 
     pub(super) fn exhausted(&self) -> bool {
@@ -96,69 +91,60 @@ impl<'a, 'i> Memory<'a, 'i> {
 
     /// Join on mutually exclusive incoming guards. Retain a cell only if every
     /// incoming state with a non-false guard supplies its value.
-    pub(super) fn merge(&self, aig: &mut Aig, incoming: &[(Lit, &State)]) -> Option<State> {
-        let reachable = || incoming.iter().copied().filter(|(guard, _)| *guard != Lit::FALSE);
-        let Some((_, base)) = reachable().min_by_key(|(_, state)| state.0.len()) else {
-            return Some(State::default());
+    pub(super) fn merge(&self, s: &mut Terms, incoming: &[(Term, &State)]) -> State {
+        let reachable: Vec<(Term, &State)> = incoming.iter().copied()
+            .filter(|&(guard, _)| s.bool_value(guard) != Some(false)).collect();
+        let Some(&(_, base)) = reachable.iter().min_by_key(|(_, state)| state.0.len()) else {
+            return State::default();
         };
         let mut merged = BTreeMap::new();
-        for (&cell, base_word) in &base.0 {
-            if reachable().any(|(_, state)| !state.0.contains_key(&cell)) {
-                continue;
-            }
-            let mut word = Arc::clone(base_word);
-            for (guard, state) in reachable() {
-                let other = state.0.get(&cell)?;
+        'cell: for (&cell, &base_word) in &base.0 {
+            let mut word = base_word;
+            for &(guard, state) in &reachable {
+                let Some(&other) = state.0.get(&cell) else { continue 'cell };
                 // Disjoint guards make the base word a valid default for
                 // every predecessor with that same word.
-                if base_word.as_ref() != other.as_ref() {
-                    if guard == Lit::TRUE {
-                        word = Arc::clone(other);
-                    } else {
-                        for (out, &bit) in Arc::make_mut(&mut word).iter_mut().zip(other.iter()) {
-                            *out = aig.mux(guard, bit, *out);
-                        }
-                    }
+                if other != base_word {
+                    word = s.ite(guard, other, word);
                 }
             }
             merged.insert(cell, word);
         }
-        (!aig.exhausted()).then_some(State(merged))
+        State(merged)
     }
 
     pub(super) fn load(
         &mut self,
-        aig: &mut Aig,
+        s: &mut Terms,
         state: &State,
         site: (BlockId, usize),
         access: Access,
-        address: &[Lit],
+        address: Term,
         fact: Option<AbsVal>,
     ) -> Option<Load> {
         if let Some(&FrameSite::Private(cell)) = self.sites.get(&Site::Inst(site.0, site.1)) {
             if cell.1 != access.width {
                 return None;
             }
-            let mut word = state.0.get(&cell)?.as_ref().clone();
-            to_address_order(&mut word, access.endian);
-            let covered = valid_stack_access(aig, address, access)?;
+            let word = byte_order(s, *state.0.get(&cell)?, access.endian);
+            let covered = valid_stack_access(s, address, access)?;
             return Some(Load { word, covered, complete: true });
         }
-        self.table_load(aig, access, address, fact)
+        self.table_load(s, access, address, fact)
     }
 
     /// Apply a store in instruction order. On normal completion, an arbitrary
     /// store does not affect the immutable image but kills the spill overlay
-    /// unless the frame certifies the store disjoint.
+    /// unless the frame certifies the store disjoint. `operands` are the address
+    /// and value, where known.
     pub(super) fn store(
         &self,
-        aig: &mut Aig,
+        s: &mut Terms,
         state: &mut State,
         site: (BlockId, usize),
         access: Access,
-        args: &[Operand],
-        mut operand: impl FnMut(&Operand) -> Option<Word>,
-    ) -> Option<Lit> {
+        operands: &[Option<Term>],
+    ) -> Option<Term> {
         let site = Site::Inst(site.0, site.1);
         match self.sites.get(&site) {
             Some(&FrameSite::Private(cell)) => {
@@ -168,13 +154,13 @@ impl<'a, 'i> Memory<'a, 'i> {
                 if access.width != cell.1 {
                     return None;
                 }
-                let address = operand(args.first()?)?;
-                let valid = valid_stack_access(aig, &address, access)?;
-                if let Some(mut word) = args.get(1).and_then(operand)
-                    && word.len() == usize::from(access.width.bits())
+                let address = (*operands.first()?)?;
+                let valid = valid_stack_access(s, address, access)?;
+                if let Some(&Some(word)) = operands.get(1)
+                    && s.width(word) == u32::from(access.width.bits())
                 {
-                    to_address_order(&mut word, access.endian);
-                    state.0.insert(cell, Arc::new(word));
+                    let word = byte_order(s, word, access.endian);
+                    state.0.insert(cell, word);
                 }
                 return Some(valid);
             }
@@ -185,91 +171,130 @@ impl<'a, 'i> Memory<'a, 'i> {
                 }
             }
         }
-        Some(Lit::TRUE)
+        Some(s.tt())
     }
 
-    fn table_load(
-        &mut self,
-        aig: &mut Aig,
-        access: Access,
-        address: &[Lit],
-        fact: Option<AbsVal>,
-    ) -> Option<Load> {
+    /// A load from the immutable image as ROM-table reads over the image ranges
+    /// that the address domain can reach. Bytes are materialized for the domain
+    /// only, within the projection's table byte budget. A domain reaching more image
+    /// bytes than the whole budget is not a table lookup: it stays unmodeled.
+    fn table_load(&mut self, s: &mut Terms, access: Access, address: Term, fact: Option<AbsVal>) -> Option<Load> {
         if self.readonly.is_empty() {
             return None;
         }
-        byte_count(access)?;
-        let width = Width::new(u16::try_from(address.len()).ok()?)?;
+        let count = byte_count(access)?;
+        let width = Width::new(u16::try_from(s.width(address)).ok()?)?;
         if width.bits() > 64 || fact.is_some_and(|f| f.width() != width) {
             return None;
         }
-        let (mut zeros, mut ones) = (0, 0);
-        for (i, &bit) in address.iter().enumerate() {
-            match bit.as_const() {
-                Some(false) => zeros |= 1u64 << i,
-                Some(true) => ones |= 1u64 << i,
-                None => (),
+        // `ReadOnlyImage::read` requires natural alignment as well as the declared one.
+        if !count.is_power_of_two() {
+            return None;
+        }
+        let align = count.max(u64::from(access.align));
+        let mut fact = fact.unwrap_or_else(|| AbsVal::top(width));
+        if let Some(domain) = s.domain(address).copied() {
+            let mask = u64::MAX >> (64 - width.bits());
+            fact = fact.restrict_known_bits(domain.zeros & mask, domain.ones & mask)?
+                .restrict_unsigned(domain.lo, domain.hi.min(mask))?;
+        }
+        let (lo, hi) = fact.unsigned()?;
+        let (zeros, _) = fact.known_bits()?;
+        let last = hi.checked_add(count - 1)?;
+        // Image slices overlapping the domain's numeric span: (range base, bytes, from, len).
+        let mut slices = Vec::new();
+        let mut needed = 0usize;
+        for &(base, bytes) in self.readonly.ranges() {
+            let end = base + (bytes.len() as u64 - 1);
+            if end < lo || base > last {
+                continue;
+            }
+            let (from, to) = (base.max(lo), end.min(last));
+            let len = usize::try_from(to - from + 1).ok()?;
+            needed = needed.checked_add(len)?;
+            if needed > self.table_bytes {
+                return None;
+            }
+            slices.push((base, bytes, from, len));
+        }
+        let Some(left) = self.table_bytes_left.checked_sub(needed) else {
+            self.exhausted = true;
+            return None;
+        };
+        self.table_bytes_left = left;
+        let mut tables = Vec::new();
+        let mut covered_span = 0u64;
+        for (base, bytes, from, len) in slices {
+            let end = base + (bytes.len() as u64 - 1);
+            let offset = usize::try_from(from - base).ok()?;
+            let slice: Arc<[u8]> = bytes[offset..offset + len].into();
+            tables.push(s.add_rom(RomTable::new(from, slice)));
+            if base <= lo && last <= end {
+                covered_span = last - lo + 1;
             }
         }
-        let fact = fact.unwrap_or_else(|| AbsVal::top(width)).restrict_known_bits(zeros, ones)?;
-        let (mut addr, end) = fact.unsigned()?;
-        let (zeros, ones) = fact.known_bits()?;
+        if tables.is_empty() {
+            return Some(Load { word: s.bv_zero(u32::from(access.width.bits())), covered: s.ff(), complete: false });
+        }
+        let aligned = s.aligned(address, align);
+        let mut word = None;
+        let mut hits = Vec::new();
+        for rom in tables.into_iter().rev() {
+            let inside = s.rom_in_bounds(rom, address, count as u32);
+            let value = rom_value(s, rom, address, count, access.endian);
+            word = Some(match word {
+                None => value,
+                Some(other) => s.ite(inside, value, other),
+            });
+            hits.push(inside);
+        }
+        let any = s.or(&hits);
+        let covered = s.and2(aligned, any);
+        // Complete: the whole numeric span lies in one range and the domain is
+        // aligned, or every member of a small domain is a readable access.
+        let complete = covered_span != 0 && zeros & (align - 1) == align - 1
+            || self.members_readable(fact, access);
+        Some(Load { word: word?, covered, complete })
+    }
 
-        // Finish probing the *whole* finite domain before building gates. A
-        // missing row is a hole, while a budget cutoff abandons this table.
-        let mut complete = true;
-        let mut rows = Vec::new();
-        let row_bits = address.len() + usize::from(access.width.bits());
-        loop {
-            let (Some(cells), Some(bits)) = (
-                self.table_cells_left.checked_sub(1),
-                self.table_bits_left.checked_sub(row_bits),
-            ) else {
-                self.exhausted = true;
-                return None;
-            };
-            self.table_cells_left = cells;
-            self.table_bits_left = bits;
-            if let Some(value) = self.readonly.read(addr, access) {
-                rows.push((addr, value));
-            } else {
-                complete = false;
+    /// Whether every address of `fact` (at most `MEMBER_PROBES` of them) is readable.
+    fn members_readable(&self, fact: AbsVal, access: Access) -> bool {
+        const MEMBER_PROBES: usize = 4096;
+        let Some((mut addr, end)) = fact.unsigned() else { return false };
+        for _ in 0..MEMBER_PROBES {
+            if self.readonly.read(addr, access).is_none() {
+                return false;
             }
             if addr == end {
-                break;
+                return true;
             }
-            // Reduction jumps over excluded signed ranges and fixed-bit holes
-            // without a linear scan of the numeric span (even at width 64).
-            addr = fact.restrict_unsigned(addr + 1, end)?.unsigned()?.0;
+            // Jump over excluded signed ranges and fixed-bit holes without a linear scan.
+            let Some(next) = fact.restrict_unsigned(addr + 1, end).and_then(AbsVal::unsigned) else {
+                return false;
+            };
+            addr = next.0;
         }
-
-        let fixed = zeros | ones;
-        let varying = (u64::MAX >> (64 - width.bits())) & !fixed;
-        let mut rows = rows.into_iter();
-        let (first_addr, first_value) = rows.next()?;
-        let mut word = Aig::constant(&first_value);
-        let mut hits = masked_eq(aig, address, first_addr, varying);
-        for (addr, value) in rows {
-            let sel = masked_eq(aig, address, addr, varying);
-            hits = aig.or(hits, sel);
-            // The first value is already the default for all other indices,
-            // since address selectors are mutually exclusive.
-            if value != first_value {
-                let wide = value.as_biguint();
-                let low = value.low_u64();
-                for (i, out) in word.iter_mut().enumerate() {
-                    let bit = wide.map_or_else(|| (low >> i) & 1 != 0, |wide| wide.bit(i as u64));
-                    *out = aig.mux(sel, Lit::constant(bit), *out);
-                }
-            }
-            if aig.exhausted() {
-                return None;
-            }
-        }
-        let common = masked_eq(aig, address, ones, fixed);
-        let covered = aig.and(common, hits);
-        (!aig.exhausted()).then_some(Load { word, covered, complete })
+        false
     }
+}
+
+/// `count` bytes from `rom` at `address` in `endian` order (reads of at most 8 bytes each).
+fn rom_value(s: &mut Terms, rom: sat_smt::RomId, address: Term, count: u64, endian: Endian) -> Term {
+    let width = s.width(address);
+    let chunks: Vec<Term> = (0..count.div_ceil(8)).map(|k| {
+        let bytes = (count - 8 * k).min(8) as u32;
+        let offset = s.bv_u64(8 * k, width);
+        let at = s.bvadd(address, offset);
+        let order = match endian { Endian::Little => RomEndian::Little, Endian::Big => RomEndian::Big };
+        s.rom_read(rom, at, bytes, order)
+    }).collect();
+    let mut chunks = chunks.into_iter();
+    let first = chunks.next().unwrap_or_else(|| s.bv_zero(8));
+    // Little endian: later chunks are more significant; big endian: earlier ones.
+    chunks.fold(first, |acc, next| match endian {
+        Endian::Little => s.concat(next, acc),
+        Endian::Big => s.concat(acc, next),
+    })
 }
 
 fn index_frame(frame: &Frame, mut budget: usize) -> Result<HashMap<Site, FrameSite>, IndexError> {
@@ -299,52 +324,44 @@ fn index_frame(frame: &Frame, mut budget: usize) -> Result<HashMap<Site, FrameSi
     Ok(sites)
 }
 
-fn masked_eq(aig: &mut Aig, address: &[Lit], value: u64, mut mask: u64) -> Lit {
-    let mut eq = Lit::TRUE;
-    while mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        let bit = address[i];
-        eq = aig.and(eq, if value >> i & 1 != 0 { bit } else { !bit });
-        mask &= mask - 1;
-    }
-    eq
-}
-
 fn byte_count(access: Access) -> Option<u64> {
     (access.align.is_power_of_two() && access.width.bits().is_multiple_of(8))
         .then_some(u64::from(access.width.bits() / 8))
 }
 
-fn valid_stack_access(aig: &mut Aig, address: &[Lit], access: Access) -> Option<Lit> {
+fn valid_stack_access(s: &mut Terms, address: Term, access: Access) -> Option<Term> {
     let bytes = byte_count(access)?;
-    if !(1..=64).contains(&address.len()) {
+    let width = s.width(address);
+    if !(1..=64).contains(&width) {
         return None;
     }
-    let align_bits = (access.align.trailing_zeros() as usize).min(address.len());
-    let mask = (1u64 << align_bits) - 1;
-    let aligned = masked_eq(aig, address, 0, mask);
-    if address.len() < 64 || bytes <= u64::from(access.align) {
+    let aligned = s.aligned(address, u64::from(access.align));
+    if width < 64 || bytes <= u64::from(access.align) {
         return Some(aligned);
     }
-    let limit = u64::MAX - (bytes - 1);
-    let nonwrapping = address.iter().enumerate().fold(Lit::TRUE, |le, (i, &bit)| {
-        if limit >> i & 1 == 0 { aig.and(!bit, le) } else { aig.or(!bit, le) }
-    });
-    Some(aig.and(aligned, nonwrapping))
+    let limit = s.bv_u64(u64::MAX - (bytes - 1), 64);
+    let nonwrapping = s.bvule(address, limit);
+    Some(s.and2(aligned, nonwrapping))
 }
 
-// The conversion is its own inverse, and never swaps the significance of bits inside a byte.
-fn to_address_order(word: &mut [Lit], endian: Endian) {
-    if endian == Endian::Big {
-        word.as_chunks_mut::<8>().0.reverse();
+/// Converts between a value and its bytes in address order. The conversion is its own
+/// inverse and never swaps the significance of bits inside a byte.
+fn byte_order(s: &mut Terms, word: Term, endian: Endian) -> Term {
+    let width = s.width(word);
+    if endian == Endian::Little || width <= 8 {
+        return word;
     }
+    // Byte 0 (least significant) becomes the most significant.
+    let bytes: Vec<Term> = (0..width / 8).map(|k| s.extract(word, 8 * k + 7, 8 * k)).collect();
+    let mut bytes = bytes.into_iter();
+    let first = bytes.next().unwrap_or(word);
+    bytes.fold(first, |acc, byte| s.concat(acc, byte))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ir_analysis::frame::Slot;
-    use ir_core::ast::Bits;
 
     const LITTLE: Access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
     const BIG: Access = Access { endian: Endian::Big, ..LITTLE };
@@ -356,27 +373,15 @@ mod tests {
     const UNKNOWN: (BlockId, usize) = (BlockId(3), 2);
     const DISJOINT: (BlockId, usize) = (BlockId(3), 3);
 
-    fn word(width: Width, value: u64) -> Word {
-        Aig::constant(&Bits::from_u64(width, value))
+    /// (covered, value) of `load` with `inputs` substituted for their variables.
+    fn load_value(s: &mut Terms, load: &Load, inputs: &[(Term, u64)]) -> (bool, u64) {
+        let pairs: Vec<(Term, Term)> = inputs.iter().map(|&(var, value)| (var, s.bv_u64(value, s.width(var)))).collect();
+        let [covered, word] = s.substitute_pairs(&[load.covered, load.word], &pairs)[..] else { unreachable!() };
+        (s.bool_value(covered) == Some(true), s.bv_value(word).map_or(u64::MAX, |v| v.low_u64()))
     }
 
-    fn load_value(aig: &Aig, load: &Load, inputs: &[bool]) -> Result<(bool, u64), String> {
-        let model = aig.evaluate(inputs)?;
-        Ok((model.get(load.covered), model.bits(&load.word).low_u64()))
-    }
-
-    fn store_args(access: Access, value: u64) -> [Operand; 2] {
-        [
-            Operand::Imm(Bits::from_u64(Width::B32, 0x100)),
-            Operand::Imm(Bits::from_u64(access.width, value)),
-        ]
-    }
-
-    fn literal(operand: &Operand) -> Option<Word> {
-        match operand {
-            Operand::Imm(bits) => Some(Aig::constant(bits)),
-            Operand::Value(_) => None,
-        }
+    fn store_args(s: &mut Terms, address: u64, access: Access, value: u64) -> [Option<Term>; 2] {
+        [Some(s.bv_u64(address, 32)), Some(s.bv_u64(value, u32::from(access.width.bits())))]
     }
 
     fn frame() -> Frame {
@@ -401,26 +406,29 @@ mod tests {
     }
 
     #[test]
-    fn strided_table_checks_only_domain_members_and_preserves_endian() -> Result<(), String> {
+    fn table_reads_cover_only_readable_domain_members_and_preserve_endian() -> Result<(), String> {
         let far = 1u64 << 63;
         let ranges = [(0, [0x12, 0x34, 0x56, 0x78].as_slice()), (far, &[1, 2, 3, 4])];
         let image = ReadOnlyImage::new(&ranges)?;
-        let mut memory = Memory::new(&image, None, Limits { max_table_cells: 2, ..Limits::default() });
-        let mut aig = Aig::default();
-        let which = aig.input();
-        let extra = aig.input();
-        let mut addr = word(Width::B64, 0);
-        addr[63] = which;
-        addr[3] = extra;
+        let mut memory = Memory::new(&image, None, Limits { max_table_cells: 8, ..Limits::default() });
+        let mut s = Terms::new();
+        let (which, extra) = (s.declare_bv("which", 1), s.declare_bv("extra", 1));
+        // Bit 63 is `which`, bit 3 is `extra`, the others are zero.
+        let zeros = s.bv_zero(59);
+        let high = s.concat(which, zeros);
+        let low = s.bv_zero(3);
+        let middle = s.concat(high, extra);
+        let addr = s.concat(middle, low);
         let fact = AbsVal::constant(Width::B64, 0).join(AbsVal::constant(Width::B64, far));
-        let load = memory.load(&mut aig, &State::default(), READ, BIG, &addr, Some(fact))
-            .ok_or("expected two checked rows")?;
-        assert!(load.complete);
+        let load = memory.load(&mut s, &State::default(), READ, BIG, addr, Some(fact))
+            .ok_or("expected two table reads")?;
+        assert!(load.complete, "both domain members are readable");
         assert!(!memory.exhausted());
-        assert_eq!(load_value(&aig, &load, &[false, false])?, (true, 0x12345678));
-        assert_eq!(load_value(&aig, &load, &[true, false])?, (true, 0x01020304));
-        assert!(!load_value(&aig, &load, &[true, true])?.0);
-        assert!(memory.load(&mut aig, &State::default(), READ, BIG, &addr, Some(fact)).is_none());
+        assert_eq!(load_value(&mut s, &load, &[(which, 0), (extra, 0)]), (true, 0x12345678));
+        assert_eq!(load_value(&mut s, &load, &[(which, 1), (extra, 0)]), (true, 0x01020304));
+        assert!(!load_value(&mut s, &load, &[(which, 1), (extra, 1)]).0);
+        // The eight bytes used up the budget.
+        assert!(memory.load(&mut s, &State::default(), READ, BIG, addr, Some(fact)).is_none());
         assert!(memory.exhausted());
         Ok(())
     }
@@ -429,41 +437,51 @@ mod tests {
     fn missing_or_misaligned_rows_are_not_covered_and_cutoffs_return_none() -> Result<(), String> {
         let ranges = [(0, &[0xA1, 0xB2, 0xC3][..]), (4, &[0x3C][..])];
         let image = ReadOnlyImage::new(&ranges)?;
-        let mut aig = Aig::default();
-        let idx = aig.fresh(Width::new(2).ok_or("index width")?);
-        let address = [idx[0], Lit::FALSE, idx[1]];
+        let mut s = Terms::new();
+        let (low, high) = (s.declare_bv("low", 1), s.declare_bv("high", 1));
+        let zero = s.bv_zero(1);
+        let upper = s.concat(high, zero);
+        let address = s.concat(upper, low);
         let access = Access { width: Width::B16, ..BYTE };
         let mut memory = Memory::new(&image, None, Limits { max_table_cells: 4, ..Limits::default() });
-        let load = memory.load(&mut aig, &State::default(), READ, access, &address, None)
-            .ok_or("expected one checked row")?;
+        let load = memory.load(&mut s, &State::default(), READ, access, address, None)
+            .ok_or("expected table reads")?;
         assert!(!load.complete);
-        assert_eq!(load_value(&aig, &load, &[false, false])?, (true, 0xB2A1));
-        for inputs in [[true, false], [false, true], [true, true]] {
-            assert!(!load_value(&aig, &load, &inputs)?.0);
+        assert_eq!(load_value(&mut s, &load, &[(low, 0), (high, 0)]), (true, 0xB2A1));
+        for (l, h) in [(1, 0), (0, 1), (1, 1)] {
+            assert!(!load_value(&mut s, &load, &[(low, l), (high, h)]).0);
         }
-        let mut limited = Memory::new(&image, None, Limits { max_table_cells: 3, ..Limits::default() });
-        let gates = aig.node_count();
-        assert!(limited.load(&mut aig, &State::default(), READ, access, &address, None).is_none());
+        // Four image bytes are reachable: a three-byte budget leaves the load unmodeled.
+        let mut narrow = Memory::new(&image, None, Limits { max_table_cells: 3, ..Limits::default() });
+        assert!(narrow.load(&mut s, &State::default(), READ, access, address, None).is_none());
+        assert!(!narrow.exhausted());
+        // A budget used up by earlier loads cuts the projection off instead.
+        let mut limited = Memory::new(&image, None, Limits { max_table_cells: 7, ..Limits::default() });
+        assert!(limited.load(&mut s, &State::default(), READ, access, address, None).is_some());
+        assert!(limited.load(&mut s, &State::default(), READ, access, address, None).is_none());
         assert!(limited.exhausted());
-        assert_eq!(aig.node_count(), gates);
         Ok(())
     }
 
     #[test]
-    fn wide_table_rows_also_consume_bit_work_before_muxing() -> Result<(), String> {
-        let ranges = [(0, &[0xA1; 32][..])];
+    fn wide_table_reads_consume_the_byte_budget() -> Result<(), String> {
+        let bytes: Vec<u8> = (0..32).collect();
+        let ranges = [(0, bytes.as_slice())];
         let image = ReadOnlyImage::new(&ranges)?;
-        let mut aig = Aig::default();
-        let addr = [Lit::FALSE, Lit::FALSE, Lit::FALSE, Lit::FALSE, aig.input()];
+        let mut s = Terms::new();
+        let bit = s.declare_bv("bit", 1);
+        let zeros = s.bv_zero(4);
+        let addr = s.concat(bit, zeros);
         let wide = Access { width: Width::new(128).ok_or("row width")?, ..BYTE };
-        let mut memory = Memory::new(&image, None, Limits {
-            max_table_cells: 4, max_gates: 16, max_ops: 8, ..Limits::default()
-        });
-        // Two legal rows fit the cell cap, but only one fits the bit-work cap.
-        let gates = aig.node_count();
-        assert!(memory.load(&mut aig, &State::default(), READ, wide, &addr, None).is_none());
-        assert!(memory.exhausted());
-        assert_eq!(aig.node_count(), gates);
+        let mut memory = Memory::new(&image, None, Limits { max_table_cells: 32, ..Limits::default() });
+        let load = memory.load(&mut s, &State::default(), READ, wide, addr, None).ok_or("expected a wide read")?;
+        assert!(load.complete);
+        let (covered, low) = load_value(&mut s, &load, &[(bit, 1)]);
+        assert!(covered);
+        assert_eq!(low, u64::from_le_bytes([16, 17, 18, 19, 20, 21, 22, 23]));
+        let mut small = Memory::new(&image, None, Limits { max_table_cells: 31, ..Limits::default() });
+        assert!(small.load(&mut s, &State::default(), READ, wide, addr, None).is_none());
+        assert!(!small.exhausted(), "too wide to be a table, not a budget cut");
         Ok(())
     }
 
@@ -472,22 +490,33 @@ mod tests {
         let frame = frame();
         let image = ReadOnlyImage::new(&[])?;
         let mut memory = Memory::new(&image, Some(&frame), Limits::default());
-        let mut aig = Aig::default();
-        let addr = word(Width::B32, 0x100);
-        let which = aig.input();
+        let mut s = Terms::new();
+        let addr = s.bv_u64(0x100, 32);
+        let which = s.declare_bool("which");
+        let not_which = s.not(which);
         let mut left = State::default();
         let mut right = State::default();
-        assert_eq!(memory.store(&mut aig, &mut left, A, LITTLE, &store_args(LITTLE, 0x12345678), literal), Some(Lit::TRUE));
-        assert_eq!(memory.store(&mut aig, &mut right, B, BIG, &store_args(BIG, 0x11223344), literal), Some(Lit::TRUE));
-        let mut merged = memory.merge(&mut aig, &[(which, &left), (!which, &right)])
-            .ok_or("spill join exhausted")?;
-        let load = memory.load(&mut aig, &merged, READ, BIG, &addr, None).ok_or("missing joined spill")?;
-        assert_eq!(load_value(&aig, &load, &[true])?, (true, 0x78563412));
-        assert_eq!(load_value(&aig, &load, &[false])?, (true, 0x11223344));
-        assert_eq!(memory.store(&mut aig, &mut merged, B, LITTLE, &store_args(LITTLE, 0xAABBCCDD), literal), Some(Lit::TRUE));
-        let next = memory.load(&mut aig, &merged, READ_AGAIN, BIG, &addr, None).ok_or("missing overwritten spill")?;
-        assert_eq!(load_value(&aig, &next, &[true])?, (true, 0xDDCCBBAA));
-        assert_eq!(load_value(&aig, &load, &[true])?, (true, 0x78563412));
+        let tt = s.tt();
+        let args = store_args(&mut s, 0x100, LITTLE, 0x12345678);
+        assert_eq!(memory.store(&mut s, &mut left, A, LITTLE, &args), Some(tt));
+        let args = store_args(&mut s, 0x100, BIG, 0x11223344);
+        assert_eq!(memory.store(&mut s, &mut right, B, BIG, &args), Some(tt));
+        let mut merged = memory.merge(&mut s, &[(which, &left), (not_which, &right)]);
+        let load = memory.load(&mut s, &merged, READ, BIG, addr, None).ok_or("missing joined spill")?;
+        let flag = |s: &mut Terms, b: bool| if b { s.tt() } else { s.ff() };
+        let on = flag(&mut s, true);
+        let off = flag(&mut s, false);
+        let at = |s: &mut Terms, load: &Load, value: Term| -> (bool, u64) {
+            let [covered, word] = s.substitute_pairs(&[load.covered, load.word], &[(which, value)])[..] else { unreachable!() };
+            (s.bool_value(covered) == Some(true), s.bv_value(word).map_or(u64::MAX, |v| v.low_u64()))
+        };
+        assert_eq!(at(&mut s, &load, on), (true, 0x78563412));
+        assert_eq!(at(&mut s, &load, off), (true, 0x11223344));
+        let args = store_args(&mut s, 0x100, LITTLE, 0xAABBCCDD);
+        assert_eq!(memory.store(&mut s, &mut merged, B, LITTLE, &args), Some(tt));
+        let next = memory.load(&mut s, &merged, READ_AGAIN, BIG, addr, None).ok_or("missing overwritten spill")?;
+        assert_eq!(at(&mut s, &next, on), (true, 0xDDCCBBAA));
+        assert_eq!(at(&mut s, &load, on), (true, 0x78563412));
         Ok(())
     }
 
@@ -502,50 +531,50 @@ mod tests {
         assert_eq!(limited.stack_offset(READ), None);
         assert_eq!(memory.stack_offset(READ), Some(-4));
         assert_eq!(memory.stack_offset(DISJOINT), None);
-        let mut aig = Aig::default();
-        let addr = word(Width::B32, 0x100);
-        let unknown_addr = word(Width::B32, 0x101);
+        let mut s = Terms::new();
+        let tt = s.tt();
+        let ff = s.ff();
+        let addr = s.bv_u64(0x100, 32);
+        let unknown_addr = s.bv_u64(0x101, 32);
         let mut state = State::default();
-        let write = store_args(LITTLE, 123);
-        assert_eq!(generic.store(&mut aig, &mut state, A, LITTLE, &write, literal), Some(Lit::TRUE));
-        assert!(generic.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
+        let write = store_args(&mut s, 0x100, LITTLE, 123);
+        assert_eq!(generic.store(&mut s, &mut state, A, LITTLE, &write), Some(tt));
+        assert!(generic.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
         assert!(!generic.exhausted());
-        assert_eq!(memory.store(&mut aig, &mut state, A, LITTLE, &write, literal), Some(Lit::TRUE));
-        let misaligned = memory.load(&mut aig, &state, READ, LITTLE, &unknown_addr, None)
+        assert_eq!(memory.store(&mut s, &mut state, A, LITTLE, &write), Some(tt));
+        let misaligned = memory.load(&mut s, &state, READ, LITTLE, unknown_addr, None)
             .ok_or("expected a checked spill")?;
-        assert_eq!(misaligned.covered, Lit::FALSE);
-        let which = aig.input();
+        assert_eq!(misaligned.covered, ff);
+        let which = s.declare_bool("which");
+        let not_which = s.not(which);
         let empty = State::default();
-        let maybe = memory.merge(&mut aig, &[(which, &state), (!which, &empty)])
-            .ok_or("spill join exhausted")?;
-        assert!(memory.load(&mut aig, &maybe, READ, LITTLE, &addr, None).is_none());
-        let present = memory.merge(&mut aig, &[(which, &state), (Lit::FALSE, &empty)])
-            .ok_or("spill join exhausted")?;
-        assert!(memory.load(&mut aig, &present, READ, LITTLE, &addr, None).is_some());
-        assert_eq!(memory.store(&mut aig, &mut state, UNKNOWN, LITTLE, &write, literal), Some(Lit::TRUE));
-        assert!(memory.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
-        assert_eq!(memory.store(&mut aig, &mut state, B, LITTLE, &write, literal), Some(Lit::TRUE));
-        let mut unrelated = store_args(LITTLE, 456);
-        unrelated[0] = Operand::Imm(Bits::from_u64(Width::B32, 0x104));
-        assert_eq!(memory.store(&mut aig, &mut state, DISJOINT, LITTLE, &unrelated, literal), Some(Lit::TRUE));
-        let retained = memory.load(&mut aig, &state, READ, LITTLE, &addr, None)
+        let maybe = memory.merge(&mut s, &[(which, &state), (not_which, &empty)]);
+        assert!(memory.load(&mut s, &maybe, READ, LITTLE, addr, None).is_none());
+        let present = memory.merge(&mut s, &[(which, &state), (ff, &empty)]);
+        assert!(memory.load(&mut s, &present, READ, LITTLE, addr, None).is_some());
+        assert_eq!(memory.store(&mut s, &mut state, UNKNOWN, LITTLE, &write), Some(tt));
+        assert!(memory.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
+        assert_eq!(memory.store(&mut s, &mut state, B, LITTLE, &write), Some(tt));
+        let unrelated = store_args(&mut s, 0x104, LITTLE, 456);
+        assert_eq!(memory.store(&mut s, &mut state, DISJOINT, LITTLE, &unrelated), Some(tt));
+        let retained = memory.load(&mut s, &state, READ, LITTLE, addr, None)
             .ok_or("classified disjoint store killed private slot")?;
-        assert_eq!(load_value(&aig, &retained, &[true])?, (true, 123));
+        assert_eq!(load_value(&mut s, &retained, &[]), (true, 123));
 
-        let mut unavailable = store_args(LITTLE, 0);
-        unavailable[1] = Operand::Value(ir_core::ast::ValueId(0));
-        assert_eq!(memory.store(&mut aig, &mut state, B, LITTLE, &unavailable, literal), Some(Lit::TRUE));
-        assert!(memory.load(&mut aig, &state, READ, LITTLE, &addr, None).is_none());
+        let unavailable = [Some(addr), None];
+        assert_eq!(memory.store(&mut s, &mut state, B, LITTLE, &unavailable), Some(tt));
+        assert!(memory.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
         Ok(())
     }
 
     #[test]
     fn spill_access_checks_address_space_boundary() {
-        let mut aig = Aig::default();
+        let mut s = Terms::new();
         let access = Access { align: 1, ..LITTLE };
-        let at_limit = word(Width::B64, u64::MAX - 3);
-        let wraps = word(Width::B64, u64::MAX - 2);
-        assert_eq!(valid_stack_access(&mut aig, &at_limit, access), Some(Lit::TRUE));
-        assert_eq!(valid_stack_access(&mut aig, &wraps, access), Some(Lit::FALSE));
+        let at_limit = s.bv_u64(u64::MAX - 3, 64);
+        let wraps = s.bv_u64(u64::MAX - 2, 64);
+        let (tt, ff) = (s.tt(), s.ff());
+        assert_eq!(valid_stack_access(&mut s, at_limit, access), Some(tt));
+        assert_eq!(valid_stack_access(&mut s, wraps, access), Some(ff));
     }
 }
