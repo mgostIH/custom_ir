@@ -112,6 +112,10 @@ custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
 custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
 custom-ir verify --demo __divsi3 --real --inductive --max-ticks 4000000000   # loop invariants, all 2^64 inputs
 custom-ir verify --demo __modsi3 --real --inductive --max-ticks 4000000000 --entry-range r0=0:0x1fffffff
+custom-ir verify --demo __udivsi3 --inductive --houdini   # fixture: Houdini completes the core relation
+custom-ir verify --demo __udivsi3 --real --inductive --max-ticks 4000000000 --export-summary project
+custom-ir check --real --symbol SetSelectedMon --private-stack --callee-summary project --reach bb0
+custom-ir inspect --real --index-all --index-sat-indirect --index-out emerald.index   # SAT-closed switch tables
 custom-ir check --real --symbol SanitizeItemId --emit-ir     # bbN / %N numbering for queries
 custom-ir check --real --symbol SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'   # exit 0
 custom-ir check --real --symbol GetMenuCursorDimensionByFont --bounds bb0:%37   # ROM-table bounds
@@ -138,6 +142,22 @@ each one `sat-smt` query. Without a measure at every cut point the verdict is
 `PROVED PARTIAL`; a failed obligation prints the interpreter's replay of its step
 and exits 2, and is a counterexample only when a whole run from its entry inputs
 mismatches.
+
+`verify --houdini` synthesizes loop invariants: concrete runs discard generic
+candidate clauses (constants, bounds, orders, equalities, `|x|`, offsets,
+shifted values, sums, xors), and the inductive checker drops the rest until the
+conjunction is inductive. With `--inductive` it completes the given annotations;
+alone it annotates the loop headers itself. `--trace-obligations` prints the ten
+slowest obligation queries with their ticks, gates and refinements.
+
+An exact proof with termination can be exported as a summary receipt
+(`--export-summary DIR`; a narrowed `--entry-range` becomes its precondition).
+Export first checks that the proved guest does not depend on the entry SP and
+return address the contract fixed, and refuses otherwise.
+`check --callee-summary DIR` substitutes such receipts at direct same-mode calls,
+refuses fuzz receipts, keeps a call whose continuation reads an unmodeled
+output, and reports a precondition it cannot prove statically as holding, may
+fail (with a witness) or unknown at the guarded original call.
 
 `custom-ir help COMMAND` lists every option.
 

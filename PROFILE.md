@@ -434,3 +434,59 @@ export POKEEMERALD_DIR=../Github/pokeemerald
 "$I" inspect --real --symbol CalculateMonStats --max-functions 1 --format brief --view clean \
   --mem2reg --use-summaries --project project --index "$DB"
 ```
+
+## 6. Round 4: closure hubs, a variant cache and summary fallbacks
+
+Same Emerald image and ELF. Release builds, `custom-ir inspect --real --index-private-stack-values --index-all --profile-out`, one serial fresh-process run per column under an 8 GiB memory cap (not a median). Round 3 is its release binary (`89f9116`, the `baa32d2` code) re-measured in this round; round 4 is the frozen `eeed62f` (`custom-ir` SHA-256 `defe92f4d47eb37d9fc4cb7fed251469bc43dc9da5ba7c66768288dd27513252`). The last column adds the opt-in `--index-sat-indirect`.
+
+| Emerald, full sweep | Round 3 | **Round 4** | Round 4, `--index-sat-indirect` |
+|---|---:|---:|---:|
+| Analyzed / failed | 15,890 / 23 | **15,909 / 4** | 15,909 / 4 |
+| Wall, s | 61.6 | 63.2 | 63.7 |
+| Peak RSS, KiB | 601,556 | 753,256 | 758,044 |
+| Gzipped index, bytes | 1,896,628 | 1,880,602 | 1,884,554 |
+| Discovery and lift, s | 9.30 | 9.24 | 10.31 |
+| Value / frame / stride / planning, s | 8.41 | 11.64 | 11.55 |
+| Retypd, s | 34.14 | 33.85 | 33.52 |
+| … variance closure | 4.74 | 3.30 | 3.26 |
+| … affine projection | 6.93 | 4.82 | 4.77 |
+| … rule setup | 1.06 | 0.93 | 0.92 |
+| … sketch recording | 2.61 | 1.81 | 1.78 |
+| … scalar evidence | 6.61 | 5.75 | 5.70 |
+| … scheme projection | 4.07 | 8.98 | 8.92 |
+| SCC aggregation, s | 5.92 | 5.02 | 4.95 |
+| Largest type region, nodes | 33,905 | 91,200 | 91,200 |
+
+The 19 newly analyzed functions are the round 3 relation-row and node-budget failures (the `CreateBoxMon` / `CalculateMonStats` / party-construction cluster and `GiveMonContestRibbon`). Four failures remain, all affine-projection budgets: `RenderText` and `FontFunc_Braille` (work) and `ScrCmd_givemon` and `MEScrCmd_checkcompat` (state). The round's target of 15,913 was not reached. The live-row cap stayed at 1,000,000.
+
+What changed (`43c4b09`, with review fixes in `7e1e169`):
+
+- **Closure hubs.** A store or load slot with more than 16 super targets goes through one hub node instead of explicit pairs. Hubs are never affine-walk frames. Oracle tests compare reachability, weak components, sketches and evidence with hub-free solves, and a re-solve of every hub region of the Emerald sweep without hubs found no type or scheme difference (356 regions, 45,159 hubs).
+- **Variant cache.** Up to 96 keys per callee (from 24). A variant is released once every caller expected to select it has been analyzed; above 128,000 resident nodes the least recently used variants are evicted (none were on Emerald). The planner records at most 2^22 requester entries; past that a callee's variants are only released with its generic scheme.
+- **Summary fallbacks** (generic index regions only). A summary over 16,000 nodes, or over the 16 M-step subtype projection budget, is re-derived without oversized callee instances, or withheld; a region over a solve budget retries at the same omission levels. On Emerald: 21 reduced summaries, 1 withheld (`ExtractMonDataToSummaryStruct`), 7 partial regions.
+- **Callers of planned callees** use register-aware value analysis, chosen from the planner's demand rather than from which variants are resident, and a register version crosses a call there only where the callee is proved to preserve it.
+
+The cost is memory: peak RSS rises 25% (601,556 → 753,256 KiB), from the larger regions the fallbacks now solve instead of failing (91,200 nodes against 33,905) and from resident variants (peak 108,012 nodes; round 3 capped at 24,000). Retypd time is flat; scheme projection doubles and value analysis grows by 3.2 s, offset by a faster closure and projection.
+
+| Coverage and precision (index and `--stats`) | Round 3 | Round 4 | Round 4, `--index-sat-indirect` |
+|---|---:|---:|---:|
+| Functions with unresolved local transfers | 749 | 734 | **722** |
+| Residual indirect-transfer diagnostics | 720 | 720 | **708** |
+| Proved direct calls (external) | 53,126 (60) | 53,126 (8) | **53,360** (8) |
+| Proved machine returns (sites) | 15,184 | 15,199 | 15,199 |
+| Variant selections used / generic fallbacks | 8,074 / 28,408 | 15,833 / 27,895 | 15,945 / 28,037 |
+| Direct / pointer-cell / strided observations | 40,315 / 17,991 / 24,413 | 40,476 / 18,035 / **23,496** | 40,559 / 18,084 / 23,565 |
+| Recovered accesses in records | 80,432 | 79,697 | 79,895 |
+| `via_call` R / W (pointer-cell layouts) | 2,204 / 1,337 (156) | 2,204 / 1,337 (156) | 2,249 / 1,357 (161) |
+
+**Strided observations fell 3.8% (24,413 → 23,496).** The final review fix makes callers of planned callees carry a callee-saved register across a call only with a preservation proof for that callee; round 3 carried it on the AAPCS callee-saved list alone, which the index contract does not state. Just before that fix the same tree recorded 24,912 strided observations and 81,059 accesses. The functions with unresolved local transfers go from 749 to 734 because 15 of the 19 recovered functions were counted only for their failure.
+
+**`--index-sat-indirect`** gives each residual indirect transfer a bounded SAT/SMT projection (48 blocks, 384 operations, 25,000 gates, 160 calls, 2 M ticks, 4 KiB of ROM and 512 bytes per table window, 128 targets per site), and admits a target set only when the solver proves it exhaustive, the table window is proved to contain every reachable entry, and every target decodes. It closes 12 switch tables (133 targets) in 12 functions whose local bounds the fast static analysis did not finish enumerating, for +0.5 s wall and +4,788 KiB. The other 708 residual sites are 635 return-like transfers through a register or stack slot whose value the bounded projection does not determine, 40 ROM-table dispatches (39 with an out-of-range path into a BL treated as a call, 1 carrying its scaled index across calls), 14 register veneers and 19 other transfers (for example into RAM). When the flag landed (M4), the index without it was byte-identical to the one before the change.
+
+```sh
+CARGO_NET_OFFLINE=true cargo build --locked --release -p ir-cli
+I=target/release/custom-ir; CK=../Github/pokeemerald
+/usr/bin/time -v "$I" inspect --real --checkout $CK --index-private-stack-values --index-all \
+  --index-out /tmp/r4.index --profile-out /tmp/r4.profile.json [--index-sat-indirect]
+"$I" query /tmp/r4.index --stats; "$I" query /tmp/r4.index --failures
+```
