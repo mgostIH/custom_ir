@@ -661,3 +661,23 @@ fn floating_point_comparisons_are_charged_by_width() -> Result<(), String> {
     assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "{verdict:?}");
     Ok(())
 }
+
+/// An FP operation whose results nothing reads matters only by whether it completes:
+/// with IEEE policy its rounding mode decides, so unused divisions cost no divider.
+#[test]
+fn unused_floating_point_results_cost_only_their_completion() -> Result<(), String> {
+    let divisions: String = (0..1000).map(|i| format!("    %q{i}: bv64, %f{i}: bv5 = fdiv[f64, ieee] %x, %y, 0:bv3\n")).collect();
+    let binary = parse(&format!("fn @divs(%x: bv64, %y: bv64) -> bv32 {{\n  entry:\n{divisions}    ret 0:bv32\n}}"))?;
+    let spec = parse("fn @zero(%x: bv64, %y: bv64) -> bv32 { entry: ret 0:bv32 }")?;
+    let args = vec![Source::Register(RegId(0)), Source::Register(RegId(1))];
+    let contract = Contract {
+        registers: [(RegId(0), range(Width::B64, 0, u64::MAX)), (RegId(1), range(Width::B64, 0, u64::MAX))].into(),
+        binary_args: args.clone(),
+        spec_args: args,
+        outputs: vec![(Output::Return(0), Output::Return(0))],
+        ..Contract::default()
+    };
+    let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
+    assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "{verdict:?}");
+    Ok(())
+}

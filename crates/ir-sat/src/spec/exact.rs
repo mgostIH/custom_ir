@@ -193,6 +193,21 @@ fn is_false(s: &Terms, t: Term) -> bool {
     s.bool_value(t) == Some(false)
 }
 
+/// The values some instruction or terminator of `f` reads.
+fn used_values(f: &Function) -> std::collections::HashSet<ValueId> {
+    let mut used = std::collections::HashSet::new();
+    let mut note = |operand: &Operand| {
+        if let Operand::Value(id) = operand {
+            used.insert(*id);
+        }
+    };
+    for block in &f.blocks {
+        block.insts.iter().flat_map(|inst| &inst.args).for_each(&mut note);
+        block.term.visit_operands(&mut note);
+    }
+    used
+}
+
 struct Cursor {
     state: State,
     block: usize,
@@ -450,6 +465,7 @@ impl Engine<'_> {
         let depths = Depths::new(&mut self.s, 1);
         paths.push(&mut self.s, Cursor { state, block, depths, next_inst: 0, epoch: 0 });
         let mut result = Summary::new(&mut self.s);
+        let used = used_values(function);
         'path: while let Some(Cursor { mut state, block, depths, next_inst, epoch }) = paths.pop(&mut self.s) {
             let from = (block, epoch);
             let body = &function.blocks[block];
@@ -493,14 +509,23 @@ impl Engine<'_> {
                         }
                     }
                     Op::Fp(fp) => {
-                        let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
-                        self.spend(word::fp_work(*fp))?;
-                        let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else { continue 'path };
                         // A trap is an unsuccessful exit, as `TrapExit` is.
-                        let trap = self.s.or2(lowered.rounding_trap, lowered.subnormal_trap);
+                        let trap = if inst.results.iter().all(|r| !used.contains(&r.id)) && !word::fp_data_traps(*fp) {
+                            // Nothing reads the results: only whether it completes
+                            // matters, which the rounding mode decides.
+                            let Some(mode) = inst.args.last() else { continue 'path };
+                            let mode = state.operand(&mut self.s, mode);
+                            self.spend(3)?;
+                            word::fp_rounding_trap(&mut self.s, mode)
+                        } else {
+                            let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
+                            self.spend(word::fp_work(*fp))?;
+                            let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else { continue 'path };
+                            state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
+                            self.s.or2(lowered.rounding_trap, lowered.subnormal_trap)
+                        };
                         let completes = self.s.not(trap);
                         state.path = self.s.and2(state.path, completes);
-                        state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
                     }
                     Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         continue 'path;
