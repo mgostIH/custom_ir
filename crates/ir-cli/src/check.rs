@@ -300,11 +300,6 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                     let other = resolve_value(names, text)?;
                     compared.push((other, shown_value(other, text)));
                 }
-                for &(id, _) in &compared {
-                    if facts.operand(at, &Operand::Value(id)).is_none() && facts.reachable(at) {
-                        return Err(format!("%{} is not in scope at the terminator of bb{}", id.0, at.0));
-                    }
-                }
                 let operands: Vec<Operand> = compared.iter().map(|&(id, _)| Operand::Value(id)).collect();
                 let name = &compared[0].1;
                 let (cmp, rhs, shown) = match relation {

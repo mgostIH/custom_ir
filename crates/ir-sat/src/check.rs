@@ -149,7 +149,7 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
     if f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
-    let width = declared_width(f, operand).ok_or("asserted operand is not a value of the function")?;
+    let width = width_at(f, operand, at)?;
     match &rhs {
         Rhs::Constant(value) => {
             let (lo, hi) = cmp.constants(width.bits());
@@ -158,7 +158,7 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
             }
         }
         Rhs::Value(other) => {
-            let other_width = declared_width(f, other).ok_or("compared value is not a value of the function")?;
+            let other_width = width_at(f, other, at)?;
             if other_width != width {
                 return Err(format!("compared values have different widths: {} and {} bits", width.bits(), other_width.bits()));
             }
@@ -166,9 +166,6 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
     }
     if !scope.facts.reachable(at) {
         return Ok(Verdict::Proved);
-    }
-    if scope.facts.operand(at, operand).is_none() {
-        return Err("asserted operand is out of scope".into());
     }
     let params: Vec<Operand> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
     let mut outputs: Vec<&Operand> = params.iter().collect();
@@ -181,9 +178,6 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
             Some(t.not(holds))
         }),
         Rhs::Value(other) => {
-            if scope.facts.operand(at, other).is_none() {
-                return Err("compared value is out of scope".into());
-            }
             outputs.push(other);
             search(scope, at, &outputs, 2, |q, words| {
                 let t = q.terms();
@@ -194,17 +188,13 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
     }
 }
 
-/// The width `operand` has wherever the function defines it.
-fn declared_width(f: &Function, operand: &Operand) -> Option<Width> {
-    match operand {
-        Operand::Imm(bits) => Some(bits.width()),
-        Operand::Value(id) => f
-            .params
-            .iter()
-            .chain(f.blocks.iter().flat_map(|b| b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))))
-            .find(|binding| binding.id == *id)
-            .map(|binding| binding.width),
-    }
+/// The width of `operand` at the terminator of `at`, where it must be in scope (whether
+/// or not `at` is reachable).
+fn width_at(f: &Function, operand: &Operand, at: BlockId) -> Result<Width, String> {
+    ir_core::verify::width_at_terminator(f, operand, at)?.ok_or_else(|| match operand {
+        Operand::Value(id) => format!("%{} is not in scope at the terminator of bb{}", id.0, at.0),
+        Operand::Imm(_) => "an immediate has no scope".into(),
+    })
 }
 
 /// `value` as a `width`-bit two's-complement word.
@@ -230,7 +220,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, entry, capped } = *projection;
+    let Projection { solver, guard, outputs: words, exact, imprecise, uncapped, entry } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
@@ -254,11 +244,20 @@ fn search(
         Answer::Unsat => {}
     }
     // Every remaining model uses an unmodeled operation, address or byte.
+    match q.solve(&goal)? {
+        Answer::Unsat => return Ok(Verdict::Proved),
+        Answer::Sat(_) => {}
+        Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
+    }
+    if uncapped == imprecise {
+        return Ok(Verdict::Unknown(Unknown::Imprecise));
+    }
+    // A model whose only unmodeled reads are tables over the byte budget: a larger budget
+    // may model them.
+    goal.push(q.terms().not(uncapped));
     Ok(match q.solve(&goal)? {
-        Answer::Unsat => Verdict::Proved,
-        // A larger table budget may model the reads that make the path imprecise.
-        Answer::Sat(_) if capped => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),
-        Answer::Sat(_) => Verdict::Unknown(Unknown::Imprecise),
+        Answer::Sat(_) => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),
+        Answer::Unsat => Verdict::Unknown(Unknown::Imprecise),
         Answer::Unknown(why) => Verdict::Unknown(why),
     })
 }

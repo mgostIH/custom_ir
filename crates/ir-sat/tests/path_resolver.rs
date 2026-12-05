@@ -181,3 +181,20 @@ fn depth_limit_never_closes_a_reachable_exit() -> Result<(), String> {
     assert!(unknown.targets.is_empty());
     Ok(())
 }
+
+#[test]
+fn tables_over_the_byte_budget_exhaust_it_instead_of_being_unsupported() -> Result<(), String> {
+    let f = parse(
+        "fn @jump() -> () { entry:
+            %target: bv32 = read_mem[bv32, le, align=4] 4096:bv32
+            indirect_jump 0:bv32, %target
+        }",
+    )?;
+    let word = 0x3000u32.to_le_bytes();
+    let table = [(4096, &word[..])];
+    for (cells, status) in [(3, Resolution::BudgetExhausted), (4, Resolution::Complete(vec![at(0, 0x3000)]))] {
+        let resolver = PathSatResolver::new(Limits { max_table_cells: cells, ..Limits::default() });
+        assert_eq!(resolver.resolve_with_status(request(&f, 0, &table, 2)?)?, status, "{cells} table bytes");
+    }
+    Ok(())
+}

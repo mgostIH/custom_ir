@@ -329,13 +329,15 @@ fn assertions_are_validated_where_the_block_is_unreachable() -> Result<(), Strin
       dead:
         ret %a
       live:
-        ret %a
+        %c: bv8 = add %a, 1:bv8
+        ret %c
     }")?;
     let image = ReadOnlyImage::new(&[])?;
     let (a, b) = (value(0), value(1));
     let dead = BlockId(1);
     assert_eq!(verdicts(&f, &image, |scope| Ok(vec![assert(scope, dead, &a, Cmp::Slt, Rhs::constant(127))?]))?, [Verdict::Proved]);
-    for (rhs, reason) in [(Rhs::Value(&b), "different widths"), (Rhs::constant(128), "does not fit"), (Rhs::Value(&value(9)), "not a value")] {
+    // %2 is defined only in `live`, %9 nowhere.
+    for (rhs, reason) in [(Rhs::Value(&b), "different widths"), (Rhs::constant(128), "does not fit"), (Rhs::Value(&value(2)), "%2 is not in scope at the terminator of bb1"), (Rhs::Value(&value(9)), "not in scope")] {
         let error = verdicts(&f, &image, |scope| Ok(vec![assert(scope, dead, &a, Cmp::Slt, rhs)?]));
         assert!(error.as_ref().is_err_and(|e| e.contains(reason)), "{reason}: {error:?}");
     }
@@ -360,7 +362,7 @@ fn values_compare_with_values_of_their_width_in_scope() -> Result<(), String> {
     let [x, y] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert!(x.low_u64() < y.low_u64() && signed(x) >= signed(y), "{x:?} {y:?}");
     assert_eq!((&params[0], &params[1]), (x, y), "both values are the entry parameters");
-    for (at, rhs, reason) in [(less, &w, "different widths"), (BlockId(3), &next, "out of scope")] {
+    for (at, rhs, reason) in [(less, &w, "different widths"), (BlockId(3), &next, "%4 is not in scope at the terminator of bb3")] {
         let error = verdicts(&f, &image, |scope| Ok(vec![assert(scope, at, &a, Cmp::Eq, Rhs::Value(rhs))?]));
         assert!(error.as_ref().is_err_and(|e| e.contains(reason)), "{reason}: {error:?}");
     }
@@ -419,6 +421,27 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
         let limits = Limits { max_table_cells: cells, ..Limits::default() };
         let scope = Scope { function: &load, facts: &load_facts, readonly: &rom, frame: None, limits };
         assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(1))?, expected, "{cells} table bytes");
+    }
+    // Only the device arm can violate the assertion, whatever the table budget.
+    let mixed = parse("fn @mixed(%pick: bv1) -> bv32 {
+      entry:
+        br_if %pick, table, device
+      table:
+        %w: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %set: bv32 = or %w, 1:bv32
+        jump join(%set)
+      device:
+        %d: bv8 = device_read[3, bv8]
+        jump join(0:bv32)
+      join(%v: bv32):
+        ret %v
+    }")?;
+    let mixed_facts = analyze(&mixed)?;
+    for cells in [3, 4] {
+        let limits = Limits { max_table_cells: cells, ..Limits::default() };
+        let scope = Scope { function: &mixed, facts: &mixed_facts, readonly: &rom, frame: None, limits };
+        let verdict = assert(&scope, BlockId(3), &value(4), Cmp::Ne, Rhs::constant(0))?;
+        assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise), "{cells} table bytes");
     }
     let spin = parse("fn @spin(%x: bv8) -> bv8 {
       entry:

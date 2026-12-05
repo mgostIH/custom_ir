@@ -71,9 +71,10 @@ pub(crate) struct Projection {
     pub imprecise: Expr,
     /// Entry values of the registers the slice reads, in register order.
     pub entry: Vec<(RegId, Expr)>,
-    /// Some ROM-table read stayed unmodeled (part of `imprecise`) only because its table
-    /// needed more bytes than `max_table_cells`.
-    pub capped: bool,
+    /// The part of `imprecise` that does not come from ROM-table reads left unmodeled
+    /// because their table needed more bytes than `max_table_cells` (the same term as
+    /// `imprecise` when no read was).
+    pub uncapped: Expr,
 }
 
 /// A resource cap of a projection ([`Limits`]) or of the queries made against it.
@@ -228,6 +229,7 @@ fn build(
         derived: HashMap::new(),
         memory,
         lost,
+        uncapped: lost,
         fresh: 0,
         entry: Vec::new(),
     };
@@ -374,6 +376,8 @@ struct Encoder<'a, 'i> {
     derived: HashMap<Expr, bool>,
     memory: memory::Memory<'a, 'i>,
     lost: Expr,
+    /// `lost` without the reads only the table byte budget left unmodeled.
+    uncapped: Expr,
     fresh: usize,
     entry: Vec<(RegId, Expr)>,
 }
@@ -637,6 +641,7 @@ impl Encoder<'_, '_> {
     }
 
     fn lose(&mut self, reach: Expr) {
+        self.uncapped = self.s.or2(self.uncapped, reach);
         self.lost = self.s.or2(self.lost, reach);
     }
 
@@ -778,6 +783,7 @@ impl Encoder<'_, '_> {
         let addr = self.operand(addr)?;
         let result = &inst.results[0];
         self.work.charge(usize::from(result.width.bits()))?;
+        let capped = self.memory.capped();
         let load = self.memory.load(&mut self.s, &state.memory, site, access, addr, addr_fact);
         self.check()?;
         let word = match load {
@@ -793,6 +799,11 @@ impl Encoder<'_, '_> {
                 self.lose(missing);
                 let unknown = self.fresh(result.width)?;
                 self.select(load.covered, load.word, unknown)?
+            }
+            // Only the table byte budget kept this read unmodeled.
+            None if self.memory.capped() > capped => {
+                self.lost = self.s.or2(self.lost, *reach);
+                self.fresh(result.width)?
             }
             None => {
                 self.lose(*reach);
@@ -854,10 +865,10 @@ impl Encoder<'_, '_> {
             }
         }).collect::<ResultOf<Vec<_>>>()?;
         let imprecise = self.s.and2(guard, self.lost);
+        let uncapped = self.s.and2(guard, self.uncapped);
         self.check()?;
         let exact = is_false(&self.s, imprecise);
-        let capped = self.memory.capped();
-        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, entry: self.entry, capped })
+        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, uncapped, entry: self.entry })
     }
 }
 

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 
-use crate::ast::{Access, Binding, Edge, FpKind, Function, Op, Operand, Term, ValueId, Width};
+use crate::ast::{Access, Binding, BlockId, Edge, FpKind, Function, Op, Operand, Term, ValueId, Width};
 
 /// Check an operation's operand widths and infer its ordered result widths.
 ///
@@ -509,6 +509,17 @@ fn verify_term(
         ),
         Term::TrapExit(_) => Ok(()),
     }
+}
+
+/// The width of `operand` where the terminator of `block` may use it: an immediate, a
+/// function parameter, or a value defined in `block` or a block dominating it. `None`
+/// when it is undefined or out of scope there. `function` must verify.
+pub fn width_at_terminator(function: &Function, operand: &Operand, block: BlockId) -> Result<Option<Width>, String> {
+    let index = block.0 as usize;
+    let body = function.blocks.get(index).ok_or_else(|| format!("block {} does not exist", block.0))?;
+    let dominance = dominator_intervals(&cfg(function)?);
+    let defs = definitions(function)?;
+    Ok(operand_width(operand, &defs, &dominance, index, body.insts.len()).ok())
 }
 
 /// Verify CFG reachability, SSA definitions and uses, and all operation signatures.
