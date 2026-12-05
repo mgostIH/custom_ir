@@ -871,3 +871,29 @@ fn edges_past_guaranteed_traps_are_never_taken() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Blocks that never complete cost no slice work: here they hold more instructions than
+/// a one-operation budget lets the slice graph visit.
+#[test]
+fn blocks_past_guaranteed_traps_cost_no_slice_work() -> Result<(), String> {
+    let ghost: String = (0..300).map(|i| format!("        %k{i}: bv8 = const 7:bv8\n")).collect();
+    let f = parse(&format!("fn @f(%p: bv1) -> () {{
+      entry:
+        br_if %p, trap, done
+      trap:
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] 0:bv32, 0:bv32, 4:bv3
+        jump ghost
+      ghost:
+{ghost}        ret
+      done:
+        ret
+    }}"))?;
+    let facts = analyze(&f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let limits = Limits { max_ops: 1, max_blocks: 2, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let done = reach(&scope, BlockId(3))?;
+    let Verdict::Witnessed(Witness { params, .. }) = &done else { return Err(format!("{done:?}")) };
+    assert_eq!(params[0].low_u64(), 0);
+    Ok(())
+}

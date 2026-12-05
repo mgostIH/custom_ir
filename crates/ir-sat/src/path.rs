@@ -9,7 +9,7 @@ use ir_analysis::{
     value::{AbsVal, ValueAnalysis},
 };
 use ir_core::{
-    ast::{Access, Binary, BlockId, Edge, FpInst, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
+    ast::{Access, Binary, Block, BlockId, Edge, FpInst, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
@@ -284,17 +284,21 @@ fn dependencies(
         Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
         None => MemoryPolicy::Generic,
     };
-    // Slices follow only edges that can be taken: a block that traps, or is reached
-    // only past one, ends the function there, so nothing flows out of it (phi inputs,
-    // state, control).
-    let exits;
+    // Slices follow only edges that can be taken. No execution reaching the site enters
+    // a block that traps or is reached only past one, so in the sliced view such a
+    // block is an empty trap exit: nothing flows out of it (phi inputs, state, control),
+    // and its body costs no graph work.
+    let view;
     let sliced = if plan.completes.contains(&false) {
-        let mut copy = f.clone();
-        for (body, _) in copy.blocks.iter_mut().zip(&plan.completes).filter(|(_, completes)| !**completes) {
-            body.term = Term::TrapExit(TrapReason::FpRoundingMode);
-        }
-        exits = copy;
-        &exits
+        let blocks = f.blocks.iter().zip(&plan.completes).map(|(body, &completes)| {
+            if completes {
+                body.clone()
+            } else {
+                Block { params: body.params.clone(), insts: Vec::new(), term: Term::TrapExit(TrapReason::FpRoundingMode) }
+            }
+        });
+        view = Function { name: f.name.clone(), params: f.params.clone(), returns: f.returns.clone(), blocks: blocks.collect() };
+        &view
     } else {
         f
     };
