@@ -32,6 +32,7 @@ blocking defect under the stop rule set for it; see the review section below.
 | `custom_ir` | `8d34d8e` `c90e284` `dabcc28` `98deb8e` `6819a5d` `6a89bf8` `4c86169` `4a903e0` `21791b5` | M5 review fixes (FP completion guards and traps, witness input replies, trapping blocks in slices) |
 | `sat_solver` | `026409d` `3e8ee7e` `87af188` `0c4c3bd` `8b03ab2` `7f64b43` `4cf9269` `02bc15c` `1a5d839` `650b443` `18e9391` `f5f43af` `9a8907b` `cd6b964` `da56828` `5f84365` `91b4246` `cd7debc` `0c09e60` | M5 review fixes: bounded rewrites, shared memos, the certified Ackermann pair search and its meter |
 | `sat_solver` | `e93136e` | Found by the benchmarks: word subtraction back to round 2's encoding (below) |
+| `custom_ir` | `89f9116` `baa32d2` | Invariant experiment: `__modsi3` annotations state the divisor's alignment, so its guarded ranges prove at 2 G ticks per query; the RAM-TV module doc on floating point |
 
 Offline gates at the end: `custom_ir` `cargo test --locked --workspace` 988
 passed, 24 ignored; `sat_solver` `cargo test --workspace` 359 passed, 4 ignored.
@@ -64,33 +65,34 @@ passed, 24 ignored; `sat_solver` `cargo test --workspace` 359 passed, 4 ignored.
 Release builds of the frozen commits, on the same machine, two processes at a
 time:
 - "Round 2" is `e8d49923ed` with `sat_solver` `f68b158d9f`;
-- "Round 3" is `21791b5` with `e93136e`.
+- "Round 3" is `89f9116` with `e93136e`.
 
 Each row is one run. "Big" means `--max-blocks 4096 --max-states 200000 --max-ticks 20000000000`.
 
 | `custom-ir verify --demo … --real` | Round 2 | Round 3 |
 |---|---|---|
-| `__udivsi3`, big | inconclusive (tick limit), 72.2 s | inconclusive (tick limit), 71.2 s |
-| `__divsi3`, big | inconclusive (tick limit), 75.9 s | inconclusive (tick limit), 78.5 s |
-| `__modsi3`, big | counterexample, 12.7 s | counterexample, 11.2 s |
-| `__udivsi3 --mutant` | counterexample, 3.6 s | **inconclusive (tick limit)**, 9.9 s; counterexample in 6.2 s with `--max-ticks 2000000000` |
-| `__divsi3` / `__modsi3 --mutant` | counterexamples, 2.2 / 3.9 s | counterexamples, 2.2 / 2.5 s |
-| `GetItemHoldEffect` (DRAT) | 0.30 s (0.40 s) | 0.26 s (0.32 s; `drat-trim`: VERIFIED) |
-| `CalculateChecksum`, whole 4096-byte buffer, big | proved, 30.0 s | proved, 18.7 s |
+| `__udivsi3`, big | inconclusive (tick limit), 72.2 s | inconclusive (tick limit), 72.0 s |
+| `__divsi3`, big | inconclusive (tick limit), 75.9 s | inconclusive (tick limit), 78.9 s |
+| `__modsi3`, big | counterexample, 12.7 s | counterexample, 10.9 s |
+| `__udivsi3 --mutant` | counterexample, 3.6 s | **inconclusive (tick limit)**, 7.9 s; counterexample in 6.2 s with `--max-ticks 2000000000` |
+| `__divsi3` / `__modsi3 --mutant` | counterexamples, 2.2 / 3.9 s | counterexamples, 2.1 / 2.1 s |
+| `GetItemHoldEffect` (DRAT) | 0.30 s (0.40 s) | 0.25 s (0.30 s; `drat-trim`: VERIFIED) |
+| `CalculateChecksum`, whole 4096-byte buffer, big | proved, 30.0 s | proved, 18.1 s |
 | `CalculateChecksum --mutant`, big | counterexample, 1.8 s | counterexample, 1.2 s |
 
 The round 3 rows below use `--inductive`, which round 2 lacks. Each query is
-capped at `--max-ticks 4000000000`, and each certificate holds 326 obligation
-queries, all `sat-smt` UNSAT, with termination proved.
+capped at `--max-ticks 4000000000` unless a row says otherwise. Each
+certificate holds 326 obligation queries, all `sat-smt` UNSAT, with termination
+proved.
 
 | `custom-ir verify --demo … --real --inductive` | Round 3 |
 |---|---|
-| `__udivsi3` | **proved**, 27.9 s (cuts at the three loop heads) |
-| `__divsi3` | **proved**, 39.1 s |
-| `__modsi3 --entry-range r0=0:0x1fffffff` | **proved**, 35.9 s |
-| `__modsi3 --entry-range r0=0xe0000001:0xffffffff` | **proved**, 34.9 s |
-| `__modsi3 --entry-range r0=0x20000000:0x3fffffff` | counterexample, 35.9 s: r0 = 0x38000000, r1 = 1 returns 0x20000000 |
-| `__modsi3 --entry-range r0=0x20000000:0x20000000` and `r0=0xe0000000:0xe0000000` | inconclusive (tick limit on obligations from bb59), 15 s; also at 20 G ticks per query, 63 s |
+| `__udivsi3` | **proved**, 28.3 s (cuts at the three loop heads) |
+| `__divsi3` | **proved**, 39.7 s |
+| `__modsi3 --entry-range r0=0:0x1fffffff` | **proved**, 32.7 s; at 2 G ticks per query, 32.4 s |
+| `__modsi3 --entry-range r0=0xe0000001:0xffffffff` | **proved**, 34.0 s; at 2 G ticks per query, 33.5 s |
+| `__modsi3 --entry-range r0=0x20000000:0x3fffffff` | counterexample, 38.3 s: r0 = 0x30000000, r1 = 1 returns 0x20000000 |
+| `__modsi3 --entry-range r0=0x20000000:0x20000000` and `r0=0xe0000000:0xe0000000` | inconclusive (tick limit on obligations from bb59), 15.6 / 15.0 s; at 20 G ticks per query, 108 / 119 s |
 | the three helpers `--mutant` | counterexamples, < 0.1 s each |
 
 The loop invariants are the contract's annotations, stated per loop phase of
@@ -100,6 +102,19 @@ r1 = −1) are replayed concretely in `ir-eval`. Each is the defect round 2
 recorded for this image's `__modsi3`, which lacks later libgcc's
 early-termination test. The two single-value checks at the edges of the bad
 range stay open.
+
+**Invariant experiment.** Six variants were measured on the three helpers: a
+wider multiplicative identity with alignment facts, signed facts, grouped
+phases, phase markers, an extra cut, and scaled bounds. Only the alignment facts
+for `__modsi3` were kept (`89f9116`): the shift count `k = ctz(r3)` is a
+multiple of 4 in phase 1, and in phases 2 and 3 `k <= 28` holds unless the
+divisor before the last shift was
+below n. The guarded ranges then prove at 2 G ticks per query, with largest
+queries of 1.87 G and 1.82 G; before, they needed 3.24 G and 2.08 G. The facts
+are checked like any annotation (initiation and consecution), so a false one
+gives a counterexample or `InvariantFailed`, never a proof. No variant helped
+`__udivsi3`, `__divsi3` or the two single values; the extra cut turned the bad
+range's counterexample into an `InvariantFailed`, and was dropped.
 
 **A regression the benchmarks found.** On the frozen review commit `0c09e60`,
 the three mutant searches above were 2.8× to 24× slower than round 2's;
@@ -136,11 +151,11 @@ one width in scope.
 
 The default tick budget rose from 50 M to 200 M; discovery and inspection keep
 50 M. `inspect --real --symbol AgbMain --max-functions 1024 --format dossier`
-takes 8.98 s against round 2's 9.12 s. One record's sample query count differs
+takes 8.97 s against round 2's 9.12 s. One record's sample query count differs
 (11 against 13); every result field is the same.
 
 The whole-ROM index is byte-identical to round 2's (15,913 function records,
-1,896,593 bytes) in 63.6 s, against 61.5 s.
+1,896,593 bytes) in 59.8 s, against 61.5 s.
 
 ### `sat-smt` against Z3 and round 2
 
@@ -832,31 +847,33 @@ rather than widening `gba-image`'s dependencies.
 ## Verification on the final tree
 
 Every command ran once on the final tree after the last code change: `custom_ir`
-`46f8e6c9e6` with `sat_solver` `073eb0f1e8`. Settings: `CARGO_NET_OFFLINE=true`
+`baa32d2` with `sat_solver` `e93136e`. The release binaries are from `89f9116`;
+`baa32d2` changes one doc comment. Settings: `CARGO_NET_OFFLINE=true`
 where offline, the pinned Rust 1.100.0, Lean 4.35.0 (elan), Z3 4.15.3 and
 `POKEEMERALD_DIR=../Github/pokeemerald` for ROM runs. Wall times are one serial
-run each. The `z3` CLI on this host is the one shipped in the
+run each, including any build; every heavy run was capped by a systemd memory
+scope. The `z3` CLI on this host is the one shipped in the
 `z3-solver==4.15.3.0` wheel that `verify_rules.py` pins, put on `PATH` for the
 Z3 tests.
 
 | Check | Result | Time |
 |---|---|---:|
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | — |
-| `cargo test --locked --workspace` | 941 passed, 0 failed, 24 ignored | 64.0 s |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 26.8 s |
-| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 3.1 s |
-| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 438/438, `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 138.2 s |
-| `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.7 s |
-| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 3.1 s |
+| `cargo test --locked --workspace --no-fail-fast` | 988 passed, 0 failed, 24 ignored | 86.0 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 27.1 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 2.1 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 506/506 (68 with floating point), `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 136.1 s |
+| `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.6 s |
+| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 3.0 s |
 | `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.3 s |
-| `sat_solver`: `cargo fmt -p sat-smt --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; exit 0; 279 passed, 1 ignored | 18.2 s |
-| `sat_solver`: `cargo fmt --check` (whole workspace) | exit 1: one pre-existing diff in `sat-cdcl/tests/differential.rs`, from `de9c6df` (before this round); `sat-smt` is clean | — |
-| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3,000 random scripts agree with Z3 | 16.6 s |
-| `cargo build --locked --release -p ir-cli` | exit 0 | 22.9 s |
-| Release `custom-ir` smoke checks (below) | 31/31 expected exit codes | 0.4 s |
-| `rewrite_corpus` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 1.3 s |
-| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `d243300589`'s (with `sat_solver` `ba91b50090`); 61.5 s wall, 600,992 KiB peak RSS | 61.5 s |
-| `cargo metadata` | no crate depends on `emerald-save` | — |
+| `sat_solver`: `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; exit 0; 359 passed, 4 ignored | 27.0 s |
+| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 2 passed: 3,000 random `QF_AUFBV` scripts agree with Z3, and the scoped wide-arithmetic test | 875.1 s |
+| `sat_solver`: Z3 suites on the release build (round 3 section) | `QF_AUFBV` 3,000/3,000; wide arithmetic with scopes 10,679/12,000 agree, 122 `sat-smt` unknowns; `QF_FP` folded 2,651/2,651, random 2,994/3,000, 1,410/1,410 models accepted by Z3 | — |
+| `cargo build --locked --release -p ir-cli` | exit 0 | — |
+| Release `custom-ir` smoke checks (below) | 43/43 expected exit codes | 1.9 s |
+| `rewrite_corpus --elf $POKEEMERALD_DIR/pokeemerald.elf` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 2.4 s |
+| Full Emerald index, release `custom-ir` | 15,913 records, 1,896,593 bytes, byte-identical to `e8d49923ed`'s (with `sat_solver` `f68b158d9f`); 59.8 s wall, 601,676 KiB peak RSS | 59.8 s |
+| `cargo metadata` | no crate depends on `emerald-save` | 0.1 s |
 
 ### `custom-ir` smoke checks
 
@@ -901,6 +918,19 @@ $ custom-ir query emerald.index --failures             # exit 0
 Failed functions: 23 of 15913 in 4 reasons
 $ custom-ir inspect --real --symbol VBlankIntr --max-functions 1 --format brief --summary-only --slice-only   # exit 1
 custom-ir inspect: --slice-only requires --format brief and an explicit --slice
+
+$ custom-ir verify --demo __udivsi3 --inductive                 # exit 0
+PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view
+Certificate: inductive at cut points bb10 (131 obligation queries: 1 exhaustive evaluation of 528 inputs, 130 sat-smt UNSAT; termination proved)
+$ custom-ir verify --demo __divsi3 --inductive --entry-range r0=0:0xffff   # exit 0
+Certificate: inductive at cut points bb33 (164 obligation queries: 164 sat-smt UNSAT; termination proved)
+$ custom-ir verify --demo __modsi3 --inductive --mutant         # exit 1 (counterexample)
+$ custom-ir check --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --assert 'bb0:%3 s<= 376'   # exit 0
+assert bb0: %3 s<= 0x178: PROVED
+$ custom-ir check --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --assert 'bb0:%3 s< 0'      # exit 1
+assert bb0: %3 s< 0x0: COUNTEREXAMPLE %3 = 0x0; params [0x0]
+$ custom-ir check --real --symbol GetItemHoldEffect --inline-depth 1 --private-stack --reach bb1 --max-ticks 1   # exit 2
+reach bb1: UNKNOWN (tick limit)
 ```
 
 Exit codes are exactly as listed (the harness takes `custom-ir`'s own status in
@@ -922,18 +952,30 @@ pipelines). In an earlier round, the closed-pipe `--mutant` run exited 0 and
 
 - **Lossless is a replay contract** against a supplied host, not a hardware
   proof. The GBA lifter models the ARM7TDMI, not a cycle-accurate console.
-- **SMT and SAT equivalence** reject cyclic CFGs and floating point rather than
-  prove weakened substitutes; the fuzzer's SMT tier (`sat-smt` offline, Z3 deep)
-  covers acyclic cases, and calls only through translation validation. FP runs
-  are checked by `ir-eval` and Cranelift only. `sat-smt` handles bit-vectors up
-  to 65,535 bits (its domains and exhaustive evaluator up to 64), has no `QF_FP`,
-  and its UNSAT answers carry a DRAT proof only in `verify --proof-dir` mode.
+- **SMT and SAT equivalence.**
+  - The AIG SAT equivalence (`ir-sat::equiv`) and the exported SMT-LIB2
+    queries reject cyclic CFGs and floating point rather than prove weakened
+    substitutes.
+  - `spec::exact` proves a loop only when the contract annotates it (invariant,
+    measure, split); otherwise it unrolls to its budgets.
+  - `spec::exact`, `path` and RAM-TV lower floating point exactly through
+    `sat-smt`'s QF_FP, with the IR's flags, NaN policies and trap conditions.
+  - The fuzzer's SMT tier (`sat-smt` offline, Z3 deep) covers acyclic,
+    float-free cases, and calls only through translation validation. Its exact
+    SAT oracle includes floating point; Lean does not.
+  - `sat-smt` handles bit-vectors up to 65,535 bits (its domains and exhaustive
+    evaluator up to 64), and IEEE formats up to 30 exponent and 16,381
+    significand bits, without `fp.rem` or real conversions.
+  - Its UNSAT answers carry a DRAT proof only in `verify --proof-dir` mode.
+    There, an Ackermann pair search beyond its work allowance answers
+    inconclusive.
 - **`custom-ir check` and SAT samples are bounded projections** of acyclic
   slices from entry; a loop on the way gives unknown. Only immutable image bytes
   are modeled as memory, plus the proved private frame with `--private-stack`.
-  Calls, device accesses, floating point and values loaded from other memory make
-  the paths through them inexact, so witnesses never come from them and
-  reachability that needs them is unknown. `--inline-depth N` first replaces
+  Calls, device accesses and values loaded from other memory make the paths
+  through them inexact, so witnesses never come from them and reachability that
+  needs them is unknown. Floating-point operations are exact, and a path ends
+  where one traps. `--inline-depth N` first replaces
   direct calls to acyclic callees of at most 64 blocks by their bodies. Under
   `--private-stack`, every ordinary RAM access, used or not, narrows a path to
   where the access completes (aligned and not wrapping).
@@ -948,7 +990,8 @@ pipelines). In an earlier round, the closed-pipe `--mutant` run exited 0 and
     bytes, and the caller is assumed not to have published a frame address;
     nothing checks either.
   - **Rejected operations.** A computed target that may name a supplied body,
-    traps and floating point are rejected unless no input reaches them.
+    and traps (floating-point ones included), are rejected unless no input
+    reaches them. Floating-point operations themselves are exact.
   - **Private-frame contract.** It assumes an aligned entry SP of at most 64
     bits, at least the frame size above zero. It keeps out of the frame
     completed accesses whose address term does not mention the entry SP. After
