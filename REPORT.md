@@ -9,6 +9,229 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## SAT/SMT round 3 (from `e8d49923ed`)
+
+Five milestones on `sat-smt` and `ir-sat`:
+- **M1:** division facts before dividers, and lazy wide products.
+- **M2:** inductive loop verification.
+- **M3:** clearer `check` answers.
+- **M4:** QF_FP in `sat-smt`, and exact `Op::Fp` in `ir-sat`.
+- **M5:** a final cross-milestone review.
+
+Scoped `reviewer` subagents followed each milestone. The last pass found no
+blocking defect under the stop rule set for it; see the review section below.
+
+| Repository | Commits | Milestone |
+|---|---|---|
+| `sat_solver` | `bbc2389` `355f206` `b6664cf` `bff14ca` `5417aef` `fd95f50` | M1: division facts, lazy products, canonical products; `sat-cdcl` checks assumptions by propagation before root preprocessing; review fixes |
+| `custom_ir` | `123b3ab` `8b904b2` `d661924` | M2: `spec::exact` proves loops inductively from contract annotations; `verify --inductive`, `--entry-range` |
+| `sat_solver` | `ee20720` `76b10a6` `69e53e8` `bfce234` `5cdac3a` | M2 support: shared divider rows, the `\|x\|` pattern, definitions, bounded narrowing; review fixes |
+| `custom_ir` | `5895c01` `2ca88d6` `a1d87bc` `fff22bb` `054ce2c` `426d9ab` `e54dd23` | M3: named unknown reasons; signed and value-to-value `--assert`; table-cap attribution |
+| `sat_solver` | `c3ca377` `2f0f86a` `b2a01f5` `77de338` `7822ea5` `0a859ec` | M4: QF_FP (soft-float reference, special-value domain, circuits, SMT-LIB2); review fixes |
+| `custom_ir` | `d435f03` `103b2d3` `7c6116f` | M4: `Op::Fp` lowering with flags, policies and traps in `path`, `spec::exact` and RAM-TV; FP SMT oracle in `ir-fuzz` |
+| `custom_ir` | `8d34d8e` `c90e284` `dabcc28` `98deb8e` `6819a5d` `6a89bf8` `4c86169` `4a903e0` `21791b5` | M5 review fixes (FP completion guards and traps, witness input replies, trapping blocks in slices) |
+| `sat_solver` | `026409d` `3e8ee7e` `87af188` `0c4c3bd` `8b03ab2` `7f64b43` `4cf9269` `02bc15c` `1a5d839` `650b443` `18e9391` `f5f43af` `9a8907b` `cd6b964` `da56828` `5f84365` `91b4246` `cd7debc` `0c09e60` | M5 review fixes: bounded rewrites, shared memos, the certified Ackermann pair search and its meter |
+| `sat_solver` | `e93136e` | Found by the benchmarks: word subtraction back to round 2's encoding (below) |
+
+Offline gates at the end: `custom_ir` `cargo test --locked --workspace` 988
+passed, 24 ignored; `sat_solver` `cargo test --workspace` 359 passed, 4 ignored.
+
+**Interface changes.**
+- `sat_smt::Config`:
+  - `lazy_division_width` now defaults to 8 (it was 32);
+  - new `lazy_mul_width`, default 8.
+  - New counters `Stats::div_axiom_lemmas`, `mul_refinements` and `mul_congruence_lemmas`.
+- `sat_smt` floating point:
+  - `Sort::Fp(Format)` and `Sort::RoundingMode`;
+  - `Format::new` (fields private; `eb()`/`sb()` accessors; `MAX_SB = 16381`);
+  - `FpOp`, `RoundingMode`, `Rounded`, and the reference evaluator `fp::soft`.
+  - `sat-solver smt` reads `QF_FP`, `QF_BVFP`, `QF_ABVFP` and `QF_AUFBVFP`.
+- `ir_sat::spec`:
+  - `Contract::loops: Vec<LoopAnnotation { header, invariant: Predicate, variant: Option<Measure>, split: Option<Split> }>`, with `CutValue::{Entry, Register, Param, Memory, EntryMemory}` naming the state at a cut point.
+  - `Certificate::Inductive(InductiveProof { cuts, termination, queries })`.
+  - `Verdict::InvariantFailed` names one of the `Obligation`s: `Initiation`, `Consecution`, `Termination`, `Postcondition`, `Fault`, `SplitRange`, `UncutCycle`.
+  - CLI: `verify --demo NAME --inductive`, and `--entry-range rN=LO:HI`.
+- `ir_sat::path` / `check`:
+  - `Budget::{Blocks, Ops, Gates, TableBytes, Calls, Ticks, Refinements}`;
+  - `Unknown::{Budget, Unsupported, Imprecise, Incomplete}` inside `Verdict::Unknown` and `Answer::Unknown`;
+  - `Witness::values` and `Witness::inputs` (the input replies a witness needs);
+  - `Limits::default().max_ticks` raised from 50 M to 200 M.
+  - `check --assert` takes `s<`, `s<=`, `s>`, `s>=`, negative and wide literals, and a value on the right.
+- `Op::Fp` is exact in `path`, `spec::exact` and RAM-TV. A trap is an unsuccessful path, except in RAM-TV, which refuses a reachable trap. A block whose FP operation has a literal rounding mode of 4 or more always traps, so it never completes.
+
+### Emerald `verify`
+
+Release builds of the frozen commits, on the same machine, two processes at a
+time:
+- "Round 2" is `e8d49923ed` with `sat_solver` `f68b158d9f`;
+- "Round 3" is `21791b5` with `e93136e`.
+
+Each row is one run. "Big" means `--max-blocks 4096 --max-states 200000 --max-ticks 20000000000`.
+
+| `custom-ir verify --demo … --real` | Round 2 | Round 3 |
+|---|---|---|
+| `__udivsi3`, big | inconclusive (tick limit), 72.2 s | inconclusive (tick limit), 71.2 s |
+| `__divsi3`, big | inconclusive (tick limit), 75.9 s | inconclusive (tick limit), 78.5 s |
+| `__modsi3`, big | counterexample, 12.7 s | counterexample, 11.2 s |
+| `__udivsi3 --mutant` | counterexample, 3.6 s | **inconclusive (tick limit)**, 9.9 s; counterexample in 6.2 s with `--max-ticks 2000000000` |
+| `__divsi3` / `__modsi3 --mutant` | counterexamples, 2.2 / 3.9 s | counterexamples, 2.2 / 2.5 s |
+| `GetItemHoldEffect` (DRAT) | 0.30 s (0.40 s) | 0.26 s (0.32 s; `drat-trim`: VERIFIED) |
+| `CalculateChecksum`, whole 4096-byte buffer, big | proved, 30.0 s | proved, 18.7 s |
+| `CalculateChecksum --mutant`, big | counterexample, 1.8 s | counterexample, 1.2 s |
+
+The round 3 rows below use `--inductive`, which round 2 lacks. Each query is
+capped at `--max-ticks 4000000000`, and each certificate holds 326 obligation
+queries, all `sat-smt` UNSAT, with termination proved.
+
+| `custom-ir verify --demo … --real --inductive` | Round 3 |
+|---|---|
+| `__udivsi3` | **proved**, 27.9 s (cuts at the three loop heads) |
+| `__divsi3` | **proved**, 39.1 s |
+| `__modsi3 --entry-range r0=0:0x1fffffff` | **proved**, 35.9 s |
+| `__modsi3 --entry-range r0=0xe0000001:0xffffffff` | **proved**, 34.9 s |
+| `__modsi3 --entry-range r0=0x20000000:0x3fffffff` | counterexample, 35.9 s: r0 = 0x38000000, r1 = 1 returns 0x20000000 |
+| `__modsi3 --entry-range r0=0x20000000:0x20000000` and `r0=0xe0000000:0xe0000000` | inconclusive (tick limit on obligations from bb59), 15 s; also at 20 G ticks per query, 63 s |
+| the three helpers `--mutant` | counterexamples, < 0.1 s each |
+
+The loop invariants are the contract's annotations, stated per loop phase of
+the libgcc routines (`ir-cli/src/verify/demo/loops.rs`); only the ELF and ROM
+were read. Both counterexamples (the big `__modsi3` row finds r0 = 0x30000000,
+r1 = −1) are replayed concretely in `ir-eval`. Each is the defect round 2
+recorded for this image's `__modsi3`, which lacks later libgcc's
+early-termination test. The two single-value checks at the edges of the bad
+range stay open.
+
+**A regression the benchmarks found.** On the frozen review commit `0c09e60`,
+the three mutant searches above were 2.8× to 24× slower than round 2's;
+`__udivsi3 --mutant` went from a counterexample to the tick limit.
+
+Bisected with instrumented builds, the cause is not the division facts, lazy
+widths, divider rows or variable elimination. It is `ee20720`, which encoded
+every word subtraction on the comparator's borrow chain. The loop proofs
+needed that sharing only inside dividers. With round 2's `a + ~b + 1` restored
+(`e93136e`), conflicts fell for `__divsi3 --mutant` from 34,318 to 743, and
+for the big `__modsi3` from 532,579 to 101,205. Corpus, division and FP answers
+are unchanged, and the inductive proofs still hold.
+
+`__udivsi3 --mutant` still needs 1.12 G work ticks where round 2 needed
+0.51 G; the default limit is 1 G. Fixture mutants move in both directions
+under either encoding, so this is search variance, and no deterministic test
+pins it.
+
+### `custom-ir check`
+
+`--reach bb1 --inline-depth 1 --private-stack` on the real ROM, for
+`GetItemHoldEffect`, `GetItemHoldEffectParam`, `GetItemPrice`, `GetItemPocket`,
+`GetItemType` and `GetItemImportance`: every getter is reachable with the same
+witness (r0 = 0x81) as round 2, in 0.03 s each.
+
+Round 3 changes what `check` says when it cannot answer:
+- an unknown names its reason: a budget (`UNKNOWN (tick limit)`, and likewise
+  block, op, gate, table byte, call or refinement limit), unsupported semantics,
+  an imprecise path, or solver incompleteness;
+- bounds report `partial (call limit): bounds sound`.
+
+`--assert` compares signed values, wide or negative literals, and two values of
+one width in scope.
+
+The default tick budget rose from 50 M to 200 M; discovery and inspection keep
+50 M. `inspect --real --symbol AgbMain --max-functions 1024 --format dossier`
+takes 8.98 s against round 2's 9.12 s. One record's sample query count differs
+(11 against 13); every result field is the same.
+
+The whole-ROM index is byte-identical to round 2's (15,913 function records,
+1,896,593 bytes) in 63.6 s, against 61.5 s.
+
+### `sat-smt` against Z3 and round 2
+
+All three solvers gave identical answers on the 1,096-query corpus,
+regenerated at `e8d49923ed`. Times are sequential, best of three.
+
+| | Round 2 `sat-smt` | Round 3 `sat-smt` | Z3 4.15.3 |
+|---|---:|---:|---:|
+| Total | 2.34 s | 1.18 s | 11.02 s |
+| p50 / p99 / max | 1.0 / 16.1 / 138.7 ms | 0.9 / 2.9 / 24.7 ms | 8.9 / 27.0 / 42.8 ms |
+| Slower than Z3 | 14 queries (4 above 50 ms) | 1 (24.7 ms against 9.0 ms) | — |
+
+With 12 concurrent processes the totals are 2.74, 1.38 and 14.49 s.
+
+**Round 2's four 67–139 ms queries** take 1.5–2.8 ms now. Their assumptions are
+refuted by unit propagation before `sat-cdcl`'s one-time root preprocessing,
+where they used to spend 29–56 M ticks.
+
+**105 synthetic division and product identities,** 8 to 64 bits, 25 s timeout:
+
+| Solver | Solved | Time |
+|---|---|---|
+| Round 2 | 77 | 39.67 s on the 75 that all three solve |
+| Round 3 | all 105 | 0.09 s on those 75; slowest query 3.9 ms |
+| Z3 | 82 | 79.89 s on those 75 |
+
+**30 QF_FP properties** (`f32`/`f64` arithmetic, conversions, comparisons):
+- Round 3 and Z3 decide the same 27 with the same answers, in 7.7 s against 38.3 s.
+- Both time out on `add` commutativity at `f64` and on monotonicity of `add`.
+
+Setup and raw rows:
+[`sat_solver/docs/experiments/2026-12-05-sat-smt-round3.md`](../sat_solver/docs/experiments/2026-12-05-sat-smt-round3.md).
+
+### Review findings, SAT/SMT round 3
+
+Each scoped reviewer had its own worktree and a neutral brief, and reviewed
+statically. Every finding below has a regression test that fails on the commit
+before its fix, except where noted.
+
+| Area | Finding | Resolution |
+|---|---|---|
+| M1 division facts | A Euclidean fact could cost a round it could not change; facts queued earlier still charged; product congruence was duplicated; slicing a shared DAG was exponential | Facts are checked against the candidate (`candidate_value`) and charged only when queued in that round; `extract` is memoized |
+| M1 `sat-cdcl` probe | A limit reached inside the assumption probe, a root conflict it found, or a stop flag it observed was lost | The probe reports Refuted, Open or Stopped and polls limits; a root conflict marks UNSAT. A stop flag cleared between two polls has no single-thread repro |
+| M2 inductive | The base join dropped values; entry-cut initiation, registers between cuts, split width and entry-range widening were unsound or too weak; a huge split allocated; spec trap replay failed | Per-cut entry states, must-defined registers, exact split widths, a subset check for entry ranges, `SpecFailed` |
+| M2 solver support | Definitions resolved non-transitively, then quadratically; the one-bit rewrite recursed and repeated per path | Resolved after collection (acyclic, post-order); explicit stack and memo |
+| M3 `check` | Seven rounds: assertions validated before a vacuous proof; wide constants; table-cap attribution needing coverage per address and a split between capped and uncapped losses | `width_at_terminator` dominance scope; capped loads carry their mapped-address coverage; the `Independent` rule |
+| M4 QF_FP | `roundToIntegral` domain overflow in tiny formats; huge intermediate widths; public `Format` fields; `fp.*` names not reserved; `fp.neg(fp.neg x)` lost the canonical NaN; FP operands outside the slice | `MAX_SB = 16381`, private fields, reserved names, canonical NaNs; FP operands seed the path projection |
+| M5 `ir-sat` FP | Stack-dependent FP completion was witnessed; selected loads skipped RAM checks; witnesses lacked input replies; unread FP results were charged in full; guaranteed traps (literal rounding mode ≥ 4) still fed slices and budgets | FP completion guards; `Witness::inputs`; completion-only lowering; `Plan::completes` cuts trapping blocks from the plan and the slice view |
+| M5 `sat-smt` rewrites | Deep chains overflowed the stack (products, slices, `bv_eq` peeling, nested flattening, mask splitting, candidate values); shared conjunctions, recoveries and word programs were walked once per root | Shared descent bound (`REWRITE_DEPTH`), iterative loops, `FLATTEN_ARGS = 64`, visited sets and shared memos |
+| M5 certified Ackermann | Over eleven rounds, the pair search for eager congruence lemmas (DRAT mode only) met compact inputs costing quadratic time or memory: buckets, patterns, wildcard copies, a skewed position order, unmetered lemma construction | Pairs with distinct constants at some argument are skipped. The search is charged to a work allowance of `max(gate_limit, 2^24)` units; running out is `GateLimit`, never a proof. Lemmas compare arguments without rewriting |
+
+Rounds:
+- M1: 5 fix rounds.
+- M2: solver 5 rounds, inductive 3.
+- M3: 7 rounds (4, 3, 2, 2, 2, 1, 0 findings).
+- M4: 3 rounds (4a), 4 (4b) and 2 (4c).
+- M5 `check`: findings 5, 3, 2, 1, 2, 1, 1, 1, then nothing.
+- M5 inductive: 1, 1, then nothing.
+- M5 solver: 18 rounds. Two findings were pushed back (precision under a zero refinement budget, below) and one was dismissed with a measurement.
+
+The solver reviewer proposed replacing the certified pair search with a Beneš
+permutation network. It was declined: a congruence refutation would have to
+cover every switch setting, which risks DRAT proof size on ordinary checks.
+The meter closes the class instead. The final pass was judged against a fixed
+bar: soundness, metering of all superlinear work, and Unknown as the only
+failure. After it, the code was frozen.
+
+**Deviation from the brief (accepted).** M2 does not reject uncut cycles
+statically. The lifter's internal-return dispatch makes syntactic cycles in
+every helper that the contract makes infeasible. Each back edge that avoids
+every cut becomes an `Obligation::UncutCycle`, which must be UNSAT; a
+reachable one is `InvariantFailed(UncutCycle)` with a replayable step.
+
+Not achieved or deferred:
+- `__udivsi3 --mutant` needs a 2 G tick limit (above).
+- The `__modsi3` checks at exactly r0 = 0x20000000 and 0xe0000000 stay
+  inconclusive at 20 G ticks per query.
+- Exact `__udivsi3`/`__divsi3` without loop annotations still stop at the tick limit.
+- Lazy precision under `max_refinements = 0`: a lazy product's known-zero middle
+  bits, and a lazy divider's fresh bits, can make an answer Unknown that eager
+  encoding decides. The divider case matches round 2. With the default budget,
+  one refinement round resolves both.
+- Certified Ackermann: an input whose pair search exceeds the allowance answers
+  Unknown (`GateLimit`), where round 2 eventually answered after quadratic work.
+  Raising `gate_limit` raises the allowance. Compatible pairs within it still
+  get one lemma each, as in round 2. Normalizing a premise's conjunction adds
+  a logarithmic factor the meter does not count.
+- FP is excluded from the Lean and SMT-LIB2 export paths of `ir-fuzz`. Its FP
+  oracle is `sat-smt` against `ir-eval`.
+- Lazy congruence for FP operations was not done: FP circuits are eager.
+
 ## SAT/SMT round 2 (from `d243300589`)
 
 Four milestones on `sat-smt` and `ir-sat`. Wide division was the slow tail of

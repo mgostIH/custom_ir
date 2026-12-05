@@ -140,7 +140,9 @@ fn magnitudes(c: &mut Clauses, signed: bool) {
 /// `t = n >> (k + 1)`, `r0 = (t % d) << (k + 1) | (n mod 2^(k + 1))` and (division)
 /// `r2 = (t / d) << (k + 1)`. The signed helpers keep the sign source in `r12`
 /// (`__divsi3`) or the pushed dividend on the stack (`__modsi3`), and push one word per
-/// saved value.
+/// saved value. For `__modsi3`, phase 1's `k` is a multiple of 4, and afterwards `k`
+/// exceeds 28 only if the divisor before the last shift was below `n`: facts that rule
+/// out unreachable high-bit states and let its proof fit a smaller tick budget.
 pub(super) fn real_invariant(kind: Kind, phase: u8) -> String {
     let signed = !matches!(kind, Kind::UnsignedDiv);
     let mut c = Clauses::new(
@@ -166,6 +168,20 @@ pub(super) fn real_invariant(kind: Kind, phase: u8) -> String {
         c.line("sign", "bv32", "xor %e0, %e1");
         c.require("sign_kept", "eq %r12, %sign");
     }
+    if matches!(kind, Kind::SignedRem) {
+        // Phase 1 advances in fours, ending at k <= 28. Any larger alignment bit
+        // needed another phase-2 shift, whose old divisor was strictly below n.
+        // Phase 3 cannot obtain k > 28 by shifting an existing bit down.
+        if phase == 1 {
+            c.line("k_low", "bv32", "and %k, 3:bv32");
+            c.require("groups_of_four", "eq %k_low, 0:bv32");
+        } else {
+            c.line("k_small", "bv1", "ule %k, 28:bv32");
+            c.line("previous", "bv32", "lshr %r1, 1:bv32");
+            c.line("previous_smaller", "bv1", "ult %previous, %n");
+            c.require("alignment", "or %k_small, %previous_smaller");
+        }
+    }
     if phase < 3 {
         c.require("dividend", "eq %r0, %n");
         c.require("at_least", "ule %d, %n");
@@ -177,7 +193,9 @@ pub(super) fn real_invariant(kind: Kind, phase: u8) -> String {
     } else {
         c.line("k1", "bv32", "add %k, 1:bv32");
         c.line("t", "bv32", "lshr %n, %k1");
-        c.line("tq", "bv32", "udiv %t, %d");
+        if !matches!(kind, Kind::SignedRem) {
+            c.line("tq", "bv32", "udiv %t, %d");
+        }
         c.line("tr", "bv32", "urem %t, %d");
         c.line("unit", "bv32", "shl 1:bv32, %k1");
         c.line("mask", "bv32", "sub %unit, 1:bv32");
