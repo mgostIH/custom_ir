@@ -230,7 +230,7 @@ pub(crate) fn lower(t: &mut Terms, inst: FpInst, args: &[Term]) -> Result<FpLowe
             let power = |t: &mut Terms, k: u32, negative: bool| {
                 // 2^k is exact in either format for k < 128.
                 let field = u64::try_from(f.bias()).unwrap_or(0) + u64::from(k);
-                let bits = (u64::from(negative) << (f.width() - 1)) | field << (f.sb - 1);
+                let bits = (u64::from(negative) << (f.width() - 1)) | field << (f.sb() - 1);
                 let v = sat_smt::BvVal::from_u64(bits, f.width());
                 t.fp_const(f, &v)
             };
