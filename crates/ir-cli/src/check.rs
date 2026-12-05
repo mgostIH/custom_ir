@@ -22,7 +22,7 @@ use ir_core::{
 use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    check::{self, Cmp, Rhs, Scope, Verdict, Witness},
+    check::{self, BigInt, Cmp, Rhs, Scope, Verdict, Witness},
     path::Limits,
     resolve::PathSatResolver,
     symabs::{self, Status},
@@ -84,9 +84,9 @@ enum Query<'a> {
 }
 
 /// The right-hand side of an assertion as written.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Operand2<'a> {
-    Constant(i128),
+    Constant(BigInt),
     Value(&'a str),
 }
 
@@ -307,10 +307,10 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 }
                 let operands: Vec<Operand> = compared.iter().map(|&(id, _)| Operand::Value(id)).collect();
                 let name = &compared[0].1;
-                let (cmp, rhs, shown) = match *relation {
-                    Some((cmp, Operand2::Constant(c))) => (cmp, Rhs::Constant(c), format!("{name} {} {}", cmp.symbol(), literal(c))),
-                    Some((cmp, Operand2::Value(_))) => (cmp, Rhs::Value(&operands[1]), format!("{name} {} {}", cmp.symbol(), compared[1].1)),
-                    None => (Cmp::Ne, Rhs::Constant(0), format!("{name} != 0")),
+                let (cmp, rhs, shown) = match relation {
+                    Some((cmp, Operand2::Constant(c))) => (*cmp, Rhs::Constant(c.clone()), format!("{name} {} {}", cmp.symbol(), literal(c))),
+                    Some((cmp, Operand2::Value(_))) => (*cmp, Rhs::Value(&operands[1]), format!("{name} {} {}", cmp.symbol(), compared[1].1)),
+                    None => (Cmp::Ne, Rhs::constant(0), format!("{name} != 0")),
                 };
                 let (text, result) = match check::assert(&scope, at, &operands[0], cmp, rhs)? {
                     Verdict::Proved => ("PROVED".to_owned(), Outcome::Holds),
@@ -356,8 +356,8 @@ fn bounds(value: AbsVal) -> String {
 }
 
 /// An assertion constant as written back: negative in decimal, otherwise hexadecimal.
-fn literal(value: i128) -> String {
-    if value < 0 { value.to_string() } else { format!("{value:#x}") }
+fn literal(value: &BigInt) -> String {
+    if *value < BigInt::from(0u8) { value.to_string() } else { format!("{value:#x}") }
 }
 
 fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
@@ -498,14 +498,19 @@ fn value_end(text: &str) -> Option<usize> {
     (len > 0).then_some(1 + len)
 }
 
-/// A decimal or `0x` hexadecimal integer, optionally negative.
-fn integer(text: &str) -> Result<i128, String> {
-    let (negative, digits) = text.strip_prefix('-').map_or((false, text), |rest| (true, rest));
-    let (radix, digits) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).map_or((10, digits), |hex| (16, hex));
-    if digits.is_empty() || digits.starts_with(['+', '-']) {
-        return Err(format!("invalid assertion constant {text:?}"));
-    }
-    let magnitude = i128::from_str_radix(digits, radix).map_err(|error| format!("invalid assertion constant {text:?}: {error}"))?;
+/// A decimal or `0x` hexadecimal integer of any size, optionally signed.
+fn integer(text: &str) -> Result<BigInt, String> {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (radix, digits) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")).map_or((10, unsigned), |hex| (16, hex));
+    let magnitude = digits
+        .chars()
+        .all(|c| c.is_digit(radix))
+        .then(|| BigInt::parse_bytes(digits.as_bytes(), radix))
+        .flatten()
+        .ok_or_else(|| format!("invalid assertion constant {text:?}"))?;
     Ok(if negative { -magnitude } else { magnitude })
 }
 
@@ -533,39 +538,37 @@ mod tests {
 
     #[test]
     fn assertions_parse_operators_by_position_and_length() -> Result<(), String> {
-        use Operand2::{Constant, Value};
+        let c = |value: i128| Operand2::Constant(BigInt::from(value));
+        let wide = |text: &str| BigInt::parse_bytes(text.as_bytes(), 16).map(Operand2::Constant).ok_or("hex");
         for (text, value, cmp, rhs) in [
-            ("%3<=0x10", "%3", Cmp::Ule, Constant(16)),
-            ("%3 < 7", "%3", Cmp::Ult, Constant(7)),
-            ("%3>=1", "%3", Cmp::Uge, Constant(1)),
-            ("%3!=0", "%3", Cmp::Ne, Constant(0)),
-            ("%3 s<= -1", "%3", Cmp::Sle, Constant(-1)),
-            ("%3 s>-0x80", "%3", Cmp::Sgt, Constant(-128)),
-            ("%3 s< 0X7f", "%3", Cmp::Slt, Constant(127)),
-            ("%3 s>= -0x8000000000000000", "%3", Cmp::Sge, Constant(-(1 << 63))),
-            ("%3==-1", "%3", Cmp::Eq, Constant(-1)),
-            ("%3<-1", "%3", Cmp::Ult, Constant(-1)),
-            ("%3>=%4", "%3", Cmp::Uge, Value("%4")),
-            (" %a.b-c s< %d_e ", "%a.b-c", Cmp::Slt, Value("%d_e")),
+            ("%3<=0x10", "%3", Cmp::Ule, c(16)),
+            ("%3 < 7", "%3", Cmp::Ult, c(7)),
+            ("%3>=1", "%3", Cmp::Uge, c(1)),
+            ("%3!=0", "%3", Cmp::Ne, c(0)),
+            ("%3 >= +0", "%3", Cmp::Uge, c(0)),
+            ("%3 s<= -1", "%3", Cmp::Sle, c(-1)),
+            ("%3 s>-0x80", "%3", Cmp::Sgt, c(-128)),
+            ("%3 s< 0X7f", "%3", Cmp::Slt, c(127)),
+            ("%3 s>= -0x8000000000000000", "%3", Cmp::Sge, c(-(1 << 63))),
+            ("%3 <= 0xffffffffffffffffffffffffffffffff", "%3", Cmp::Ule, wide("ffffffffffffffffffffffffffffffff")?),
+            ("%3 s>= -0x100000000000000000000000000000000", "%3", Cmp::Sge, Operand2::Constant(-BigInt::from(1) << 128)),
+            ("%3==-1", "%3", Cmp::Eq, c(-1)),
+            ("%3<-1", "%3", Cmp::Ult, c(-1)),
+            ("%3>=%4", "%3", Cmp::Uge, Operand2::Value("%4")),
+            (" %a.b-c s< %d_e ", "%a.b-c", Cmp::Slt, Operand2::Value("%d_e")),
             // A name runs to the first character that cannot continue it.
-            ("%vs<0", "%vs", Cmp::Ult, Constant(0)),
-            ("%v s<0", "%v", Cmp::Slt, Constant(0)),
-            ("%v<=s1", "%v", Cmp::Ule, Constant(0)),
+            ("%vs<0", "%vs", Cmp::Ult, c(0)),
+            ("%v s<0", "%v", Cmp::Slt, c(0)),
         ] {
-            let parsed = assertion("bb2", text);
-            if text == "%v<=s1" {
-                assert!(parsed.is_err(), "{text}");
-                continue;
-            }
-            let Query::Assert("bb2", got_value, Some(got)) = parsed? else {
+            let Query::Assert("bb2", got_value, Some(got)) = assertion("bb2", text)? else {
                 return Err(format!("{text}: not an assertion at bb2"));
             };
             assert_eq!((got_value, got), (value, (cmp, rhs)), "{text}");
         }
         assert!(matches!(assertion("bb0", "%4")?, Query::Assert(_, "%4", None)));
         assert!(matches!(assertion("bb0", " %low ")?, Query::Assert(_, "%low", None)));
-        for bad in ["%4 <", "% < 1", "%4 = 1", "%4 <> 1", "%4 < --1", "%4 < -", "%4 < 0x", "%4 < 1 2", "%4 < %",
-            "%4 < %5 + 1", "%4 < 0x1ffffffffffffffffffffffffffffffff", "4 < 1", "%4 s 1", "%4 =< 1"]
+        for bad in ["%4 <", "% < 1", "%4 = 1", "%4 <> 1", "%4 < --1", "%4 < -", "%4 < +-1", "%4 < 0x", "%4 < 0x+1", "%4 < 1 2",
+            "%4 < 1_0", "%4 < %", "%4 < %5 + 1", "4 < 1", "%4 s 1", "%4 =< 1", "%v<=s1"]
         {
             assert!(assertion("bb0", bad).is_err(), "{bad}");
         }

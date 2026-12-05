@@ -71,6 +71,9 @@ pub(crate) struct Projection {
     pub imprecise: Expr,
     /// Entry values of the registers the slice reads, in register order.
     pub entry: Vec<(RegId, Expr)>,
+    /// Some ROM-table read stayed unmodeled (part of `imprecise`) only because its table
+    /// needed more bytes than `max_table_cells`.
+    pub capped: bool,
 }
 
 /// A resource cap of a projection ([`Limits`]) or of the queries made against it.
@@ -853,7 +856,8 @@ impl Encoder<'_, '_> {
         let imprecise = self.s.and2(guard, self.lost);
         self.check()?;
         let exact = is_false(&self.s, imprecise);
-        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, entry: self.entry })
+        let capped = self.memory.capped();
+        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, entry: self.entry, capped })
     }
 }
 

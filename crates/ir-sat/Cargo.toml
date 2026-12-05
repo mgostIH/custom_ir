@@ -10,6 +10,7 @@ ir-core = { path = "../ir-core" }
 ir-cranelift = { path = "../ir-cranelift" }
 ir-eval = { path = "../ir-eval" }
 ir-passes = { path = "../ir-passes" }
+num-bigint = "0.4"
 sat-cdcl = { path = "../../../sat_solver/crates/sat-cdcl" }
 sat-types = { path = "../../../sat_solver/crates/sat-types" }
 sat-smt = { path = "../../../sat_solver/crates/sat-smt" }

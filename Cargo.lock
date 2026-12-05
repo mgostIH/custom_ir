@@ -1145,6 +1145,7 @@ dependencies = [
  "ir-cranelift",
  "ir-eval",
  "ir-passes",
+ "num-bigint",
  "sat-cdcl",
  "sat-smt",
  "sat-types",

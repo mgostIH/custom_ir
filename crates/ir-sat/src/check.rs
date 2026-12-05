@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 
 use ir_analysis::{frame::Frame, value::ValueAnalysis};
-use ir_core::ast::{BlockId, Bits, Function, Operand, RegId};
+use ir_core::ast::{BlockId, Bits, Function, Operand, RegId, Width};
 use ir_passes::ReadOnlyImage;
+pub use num_bigint::BigInt;
 use sat_smt::{Model, Term};
 
 pub use crate::path::{Budget, Unknown};
@@ -48,18 +49,17 @@ impl Cmp {
         }
     }
 
-    /// The integers a constant compared at `width` bits may be: `0..2^width` for an
-    /// unsigned comparison, `-2^(width-1)..2^(width-1)` for a signed one, and their
-    /// union for equality (a negative constant is its two's complement). Bounds an
-    /// `i128` cannot hold are clamped to it.
-    fn constants(self, width: u16) -> (i128, i128) {
-        let width = u32::from(width);
-        let unsigned = if width >= 127 { i128::MAX } else { (1 << width) - 1 };
-        let (lo, hi) = if width >= 128 { (i128::MIN, i128::MAX) } else { (-(1 << (width - 1)), (1 << (width - 1)) - 1) };
+    /// The least and greatest integer a constant compared at `width` bits may be:
+    /// `0..2^width` for an unsigned comparison, `-2^(width-1)..2^(width-1)` for a signed
+    /// one, and their union for equality (a negative constant is its two's complement).
+    fn constants(self, width: u16) -> (BigInt, BigInt) {
+        let one = BigInt::from(1u8);
+        let unsigned = (&one << width) - &one;
+        let half = &one << (width - 1);
         match self {
-            Self::Ult | Self::Ule | Self::Ugt | Self::Uge => (0, unsigned),
-            Self::Slt | Self::Sle | Self::Sgt | Self::Sge => (lo, hi),
-            Self::Eq | Self::Ne => (lo, unsigned),
+            Self::Ult | Self::Ule | Self::Ugt | Self::Uge => (BigInt::from(0u8), unsigned),
+            Self::Slt | Self::Sle | Self::Sgt | Self::Sge => (-&half, half - one),
+            Self::Eq | Self::Ne => (-half, unsigned),
         }
     }
 
@@ -84,12 +84,18 @@ impl Cmp {
 }
 
 /// The right-hand side of an assertion.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rhs<'a> {
     /// An integer, which must be a value of the comparison at the operand's width.
-    Constant(i128),
+    Constant(BigInt),
     /// Another value in scope at the block's terminator, of the operand's width.
     Value(&'a Operand),
+}
+
+impl Rhs<'_> {
+    pub fn constant(value: impl Into<BigInt>) -> Self {
+        Self::Constant(value.into())
+    }
 }
 
 /// Concrete entry values of a witness execution prefix.
@@ -136,36 +142,47 @@ pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
 }
 
 /// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
-/// reaching it. `Witnessed` is a counterexample with both compared values.
+/// reaching it. `Witnessed` is a counterexample with both compared values. The
+/// comparison is checked against the declared widths even where `at` is unreachable.
 pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, rhs: Rhs<'_>) -> Result<Verdict, String> {
-    if scope.function.blocks.get(at.0 as usize).is_none() {
+    let f = scope.function;
+    if f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
-    let width = scope.facts.operand(at, operand).map(|v| v.width().bits());
+    let width = declared_width(f, operand).ok_or("asserted operand is not a value of the function")?;
+    match &rhs {
+        Rhs::Constant(value) => {
+            let (lo, hi) = cmp.constants(width.bits());
+            if *value < lo || *value > hi {
+                return Err(format!("constant {value} does not fit the {}-bit operand of {}: {lo}..={hi}", width.bits(), cmp.symbol()));
+            }
+        }
+        Rhs::Value(other) => {
+            let other_width = declared_width(f, other).ok_or("compared value is not a value of the function")?;
+            if other_width != width {
+                return Err(format!("compared values have different widths: {} and {} bits", width.bits(), other_width.bits()));
+            }
+        }
+    }
     if !scope.facts.reachable(at) {
         return Ok(Verdict::Proved);
     }
-    let width = width.ok_or("asserted operand is out of scope")?;
-    let params: Vec<Operand> = scope.function.params.iter().map(|p| Operand::Value(p.id)).collect();
+    if scope.facts.operand(at, operand).is_none() {
+        return Err("asserted operand is out of scope".into());
+    }
+    let params: Vec<Operand> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
     let mut outputs: Vec<&Operand> = params.iter().collect();
     outputs.push(operand);
     match rhs {
-        Rhs::Constant(value) => {
-            let (lo, hi) = cmp.constants(width);
-            if !(lo..=hi).contains(&value) {
-                return Err(format!("constant {value} does not fit the {width}-bit operand of {}: {lo}..={hi}", cmp.symbol()));
-            }
-            search(scope, at, &outputs, 1, |q, words| {
-                let t = q.terms();
-                let c = constant(t, value, u32::from(width));
-                let holds = cmp.holds(t, words[0], c);
-                Some(t.not(holds))
-            })
-        }
+        Rhs::Constant(value) => search(scope, at, &outputs, 1, |q, words| {
+            let t = q.terms();
+            let c = constant(t, &value, width);
+            let holds = cmp.holds(t, words[0], c);
+            Some(t.not(holds))
+        }),
         Rhs::Value(other) => {
-            let other_width = scope.facts.operand(at, other).ok_or("compared value is out of scope")?.width().bits();
-            if other_width != width {
-                return Err(format!("compared values have different widths: {width} and {other_width} bits"));
+            if scope.facts.operand(at, other).is_none() {
+                return Err("compared value is out of scope".into());
             }
             outputs.push(other);
             search(scope, at, &outputs, 2, |q, words| {
@@ -177,16 +194,25 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
     }
 }
 
-/// `value` as a `width`-bit two's-complement word.
-fn constant(t: &mut sat_smt::Terms, value: i128, width: u32) -> Term {
-    let narrow = width.min(128);
-    let bits = value as u128 & u128::MAX >> (128 - narrow);
-    let word = t.bv(sat_smt::BvVal::from_u128(bits, narrow));
-    match width - narrow {
-        0 => word,
-        extra if value < 0 => t.sext(word, extra),
-        extra => t.zext(word, extra),
+/// The width `operand` has wherever the function defines it.
+fn declared_width(f: &Function, operand: &Operand) -> Option<Width> {
+    match operand {
+        Operand::Imm(bits) => Some(bits.width()),
+        Operand::Value(id) => f
+            .params
+            .iter()
+            .chain(f.blocks.iter().flat_map(|b| b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))))
+            .find(|binding| binding.id == *id)
+            .map(|binding| binding.width),
     }
+}
+
+/// `value` as a `width`-bit two's-complement word.
+fn constant(t: &mut sat_smt::Terms, value: &BigInt, width: Width) -> Term {
+    let modulus = BigInt::from(1u8) << width.bits();
+    let bits = ((value % &modulus) + &modulus) % &modulus;
+    let bits = bits.to_biguint().expect("a residue modulo 2^width is non-negative");
+    t.bv(crate::word::bv_of(&Bits::from_biguint(width, bits)))
 }
 
 /// Searches for an execution reaching `at` that satisfies `bad` (applied to the last
@@ -204,7 +230,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, entry } = *projection;
+    let Projection { solver, guard, outputs: words, exact, imprecise, entry, capped } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
@@ -230,6 +256,8 @@ fn search(
     // Every remaining model uses an unmodeled operation, address or byte.
     Ok(match q.solve(&goal)? {
         Answer::Unsat => Verdict::Proved,
+        // A larger table budget may model the reads that make the path imprecise.
+        Answer::Sat(_) if capped => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),
         Answer::Sat(_) => Verdict::Unknown(Unknown::Imprecise),
         Answer::Unknown(why) => Verdict::Unknown(why),
     })

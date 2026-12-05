@@ -58,6 +58,8 @@ pub(super) struct Memory<'a, 'i> {
     table_bytes: usize,
     table_bytes_left: usize,
     exhausted: Option<Budget>,
+    /// A ROM-table read needed more immutable bytes than a single load may expose.
+    capped: bool,
 }
 
 impl<'a, 'i> Memory<'a, 'i> {
@@ -74,12 +76,19 @@ impl<'a, 'i> Memory<'a, 'i> {
             Some(Err(IndexError::Limit)) => (None, HashMap::new(), Some(Budget::Ops)),
             Some(Err(IndexError::Invalid)) | None => (None, HashMap::new(), None),
         };
-        Self { readonly, frame, sites, table_bytes: limits.max_table_cells, table_bytes_left: limits.max_table_cells, exhausted }
+        let table_bytes = limits.max_table_cells;
+        Self { readonly, frame, sites, table_bytes, table_bytes_left: table_bytes, exhausted, capped: false }
     }
 
     /// The budget a frame index or a ROM table ran out of, if any.
     pub(super) fn exhausted(&self) -> Option<Budget> {
         self.exhausted
+    }
+
+    /// Whether a load stayed unmodeled because its table needed more bytes than
+    /// `max_table_cells` (an imprecision a larger budget may remove).
+    pub(super) fn capped(&self) -> bool {
+        self.capped
     }
 
     /// Entry-SP displacement for an instruction accessing a tracked private cell.
@@ -214,6 +223,7 @@ impl<'a, 'i> Memory<'a, 'i> {
             let len = usize::try_from(to - from + 1).ok()?;
             needed = needed.checked_add(len)?;
             if needed > self.table_bytes {
+                self.capped = true;
                 return None;
             }
             slices.push((base, bytes, from, len));
@@ -518,6 +528,7 @@ mod tests {
         let mut small = Memory::new(&image, None, Limits { max_table_cells: 31, ..Limits::default() });
         assert!(small.load(&mut s, &State::default(), READ, wide, addr, None).is_none());
         assert!(small.exhausted().is_none(), "too wide to be a table, not a budget cut");
+        assert!(small.capped() && !memory.capped(), "but unmodeled for the table byte budget");
         Ok(())
     }
 
