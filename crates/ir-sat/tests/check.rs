@@ -750,3 +750,42 @@ fn faulting_loads_cost_no_table_bytes() -> Result<(), String> {
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
 }
+
+/// A load that cannot complete under the RAM contract allocates no result word.
+#[test]
+fn faulting_loads_allocate_no_result() -> Result<(), String> {
+    let f = parse(&format!("fn @f() -> () {{
+      entry:
+        %x: bv64 = read_mem[bv64, le, align=8] 1:bv32
+        %c: bv1, %fl: bv5 = feq[f64, {TRAP_SUBNORMAL}] %x, %x, 0:bv3
+        ret
+    }}"))?;
+    let facts = analyze(&f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
+    let limits = Limits { max_ops: 1, max_gates: 8, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), limits };
+    assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
+    Ok(())
+}
+
+/// A literal rounding mode above 3 traps before any operand is read: the operands are
+/// not needed, and nothing after the operation is reachable.
+#[test]
+fn literal_trapping_rounding_modes_need_no_operands() -> Result<(), String> {
+    let f = parse(&format!("fn @f() -> () {{
+      entry:
+        %a: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %b: bv32 = read_mem[bv32, le, align=4] 0x1004:bv32
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] %a, %b, 4:bv3
+        ret
+    }}"))?;
+    let facts = analyze(&f)?;
+    let bytes = [7u8; 8];
+    let ranges = [(0x1000u64, &bytes[..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let limits = Limits { max_table_cells: 4, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
+    Ok(())
+}
