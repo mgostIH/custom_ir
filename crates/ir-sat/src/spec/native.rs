@@ -84,7 +84,7 @@ pub(super) fn step(
             }
         }
     }
-    match end.ok_or("interpreter block budget exhausted")? {
+    match end.ok_or(OUT_OF_FUEL)? {
         Err(StepEnd::Cut { block: cut, .. }) => {
             let params = binary.blocks[cut].params.iter()
                 .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
@@ -102,13 +102,23 @@ pub(super) fn step(
 }
 
 /// The spec's observations on the entry `case`, in the IR interpreter.
-pub(super) fn spec_observations(spec: &Function, c: &Contract, case: &Case, block_budget: u64) -> Result<Observations, String> {
+/// The spec's observations on `case`; `None` when it runs out of `block_budget` (not a
+/// failure of the spec), an error when its run fails.
+pub(super) fn spec_observations(spec: &Function, c: &Contract, case: &Case, block_budget: u64) -> Result<Option<Observations>, String> {
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
     let mut state = State::new(c);
     let mut expected = empty_observations(c);
-    state.run(case, Side::Spec, 0, &mut expected, |args, host| interpret(&spec, args, host, block_budget))
-        .map_err(|error| format!("spec replay: {error}"))?;
-    Ok(expected)
+    let mut out_of_fuel = false;
+    let run = state.run(case, Side::Spec, 0, &mut expected, |args, host| {
+        let exit = interpret(&spec, args, host, block_budget)?;
+        out_of_fuel = exit.is_none();
+        exit.ok_or_else(|| OUT_OF_FUEL.into())
+    });
+    match run {
+        Ok(()) => Ok(Some(expected)),
+        Err(_) if out_of_fuel => Ok(None),
+        Err(error) => Err(format!("spec replay: {error}")),
+    }
 }
 
 /// Fills the outputs and preserved registers of `out` (its stores are the caller's)
@@ -244,12 +254,12 @@ pub fn replay(
     let mut expected = empty_observations(c);
     state
         .run(case, Side::Binary, 0, &mut actual, |args, host| {
-            interpret(&binary, args, host, block_budget)
+            interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
         })
         .map_err(|error| format!("binary replay: {error}"))?;
     state
         .run(case, Side::Spec, 0, &mut expected, |args, host| {
-            interpret(&spec, args, host, block_budget)
+            interpret(&spec, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
         })
         .map_err(|error| format!("spec replay: {error}"))?;
     Ok((actual, expected))
@@ -270,18 +280,21 @@ fn run_native(
     }
 }
 
+const OUT_OF_FUEL: &str = "interpreter block budget exhausted";
+
+/// The exit of a run, or `None` if it executes `block_budget` blocks without exiting.
 fn interpret(
     program: &Executable<'_>,
     args: &[Bits],
     host: &mut Host<'_>,
     block_budget: u64,
-) -> Result<Exit, String> {
+) -> Result<Option<Exit>, String> {
     let mut machine = program.start(args)?;
     for _ in 0..block_budget {
         loop {
             let terminator = matches!(machine.site(), Some(Site::Term(_)));
             if let Step::Exit(exit) = machine.step(host)? {
-                return Ok(exit);
+                return Ok(Some(exit));
             }
             // Every executed terminator starts a new block, including self-loops.
             if terminator {
@@ -289,7 +302,7 @@ fn interpret(
             }
         }
     }
-    Err("interpreter block budget exhausted".into())
+    Ok(None)
 }
 
 /// Number of fast memory windows to enable. The fast-path guard checks bounds,

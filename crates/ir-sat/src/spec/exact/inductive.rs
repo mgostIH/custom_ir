@@ -433,8 +433,11 @@ impl Prover<'_> {
     fn fresh(&mut self, header: usize, base: &State) -> Result<State, String> {
         let binary = self.binary;
         let s = &mut self.engine.s;
+        // Defined on every path into the block, or on every entry arrival at the cut
+        // points it is reachable from (each path to it passes one; nothing undefines).
+        let defined: BTreeSet<RegId> = self.plan.defined[header].iter().chain(base.registers.keys()).copied().collect();
         let mut registers = Registers::new();
-        for &reg in &self.plan.defined[header] {
+        for reg in defined {
             let value = if self.plan.registers_after_cuts.contains(&reg) {
                 s.declare_bv(&format!("cut{header}_r{}", reg.0), u32::from(self.plan.widths[&reg].bits()))
             } else {
@@ -711,7 +714,10 @@ impl Prover<'_> {
                 Err(error) => StepReplay::Failed(error),
                 Ok(StepEnd::Uncut { from, to }) => StepReplay::UncutCycle { from, to },
                 Ok(StepEnd::Exit(binary)) => match spec_observations(self.spec_function, contract, &inputs, budget) {
-                    Ok(spec) => StepReplay::Exited { binary, spec },
+                    Ok(Some(spec)) => StepReplay::Exited { binary, spec },
+                    Ok(None) => {
+                        return Err("inductive verification incomplete: the spec's replay of a witness ran out of blocks".into());
+                    }
                     Err(error) => StepReplay::SpecFailed { binary, error },
                 },
                 Ok(StepEnd::Cut { block, params, state }) => {

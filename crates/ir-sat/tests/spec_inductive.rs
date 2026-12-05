@@ -386,3 +386,42 @@ fn a_faulting_spec_fails_the_postcondition_with_its_replay() -> Result<(), Strin
     assert!(matches!(&witness.replay, StepReplay::SpecFailed { .. }), "{witness:?}");
     Ok(())
 }
+
+/// Review regression: a register written on every feasible entry path (the other arm is
+/// dead) but not on every syntactic one was dropped from the cut point's state.
+#[test]
+fn registers_defined_on_every_entry_arrival_stay_defined() -> Result<(), String> {
+    let binary = parse(
+        "fn @g() -> bv8 {
+          entry:
+            br_if 1:bv1, write, skip
+          write:
+            write_reg[7, bv8] 7:bv8
+            jump cut
+          skip:
+            jump cut
+          cut:
+            %v: bv8 = read_reg[7, bv8]
+            ret %v
+        }",
+    )?;
+    let spec = parse("fn @seven() -> bv8 { entry: ret 7:bv8 }")?;
+    let contract = register_contract(&[], &[(3, TRUE, Vec::new(), None)])?;
+    let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
+    assert!(matches!(verdict, Verdict::ProvedPartial { .. }), "{verdict:?}");
+    Ok(())
+}
+
+/// Review regression: a spec replay that ran out of blocks was taken for a spec fault
+/// (a postcondition failure) instead of leaving the check inconclusive.
+#[test]
+fn a_spec_replay_out_of_blocks_is_inconclusive() -> Result<(), String> {
+    let binary = parse("fn @g() -> bv8 { entry:\n jump cut\n cut:\n ret 0:bv8 }")?;
+    let spec = parse("fn @s() -> bv8 { entry:\n jump a\n a:\n jump b\n b:\n ret 0:bv8 }")?;
+    let contract = register_contract(&[], &[(1, TRUE, Vec::new(), None)])?;
+    let result = exact(&binary, &spec, &contract, ExactLimits { max_blocks: 2, ..ExactLimits::default() });
+    assert!(!matches!(result, Ok(Verdict::InvariantFailed(_))), "{result:?}");
+    let proved = exact(&binary, &spec, &contract, ExactLimits { max_blocks: 3, ..ExactLimits::default() })?;
+    assert!(matches!(proved, Verdict::ProvedPartial { .. }), "{proved:?}");
+    Ok(())
+}
