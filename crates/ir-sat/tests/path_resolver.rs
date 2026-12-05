@@ -196,5 +196,17 @@ fn tables_over_the_byte_budget_exhaust_it_instead_of_being_unsupported() -> Resu
         let resolver = PathSatResolver::new(Limits { max_table_cells: cells, ..Limits::default() });
         assert_eq!(resolver.resolve_with_status(request(&f, 0, &table, 2)?)?, status, "{cells} table bytes");
     }
+    // The second address is mapped by no range: unknown whatever the budget.
+    let partly = parse(
+        "fn @jump(%pick: bv1) -> () { entry:
+            %addr: bv32 = select %pick, 4100:bv32, 4096:bv32
+            %target: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %target
+        }",
+    )?;
+    for cells in [3, 4] {
+        let resolver = PathSatResolver::new(Limits { max_table_cells: cells, ..Limits::default() });
+        assert_eq!(resolver.resolve_with_status(request(&partly, 0, &table, 2)?)?, Resolution::Unsupported, "{cells} table bytes");
+    }
     Ok(())
 }

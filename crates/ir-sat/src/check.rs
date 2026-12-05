@@ -254,6 +254,9 @@ fn search(
     }
     // A model whose only unmodeled reads are tables over the byte budget: a larger budget
     // may model them.
+    if q.terms().bool_value(uncapped) == Some(false) {
+        return Ok(Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
+    }
     goal.push(q.terms().not(uncapped));
     Ok(match q.solve(&goal)? {
         Answer::Sat(_) => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),

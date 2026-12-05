@@ -222,11 +222,17 @@ impl<'a, 'i> Memory<'a, 'i> {
             let (from, to) = (base.max(lo), end.min(last));
             let len = usize::try_from(to - from + 1).ok()?;
             needed = needed.checked_add(len)?;
-            if needed > self.table_bytes {
-                self.capped += 1;
-                return None;
+            if needed <= self.table_bytes {
+                slices.push((base, bytes, from, len));
             }
-            slices.push((base, bytes, from, len));
+        }
+        if needed > self.table_bytes {
+            // Only the budget keeps a read of a fully mapped span unmodeled; addresses
+            // outside every (disjoint) range stay unknown whatever the budget.
+            if needed as u64 == last - lo + 1 {
+                self.capped += 1;
+            }
+            return None;
         }
         let Some(left) = self.table_bytes_left.checked_sub(needed) else {
             self.exhausted = Some(Budget::TableBytes);

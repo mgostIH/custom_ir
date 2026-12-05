@@ -417,8 +417,9 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
         ret %w
     }")?;
     let load_facts = analyze(&load)?;
+    // Two calls suffice to see that only the table budget stands in the way.
     for (cells, expected) in [(3, Verdict::Unknown(Unknown::Budget(Budget::TableBytes))), (4, Verdict::Proved)] {
-        let limits = Limits { max_table_cells: cells, ..Limits::default() };
+        let limits = Limits { max_table_cells: cells, max_calls: 2, ..Limits::default() };
         let scope = Scope { function: &load, facts: &load_facts, readonly: &rom, frame: None, limits };
         assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(1))?, expected, "{cells} table bytes");
     }

@@ -101,6 +101,9 @@ impl<'abi> PathSatResolver<'abi> {
             match queries.solve(&[imprecise])? {
                 Answer::Sat(_) if uncapped == imprecise => return Ok(Resolution::Unsupported),
                 // Holes only from tables over the byte budget: a larger budget may model them.
+                Answer::Sat(_) if queries.terms().bool_value(uncapped) == Some(false) => {
+                    return Ok(Resolution::BudgetExhausted);
+                }
                 Answer::Sat(_) => {
                     return Ok(match queries.solve(&[uncapped])? {
                         Answer::Sat(_) => Resolution::Unsupported,
