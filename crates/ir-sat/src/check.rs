@@ -220,7 +220,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, uncapped, entry } = *projection;
+    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
@@ -244,23 +244,42 @@ fn search(
         Answer::Unsat => {}
     }
     // Every remaining model uses an unmodeled operation, address or byte.
-    match q.solve(&goal)? {
+    let model = match q.solve(&goal)? {
         Answer::Unsat => return Ok(Verdict::Proved),
-        Answer::Sat(_) => {}
+        Answer::Sat(model) => model,
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
+    };
+    Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped)? {
+        Imprecision::Independent => Unknown::Imprecise,
+        Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
+        Imprecision::Unknown(why) => why,
+    }))
+}
+
+/// Why the imprecise part satisfies `goal` (`model` satisfies it there).
+pub(crate) enum Imprecision {
+    /// Some such model leaves something unmodeled without any table read over the byte
+    /// budget: a larger budget cannot remove it.
+    Independent,
+    /// Every such model reads a table over the byte budget: a larger budget may decide.
+    Capped,
+    Unknown(Unknown),
+}
+
+pub(crate) fn imprecision(q: &mut Queries, model: &Model, goal: &[Term], capped: Term, uncapped: Term) -> Result<Imprecision, String> {
+    let (no_cap, no_other) = (q.terms().bool_value(capped) == Some(false), q.terms().bool_value(uncapped) == Some(false));
+    if no_cap || (q.holds(model, uncapped) && !q.holds(model, capped)) {
+        return Ok(Imprecision::Independent);
     }
-    if uncapped == imprecise {
-        return Ok(Verdict::Unknown(Unknown::Imprecise));
+    if no_other {
+        return Ok(Imprecision::Capped);
     }
-    // When every remaining model leaves only tables over the byte budget unmodeled, a
-    // larger budget may decide the query; a model with another loss stays imprecise.
-    if q.terms().bool_value(uncapped) == Some(false) {
-        return Ok(Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
-    }
-    goal.push(uncapped);
-    Ok(match q.solve(&goal)? {
-        Answer::Sat(_) => Verdict::Unknown(Unknown::Imprecise),
-        Answer::Unsat => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),
-        Answer::Unknown(why) => Verdict::Unknown(why),
+    let mut independent = goal.to_vec();
+    independent.push(uncapped);
+    independent.push(q.terms().not(capped));
+    Ok(match q.solve(&independent)? {
+        Answer::Sat(_) => Imprecision::Independent,
+        Answer::Unsat => Imprecision::Capped,
+        Answer::Unknown(why) => Imprecision::Unknown(why),
     })
 }

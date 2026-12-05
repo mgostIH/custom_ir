@@ -8,6 +8,7 @@ use ir_analysis::{
 use ir_core::{ast::ContextId, provenance::Address};
 use ir_passes::ReadOnlyImage;
 
+use crate::check::{Imprecision, imprecision};
 use crate::path::{
     self, Encode, Limits, Projection,
     query::{Answer, Queries},
@@ -73,7 +74,7 @@ impl<'abi> PathSatResolver<'abi> {
             .as_ref()
             .map(|abi| frame::recover(request.function, abi))
             .transpose()?;
-        let Projection { solver, guard, outputs, exact, imprecise, uncapped, .. } = match path::encode(
+        let Projection { solver, guard, outputs, exact, imprecise, capped, uncapped, .. } = match path::encode(
             request.function,
             &facts,
             request.block,
@@ -99,15 +100,12 @@ impl<'abi> PathSatResolver<'abi> {
             // A hole outside every represented path does not compromise exactness.
             // Charge proving that to the same budget as target enumeration.
             match queries.solve(&[imprecise])? {
-                Answer::Sat(_) if uncapped == imprecise => return Ok(Resolution::Unsupported),
-                // Holes only from tables over the byte budget: a larger budget may model them.
-                Answer::Sat(_) if queries.terms().bool_value(uncapped) == Some(false) => {
-                    return Ok(Resolution::BudgetExhausted);
-                }
-                Answer::Sat(_) => {
-                    return Ok(match queries.solve(&[uncapped])? {
-                        Answer::Sat(_) => Resolution::Unsupported,
-                        Answer::Unsat | Answer::Unknown(_) => Resolution::BudgetExhausted,
+                // Holes that every model reaches through tables over the byte budget: a
+                // larger budget may model them.
+                Answer::Sat(model) => {
+                    return Ok(match imprecision(&mut queries, &model, &[imprecise], capped, uncapped)? {
+                        Imprecision::Independent => Resolution::Unsupported,
+                        Imprecision::Capped | Imprecision::Unknown(_) => Resolution::BudgetExhausted,
                     });
                 }
                 Answer::Unsat => {}

@@ -76,6 +76,11 @@ impl Queries {
         model.eval_bv(&self.solver, word).map_or(0, |v| v.low_u64())
     }
 
+    /// Whether a Boolean term holds in `model`.
+    pub(crate) fn holds(&self, model: &Model, t: Term) -> bool {
+        model.eval_bool(&self.solver, t).unwrap_or(false)
+    }
+
     /// The value of a word of any width in `model`.
     pub(crate) fn bits(&self, model: &Model, word: Term) -> Result<Bits, String> {
         let value = model.eval_bv(&self.solver, word).unwrap_or_else(|| BvVal::zero(self.solver.terms().width(word)));

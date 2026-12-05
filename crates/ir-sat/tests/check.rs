@@ -436,6 +436,38 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let limits = Limits { max_table_cells: 1, ..Limits::default() };
     let scope = Scope { function: &anywhere, facts: &anywhere_facts, readonly: &pair_rom, frame: None, limits };
     assert_eq!(assert(&scope, BlockId(0), &value(1), Cmp::Eq, Rhs::constant(7))?, Verdict::Unknown(Unknown::Imprecise));
+    // The violating model the second query finds already reads an unmapped address.
+    let unmapped = parse("fn @unmapped(%pick: bv1) -> bv32 {
+      entry:
+        %addr: bv32 = select %pick, 0x1004:bv32, 0x1000:bv32
+        %w: bv32 = read_mem[bv32, le, align=4] %addr
+        %r: bv32 = select %pick, %w, 1:bv32
+        ret %r
+    }")?;
+    let unmapped_facts = analyze(&unmapped)?;
+    let limits = Limits { max_table_cells: 3, max_calls: 2, ..Limits::default() };
+    let scope = Scope { function: &unmapped, facts: &unmapped_facts, readonly: &rom, frame: None, limits };
+    assert_eq!(assert(&scope, BlockId(0), &value(3), Cmp::Eq, Rhs::constant(1))?, Verdict::Unknown(Unknown::Imprecise));
+    // A device read reachable only through the capped read's unknown value.
+    let through = parse("fn @through() -> bv32 {
+      entry:
+        %w: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %z: bv1 = eq %w, 0:bv32
+        br_if %z, device, keep
+      device:
+        %d: bv8 = device_read[3, bv8]
+        jump join(0:bv32)
+      keep:
+        jump join(%w)
+      join(%v: bv32):
+        ret %v
+    }")?;
+    let through_facts = analyze(&through)?;
+    for (cells, expected) in [(3, Verdict::Unknown(Unknown::Budget(Budget::TableBytes))), (4, Verdict::Proved)] {
+        let limits = Limits { max_table_cells: cells, ..Limits::default() };
+        let scope = Scope { function: &through, facts: &through_facts, readonly: &rom, frame: None, limits };
+        assert_eq!(assert(&scope, BlockId(3), &value(3), Cmp::Eq, Rhs::constant(1))?, expected, "{cells} table bytes");
+    }
     // Only the device arm can violate the assertion, whatever the table budget.
     let mixed = parse("fn @mixed(%pick: bv1) -> bv32 {
       entry:

@@ -71,9 +71,10 @@ pub(crate) struct Projection {
     pub imprecise: Expr,
     /// Entry values of the registers the slice reads, in register order.
     pub entry: Vec<(RegId, Expr)>,
-    /// The part of `imprecise` that does not come from ROM-table reads left unmodeled
-    /// because their table needed more bytes than `max_table_cells` (the same term as
-    /// `imprecise` when no read was).
+    /// `imprecise` splits into `capped`, where a ROM-table read of mapped bytes stayed
+    /// unmodeled only because its table needed more than `max_table_cells` bytes, and
+    /// `uncapped`, where something else is unmodeled (they may overlap).
+    pub capped: Expr,
     pub uncapped: Expr,
 }
 
@@ -229,6 +230,7 @@ fn build(
         derived: HashMap::new(),
         memory,
         lost,
+        capped: lost,
         uncapped: lost,
         fresh: 0,
         entry: Vec::new(),
@@ -376,7 +378,9 @@ struct Encoder<'a, 'i> {
     derived: HashMap<Expr, bool>,
     memory: memory::Memory<'a, 'i>,
     lost: Expr,
-    /// `lost` without the reads only the table byte budget left unmodeled.
+    /// The reads of mapped bytes only the table byte budget left unmodeled, and every
+    /// other loss; together they are `lost`.
+    capped: Expr,
     uncapped: Expr,
     fresh: usize,
     entry: Vec<(RegId, Expr)>,
@@ -790,6 +794,7 @@ impl Encoder<'_, '_> {
             Some(load) if load.capped => {
                 let mapped = self.s.and2(*reach, load.covered);
                 self.lost = self.s.or2(self.lost, mapped);
+                self.capped = self.s.or2(self.capped, mapped);
                 let unmapped = self.s.not(load.covered);
                 let unmapped = self.s.and2(*reach, unmapped);
                 self.lose(unmapped);
@@ -868,10 +873,11 @@ impl Encoder<'_, '_> {
             }
         }).collect::<ResultOf<Vec<_>>>()?;
         let imprecise = self.s.and2(guard, self.lost);
+        let capped = self.s.and2(guard, self.capped);
         let uncapped = self.s.and2(guard, self.uncapped);
         self.check()?;
         let exact = is_false(&self.s, imprecise);
-        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, uncapped, entry: self.entry })
+        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry })
     }
 }
 
