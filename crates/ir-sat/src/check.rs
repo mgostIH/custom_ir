@@ -267,11 +267,13 @@ pub(crate) enum Imprecision {
 }
 
 pub(crate) fn imprecision(q: &mut Queries, model: &Model, goal: &[Term], capped: Term, uncapped: Term) -> Result<Imprecision, String> {
-    let (no_cap, no_other) = (q.terms().bool_value(capped) == Some(false), q.terms().bool_value(uncapped) == Some(false));
+    let t = q.terms();
+    let (no_cap, no_other, all_capped) =
+        (t.bool_value(capped) == Some(false), t.bool_value(uncapped) == Some(false), t.bool_value(capped) == Some(true));
     if no_cap || (q.holds(model, uncapped) && !q.holds(model, capped)) {
         return Ok(Imprecision::Independent);
     }
-    if no_other {
+    if no_other || all_capped {
         return Ok(Imprecision::Capped);
     }
     let mut independent = goal.to_vec();

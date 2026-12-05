@@ -436,6 +436,18 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let limits = Limits { max_table_cells: 1, ..Limits::default() };
     let scope = Scope { function: &anywhere, facts: &anywhere_facts, readonly: &pair_rom, frame: None, limits };
     assert_eq!(assert(&scope, BlockId(0), &value(1), Cmp::Eq, Rhs::constant(7))?, Verdict::Unknown(Unknown::Imprecise));
+    // An unrelated device read leaves every model imprecise, but each one reads the
+    // capped table: no third query is needed.
+    let noisy = parse("fn @noisy() -> bv32 {
+      entry:
+        %w: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %d: bv8 = device_read[3, bv8]
+        ret %w
+    }")?;
+    let noisy_facts = analyze(&noisy)?;
+    let limits = Limits { max_table_cells: 3, max_calls: 2, ..Limits::default() };
+    let scope = Scope { function: &noisy, facts: &noisy_facts, readonly: &rom, frame: None, limits };
+    assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(1))?, Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
     // The violating model the second query finds already reads an unmapped address.
     let unmapped = parse("fn @unmapped(%pick: bv1) -> bv32 {
       entry:
