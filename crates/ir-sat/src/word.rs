@@ -9,7 +9,7 @@ use sat_smt::{BvVal, MAX_WIDTH, Term, Terms};
 
 mod fp;
 
-pub(crate) use fp::{lower as lower_fp, rounding_trap as fp_rounding_trap, work as fp_work};
+pub(crate) use fp::{data_traps as fp_data_traps, lower as lower_fp, rounding_trap as fp_rounding_trap, work as fp_work};
 
 pub(crate) fn bv_of(bits: &Bits) -> BvVal {
     BvVal::from_le_bytes(&bits.to_le_bytes(), u32::from(bits.width().bits()))

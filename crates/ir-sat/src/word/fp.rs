@@ -130,6 +130,13 @@ pub(crate) fn rounding_trap(t: &mut Terms, rm: Term) -> Term {
     t.bvuge(rm, four)
 }
 
+/// Whether the data operands of `inst` can make it trap (besides its rounding mode): a
+/// subnormal operand or result under `trap_subnormal`, which an integer-to-float
+/// conversion never has.
+pub(crate) fn data_traps(inst: FpInst) -> bool {
+    inst.policy.trap_subnormal && !matches!(inst.kind, FpKind::FromInt { .. })
+}
+
 /// Encoding work of `inst`, in the units of a bit-level operation per bit: comparisons
 /// are linear in the format, conversions and sums shift by the exponent difference,
 /// and products, quotients and roots are quadratic.

@@ -303,12 +303,12 @@ fn dependencies(
         }
     }
     // An FP operation may trap, which ends the path: what decides that is needed even
-    // when no output reads its results (the rounding mode, and the data operands under
-    // `trap_subnormal`).
+    // when no output reads its results (the rounding mode, and the data operands when
+    // they can trap; see `word::fp_data_traps`).
     for &block in &plan.order {
         for inst in &f.blocks[block].insts {
             let Op::Fp(fp) = inst.op else { continue };
-            let first = if fp.policy.trap_subnormal { 0 } else { inst.args.len().saturating_sub(1) };
+            let first = if word::fp_data_traps(fp) { 0 } else { inst.args.len().saturating_sub(1) };
             let deciding = &inst.args[first..];
             for arg in deciding {
                 if let Operand::Value(id) = arg && seen.insert(*id) {
@@ -715,7 +715,10 @@ impl Encoder<'_, '_> {
                     };
                     self.complete_in_ram(facts, site, &inst.args[0], address, *access, reach);
                 }
-                if selected {
+                // A load that cannot complete here is not modeled (nor its table bytes).
+                if selected && is_false(&self.s, *reach) {
+                    self.opaque_results(inst)?;
+                } else if selected {
                     self.load(facts, site, inst, *access, state, reach)?;
                 }
             }
@@ -785,12 +788,12 @@ impl Encoder<'_, '_> {
 
     /// An FP instruction: lowered for its results when selected, otherwise only for
     /// whether it completes, which its rounding mode decides (and its data operands
-    /// under `trap_subnormal`).
+    /// when they can trap, `word::fp_data_traps`).
     fn fp(&mut self, inst: &Inst, fp: FpInst, selected: bool, reach: &mut Expr) -> ResultOf<()> {
         if !selected {
             self.remaining_ops.charge(1)?;
         }
-        let completion_only = !selected && !fp.policy.trap_subnormal;
+        let completion_only = !selected && !word::fp_data_traps(fp);
         let first = if completion_only { inst.args.len().saturating_sub(1) } else { 0 };
         let needed = &inst.args[first..];
         let mut args = Vec::with_capacity(needed.len());
@@ -803,11 +806,6 @@ impl Encoder<'_, '_> {
                     return if selected { self.opaque_results(inst) } else { Ok(()) };
                 }
             }
-        }
-        // As for a branch condition: completion that depends on the stack pointer is no
-        // exact guard (the private frame stands for any ABI-valid stack).
-        if needed.iter().any(|arg| self.uses_stack(arg)) {
-            self.lose(*reach);
         }
         let trap = if completion_only {
             self.work.charge(3)?;
@@ -825,6 +823,11 @@ impl Encoder<'_, '_> {
             }
             self.s.or2(lowered.rounding_trap, lowered.subnormal_trap)
         };
+        // As for a branch condition: completion that depends on the stack pointer is no
+        // exact guard (the private frame stands for any ABI-valid stack).
+        if self.stack_derived(trap) {
+            self.lose(*reach);
+        }
         let completes = self.s.not(trap);
         *reach = self.s.and2(*reach, completes);
         Ok(())

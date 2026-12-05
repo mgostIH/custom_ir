@@ -690,3 +690,63 @@ fn witnesses_carry_input_replies() -> Result<(), String> {
     assert!(reply.value.low_u64() < 4, "{reply:?}");
     Ok(())
 }
+
+/// Stack dependence is judged on what decides completion (the trap condition), not on
+/// the operands: an IEEE add of the stack pointer cannot trap with a valid mode.
+#[test]
+fn stack_derived_floating_point_data_need_not_be_imprecise() -> Result<(), String> {
+    let f = parse("fn @f() -> bv32 {
+      entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %v: bv32, %fl: bv5 = fadd[f32, ieee] %sp, %sp, 0:bv3
+        %z: bv32 = xor %v, %v
+        ret %z
+    }")?;
+    let [verdict] = frame_verdicts(&f, true, |scope| Ok(vec![assert(scope, BlockId(0), &value(3), Cmp::Ne, Rhs::constant(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert!(matches!(verdict, Verdict::Witnessed(_)), "{verdict:?}");
+    Ok(())
+}
+
+/// The result of an integer-to-float conversion is never subnormal, nor is its operand
+/// a float: under `trap_subnormal` only its rounding mode decides completion.
+#[test]
+fn unused_integer_conversions_ignore_their_operand() -> Result<(), String> {
+    let f = parse(&format!("fn @f() -> () {{
+      entry:
+        %w: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %v: bv32, %fl: bv5 = itof[unsigned, bv32, f32, {TRAP_SUBNORMAL}] %w, 0:bv3
+        ret
+    }}"))?;
+    let facts = analyze(&f)?;
+    let bytes = [1u8, 2, 3, 4];
+    let ranges = [(0x1000u64, &bytes[..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let limits = Limits { max_table_cells: 3, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let verdict = reach(&scope, BlockId(0))?;
+    assert!(matches!(verdict, Verdict::Witnessed(_)), "{verdict:?}");
+    Ok(())
+}
+
+/// A load that faults under the RAM contract is not modeled afterwards: its table
+/// bytes cost nothing.
+#[test]
+fn faulting_loads_cost_no_table_bytes() -> Result<(), String> {
+    let f = parse(&format!("fn @f() -> () {{
+      entry:
+        %a: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %b: bv32 = read_mem[bv32, le, align=4] 0x1005:bv32
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] %a, %b, 0:bv3
+        ret
+    }}"))?;
+    let facts = analyze(&f)?;
+    let bytes = [0u8; 12];
+    let ranges = [(0x1000u64, &bytes[..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
+    let limits = Limits { max_table_cells: 4, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), limits };
+    assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
+    Ok(())
+}
