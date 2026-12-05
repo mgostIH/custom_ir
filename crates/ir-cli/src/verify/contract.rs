@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, path::Path};
 
 use gba_image::entry_address;
 use ir_core::{ast::{Bits, ContextId, Endian, RegId, Width}, provenance::Address};
-use ir_sat::spec::{BinaryExit, Bus, Byte, Case, Contract, Counterexample, MemoryWord, Observations, Output, Region, RegionKind, Source, WordInit};
+use ir_sat::spec::{
+    BinaryExit, Bus, Byte, Case, Contract, Counterexample, CutValue, InvariantFailure, LoopAnnotation, Measure,
+    MemoryWord, Observations, Output, Predicate, Region, RegionKind, Source, Split, StepReplay, WordInit,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,6 +31,19 @@ Memory byte order: le or be. Bus: flat or gba. Indirect guest exit example:
 For supplied IR, use {"indirect": {"address": "0x00400000", "context": 1}}.
 Unlisted registers and addresses are not initialized to zero. A mismatch exits 1;
 invalid inputs, unsupported behavior, and exhausted budgets exit 2, not a proof.
+Optional "loops" prove the guest inductively at cut-point blocks instead of unrolling:
+[{"header": 2, "invariant": {"ir": "fn @inv(%n: bv32, %i: bv32) -> bv1 {...}",
+  "args": [{"entry": 0}, {"register": 3}]},
+  "variant": {"ir": "...", "args": [{"param": 0}], "signed": false},
+  "split": {"value": {"register": 3}, "lo": 0, "hi": 32}}]
+A split lists its values as "lo"/"hi" (inclusive) or "cases": [1, 2, 4].
+Cut values: {"entry": REG}, {"register": REG}, {"param": INDEX}, {"memory": WORD},
+{"entry_memory": WORD}. Without a variant at every cut point only partial correctness
+is proved (exit 0 with PROVED PARTIAL); a failed obligation prints its witness and the
+interpreter's replay of the failing step and exits 2 (INVARIANT FAILED: not a proof, and not
+a counterexample unless a whole run from its entry inputs mismatches, which is reported as
+COUNTEREXAMPLE). Edges closing a cycle that avoids every cut point are never unrolled: taking
+one must be impossible (obligation UncutCycle).
 "#;
 
 #[derive(Deserialize, Serialize)]
@@ -52,7 +68,38 @@ struct JsonContract {
     binary_exit: JsonExit,
     binary_bus: JsonBus,
     spec_bus: JsonBus,
+    #[serde(default)] loops: Vec<JsonLoop>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonLoop {
+    header: usize,
+    invariant: JsonFunction,
+    #[serde(default)] variant: Option<JsonMeasure>,
+    #[serde(default)] split: Option<JsonSplit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonFunction { ir: String, args: Vec<JsonCutValue> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonMeasure { ir: String, args: Vec<JsonCutValue>, #[serde(default)] signed: bool }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonSplit {
+    value: JsonCutValue,
+    #[serde(default)] lo: Option<Number>,
+    #[serde(default)] hi: Option<Number>,
+    #[serde(default)] cases: Option<Vec<Number>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JsonCutValue { Entry(u16), Register(u16), Param(usize), Memory(JsonWord), EntryMemory(JsonWord) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +205,78 @@ fn decode(text: &[u8]) -> Result<Contract, String> {
         binary_exit,
         binary_bus: bus(input.binary_bus),
         spec_bus: bus(input.spec_bus),
+        loops: input.loops.into_iter().map(loop_annotation).collect::<Result<_, _>>()?,
     })
+}
+
+fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop) -> Result<LoopAnnotation, String> {
+    let function = |text: &str, what: &str| ir_core::text::parse(text).map_err(|error| format!("bb{header} {what}: {error}"));
+    let args = |values: Vec<JsonCutValue>| values.into_iter().map(cut_value).collect::<Result<Vec<_>, String>>();
+    Ok(LoopAnnotation {
+        header,
+        invariant: Predicate { function: function(&invariant.ir, "invariant")?, args: args(invariant.args)? },
+        variant: variant.map(|m| Ok::<_, String>(Measure { function: function(&m.ir, "variant")?, args: args(m.args)?, signed: m.signed }))
+            .transpose()?,
+        split: split.map(|s| {
+            let value = cut_value(s.value)?;
+            match (s.lo, s.hi, s.cases) {
+                (Some(lo), Some(hi), None) => Ok(Split::range(value, lo.get("split low")?, hi.get("split high")?)),
+                (None, None, Some(cases)) => Ok(Split {
+                    value, cases: cases.into_iter().map(|c| c.get("split case")).collect::<Result<_, String>>()?,
+                }),
+                _ => Err(format!("bb{header} split needs \"lo\" and \"hi\", or \"cases\"")),
+            }
+        }).transpose()?,
+    })
+}
+
+fn cut_value(value: JsonCutValue) -> Result<CutValue, String> {
+    Ok(match value {
+        JsonCutValue::Entry(id) => CutValue::Entry(RegId(id)),
+        JsonCutValue::Register(id) => CutValue::Register(RegId(id)),
+        JsonCutValue::Param(index) => CutValue::Param(index),
+        JsonCutValue::Memory(w) => CutValue::Memory(word(w)?),
+        JsonCutValue::EntryMemory(w) => CutValue::EntryMemory(word(w)?),
+    })
+}
+
+/// A readable account of a failed inductive obligation.
+pub(super) fn describe_failure(failure: &InvariantFailure) -> String {
+    use std::fmt::Write as _;
+    let registers = |bank: &BTreeMap<RegId, Bits>| -> String {
+        bank.iter().map(|(reg, value)| format!("r{}={}", reg.0, format_bits(value))).collect::<Vec<_>>().join(" ")
+    };
+    let mut text = String::new();
+    let from = failure.from.as_ref().map_or("the entry".to_string(), |cut| format!("bb{}", cut.header));
+    let _ = write!(text, "obligation: {:?} from {from}", failure.obligation);
+    if let Some(case) = failure.case {
+        let _ = write!(text, " (split case {case})");
+    }
+    let _ = writeln!(text, "\nentry registers: {}", registers(&failure.inputs.registers));
+    if let Some(cut) = &failure.from {
+        let params: Vec<String> = cut.params.iter().map(format_bits).collect();
+        let _ = writeln!(text, "state at bb{}: params [{}] registers {}", cut.header, params.join(", "), registers(&cut.state.registers));
+    }
+    let _ = match &failure.replay {
+        StepReplay::Arrived { header, state, invariant, measure_before, measure_after } => {
+            let params: Vec<String> = state.params.iter().map(format_bits).collect();
+            let measure = match (measure_before, measure_after) {
+                (Some(b), Some(a)) => format!(", measure {} -> {}", format_bits(b), format_bits(a)),
+                _ => String::new(),
+            };
+            writeln!(text, "replay: reached bb{header} with invariant {invariant}{measure}; params [{}] registers {}",
+                params.join(", "), registers(&state.state.registers))
+        }
+        StepReplay::Exited { binary, spec } => writeln!(text, "replay: exited; guest outputs [{}] preserved [{}]; spec outputs [{}] preserved [{}]",
+            binary.outputs.iter().map(format_bits).collect::<Vec<_>>().join(", "),
+            binary.preserved.iter().map(format_bits).collect::<Vec<_>>().join(", "),
+            spec.outputs.iter().map(format_bits).collect::<Vec<_>>().join(", "),
+            spec.preserved.iter().map(format_bits).collect::<Vec<_>>().join(", ")),
+        StepReplay::Failed(error) => writeln!(text, "replay: the step failed: {error}"),
+        StepReplay::UncutCycle { from, to } => writeln!(text, "replay: the step took bb{from} -> bb{to}, which closes a cycle avoiding every cut point"),
+        StepReplay::Start { invariant } => writeln!(text, "replay: the start state's invariant is {invariant}, with the split value outside the cases"),
+    };
+    text
 }
 
 fn word_width(width: u16) -> Result<Width, String> {

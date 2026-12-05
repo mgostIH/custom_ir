@@ -78,6 +78,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Err(error) => verify_failed(&error),
                 Ok(verify::Outcome::Success) => ExitCode::SUCCESS,
                 Ok(verify::Outcome::Counterexample) => ExitCode::from(1),
+                Ok(verify::Outcome::NotProved) => ExitCode::from(2),
             }
         }
         Some(Some("check")) => {

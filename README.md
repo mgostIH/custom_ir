@@ -110,6 +110,8 @@ custom-ir inspect --real --symbol CalculateMonStats --max-functions 1 --format b
   --summary-only --index emerald.index               # evidence without L1 blocks
 custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
 custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
+custom-ir verify --demo __divsi3 --real --inductive --max-ticks 4000000000   # loop invariants, all 2^64 inputs
+custom-ir verify --demo __modsi3 --real --inductive --max-ticks 4000000000 --entry-range r0=0:0x1fffffff
 custom-ir check --real --symbol SanitizeItemId --emit-ir     # bbN / %N numbering for queries
 custom-ir check --real --symbol SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'   # exit 0
 custom-ir check --real --symbol GetMenuCursorDimensionByFont --bounds bb0:%37   # ROM-table bounds
@@ -123,6 +125,15 @@ when every query is reachable, bounded or proved; 1 when one is unreachable or
 has a counterexample (printed with its entry registers); 2 when one is unknown
 (a budget, a call or another unmodeled operation on the only satisfying paths)
 or on an error. Witnesses come only from the exact part of a projection.
+
+Loops can be proved from invariants at cut-point blocks instead of unrolling:
+`verify --demo … --inductive` uses built-in annotations of the division helpers,
+and a contract file's `"loops"` annotate any guest (`custom-ir help verify`).
+Initiation, one-step consecution, a decreasing measure and the postcondition are
+each one `sat-smt` query. Without a measure at every cut point the verdict is
+`PROVED PARTIAL`; a failed obligation prints the interpreter's replay of its step
+and exits 2, and is a counterexample only when a whole run from its entry inputs
+mismatches.
 
 `custom-ir help COMMAND` lists every option.
 

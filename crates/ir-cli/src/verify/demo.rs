@@ -11,13 +11,14 @@ use ir_core::{
     provenance::Address,
     text,
 };
-use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, MemoryWord, Output, Region, RegionKind, Source, WordInit};
+use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, LoopAnnotation, MemoryWord, Output, Region, RegionKind, Source, WordInit};
 use object::{Object, ObjectSection, ObjectSymbol};
 
 use super::load::{ElfEntry, elf_guest};
 use super::export;
 
 mod helpers;
+mod loops;
 use helpers::{ItemTable, Kind, R0, R1};
 pub(super) use helpers::SamplePlan;
 
@@ -172,6 +173,36 @@ pub(super) fn load(
         None
     };
     Ok(Loaded { binary, spec, contract, samples, export })
+}
+
+/// Built-in loop annotations of a demo (`verify --demo NAME --inductive`).
+pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Function) -> Result<Vec<LoopAnnotation>, String> {
+    let kind = match Demo::named(name)? {
+        Demo::Helper(kind @ (Kind::SignedDiv | Kind::UnsignedDiv | Kind::SignedRem)) => kind,
+        Demo::GetCamera | Demo::SetCamera | Demo::Checksum | Demo::Search | Demo::Helper(Kind::Sanitize | Kind::Item) => {
+            return Err(format!("{name} has no built-in loop annotations"));
+        }
+    };
+    let Some(dir) = real else {
+        // The fixture's helpers share __udivsi3's loop, which starts after four instructions.
+        let elf = parse_elf(FIXTURE_ELF)?;
+        let udiv = elf.symbol_by_name("__udivsi3").ok_or("missing __udivsi3 in ELF")?.address() & !1;
+        return loops::division(kind, binary, udiv + 8);
+    };
+    // The real helpers' loops carry the ELF's local labels Loop1..Loop3.
+    let images = read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+    let elf = parse_elf(&images.elf)?;
+    let symbol = elf.symbol_by_name(name).ok_or_else(|| format!("missing {name} in ELF"))?;
+    let (start, end) = (symbol.address() & !1, (symbol.address() & !1) + symbol.size());
+    let mut heads = [0u64; 3];
+    for (head, label) in heads.iter_mut().zip(["Loop1", "Loop2", "Loop3"]) {
+        let mut inside = elf.symbols().filter(|s| s.name() == Ok(label) && (start..end).contains(&(s.address() & !1)));
+        let (Some(found), None) = (inside.next(), inside.next()) else {
+            return Err(format!("no unique {label} label inside {name}"));
+        };
+        *head = found.address() & !1;
+    }
+    loops::real_division(kind, binary, heads)
 }
 
 fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[RegId]) {

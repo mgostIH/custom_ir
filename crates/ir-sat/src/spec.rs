@@ -68,6 +68,8 @@ pub enum BinaryExit { #[default] Return, Indirect(Address) }
 /// Same entry register bank and bytes on both sides, independent executions. Parameters
 /// read raw *initial* RAM (no bus events), returns/RAM/register mappings read final state.
 /// The spec must return; a guest machine return can instead have an exact expected PC/mode.
+/// With `loops`, [`exact`] proves the binary inductively at those cut points instead of
+/// unrolling its loops (see [`LoopAnnotation`]).
 #[derive(Clone, Debug, Default)]
 pub struct Contract {
     pub registers: BTreeMap<RegId, WordInit>,
@@ -79,6 +81,78 @@ pub struct Contract {
     pub binary_exit: BinaryExit,
     pub binary_bus: Bus,
     pub spec_bus: Bus,
+    pub loops: Vec<LoopAnnotation>,
+}
+
+/// One cut point of the binary: a block whose entry state the invariant describes.
+/// The annotated blocks must cut every cycle the binary can take: edges that close a
+/// cycle avoiding every cut point (found statically) are never unrolled, and taking one
+/// from the entry or a cut point is an obligation of its own, [`Obligation::UncutCycle`]
+/// (so syntactic cycles a contract makes infeasible, such as a lifter's dispatch of a
+/// return to an internal continuation, need no cut point). [`exact`] then checks, each
+/// with `sat-smt` from a symbolic state:
+/// - initiation: every entry input reaching a cut point satisfies its invariant;
+/// - consecution: from any state satisfying a cut point's invariant, every path to a
+///   cut point satisfies that one's invariant (and decreases the measure);
+/// - postcondition: every path from the entry or a cut point to the exit matches the
+///   spec's observations, and no path fails (unsupported operation, invalid access,
+///   wrong exit).
+///
+/// The state at a cut point is fresh: registers that a block reachable from a cut point
+/// writes, block parameters and every value of such a block are unconstrained (only the
+/// invariant constrains them), and so is writable memory when such a block writes
+/// memory. Other registers, values computed before any cut point, and memory when
+/// nothing after a cut point writes keep their entry-path terms (no later write can
+/// change them). Observed stores are not supported.
+#[derive(Clone, Debug)]
+pub struct LoopAnnotation {
+    /// Binary block index.
+    pub header: usize,
+    /// Must return 1 at every arrival.
+    pub invariant: Predicate,
+    /// Strictly decreases (in its order) from a cut point to the next one. With a
+    /// measure at every cut point, termination is proved and the verdict is
+    /// [`Verdict::ProvedEquivalent`]; otherwise [`Verdict::ProvedPartial`]. Every measure
+    /// of a contract has the same width and order (concatenate for a lexicographic one).
+    pub variant: Option<Measure>,
+    /// Check this cut point's obligations once per case value of a small quantity (so
+    /// value-dependent shifts and masks fold); the invariant must keep the value among
+    /// the cases (checked too).
+    pub split: Option<Split>,
+}
+
+/// A pure, acyclic IR function of cut-point values returning one `bv1`.
+#[derive(Clone, Debug)]
+pub struct Predicate { pub function: Function, pub args: Vec<CutValue> }
+
+/// A pure, acyclic IR function of cut-point values returning one bit-vector, compared
+/// signed or unsigned.
+#[derive(Clone, Debug)]
+pub struct Measure { pub function: Function, pub args: Vec<CutValue>, pub signed: bool }
+
+/// The values of one cut-point value to check a cut point's obligations at, one query
+/// each; the invariant must keep the value among them.
+#[derive(Clone, Debug)]
+pub struct Split { pub value: CutValue, pub cases: Vec<u64> }
+
+impl Split {
+    /// Every value from `lo` to `hi`, inclusive.
+    pub fn range(value: CutValue, lo: u64, hi: u64) -> Self { Self { value, cases: (lo..=hi).collect() } }
+}
+
+/// A value of the state at a cut point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CutValue {
+    /// A contract register's entry value.
+    Entry(RegId),
+    /// A register at the cut point.
+    Register(RegId),
+    /// The cut point block's parameter.
+    Param(usize),
+    /// A memory word at the cut point.
+    Memory(MemoryWord),
+    /// A memory word at entry.
+    EntryMemory(MemoryWord),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +168,82 @@ pub struct Observations {
 }
 #[derive(Clone, Debug)]
 pub struct Counterexample { pub inputs: Case, pub binary_outputs: Observations, pub spec_outputs: Observations, pub case: Option<usize> }
+
+/// Which inductive obligation (see [`LoopAnnotation`]) a query checked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Obligation {
+    /// A path from the entry reaching a cut point without its invariant.
+    Initiation,
+    /// A path between cut points reaching one without its invariant.
+    Consecution,
+    /// A path between cut points that does not decrease the measure.
+    Termination,
+    /// A path to the exit whose observations differ from the spec's (or the spec fails).
+    Postcondition,
+    /// A path that neither reaches a cut point nor completes (unsupported operation,
+    /// invalid access, wrong exit).
+    Fault,
+    /// A state satisfying the invariant whose split value is none of the cases.
+    SplitRange,
+    /// A path taking an edge that closes a cycle avoiding every cut point.
+    UncutCycle,
+}
+
+/// A state at cut point `header`: its registers and memory bytes (in `Case` form) and
+/// the block's parameters.
+#[derive(Clone, Debug)]
+pub struct CutState { pub header: usize, pub state: Case, pub params: Vec<Bits> }
+
+/// The concrete outcome of running the failing step in the IR interpreter.
+#[derive(Clone, Debug)]
+pub enum StepReplay {
+    /// The step reached a cut point, where the invariant evaluated to `invariant` and
+    /// the measure (if any) moved from `measure_before` to `measure_after`.
+    Arrived { header: usize, state: CutState, invariant: bool, measure_before: Option<Bits>, measure_after: Option<Bits> },
+    /// The step completed with these observations (the spec's for comparison).
+    Exited { binary: Observations, spec: Observations },
+    /// The step ended unsuccessfully.
+    Failed(String),
+    /// The step took the edge `from -> to`, closing a cycle that avoids every cut point.
+    UncutCycle { from: usize, to: usize },
+    /// The start state itself (split range obligation): its invariant value.
+    Start { invariant: bool },
+}
+
+/// An obligation `sat-smt` found satisfiable, with a witness the interpreter replayed.
+/// The witness satisfies the invariant of its start cut point but need not be
+/// reachable: an invariant that is too weak fails here without a behavior difference.
+/// (When a whole run from the witness's entry inputs mismatches, [`exact`] reports that
+/// run as a [`Verdict::Counterexample`] instead.)
+#[derive(Clone, Debug)]
+pub struct InvariantFailure {
+    pub obligation: Obligation,
+    /// The entry inputs of the witness.
+    pub inputs: Case,
+    /// The cut point the failing step started from (`None`: the entry).
+    pub from: Option<CutState>,
+    /// The split case of the failing query.
+    pub case: Option<u64>,
+    pub replay: StepReplay,
+}
+
+/// One refuted obligation query.
+#[derive(Debug)]
+pub struct ObligationProof {
+    /// Start cut point (`None`: the entry).
+    pub from: Option<usize>,
+    pub case: Option<u64>,
+    pub certificate: Certificate,
+}
+
+/// An inductive proof: the cut points, whether termination was proved, and the
+/// certificate of every query.
+#[derive(Debug)]
+pub struct InductiveProof {
+    pub cuts: Vec<usize>,
+    pub termination: bool,
+    pub queries: Vec<ObligationProof>,
+}
 #[derive(Debug)]
 pub struct Proof { pub dimacs: Vec<u8>, pub drat: Vec<u8> }
 /// How an equivalence was established.
@@ -106,11 +256,19 @@ pub enum Certificate {
     SmtUnsat,
     /// `sat-smt` evaluated every point of a finite over-approximation of the inputs.
     Exhaustive { domain_size: u128 },
+    /// Loop invariants at cut points, each obligation refuted on its own.
+    Inductive(Box<InductiveProof>),
 }
 #[derive(Debug)]
 pub enum Verdict {
     ProvedEquivalent { certificate: Certificate },
+    /// Every input on which the binary completes matches the spec, by an inductive
+    /// proof without termination measures: the binary may not terminate on some input.
+    ProvedPartial { certificate: Certificate },
     Counterexample(Box<Counterexample>),
+    /// An inductive obligation failed: the annotations do not prove the contract (the
+    /// binary may still be correct).
+    InvariantFailed(Box<InvariantFailure>),
     DifferentialPassed { cases: usize, elapsed_ms: u128 },
 }
 #[derive(Clone, Copy, Debug)]

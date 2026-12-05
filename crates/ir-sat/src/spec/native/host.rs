@@ -44,6 +44,15 @@ impl Backing {
         }
     }
 
+    /// The region's current bytes (none for a write-only port).
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Ram(cells) => cells.iter().map(Cell::get).collect(),
+            Self::ReadOnly { bytes, .. } => bytes.clone(),
+            Self::MmioWrite => Vec::new(),
+        }
+    }
+
     fn read(&self, offset: usize, width: Width, endian: Endian) -> Result<Bits, String> {
         let len = usize::from(width.bits() / 8);
         let mut stack = [0; 8];

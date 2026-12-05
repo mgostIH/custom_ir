@@ -1,0 +1,772 @@
+//! Inductive verification at loop cut points (see [`LoopAnnotation`]): each obligation
+//! is one `sat-smt` query over a single acyclic segment of the binary, from the entry or
+//! from a fresh state satisfying a cut point's invariant, instead of unrolling loops.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ir_core::ast::{self, Bits, Function, Op, RegId, ValueId};
+use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
+
+use super::{
+    Engine, Entry, Side, State, Summary, inconclusive, is_false, raw_word, read_bytes, DRAT_ROM_LIMIT,
+    MAX_SYMBOLIC_WORK,
+};
+use crate::frontier::{back_edge, rpo_ranks};
+use crate::spec::{
+    Case, Certificate, Contract, CutState, CutValue, ExactLimits, InductiveProof, InvariantFailure, LoopAnnotation,
+    MemoryWord, Obligation, ObligationProof, RegionKind, StepReplay, Verdict,
+    native::{StepEnd, spec_observations, step},
+    proof::{Certified, query},
+};
+use crate::word::{self, bits_of, bv_of, is_set};
+
+/// Most cases one split may enumerate.
+const MAX_SPLIT_CASES: usize = 4096;
+
+/// The checked annotations: cut blocks, which blocks run before any cut point, and
+/// whether anything after one writes memory.
+struct Plan<'a> {
+    loops: BTreeMap<usize, &'a LoopAnnotation>,
+    cuts: Vec<bool>,
+    /// Edges closing a cycle that avoids every cut point.
+    uncut: BTreeSet<(usize, usize)>,
+    /// Blocks no cut point reaches: they run at most once, before the first cut point.
+    before_cuts: Vec<bool>,
+    writes_after_cuts: bool,
+    /// Registers some block a cut point reaches writes (the others keep their value).
+    registers_after_cuts: BTreeSet<RegId>,
+    /// Termination is proved only with a measure at every cut point.
+    termination: bool,
+}
+
+fn successors(block: &ast::Block) -> Vec<usize> {
+    match &block.term {
+        ast::Term::Jump(edge) => vec![edge.block.0 as usize],
+        ast::Term::BranchIf { yes, no, .. } => vec![yes.block.0 as usize, no.block.0 as usize],
+        ast::Term::Call { continuation, .. } => vec![continuation.block.0 as usize],
+        ast::Term::Return(_) | ast::Term::IndirectJump { .. } | ast::Term::TrapExit(_) => Vec::new(),
+    }
+}
+
+impl<'a> Plan<'a> {
+    fn new(binary: &Function, contract: &'a Contract) -> Result<Self, String> {
+        let n = binary.blocks.len();
+        let mut loops = BTreeMap::new();
+        for annotation in &contract.loops {
+            if annotation.header >= n {
+                return Err(format!("loop annotation at bb{} outside the binary", annotation.header));
+            }
+            if loops.insert(annotation.header, annotation).is_some() {
+                return Err(format!("two loop annotations at bb{}", annotation.header));
+            }
+        }
+        if contract.regions.iter().any(|r| matches!(r.kind, RegionKind::ObservedRam | RegionKind::MmioWrite)) {
+            return Err("inductive verification does not support observed stores (ObservedRam or MmioWrite regions)".into());
+        }
+        let mut cuts = vec![false; n];
+        for &header in loops.keys() {
+            cuts[header] = true;
+        }
+        // Edges that close a cycle avoiding every cut point (back edges of a depth-first
+        // search from the entry and from each cut point, with cut points as sinks): without
+        // them the graph is acyclic, so each segment is finite. A path taking one is an
+        // obligation of its own (it must be unreachable), never unrolled or skipped.
+        let mut uncut = BTreeSet::new();
+        for root in std::iter::once(0).chain(loops.keys().copied()) {
+            let mut color = vec![0u8; n];
+            let mut stack = vec![(root, 0usize)];
+            color[root] = 1;
+            while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+                let succ = successors(&binary.blocks[block]);
+                if let Some(&to) = succ.get(*next) {
+                    *next += 1;
+                    if cuts[to] {
+                        continue;
+                    }
+                    match color[to] {
+                        0 => {
+                            color[to] = 1;
+                            stack.push((to, 0));
+                        }
+                        1 => {
+                            uncut.insert((block, to));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color[block] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        let mut after = vec![false; n];
+        let mut work: Vec<usize> = loops.keys().copied().collect();
+        while let Some(block) = work.pop() {
+            if std::mem::replace(&mut after[block], true) {
+                continue;
+            }
+            work.extend(successors(&binary.blocks[block]));
+        }
+        let writes_after_cuts = binary.blocks.iter().zip(&after)
+            .any(|(block, &after)| after && block.insts.iter().any(|i| matches!(i.op, Op::WriteMem(_))));
+        let registers_after_cuts = binary.blocks.iter().zip(&after)
+            .filter(|&(_, &after)| after)
+            .flat_map(|(block, _)| block.insts.iter().filter_map(|i| if let Op::WriteReg(reg, _) = i.op { Some(reg) } else { None }))
+            .collect();
+        let termination = loops.values().all(|a| a.variant.is_some());
+        let plan = Plan {
+            loops, cuts, uncut, before_cuts: after.iter().map(|&a| !a).collect(), writes_after_cuts, registers_after_cuts,
+            termination,
+        };
+        plan.check_annotations(binary, contract)?;
+        Ok(plan)
+    }
+
+    fn check_annotations(&self, binary: &Function, contract: &Contract) -> Result<(), String> {
+        let mut measure: Option<(u16, bool)> = None;
+        for (&header, annotation) in &self.loops {
+            let check = |function: &Function, args: &[crate::spec::CutValue], what: &str| -> Result<Vec<u16>, String> {
+                ir_core::verify::verify(function).map_err(|e| format!("bb{header} {what}: {e}"))?;
+                pure_acyclic(function).map_err(|e| format!("bb{header} {what}: {e}"))?;
+                if function.params.len() != args.len() {
+                    return Err(format!("bb{header} {what}: {} parameters for {} values", function.params.len(), args.len()));
+                }
+                for (param, arg) in function.params.iter().zip(args) {
+                    if let Some(width) = cut_value_width(binary, contract, header, *arg)?
+                        && width != param.width.bits()
+                    {
+                        return Err(format!("bb{header} {what}: {arg:?} is {width} bits, the parameter {}", param.width.bits()));
+                    }
+                }
+                Ok(function.returns.iter().map(|w| w.bits()).collect())
+            };
+            if check(&annotation.invariant.function, &annotation.invariant.args, "invariant")? != [1] {
+                return Err(format!("bb{header} invariant must return one bv1"));
+            }
+            if let Some(variant) = &annotation.variant {
+                let returns = check(&variant.function, &variant.args, "measure")?;
+                let [width] = returns[..] else { return Err(format!("bb{header} measure must return one value")) };
+                if measure.is_some_and(|m| m != (width, variant.signed)) {
+                    return Err("every measure must have the same width and order".into());
+                }
+                measure = Some((width, variant.signed));
+            }
+            if let Some(split) = &annotation.split {
+                let distinct: BTreeSet<u64> = split.cases.iter().copied().collect();
+                if split.cases.is_empty() || split.cases.len() > MAX_SPLIT_CASES || distinct.len() != split.cases.len() {
+                    return Err(format!("bb{header} split must list 1 to {MAX_SPLIT_CASES} distinct values"));
+                }
+                let width = cut_value_width(binary, contract, header, split.value)?;
+                if split.cases.iter().any(|&c| width.is_some_and(|w| w < 64 && c >> w != 0)) {
+                    return Err(format!("bb{header} split case exceeds its value's width"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The width of a cut value when statically known (registers outside the contract are
+/// checked when evaluated).
+fn cut_value_width(binary: &Function, contract: &Contract, header: usize, value: CutValue) -> Result<Option<u16>, String> {
+    Ok(match value {
+        CutValue::Entry(reg) => {
+            Some(contract.registers.get(&reg).ok_or_else(|| format!("entry value of r{} outside the contract", reg.0))?.width().bits())
+        }
+        CutValue::Register(reg) => contract.registers.get(&reg).map(|init| init.width().bits()),
+        CutValue::Param(index) => {
+            Some(binary.blocks[header].params.get(index).ok_or_else(|| format!("bb{header} has no parameter {index}"))?.width.bits())
+        }
+        CutValue::Memory(word) | CutValue::EntryMemory(word) => {
+            let len = usize::from(word.width.bits() / 8);
+            contract.locate(word.address, len).ok_or_else(|| format!("memory word at {:#x} outside the regions", word.address))?;
+            Some(word.width.bits())
+        }
+    })
+}
+
+/// Only pure operations and no cycles: the function is a formula of its parameters.
+fn pure_acyclic(function: &Function) -> Result<(), String> {
+    let rank = rpo_ranks(function);
+    for (index, block) in function.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if !matches!(
+                inst.op,
+                Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
+                    | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
+            ) {
+                return Err(format!("operation {:?} is not pure", inst.op));
+            }
+        }
+        match &block.term {
+            ast::Term::Jump(_) | ast::Term::BranchIf { .. } | ast::Term::Return(_) => {}
+            ast::Term::IndirectJump { .. } | ast::Term::Call { .. } | ast::Term::TrapExit(_) => {
+                return Err("only jumps, branches and returns are allowed".into());
+            }
+        }
+        if successors(block).iter().any(|&to| back_edge(&rank, index, to)) {
+            return Err("cycles are not allowed".into());
+        }
+    }
+    Ok(())
+}
+
+/// The return values of a pure acyclic function applied to `args`, as terms: blocks in
+/// reverse postorder, each reached under a condition, parameters merged over incoming
+/// edges, returns merged over the returning blocks.
+fn apply(s: &mut Terms, function: &Function, args: &[Term]) -> Result<Vec<Term>, String> {
+    let rank = rpo_ranks(function);
+    let mut order: Vec<usize> = (0..function.blocks.len()).filter(|&b| rank[b] < function.blocks.len()).collect();
+    order.sort_by_key(|&b| rank[b]);
+    let mut values: HashMap<ValueId, Term> = function.params.iter().map(|p| p.id).zip(args.iter().copied()).collect();
+    let mut incoming: Vec<Vec<(Term, Vec<Term>)>> = vec![Vec::new(); function.blocks.len()];
+    let tt = s.tt();
+    incoming[0].push((tt, Vec::new()));
+    let mut result: Option<Vec<Term>> = None;
+    let operand = |s: &mut Terms, values: &HashMap<ValueId, Term>, op: &ast::Operand| match op {
+        ast::Operand::Imm(bits) => Ok(word::constant(s, bits)),
+        ast::Operand::Value(id) => values.get(id).copied().ok_or_else(|| "value used before its definition".to_string()),
+    };
+    for block_index in order {
+        let arrivals = std::mem::take(&mut incoming[block_index]);
+        let Some(((first_reach, first_args), rest)) = arrivals.split_first() else { continue };
+        let block = &function.blocks[block_index];
+        let mut reach = *first_reach;
+        let mut params = first_args.clone();
+        for (cond, args) in rest {
+            for (p, &a) in params.iter_mut().zip(args) {
+                *p = s.ite(*cond, a, *p);
+            }
+            reach = s.or2(reach, *cond);
+        }
+        values.extend(block.params.iter().map(|p| p.id).zip(params));
+        for inst in &block.insts {
+            let args = inst.args.iter().map(|a| operand(s, &values, a)).collect::<Result<Vec<_>, _>>()?;
+            let results = word::lower(s, &inst.op, &args)?;
+            values.extend(inst.results.iter().map(|r| r.id).zip(results));
+        }
+        let edge_args = |s: &mut Terms, values: &HashMap<ValueId, Term>, edge: &ast::Edge| {
+            edge.args.iter().map(|a| operand(s, values, a)).collect::<Result<Vec<_>, String>>()
+        };
+        match &block.term {
+            ast::Term::Jump(edge) => {
+                let args = edge_args(s, &values, edge)?;
+                incoming[edge.block.0 as usize].push((reach, args));
+            }
+            ast::Term::BranchIf { cond, yes, no } => {
+                let c = operand(s, &values, cond)?;
+                let c = is_set(s, c);
+                let (taken, not_c) = (s.and2(reach, c), s.not(c));
+                let skipped = s.and2(reach, not_c);
+                let (ya, na) = (edge_args(s, &values, yes)?, edge_args(s, &values, no)?);
+                incoming[yes.block.0 as usize].push((taken, ya));
+                incoming[no.block.0 as usize].push((skipped, na));
+            }
+            ast::Term::Return(returns) => {
+                let returned = returns.iter().map(|r| operand(s, &values, r)).collect::<Result<Vec<_>, _>>()?;
+                result = Some(match result {
+                    None => returned,
+                    Some(previous) => previous.into_iter().zip(returned).map(|(old, new)| s.ite(reach, new, old)).collect(),
+                });
+            }
+            ast::Term::IndirectJump { .. } | ast::Term::Call { .. } | ast::Term::TrapExit(_) => {
+                return Err("unsupported terminator in a pure function".into());
+            }
+        }
+    }
+    result.ok_or_else(|| "the function never returns".into())
+}
+
+/// Where a segment starts: the entry, or a cut point's fresh state.
+enum Start {
+    Entry,
+    Cut { header: usize, state: State, measure: Option<Term> },
+}
+
+struct Prover<'a> {
+    engine: Engine<'a>,
+    entry: Entry,
+    domain: Term,
+    spec: Summary,
+    plan: Plan<'a>,
+    binary: &'a Function,
+    spec_function: &'a Function,
+    limits: ExactLimits,
+    queries: Vec<ObligationProof>,
+}
+
+/// Proves `binary` against `spec` with the contract's loop annotations.
+pub(super) fn prove(binary: &Function, spec: &Function, contract: &Contract, limits: ExactLimits) -> Result<Verdict, String> {
+    let plan = Plan::new(binary, contract)?;
+    let config = sat_smt::Config {
+        tick_limit: Some(limits.max_ticks),
+        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
+        exhaustive_limit: limits.exhaustive_limit,
+        ..sat_smt::Config::default()
+    };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new() };
+    let (entry, domain) = engine.entry()?;
+    let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
+    let start = engine.start(binary, &entry, Side::Binary);
+    let (cuts, uncut) = (plan.cuts.clone(), plan.uncut.clone());
+    let (exits, arrivals) = engine.explore(binary, 0, start, &entry, Side::Binary, limits, &cuts, &uncut)?;
+    let mut prover = Prover {
+        engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(),
+    };
+    if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
+        return Ok(failure);
+    }
+    // The state every cut point starts from (only reachable cut points need one).
+    if let Some(base) = prover.base(arrivals)? {
+        let headers: Vec<usize> = prover.plan.loops.keys().copied().collect();
+        for header in headers {
+            let state = prover.fresh(header, &base)?;
+            if let Some(failure) = prover.cut(header, state)? {
+                return Ok(failure);
+            }
+        }
+    }
+    let proof = InductiveProof {
+        cuts: prover.plan.loops.keys().copied().collect(),
+        termination: prover.plan.termination,
+        queries: prover.queries,
+    };
+    let certificate = Certificate::Inductive(Box::new(proof));
+    Ok(if prover.plan.termination {
+        Verdict::ProvedEquivalent { certificate }
+    } else {
+        Verdict::ProvedPartial { certificate }
+    })
+}
+
+impl Prover<'_> {
+    fn s(&mut self) -> &mut Solver {
+        &mut self.engine.s
+    }
+
+    /// The entry-path states merged over every arrival at a cut point.
+    fn base(&mut self, arrivals: Vec<(usize, State)>) -> Result<Option<State>, String> {
+        let mut states = arrivals.into_iter().map(|(_, state)| state);
+        let Some(mut base) = states.next() else { return Ok(None) };
+        for state in states {
+            if !base.registers.keys().eq(state.registers.keys()) {
+                return Err("cut points are reached with different defined registers".into());
+            }
+            // Store events never occur without observed regions; join ignores them then.
+            base.join(&mut self.engine.s, state);
+        }
+        Ok(Some(base))
+    }
+
+    /// A fresh state at `header`: unconstrained registers, parameters and values of
+    /// blocks a cut point reaches; entry-path values of blocks before every cut point;
+    /// unconstrained writable memory if anything after a cut point writes memory.
+    fn fresh(&mut self, header: usize, base: &State) -> Result<State, String> {
+        let binary = self.binary;
+        let s = &mut self.engine.s;
+        // A register no block after a cut point writes keeps its entry-path value.
+        let registers = base.registers.iter().map(|(&reg, &value)| {
+            if !self.plan.registers_after_cuts.contains(&reg) {
+                return (reg, value);
+            }
+            let width = s.width(value);
+            (reg, s.declare_bv(&format!("cut{header}_r{}", reg.0), width))
+        }).collect();
+        // Function parameters are bound once, at entry.
+        let mut values: HashMap<ValueId, Term> =
+            binary.params.iter().filter_map(|p| base.values.get(&p.id).map(|&v| (p.id, v))).collect();
+        for (index, block) in binary.blocks.iter().enumerate() {
+            let bindings = block.params.iter().chain(block.insts.iter().flat_map(|i| &i.results));
+            if self.plan.before_cuts[index] && index != header {
+                for binding in bindings {
+                    if let Some(&value) = base.values.get(&binding.id) {
+                        values.insert(binding.id, value);
+                    }
+                }
+            } else {
+                for binding in bindings {
+                    let value = s.declare_bv(&format!("cut{header}_v{}", binding.id.0), u32::from(binding.width.bits()));
+                    values.insert(binding.id, value);
+                }
+            }
+        }
+        let memory = if self.plan.writes_after_cuts {
+            self.engine.contract.regions.iter().enumerate().map(|(i, region)| match region.kind {
+                RegionKind::ReadOnly => self.entry.memory[i],
+                RegionKind::Ram | RegionKind::ObservedRam | RegionKind::MmioWrite => {
+                    s.declare_array(&format!("cut{header}_m{i}"), 64, 8)
+                }
+            }).collect()
+        } else {
+            base.memory.clone()
+        };
+        let path = s.tt();
+        Ok(State { path, values, registers, memory, stores: Vec::new() })
+    }
+
+    /// A cut value in `state` (at cut point `header`).
+    fn cut_value(&mut self, header: usize, state: &State, value: CutValue) -> Result<Term, String> {
+        let contract = self.engine.contract;
+        let s = &mut self.engine.s;
+        Ok(match value {
+            CutValue::Entry(reg) => *self.entry.registers.get(&reg).ok_or("entry register outside the contract")?,
+            CutValue::Register(reg) => *state.registers.get(&reg).ok_or_else(|| format!("r{} undefined at bb{header}", reg.0))?,
+            CutValue::Param(index) => {
+                let param = self.binary.blocks[header].params.get(index).ok_or("cut parameter out of range")?;
+                *state.values.get(&param.id).ok_or("cut parameter unbound")?
+            }
+            CutValue::Memory(word) => raw_word(s, contract, &state.memory, word),
+            CutValue::EntryMemory(word) => raw_word(s, contract, &self.entry.memory, word),
+        })
+    }
+
+    fn apply(&mut self, header: usize, state: &State, function: &Function, args: &[CutValue]) -> Result<Term, String> {
+        let mut terms = Vec::with_capacity(args.len());
+        for &arg in args {
+            let term = self.cut_value(header, state, arg)?;
+            let width = self.engine.s.width(term);
+            terms.push(term);
+            let expected = function.params[terms.len() - 1].width.bits();
+            if width != u32::from(expected) {
+                return Err(format!("bb{header}: {arg:?} is {width} bits, the parameter {expected}"));
+            }
+        }
+        let results = apply(&mut self.engine.s, function, &terms)?;
+        Ok(results[0])
+    }
+
+    fn invariant(&mut self, header: usize, state: &State) -> Result<Term, String> {
+        let annotation = self.plan.loops[&header];
+        let value = self.apply(header, state, &annotation.invariant.function, &annotation.invariant.args)?;
+        Ok(is_set(&mut self.engine.s, value))
+    }
+
+    fn measure(&mut self, header: usize, state: &State) -> Result<Option<Term>, String> {
+        let annotation = self.plan.loops[&header];
+        let Some(variant) = &annotation.variant else { return Ok(None) };
+        self.apply(header, state, &variant.function, &variant.args).map(Some)
+    }
+
+    /// The obligations of one cut point, once per split case.
+    fn cut(&mut self, header: usize, state: State) -> Result<Option<Verdict>, String> {
+        let annotation = self.plan.loops[&header];
+        let invariant = self.invariant(header, &state)?;
+        let measure = if self.plan.termination { self.measure(header, &state)? } else { None };
+        let (cuts, uncut) = (self.plan.cuts.clone(), self.plan.uncut.clone());
+        let (exits, arrivals) =
+            self.engine.explore(self.binary, header, state.clone(), &self.entry, Side::Binary, self.limits, &cuts, &uncut)?;
+        let start = Start::Cut { header, state, measure };
+        let Start::Cut { state: start_state, .. } = &start else { unreachable!("a cut start") };
+        let cases: Vec<Option<(Term, u64)>> = match &annotation.split {
+            None => vec![None],
+            Some(split) => {
+                let value = self.cut_value(header, start_state, split.value)?;
+                let width = self.engine.s.width(value);
+                let cases: Vec<_> = split.cases.iter().map(|&c| {
+                    let k = self.engine.s.bv_u64(c, width);
+                    Some((self.engine.s.eq(value, k), c))
+                }).collect();
+                // The invariant must keep the split value among the cases.
+                let among: Vec<Term> = cases.iter().flatten().map(|&(eq, _)| eq).collect();
+                let among = self.s().or(&among);
+                let outside = self.s().not(among);
+                let context = [self.domain, invariant];
+                if let Some(model) = self.query(&context, outside, Some(header), None)? {
+                    return self.failure(&model, Obligation::SplitRange, &start, None, None).map(Some);
+                }
+                cases
+            }
+        };
+        for case in cases {
+            let mut context = vec![self.domain, invariant];
+            if let Some((assumption, _)) = case {
+                context.push(assumption);
+            }
+            let tagged = case.map(|(_, c)| c);
+            if let Some(failure) = self.segment_with(&start, &context, tagged, &exits, &arrivals)? {
+                return Ok(Some(failure));
+            }
+        }
+        Ok(None)
+    }
+
+    fn segment(&mut self, start: &Start, case: Option<u64>, exits: &Summary, arrivals: &[(usize, State)]) -> Result<Option<Verdict>, String> {
+        let context = vec![self.domain];
+        self.segment_with(start, &context, case, exits, arrivals)
+    }
+
+    /// Checks the obligations of one segment from `start` under `context`: invariants
+    /// (and the measure) at every arrival, the spec's observations at every exit, and
+    /// no path that does neither.
+    fn segment_with(
+        &mut self,
+        start: &Start,
+        context: &[Term],
+        case: Option<u64>,
+        exits: &Summary,
+        arrivals: &[(usize, State)],
+    ) -> Result<Option<Verdict>, String> {
+        let from = match start {
+            Start::Entry => None,
+            Start::Cut { header, .. } => Some(*header),
+        };
+        let reaching = if from.is_some() { Obligation::Consecution } else { Obligation::Initiation };
+        let mut broken = Vec::new();
+        let mut decreasing = Vec::new();
+        let mut covered = vec![exits.success, exits.looped];
+        for (header, state) in arrivals {
+            covered.push(state.path);
+            let holds = self.invariant(*header, state)?;
+            let fails = self.s().not(holds);
+            broken.push(self.s().and2(state.path, fails));
+            if let Start::Cut { measure: Some(before), .. } = start
+                && let Some(after) = self.measure(*header, state)?
+            {
+                let signed = self.plan.loops[header].variant.as_ref().is_some_and(|v| v.signed);
+                let less = if signed { self.s().bvslt(after, *before) } else { self.s().bvult(after, *before) };
+                let stays = self.s().not(less);
+                decreasing.push(self.s().and2(state.path, stays));
+            }
+        }
+        let different = exits.different(&mut self.engine.s, &self.spec);
+        let spec_success = self.spec.success;
+        let spec_fails = self.s().not(spec_success);
+        let wrong = self.s().or2(different, spec_fails);
+        let post = self.s().and2(exits.success, wrong);
+        let any = self.s().or(&covered);
+        let fault = self.s().not(any);
+        let checks = [
+            (Obligation::UncutCycle, exits.looped),
+            (reaching, self.engine.s.or(&broken)),
+            (Obligation::Termination, self.engine.s.or(&decreasing)),
+            (Obligation::Postcondition, post),
+            (Obligation::Fault, fault),
+        ];
+        for (obligation, violation) in checks {
+            if is_false(&self.engine.s, violation) {
+                continue;
+            }
+            if let Some(model) = self.query(context, violation, from, case)? {
+                // A witness inside a resource cutoff is not a failure of the annotations.
+                if self.holds(&model, exits.clipped) {
+                    return Err("inductive verification incomplete: block or path-state budget exhausted".into());
+                }
+                return self.failure(&model, obligation, start, case, Some(arrivals)).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    fn holds(&self, model: &Model, t: Term) -> bool {
+        model.eval_bool(&self.engine.s, t) == Some(true)
+    }
+
+    /// Checks `context ∧ violation`: `None` when unsatisfiable (recorded with its
+    /// certificate), the model otherwise.
+    fn query(&mut self, context: &[Term], violation: Term, from: Option<usize>, case: Option<u64>) -> Result<Option<Model>, String> {
+        let s = &mut self.engine.s;
+        s.push();
+        for &c in context {
+            s.assert(c);
+        }
+        let outcome = if self.limits.drat {
+            s.assert(violation);
+            s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive).and_then(|cnf| {
+                match query(cnf.cnf(), self.limits.max_ticks)? {
+                    Certified::Unsat(proof) => Ok(Err(Certificate::Drat(proof))),
+                    Certified::Sat(bits) => s.certified_model(&cnf, &bits).map(Ok).map_err(inconclusive),
+                }
+            })
+        } else {
+            match s.check_sat_assuming(&[violation]) {
+                SolveResult::Unsat(UnsatCert::SmtUnsat) => Ok(Err(Certificate::SmtUnsat)),
+                SolveResult::Unsat(UnsatCert::Exhaustive { domain_size }) => Ok(Err(Certificate::Exhaustive { domain_size })),
+                SolveResult::Unknown(reason) => Err(inconclusive_at(reason, from)),
+                SolveResult::Sat(model) => Ok(Ok(model)),
+            }
+        };
+        s.pop(1);
+        match outcome? {
+            Err(certificate) => {
+                self.queries.push(ObligationProof { from, case, certificate });
+                Ok(None)
+            }
+            Ok(model) => Ok(Some(model)),
+        }
+    }
+
+    /// The witness of a failed obligation, decoded and replayed concretely.
+    fn failure(
+        &mut self,
+        model: &Model,
+        obligation: Obligation,
+        start: &Start,
+        case: Option<u64>,
+        _arrivals: Option<&[(usize, State)]>,
+    ) -> Result<Verdict, String> {
+        let contract = self.engine.contract;
+        let inputs = self.entry.decode(&self.engine.s, model, contract)?;
+        let budget = u64::try_from(self.limits.max_blocks).unwrap_or(u64::MAX);
+        let (from, block, values, state) = match start {
+            Start::Entry => {
+                // Binary parameters bound as at entry.
+                let start = self.engine.start(self.binary, &self.entry, Side::Binary);
+                let values = self.concrete_values(model, &start)?;
+                (None, 0, values, inputs.clone())
+            }
+            Start::Cut { header, state, .. } => {
+                let cut = self.cut_state(model, *header, state)?;
+                let values = self.concrete_values(model, state)?;
+                let case_state = cut.state.clone();
+                (Some(cut), *header, values, case_state)
+            }
+        };
+        let replay = if obligation == Obligation::SplitRange {
+            let Some(cut) = &from else { return Err("split range obligation without a cut point".into()) };
+            StepReplay::Start { invariant: self.concrete_invariant(cut.header, &inputs, cut)? }
+        } else {
+            match step(self.binary, contract, block, values, &state, &inputs.registers, &self.plan.cuts, &self.plan.uncut, budget) {
+                Err(error) => StepReplay::Failed(error),
+                Ok(StepEnd::Uncut { from, to }) => StepReplay::UncutCycle { from, to },
+                Ok(StepEnd::Exit(binary)) => {
+                    let spec = spec_observations(self.spec_function, contract, &inputs, budget)
+                        .map_err(|e| format!("spec replay of the witness: {e}"))?;
+                    StepReplay::Exited { binary, spec }
+                }
+                Ok(StepEnd::Cut { block, params, state }) => {
+                    let arrived = CutState { header: block, state, params };
+                    let invariant = self.concrete_invariant(block, &inputs, &arrived)?;
+                    let (measure_before, measure_after) = match &from {
+                        Some(cut) if self.plan.termination => (
+                            self.concrete_measure(cut.header, &inputs, cut)?,
+                            self.concrete_measure(block, &inputs, &arrived)?,
+                        ),
+                        _ => (None, None),
+                    };
+                    StepReplay::Arrived { header: block, state: arrived, invariant, measure_before, measure_after }
+                }
+            }
+        };
+        let reproduced = match (&replay, obligation) {
+            (StepReplay::Start { invariant }, Obligation::SplitRange) => *invariant,
+            (StepReplay::Arrived { invariant: false, .. }, Obligation::Initiation | Obligation::Consecution) => true,
+            (StepReplay::Arrived { measure_before: Some(before), measure_after: Some(after), .. }, Obligation::Termination) => {
+                let signed = self.plan.loops.values().find_map(|a| a.variant.as_ref()).is_some_and(|v| v.signed);
+                let (b, a) = (bv_of(before), bv_of(after));
+                !(if signed { a.slt(&b) } else { a.ult(&b) })
+            }
+            (StepReplay::Exited { binary, spec }, Obligation::Postcondition) => binary != spec,
+            (StepReplay::Failed(_), Obligation::Fault | Obligation::Postcondition) => true,
+            (StepReplay::UncutCycle { .. }, Obligation::UncutCycle) => true,
+            _ => false,
+        };
+        if !reproduced {
+            return Err(format!("{obligation:?} witness did not reproduce in concrete replay: {replay:?}"));
+        }
+        // Whatever the obligation, the witness's entry inputs are a real input: when the
+        // whole run from them mismatches, that is a counterexample of the contract (it
+        // does not depend on the invariant).
+        if let Ok((binary_outputs, spec_outputs)) = crate::spec::replay(self.binary, self.spec_function, contract, &inputs, budget)
+            && binary_outputs != spec_outputs
+        {
+            return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
+                inputs, binary_outputs, spec_outputs, case: None,
+            })));
+        }
+        Ok(Verdict::InvariantFailed(Box::new(InvariantFailure { obligation, inputs, from, case, replay })))
+    }
+
+    /// The concrete values a replay starting in `state` needs: every bound value.
+    fn concrete_values(&self, model: &Model, state: &State) -> Result<HashMap<ValueId, Bits>, String> {
+        state.values.iter().map(|(&id, &term)| {
+            let value = model.eval_bv(&self.engine.s, term).ok_or("value without a model value")?;
+            Ok((id, bits_of(&value)?))
+        }).collect()
+    }
+
+    /// The cut point state of the witness: registers, parameters and memory bytes.
+    fn cut_state(&mut self, model: &Model, header: usize, state: &State) -> Result<CutState, String> {
+        let contract = self.engine.contract;
+        let s = &mut self.engine.s;
+        let registers = state.registers.iter().map(|(&reg, &term)| {
+            let value = model.eval_bv(s, term).ok_or("register without a model value")?;
+            Ok((reg, bits_of(&value)?))
+        }).collect::<Result<BTreeMap<_, _>, String>>()?;
+        let params = self.binary.blocks[header].params.iter().map(|p| {
+            let term = state.values[&p.id];
+            bits_of(&model.eval_bv(s, term).ok_or("parameter without a model value")?)
+        }).collect::<Result<Vec<_>, String>>()?;
+        let mut memory = Vec::with_capacity(contract.regions.len());
+        for (region, &array) in contract.regions.iter().zip(&state.memory) {
+            let mut bytes = Vec::with_capacity(region.bytes.len());
+            for address in region.base..region.base + region.bytes.len() as u64 {
+                let at = s.bv_u64(address, 64);
+                let byte = read_bytes(s, array, at, 1, ast::Endian::Little);
+                bytes.push(model.eval_bv(s, byte).ok_or("memory byte without a model value")?.low_u64() as u8);
+            }
+            memory.push(bytes);
+        }
+        Ok(CutState { header, state: Case { registers, memory }, params })
+    }
+
+    /// The concrete arguments of an annotation function at a cut state.
+    fn concrete_args(&self, header: usize, inputs: &Case, cut: &CutState, args: &[CutValue]) -> Result<Vec<Bits>, String> {
+        let contract = self.engine.contract;
+        let word = |memory: &[Vec<u8>], word: MemoryWord| -> Result<Bits, String> {
+            let len = usize::from(word.width.bits() / 8);
+            let (region, offset) = contract.locate(word.address, len).ok_or("memory word outside the regions")?;
+            let bytes = &memory[region][offset..offset + len];
+            Ok(match word.endian {
+                ast::Endian::Little => Bits::from_le_bytes(word.width, bytes),
+                ast::Endian::Big => Bits::from_be_bytes(word.width, bytes),
+            })
+        };
+        args.iter().map(|&arg| match arg {
+            CutValue::Entry(reg) => inputs.registers.get(&reg).cloned().ok_or_else(|| format!("entry r{} missing", reg.0)),
+            CutValue::Register(reg) => {
+                cut.state.registers.get(&reg).cloned().ok_or_else(|| format!("r{} undefined at bb{header}", reg.0))
+            }
+            CutValue::Param(index) => cut.params.get(index).cloned().ok_or_else(|| "cut parameter out of range".into()),
+            CutValue::Memory(w) => word(&cut.state.memory, w),
+            CutValue::EntryMemory(w) => word(&inputs.memory, w),
+        }).collect()
+    }
+
+    fn concrete_invariant(&self, header: usize, inputs: &Case, cut: &CutState) -> Result<bool, String> {
+        let invariant = &self.plan.loops.get(&header).ok_or("arrival at an unannotated block")?.invariant;
+        let args = self.concrete_args(header, inputs, cut, &invariant.args)?;
+        Ok(evaluate(&invariant.function, &args)?[0].low_u64() & 1 == 1)
+    }
+
+    fn concrete_measure(&self, header: usize, inputs: &Case, cut: &CutState) -> Result<Option<Bits>, String> {
+        let Some(variant) = &self.plan.loops.get(&header).ok_or("arrival at an unannotated block")?.variant else {
+            return Ok(None);
+        };
+        let args = self.concrete_args(header, inputs, cut, &variant.args)?;
+        Ok(evaluate(&variant.function, &args)?.into_iter().next())
+    }
+}
+
+fn inconclusive_at(reason: Reason, from: Option<usize>) -> String {
+    match from {
+        None => format!("{} (initiation)", inconclusive(reason)),
+        Some(header) => format!("{} (obligations from bb{header})", inconclusive(reason)),
+    }
+}
+
+/// A pure function's return values in the IR interpreter.
+fn evaluate(function: &Function, args: &[Bits]) -> Result<Vec<Bits>, String> {
+    struct NoEvents;
+    impl ir_eval::MachineEnv for NoEvents {
+        fn event(&mut self, _: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {
+            Err("annotation functions are pure".into())
+        }
+    }
+    let executable = ir_eval::Executable::new(function)?;
+    let mut machine = executable.start(args)?;
+    match machine.run(&mut NoEvents, 1 << 20)? {
+        ir_eval::Exit::Return(values) => Ok(values),
+        other @ (ir_eval::Exit::IndirectJump(_) | ir_eval::Exit::Call(_) | ir_eval::Exit::Trap(_)) => {
+            Err(format!("annotation function exited with {other:?}"))
+        }
+    }
+}

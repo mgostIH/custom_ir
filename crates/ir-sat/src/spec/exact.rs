@@ -23,9 +23,13 @@ type Registers = BTreeMap<RegId, Term>;
 /// One byte-array term per region (unused for write-only MMIO).
 type Memory = Vec<Term>;
 
+mod inductive;
+
 /// Check whether every contract input completes on both sides with equal observations.
 /// `max_blocks` counts block entries along a path; `max_states` bounds exploration per side.
 /// Unexplored exits are not successful exits, even when both sides hit the same limit.
+/// With loop annotations in the contract, the binary is proved inductively instead (see
+/// [`super::LoopAnnotation`]); the limits then bound each segment between cut points.
 pub fn exact(
     binary: &Function,
     spec: &Function,
@@ -38,6 +42,9 @@ pub fn exact(
         return Err("exact mapped byte budget exhausted".into());
     }
     contract.validate(binary, spec)?;
+    if !contract.loops.is_empty() {
+        return inductive::prove(binary, spec, contract, limits);
+    }
     let config = Config {
         tick_limit: Some(limits.max_ticks),
         gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
@@ -204,6 +211,14 @@ struct Paths {
     clipped: Term,
     max_blocks: usize,
     remaining: usize,
+    /// Cut point blocks (inductive mode): a path entering one stops there.
+    cuts: Vec<bool>,
+    /// States that entered a cut point, by block, merged where joinable.
+    arrivals: Vec<(usize, State)>,
+    /// Edges closing a cycle that avoids every cut point (inductive mode): a path taking
+    /// one stops, and its condition joins `looped`.
+    uncut: std::collections::BTreeSet<(usize, usize)>,
+    looped: Term,
 }
 
 impl Paths {
@@ -243,15 +258,27 @@ impl Paths {
     }
 
     /// Follows `edge` out of block `from` (in `epoch`), one more block entry on each
-    /// path. Returns the merge work.
+    /// path; an edge into a cut point records an arrival instead. Returns the merge work.
     fn edge(&mut self, s: &mut Terms, f: &Function, (from, epoch): (usize, usize), mut depths: Depths, mut state: State, edge: &Edge) -> usize {
         if is_false(s, state.path) {
             return 0;
         }
         let block = edge.block.0 as usize;
+        if self.uncut.contains(&(from, block)) {
+            self.looped = s.or2(self.looped, state.path);
+            return 0;
+        }
         // Evaluate all incoming values before replacing any parameter (including loop phis).
         let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
         state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
+        if self.cuts.get(block) == Some(&true) {
+            let work = state.size();
+            match self.arrivals.iter_mut().find(|(at, queued)| *at == block && queued.joinable(&state)) {
+                Some((_, queued)) => queued.join(s, state),
+                None => self.arrivals.push((block, state)),
+            }
+            return work;
+        }
         let epoch = epoch + usize::from(back_edge(&self.rank, from, block));
         depths.step();
         self.push(s, Cursor { state, depths, block, next_inst: 0, epoch })
@@ -373,11 +400,14 @@ impl Engine<'_> {
         side: Side,
         limits: ExactLimits,
     ) -> Result<Summary, String> {
+        let state = self.start(function, entry, side);
+        Ok(self.explore(function, 0, state, entry, side, limits, &[], &Default::default())?.0)
+    }
+
+    /// The state at `function`'s entry: its parameters bound to the contract sources.
+    fn start(&mut self, function: &Function, entry: &Entry, side: Side) -> State {
         let c = self.contract;
-        let (args, bus, exit) = match side {
-            Side::Binary => (&c.binary_args, c.binary_bus, c.binary_exit),
-            Side::Spec => (&c.spec_args, c.spec_bus, BinaryExit::Return),
-        };
+        let args = match side { Side::Binary => &c.binary_args, Side::Spec => &c.spec_args };
         let values = function.params.iter().zip(args).map(|(param, source)| {
             let value = match source {
                 Source::Constant(bits) => word::constant(&mut self.s, bits),
@@ -386,16 +416,39 @@ impl Engine<'_> {
             };
             (param.id, value)
         }).collect();
-        let state = State {
+        State {
             path: self.s.tt(), values, registers: entry.registers.clone(),
             memory: entry.memory.clone(), stores: Vec::new(),
+        }
+    }
+
+    /// Explores `function` from the start of `block` in `state`: the exits' summary and
+    /// the states entering the `cuts` blocks (never re-entering `block` itself unless it
+    /// is a cut, as an arrival).
+    #[allow(clippy::too_many_arguments)]
+    fn explore(
+        &mut self,
+        function: &Function,
+        block: usize,
+        state: State,
+        entry: &Entry,
+        side: Side,
+        limits: ExactLimits,
+        cuts: &[bool],
+        uncut: &std::collections::BTreeSet<(usize, usize)>,
+    ) -> Result<(Summary, Vec<(usize, State)>), String> {
+        let c = self.contract;
+        let (bus, exit) = match side {
+            Side::Binary => (c.binary_bus, c.binary_exit),
+            Side::Spec => (c.spec_bus, BinaryExit::Return),
         };
         let mut paths = Paths {
             frontier: Frontier::new(), rank: rpo_ranks(function), clipped: self.s.ff(),
-            max_blocks: limits.max_blocks, remaining: limits.max_states,
+            max_blocks: limits.max_blocks, remaining: limits.max_states, cuts: cuts.to_vec(), arrivals: Vec::new(),
+            uncut: uncut.clone(), looped: self.s.ff(),
         };
         let depths = Depths::new(&mut self.s, 1);
-        paths.push(&mut self.s, Cursor { state, block: 0, depths, next_inst: 0, epoch: 0 });
+        paths.push(&mut self.s, Cursor { state, block, depths, next_inst: 0, epoch: 0 });
         let mut result = Summary::new(&mut self.s);
         'path: while let Some(Cursor { mut state, block, depths, next_inst, epoch }) = paths.pop(&mut self.s) {
             let from = (block, epoch);
@@ -502,7 +555,8 @@ impl Engine<'_> {
             }
         }
         result.clipped = paths.clipped;
-        Ok(result)
+        result.looped = paths.looped;
+        Ok((result, paths.arrivals))
     }
 
     fn fork(&mut self, state: &State) -> Result<State, String> {
@@ -698,6 +752,8 @@ struct Slot {
 struct Summary {
     success: Term,
     clipped: Term,
+    /// Paths that took an uncut cycle edge (inductive mode).
+    looped: Term,
     values: Vec<Term>,
     stores: Vec<Slot>,
 }
@@ -705,7 +761,7 @@ struct Summary {
 impl Summary {
     fn new(s: &mut Terms) -> Self {
         let none = s.ff();
-        Self { success: none, clipped: none, values: Vec::new(), stores: Vec::new() }
+        Self { success: none, clipped: none, looped: none, values: Vec::new(), stores: Vec::new() }
     }
 
     fn finish(&mut self, s: &mut Terms, path: Term, values: Vec<Term>, stores: Vec<Event>) {

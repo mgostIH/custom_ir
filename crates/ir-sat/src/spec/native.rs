@@ -1,10 +1,13 @@
 mod cases;
 mod host;
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
 
 use ir_core::{
-    ast::{Bits, Function, Op, RegId},
+    ast::{Bits, BlockId, Function, Op, RegId, ValueId},
     provenance::Site,
 };
 use ir_cranelift::{CompileOptions, MAX_FAST_REGIONS, Native};
@@ -18,6 +21,137 @@ use super::{
     BinaryExit, Bus, Case, Contract, Counterexample, DifferentialOptions, Observations, Output,
     RegionKind, Source, Verdict, WordInit,
 };
+
+/// Where one concrete step of the binary (see [`step`]) ended.
+pub(super) enum StepEnd {
+    /// It entered cut block `block` with these parameter values, registers and memory.
+    Cut { block: usize, params: Vec<Bits>, state: Case },
+    /// It completed with these observations.
+    Exit(Observations),
+    /// It took the edge `from -> to`, which closes a cycle avoiding every cut point.
+    Uncut { from: usize, to: usize },
+}
+
+/// Runs `binary` in the IR interpreter from the start of `block` (with `values` bound)
+/// in the registers and memory of `state`, until it enters a block of `cuts` or exits.
+/// `entry` holds the entry registers (for the preserved-register observations).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step(
+    binary: &Function,
+    c: &Contract,
+    block: usize,
+    values: HashMap<ValueId, Bits>,
+    state: &Case,
+    entry: &BTreeMap<RegId, Bits>,
+    cuts: &[bool],
+    uncut: &std::collections::BTreeSet<(usize, usize)>,
+    block_budget: u64,
+) -> Result<StepEnd, String> {
+    let executable = Executable::new(binary)?;
+    let block_id = BlockId(u32::try_from(block).map_err(|_| "block index out of range")?);
+    let mut machine = executable.resume(block_id, values)?;
+    let mut memory = Backing::all(c);
+    Backing::reset_all(&mut memory, state);
+    let mut registers = state.registers.clone();
+    let mut stores = Vec::new();
+    let mut end = None;
+    {
+        let mut host = Host::new(c, c.binary_bus, &memory, &mut registers, &mut stores, 0);
+        'blocks: for _ in 0..block_budget {
+            loop {
+                let at = match machine.site() {
+                    Some(Site::Term(block)) => Some(block.0 as usize),
+                    Some(Site::Inst(..)) | None => None,
+                };
+                if let Step::Exit(exit) = machine.step(&mut host)? {
+                    end = Some(Ok(exit));
+                    break 'blocks;
+                }
+                if let Some(from) = at {
+                    if let Some(Site::Inst(next, _) | Site::Term(next)) = machine.site() {
+                        let to = next.0 as usize;
+                        if uncut.contains(&(from, to)) {
+                            end = Some(Err(StepEnd::Uncut { from, to }));
+                            break 'blocks;
+                        }
+                        if cuts.get(to) == Some(&true) {
+                            end = Some(Err(StepEnd::Cut { block: to, params: Vec::new(), state: Case { registers: BTreeMap::new(), memory: Vec::new() } }));
+                            break 'blocks;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    match end.ok_or("interpreter block budget exhausted")? {
+        Err(StepEnd::Cut { block: cut, .. }) => {
+            let params = binary.blocks[cut].params.iter()
+                .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
+                .collect::<Result<_, _>>()?;
+            let memory = memory.iter().map(Backing::bytes).collect();
+            Ok(StepEnd::Cut { block: cut, params, state: Case { registers, memory } })
+        }
+        Err(other) => Ok(other),
+        Ok(exit) => {
+            let mut observations = Observations { outputs: Vec::new(), preserved: Vec::new(), stores };
+            observe(c, Side::Binary, exit, &registers, &memory, entry, &mut observations)?;
+            Ok(StepEnd::Exit(observations))
+        }
+    }
+}
+
+/// The spec's observations on the entry `case`, in the IR interpreter.
+pub(super) fn spec_observations(spec: &Function, c: &Contract, case: &Case, block_budget: u64) -> Result<Observations, String> {
+    let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
+    let mut state = State::new(c);
+    let mut expected = empty_observations(c);
+    state.run(case, Side::Spec, 0, &mut expected, |args, host| interpret(&spec, args, host, block_budget))
+        .map_err(|error| format!("spec replay: {error}"))?;
+    Ok(expected)
+}
+
+/// Fills the outputs and preserved registers of `out` (its stores are the caller's)
+/// for a run that ended with `exit` in `registers` and `memory`; `entry` holds the
+/// entry registers (the spec side's preserved values).
+fn observe(
+    c: &Contract,
+    side: Side,
+    exit: Exit,
+    registers: &BTreeMap<RegId, Bits>,
+    memory: &[Backing],
+    entry: &BTreeMap<RegId, Bits>,
+    out: &mut Observations,
+) -> Result<(), String> {
+    let returns = match (side.exit(c), exit) {
+        (BinaryExit::Return, Exit::Return(values)) => values,
+        (BinaryExit::Indirect(expected), Exit::IndirectJump(actual)) if expected == actual => Vec::new(),
+        (expected, actual) => return Err(format!("wrong exit: expected {expected:?}, got {actual:?}")),
+    };
+    out.outputs.clear();
+    for &(left, right) in &c.outputs {
+        let location = match side {
+            Side::Binary => left,
+            Side::Spec => right,
+        };
+        out.outputs.push(match location {
+            Output::Return(index) => {
+                returns.get(index).cloned().ok_or_else(|| format!("missing return value {index}"))?
+            }
+            Output::Register(reg) => register(registers, reg)?,
+            Output::Memory(word) => raw_word(c, memory, word)?,
+        });
+    }
+    let preserved = match side {
+        Side::Binary => registers,
+        Side::Spec => entry,
+    };
+    out.preserved.clear();
+    for &reg in &c.preserved {
+        out.preserved.push(register(preserved, reg)?);
+    }
+    Ok(())
+}
 
 /// Test the contracted observations with repeatable edge cases and random inputs.
 /// A mismatch is a counterexample; a successful sample is not a proof.
@@ -276,38 +410,6 @@ impl<'a> State<'a> {
             fast_count,
         );
         let exit = execute(&self.args, &mut host)?;
-        let returns = match (side.exit(c), exit) {
-            (BinaryExit::Return, Exit::Return(values)) => values,
-            (BinaryExit::Indirect(expected), Exit::IndirectJump(actual)) if expected == actual => {
-                Vec::new()
-            }
-            (expected, actual) => {
-                return Err(format!("wrong exit: expected {expected:?}, got {actual:?}"));
-            }
-        };
-        observations.outputs.clear();
-        for &(left, right) in &c.outputs {
-            let location = match side {
-                Side::Binary => left,
-                Side::Spec => right,
-            };
-            observations.outputs.push(match location {
-                Output::Return(index) => returns
-                    .get(index)
-                    .cloned()
-                    .ok_or_else(|| format!("missing return value {index}"))?,
-                Output::Register(reg) => register(&self.registers, reg)?,
-                Output::Memory(word) => raw_word(c, &self.memory, word)?,
-            });
-        }
-        let preserved = match side {
-            Side::Binary => &self.registers,
-            Side::Spec => &case.registers,
-        };
-        observations.preserved.clear();
-        for &reg in &c.preserved {
-            observations.preserved.push(register(preserved, reg)?);
-        }
-        Ok(())
+        observe(c, side, exit, &self.registers, &self.memory, &case.registers, observations)
     }
 }

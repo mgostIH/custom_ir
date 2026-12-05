@@ -100,6 +100,22 @@ impl<'a> Executable<'a> {
             stopped: false,
         })
     }
+
+    /// A machine about to execute `block` from its first instruction with `values`
+    /// bound (the block's parameters and every value it or its successors read before
+    /// defining), as if control had just entered the block. Used to replay one step
+    /// of a loop from a recorded state.
+    pub fn resume(&self, block: BlockId, values: HashMap<ValueId, Bits>) -> Result<Machine<'a>, String> {
+        let target = self.function.blocks.get(block.0 as usize).ok_or("resume block out of range")?;
+        for param in &target.params {
+            match values.get(&param.id) {
+                Some(value) if value.width() == param.width => {}
+                Some(_) => return Err("incorrect resume parameter width".into()),
+                None => return Err("missing resume parameter".into()),
+            }
+        }
+        Ok(Machine { function: self.function, block, ip: 0, values, scratch: Vec::new(), stopped: false })
+    }
 }
 
 pub struct Machine<'a> {

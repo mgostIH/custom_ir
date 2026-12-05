@@ -29,7 +29,10 @@ fn bits(width: Width, value: u64) -> Bits {
 fn counterexample(verdict: Verdict) -> Box<Counterexample> {
     match verdict {
         Verdict::Counterexample(example) => example,
-        other @ (Verdict::DifferentialPassed { .. } | Verdict::ProvedEquivalent { .. }) => {
+        other @ (Verdict::DifferentialPassed { .. }
+        | Verdict::ProvedEquivalent { .. }
+        | Verdict::ProvedPartial { .. }
+        | Verdict::InvariantFailed(_)) => {
             panic!("expected a counterexample, got {other:?}")
         }
     }

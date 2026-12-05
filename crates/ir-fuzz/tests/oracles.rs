@@ -252,6 +252,7 @@ fn sat_check(case: &Case, input: &Input, expected: &Snapshot) -> Result<(), Stri
         Verdict::ProvedEquivalent { .. } => Ok(()),
         Verdict::Counterexample(counterexample) => Err(format!("SAT counterexample: {counterexample:?}")),
         Verdict::DifferentialPassed { .. } => Err("exact check returned a differential verdict".into()),
+        Verdict::ProvedPartial { .. } | Verdict::InvariantFailed(_) => Err("exact check without loop annotations returned an inductive verdict".into()),
     }
 }
 

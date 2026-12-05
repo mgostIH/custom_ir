@@ -1,14 +1,14 @@
 use std::{collections::BTreeSet, path::Path};
 
 use arch_gba::{ARM, THUMB};
-use ir_core::ast::ContextId;
+use ir_core::ast::{ContextId, RegId};
 use ir_sat::spec::{DifferentialOptions, ExactLimits};
 
 use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
-       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [OPTIONS]\n\
+       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive] [--entry-range rN=LO:HI] [OPTIONS]\n\
 \n\
 Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
@@ -25,6 +25,9 @@ Options:\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
   --proof-dir DIR                          DRAT-certified proof: write miter.cnf and proof.drat\n\
+  --inductive                              demo loop proof from built-in invariants at cut points\n\
+                                           (division helpers) instead of unrolling\n\
+  --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..12) to LO..HI\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
   --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
@@ -49,7 +52,7 @@ pub(super) enum Input<'a> {
     Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
     /// `real` is `Some` for `--real`, holding an explicit `--checkout` if given;
     /// otherwise the checkout comes from `POKEEMERALD_DIR`.
-    Demo { name: &'a str, real: Option<Option<&'a Path>>, mutant: bool },
+    Demo { name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, entry_range: Option<EntryRange> },
 }
 
 pub(super) enum Check<'a> {
@@ -77,7 +80,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
-    let mut export_summary = None;
+    let (mut export_summary, mut entry_range) = (None, None);
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
@@ -105,7 +108,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--symbol" => symbol = Some(value()?),
             "--demo" => demo = Some(value()?),
             "--checkout" => checkout = Some(Path::new(value()?)),
-            "--real" | "--mutant" | "--fixture" | "--assume-aligned-loads" => (),
+            "--entry-range" => entry_range = Some(EntryRange::parse(value()?)?),
+            "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
@@ -128,6 +132,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let aligned = seen.contains("--assume-aligned-loads");
     let fixture = seen.contains("--fixture");
     let mutant = seen.contains("--mutant");
+    let inductive = seen.contains("--inductive");
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
     let real = seen.contains("--real").then_some(checkout);
     let input = if let Some(name) = demo {
@@ -136,9 +141,11 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         {
             return Err("--demo supplies its own guest, spec, and contract".into());
         }
-        Input::Demo { name, real, mutant }
+        Input::Demo { name, real, mutant, inductive, entry_range }
     } else {
-        if real.is_some() || mutant { return Err("--real and --mutant require --demo".into()); }
+        if real.is_some() || mutant || inductive || entry_range.is_some() {
+            return Err("--real, --mutant, --inductive and --entry-range require --demo".into());
+        }
         let guest = match (guest_ir, elf, rom, entry, symbol, mode, fixture) {
             (Some(path), None, None, None, None, None, false) => {
                 if aligned || seen.contains("--lift-budget") {
@@ -179,9 +186,10 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             }
         }
     };
+    if inductive && !matches!(check, Check::Exact { .. }) { return Err("--inductive requires --sat".into()); }
     if export_summary.is_some() {
-        let Input::Demo { name, real: Some(_), mutant: false } = input else {
-            return Err("--export-summary requires a real, non-mutated --demo".into());
+        let Input::Demo { name, real: Some(_), mutant: false, entry_range: None, .. } = input else {
+            return Err("--export-summary requires a real, non-mutated --demo on its full domain".into());
         };
         if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
         if !matches!(check, Check::Differential(test) if test.cases >= 10_000) {
@@ -190,6 +198,24 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         super::demo::check_export(name)?;
     }
     Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary }))
+}
+
+/// `--entry-range rN=LO:HI`: one demo entry register narrowed to an inclusive range.
+#[derive(Clone, Copy)]
+pub(super) struct EntryRange { pub register: RegId, pub lo: u64, pub hi: u64 }
+
+impl EntryRange {
+    fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("--entry-range expects rN=LO:HI with N in 0..12 and LO <= HI <= 0xffffffff, got {text:?}");
+        let (register, range) = text.split_once('=').ok_or_else(bad)?;
+        let (lo, hi) = range.split_once(':').ok_or_else(bad)?;
+        let index: u16 = register.strip_prefix('r').and_then(|n| n.parse().ok()).filter(|&n| n <= 12).ok_or_else(bad)?;
+        let (lo, hi) = (integer(lo, "--entry-range")?, integer(hi, "--entry-range")?);
+        if lo > hi || hi > u64::from(u32::MAX) {
+            return Err(bad());
+        }
+        Ok(Self { register: RegId(index), lo, hi })
+    }
 }
 
 pub(super) fn gba_mode(text: &str) -> Result<ContextId, String> {

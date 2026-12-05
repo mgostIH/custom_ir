@@ -1,4 +1,7 @@
-use ir_sat::spec::{Case, DifferentialOptions, ExactLimits, Verdict, differential, differential_with_register_cases, exact, replay};
+use ir_sat::spec::{
+    Case, Certificate, DifferentialOptions, ExactLimits, Obligation, StepReplay, Verdict, differential, differential_with_register_cases,
+    exact, replay,
+};
 
 use super::*;
 
@@ -160,6 +163,67 @@ fn hold_effect_dispatches_to_sanitizer_and_reads_table() -> Result<(), String> {
             assert_eq!(guest, expected);
             let result = if name == "SanitizeItemId" { index } else { (index * 197 + 19) & 255 };
             assert_eq!(guest.outputs, [word(result)]);
+        }
+    }
+    Ok(())
+}
+
+/// The fixture's restoring-division loop proves inductively (with termination) for all
+/// 2^64 inputs, one step per loop count instead of 32 unrolled iterations.
+#[test]
+fn division_helpers_prove_inductively() -> Result<(), String> {
+    for name in ["__udivsi3", "__divsi3", "__modsi3"] {
+        let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
+        contract.loops = loop_annotations(name, None, &binary)?;
+        let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
+        assert!(
+            matches!(&verdict, Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } if proof.termination),
+            "{name}: {verdict:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Against a mutant spec the inductive mode returns a real counterexample (it replays
+/// from the entry). Weakened invariants fail with one-step witnesses the interpreter
+/// reproduces, without a contract mismatch: without the remainder clause the last step
+/// can exit with a wrong quotient; with the quotient clause only at the last count, the
+/// step before it can arrive outside the invariant.
+#[test]
+fn division_loop_refutations_replay() -> Result<(), String> {
+    let name = "__udivsi3";
+    let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
+    contract.loops = loop_annotations(name, None, &binary)?;
+    let mutant = load(name, None, true, false, 4096, false)?.spec;
+    let Verdict::Counterexample(item) = exact(&binary, &mutant, &contract, ExactLimits::default())? else {
+        return Err("the mutant spec is not refuted by a counterexample".into());
+    };
+    let (binary_outputs, spec_outputs) = replay(&binary, &mutant, &contract, &item.inputs, 8192)?;
+    assert_ne!(binary_outputs, spec_outputs);
+
+    let invariant = loops::invariant(Kind::UnsignedDiv);
+    for (weakened, obligation) in [
+        (invariant.replace("%a4: bv1 = and %a3, %rem_ok", "%a4: bv1 = or %a3, 0:bv1"), Obligation::Postcondition),
+        (
+            invariant.replace(
+                "%quo_ok: bv1 = eq %r0, %want",
+                "%exact: bv1 = eq %r0, %want\n    %early: bv1 = ult 1:bv32, %r3\n    %quo_ok: bv1 = or %exact, %early",
+            ),
+            Obligation::Consecution,
+        ),
+    ] {
+        contract.loops[0].invariant.function = text::parse(&weakened)?;
+        let Verdict::InvariantFailed(failure) = exact(&binary, &spec, &contract, ExactLimits::default())? else {
+            return Err(format!("the weakened invariant is not refuted by {obligation:?}"));
+        };
+        assert_eq!(failure.obligation, obligation);
+        assert!(failure.from.as_ref().is_some_and(|cut| cut.header == 10) && failure.case.is_some());
+        match &failure.replay {
+            StepReplay::Exited { binary, spec } => assert_ne!(binary, spec),
+            StepReplay::Arrived { header, invariant, .. } => assert!(*header == 10 && !invariant),
+            other @ (StepReplay::Failed(_) | StepReplay::UncutCycle { .. } | StepReplay::Start { .. }) => {
+                return Err(format!("unexpected replay {other:?}"));
+            }
         }
     }
     Ok(())
