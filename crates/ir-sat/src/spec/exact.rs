@@ -494,8 +494,7 @@ impl Engine<'_> {
                     }
                     Op::Fp(fp) => {
                         let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
-                        let width = usize::from(fp.format.width().bits());
-                        self.spend(width.saturating_mul(width).saturating_mul(8))?;
+                        self.spend(word::fp_work(*fp))?;
                         let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else { continue 'path };
                         // A trap is an unsuccessful exit, as `TrapExit` is.
                         let trap = self.s.or2(lowered.rounding_trap, lowered.subnormal_trap);

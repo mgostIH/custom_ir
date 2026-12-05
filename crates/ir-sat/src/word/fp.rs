@@ -124,6 +124,26 @@ fn flags_if(t: &mut Terms, b: Term, value: u64) -> Term {
     t.ite(b, on, off)
 }
 
+/// Whether `rm`, a `bv3` rounding-mode operand, traps (`TrapReason::FpRoundingMode`).
+pub(crate) fn rounding_trap(t: &mut Terms, rm: Term) -> Term {
+    let four = t.bv_u64(4, 3);
+    t.bvuge(rm, four)
+}
+
+/// Encoding work of `inst`, in the units of a bit-level operation per bit: comparisons
+/// are linear in the format, conversions and sums shift by the exponent difference,
+/// and products, quotients and roots are quadratic.
+pub(crate) fn work(inst: FpInst) -> usize {
+    let width = usize::from(inst.format.width().bits());
+    match inst.kind {
+        FpKind::Eq | FpKind::Lt | FpKind::Le | FpKind::Unordered => width,
+        FpKind::Add | FpKind::Sub | FpKind::ToInt { .. } | FpKind::FromInt { .. } | FpKind::Convert(_) => {
+            width.saturating_mul(width.ilog2() as usize).saturating_mul(8)
+        }
+        FpKind::Mul | FpKind::Div | FpKind::Sqrt | FpKind::Fma => width.saturating_mul(width).saturating_mul(8),
+    }
+}
+
 /// `Op::Fp(inst)` on `args` (operands, then the `bv3` rounding mode).
 pub(crate) fn lower(t: &mut Terms, inst: FpInst, args: &[Term]) -> Result<FpLowering, String> {
     let (&rm, raw) = args.split_last().ok_or("missing FP rounding mode")?;
@@ -131,8 +151,7 @@ pub(crate) fn lower(t: &mut Terms, inst: FpInst, args: &[Term]) -> Result<FpLowe
         return Err("FP rounding mode is not bv3".into());
     }
     let FpInst { kind, format: src, policy } = inst;
-    let four = t.bv_u64(4, 3);
-    let rounding_trap = t.bvuge(rm, four);
+    let rounding_trap = rounding_trap(t, rm);
     let mode = rounding_mode(t, rm);
     let after = policy.tininess == Tininess::After;
     let f = format(src);

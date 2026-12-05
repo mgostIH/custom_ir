@@ -71,6 +71,8 @@ pub(crate) struct Projection {
     pub imprecise: Expr,
     /// Entry values of the registers the slice reads, in register order.
     pub entry: Vec<(RegId, Expr)>,
+    /// The selected `ReadInput` replies: instruction site, source and reply.
+    pub inputs: Vec<((BlockId, usize), u32, Expr)>,
     /// `imprecise` splits into `capped`, where a ROM-table read of mapped bytes stayed
     /// unmodeled only because its table needed more than `max_table_cells` bytes, and
     /// `uncapped`, where something else is unmodeled (they may overlap).
@@ -234,6 +236,7 @@ fn build(
         uncapped: lost,
         fresh: 0,
         entry: Vec::new(),
+        inputs: Vec::new(),
     };
     for &param in &f.params {
         if needed.params.contains(&param.id) {
@@ -299,14 +302,15 @@ fn dependencies(
             extend(&mut needed, Seed::BranchCondition(block_id))?;
         }
     }
-    // An FP operation may trap, which ends the path: its operands are needed even when
-    // no output reads its results.
+    // An FP operation may trap, which ends the path: what decides that is needed even
+    // when no output reads its results (the rounding mode, and the data operands under
+    // `trap_subnormal`).
     for &block in &plan.order {
         for inst in &f.blocks[block].insts {
-            if !matches!(inst.op, Op::Fp(_)) {
-                continue;
-            }
-            for arg in &inst.args {
+            let Op::Fp(fp) = inst.op else { continue };
+            let first = if fp.policy.trap_subnormal { 0 } else { inst.args.len().saturating_sub(1) };
+            let deciding = &inst.args[first..];
+            for arg in deciding {
                 if let Operand::Value(id) = arg && seen.insert(*id) {
                     extend(&mut needed, Seed::Operand(arg))?;
                 }
@@ -398,6 +402,7 @@ struct Encoder<'a, 'i> {
     uncapped: Expr,
     fresh: usize,
     entry: Vec<(RegId, Expr)>,
+    inputs: Vec<((BlockId, usize), u32, Expr)>,
 }
 
 impl Encoder<'_, '_> {
@@ -690,21 +695,28 @@ impl Encoder<'_, '_> {
                     state.regs[index] = self.operand(&inst.args[0])?;
                 }
             }
-            Op::ReadInput(..) => {
-                if selected { self.opaque_results(inst)?; }
+            Op::ReadInput(source, _) => {
+                if selected {
+                    self.opaque_results(inst)?;
+                    if let Some(&reply) = self.values.get(&inst.results[0].id) {
+                        self.inputs.push((site, *source, reply));
+                    }
+                }
             }
             Op::ReadMem(access) => {
-                if selected {
-                    self.load(facts, site, inst, *access, state, reach)?;
-                } else if self.plain_ram {
-                    // Its value is unused, but under the RAM contract the access may
-                    // fault: the path goes on only where it does not.
+                // Under the RAM contract an ordinary access may fault whether or not its
+                // value is used: the path goes on only where it does not. (A selected
+                // access to the private frame is guarded by its frame cell instead.)
+                if self.plain_ram && (!selected || self.memory.stack_offset(site).is_none()) {
                     let address = match self.operand(&inst.args[0]) {
                         Ok(address) => Some(address),
                         Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
                         Err(Stop::Unsupported) => None,
                     };
                     self.complete_in_ram(facts, site, &inst.args[0], address, *access, reach);
+                }
+                if selected {
+                    self.load(facts, site, inst, *access, state, reach)?;
                 }
             }
             Op::WriteMem(access) => {
@@ -771,9 +783,18 @@ impl Encoder<'_, '_> {
         Ok(())
     }
 
+    /// An FP instruction: lowered for its results when selected, otherwise only for
+    /// whether it completes, which its rounding mode decides (and its data operands
+    /// under `trap_subnormal`).
     fn fp(&mut self, inst: &Inst, fp: FpInst, selected: bool, reach: &mut Expr) -> ResultOf<()> {
-        let mut args = Vec::with_capacity(inst.args.len());
-        for arg in &inst.args {
+        if !selected {
+            self.remaining_ops.charge(1)?;
+        }
+        let completion_only = !selected && !fp.policy.trap_subnormal;
+        let first = if completion_only { inst.args.len().saturating_sub(1) } else { 0 };
+        let needed = &inst.args[first..];
+        let mut args = Vec::with_capacity(needed.len());
+        for arg in needed {
             match self.operand(arg) {
                 Ok(word) => args.push(word),
                 Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
@@ -783,21 +804,29 @@ impl Encoder<'_, '_> {
                 }
             }
         }
-        // Circuits grow with the square of the format (multiplier, divider, square root).
-        let width = usize::from(fp.format.width().bits());
-        self.work.charge(width.saturating_mul(width).saturating_mul(8))?;
-        let Ok(lowered) = word::lower_fp(&mut self.s, fp, &args) else {
+        // As for a branch condition: completion that depends on the stack pointer is no
+        // exact guard (the private frame stands for any ABI-valid stack).
+        if needed.iter().any(|arg| self.uses_stack(arg)) {
             self.lose(*reach);
-            return if selected { self.opaque_results(inst) } else { Ok(()) };
+        }
+        let trap = if completion_only {
+            self.work.charge(3)?;
+            word::fp_rounding_trap(&mut self.s, args[0])
+        } else {
+            self.work.charge(word::fp_work(fp))?;
+            let Ok(lowered) = word::lower_fp(&mut self.s, fp, &args) else {
+                self.lose(*reach);
+                return if selected { self.opaque_results(inst) } else { Ok(()) };
+            };
+            if selected {
+                for (binding, word) in inst.results.iter().zip(lowered.results) {
+                    self.values.insert(binding.id, word);
+                }
+            }
+            self.s.or2(lowered.rounding_trap, lowered.subnormal_trap)
         };
-        let trap = self.s.or2(lowered.rounding_trap, lowered.subnormal_trap);
         let completes = self.s.not(trap);
         *reach = self.s.and2(*reach, completes);
-        if selected {
-            for (binding, word) in inst.results.iter().zip(lowered.results) {
-                self.values.insert(binding.id, word);
-            }
-        }
         Ok(())
     }
 
@@ -918,7 +947,8 @@ impl Encoder<'_, '_> {
         let uncapped = self.s.and2(guard, self.uncapped);
         self.check()?;
         let exact = is_false(&self.s, imprecise);
-        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry })
+        let inputs = self.inputs;
+        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs })
     }
 }
 

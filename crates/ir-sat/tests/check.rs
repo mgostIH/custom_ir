@@ -595,3 +595,98 @@ fn unused_floating_point_results_still_trap() -> Result<(), String> {
     assert!(params[0].low_u64() < 4, "{params:?}");
     Ok(())
 }
+
+const TRAP_SUBNORMAL: &str = "daz=off, ftz=off, nan=first, tininess=after, trap_subnormal=on";
+
+/// Whether an unused FP operation completes depends only on what can trap: its
+/// rounding mode, plus its data operands under `trap_subnormal`.
+#[test]
+fn unused_floating_point_data_matters_only_under_trap_subnormal() -> Result<(), String> {
+    let text = |policy: &str| format!("fn @f() -> () {{
+      entry:
+        %x: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %v: bv32, %fl: bv5 = fadd[f32, {policy}] %x, %x, 0:bv3
+        ret
+    }}");
+    let image = ReadOnlyImage::new(&[])?;
+    let [reached] = verdicts(&parse(&text("ieee"))?, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert!(matches!(reached, Verdict::Witnessed(_)), "{reached:?}");
+    // The loaded word decides a subnormal trap, and it is not modeled.
+    let [unknown] = verdicts(&parse(&text(TRAP_SUBNORMAL))?, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert_eq!(unknown, Verdict::Unknown(Unknown::Imprecise));
+    Ok(())
+}
+
+/// A completion condition that depends on the stack pointer is no exact guard: the
+/// private frame stands for any ABI-valid stack, not one chosen address.
+#[test]
+fn stack_dependent_floating_point_completion_is_not_witnessed() -> Result<(), String> {
+    let f = parse("fn @stackfp() -> () {
+      entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = sub %sp, 8:bv32
+        write_mem[bv32, le, align=4] %slot, 0:bv32
+        %hit: bv1 = eq %sp, 0x08000008:bv32
+        %rm: bv3 = select %hit, 0:bv3, 4:bv3
+        %v: bv32, %fl: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, %rm
+        ret
+    }")?;
+    let [verdict] = frame_verdicts(&f, true, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise));
+    Ok(())
+}
+
+/// A load selected for its value still faults like an unused one under the RAM
+/// contract: a misaligned word load ends every path.
+#[test]
+fn selected_loads_keep_their_ram_fault_condition() -> Result<(), String> {
+    let f = parse(&format!("fn @f() -> () {{
+      entry:
+        %x: bv32 = read_mem[bv32, le, align=4] 1:bv32
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] %x, %x, 0:bv3
+        ret
+    }}"))?;
+    let [verdict] = frame_verdicts(&f, true, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    assert_eq!(verdict, Verdict::Proved);
+    Ok(())
+}
+
+/// FP operations lowered only for their completion count against `max_ops`.
+#[test]
+fn completion_only_floating_point_counts_as_operations() -> Result<(), String> {
+    let f = parse("fn @f(%rm: bv3) -> () {
+      entry:
+        %a: bv32, %af: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, %rm
+        %b: bv32, %bf: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, %rm
+        ret
+    }")?;
+    let facts = analyze(&f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let limits = Limits { max_ops: 1, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    assert_eq!(reach(&scope, BlockId(0))?, Verdict::Unknown(Unknown::Budget(Budget::Ops)));
+    Ok(())
+}
+
+/// A witness lists the input replies its path reads, so it can be replayed.
+#[test]
+fn witnesses_carry_input_replies() -> Result<(), String> {
+    let f = parse("fn @f() -> () {
+      entry:
+        %rm: bv3 = read_input[1, bv3]
+        %v: bv32, %fl: bv5 = fadd[f32, ieee] 0:bv32, 0:bv32, %rm
+        ret
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let [reached] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
+        .try_into().map_err(|_| "one verdict")?;
+    let Verdict::Witnessed(Witness { inputs, .. }) = reached else { return Err(format!("{reached:?}")) };
+    let [reply] = inputs.as_slice() else { return Err(format!("{inputs:?}")) };
+    assert_eq!((reply.site, reply.source), ((BlockId(0), 0), 1));
+    assert!(reply.value.low_u64() < 4, "{reply:?}");
+    Ok(())
+}

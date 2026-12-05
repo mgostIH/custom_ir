@@ -105,6 +105,17 @@ pub struct Witness {
     pub registers: BTreeMap<RegId, Bits>,
     /// The checked operands' values, for assertions (the operand, then a compared value).
     pub values: Vec<Bits>,
+    /// The replies of the input reads the projection models, by instruction site (a
+    /// site runs at most once on the witness path; unlisted reads may reply anything).
+    pub inputs: Vec<InputReply>,
+}
+
+/// The reply an input read (`read_input[source, width]` at `site`) gets in a witness.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputReply {
+    pub site: (BlockId, usize),
+    pub source: u32,
+    pub value: Bits,
 }
 
 /// The function, its analysis, and the memory contracts a check runs under. `facts`
@@ -220,7 +231,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry } = *projection;
+    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
@@ -233,6 +244,10 @@ fn search(
             params: words.iter().take(f.params.len()).map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
             registers: entry.iter().map(|&(reg, w)| Ok((reg, q.bits(model, w)?))).collect::<Result<_, String>>()?,
             values: words[words.len() - checked..].iter().map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
+            inputs: inputs
+                .iter()
+                .map(|&(site, source, w)| Ok(InputReply { site, source, value: q.bits(model, w)? }))
+                .collect::<Result<_, String>>()?,
         })
     };
     let mut tried = goal.clone();

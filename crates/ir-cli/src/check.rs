@@ -327,12 +327,21 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
 fn entry(witness: &Witness) -> String {
     let params: Vec<String> = witness.params.iter().map(hex).collect();
     let registers: Vec<String> = witness.registers.iter().map(|(reg, v)| format!("reg{}={}", reg.0, hex(v))).collect();
-    match (params.is_empty(), registers.is_empty()) {
+    let state = match (params.is_empty(), registers.is_empty()) {
         (true, true) => "(any entry state)".to_owned(),
         (false, true) => format!("params [{}]", params.join(", ")),
         (true, false) => format!("entry registers {}", registers.join(" ")),
         (false, false) => format!("params [{}], entry registers {}", params.join(", "), registers.join(" ")),
+    };
+    if witness.inputs.is_empty() {
+        return state;
     }
+    let replies: Vec<String> = witness
+        .inputs
+        .iter()
+        .map(|reply| format!("bb{}[{}] source {} = {}", reply.site.0.0, reply.site.1, reply.source, hex(&reply.value)))
+        .collect();
+    format!("{state}; input replies {}", replies.join(", "))
 }
 
 /// `0x`-prefixed hexadecimal of a value of any width.

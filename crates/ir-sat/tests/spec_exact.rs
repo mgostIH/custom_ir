@@ -648,3 +648,16 @@ fn floating_point_results_and_flags_are_compared_exactly() -> Result<(), String>
     assert_ne!(witness.binary_outputs, witness.spec_outputs);
     Ok(())
 }
+
+/// FP comparisons cost about their operand width, not an arithmetic circuit: a long
+/// run of them fits the default work budget.
+#[test]
+fn floating_point_comparisons_are_charged_by_width() -> Result<(), String> {
+    let compares: String = (0..1100).map(|i| format!("    %c{i}: bv1, %f{i}: bv5 = feq[f64, ieee] 0:bv64, 0:bv64, 0:bv3\n")).collect();
+    let binary = parse(&format!("fn @compares() -> bv32 {{\n  entry:\n{compares}    ret 0:bv32\n}}"))?;
+    let spec = parse("fn @zero() -> bv32 { entry: ret 0:bv32 }")?;
+    let contract = Contract { outputs: vec![(Output::Return(0), Output::Return(0))], ..Contract::default() };
+    let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
+    assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "{verdict:?}");
+    Ok(())
+}
