@@ -16,6 +16,9 @@ pub(super) struct Plan<'f> {
     /// No execution completes the site's block: it traps, or every walk to it passes a
     /// trapping block. `order` is then empty.
     pub vacuous: bool,
+    /// `completes[b]`: some walk from entry reaches block `b`'s terminator without
+    /// passing a trapping block (or `b` trapping itself).
+    pub completes: Vec<bool>,
 }
 
 impl<'f> Plan<'f> {
@@ -58,8 +61,9 @@ impl<'f> Plan<'f> {
                 }
             }
         }
-        if traps[at] || !reachable[at] {
-            return Ok(Self { order: Vec::new(), included: vec![false; count], incoming, vacuous: true });
+        let completes: Vec<bool> = reachable.iter().zip(traps).map(|(&reached, &trap)| reached && !trap).collect();
+        if !completes[at] {
+            return Ok(Self { order: Vec::new(), included: vec![false; count], incoming, vacuous: true, completes });
         }
 
         // All reachable ancestors of the site are therefore on an entry-to-site walk,
@@ -112,6 +116,7 @@ impl<'f> Plan<'f> {
             included,
             incoming,
             vacuous: false,
+            completes,
         })
     }
 }
