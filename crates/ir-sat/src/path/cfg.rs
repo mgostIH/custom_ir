@@ -81,7 +81,7 @@ impl<'f> Plan<'f> {
             }
             index += 1;
         }
-        if !included[0] || !incoming[0].is_empty() {
+        if !included[0] || incoming[0].iter().any(|pred| included[pred.from]) {
             return Err(Stop::Unsupported);
         }
 

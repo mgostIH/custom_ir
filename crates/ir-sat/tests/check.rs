@@ -824,3 +824,47 @@ fn guaranteed_traps_cut_the_slice() -> Result<(), String> {
     assert_eq!(verdicts, [Verdict::Proved, Verdict::Proved, Verdict::Proved]);
     Ok(())
 }
+
+/// Edges leaving a trapping block are not taken: a loop back to the entry through one
+/// needs no modeling, and a join fed by one needs nothing the other arms do not.
+#[test]
+fn edges_past_guaranteed_traps_are_never_taken() -> Result<(), String> {
+    let looped = parse(&format!("fn @f(%p: bv1) -> () {{
+      entry:
+        br_if %p, trap, done
+      trap:
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] 0:bv32, 0:bv32, 4:bv3
+        jump back
+      back:
+        jump entry
+      done:
+        ret
+    }}"))?;
+    let image = ReadOnlyImage::new(&[])?;
+    let [done] = verdicts(&looped, &image, |scope| Ok(vec![reach(scope, BlockId(3))?]))?.try_into().map_err(|v| format!("{v:?}"))?;
+    let Verdict::Witnessed(Witness { params, .. }) = &done else { return Err(format!("{done:?}")) };
+    assert_eq!(params[0].low_u64(), 0);
+
+    let joined = parse(&format!("fn @f(%p: bv1) -> () {{
+      entry:
+        %a: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %b: bv32 = read_mem[bv32, le, align=4] 0x1004:bv32
+        %sum: bv32 = add %a, %b
+        br_if %p, trap, other
+      trap:
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] 0:bv32, 0:bv32, 4:bv3
+        jump join(%sum)
+      other:
+        jump join(0:bv32)
+      join(%v: bv32):
+        ret
+    }}"))?;
+    let facts = analyze(&joined)?;
+    let bytes = [7u8; 8];
+    let ranges = [(0x1000u64, &bytes[..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let limits = Limits { max_table_cells: 4, ..Limits::default() };
+    let scope = Scope { function: &joined, facts: &facts, readonly: &image, frame: None, limits };
+    assert_eq!(assert(&scope, BlockId(3), &value(6), Cmp::Eq, Rhs::constant(0))?, Verdict::Proved);
+    Ok(())
+}

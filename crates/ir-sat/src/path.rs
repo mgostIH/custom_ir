@@ -9,7 +9,7 @@ use ir_analysis::{
     value::{AbsVal, ValueAnalysis},
 };
 use ir_core::{
-    ast::{Access, Binary, BlockId, Edge, FpInst, Function, Inst, Op, Operand, RegId, Term, ValueId, Width},
+    ast::{Access, Binary, BlockId, Edge, FpInst, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
@@ -221,7 +221,7 @@ fn build(
     let needed = if plan.vacuous {
         Slice::default()
     } else {
-        dependencies(f, at, outputs, &plan, frame.map(|frame| (frame, &memory)), graph_work)?
+        dependencies(f, at, outputs, &plan, frame.map(|frame| (frame, &memory)), graph_work, &traps)?
     };
     let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
     let mut s = Solver::with_config(config);
@@ -279,12 +279,26 @@ fn dependencies(
     plan: &cfg::Plan<'_>,
     frame: Option<(&Frame, &memory::Memory<'_, '_>)>,
     graph_work: usize,
+    traps: &[bool],
 ) -> ResultOf<Slice> {
     let policy = match frame {
         Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
         None => MemoryPolicy::Generic,
     };
-    let graph = SliceGraph::build_bounded(f, policy, graph_work).map_err(|_| Stop::Limit(Budget::Ops))?;
+    // Slices follow only edges that can be taken: a block with a guaranteed trap ends
+    // the function there, so nothing flows out of it (phi inputs, state, control).
+    let exits;
+    let sliced = if traps.contains(&true) {
+        let mut copy = f.clone();
+        for (body, _) in copy.blocks.iter_mut().zip(traps).filter(|(_, trap)| **trap) {
+            body.term = Term::TrapExit(TrapReason::FpRoundingMode);
+        }
+        exits = copy;
+        &exits
+    } else {
+        f
+    };
+    let graph = SliceGraph::build_bounded(sliced, policy, graph_work).map_err(|_| Stop::Limit(Budget::Ops))?;
     let mut needed = Slice::default();
     let mut work = Work(graph_work, Budget::Ops);
     let mut extend = |needed: &mut Slice, seed| -> ResultOf<()> {
