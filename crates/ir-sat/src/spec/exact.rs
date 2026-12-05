@@ -82,6 +82,7 @@ pub fn exact_traced(
         tick_limit: Some(limits.max_ticks),
         gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
         exhaustive_limit: limits.exhaustive_limit,
+        term_limit: limits.max_terms,
         ..Config::default()
     };
     let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new() };

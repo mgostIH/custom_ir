@@ -380,6 +380,7 @@ pub(super) fn prove_traced(
         tick_limit: Some(limits.max_ticks),
         gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
         exhaustive_limit: limits.exhaustive_limit,
+        term_limit: limits.max_terms,
         ..sat_smt::Config::default()
     };
     let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new() };
@@ -644,6 +645,10 @@ impl Prover<'_> {
             (Obligation::Fault, fault),
         ];
         for (obligation, violation) in checks {
+            // No answer stands past the term limit, not even one rewriting folded.
+            if self.engine.s.terms().over_limit() {
+                return Err(inconclusive_at(Reason::TermLimit, from));
+            }
             if is_false(&self.engine.s, violation) {
                 continue;
             }

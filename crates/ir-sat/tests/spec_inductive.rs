@@ -110,6 +110,26 @@ fn accumulator_loop_proves_with_a_measure_and_partially_without() -> Result<(), 
     Ok(())
 }
 
+/// A countdown returning zero, against a spec returning zero, under the invariant
+/// `true`: rewriting folds every obligation, so the proof needs no query. Past the term
+/// limit even that is no proof.
+#[test]
+fn folded_obligations_do_not_stand_past_the_term_limit() -> Result<(), String> {
+    let binary = parse(&MULTIPLY.replace("ret %acc", "ret 0:bv32"))?;
+    let spec = parse("fn @zero(%a: bv32, %b: bv32) -> bv32 { entry: ret 0:bv32 }")?;
+    let always = "fn @always(%a: bv32, %b: bv32, %n: bv32, %acc: bv32) -> bv1 { entry: ret 1:bv1 }";
+    let contract = contract(always, None)?;
+    let proved = exact(&binary, &spec, &contract, ExactLimits::default())?;
+    let Verdict::ProvedPartial { certificate: Certificate::Inductive(proof) } = proved else {
+        panic!("expected a partial inductive proof, got {proved:?}");
+    };
+    assert!(proof.queries.is_empty(), "{proof:?}");
+    let error = exact(&binary, &spec, &contract, ExactLimits { max_terms: 1, ..ExactLimits::default() })
+        .expect_err("no proof past the term limit");
+    assert!(error.contains("term limit"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn a_weak_invariant_fails_consecution_with_a_replayed_step() -> Result<(), String> {
     let (binary, spec) = binary_and_spec()?;

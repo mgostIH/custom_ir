@@ -252,15 +252,24 @@ fn values_at(binary: &Function, contract: &Contract, plan: &Plan<'_>, header: us
 
 /// Candidates true in every recorded state at the cut point, simplest kinds first: at
 /// most `max` of them are kept (the rest counted as truncated), and at most
-/// `max * GENERATION_WORK` candidates are evaluated (the rest counted as skipped).
+/// `max * GENERATION_WORK` candidate evaluations and redundancy scans are spent (the
+/// cut point is then counted as capped and generation stops).
 fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut HoudiniStats) -> Vec<Clause> {
     let Some(first) = states.first() else { return Vec::new() };
     let mut out = Vec::new();
-    let (generated, truncated, skipped) = (Cell::new(0usize), Cell::new(0usize), Cell::new(0usize));
+    let (generated, truncated, spent, capped) = (Cell::new(0usize), Cell::new(0usize), Cell::new(0usize), Cell::new(false));
     let work = max.saturating_mul(GENERATION_WORK);
+    // Every evaluation over the recorded states costs one unit; none runs past the cap.
+    let charge = || {
+        if spent.get() >= work {
+            capped.set(true);
+            return false;
+        }
+        spent.set(spent.get() + 1);
+        true
+    };
     let keep = |clause: Clause, out: &mut Vec<Clause>| {
-        if generated.get() >= work {
-            skipped.set(skipped.get() + 1);
+        if !charge() {
             return;
         }
         generated.set(generated.get() + 1);
@@ -268,9 +277,16 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
             if out.len() < max { out.push(clause) } else { truncated.set(truncated.get() + 1) }
         }
     };
-    let exhausted = || generated.get() >= work;
+    // `Some(all states agree)`, or `None` once the cap is reached.
+    let agree = |a: usize, b: usize| charge().then(|| states.iter().all(|v| v[a] == v[b]));
+    let exhausted = || spent.get() >= work;
     let n = values.len();
-    let same = |a: usize, b: usize| values[a].width == values[b].width;
+    // Same-width peers, so that no loop below walks values it skips uncharged.
+    let mut widths: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (i, value) in values.iter().enumerate() {
+        widths.entry(value.width).or_default().push(i);
+    }
+    let peers = |a: usize| widths[&values[a].width].iter().copied().filter(move |&b| b != a);
     let state: Vec<usize> = (0..n).filter(|&i| values[i].state).collect();
     for &a in &state {
         keep(Clause::Const(a, first[a]), &mut out);
@@ -284,13 +300,11 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
             keep(Clause::AtLeast(a, lo), &mut out);
         }
     }
-    for &a in &state {
-        if exhausted() {
-            break;
-        }
-        for b in (0..n).filter(|&b| b != a && same(a, b)) {
+    'pairs: for &a in &state {
+        for b in peers(a) {
             // Equal values imply every order and offset clause between them.
-            if states.iter().all(|v| v[a] == v[b]) {
+            let Some(equal) = agree(a, b) else { break 'pairs };
+            if equal {
                 keep(Clause::Equal(a, b), &mut out);
                 continue;
             }
@@ -303,36 +317,51 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
                     keep(Clause::Order { a: b, b: a, strict, signed }, &mut out);
                 }
             }
+            if exhausted() {
+                break 'pairs;
+            }
         }
     }
-    let powers: Vec<usize> = state.iter().copied().filter(|&c| states.iter().all(|v| v[c] != 0 && v[c] & (v[c] - 1) == 0)).collect();
-    // Sums and xors over a constant or of two distinct equal values restate other clauses.
-    let constant: Vec<bool> = (0..n).map(|i| states.iter().all(|v| v[i] == first[i])).collect();
-    for &a in &state {
-        if exhausted() {
-            break;
+    if !exhausted() {
+        let power = |c: usize| states.iter().all(|v| v[c] != 0 && v[c] & (v[c] - 1) == 0);
+        let mut powers: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        for &c in state.iter().filter(|&&c| power(c)) {
+            powers.entry(values[c].width).or_default().push(c);
         }
-        for b in (0..n).filter(|&b| b != a && same(a, b)) {
-            for &c in powers.iter().filter(|&&c| c != a && same(a, c)) {
-                keep(Clause::Shifted(a, b, c), &mut out);
-            }
-            if constant[a] || constant[b] {
-                continue;
-            }
-            for c in (b..n).filter(|&c| c != a && same(a, c) && !constant[c]) {
-                if c != b && states.iter().all(|v| v[b] == v[c]) {
+        // Sums and xors over a constant or of two distinct equal values restate other clauses.
+        let constant: Vec<bool> = (0..n).map(|i| states.iter().all(|v| v[i] == first[i])).collect();
+        'triples: for &a in &state {
+            for b in peers(a) {
+                if !charge() {
+                    break 'triples;
+                }
+                for &c in powers.get(&values[a].width).into_iter().flatten().filter(|&&c| c != a) {
+                    keep(Clause::Shifted(a, b, c), &mut out);
+                    if exhausted() {
+                        break 'triples;
+                    }
+                }
+                if constant[a] || constant[b] {
                     continue;
                 }
-                keep(Clause::Sum(a, b, c), &mut out);
-                if c != b {
-                    keep(Clause::Xor(a, b, c), &mut out);
+                for c in peers(a).filter(|&c| c >= b) {
+                    if !charge() {
+                        break 'triples;
+                    }
+                    if constant[c] || (c != b && states.iter().all(|v| v[b] == v[c])) {
+                        continue;
+                    }
+                    keep(Clause::Sum(a, b, c), &mut out);
+                    if c != b {
+                        keep(Clause::Xor(a, b, c), &mut out);
+                    }
                 }
             }
         }
     }
     stats.generated += generated.get();
     stats.truncated += truncated.get();
-    stats.capped_cuts += usize::from(skipped.get() > 0);
+    stats.capped_cuts += usize::from(capped.get() || exhausted());
     out
 }
 

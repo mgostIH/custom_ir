@@ -319,12 +319,15 @@ pub struct ExactLimits {
     /// Prove with a DRAT certificate ([`Certificate::Drat`]): every theory lemma is
     /// instantiated up front and a fresh proof-logging solver refutes the CNF.
     pub drat: bool,
+    /// The solver's term store (`sat_smt::Config::term_limit`); past it no obligation
+    /// stands, not even one rewriting folded without a query.
+    pub max_terms: u64,
 }
 impl Default for ExactLimits {
     fn default() -> Self {
         Self {
             max_blocks: 512, max_states: 4096, max_gates: 1_000_000, max_ticks: 1_000_000_000, max_bytes: 64 * 1024,
-            exhaustive_limit: 1 << 20, drat: false,
+            exhaustive_limit: 1 << 20, drat: false, max_terms: sat_smt::Config::default().term_limit,
         }
     }
 }

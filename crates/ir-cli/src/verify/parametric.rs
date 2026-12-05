@@ -282,14 +282,16 @@ impl Checker<'_> {
         }
         for register in &self.observed {
             let value = state.register(*register);
+            // SP and LR are the parametric entry values themselves: an observed LR must
+            // still be the entry link (a clean value equals it only at the proof's link).
             let allowed = match value {
-                Abs::Clean(_) | Abs::LinkBit => true,
                 Abs::Link => *register == LR,
+                Abs::Clean(_) | Abs::LinkBit => *register != LR,
                 Abs::Stack(_) => *register == SP,
                 Abs::Tainted | Abs::Mixed => false,
             };
             if !allowed {
-                return Err(format!("bb{} exits with observed r{} derived from the entry SP or LR", block.0, register.0));
+                return Err(format!("bb{} exits with observed r{} not parametric in the entry SP and LR", block.0, register.0));
             }
         }
         Ok(())
@@ -503,7 +505,7 @@ mod tests {
         let mut contract = Contract::default();
         contract.registers.insert(SP, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0300_7f00)));
         contract.registers.insert(LR, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0800_ff01)));
-        contract.preserved = vec![SP, RegId(4)];
+        contract.preserved = vec![SP, LR, RegId(4)];
         contract.outputs.push((Output::Register(RegId(0)), Output::Return(0)));
         contract
     }
@@ -558,6 +560,8 @@ mod tests {
             (guest("write_reg[0, bv32] %sp\n jump tail", "indirect_jump %mode, %to")?, "observed r0"),
             // Reads above the entry SP (outside the private window).
             (guest("%above: bv32 = read_mem[bv32, le, align=1] %sp\n jump tail", "indirect_jump %mode, %to")?, "outside"),
+            // Saves the link, leaves the proof's link value in a preserved LR, returns.
+            (guest("write_reg[14, bv32] 0x0800ff01:bv32\n jump tail", "indirect_jump %mode, %to")?, "observed r14"),
             // Loads through the fixed stack address.
             (guest("%fixed: bv32 = read_mem[bv32, le, align=1] 0x03007efc:bv32\n jump tail", "indirect_jump %mode, %to")?, "constant address"),
             // Loads through an input that could equal a stack address at the proof's SP.
