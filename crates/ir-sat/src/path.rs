@@ -16,6 +16,7 @@ use ir_passes::ReadOnlyImage;
 use sat_smt::{Config, Solver, Term as Expr, Terms};
 
 use crate::word;
+use query::QueryBudget;
 
 mod cfg;
 mod constraints;
@@ -54,6 +55,7 @@ impl Default for Limits {
 pub(crate) struct Projection {
     /// The projection's terms; queries solve over it.
     pub solver: Solver,
+    pub query_budget: QueryBudget,
     pub guard: Expr,
     pub outputs: Vec<Expr>,
     /// If true, every output tuple under `guard` has a successful execution
@@ -63,6 +65,8 @@ pub(crate) struct Projection {
     /// callback, trace, or RAM layout. Entry parameters, initialized registers,
     /// and successful ordered ReadInput replies are free. An unused generic
     /// read may complete with any reply consistent with the immutable image.
+    /// Discovery mode can abstract a successful unknown read as an independent
+    /// reply, so its outputs need not be witnesses for concrete executions.
     /// If false, `guard` still overapproximates concrete reachability, but SAT
     /// alone is not evidence that an output tuple is reachable.
     pub exact: bool,
@@ -160,9 +164,27 @@ impl Encode {
 enum Stop {
     Unsupported,
     Limit(Budget),
+    Solver(String),
 }
 
 type ResultOf<T> = Result<T, Stop>;
+
+pub(crate) struct EncodeOptions {
+    limits: Limits,
+    discovery: bool,
+}
+
+impl EncodeOptions {
+    pub(crate) fn discovery(limits: Limits) -> Self {
+        Self { limits, discovery: true }
+    }
+}
+
+impl From<Limits> for EncodeOptions {
+    fn from(limits: Limits) -> Self {
+        Self { limits, discovery: false }
+    }
+}
 
 /// `f` must be verified, and `facts` and `frame` must describe this exact IR.
 /// Supplying a private frame asserts the stack and ordinary RAM contracts of
@@ -174,12 +196,15 @@ pub(crate) fn encode(
     outputs: &[&Operand],
     readonly: &ReadOnlyImage<'_>,
     frame: Option<&Frame>,
-    limits: Limits,
+    options: impl Into<EncodeOptions>,
 ) -> Result<Encode, String> {
-    match build(f, facts, at, outputs, memory::Memory::new(readonly, frame, limits), frame, limits) {
+    let options = options.into();
+    let memory = memory::Memory::new(readonly, frame, options.limits);
+    match build(f, facts, at, outputs, memory, frame, options) {
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
         Err(Stop::Limit(budget)) => Ok(Encode::Limit(budget)),
+        Err(Stop::Solver(message)) => Err(message),
     }
 }
 
@@ -200,8 +225,9 @@ fn build(
     outputs: &[&Operand],
     memory: memory::Memory<'_, '_>,
     frame: Option<&Frame>,
-    limits: Limits,
+    options: EncodeOptions,
 ) -> ResultOf<Projection> {
+    let EncodeOptions { limits, discovery } = options;
     if let Some(budget) = memory.exhausted() {
         return Err(Stop::Limit(budget));
     }
@@ -231,6 +257,8 @@ fn build(
     let lost = s.ff();
     let mut enc = Encoder {
         s,
+        query_budget: QueryBudget::new(limits.max_calls, limits.max_ticks),
+        discovery,
         // Bound time and total word bits even when folding/hash-consing means the
         // term graph grows slowly (e.g. const-wide multiply or repeated copies).
         work: Work(limits.max_gates.saturating_mul(8).saturating_add(limits.max_ops), Budget::Gates),
@@ -424,6 +452,8 @@ fn traps_by_literal_mode(inst: &Inst) -> bool {
 
 struct Encoder<'a, 'i> {
     s: Solver,
+    query_budget: QueryBudget,
+    discovery: bool,
     work: Work,
     remaining_ops: Work,
     values: BTreeMap<ValueId, Expr>,
@@ -749,7 +779,7 @@ impl Encoder<'_, '_> {
                 if self.plain_ram && (!selected || self.memory.stack_offset(site).is_none()) {
                     lowered = match self.operand(&inst.args[0]) {
                         Ok(address) => Some(address),
-                        Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
+                        Err(error @ (Stop::Limit(_) | Stop::Solver(_))) => return Err(error),
                         Err(Stop::Unsupported) => None,
                     };
                     self.complete_in_ram(facts, site, &inst.args[0], lowered, *access, reach);
@@ -774,7 +804,7 @@ impl Encoder<'_, '_> {
                 for arg in &inst.args {
                     operands.push(match self.operand(arg) {
                         Ok(word) => Some(word),
-                        Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
+                        Err(error @ (Stop::Limit(_) | Stop::Solver(_))) => return Err(error),
                         Err(Stop::Unsupported) => None,
                     });
                 }
@@ -838,7 +868,7 @@ impl Encoder<'_, '_> {
         for arg in needed {
             match self.operand(arg) {
                 Ok(word) => args.push(word),
-                Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
+                Err(error @ (Stop::Limit(_) | Stop::Solver(_))) => return Err(error),
                 Err(Stop::Unsupported) => {
                     self.lose(*reach);
                     return if selected { self.opaque_results(inst) } else { Ok(()) };
@@ -907,6 +937,17 @@ impl Encoder<'_, '_> {
         self.work.charge(usize::from(result.width.bits()))?;
         let load = self.memory.load(&mut self.s, &state.memory, site, access, addr, addr_fact);
         self.check()?;
+        // A wide abstract address need not imply a wide table on paths that reach
+        // this load. Prove coverage before exposing a smaller immutable window.
+        let load = if self.discovery
+            && self.memory.stack_offset(site).is_none()
+            && load.as_ref().is_none_or(|load| load.capped)
+        {
+            self.memory.prove_table_window(&mut self.s, &mut self.query_budget, access, addr, *reach,
+                load.as_ref().map(|load| load.covered))?.or(load)
+        } else {
+            load
+        };
         let word = match load {
             // Only the table byte budget keeps a read of mapped bytes unmodeled.
             Some(load) if load.capped => {
@@ -923,16 +964,21 @@ impl Encoder<'_, '_> {
                 load.word
             }
             Some(load) => {
-                // A missing ROM cell may be impossible under the actual path
-                // guard. Otherwise its value is unknown, not a candidate target.
-                let uncovered = self.s.not(load.covered);
-                let missing = self.s.and2(*reach, uncovered);
-                self.lose(missing);
+                // Where immutable coverage is absent, a generic successful host read
+                // can be overapproximated by an unconstrained reply for target closure.
+                // Other clients still need exact execution witnesses.
+                if !self.discovery {
+                    let uncovered = self.s.not(load.covered);
+                    let missing = self.s.and2(*reach, uncovered);
+                    self.lose(missing);
+                }
                 let unknown = self.fresh(result.width)?;
                 self.select(load.covered, load.word, unknown)?
             }
             None => {
-                self.lose(*reach);
+                if !self.discovery || self.memory.stack_offset(site).is_some() {
+                    self.lose(*reach);
+                }
                 self.fresh(result.width)?
             }
         };
@@ -996,7 +1042,8 @@ impl Encoder<'_, '_> {
         self.check()?;
         let exact = is_false(&self.s, imprecise);
         let inputs = self.inputs;
-        Ok(Projection { solver: self.s, guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs })
+        Ok(Projection { solver: self.s, query_budget: self.query_budget,
+            guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs })
     }
 }
 

@@ -2,6 +2,7 @@
 //! and a mnemonic IR specification.
 use std::{error::Error, fs, io::Write, path::Path};
 
+use ir_analysis::project::Verification;
 use ir_sat::spec::{
     Certificate, Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases, exact,
     exact_traced, replay, synthesize,
@@ -12,6 +13,7 @@ mod contract;
 mod demo;
 mod export;
 mod load;
+mod parametric;
 
 use cli::{Check, Guest, Input};
 
@@ -127,13 +129,40 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     };
     match result.map_err(|error| format!("INCONCLUSIVE: {error}"))? {
         Verdict::ProvedEquivalent { certificate } => {
+            // Total correctness only: the receipt names the sat-smt certificate kind.
+            let evidence = match &certificate {
+                Certificate::SmtUnsat => Some(Verification::ExactSmtUnsat),
+                Certificate::Exhaustive { domain_size } => {
+                    u64::try_from(*domain_size).ok().map(|domain_size| Verification::ExactExhaustive { domain_size })
+                }
+                Certificate::Inductive(proof) => Some(Verification::ExactInductive { queries: proof.queries.len() }),
+                Certificate::Drat(_) => None,
+            };
             let kind = describe(certificate, proof_dir, "", out)?;
             writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view\nCertificate: {kind}")?;
+            if let Some((source, dir)) = summary.zip(options.export_summary) {
+                let evidence = evidence.ok_or("this certificate has no summary receipt form")?;
+                let fixed = match source.parametric(&binary, &contract) {
+                    Ok(fixed) => fixed,
+                    Err(reason) => {
+                        writeln!(out, "Summary receipt: none (exact export refused: {reason})")?;
+                        return Ok(Outcome::NotProved);
+                    }
+                };
+                let receipt = source.exact(narrowed, &kind, &fixed)?.write(dir, evidence)?;
+                writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={} (exact: {kind})\nSpec artifact: {}/facts/{} sha1={}",
+                    dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
+                writeln!(out, "Projection: {}", receipt.contract.domain)?;
+            }
             Ok(Outcome::Success)
         }
         Verdict::ProvedPartial { certificate } => {
             let kind = describe(certificate, proof_dir, "", out)?;
             writeln!(out, "PROVED PARTIAL: every input on which the guest completes matches the spec; termination is not proved (no measure at every cut point)\nCertificate: {kind}")?;
+            if options.export_summary.is_some() {
+                writeln!(out, "Summary receipt: none (only a proof with termination is exported)")?;
+                return Ok(Outcome::NotProved);
+            }
             Ok(Outcome::Success)
         }
         Verdict::InvariantFailed(failure) => {
@@ -144,7 +173,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         Verdict::DifferentialPassed { cases, elapsed_ms } => {
             writeln!(out, "DIFFERENTIAL PASSED: {cases} cases in {elapsed_ms} ms (not a proof)")?;
             if let Some((source, dir)) = summary.zip(options.export_summary) {
-                let receipt = source.write(dir, cases, seed.expect("differential test seed"))?;
+                let evidence = Verification::CraneliftDifferential { cases, seed: seed.expect("differential test seed") };
+                let receipt = source.write(dir, evidence)?;
                 writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={}\nSpec artifact: {}/facts/{} sha1={}",
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}\nTest domain: {}", receipt.contract.domain, receipt.contract.test_domain)?;
@@ -480,6 +510,96 @@ entry:
         Ok(())
     }
 
+    /// Exact receipts (M4): SanitizeItemId's proof exports a receipt (naming the fixed
+    /// entry SP and link it was checked parametric in) that `check` substitutes into
+    /// GetItemHoldEffect, whose call continuation is then reachable without inlining; a
+    /// receipt proved only for r0 <= 0xffff is guarded there and its reachable guard
+    /// failure is reported (exit 2); CalculateChecksum's input-dependent buffer reads
+    /// refuse export; an entry range on a register with a precondition narrows it to one
+    /// guard; a __udivsi3 receipt binds but its call in __modsi3 is kept (r1 is read); a
+    /// differential receipt is refused.
+    #[test]
+    fn exact_receipts_compose_in_check_and_fail_closed() -> Result<()> {
+        use crate::check::{Outcome as Check, run_to as check};
+        use ir_analysis::project::Project;
+        use ir_sat::spec::ExactLimits;
+
+        let tmp = Temp::new()?;
+        let elf = include_bytes!("verify/data/thumb.elf");
+        tmp.file("pokeemerald.elf", elf)?;
+        tmp.file("pokeemerald.gba", &demo::fixture_rom(&gba_image::parse_elf(elf)?)?)?;
+        let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
+        let checked = |args: &[&str]| -> Result<(Check, String)> {
+            let mut out = Vec::new();
+            let outcome = check(args, &mut out)?;
+            Ok((outcome, String::from_utf8(out)?))
+        };
+
+        let exact = tmp.path("exact");
+        let (status, out) = run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--export-summary", &exact])?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("PROVED EQUIVALENT") && out.contains("(exact: "), "{out}");
+        let receipt = &Project::load(Path::new(&exact))?.summaries[0];
+        assert!(receipt.verification.is_exact());
+        assert!(receipt.contract.test_domain.contains("SP=0x03007f00 and LR=0x0800ff01"), "{}", receipt.contract.test_domain);
+        // The getter's call continuation (bb1 of its L1) folds into its entry block once
+        // the summary replaces the call.
+        let getter = ["--real", "--checkout", checkout, "--symbol", "GetItemHoldEffect", "--private-stack"];
+        let (outcome, text) = checked(&[&getter[..], &["--reach", "bb1"]].concat())?;
+        assert_eq!(outcome, Check::Unknown, "without the summary the call keeps the path inexact: {text}");
+        let (outcome, text) = checked(&[&getter[..], &["--reach", "bb0", "--callee-summary", &exact]].concat())?;
+        assert_eq!(outcome, Check::Holds, "{text}");
+        assert!(text.contains(", 1 blocks") && text.contains("summary of SanitizeItemId") && text.contains("REACHABLE"), "{text}");
+
+        // A receipt proved only for r0 <= 0xffff is guarded in the getter, which passes
+        // its own arbitrary r0: the reachable guard failure is reported, exit 2.
+        let ranged = tmp.path("ranged");
+        let args = ["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--entry-range", "r0=0:0xffff"];
+        let (status, out) = run(&[&args[..], &["--export-summary", &ranged]].concat())?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("precondition r0 in 0x0..=0xffff"), "{out}");
+        let (outcome, text) = checked(&[&getter[..], &["--reach", "bb0", "--callee-summary", &ranged]].concat())?;
+        assert_eq!(outcome, Check::Unknown, "{text}");
+        assert!(text.contains("guarded") && text.contains("precondition of SanitizeItemId: MAY FAIL"), "{text}");
+
+        // CalculateChecksum proves, but reads its buffer through an input-dependent
+        // address that could alias the stack window at the proof's SP: export refused.
+        let refused = tmp.path("refused");
+        let args = ["--demo", "CalculateChecksum", "--real", "--checkout", checkout, "--entry-range", "r1=0:4"];
+        let (status, out) = run(&[&args[..], &["--export-summary", &refused]].concat())?;
+        assert_eq!(status, Outcome::NotProved, "{out}");
+        assert!(out.contains("PROVED EQUIVALENT") && out.contains("exact export refused") && out.contains("input-dependent address"), "{out}");
+        // Narrowing a register that already has a precondition keeps one guard.
+        let source = demo::load("CalculateChecksum", Some(Path::new(checkout)), false, false, 4096, true)?.export.ok_or("no export source")?;
+        let narrowed = source.exact(Some((ir_core::ast::RegId(1), 0..=4)), "test", "test")?;
+        let r1: Vec<_> = narrowed.projection.preconditions.iter().filter(|p| p.register == 1).map(|p| p.constraint).collect();
+        assert_eq!(r1, [ir_analysis::project::ValueConstraint::UnsignedRange { min: 0, max: 4 }]);
+
+        // The fixture's division loop proves inductively (the CLI's --real loop labels are
+        // the real helpers'). Its receipt binds, but __modsi3 reads the remainder r1 after
+        // the call, which the receipt only clobbers: the call is kept.
+        let demo::Loaded { binary, spec, mut contract, export, .. } =
+            demo::load("__udivsi3", Some(Path::new(checkout)), false, false, 4096, true)?;
+        contract.loops = demo::loop_annotations("__udivsi3", None, &binary, demo::Style::Quotient, false)?;
+        let Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } = super::exact(&binary, &spec, &contract, ExactLimits::default())? else {
+            return Err("the fixture division loop did not prove".into());
+        };
+        let udiv = tmp.path("udiv");
+        let source = export.ok_or("no export source")?;
+        let fixed = source.parametric(&binary, &contract)?;
+        let source = source.exact(None, "inductive", &fixed)?;
+        source.write(Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
+        let caller = ["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0"];
+        let (_, text) = checked(&[&caller[..], &["--callee-summary", &udiv]].concat())?;
+        assert!(text.contains("0 applied") && text.contains("call to __udivsi3 at 0x080001d6 kept: continuation may observe unmodeled register outputs: r1"), "{text}");
+
+        let fuzz = tmp.path("fuzz");
+        run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--fuzz", "--export-summary", &fuzz])?;
+        let error = checked(&[&getter[..], &["--reach", "bb0", "--callee-summary", &fuzz]].concat()).expect_err("a differential receipt is not a proof");
+        assert!(error.to_string().contains("differential evidence"), "{error}");
+        Ok(())
+    }
+
     /// `--inductive` proves the fixture's division loop at its cut point, terminating,
     /// also on a narrowed entry range; demos without built-in annotations are refused.
     #[test]
@@ -617,6 +737,7 @@ entry:
             &["--demo", "__udivsi3", "--entry-range", "r0=0:0x100000000"],
             &["--demo", "__udivsi3", "--entry-range", "r0:0:1"],
             &["--demo", "__divsi3", "--real", "--fuzz", "--entry-range", "r0=0:1", "--export-summary", "project"],
+            &["--demo", "__divsi3", "--real", "--proof-dir", "proof", "--export-summary", "project"],
         ] {
             assert!(cli::parse(args).is_err(), "accepted {args:?}");
         }

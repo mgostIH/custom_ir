@@ -32,6 +32,7 @@ pub enum Resolution {
 pub struct PathSatResolver<'abi> {
     limits: Limits,
     plain_stack: Option<Abi<'abi>>,
+    discovery: bool,
 }
 
 /// SAT work per resolution by default. Discovery resolves every indirect branch, so it
@@ -49,7 +50,17 @@ impl<'abi> PathSatResolver<'abi> {
         Self {
             limits,
             plain_stack: None,
+            discovery: false,
         }
+    }
+
+    /// Permit overapproximation of ordinary successful reads with unknown
+    /// contents, and prove bounded ROM windows when value facts are too wide.
+    /// Complete results then contain all projected targets, not necessarily
+    /// concrete witnesses for each one.
+    pub fn with_discovery_projection(mut self) -> Self {
+        self.discovery = true;
+        self
     }
 
     /// Opt in to ordinary byte-addressed stack RAM and ABI-private locals. The
@@ -64,7 +75,7 @@ impl<'abi> PathSatResolver<'abi> {
     /// Return the reason for an unresolved transfer as well as complete results.
     /// Like discovery, `request.readonly` must contain genuinely immutable bytes.
     pub fn resolve_with_status(&self, request: IndirectRequest<'_>) -> Result<Resolution, String> {
-        if self.limits.max_calls == 0 {
+        if self.limits.max_calls == 0 || self.limits.max_ticks == 0 {
             return Ok(Resolution::BudgetExhausted);
         }
         let facts = value::analyze(request.function)?;
@@ -74,14 +85,19 @@ impl<'abi> PathSatResolver<'abi> {
             .as_ref()
             .map(|abi| frame::recover(request.function, abi))
             .transpose()?;
-        let Projection { solver, guard, outputs, exact, imprecise, capped, uncapped, .. } = match path::encode(
+        let options = if self.discovery {
+            path::EncodeOptions::discovery(self.limits)
+        } else {
+            self.limits.into()
+        };
+        let Projection { solver, query_budget, guard, outputs, exact, imprecise, capped, uncapped, .. } = match path::encode(
             request.function,
             &facts,
             request.block,
             &[request.context, request.target],
             &image,
             frame.as_ref(),
-            self.limits,
+            options,
         )? {
             Encode::Projected(projection) => *projection,
             Encode::Unsupported => return Ok(Resolution::Unsupported),
@@ -95,7 +111,7 @@ impl<'abi> PathSatResolver<'abi> {
             return Ok(Resolution::Unsupported);
         }
 
-        let mut queries = Queries::new(solver, self.limits.max_calls, self.limits.max_ticks);
+        let mut queries = Queries::from_budget(solver, query_budget);
         if !exact {
             // A hole outside every represented path does not compromise exactness.
             // Charge proving that to the same budget as target enumeration.

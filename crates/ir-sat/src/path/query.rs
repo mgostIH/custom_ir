@@ -18,6 +18,11 @@ pub(crate) enum Answer {
 
 pub(crate) struct Queries {
     solver: Solver,
+    budget: QueryBudget,
+}
+
+/// Shared by table-bound proofs during encoding and the final target queries.
+pub(crate) struct QueryBudget {
     calls: usize,
     max_calls: usize,
     /// Work for the whole family: CDCL ticks plus four per bit-blasted gate.
@@ -26,11 +31,15 @@ pub(crate) struct Queries {
 
 impl Queries {
     pub(crate) fn new(solver: Solver, max_calls: usize, max_ticks: u64) -> Self {
-        Self { solver, calls: 0, max_calls, max_ticks }
+        Self { solver, budget: QueryBudget::new(max_calls, max_ticks) }
+    }
+
+    pub(crate) fn from_budget(solver: Solver, budget: QueryBudget) -> Self {
+        Self { solver, budget }
     }
 
     pub(crate) fn calls(&self) -> usize {
-        self.calls
+        self.budget.calls
     }
 
     pub(crate) fn terms(&mut self) -> &mut Terms {
@@ -42,34 +51,8 @@ impl Queries {
         self.solver.assert(fact);
     }
 
-    /// Work so far: CDCL ticks, four per gate, and one per exhaustively evaluated point.
-    fn used(&self) -> u64 {
-        let stats = self.solver.stats();
-        let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
-        stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4)).saturating_add(points)
-    }
-
     pub(crate) fn solve(&mut self, assumptions: &[Term]) -> Result<Answer, String> {
-        let remaining = self.max_ticks.saturating_sub(self.used());
-        if self.calls == self.max_calls {
-            return Ok(Answer::Unknown(Unknown::Budget(Budget::Calls)));
-        }
-        if remaining == 0 {
-            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
-        }
-        self.calls += 1;
-        self.solver.set_tick_limit(Some(remaining));
-        self.solver.set_exhaustive_limit(EXHAUSTIVE_POINTS.min(u128::from(remaining)));
-        Ok(match self.solver.check_sat_assuming(assumptions) {
-            SolveResult::Sat(model) => Answer::Sat(model),
-            SolveResult::Unsat(_) => Answer::Unsat,
-            SolveResult::Unknown(Reason::Internal(error)) => return Err(format!("sat-smt: {error}")),
-            SolveResult::Unknown(Reason::TickLimit) => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
-            SolveResult::Unknown(Reason::RefinementLimit) => Answer::Unknown(Unknown::Budget(Budget::Refinements)),
-            SolveResult::Unknown(Reason::GateLimit) => Answer::Unknown(Unknown::Budget(Budget::Gates)),
-            SolveResult::Unknown(Reason::TermLimit) => Answer::Unknown(Unknown::Budget(Budget::Terms)),
-            SolveResult::Unknown(Reason::Incomplete(why)) => Answer::Unknown(Unknown::Incomplete(why)),
-        })
+        self.budget.solve(&mut self.solver, assumptions)
     }
 
     /// The value of a word of at most 64 bits in `model`.
@@ -86,6 +69,46 @@ impl Queries {
     pub(crate) fn bits(&self, model: &Model, word: Term) -> Result<Bits, String> {
         let value = model.eval_bv(&self.solver, word).unwrap_or_else(|| BvVal::zero(self.solver.terms().width(word)));
         crate::word::bits_of(&value)
+    }
+}
+
+impl QueryBudget {
+    pub(crate) fn new(max_calls: usize, max_ticks: u64) -> Self {
+        Self { calls: 0, max_calls, max_ticks }
+    }
+
+    /// Work so far: CDCL ticks, four per gate, and one per exhaustively evaluated point.
+    fn used(solver: &Solver) -> u64 {
+        let stats = solver.stats();
+        let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
+        stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4)).saturating_add(points)
+    }
+
+    pub(crate) fn solve(&mut self, solver: &mut Solver, assumptions: &[Term]) -> Result<Answer, String> {
+        let remaining = self.max_ticks.saturating_sub(Self::used(solver));
+        if self.calls == self.max_calls {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Calls)));
+        }
+        if remaining == 0 {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
+        }
+        self.calls += 1;
+        solver.set_tick_limit(Some(remaining));
+        solver.set_exhaustive_limit(EXHAUSTIVE_POINTS.min(u128::from(remaining)));
+        let answer = match solver.check_sat_assuming(assumptions) {
+            SolveResult::Sat(model) => Answer::Sat(model),
+            SolveResult::Unsat(_) => Answer::Unsat,
+            SolveResult::Unknown(Reason::Internal(error)) => return Err(format!("sat-smt: {error}")),
+            SolveResult::Unknown(Reason::TickLimit) => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
+            SolveResult::Unknown(Reason::RefinementLimit) => Answer::Unknown(Unknown::Budget(Budget::Refinements)),
+            SolveResult::Unknown(Reason::GateLimit) => Answer::Unknown(Unknown::Budget(Budget::Gates)),
+            SolveResult::Unknown(Reason::TermLimit) => Answer::Unknown(Unknown::Budget(Budget::Terms)),
+            SolveResult::Unknown(Reason::Incomplete(why)) => Answer::Unknown(Unknown::Incomplete(why)),
+        };
+        if Self::used(solver) > self.max_ticks {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
+        }
+        Ok(answer)
     }
 }
 

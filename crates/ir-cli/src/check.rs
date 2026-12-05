@@ -2,20 +2,23 @@
 //! one function, decided over the bounded SAT/SMT path projection
 //! ([`ir_sat::check`], [`ir_sat::symabs`]).
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
+    ops::Range,
     io::Write,
     path::{Path, PathBuf},
 };
 use arch_gba::{AAPCS, Gba, THUMB};
-use gba_image::{ExecutableRom, Images, checkout, parse_elf, read_images};
+use gba_image::{ExecutableRom, Images, checkout, parse_elf, read_images, rom_bytes};
 use ir_analysis::{
     discover::{self, Discovery, discover},
-    frame::{Frame, FrameContract},
+    frame::{Frame, FrameContract, SlotLifetime},
+    l3::{self, Application, RetainedCall},
+    project::{BoundSummaries, Project, SummaryStack},
     value::{AbsVal, ValueAnalysis},
-    view::{IrView, SupportInputs, prepare_module},
+    view::{IrView, SupportInputs, prepare_module, support_inputs},
 };
 use ir_core::{
-    ast::{BlockId, Bits, ContextId, Function, Operand, Term, ValueId},
+    ast::{Binary, BlockId, Bits, ContextId, Function, Op, Operand, Term, ValueId},
     provenance::{Address, Provenance, Site},
     text::{Names, parse_with_names},
 };
@@ -54,6 +57,11 @@ Inputs:
   --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
   --inline-depth N         (--real) inline direct calls to acyclic callees of at most 64 blocks, and
                            their calls, N levels deep (default 0: calls stay calls)
+  --callee-summary DIR     (--real) substitute the exact callee summaries (L3 refinement receipts) of
+                           project DIR at direct calls instead of inlining; a precondition the static
+                           guard analysis cannot prove keeps the original call on the guard's false
+                           edge, and a reachable false edge is reported as a possible precondition
+                           failure (exit 2). Differential (fuzz) receipts are refused.
 
 Options:
   --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N
@@ -102,6 +110,7 @@ struct Options<'a> {
     emit_ir: bool,
     private_stack: bool,
     inline_depth: usize,
+    summaries: Option<&'a Path>,
 }
 
 /// The checked function with its value analysis, optional frame contract and, for
@@ -114,6 +123,18 @@ struct Subject {
     names: Option<Names>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
+    /// Callee summaries applied (`--callee-summary`), and calls kept.
+    summarized: Vec<SummaryCall>,
+    retained: Vec<String>,
+}
+
+/// A call replaced by its callee's summary: its description, and the blocks that
+/// still make the original call when the summary's precondition guard is false.
+struct SummaryCall {
+    line: String,
+    callee: String,
+    guarded: bool,
+    fallbacks: Vec<BlockId>,
 }
 
 /// Run `custom-ir check` with its arguments (after the subcommand name).
@@ -129,7 +150,9 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             ir_core::verify::verify(&function).map_err(|e| format!("{}: {e}", path.display()))?;
             let facts = ir_analysis::value::analyze(&function)?;
             let label = format!("{} (@{})", path.display(), function.name);
-            let subject = Subject { label, function, facts, frame: None, names: Some(names), inlined: Vec::new() };
+            let subject = Subject {
+                label, function, facts, frame: None, names: Some(names), inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+            };
             report(out, &options, &subject, &ReadOnlyImage::new(&[])?)
         }
         Source::Real { checkout: dir, symbol } => {
@@ -139,7 +162,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             };
             let elf = parse_elf(&elf)?;
             let cartridge = ExecutableRom::new(&elf, &rom)?;
-            let subject = lift(&cartridge, symbol, options.private_stack, options.inline_depth)?;
+            let bound = options.summaries.map(|dir| exact_summaries(dir, &cartridge, &rom)).transpose()?;
+            let subject = lift(&cartridge, symbol, options.private_stack, options.inline_depth, bound.as_ref())?;
             report(out, &options, &subject, &ReadOnlyImage::new(cartridge.readonly())?)
         }
     }
@@ -179,8 +203,15 @@ fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address,
 }
 
 /// The canonical discovery L1 of `symbol`, with direct calls to small acyclic callees
-/// (and theirs) inlined `inline_depth` levels deep.
-fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool, inline_depth: usize) -> Result<Subject, String> {
+/// (and theirs) inlined `inline_depth` levels deep, or with `summaries` substituted at
+/// direct calls.
+fn lift(
+    cartridge: &ExecutableRom<'_, '_>,
+    symbol: &str,
+    private_stack: bool,
+    inline_depth: usize,
+    summaries: Option<&BoundSummaries>,
+) -> Result<Subject, String> {
     let selection = cartridge.select(&[symbol.to_owned()], &[], None)?;
     let &[root] = selection.roots.as_slice() else {
         return Err(format!("symbol {symbol} selects {} entries", selection.roots.len()));
@@ -216,13 +247,75 @@ fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool, in
         }
     }
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
-    let label = if inline_depth == 0 {
+    let label = if let Some(bound) = summaries {
+        format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, {} bound callee summaries)", root.pc, bound.len())
+    } else if inline_depth == 0 {
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)", root.pc)
     } else {
         let names = if inlined.is_empty() { "none".to_owned() } else { inlined.join(", ") };
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, inline depth {inline_depth}; inlined: {names})", root.pc)
     };
-    let (facts, frame) = if private_stack && !inlined.is_empty() {
+    let (mut summarized, mut retained) = (Vec::new(), Vec::new());
+    let (facts, frame) = if let Some(bound) = summaries {
+        let (substituted, source, applied, kept, frame, facts) = if private_stack {
+            // The callee's private frame lies below the caller's stack pointer at the call.
+            // The other callees' argument reads (from their discovered bodies) refine
+            // which clobbered registers a later call may observe.
+            let contract = FrameContract::AbiPrivateLocals;
+            let support = support_inputs(&discovered, &AAPCS, contract, Some(bound), |entries, limits| {
+                discover(entries, &AAPCS, cartridge.readonly(), limits, |at| cartridge.decode(at, &Gba), None)
+            });
+            let prepared = prepare_module(&discovered, &AAPCS, contract, IrView::Canonical, Some(bound), support)?;
+            let mut analysis = prepared.analyze(&AAPCS, 100_000, contract, cartridge.readonly())?;
+            let frame = analysis.frames.remove(&root).ok_or("no private stack frame was proved for the function")?;
+            let facts = analysis.ranges.remove(&root).ok_or("missing value analysis")?;
+            let substituted = prepared.functions.get(&root).ok_or("summary projection lost the function")?.clone();
+            let source = prepared.provenance.get(&root).cloned().unwrap_or_default();
+            let log = prepared.summary.ok_or("summary projection kept no log")?;
+            let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
+            let kept = log.retained.into_iter().map(|(_, call)| call).collect();
+            // An erased call may write its private window below the caller's SP at the
+            // call: no slot there may become private once the call is gone.
+            let original = prepare_module(&discovered, &AAPCS, contract, IrView::Canonical, None, SupportInputs::default())?;
+            let before = original.functions.get(&root).ok_or("the canonical function is missing")?;
+            let before_source = original.provenance.get(&root).cloned().unwrap_or_default();
+            let hidden = hidden_slots(&frame, &erased_windows(before, &before_source, &applied, bound)?);
+            if !hidden.is_empty() {
+                return Err(format!(
+                    "callee summaries would make stack bytes at entry-SP offsets {hidden:?} private although an erased call may \
+                     write them (they lie in its window below SP at the call); rerun without --callee-summary"
+                ));
+            }
+            (substituted, source, applied, kept, Some(frame), facts)
+        } else {
+            let mut substituted = function.clone();
+            let substitution = l3::substitute(&mut substituted, &provenance, &AAPCS, bound)?;
+            let facts = ir_analysis::value::analyze(&substituted)?;
+            (substituted, substitution.provenance, substitution.applied, substitution.retained, None, facts)
+        };
+        function = substituted;
+        let catalog = cartridge.function_catalog();
+        let name = |at: Address| catalog.get(&at).map_or_else(|| format!("{:#010x}", at.pc), |(name, _)| name.clone());
+        for application in &applied {
+            // The receipt's proof returns through a same-mode BL link from outside the
+            // callee body (see verify's parametricity check); nothing else is covered.
+            let summary = bound.get(&application.callee).ok_or("an applied summary is not bound")?;
+            let body = application.callee.pc..application.callee.pc.saturating_add(summary.record.body_len);
+            if !application.pc.is_some_and(|pc| pc.context == application.callee.context && !body.contains(&pc.pc)) {
+                return Err(format!(
+                    "the summary of {} would apply at a call that is not a same-mode call from outside its body, which an exact receipt does not cover",
+                    name(application.callee)
+                ));
+            }
+        }
+        summarized = applied.iter().map(|a| summary_call(a, &function, &source, &name(a.callee))).collect();
+        retained = kept.iter().map(|call: &RetainedCall| {
+            let callee = call.callee.map_or_else(|| "an indirect target".to_owned(), name);
+            let at = call.pc.map_or_else(String::new, |pc| format!(" at {:#010x}", pc.pc));
+            format!("call to {callee}{at} kept: {}", call.reason)
+        }).collect();
+        (facts, frame)
+    } else if private_stack && !inlined.is_empty() {
         // The frame contract covers the inlined callees' frames too: they lie below the
         // caller's stack pointer at the call. Facts are contract-free.
         let frame = ir_analysis::frame::recover_with_contract(&function, &AAPCS, FrameContract::AbiPrivateLocals)?;
@@ -238,24 +331,215 @@ fn lift(cartridge: &ExecutableRom<'_, '_>, symbol: &str, private_stack: bool, in
         // No contract beyond the immutable image, which the projection models itself.
         (ir_analysis::value::analyze(&function)?, None)
     };
-    Ok(Subject { label, function, facts, frame, names: None, inlined })
+    Ok(Subject { label, function, facts, frame, names: None, inlined, summarized, retained })
+}
+
+/// The exact callee summaries of project `dir` bound to this cartridge image; a
+/// differential (fuzz) receipt is refused: it is a sample, not a proof.
+fn exact_summaries(dir: &Path, cartridge: &ExecutableRom<'_, '_>, rom: &[u8]) -> Result<BoundSummaries, String> {
+    let project = Project::load(dir)?;
+    let catalog = cartridge.function_catalog();
+    let bound = project.bind_summaries(rom, "gba", "aapcs", &AAPCS, |entry, len| {
+        if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
+            return Err(format!("summary extent does not match executable ELF function {entry:?}"));
+        }
+        rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
+    })?;
+    if let Some((address, summary)) = bound.iter().find(|(_, summary)| !summary.record.verification.is_exact()) {
+        let name = catalog.get(address).map_or_else(|| format!("{:#010x}", address.pc), |(name, _)| name.clone());
+        return Err(format!(
+            "callee summary {name} is differential evidence ({:?}), not a proof; --callee-summary accepts only exact receipts",
+            summary.record.verification
+        ));
+    }
+    if bound.is_empty() {
+        return Err(format!("{}: the project has no callee summary", dir.display()));
+    }
+    Ok(bound)
+}
+
+/// Entry-SP offsets of the non-escaping slots of a summary-substituted `frame` that lie
+/// in an erased call's private `windows`: the call may have written them.
+fn hidden_slots(frame: &Frame, windows: &[Range<i64>]) -> Vec<i64> {
+    frame.slots.iter()
+        .filter(|&(&(offset, width), slot)| {
+            let end = offset + i64::from(width.bits() / 8);
+            slot.lifetime == SlotLifetime::NonEscaping && windows.iter().any(|w| offset < w.end && end > w.start)
+        })
+        .map(|(&(offset, _), _)| offset)
+        .collect()
+}
+
+/// The caller entry-SP offset ranges the erased calls of `applied` may write: the
+/// receipt's `below_sp` bytes below SP at each call of the unsubstituted `f`. A
+/// stack-free receipt writes no window.
+fn erased_windows(f: &Function, source: &Provenance, applied: &[Application], bound: &BoundSummaries) -> Result<Vec<Range<i64>>, String> {
+    let offsets = call_stack_offsets(f);
+    let mut windows = Vec::new();
+    for application in applied {
+        let summary = bound.get(&application.callee).ok_or("an applied summary is not bound")?;
+        let below = match summary.record.contract.stack {
+            SummaryStack::AbiPrivate { below_sp } => i64::try_from(below_sp).map_err(|_| "summary stack window too large")?,
+            SummaryStack::None => continue,
+        };
+        let call = (0..f.blocks.len()).map(|n| BlockId(n as u32)).find(|&at| {
+            matches!(f.blocks[at.0 as usize].term, Term::Call { .. })
+                && source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address) == application.pc
+        });
+        let sp = call.and_then(|at| offsets.get(&at).copied().flatten()).ok_or_else(|| {
+            format!("SP at the summarized call {:?} is not a known offset of the entry SP", application.pc)
+        })?;
+        windows.push(sp - below..sp);
+    }
+    Ok(windows)
+}
+
+/// The entry-SP offset of SP at each call terminator of `f`, where SP is the entry SP
+/// plus one constant on every path (AAPCS calls preserve SP). Offsets wrap at the
+/// 32-bit pointer width. Every fact only weakens (a known offset to unknown), and
+/// sweeps repeat until none changes, so a call reading a dominator's value directly
+/// sees its final fact.
+fn call_stack_offsets(f: &Function) -> BTreeMap<BlockId, Option<i64>> {
+    type Entry = (Option<i64>, Vec<Option<i64>>);
+    let join = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
+    let wrap = |x: i64| i64::from(x as i32);
+    let sp = AAPCS.stack_pointer;
+    let mut values: HashMap<ValueId, Option<i64>> = HashMap::new();
+    let mut entries: Vec<Option<Entry>> = vec![None; f.blocks.len()];
+    let mut calls: BTreeMap<BlockId, Option<i64>> = BTreeMap::new();
+    entries[0] = Some((Some(0), vec![None; f.params.len()]));
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (n, block) in f.blocks.iter().enumerate() {
+            let Some((mut at, params)) = entries[n].clone() else { continue };
+            let mut set = |values: &mut HashMap<ValueId, Option<i64>>, id: ValueId, new: Option<i64>| {
+                let joined = values.get(&id).map_or(new, |old| join(*old, new));
+                if values.insert(id, joined) != Some(joined) {
+                    changed = true;
+                }
+            };
+            for (binding, offset) in block.params.iter().zip(params) {
+                set(&mut values, binding.id, offset);
+            }
+            for inst in &block.insts {
+                let offset = |operand: &Operand| match operand {
+                    Operand::Value(id) => values.get(id).copied().flatten(),
+                    Operand::Imm(_) => None,
+                };
+                let constant = |operand: &Operand| match operand {
+                    Operand::Imm(bits) => Some(i64::from(bits.low_u64() as u32 as i32)),
+                    Operand::Value(_) => None,
+                };
+                let result = match (&inst.op, inst.args.as_slice()) {
+                    (Op::ReadReg(reg, _), []) if *reg == sp => at,
+                    (Op::WriteReg(reg, _), [value]) if *reg == sp => {
+                        at = offset(value);
+                        None
+                    }
+                    (Op::Binary(Binary::Add), [a, b]) => {
+                        offset(a).zip(constant(b)).or_else(|| offset(b).zip(constant(a))).map(|(base, k)| wrap(base + k))
+                    }
+                    (Op::Binary(Binary::Sub), [a, b]) => offset(a).zip(constant(b)).map(|(base, k)| wrap(base - k)),
+                    _ => None,
+                };
+                for binding in &inst.results {
+                    set(&mut values, binding.id, result);
+                }
+            }
+            if matches!(block.term, Term::Call { .. }) {
+                let id = BlockId(n as u32);
+                let joined = calls.get(&id).map_or(at, |old| join(*old, at));
+                if calls.insert(id, joined) != Some(joined) {
+                    changed = true;
+                }
+            }
+            for edge in block.term.edges() {
+                let args = edge.args.iter().map(|arg| match arg {
+                    Operand::Value(id) => values.get(id).copied().flatten(),
+                    Operand::Imm(_) => None,
+                });
+                let next: Entry = (at, args.collect());
+                let slot = &mut entries[edge.block.0 as usize];
+                let joined = match slot {
+                    Some((old_sp, old_params)) => {
+                        (join(*old_sp, next.0), old_params.iter().zip(&next.1).map(|(a, b)| join(*a, *b)).collect())
+                    }
+                    None => next,
+                };
+                if slot.as_ref() != Some(&joined) {
+                    *slot = Some(joined);
+                    changed = true;
+                }
+            }
+        }
+    }
+    calls
+}
+
+/// The report line of an applied summary and, when its precondition is guarded, the
+/// blocks of `f` that still make the original call (same callee and call address).
+fn summary_call(application: &Application, f: &Function, source: &Provenance, callee: &str) -> SummaryCall {
+    let at = application.pc.map_or_else(String::new, |pc| format!(" at {:#010x}", pc.pc));
+    let guard = if application.guarded { "; guarded: its false edge keeps the original call" } else { "" };
+    let line = format!("summary of {callee}{at} applied ({}){guard}; {}", application.mode, application.reason);
+    let fallbacks = if application.guarded {
+        f.blocks.iter().enumerate().filter_map(|(n, block)| {
+            let at = BlockId(n as u32);
+            let Term::Call { context: Operand::Imm(context), target: Operand::Imm(target), .. } = &block.term else { return None };
+            let callee = Address { context: ContextId(u32::try_from(context.low_u64()).ok()?), pc: target.low_u64() };
+            let pc = source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address);
+            (callee == application.callee && pc == application.pc).then_some(at)
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    SummaryCall { line, callee: callee.to_owned(), guarded: application.guarded, fallbacks }
 }
 
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readonly: &ReadOnlyImage<'_>) -> Result<Outcome, String> {
-    let Subject { label, function, facts, frame, names, inlined } = subject;
+    let Subject { label, function, facts, frame, names, inlined, summarized, retained } = subject;
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
     let image = if readonly.is_empty() { "none (every load unmodeled)" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "none (stack memory unmodeled)" };
-    let calls = if inlined.is_empty() { "calls stay calls".to_owned() } else { format!("inlined callees: {}", inlined.join(", ")) };
+    let calls = if options.summaries.is_some() {
+        format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len())
+    } else if inlined.is_empty() {
+        "calls stay calls".to_owned()
+    } else {
+        format!("inlined callees: {}", inlined.join(", "))
+    };
     writeln!(out, "Contracts: image: {image}; private stack: {stack}; {calls}").map_err(w)?;
+    for line in summarized.iter().map(|call| &call.line).chain(retained) {
+        writeln!(out, "  {line}").map_err(w)?;
+    }
     if options.emit_ir {
         write!(out, "{function}").map_err(w)?;
     }
     let scope = Scope { function, facts, readonly, frame: frame.as_ref(), limits: options.limits };
     let blocks = function.blocks.len();
     let mut outcome = Outcome::Holds;
+    // A guarded summary's false edge keeps the original call: reaching it means the
+    // precondition can fail there, and that path stays inexact (fail closed).
+    for call in summarized {
+        if call.guarded && call.fallbacks.is_empty() {
+            writeln!(out, "precondition of {}: UNKNOWN (the guard-failure call was not located)", call.callee).map_err(w)?;
+            outcome = outcome.max(Outcome::Unknown);
+        }
+        for &fallback in &call.fallbacks {
+            let (text, result) = match check::reach(&scope, fallback)? {
+                Verdict::Proved => (format!("holds on every path (the original call at bb{} is unreachable)", fallback.0), Outcome::Holds),
+                Verdict::Witnessed(witness) => {
+                    (format!("MAY FAIL: the original call at bb{} is reachable; witness {}", fallback.0, entry(&witness)), Outcome::Unknown)
+                }
+                Verdict::Unknown(why) => (format!("UNKNOWN ({why}) at the original call at bb{}", fallback.0), Outcome::Unknown),
+            };
+            writeln!(out, "precondition of {}: {text}", call.callee).map_err(w)?;
+            outcome = outcome.max(result);
+        }
+    }
     for query in &options.queries {
         let (line, result) = match query {
             Query::Reach(at_text) => {
@@ -381,7 +665,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     }
     let mut args = args.iter().map(AsRef::as_ref);
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
-    let (mut emit_ir, mut private_stack, mut inline_depth) = (false, false, 0);
+    let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
     let mut queries = Vec::new();
     let mut limits = Limits::default();
     while let Some(flag) = args.next() {
@@ -395,6 +679,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--inline-depth" => {
                 inline_depth = usize::try_from(number(value()?, flag)?).map_err(|_| format!("{flag} does not fit the host size"))?;
             }
+            "--callee-summary" => summaries = Some(Path::new(value()?)),
             "--emit-ir" => emit_ir = true,
             "--reach" => queries.push(Query::Reach(value()?)),
             "--bounds" => {
@@ -416,6 +701,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     }
     let source = match (ir, real, symbol) {
         (Some(path), false, None) => {
+            if summaries.is_some() {
+                return Err("--callee-summary requires --real".into());
+            }
             if dir.is_some() || private_stack || inline_depth != 0 {
                 return Err("--checkout, --private-stack and --inline-depth require --real".into());
             }
@@ -425,10 +713,13 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
         (None, true, None) => return Err("--real requires --symbol NAME".into()),
         _ => return Err("choose one input: --ir FILE, or --real --symbol NAME".into()),
     };
+    if summaries.is_some() && inline_depth != 0 {
+        return Err("choose --callee-summary or --inline-depth, not both".into());
+    }
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds or --assert (or --emit-ir)".into());
     }
-    Ok(Some(Options { source, queries, limits, emit_ir, private_stack, inline_depth }))
+    Ok(Some(Options { source, queries, limits, emit_ir, private_stack, inline_depth, summaries }))
 }
 
 /// `bbN` or, with source names, a block label. A label spelled like the printed number
@@ -550,6 +841,86 @@ fn size(text: &str, flag: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A caller stores a word below its SP, calls, then reads it back: the callee's
+    /// private window covers that word, so erasing the call must not make it private.
+    /// With SP lowered past the word before the call, the word is the caller's own.
+    #[test]
+    fn erasing_a_call_must_not_privatize_a_word_in_its_window() -> Result<(), String> {
+        let caller = |frame: &str, call: &str| ir_core::text::parse(&format!(
+            "fn @caller() -> () {{ entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %low: bv32 = add %sp, 0xfffffff8:bv32
+                write_mem[bv32, le, align=4] %low, 0:bv32
+                %lowered: bv32 = add %sp, {frame}:bv32
+                write_reg[13, bv32] %lowered
+                {call}
+            after:
+                %slot: bv32 = add %sp, 0xfffffff8:bv32
+                %word: bv32 = read_mem[bv32, le, align=4] %slot
+                write_reg[0, bv32] %word
+                write_reg[13, bv32] %sp
+                ret
+            }}"
+        ));
+        let call = "call 1:bv32, 0x08001000:bv32, after";
+        let at_call = |frame: &str| -> Result<_, String> { Ok(call_stack_offsets(&caller(frame, call)?)) };
+        assert_eq!(at_call("0")?, BTreeMap::from([(BlockId(0), Some(0))]));
+        assert_eq!(at_call("0xfffffff0")?, BTreeMap::from([(BlockId(0), Some(-16))]));
+        let erased = ir_analysis::frame::recover_with_contract(&caller("0", "jump after")?, &AAPCS, FrameContract::AbiPrivateLocals)?;
+        let window = |w: Range<i64>| hidden_slots(&erased, std::slice::from_ref(&w));
+        // An 8-byte window below SP at the call covers the word; a 4-byte one does not.
+        assert_eq!(window(-8..0), [-8]);
+        assert!(window(-4..0).is_empty());
+        // SP 16 bytes lower at the call: the window [-24, -16) leaves the word alone.
+        assert!(window(-24..-16).is_empty());
+        Ok(())
+    }
+
+    /// SP offsets at calls wrap at the pointer width, and a call that reads a
+    /// dominator's joined value directly sees the joined (unknown) offset.
+    #[test]
+    fn call_stack_offsets_wrap_and_follow_joined_values() -> Result<(), String> {
+        let wrapped = ir_core::text::parse(
+            "fn @wrap() -> () { entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %a: bv32 = add %sp, 0x40000000:bv32
+                %b: bv32 = add %a, 0x40000000:bv32
+                %c: bv32 = add %b, 0x40000000:bv32
+                %d: bv32 = add %c, 0x40000000:bv32
+                write_reg[13, bv32] %d
+                call 1:bv32, 0x08001000:bv32, after
+            after:
+                ret
+            }",
+        )?;
+        assert_eq!(call_stack_offsets(&wrapped), BTreeMap::from([(BlockId(0), Some(0))]));
+        let joined = ir_core::text::parse(
+            "fn @join() -> () { entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %x: bv32 = read_reg[0, bv32]
+                %bit: bv1 = trunc[bv1] %x
+                br_if %bit, short, long
+            short:
+                %s8: bv32 = add %sp, 0xfffffff8:bv32
+                jump merge(%s8)
+            merge(%saved: bv32):
+                jump call
+            call:
+                write_reg[13, bv32] %saved
+                call 1:bv32, 0x08001000:bv32, after
+            after:
+                ret
+            long:
+                jump longer
+            longer:
+                %s4: bv32 = add %sp, 0xfffffffc:bv32
+                jump merge(%s4)
+            }",
+        )?;
+        assert_eq!(call_stack_offsets(&joined), BTreeMap::from([(BlockId(3), None)]));
+        Ok(())
+    }
 
     #[test]
     fn assertions_parse_operators_by_position_and_length() -> Result<(), String> {

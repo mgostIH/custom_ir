@@ -211,12 +211,20 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         return Err("--houdini and --trace-obligations require --sat".into());
     }
     if export_summary.is_some() {
-        let Input::Demo { name, real: Some(_), mutant: false, entry_range: None, .. } = input else {
-            return Err("--export-summary requires a real, non-mutated --demo on its full domain".into());
+        let Input::Demo { name, real: Some(_), mutant: false, entry_range, .. } = input else {
+            return Err("--export-summary requires a real, non-mutated --demo".into());
         };
         if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
-        if !matches!(check, Check::Differential(test) if test.cases >= 10_000) {
-            return Err("--export-summary requires --fuzz with at least 10000 cases".into());
+        match check {
+            // An exact receipt records a narrowed entry range as a precondition.
+            Check::Exact { proof_dir: None, .. } => {}
+            Check::Exact { proof_dir: Some(_), .. } => {
+                return Err("--export-summary records sat-smt certificates; DRAT proofs (--proof-dir) are not exported".into());
+            }
+            Check::Differential(test) if test.cases >= 10_000 && entry_range.is_none() => {}
+            Check::Differential(_) | Check::Replay { .. } => {
+                return Err("--export-summary requires --sat, or --fuzz with at least 10000 cases on the full domain".into());
+            }
         }
         super::demo::check_export(name)?;
     }

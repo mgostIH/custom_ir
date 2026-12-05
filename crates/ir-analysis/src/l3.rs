@@ -50,7 +50,8 @@ impl fmt::Display for Projection {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationMode {
-    /// Bound to an exact SAT/DRAT receipt. This crate does not replay the proof.
+    /// Bound to an exact proof receipt (SAT/DRAT, sat-smt UNSAT, exhaustive or
+    /// inductive). This crate does not replay the proof.
     Exact,
     /// Bound to differential evidence only; not an all-input proof.
     Empirical,
@@ -58,17 +59,14 @@ pub enum ApplicationMode {
 
 impl From<&Verification> for ApplicationMode {
     fn from(verification: &Verification) -> Self {
-        match verification {
-            Verification::ExactSatDrat { .. } => Self::Exact,
-            Verification::CraneliftDifferential { .. } => Self::Empirical,
-        }
+        if verification.is_exact() { Self::Exact } else { Self::Empirical }
     }
 }
 
 impl fmt::Display for ApplicationMode {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(match self {
-            Self::Exact => "exact SAT/DRAT receipt (not independently rechecked)",
+            Self::Exact => "exact proof receipt (not independently rechecked)",
             Self::Empirical => "empirical Cranelift differential receipt (not a proof)",
         })
     }

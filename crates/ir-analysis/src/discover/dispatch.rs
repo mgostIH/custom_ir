@@ -11,11 +11,13 @@ pub(super) struct Dispatch {
     pub project_entries: BTreeSet<Address>,
     pub accepted: BTreeSet<Address>,
     pub last_guard: Option<BlockId>,
+    pub sat_proved: bool,
 }
 
 impl Dispatch {
     pub(super) fn new(origin: BlockId) -> Self {
-        Self { origin, attempted: BTreeSet::new(), project_entries: BTreeSet::new(), accepted: BTreeSet::new(), last_guard: None }
+        Self { origin, attempted: BTreeSet::new(), project_entries: BTreeSet::new(),
+            accepted: BTreeSet::new(), sat_proved: false, last_guard: None }
     }
 
     pub(super) fn under_target_limit(&self, target: Address, limit: usize) -> bool {

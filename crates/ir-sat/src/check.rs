@@ -231,7 +231,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs } = *projection;
+    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, .. } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {

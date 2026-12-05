@@ -2,13 +2,21 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
 use arch_gba::AAPCS;
 use gba_image::rom_bytes;
-use ir_analysis::project::{Manifest, Project, SummaryContract, SummaryFootprint, Verification, VerifiedSummary};
-use ir_core::provenance::Address;
+use ir_analysis::project::{
+    Manifest, Project, SummaryContract, SummaryFootprint, SummaryStack, ValueConstraint, ValuePrecondition, Verification,
+    VerifiedSummary,
+};
+use ir_core::{
+    ast::{Function, RegId},
+    provenance::Address,
+};
+use ir_sat::spec::Contract;
 
 pub(super) struct Source {
     pub name: String,
@@ -22,7 +30,49 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) fn write(self, dir: &Path, cases: usize, seed: u64) -> Result<VerifiedSummary, String> {
+    /// Whether the proved `binary` is parametric in the entry SP and link the verify
+    /// `contract` fixed (see [`super::parametric`]); the receipt's fixed-state note.
+    pub(super) fn parametric(&self, binary: &Function, contract: &Contract) -> Result<String, String> {
+        let below_sp = match self.projection.stack {
+            SummaryStack::AbiPrivate { below_sp } => below_sp,
+            SummaryStack::None => 0,
+        };
+        super::parametric::check(binary, contract, self.entry, self.body_len, below_sp)
+    }
+
+    /// The projection of an exact proof: a narrowed entry range (`--entry-range`) of a
+    /// parameter register becomes its precondition (intersected with an existing range
+    /// on that register, one guard per register). `fixed` names the entry state the
+    /// proof fixed and why the receipt still holds for every ABI-valid SP and return.
+    pub(super) fn exact(
+        mut self, narrowed: Option<(RegId, RangeInclusive<u64>)>, certificate: &str, fixed: &str,
+    ) -> Result<Self, String> {
+        let mut scope = String::new();
+        if let Some((register, range)) = narrowed {
+            let width = self.projection.parameters.iter().find(|p| p.register == register.0).map(|p| p.width)
+                .ok_or_else(|| format!("--entry-range narrows r{}, which is not a summary parameter", register.0))?;
+            let (mut min, mut max) = (*range.start(), *range.end());
+            let preconditions = &mut self.projection.preconditions;
+            if let Some(at) = preconditions.iter().position(|p| p.register == register.0) {
+                let ValueConstraint::UnsignedRange { min: was_min, max: was_max } = preconditions[at].constraint else {
+                    return Err(format!("r{} already carries a non-range precondition", register.0));
+                };
+                (min, max) = (min.max(was_min), max.min(was_max));
+                if min > max {
+                    return Err(format!("--entry-range r{} is disjoint from its precondition {was_min:#x}..={was_max:#x}", register.0));
+                }
+                preconditions.remove(at);
+            }
+            preconditions.push(ValuePrecondition { register: register.0, width, constraint: ValueConstraint::UnsignedRange { min, max } });
+            scope = format!("; precondition r{} in {min:#x}..={max:#x}", register.0);
+            self.projection.domain.push_str(&scope);
+        }
+        self.projection.test_domain = format!("exact proof ({certificate}) under the verify contract{scope}; {fixed}");
+        Ok(self)
+    }
+
+    /// Seals and appends the receipt with `verification` as its evidence.
+    pub(super) fn write(self, dir: &Path, verification: Verification) -> Result<VerifiedSummary, String> {
         let Self { name, entry, body_len, rom, catalog, spec_text, projection, footprint } = self;
         let fetch = |entry: Address, len: u64| {
             if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
@@ -32,7 +82,7 @@ impl Source {
         };
         let summary = VerifiedSummary::seal(
             entry.into(), &rom, fetch(entry, body_len)?, format!("specs/{name}.ir"), &spec_text,
-            projection, Verification::CraneliftDifferential { cases, seed }, footprint, &AAPCS,
+            projection, verification, footprint, &AAPCS,
         )?;
         append(dir, &summary, &spec_text, |project| {
             project.bind_summaries(&rom, "gba", "aapcs", &AAPCS, fetch).map(|_| ())

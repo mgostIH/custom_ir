@@ -1,10 +1,11 @@
 use super::{Options, Target};
 use arch_common::{Abi, Lifted};
-use ir_analysis::{discover::{Limits, discover}, frame::FrameContract, project::Project};
+use ir_analysis::{discover::{IndirectResolver, Limits, discover}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
 use ir_index::{Header, Index, ObjectName, driver::DriverTiming, whole};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
+use ir_sat::{path, resolve::PathSatResolver};
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -76,6 +77,9 @@ pub(super) fn build(
     let mut contracts=vec![image.origin.to_owned(),format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional"),
         "canonical L1; no egglog packs, entry-SP specialization, private-stack promotion or summary substitution; indirect closure only where statically established".into(),
         ir_index::CALL_FACT_SCOPE.into()];
+    if options.index_sat_indirect {
+        contracts.push("sat_local: bounded exhaustive SAT projection of unresolved local transfers; targets may overapproximate execution".into());
+    }
     if let Some(p) = project {
         contracts.extend(
             p.manifest
@@ -88,6 +92,14 @@ pub(super) fn build(
     let load_us = start.elapsed().as_micros() as u64;
     let mut decode_time = Duration::ZERO;
     let mut canonical_time = Duration::ZERO;
+    let mut resolver = PathSatResolver::new(path::Limits {
+        max_blocks: 48,
+        max_ops: 384,
+        max_gates: 25_000,
+        max_calls: 160,
+        max_ticks: 2_000_000,
+        max_table_cells: 4096,
+    }).with_discovery_projection();
     let (mut functions, mut profile) =
         whole::build_with_options(&roots, abi, readonly, limits, build, |root| {
             let mut decoder = |at| {
@@ -96,10 +108,11 @@ pub(super) fn build(
                 decode_time += start.elapsed();
                 unit
             };
+            let resolver = options.index_sat_indirect.then_some(&mut resolver as &mut dyn IndirectResolver);
             let d = if let Some(p) = project {
-                p.discover(&[root], abi, readonly, one, &mut decoder, None)?
+                p.discover(&[root], abi, readonly, one, &mut decoder, resolver)?
             } else {
-                discover(&[root], abi, readonly, one, &mut decoder, None)?
+                discover(&[root], abi, readonly, one, &mut decoder, resolver)?
             };
             canonical_time += d.canonical_time;
             Ok(d)

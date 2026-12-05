@@ -12,9 +12,12 @@ use ir_core::{
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
-use sat_smt::{Endian as RomEndian, RomTable, Term, Terms};
+use sat_smt::{Endian as RomEndian, RomTable, Solver, Term, Terms};
 
-use super::{Budget, Limits};
+use super::{Budget, Limits, ResultOf, Stop, Unknown, query::{Answer, QueryBudget}};
+
+/// Contiguous immutable bytes exposed by one successful address-window proof.
+const PROVED_WINDOW_BYTES: usize = 512;
 
 type Cell = (i64, Width);
 
@@ -288,6 +291,67 @@ impl<'a, 'i> Memory<'a, 'i> {
         Some(Load { word: word?, covered, complete, capped: false })
     }
 
+    /// A model suggests where to look but proves nothing about coverage. Only
+    /// UNSAT of `reach && !covered` permits this table to stand for the load.
+    pub(super) fn prove_table_window(
+        &mut self,
+        s: &mut Solver,
+        budget: &mut QueryBudget,
+        access: Access,
+        address: Term,
+        reach: Term,
+        mapped: Option<Term>,
+    ) -> ResultOf<Option<Load>> {
+        let width = s.width(address);
+        let Some(count) = byte_count(access).filter(|n| n.is_power_of_two()) else { return Ok(None) };
+        let span = self.table_bytes_left.min(PROVED_WINDOW_BYTES);
+        if span < count as usize || width > 64 || self.readonly.is_empty() {
+            return Ok(None);
+        }
+        let align = count.max(u64::from(access.align));
+        let assume = [reach, mapped.unwrap_or_else(|| s.tt())];
+        let model = match budget.solve(s, &assume).map_err(Stop::Solver)? {
+            Answer::Sat(model) => model,
+            Answer::Unsat => return Ok(None),
+            Answer::Unknown(why) => return Err(query_stop(why)),
+        };
+        let Some(seed) = model.eval_bv(s, address).map(|v| v.low_u64()) else { return Ok(None) };
+        if !seed.is_multiple_of(align) {
+            return Ok(None);
+        }
+        let ranges = self.readonly.ranges();
+        let Some(index) = ranges.partition_point(|&(base, _)| base <= seed).checked_sub(1) else {
+            return Ok(None);
+        };
+        let (base, bytes) = ranges[index];
+        let Ok(offset) = usize::try_from(seed - base) else { return Ok(None) };
+        if offset.checked_add(count as usize).is_none_or(|end| end > bytes.len()) {
+            return Ok(None);
+        }
+        let len = span.min(bytes.len());
+        let start = offset.saturating_sub((len - count as usize) / 2).min(bytes.len() - len);
+        let first = base + start as u64;
+        let last = base + (start + len - count as usize) as u64;
+        let aligned = s.aligned(address, align);
+        let wide = if width < 64 { s.zext(address, 64 - width) } else { address };
+        let lo = s.bv_u64(first, 64);
+        let hi = s.bv_u64(last, 64);
+        let above = s.bvule(lo, wide);
+        let below = s.bvule(wide, hi);
+        let inside = s.and(&[aligned, above, below]);
+        let outside = s.not(inside);
+        match budget.solve(s, &[reach, outside]).map_err(Stop::Solver)? {
+            Answer::Unsat => {
+                self.table_bytes_left -= len;
+                let rom = s.add_rom(RomTable::new(first, &bytes[start..start + len]));
+                let word = rom_value(s, rom, wide, count, access.endian);
+                Ok(Some(Load { word, covered: inside, complete: true, capped: false }))
+            }
+            Answer::Sat(_) => Ok(None),
+            Answer::Unknown(why) => Err(query_stop(why)),
+        }
+    }
+
     /// Whether every address of `fact` (at most `MEMBER_PROBES` of them) is readable.
     fn members_readable(&self, fact: AbsVal, access: Access) -> bool {
         const MEMBER_PROBES: usize = 4096;
@@ -306,6 +370,13 @@ impl<'a, 'i> Memory<'a, 'i> {
             addr = next.0;
         }
         false
+    }
+}
+
+fn query_stop(why: Unknown) -> Stop {
+    match why {
+        Unknown::Budget(budget) => Stop::Limit(budget),
+        Unknown::Unsupported | Unknown::Imprecise | Unknown::Incomplete(_) => Stop::Unsupported,
     }
 }
 

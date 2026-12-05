@@ -58,7 +58,8 @@ pub struct IndirectTargets {
 pub enum ResolverProofKind {
     /// Completeness, if asserted, is an arbitrary resolver's soundness contract.
     ExternalContract,
-    /// A complete reply is the exact SAT projection of the requested residual.
+    /// A complete reply exhausts the SAT path projection of the requested residual.
+    /// The projection may overapproximate concrete executions.
     SatProjection,
 }
 
@@ -162,7 +163,8 @@ pub enum EdgeEvidence {
     Direct,
     /// Interval and immutable-ROM analysis; even a complete set may overapproximate.
     RomStatic { exhaustive: bool },
-    /// Exact context/PC projection of a supported residual path query.
+    /// Exhaustive context/PC projection of a supported residual SAT query.
+    /// Individual targets in an overapproximating projection are not witnesses.
     SatExhaustive,
     ExternallyResolved { exhaustive: bool },
     Dynamic(ObservedTargetKind),
@@ -416,6 +418,40 @@ fn immediate_address(context: &Operand, target: &Operand) -> Option<Address> {
 
 type StaticExits = Vec<(Location, Address)>;
 
+struct DecodedWindow {
+    unit: Lifted,
+    count: usize,
+    exits: StaticExits,
+}
+
+fn decode_window<D>(
+    input: &mut Inputs<'_, '_, '_, '_, D>,
+    entry: Address,
+    address: Address,
+    remaining: usize,
+) -> Result<DecodedWindow, DiagnosticKind>
+where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+{
+    if !view::fits(input.abi.pointer_width, address.pc) {
+        return Err(DiagnosticKind::InvalidTarget);
+    }
+    let mut unit = (input.decode)(address).map_err(DiagnosticKind::DecodeFailed)?.ok_or(DiagnosticKind::Unavailable)?;
+    let end = u64::try_from(unit.len).ok().and_then(|n| n.checked_sub(1)).and_then(|last| address.pc.checked_add(last));
+    if end.is_none_or(|end| !view::fits(input.abi.pointer_width, end)) {
+        return Err(DiagnosticKind::InvalidLift("empty or wrapping instruction window".into()));
+    }
+    if address != entry && !unit.function.params.is_empty() {
+        return Err(DiagnosticKind::InvalidLift("local destination declares function parameters".into()));
+    }
+    view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
+    if unit.function.blocks.len() > remaining {
+        return Err(DiagnosticKind::BlockLimit);
+    }
+    let (count, exits) = cfg::window_exits(address, &unit).map_err(DiagnosticKind::InvalidLift)?;
+    let exits = exits.into_iter().map(|(block, target)| ((address, block), target)).collect();
+    Ok(DecodedWindow { unit, count, exits })
+}
+
 struct Local {
     entry: Address,
     units: BTreeMap<Address, Lifted>,
@@ -481,26 +517,7 @@ impl Local {
             return if reserve <= remaining { Ok(Vec::new()) } else { Err(DiagnosticKind::BlockLimit) };
         }
         if reserve >= remaining { return Err(DiagnosticKind::BlockLimit); }
-        let lifted = (|| {
-            if !view::fits(input.abi.pointer_width, address.pc) {
-                return Err(DiagnosticKind::InvalidTarget);
-            }
-            let mut unit = (input.decode)(address).map_err(DiagnosticKind::DecodeFailed)?.ok_or(DiagnosticKind::Unavailable)?;
-            let end = u64::try_from(unit.len).ok().and_then(|n| n.checked_sub(1)).and_then(|last| address.pc.checked_add(last));
-            if end.is_none_or(|end| !view::fits(input.abi.pointer_width, end)) {
-                return Err(DiagnosticKind::InvalidLift("empty or wrapping instruction window".into()));
-            }
-            if address != self.entry && !unit.function.params.is_empty() {
-                return Err(DiagnosticKind::InvalidLift("local destination declares function parameters".into()));
-            }
-            view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
-            if unit.function.blocks.len() > remaining {
-                return Err(DiagnosticKind::BlockLimit);
-            }
-            let (count, exits) = cfg::window_exits(address, &unit).map_err(DiagnosticKind::InvalidLift)?;
-            Ok((unit, count, exits))
-        })();
-        let (unit, count, exits) = match lifted {
+        let DecodedWindow { unit, count, exits } = match decode_window(input, self.entry, address, remaining) {
             Ok(unit) => unit,
             Err(kind) => {
                 self.refuted.insert(address, kind.clone());
@@ -510,7 +527,7 @@ impl Local {
         if count > remaining - reserve { return Err(DiagnosticKind::BlockLimit); }
         self.blocks += count;
         self.units.insert(address, unit);
-        Ok(exits.into_iter().map(|(block, target)| ((address, block), target)).collect())
+        Ok(exits)
     }
 
     fn follow<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>, exits: StaticExits)
@@ -621,14 +638,16 @@ impl Local {
                                 self.report(source, None, DiagnosticKind::IndirectLimit);
                                 found.exhaustive = false;
                             }
-                            let evidence = match (proof_kind, found.exhaustive) {
-                                (ResolverProofKind::SatProjection, true) => EdgeEvidence::SatExhaustive,
-                                (ResolverProofKind::ExternalContract, exhaustive)
-                                | (ResolverProofKind::SatProjection, exhaustive) => EdgeEvidence::ExternallyResolved { exhaustive },
+                            exhaustive = match (proof_kind, found.exhaustive) {
+                                (ResolverProofKind::SatProjection, true) => {
+                                    self.sat_candidates(input, &mut round, &mut exit, found.targets)?
+                                }
+                                (ResolverProofKind::SatProjection, false) => false,
+                                (ResolverProofKind::ExternalContract, exhaustive) => self.candidates(
+                                    input, &mut round, &mut exit, found.targets, exhaustive,
+                                    EdgeEvidence::ExternallyResolved { exhaustive },
+                                )?,
                             };
-                            exhaustive = self.candidates(
-                                input, &mut round, &mut exit, found.targets, found.exhaustive, evidence,
-                            )?;
                         }
                         Err(error) => self.report(source, None, DiagnosticKind::ResolverFailed(error)),
                     }
@@ -652,7 +671,7 @@ impl Local {
                 }
                 if exhaustive {
                     if let Some(last) = exit.dispatch.last_guard {
-                        round.close.push((site.0, last));
+                        round.close.push(((site.0, last), exit.dispatch.sat_proved.then_some(source)));
                     }
                 } else {
                     round.issues.push((source, None, DiagnosticKind::ResidualIndirect));
@@ -669,13 +688,111 @@ impl Local {
             }
             for (source, target, kind) in round.issues { self.report(source, target, kind); }
             if round.close.is_empty() { return Ok(linked); }
-            for (window, guard) in round.close {
+            for ((window, guard), sat_source) in round.close {
                 dispatch::close(self.units.get_mut(&window).ok_or("missing dispatch window")?, guard)?;
+                // A failed fast value/table query is not an incomplete edge
+                // once the stabilized residual has a SAT-backed closure.
+                if let Some(source) = sat_source
+                    && !self.diagnostics.contains(&Diagnostic {
+                        function: self.entry, source, target: None, kind: DiagnosticKind::ResidualIndirect,
+                    })
+                {
+                    for kind in [DiagnosticKind::ReadOnlyBytesUnavailable, DiagnosticKind::IndirectAnalysisLimit] {
+                        self.diagnostics.remove(&Diagnostic { function: self.entry, source, target: None, kind });
+                    }
+                }
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
             return self.link(&input.image);
         }
+    }
+
+    /// Do not admit any SAT edges when an overapproximating set includes a
+    /// destination outside the caller's code contract, or the set will not fit.
+    fn sat_candidates<D>(
+        &mut self,
+        input: &mut Inputs<'_, '_, '_, '_, D>,
+        round: &mut Round,
+        exit: &mut Exit,
+        targets: Vec<Address>,
+    ) -> Result<bool, String>
+    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    {
+        let dispatch = &exit.dispatch;
+        let additional = targets.iter().filter(|target| {
+            !dispatch.attempted.contains(target) && !dispatch.project_entries.contains(target)
+        }).count();
+        if dispatch.attempted.len() + dispatch.project_entries.len() + additional > input.limits.max_indirect_targets {
+            self.report(exit.source, None, DiagnosticKind::IndirectLimit);
+            return Ok(false);
+        }
+        // A partial static lookup may have admitted a target that SAT admission
+        // refuses. A SAT-backed closure covers every guarded target, so none of
+        // them (nor any target the solver returns) may be an unsupported entry.
+        let unsupported = dispatch.accepted.iter().chain(&targets).copied()
+            .find(|target| self.units.get(target).is_some_and(unimplemented_entry));
+        if let Some(target) = unsupported {
+            self.report(exit.source, Some(target), DiagnosticKind::UnsupportedInstruction);
+            return Ok(false);
+        }
+        let mut remaining = input.limits.max_blocks_per_function.saturating_sub(self.blocks);
+        let mut staged = Vec::new();
+        for &target in &targets {
+            if input.observed.is_external(exit.source, target) {
+                return Ok(false);
+            }
+            if dispatch.accepted.contains(&target) {
+                continue;
+            }
+            if dispatch.attempted.contains(&target) {
+                return Ok(false);
+            }
+            let prepared = (|| {
+                if !view::fits(exit.width, target.pc) {
+                    return Err(DiagnosticKind::InvalidTarget);
+                }
+                remaining = remaining.checked_sub(GUARD_BLOCKS).ok_or(DiagnosticKind::BlockLimit)?;
+                if self.units.contains_key(&target) {
+                    return Ok(None);
+                }
+                if let Some(kind) = self.refuted.get(&target) {
+                    return Err(kind.clone());
+                }
+                let window = decode_window(input, self.entry, target, remaining)?;
+                if unimplemented_entry(&window.unit) {
+                    return Err(DiagnosticKind::UnsupportedInstruction);
+                }
+                remaining = remaining.checked_sub(window.count).ok_or(DiagnosticKind::BlockLimit)?;
+                Ok(Some(window))
+            })();
+            match prepared {
+                Ok(window) => staged.push((target, window)),
+                Err(kind) => {
+                    self.report(exit.source, Some(target), kind);
+                    return Ok(false);
+                }
+            }
+        }
+
+        let origin = (exit.location.0, exit.dispatch.origin);
+        let mut pending = Vec::new();
+        for (target, window) in staged {
+            if let Some(DecodedWindow { unit, count, exits }) = window {
+                self.blocks += count;
+                self.units.insert(target, unit);
+                pending.extend(exits);
+            }
+            exit.dispatch.project_entries.remove(&target);
+            exit.dispatch.attempted.insert(target);
+            self.add_guard(round, exit, target)?;
+        }
+        for target in targets {
+            self.record(origin, exit.source, target, EdgeEvidence::SatExhaustive);
+        }
+        exit.dispatch.sat_proved = true;
+        self.follow(input, pending);
+        Ok(true)
     }
 
     fn candidates<D>(
@@ -756,6 +873,16 @@ impl Local {
                 return Ok(false);
             }
         };
+        self.add_guard(round, exit, target)?;
+        self.follow(input, exits);
+        self.record(origin, exit.source, target, evidence);
+        if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) {
+            self.report(exit.source, Some(target), DiagnosticKind::ObservedGuard);
+        }
+        Ok(true)
+    }
+
+    fn add_guard(&mut self, round: &mut Round, exit: &mut Exit, target: Address) -> Result<(), String> {
         let (window, old) = exit.location;
         let unit = self.units.get_mut(&window).ok_or("missing indirect source window")?;
         let ids = self.ids.entry(window).or_insert_with(|| ValueIds::new(&unit.function));
@@ -764,13 +891,12 @@ impl Local {
         exit.dispatch.accepted.insert(target);
         self.blocks += GUARD_BLOCKS;
         round.grew = true;
-        self.follow(input, exits);
-        self.record(origin, exit.source, target, evidence);
-        if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) {
-            self.report(exit.source, Some(target), DiagnosticKind::ObservedGuard);
-        }
-        Ok(true)
+        Ok(())
     }
+}
+
+fn unimplemented_entry(unit: &Lifted) -> bool {
+    unit.function.blocks.first().is_some_and(|block| matches!(block.term, Term::TrapExit(TrapReason::Unimplemented)))
 }
 
 struct Exit {
@@ -783,7 +909,7 @@ struct Exit {
 #[derive(Default)]
 struct Round {
     grew: bool,
-    close: Vec<Location>,
+    close: Vec<(Location, Option<Address>)>,
     returns: Vec<(Location, Address)>,
     issues: Vec<(Address, Option<Address>, DiagnosticKind)>,
 }

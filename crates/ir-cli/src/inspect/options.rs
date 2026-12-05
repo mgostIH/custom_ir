@@ -21,6 +21,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --mem2reg                     Promote proved private stack locals in report views; implies clean
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --index FILE                  Enrich brief with image/ISA/ABI-matched GBA index facts (report only)
+  --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
+                                Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Include annotated L1 (always included by brief)
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
   --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
@@ -54,6 +56,7 @@ pub(super) struct Options {
     pub slice_only: bool,
     pub summary_only: bool,
     pub index: ir_index::driver::IndexOptions,
+    pub index_sat_indirect: bool,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
     /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
@@ -139,6 +142,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--assume-aligned-loads" => options.assume_aligned_loads = true,
             "--use-summaries" => options.use_summaries = true,
+            "--index-sat-indirect" => options.index_sat_indirect = true,
             "--index" => {
                 if options.index_file.replace(value()?.into()).is_some() {
                     return Err("specify --index only once".into());
@@ -161,6 +165,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             _ if source.is_some() => positional.push(arg),
             _ => return Err(format!("unexpected argument {arg:?}\n{USAGE}")),
         }
+    }
+    if options.index_sat_indirect && options.index.index_out.is_none() {
+        return Err("--index-sat-indirect requires --index-all/--index-out".into());
     }
     if options.slice_only && (options.format != Format::Brief || options.slices.is_empty()) {
         return Err("--slice-only requires --format brief and an explicit --slice".into());

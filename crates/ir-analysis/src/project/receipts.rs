@@ -28,11 +28,27 @@ pub struct VerifiedSummary {
 /// Reported verification, not performed by the project reader. Differential
 /// cases are samples, not proof; exact evidence is located and hash-checked,
 /// not replayed. CNF and DRAT are stored under `facts/proofs/<sha1>.{cnf,drat}`.
+/// The other exact kinds name a `sat-smt` certificate with no stored artifact: an
+/// UNSAT answer, an exhaustive evaluation of `domain_size` inputs, or an inductive
+/// proof of `queries` refuted obligations with termination (total correctness).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Verification {
     ExactSatDrat { cnf_sha1: String, drat_sha1: String },
+    ExactSmtUnsat,
+    ExactExhaustive { domain_size: u64 },
+    ExactInductive { queries: usize },
     CraneliftDifferential { cases: usize, seed: u64 },
+}
+
+impl Verification {
+    /// An all-input proof (of any exact kind), as opposed to differential samples.
+    pub const fn is_exact(&self) -> bool {
+        match self {
+            Self::ExactSatDrat { .. } | Self::ExactSmtUnsat | Self::ExactExhaustive { .. } | Self::ExactInductive { .. } => true,
+            Self::CraneliftDifferential { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -198,8 +214,11 @@ impl VerifiedSummary {
                 check_digest(cnf_sha1)?;
                 check_digest(drat_sha1)?;
             }
+            Verification::ExactExhaustive { domain_size: 0 } => return Err("exhaustive summary evidence covers no input".into()),
+            Verification::ExactInductive { queries: 0 } => return Err("inductive summary evidence has no obligation".into()),
             Verification::CraneliftDifferential { cases: 0, .. } => return Err("summary has no differential cases".into()),
-            Verification::CraneliftDifferential { .. } => {}
+            Verification::ExactSmtUnsat | Verification::ExactExhaustive { .. } | Verification::ExactInductive { .. }
+            | Verification::CraneliftDifferential { .. } => {}
         }
         self.contract.validate(&self.footprint)
     }
@@ -275,7 +294,8 @@ impl VerifiedSummary {
     pub(super) fn proof_artifacts(&self) -> Option<[(&str, &str); 2]> {
         match &self.verification {
             Verification::ExactSatDrat { cnf_sha1, drat_sha1 } => Some([(cnf_sha1, "cnf"), (drat_sha1, "drat")]),
-            Verification::CraneliftDifferential { .. } => None,
+            Verification::ExactSmtUnsat | Verification::ExactExhaustive { .. } | Verification::ExactInductive { .. }
+            | Verification::CraneliftDifferential { .. } => None,
         }
     }
 }

@@ -263,6 +263,7 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
         (&["--reach", "4"], "expected a block bbN"),
         (&["--reach", "bb1", "--inline-depth", "1"], "--inline-depth require --real"),
         (&["--reach", "bb1", "--inline-depth", "deep"], "--inline-depth"),
+        (&["--reach", "bb1", "--callee-summary", "project"], "--callee-summary requires --real"),
         (&[], "no query"),
     ] {
         let error = run(args);

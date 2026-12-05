@@ -1,4 +1,6 @@
-use ir_analysis::discover::{IndirectRequest, IndirectResolver};
+use arch_common::Lifted;
+use arch_gba::AAPCS;
+use ir_analysis::discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectResolver, discover};
 use ir_core::{
     ast::{BlockId, ContextId, Function, Term},
     provenance::Address,
@@ -222,5 +224,162 @@ fn tables_over_the_byte_budget_exhaust_it_instead_of_being_unsupported() -> Resu
         let resolver = PathSatResolver::new(Limits { max_table_cells: cells, ..Limits::default() });
         assert_eq!(resolver.resolve_with_status(request(&gapped, 0, &tables, 2)?)?, status, "{cells} table bytes");
     }
+    Ok(())
+}
+
+const ENTRY: Address = at(1, 0x1000);
+const SWITCH_CASES: [Address; 3] = [at(1, 0x1020), at(1, 0x1030), at(1, 0x1040)];
+
+fn switch() -> Result<Function, String> {
+    parse(
+        "fn @switch() -> () { entry:
+            %raw: bv32 = read_mem[bv32, le, align=4] 0x03000000:bv32
+            %key: bv32 = xor %raw, 0x80000000:bv32
+            %in_range: bv1 = ult %key, 3:bv32
+            br_if %in_range, lookup, default
+        lookup:
+            %index: bv32 = add %raw, 0x80000000:bv32
+            %offset: bv32 = shl %index, 2:bv32
+            %addr: bv32 = add 0x2000:bv32, %offset
+            %target: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 1:bv32, %target
+        default:
+            ret
+        }",
+    )
+}
+
+fn switch_image() -> Vec<u8> {
+    let mut image = vec![0; 4096];
+    for (bytes, target) in image.as_chunks_mut::<4>().0.iter_mut().zip(SWITCH_CASES) {
+        *bytes = (target.pc as u32).to_le_bytes();
+    }
+    image
+}
+
+fn switch_resolver(calls: usize) -> PathSatResolver<'static> {
+    PathSatResolver::new(Limits {
+        max_calls: calls,
+        max_table_cells: 64,
+        ..Limits::default()
+    }).with_discovery_projection()
+}
+
+#[test]
+fn guarded_rom_window_closes_a_switch_after_static_analysis_gives_up() -> Result<(), String> {
+    let image = switch_image();
+    let table = [(0x2000, image.as_slice())];
+    let mut resolver = switch_resolver(32);
+    for (solver, missing_case) in [(false, false), (true, false), (true, true)] {
+        let found = discover(&[ENTRY], &AAPCS, &table, Default::default(), |address| {
+            let function = if address == ENTRY {
+                switch()?
+            } else if SWITCH_CASES.contains(&address) && !(missing_case && address == SWITCH_CASES[2]) {
+                parse("fn @case() -> () { entry: ret }")?
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, len: 2 }))
+        }, solver.then_some(&mut resolver as &mut dyn IndirectResolver))?;
+        let sat_targets: Vec<_> = found.edges().iter().filter(|edge| edge.evidence == EdgeEvidence::SatExhaustive)
+            .map(|edge| edge.target).collect();
+        let residual = found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect);
+        if solver && !missing_case {
+            assert!(!residual, "{:?}", found.diagnostics);
+            assert_eq!(sat_targets, SWITCH_CASES);
+            assert!(!found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectAnalysisLimit));
+        } else {
+            assert!(residual);
+            assert!(sat_targets.is_empty(), "an incomplete or invalid table must not add edges");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sampled_table_targets_do_not_close_without_an_outside_set_proof() -> Result<(), String> {
+    let f = switch()?;
+    let image = switch_image();
+    let table = [(0x2000, image.as_slice())];
+    let query = |cap| request(&f, 1, &table, cap);
+    let mut resolver = switch_resolver(32);
+    assert_eq!(resolver.resolve_with_status(query(2)?)?, Resolution::TargetLimit);
+    assert_eq!(switch_resolver(5).resolve_with_status(query(3)?)?, Resolution::BudgetExhausted);
+    assert_eq!(resolver.resolve_with_status(query(3)?)?, Resolution::Complete(SWITCH_CASES.to_vec()));
+    let partial = resolver.resolve(query(2)?)?;
+    assert!(!partial.exhaustive);
+    assert!(partial.targets.is_empty());
+    Ok(())
+}
+
+/// A partial static lookup (a masked index whose fourth table word lies outside the
+/// image) admits an unsupported, immediately trapping target; the SAT set, which sees
+/// the guard excluding the fourth entry, contains it and must not close the dispatch.
+#[test]
+fn sat_closure_rechecks_targets_the_static_pass_admitted() -> Result<(), String> {
+    let image: Vec<u8> = SWITCH_CASES.iter().flat_map(|target| (target.pc as u32).to_le_bytes()).collect();
+    let table = [(0x2000, image.as_slice())];
+    for unsupported in [false, true] {
+        let mut resolver = switch_resolver(32);
+        let found = discover(&[ENTRY], &AAPCS, &table, Default::default(), |address| {
+            let function = if address == ENTRY {
+                parse(
+                    "fn @switch() -> () { entry:
+                        %raw: bv32 = read_mem[bv32, le, align=4] 0x03000000:bv32
+                        %flip: bv32 = xor %raw, 3:bv32
+                        %low: bv32 = and %flip, 3:bv32
+                        %not_three: bv1 = ne %low, 0:bv32
+                        br_if %not_three, lookup, default
+                    lookup:
+                        %index: bv32 = and %raw, 3:bv32
+                        %offset: bv32 = shl %index, 2:bv32
+                        %addr: bv32 = add 0x2000:bv32, %offset
+                        %target: bv32 = read_mem[bv32, le, align=4] %addr
+                        indirect_jump 1:bv32, %target
+                    default:
+                        ret
+                    }",
+                )?
+            } else if address == SWITCH_CASES[0] && unsupported {
+                parse("fn @bad() -> () { entry: trap_exit[unimplemented] }")?
+            } else if SWITCH_CASES.contains(&address) {
+                parse("fn @case() -> () { entry: ret }")?
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, len: 2 }))
+        }, Some(&mut resolver as &mut dyn IndirectResolver))?;
+        let static_first = found.edges().iter()
+            .any(|e| e.target == SWITCH_CASES[0] && e.evidence == EdgeEvidence::RomStatic { exhaustive: false });
+        assert!(static_first, "the partial static lookup must admit the first entry: {:?}", found.edges());
+        let sat_targets: Vec<_> = found.edges().iter().filter(|e| e.evidence == EdgeEvidence::SatExhaustive)
+            .map(|e| e.target).collect();
+        let residual = found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect);
+        if unsupported {
+            assert!(residual, "{:?}", found.diagnostics);
+            assert!(sat_targets.is_empty(), "{sat_targets:?}");
+        } else {
+            assert!(!residual, "{:?}", found.diagnostics);
+            assert_eq!(sat_targets, SWITCH_CASES);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reachable_address_outside_the_sampled_rom_window_stays_unresolved() -> Result<(), String> {
+    let f = parse(
+        "fn @jump(%idx: bv32) -> () { entry:
+            %off: bv32 = shl %idx, 2:bv32
+            %addr: bv32 = add 0x2000:bv32, %off
+            %target: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 1:bv32, %target
+        }",
+    )?;
+    let image = switch_image();
+    let table = [(0x2000, image.as_slice())];
+    let unresolved = switch_resolver(32).resolve(request(&f, 0, &table, 3)?)?;
+    assert!(!unresolved.exhaustive);
+    assert!(unresolved.targets.is_empty());
     Ok(())
 }
