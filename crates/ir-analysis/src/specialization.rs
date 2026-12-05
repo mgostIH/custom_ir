@@ -23,6 +23,10 @@ const MAX_OPS: usize = 12_000;
 pub const MAX_HELD_NODES: usize = 128_000;
 const MAX_SOLVE_NODES: usize = 12_000;
 const MAX_WITNESSES: usize = 128;
+/// Requester entries the planner records across all callees. Past it a callee's
+/// requesters are no longer tracked: its variants are then released only with its
+/// generic scheme (or evicted), never early, so the bound costs no precision.
+const MAX_REQUESTERS: usize = 1 << 22;
 
 #[derive(Clone, Copy)]
 pub struct RegisterContext<'a, 'image> {
@@ -326,6 +330,8 @@ pub struct Demand {
     counts: BTreeMap<Key, usize>,
     /// Catalog indices of the callers whose sites or forwarded keys requested each key.
     requesters: BTreeMap<Key, BTreeSet<usize>>,
+    /// The planner-wide requester budget ran out while recording this callee.
+    untracked: bool,
 }
 
 impl Demand {
@@ -342,18 +348,29 @@ impl Demand {
     /// The callers that requested an admitted key: the planner's register analysis
     /// found it at their call sites, or they forward one of their own keys (assumed
     /// unchanged: forwarding is a may-depend relation, so a caller that transforms
-    /// its key may select a different one).
+    /// its key may select a different one). Empty when [`Demand::untracked`].
     pub fn requesters(&self, key: Key) -> impl Iterator<Item = usize> + '_ {
         self.requesters.get(&key).into_iter().flatten().copied()
     }
 
-    fn record(&mut self, abi: &Abi<'_>, key: Key, weight: usize, requester: usize) {
+    /// The requesters of this callee are not tracked (see [`MAX_REQUESTERS`]).
+    pub fn untracked(&self) -> bool { self.untracked }
+
+    fn record(&mut self, abi: &Abi<'_>, key: Key, weight: usize, requester: usize, budget: &mut usize) {
         if self.interested & lane(abi, key.0) != 0
             && (self.counts.len() < MAX_CANDIDATES || self.counts.contains_key(&key))
         {
             let count = self.counts.entry(key).or_default();
             *count = count.saturating_add(weight);
-            self.requesters.entry(key).or_default().insert(requester);
+            if self.untracked {
+                return;
+            }
+            if *budget == 0 {
+                self.untracked = true;
+                self.requesters.clear();
+            } else if self.requesters.entry(key).or_default().insert(requester) {
+                *budget -= 1;
+            }
         }
     }
 }
@@ -367,6 +384,7 @@ pub fn plan(
     mut resolve: impl FnMut(usize, &mut Catalog, &[Mask], usize),
 ) -> Vec<Demand> {
     let mut demands: Vec<_> = (0..catalog.len()).map(|_| Demand::default()).collect();
+    let mut budget = MAX_REQUESTERS;
     let order = || components.iter().enumerate().flat_map(|(id, m)| m.iter().map(move |&i| (id, i)));
     let target_mask = |demands: &[Demand], id, target| {
         addresses.get(&target).filter(|&&j| component[j] != id).map_or(0, |&j| demands[j].interested)
@@ -406,7 +424,7 @@ pub fn plan(
         for (site, key) in std::mem::take(&mut item.seeds) {
             let Some(&j) = addresses.get(&item.calls[site].target) else { continue };
             if component[i] != component[j] {
-                demands[j].record(abi, key, 1, i);
+                demands[j].record(abi, key, 1, i, &mut budget);
             }
         }
     }
@@ -423,7 +441,7 @@ pub fn plan(
                 for n in lanes(demands[j].interested) {
                     let source = call.forwarded[n];
                     if source & lane(abi, reg) != 0 {
-                        demands[j].record(abi, Key(abi.args[n], width, bits), weight, i);
+                        demands[j].record(abi, Key(abi.args[n], width, bits), weight, i, &mut budget);
                     }
                 }
             }
@@ -522,6 +540,7 @@ pub fn build(
 ) -> Vec<(Key, usize)> {
     let mut installed = Vec::new();
     export.mark_candidate(demand.candidate());
+    export.mark_planned(demand.requested());
     if !demand.requested() {
         return installed;
     }

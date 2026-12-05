@@ -56,15 +56,28 @@ struct Assumptions<'a, 'image> {
     stack_loads: Option<&'a Env>,
     register_args: Option<&'a Abi<'a>>,
     entry_arg: Option<(RegId, Width, u64)>,
+    /// With register arguments: the registers each call block's callee is proved to
+    /// preserve (absent block: none). Without it, the ABI's callee-saved registers.
+    call_preserved: Option<&'a FxHashMap<usize, Vec<RegId>>>,
 }
 
-impl Assumptions<'_, '_> {
+impl<'a> Assumptions<'a, '_> {
     fn entry(self) -> State {
         let mut state = State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() };
         if let Some((reg, width, bits)) = self.entry_arg {
             state.registers.insert(reg, RegisterValue { value: AbsVal::constant(width, bits), alias: None });
         }
         state
+    }
+
+    /// The registers whose versions survive the call ending `block`, and SP.
+    fn after_call(self, f: &Function, block: usize) -> Option<(&'a [RegId], RegId)> {
+        let abi = self.register_args.filter(|_| matches!(f.blocks[block].term, Term::Call { .. }))?;
+        let preserved = match self.call_preserved {
+            Some(proved) => proved.get(&block).map_or(&[][..], Vec::as_slice),
+            None => abi.callee_saved,
+        };
+        Some((preserved, abi.stack_pointer))
     }
 }
 
@@ -894,6 +907,17 @@ pub(crate) fn analyze_registers<'a>(
     analyze_verified_with(f, Assumptions { image, register_args: Some(abi), entry_arg, ..Assumptions::default() })
 }
 
+/// [`analyze_registers`] where a register version crosses a call only if `preserved`
+/// lists it for that call block (a proof about its callee), not by the ABI alone.
+pub(crate) fn analyze_registers_proven<'a>(
+    f: &Function,
+    image: Option<&'a ReadOnlyImage<'_>>,
+    abi: &'a Abi<'a>,
+    preserved: &'a FxHashMap<usize, Vec<RegId>>,
+) -> Result<ValueAnalysis, String> {
+    analyze_verified_with(f, Assumptions { image, register_args: Some(abi), call_preserved: Some(preserved), ..Assumptions::default() })
+}
+
 /// A guarded analysis can read the value of a proved private spill without
 /// rewriting its memory events. Every surviving read must be reached by the
 /// one known write, not by an implicit entry memory definition.
@@ -1065,8 +1089,7 @@ fn analyze_with_budget(
                 args: &edge.args,
                 params: &f.blocks[to].params,
                 widen,
-                after_call: assumptions.register_args.filter(|_| matches!(body.term, Term::Call { .. }))
-                    .map(|abi| (abi.callee_saved, abi.stack_pointer)),
+                after_call: assumptions.after_call(f, block),
             };
             let changed = analysis.merge(
                 to,
@@ -1143,8 +1166,7 @@ fn narrow(
                     args: &edge.args,
                     params: &f.blocks[to].params,
                     widen: false,
-                    after_call: assumptions.register_args.filter(|_| matches!(f.blocks[block].term, Term::Call { .. }))
-                        .map(|abi| (abi.callee_saved, abi.stack_pointer)),
+                    after_call: assumptions.after_call(f, block),
                 },
                 &mut scratch.relations,
                 budget,

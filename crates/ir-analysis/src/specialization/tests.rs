@@ -157,12 +157,28 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
 #[test]
 fn bounded_demands_cap_candidates_and_keys() -> Result<(), String> {
     let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
+    let mut budget = MAX_REQUESTERS;
     for selector in 0..(2 * MAX_CANDIDATES) as u64 {
-        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1, 0);
+        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1, 0, &mut budget);
     }
     assert_eq!(demand.counts.len(), MAX_CANDIDATES);
     assert_eq!(demand.keys().count(), MAX_KEYS);
     Ok(())
+}
+
+/// Past the planner-wide requester budget a callee keeps its key counts (so the
+/// same variants are planned) but tracks no requesters, so none releases early.
+#[test]
+fn the_requester_budget_stops_tracking_without_dropping_keys() {
+    let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
+    let mut budget = 2;
+    for (selector, caller) in [(0, 10), (0, 10), (0, 11), (1, 12), (2, 13)] {
+        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1, caller, &mut budget);
+    }
+    assert!(demand.untracked());
+    assert_eq!(budget, 0);
+    assert_eq!(demand.counts.len(), 3);
+    assert_eq!(demand.requesters(Key(SELECTOR, Width::B32, 0)).count(), 0);
 }
 
 #[test]
@@ -185,6 +201,30 @@ done:
     assert_eq!(Key::at(&ranges, BlockId(1), SELECTOR), None);
     assert_eq!(Key::at(&ranges, BlockId(1), RegId(4)), Some(Key(RegId(4), Width::B32, 3)));
     assert_eq!(Key::at(&ranges, BlockId(2), SELECTOR), Some(Key(SELECTOR, Width::B32, 2)));
+    Ok(())
+}
+
+/// Callers analyzed for generic effects carry a callee-saved register across a call
+/// only where that callee is proved to preserve it, not by the ABI alone.
+#[test]
+fn generic_register_facts_cross_calls_only_with_a_preservation_proof() -> Result<(), String> {
+    let f = parse("fn @caller() -> () {
+entry:
+    write_reg[4, bv32] 0:bv32
+    call 0:bv32, 4096:bv32, next
+next:
+    ret
+}")?;
+    let r4 = RegId(4);
+    let abi_only = value::analyze_registers(&f, None, &AAPCS, None)?;
+    assert_eq!(Key::at(&abi_only, BlockId(1), r4), Some(Key(r4, Width::B32, 0)));
+    let mut proved = crate::fx::FxHashMap::default();
+    proved.insert(0, Vec::new());
+    let unproved = value::analyze_registers_proven(&f, None, &AAPCS, &proved)?;
+    assert_eq!(Key::at(&unproved, BlockId(1), r4), None);
+    proved.insert(0, vec![r4]);
+    let kept = value::analyze_registers_proven(&f, None, &AAPCS, &proved)?;
+    assert_eq!(Key::at(&kept, BlockId(1), r4), Some(Key(r4, Width::B32, 0)));
     Ok(())
 }
 

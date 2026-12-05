@@ -41,6 +41,8 @@ struct VariantCache {
     order: BTreeSet<(u64, Address, Key)>,
     /// Recency stamp, nodes, and selecting callers not yet analyzed.
     resident: BTreeMap<(Address, Key), (u64, usize, usize)>,
+    /// The resident keys of each callee.
+    keys: BTreeMap<Address, BTreeSet<Key>>,
     evicted: usize,
     released: usize,
 }
@@ -50,6 +52,7 @@ impl VariantCache {
         self.tick += 1;
         self.order.insert((self.tick, callee, key));
         self.resident.insert((callee, key), (self.tick, nodes, requesters));
+        self.keys.entry(callee).or_default().insert(key);
         self.held += nodes;
     }
 
@@ -65,6 +68,12 @@ impl VariantCache {
     fn forget(&mut self, callee: Address, key: Key) -> bool {
         let Some((tick, nodes, _)) = self.resident.remove(&(callee, key)) else { return false };
         self.order.remove(&(tick, callee, key));
+        if let Some(keys) = self.keys.get_mut(&callee) {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.keys.remove(&callee);
+            }
+        }
         self.held -= nodes;
         true
     }
@@ -96,6 +105,15 @@ impl VariantCache {
                     self.released += 1;
                 }
             }
+        }
+    }
+
+    /// An unscanned direct caller was analyzed: it was a possible selector of every
+    /// resident key of each callee it calls.
+    fn finished_callees(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>], callees: &[Address]) {
+        for &callee in callees {
+            let keys: Vec<_> = self.keys.get(&callee).into_iter().flatten().map(|&key| (callee, key)).collect();
+            self.finished(schemes, &keys);
         }
     }
 }
@@ -759,12 +777,16 @@ fn build_cached(
     let mut specialization = specialization::Counts::default();
     let mut variants = VariantCache::default();
     // Requests by callers that will be analyzed: only they can finish one. A caller
-    // the planner did not scan may select any key of a callee it calls directly.
-    let mut unscanned_callers = vec![Vec::new(); addresses.len()];
+    // the planner did not scan may select any key of a callee it calls directly; it is
+    // recorded once per call edge, not once per key, so this metadata stays linear in
+    // the call graph plus the planner's own requests.
+    let mut unscanned = vec![Vec::new(); addresses.len()];
+    let mut unscanned_callers = vec![0usize; addresses.len()];
     for (i, callees) in edges.iter().enumerate() {
-        if unplanned[i] {
+        if unplanned[i] && catalog[i].wire.failure.is_none() {
             for &j in callees.iter().filter(|&&j| component[j] != component[i]) {
-                unscanned_callers[j].push(i);
+                unscanned[i].push(addresses[j]);
+                unscanned_callers[j] += 1;
             }
         }
     }
@@ -772,11 +794,19 @@ fn build_cached(
     let mut requesters = BTreeMap::<(Address, Key), usize>::new();
     for (j, demand) in demands.iter().enumerate() {
         for key in demand.keys() {
-            let selecting: BTreeSet<_> = demand.requesters(key).chain(unscanned_callers[j].iter().copied()).collect();
-            for i in selecting.into_iter().filter(|&i| catalog[i].wire.failure.is_none()) {
-                requests[i].push((addresses[j], key));
-                *requesters.entry((addresses[j], key)).or_default() += 1;
+            // Untracked requesters: no caller can finish the variant early; it goes
+            // with its generic scheme or by eviction.
+            if demand.untracked() {
+                requesters.insert((addresses[j], key), usize::MAX);
+                continue;
             }
+            let planned: BTreeSet<_> = demand.requesters(key)
+                .filter(|&i| !unplanned[i] && catalog[i].wire.failure.is_none())
+                .collect();
+            for &i in &planned {
+                requests[i].push((addresses[j], key));
+            }
+            requesters.insert((addresses[j], key), planned.len() + unscanned_callers[j]);
         }
     }
     let mut imports = BTreeMap::<Address, Effects>::new();
@@ -974,6 +1004,7 @@ fn build_cached(
         }
         for &i in &members {
             variants.finished(&mut [&mut schemes], &requests[i]);
+            variants.finished_callees(&mut [&mut schemes], &unscanned[i]);
         }
         for i in members {
             // Failed or oversized SCCs may leave artifacts that were never materialized.

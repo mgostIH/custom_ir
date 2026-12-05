@@ -129,11 +129,19 @@ pub struct Scheme {
     constraints: summary::Summary,
     candidate: bool,
     guarded: BTreeMap<Key, summary::Summary>,
+    /// The planner requested variants of this callee. Callers choose their analysis
+    /// mode from this, not from the variants built or resident, so build success and
+    /// eviction or release order cannot change it.
+    planned: bool,
 }
 
 impl Scheme {
     pub fn mark_candidate(&mut self, candidate: bool) {
         self.candidate = candidate;
+    }
+
+    pub fn mark_planned(&mut self, planned: bool) {
+        self.planned = planned;
     }
 
     pub fn variant_keys(&self) -> impl Iterator<Item = Key> + '_ {
@@ -554,11 +562,24 @@ fn analyze_impl(
             let ranges = if let Some(g) = guard {
                 RegisterContext { abi, image }.analyze(f, Some(g.key), g.private_stack_values.then_some(frame))?
             } else if imports.is_some_and(|imports| f.blocks.iter().any(|block|
-                destination(&block.term).and_then(|a| imports.get(&a)).is_some_and(|s| !s.guarded.is_empty())))
+                destination(&block.term).and_then(|a| imports.get(&a)).is_some_and(|s| s.planned)))
             {
-                // Failure to prove the exact register version must leave the
-                // generic import available rather than fail this caller.
-                crate::value::analyze_registers(f, image, abi, None)
+                // Register versions cross a call only where the callee is proved to
+                // preserve them, never by the ABI alone. Failure to prove the exact
+                // register version must leave the generic import available rather than
+                // fail this caller.
+                let proved: crate::fx::FxHashMap<usize, Vec<RegId>> = f.blocks.iter().enumerate()
+                    .filter(|(_, block)| matches!(block.term, Term::Call { .. }))
+                    .map(|(n, block)| {
+                        let kept = destination(&block.term).map_or_else(Vec::new, |callee| {
+                            abi.callee_saved.iter().copied()
+                                .filter(|&reg| preserved.is_some_and(|proof| proof(callee, reg)))
+                                .collect()
+                        });
+                        (n, kept)
+                    })
+                    .collect();
+                crate::value::analyze_registers_proven(f, image, abi, &proved)
                     .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
             } else {
                 crate::value::analyze_verified_with_image(f, image)?
@@ -814,6 +835,7 @@ fn analyze_impl(
                         constraints: projected,
                         candidate: false,
                         guarded: BTreeMap::new(),
+                        planned: false,
                     });
                 },
                 None => withheld[i] = true,
