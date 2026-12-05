@@ -22,7 +22,7 @@ use ir_core::{
 use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    check::{self, Cmp, Scope, Verdict, Witness},
+    check::{self, Cmp, Rhs, Scope, Verdict, Witness},
     path::Limits,
     resolve::PathSatResolver,
     symabs::{self, Status},
@@ -40,8 +40,12 @@ Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
-  --assert bbN:%V[OP C]    %V OP C on every execution reaching bbN, OP one of == != < <= > >=
-                           (unsigned; without OP: %V != 0): proved (exit 0) or a counterexample (exit 1)
+  --assert bbN:%V[OP RHS]  %V OP RHS on every execution reaching bbN: proved (exit 0) or a
+                           counterexample with both values (exit 1). OP: == != < <= > >= (unsigned)
+                           or s< s<= s> s>= (signed); RHS: an integer (decimal, 0x hex, or negative:
+                           -1, -0x80000000) in the operand's range for OP, or another value %W of the
+                           same width in scope at bbN; without OP: %V != 0. A name runs to the first
+                           non-name character, so write `%v s< 0` (`%vs<0` compares %vs).
 
 Inputs:
   --ir FILE                a text IR function; no immutable image bytes
@@ -53,11 +57,14 @@ Inputs:
 
 Options:
   --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N
+                           budgets per query (defaults 64, 512, 100000, 512, 200000000, 65536)
   --emit-ir                print the checked function first
 
-Exit status: 2 if any query errs or is unknown (unsupported slice or a budget), else 1 if any
-query is unreachable or refuted, else 0. Witnesses and counterexamples come only from the exact
-part of a projection; budgets never prove or refute.";
+Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable or refuted,
+else 0. An unknown names its reason: a budget (block, op, gate, table byte, call, tick or
+refinement limit), unsupported semantics in the slice, an imprecise path (only an inexact part of
+the projection satisfies the query), or solver incompleteness. Witnesses and counterexamples come
+only from the exact part of a projection; budgets never prove or refute.";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Outcome {
@@ -73,7 +80,14 @@ pub enum Outcome {
 enum Query<'a> {
     Reach(&'a str),
     Bounds(&'a str, &'a str),
-    Assert(&'a str, &'a str, Option<(Cmp, u64)>),
+    Assert(&'a str, &'a str, Option<(Cmp, Operand2<'a>)>),
+}
+
+/// The right-hand side of an assertion as written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Operand2<'a> {
+    Constant(i128),
+    Value(&'a str),
 }
 
 enum Source<'a> {
@@ -260,11 +274,12 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                     return Err(format!("%{} is not in scope at the terminator of bb{}", value.0, at.0));
                 }
                 let report = symabs::tighten(function, facts, at, &operand, readonly, frame.as_ref(), options.limits)?;
+                let why = report.stopped.as_ref().map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
                 let (status, result) = match report.status {
-                    Status::Unreachable => ("unreachable (proved)", Outcome::Refuted),
-                    Status::NotProjected => ("not projected: value-analysis facts only", Outcome::Unknown),
-                    Status::Partial => ("partial: query budget exhausted, bounds sound", Outcome::Holds),
-                    Status::Complete => ("complete: optimal for the projection", Outcome::Holds),
+                    Status::Unreachable => ("unreachable (proved)".to_owned(), Outcome::Refuted),
+                    Status::NotProjected => (format!("not projected ({why}): value-analysis facts only"), Outcome::Unknown),
+                    Status::Partial => (format!("partial ({why}): bounds sound"), Outcome::Holds),
+                    Status::Complete => ("complete: optimal for the projection".to_owned(), Outcome::Holds),
                 };
                 let mut text = format!("bounds {}:{}: ", shown_block(at, at_text), shown_value(value, value_text));
                 if let Some(outer) = report.outer {
@@ -280,16 +295,27 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
             }
             Query::Assert(at_text, value_text, relation) => {
                 let (at, value) = (resolve_block(names, blocks, at_text)?, resolve_value(names, value_text)?);
-                let operand = Operand::Value(value);
-                let name = shown_value(value, value_text);
-                let (cmp, constant, shown) = match *relation {
-                    Some((cmp, constant)) => (cmp, constant, format!("{name} {} {constant:#x}", symbol(cmp))),
-                    None => (Cmp::Ne, 0, format!("{name} != 0")),
+                let mut compared = vec![(value, shown_value(value, value_text))];
+                if let Some((_, Operand2::Value(text))) = relation {
+                    let other = resolve_value(names, text)?;
+                    compared.push((other, shown_value(other, text)));
+                }
+                for &(id, _) in &compared {
+                    if facts.operand(at, &Operand::Value(id)).is_none() && facts.reachable(at) {
+                        return Err(format!("%{} is not in scope at the terminator of bb{}", id.0, at.0));
+                    }
+                }
+                let operands: Vec<Operand> = compared.iter().map(|&(id, _)| Operand::Value(id)).collect();
+                let name = &compared[0].1;
+                let (cmp, rhs, shown) = match *relation {
+                    Some((cmp, Operand2::Constant(c))) => (cmp, Rhs::Constant(c), format!("{name} {} {}", cmp.symbol(), literal(c))),
+                    Some((cmp, Operand2::Value(_))) => (cmp, Rhs::Value(&operands[1]), format!("{name} {} {}", cmp.symbol(), compared[1].1)),
+                    None => (Cmp::Ne, Rhs::Constant(0), format!("{name} != 0")),
                 };
-                let (text, result) = match check::assert(&scope, at, &operand, cmp, constant)? {
+                let (text, result) = match check::assert(&scope, at, &operands[0], cmp, rhs)? {
                     Verdict::Proved => ("PROVED".to_owned(), Outcome::Holds),
                     Verdict::Witnessed(witness) => {
-                        let got = witness.value.as_ref().map_or_else(String::new, |v| format!("%{} = {}; ", value.0, hex(v)));
+                        let got: String = compared.iter().zip(&witness.values).map(|((id, _), v)| format!("%{} = {}; ", id.0, hex(v))).collect();
                         (format!("COUNTEREXAMPLE {got}{}", entry(&witness)), Outcome::Refuted)
                     }
                     Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
@@ -329,15 +355,9 @@ fn bounds(value: AbsVal) -> String {
     format!("unsigned [{ulo:#x}, {uhi:#x}], signed [{slo}, {shi}], known zero {zero:#x} one {one:#x}")
 }
 
-fn symbol(cmp: Cmp) -> &'static str {
-    match cmp {
-        Cmp::Eq => "==",
-        Cmp::Ne => "!=",
-        Cmp::Ult => "<",
-        Cmp::Ule => "<=",
-        Cmp::Ugt => ">",
-        Cmp::Uge => ">=",
-    }
+/// An assertion constant as written back: negative in decimal, otherwise hexadecimal.
+fn literal(value: i128) -> String {
+    if value < 0 { value.to_string() } else { format!("{value:#x}") }
 }
 
 fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
@@ -443,15 +463,50 @@ fn site(text: &str) -> Result<(&str, &str), String> {
     text.split_once(':').ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
 }
 
+/// `%V`, `%V OP C` or `%V OP %W`. A value is `%` and a maximal run of name characters,
+/// so the operator starts at the first character that cannot continue the name.
 fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
-    const OPS: [(&str, Cmp); 6] =
-        [("==", Cmp::Eq), ("!=", Cmp::Ne), ("<=", Cmp::Ule), (">=", Cmp::Uge), ("<", Cmp::Ult), (">", Cmp::Ugt)];
-    let found = OPS.iter().filter_map(|&(op, cmp)| text.find(op).map(|index| (index, op, cmp))).min_by_key(|&(index, op, _)| (index, std::cmp::Reverse(op.len())));
-    let Some((index, op, cmp)) = found else {
-        return Ok(Query::Assert(at, text, None));
+    const OPS: [(&str, Cmp); 10] = [
+        ("s<=", Cmp::Sle), ("s>=", Cmp::Sge), ("s<", Cmp::Slt), ("s>", Cmp::Sgt),
+        ("==", Cmp::Eq), ("!=", Cmp::Ne), ("<=", Cmp::Ule), (">=", Cmp::Uge), ("<", Cmp::Ult), (">", Cmp::Ugt),
+    ];
+    let text = text.trim();
+    let (value, rest) = text.split_at(value_end(text).ok_or_else(|| format!("expected a value %N or %name, optionally then OP RHS, got {text:?}"))?);
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return Ok(Query::Assert(at, value, None));
+    }
+    let Some(&(op, cmp)) = OPS.iter().find(|(op, _)| rest.starts_with(op)) else {
+        return Err(format!("expected an operator (== != < <= > >= s< s<= s> s>=) after {value}, got {rest:?}"));
     };
-    let constant = number(text[index + op.len()..].trim(), "assertion constant")?;
-    Ok(Query::Assert(at, &text[..index], Some((cmp, constant))))
+    let rhs = rest[op.len()..].trim();
+    let rhs = if rhs.starts_with('%') {
+        if value_end(rhs) != Some(rhs.len()) {
+            return Err(format!("expected a value %W after {op}, got {rhs:?}"));
+        }
+        Operand2::Value(rhs)
+    } else {
+        Operand2::Constant(integer(rhs)?)
+    };
+    Ok(Query::Assert(at, value, Some((cmp, rhs))))
+}
+
+/// The end of the `%name` at the start of `text`, if one is there.
+fn value_end(text: &str) -> Option<usize> {
+    let name = text.strip_prefix('%')?;
+    let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len());
+    (len > 0).then_some(1 + len)
+}
+
+/// A decimal or `0x` hexadecimal integer, optionally negative.
+fn integer(text: &str) -> Result<i128, String> {
+    let (negative, digits) = text.strip_prefix('-').map_or((false, text), |rest| (true, rest));
+    let (radix, digits) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).map_or((10, digits), |hex| (16, hex));
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return Err(format!("invalid assertion constant {text:?}"));
+    }
+    let magnitude = i128::from_str_radix(digits, radix).map_err(|error| format!("invalid assertion constant {text:?}: {error}"))?;
+    Ok(if negative { -magnitude } else { magnitude })
 }
 
 fn number(text: &str, what: &str) -> Result<u64, String> {
@@ -478,16 +533,42 @@ mod tests {
 
     #[test]
     fn assertions_parse_operators_by_position_and_length() -> Result<(), String> {
-        for (text, cmp, constant) in
-            [("%3<=0x10", Cmp::Ule, 16), ("%3 < 7", Cmp::Ult, 7), ("%3>=1", Cmp::Uge, 1), ("%3!=0", Cmp::Ne, 0)]
-        {
-            let Query::Assert("bb2", value, Some(got)) = assertion("bb2", text)? else {
+        use Operand2::{Constant, Value};
+        for (text, value, cmp, rhs) in [
+            ("%3<=0x10", "%3", Cmp::Ule, Constant(16)),
+            ("%3 < 7", "%3", Cmp::Ult, Constant(7)),
+            ("%3>=1", "%3", Cmp::Uge, Constant(1)),
+            ("%3!=0", "%3", Cmp::Ne, Constant(0)),
+            ("%3 s<= -1", "%3", Cmp::Sle, Constant(-1)),
+            ("%3 s>-0x80", "%3", Cmp::Sgt, Constant(-128)),
+            ("%3 s< 0X7f", "%3", Cmp::Slt, Constant(127)),
+            ("%3 s>= -0x8000000000000000", "%3", Cmp::Sge, Constant(-(1 << 63))),
+            ("%3==-1", "%3", Cmp::Eq, Constant(-1)),
+            ("%3<-1", "%3", Cmp::Ult, Constant(-1)),
+            ("%3>=%4", "%3", Cmp::Uge, Value("%4")),
+            (" %a.b-c s< %d_e ", "%a.b-c", Cmp::Slt, Value("%d_e")),
+            // A name runs to the first character that cannot continue it.
+            ("%vs<0", "%vs", Cmp::Ult, Constant(0)),
+            ("%v s<0", "%v", Cmp::Slt, Constant(0)),
+            ("%v<=s1", "%v", Cmp::Ule, Constant(0)),
+        ] {
+            let parsed = assertion("bb2", text);
+            if text == "%v<=s1" {
+                assert!(parsed.is_err(), "{text}");
+                continue;
+            }
+            let Query::Assert("bb2", got_value, Some(got)) = parsed? else {
                 return Err(format!("{text}: not an assertion at bb2"));
             };
-            assert_eq!((resolve_value(None, value)?, got), (ValueId(3), (cmp, constant)), "{text}");
+            assert_eq!((got_value, got), (value, (cmp, rhs)), "{text}");
         }
         assert!(matches!(assertion("bb0", "%4")?, Query::Assert(_, "%4", None)));
-        assert!(assertion("bb0", "%4 <").is_err());
+        assert!(matches!(assertion("bb0", " %low ")?, Query::Assert(_, "%low", None)));
+        for bad in ["%4 <", "% < 1", "%4 = 1", "%4 <> 1", "%4 < --1", "%4 < -", "%4 < 0x", "%4 < 1 2", "%4 < %",
+            "%4 < %5 + 1", "%4 < 0x1ffffffffffffffffffffffffffffffff", "4 < 1", "%4 s 1", "%4 =< 1"]
+        {
+            assert!(assertion("bb0", bad).is_err(), "{bad}");
+        }
         assert!(site("bb4").is_err());
         assert!(resolve_block(None, 8, "4").is_err());
         Ok(())

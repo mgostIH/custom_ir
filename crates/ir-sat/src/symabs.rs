@@ -9,7 +9,7 @@ use ir_passes::ReadOnlyImage;
 use sat_smt::{Model, Term};
 
 use crate::path::{
-    self, Limits, Projection,
+    self, Encode, Limits, Projection, Unknown,
     query::{Answer, Queries},
 };
 
@@ -38,6 +38,8 @@ pub struct Report {
     pub calls: usize,
     /// Whether an exact projection was built. Inexact SAT models are never reported as witnesses.
     pub projection_exact: bool,
+    /// Why the bounds are [`Status::NotProjected`] or [`Status::Partial`].
+    pub stopped: Option<Unknown>,
 }
 
 /// Prove known bits and inclusive unsigned and signed bounds for `target` at
@@ -67,6 +69,7 @@ pub fn tighten(
         status: Status::Unreachable,
         calls: 0,
         projection_exact: false,
+        stopped: None,
     };
     if !facts.reachable(at) {
         return Ok(report);
@@ -78,13 +81,15 @@ pub fn tighten(
     report.status = Status::NotProjected;
     let width = baseline.width().bits();
     if width > 64 {
+        report.stopped = Some(Unknown::Unsupported);
         return Ok(report);
     }
-    let Some(Projection { solver, guard, outputs, exact, .. }) =
-        path::encode(f, facts, at, &[target], readonly, frame, limits)?
-    else {
+    let encoded = path::encode(f, facts, at, &[target], readonly, frame, limits)?;
+    report.stopped = encoded.unknown();
+    let Encode::Projected(projection) = encoded else {
         return Ok(report);
     };
+    let Projection { solver, guard, outputs, exact, .. } = *projection;
     let &[word] = outputs.as_slice() else {
         return Err("symbolic abstraction projection must have one output".into());
     };
@@ -113,6 +118,8 @@ pub fn tighten(
     report.outer = Some(outer);
     report.status = Status::Partial;
     if limits.max_calls == 0 || limits.max_ticks == 0 {
+        let budget = if limits.max_calls == 0 { path::Budget::Calls } else { path::Budget::Ticks };
+        report.stopped = Some(Unknown::Budget(budget));
         return Ok(report);
     }
     let mut query = Queries::new(solver, limits.max_calls, limits.max_ticks);
@@ -124,8 +131,9 @@ pub fn tighten(
             report.calls = query.calls();
             return Ok(report);
         }
-        Answer::Limit => {
+        Answer::Unknown(why) => {
             report.calls = query.calls();
+            report.stopped = Some(why);
             return Ok(report);
         }
     };
@@ -140,6 +148,7 @@ pub fn tighten(
         witnesses: exact.then_some(&mut report.witnesses),
         mask,
         sign: 1 << (width - 1),
+        stopped: None,
     };
     if let Some(witnesses) = &mut search.witnesses {
         witnesses.push(seed);
@@ -161,6 +170,7 @@ pub fn tighten(
     } else {
         Status::Partial
     };
+    report.stopped = search.stopped.take();
     report.outer = Some(search.outer);
     report.calls = query.calls();
     Ok(report)
@@ -175,6 +185,8 @@ struct Search<'a> {
     witnesses: Option<&'a mut Vec<u64>>,
     mask: u64,
     sign: u64,
+    /// Why the search stopped before the bounds met.
+    stopped: Option<Unknown>,
 }
 
 impl Search<'_> {
@@ -214,7 +226,10 @@ impl Search<'_> {
                     .restrict_known_bits(zero, one)
                     .ok_or("known-bit proof contradicted a SAT witness")?;
             }
-            Answer::Limit => return Ok(false),
+            Answer::Unknown(why) => {
+                self.stopped = Some(why);
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -263,7 +278,10 @@ impl Search<'_> {
                 }
                 .ok_or("endpoint proof contradicted a SAT witness")?;
             }
-            Answer::Limit => return Ok(false),
+            Answer::Unknown(why) => {
+                self.stopped = Some(why);
+                return Ok(false);
+            }
         }
         Ok(true)
     }

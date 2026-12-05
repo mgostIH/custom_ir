@@ -28,10 +28,19 @@ pub enum Resolution {
 
 /// Enumerates context and PC together over a bounded entry-to-exit path slice.
 /// By default, mutable host reads (including stack accesses) are not modeled as RAM.
-#[derive(Default)]
 pub struct PathSatResolver<'abi> {
     limits: Limits,
     plain_stack: Option<Abi<'abi>>,
+}
+
+/// SAT work per resolution by default. Discovery resolves every indirect branch, so it
+/// keeps a smaller budget than a single `check` query (`Limits::default`).
+pub const RESOLVER_TICKS: u64 = 50_000_000;
+
+impl Default for PathSatResolver<'_> {
+    fn default() -> Self {
+        Self::new(Limits { max_ticks: RESOLVER_TICKS, ..Limits::default() })
+    }
 }
 
 impl<'abi> PathSatResolver<'abi> {
@@ -64,7 +73,7 @@ impl<'abi> PathSatResolver<'abi> {
             .as_ref()
             .map(|abi| frame::recover(request.function, abi))
             .transpose()?;
-        let Projection { solver, guard, outputs, exact, imprecise, .. } = match path::encode_detailed(
+        let Projection { solver, guard, outputs, exact, imprecise, .. } = match path::encode(
             request.function,
             &facts,
             request.block,
@@ -75,7 +84,7 @@ impl<'abi> PathSatResolver<'abi> {
         )? {
             Encode::Projected(projection) => *projection,
             Encode::Unsupported => return Ok(Resolution::Unsupported),
-            Encode::Limit => return Ok(Resolution::BudgetExhausted),
+            Encode::Limit(_) => return Ok(Resolution::BudgetExhausted),
         };
         let &[context, pc] = outputs.as_slice() else {
             return Err("indirect path projection did not return context and PC".into());
@@ -92,7 +101,7 @@ impl<'abi> PathSatResolver<'abi> {
             match queries.solve(&[imprecise])? {
                 Answer::Sat(_) => return Ok(Resolution::Unsupported),
                 Answer::Unsat => {}
-                Answer::Limit => return Ok(Resolution::BudgetExhausted),
+                Answer::Unknown(_) => return Ok(Resolution::BudgetExhausted),
             }
         }
         let mut targets = Vec::new();
@@ -120,7 +129,7 @@ impl<'abi> PathSatResolver<'abi> {
                     targets.sort_unstable();
                     return Ok(Resolution::Complete(targets));
                 }
-                Answer::Limit => return Ok(Resolution::BudgetExhausted),
+                Answer::Unknown(_) => return Ok(Resolution::BudgetExhausted),
             }
         }
     }

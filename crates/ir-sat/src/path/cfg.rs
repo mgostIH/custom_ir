@@ -1,6 +1,6 @@
 use ir_core::ast::{BlockId, Edge, Function};
 
-use super::Stop;
+use super::{Budget, Stop};
 
 pub(super) struct Incoming<'f> {
     pub from: usize,
@@ -23,7 +23,7 @@ impl<'f> Plan<'f> {
             return Err(Stop::Unsupported);
         }
         if max_blocks == 0 {
-            return Err(Stop::Limit);
+            return Err(Stop::Limit(Budget::Blocks));
         }
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         for (from, body) in f.blocks.iter().enumerate() {
@@ -47,7 +47,7 @@ impl<'f> Plan<'f> {
             for pred in &incoming[block] {
                 if !std::mem::replace(&mut included[pred.from], true) {
                     if ancestors.len() == max_blocks {
-                        return Err(Stop::Limit);
+                        return Err(Stop::Limit(Budget::Blocks));
                     }
                     ancestors.push(pred.from);
                 }

@@ -9,12 +9,14 @@ use ir_core::ast::{BlockId, Bits, Function, Operand, RegId};
 use ir_passes::ReadOnlyImage;
 use sat_smt::{Model, Term};
 
+pub use crate::path::{Budget, Unknown};
 use crate::path::{
     self, Encode, Limits, Projection,
     query::{Answer, Queries},
 };
 
-/// An unsigned comparison of an operand with a constant.
+/// A comparison of two words of one width: equality, unsigned, or signed (two's
+/// complement at that width).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cmp {
     Eq,
@@ -23,6 +25,71 @@ pub enum Cmp {
     Ule,
     Ugt,
     Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+impl Cmp {
+    /// The operator as `custom-ir check --assert` writes it.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Ult => "<",
+            Self::Ule => "<=",
+            Self::Ugt => ">",
+            Self::Uge => ">=",
+            Self::Slt => "s<",
+            Self::Sle => "s<=",
+            Self::Sgt => "s>",
+            Self::Sge => "s>=",
+        }
+    }
+
+    /// The integers a constant compared at `width` bits may be: `0..2^width` for an
+    /// unsigned comparison, `-2^(width-1)..2^(width-1)` for a signed one, and their
+    /// union for equality (a negative constant is its two's complement). Bounds an
+    /// `i128` cannot hold are clamped to it.
+    fn constants(self, width: u16) -> (i128, i128) {
+        let width = u32::from(width);
+        let unsigned = if width >= 127 { i128::MAX } else { (1 << width) - 1 };
+        let (lo, hi) = if width >= 128 { (i128::MIN, i128::MAX) } else { (-(1 << (width - 1)), (1 << (width - 1)) - 1) };
+        match self {
+            Self::Ult | Self::Ule | Self::Ugt | Self::Uge => (0, unsigned),
+            Self::Slt | Self::Sle | Self::Sgt | Self::Sge => (lo, hi),
+            Self::Eq | Self::Ne => (lo, unsigned),
+        }
+    }
+
+    /// `a cmp b` over terms of one width.
+    fn holds(self, t: &mut sat_smt::Terms, a: Term, b: Term) -> Term {
+        match self {
+            Self::Eq => t.eq(a, b),
+            Self::Ne => {
+                let eq = t.eq(a, b);
+                t.not(eq)
+            }
+            Self::Ult => t.bvult(a, b),
+            Self::Ule => t.bvule(a, b),
+            Self::Ugt => t.bvugt(a, b),
+            Self::Uge => t.bvuge(a, b),
+            Self::Slt => t.bvslt(a, b),
+            Self::Sle => t.bvsle(a, b),
+            Self::Sgt => t.bvsgt(a, b),
+            Self::Sge => t.bvsge(a, b),
+        }
+    }
+}
+
+/// The right-hand side of an assertion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rhs<'a> {
+    /// An integer, which must be a value of the comparison at the operand's width.
+    Constant(i128),
+    /// Another value in scope at the block's terminator, of the operand's width.
+    Value(&'a Operand),
 }
 
 /// Concrete entry values of a witness execution prefix.
@@ -30,8 +97,8 @@ pub enum Cmp {
 pub struct Witness {
     pub params: Vec<Bits>,
     pub registers: BTreeMap<RegId, Bits>,
-    /// The checked operand's value, for assertions.
-    pub value: Option<Bits>,
+    /// The checked operands' values, for assertions (the operand, then a compared value).
+    pub values: Vec<Bits>,
 }
 
 /// The function, its analysis, and the memory contracts a check runs under. `facts`
@@ -51,8 +118,8 @@ pub enum Verdict {
     Witnessed(Witness),
     /// No execution within the projection bound reaches the terminator (or violates it).
     Proved,
-    /// The slice or a budget prevented an answer.
-    Unknown(String),
+    /// The slice, the solver or a budget prevented an answer.
+    Unknown(Unknown),
 }
 
 /// Whether the terminator of `at` is reachable from entry.
@@ -65,63 +132,82 @@ pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
     }
     let params: Vec<Operand> = scope.function.params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
-    search(scope, at, &outputs, |_, _| None)
+    search(scope, at, &outputs, 0, |_, _| None)
 }
 
-/// Whether `operand cmp value` holds at the terminator of `at` on every execution
-/// reaching it. `Witnessed` is a counterexample.
-pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, value: u64) -> Result<Verdict, String> {
+/// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
+/// reaching it. `Witnessed` is a counterexample with both compared values.
+pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, rhs: Rhs<'_>) -> Result<Verdict, String> {
     if scope.function.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
+    let width = scope.facts.operand(at, operand).map(|v| v.width().bits());
     if !scope.facts.reachable(at) {
         return Ok(Verdict::Proved);
     }
-    let width = scope.facts.operand(at, operand).ok_or("asserted operand is out of scope")?.width().bits();
-    if width < 64 && value >> width != 0 {
-        return Err(format!("constant {value:#x} does not fit the operand's {width} bits"));
-    }
+    let width = width.ok_or("asserted operand is out of scope")?;
     let params: Vec<Operand> = scope.function.params.iter().map(|p| Operand::Value(p.id)).collect();
     let mut outputs: Vec<&Operand> = params.iter().collect();
     outputs.push(operand);
-    search(scope, at, &outputs, |q, word| {
-        let t = q.terms();
-        let c = t.bv_u64(value, t.width(word));
-        let holds = match cmp {
-            Cmp::Eq => t.eq(word, c),
-            Cmp::Ne => {
-                let eq = t.eq(word, c);
-                t.not(eq)
+    match rhs {
+        Rhs::Constant(value) => {
+            let (lo, hi) = cmp.constants(width);
+            if !(lo..=hi).contains(&value) {
+                return Err(format!("constant {value} does not fit the {width}-bit operand of {}: {lo}..={hi}", cmp.symbol()));
             }
-            Cmp::Ult => t.bvult(word, c),
-            Cmp::Ule => t.bvule(word, c),
-            Cmp::Ugt => t.bvugt(word, c),
-            Cmp::Uge => t.bvuge(word, c),
-        };
-        Some(t.not(holds))
-    })
+            search(scope, at, &outputs, 1, |q, words| {
+                let t = q.terms();
+                let c = constant(t, value, u32::from(width));
+                let holds = cmp.holds(t, words[0], c);
+                Some(t.not(holds))
+            })
+        }
+        Rhs::Value(other) => {
+            let other_width = scope.facts.operand(at, other).ok_or("compared value is out of scope")?.width().bits();
+            if other_width != width {
+                return Err(format!("compared values have different widths: {width} and {other_width} bits"));
+            }
+            outputs.push(other);
+            search(scope, at, &outputs, 2, |q, words| {
+                let t = q.terms();
+                let holds = cmp.holds(t, words[0], words[1]);
+                Some(t.not(holds))
+            })
+        }
+    }
+}
+
+/// `value` as a `width`-bit two's-complement word.
+fn constant(t: &mut sat_smt::Terms, value: i128, width: u32) -> Term {
+    let narrow = width.min(128);
+    let bits = value as u128 & u128::MAX >> (128 - narrow);
+    let word = t.bv(sat_smt::BvVal::from_u128(bits, narrow));
+    match width - narrow {
+        0 => word,
+        extra if value < 0 => t.sext(word, extra),
+        extra => t.zext(word, extra),
+    }
 }
 
 /// Searches for an execution reaching `at` that satisfies `bad` (applied to the last
-/// output), or for any execution if `bad` is `None`.
+/// `checked` outputs), or for any execution if `bad` is `None`.
 fn search(
     scope: &Scope<'_, '_>,
     at: BlockId,
     outputs: &[&Operand],
-    bad: impl FnOnce(&mut Queries, Term) -> Option<Term>,
+    checked: usize,
+    bad: impl FnOnce(&mut Queries, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
     let &Scope { function: f, facts, readonly, frame, limits } = scope;
-    let Projection { solver, guard, outputs: words, exact, imprecise, entry } =
-        match path::encode_detailed(f, facts, at, outputs, readonly, frame, limits)? {
-            Encode::Projected(projection) => *projection,
-            Encode::Unsupported => return Ok(Verdict::Unknown("the slice needs unsupported semantics".into())),
-            Encode::Limit => return Ok(Verdict::Unknown("projection budget exhausted".into())),
-        };
+    let encoded = path::encode(f, facts, at, outputs, readonly, frame, limits)?;
+    if let Some(why) = encoded.unknown() {
+        return Ok(Verdict::Unknown(why));
+    }
+    let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
+    let Projection { solver, guard, outputs: words, exact, imprecise, entry } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
-    if let Some(&last) = words.last()
-        && let Some(bad) = bad(&mut q, last)
-    {
+    if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
         goal.push(bad);
     }
     // Outside the imprecise part, models describe real executions.
@@ -130,24 +216,21 @@ fn search(
         Ok(Witness {
             params: words.iter().take(f.params.len()).map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
             registers: entry.iter().map(|&(reg, w)| Ok((reg, q.bits(model, w)?))).collect::<Result<_, String>>()?,
-            value: match words.last() {
-                Some(&w) if outputs.len() > f.params.len() => Some(q.bits(model, w)?),
-                Some(_) | None => None,
-            },
+            values: words[words.len() - checked..].iter().map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
         })
     };
     let mut tried = goal.clone();
     tried.extend(precise);
     match q.solve(&tried)? {
         Answer::Sat(model) => return Ok(Verdict::Witnessed(witness(&q, &model)?)),
-        Answer::Limit => return Ok(Verdict::Unknown("query budget exhausted".into())),
+        Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
         Answer::Unsat if precise.is_none() => return Ok(Verdict::Proved),
         Answer::Unsat => {}
     }
     // Every remaining model uses an unmodeled operation, address or byte.
     Ok(match q.solve(&goal)? {
         Answer::Unsat => Verdict::Proved,
-        Answer::Sat(_) => Verdict::Unknown("only an inexact part of the projection satisfies the query".into()),
-        Answer::Limit => Verdict::Unknown("query budget exhausted".into()),
+        Answer::Sat(_) => Verdict::Unknown(Unknown::Imprecise),
+        Answer::Unknown(why) => Verdict::Unknown(why),
     })
 }

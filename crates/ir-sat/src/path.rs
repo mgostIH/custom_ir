@@ -45,7 +45,7 @@ impl Default for Limits {
             max_ops: 512,
             max_gates: 100_000,
             max_calls: 512,
-            max_ticks: 50_000_000,
+            max_ticks: 200_000_000,
             max_table_cells: 1 << 16,
         }
     }
@@ -73,15 +73,83 @@ pub(crate) struct Projection {
     pub entry: Vec<(RegId, Expr)>,
 }
 
+/// A resource cap of a projection ([`Limits`]) or of the queries made against it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Budget {
+    /// `max_blocks`: the blocks on entry-to-site paths.
+    Blocks,
+    /// `max_ops`: instructions in the slice, slice-graph work, or the frame's sites.
+    Ops,
+    /// `max_gates`: term work while encoding, or bit-blasted gates while solving.
+    Gates,
+    /// `max_table_cells`: immutable bytes exposed to ROM-table loads.
+    TableBytes,
+    /// `max_calls`: solver calls of the query family.
+    Calls,
+    /// `max_ticks`: deterministic SAT work of the query family.
+    Ticks,
+    /// The solver's refinement rounds.
+    Refinements,
+}
+
+impl std::fmt::Display for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Blocks => "block limit",
+            Self::Ops => "op limit",
+            Self::Gates => "gate limit",
+            Self::TableBytes => "table byte limit",
+            Self::Calls => "call limit",
+            Self::Ticks => "tick limit",
+            Self::Refinements => "refinement limit",
+        })
+    }
+}
+
+/// Why a projection or a query over it has no answer. Never a proof or a refutation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Unknown {
+    /// A resource cap ran out.
+    Budget(Budget),
+    /// The slice needs semantics the projection does not model.
+    Unsupported,
+    /// Only executions through an unmodeled operation, address or byte satisfy it.
+    Imprecise,
+    /// `sat-smt` cannot decide the query (the message says why).
+    Incomplete(String),
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Budget(budget) => budget.fmt(f),
+            Self::Unsupported => f.write_str("unsupported semantics in the slice"),
+            Self::Imprecise => f.write_str("imprecise path: only an inexact part of the projection satisfies the query"),
+            Self::Incomplete(why) => write!(f, "solver incomplete: {why}"),
+        }
+    }
+}
+
 pub(crate) enum Encode {
     Projected(Box<Projection>),
     Unsupported,
-    Limit,
+    Limit(Budget),
+}
+
+impl Encode {
+    /// Why no projection was built, if none was.
+    pub(crate) fn unknown(&self) -> Option<Unknown> {
+        match self {
+            Self::Projected(_) => None,
+            Self::Unsupported => Some(Unknown::Unsupported),
+            Self::Limit(budget) => Some(Unknown::Budget(*budget)),
+        }
+    }
 }
 
 enum Stop {
     Unsupported,
-    Limit,
+    Limit(Budget),
 }
 
 type ResultOf<T> = Result<T, Stop>;
@@ -97,34 +165,20 @@ pub(crate) fn encode(
     readonly: &ReadOnlyImage<'_>,
     frame: Option<&Frame>,
     limits: Limits,
-) -> Result<Option<Projection>, String> {
-    Ok(match encode_detailed(f, facts, at, outputs, readonly, frame, limits)? {
-        Encode::Projected(projection) => Some(*projection),
-        Encode::Unsupported | Encode::Limit => None,
-    })
-}
-
-pub(crate) fn encode_detailed(
-    f: &Function,
-    facts: &ValueAnalysis,
-    at: BlockId,
-    outputs: &[&Operand],
-    readonly: &ReadOnlyImage<'_>,
-    frame: Option<&Frame>,
-    limits: Limits,
 ) -> Result<Encode, String> {
     match build(f, facts, at, outputs, memory::Memory::new(readonly, frame, limits), frame, limits) {
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
-        Err(Stop::Limit) => Ok(Encode::Limit),
+        Err(Stop::Limit(budget)) => Ok(Encode::Limit(budget)),
     }
 }
 
-struct Work(usize);
+/// Remaining work, and the budget it comes from.
+struct Work(usize, Budget);
 
 impl Work {
     fn charge(&mut self, n: usize) -> ResultOf<()> {
-        self.0 = self.0.checked_sub(n).ok_or(Stop::Limit)?;
+        self.0 = self.0.checked_sub(n).ok_or(Stop::Limit(self.1))?;
         Ok(())
     }
 }
@@ -138,8 +192,8 @@ fn build(
     frame: Option<&Frame>,
     limits: Limits,
 ) -> ResultOf<Projection> {
-    if memory.exhausted() {
-        return Err(Stop::Limit);
+    if let Some(budget) = memory.exhausted() {
+        return Err(Stop::Limit(budget));
     }
     // SliceGraph includes the whole function. Bound its construction separately
     // from the number of instructions actually encoded and from the terms.
@@ -147,7 +201,7 @@ fn build(
         .saturating_add(limits.max_blocks.saturating_mul(64));
     if f.blocks.len() > graph_work || outputs.len() > limits.max_ops {
         // This cap is checked before allocating CFG and slice-graph storage.
-        return Err(Stop::Limit);
+        return Err(Stop::Limit(Budget::Ops));
     }
     let plan = cfg::Plan::new(f, at, limits.max_blocks)?;
     if !facts.reachable(at) || outputs.iter().any(|arg| facts.operand(at, arg).is_none()) {
@@ -162,8 +216,8 @@ fn build(
         s,
         // Bound time and total word bits even when folding/hash-consing means the
         // term graph grows slowly (e.g. const-wide multiply or repeated copies).
-        work: Work(limits.max_gates.saturating_mul(8).saturating_add(limits.max_ops)),
-        remaining_ops: Work(limits.max_ops),
+        work: Work(limits.max_gates.saturating_mul(8).saturating_add(limits.max_ops), Budget::Gates),
+        remaining_ops: Work(limits.max_ops, Budget::Ops),
         values: BTreeMap::new(),
         regs: BTreeMap::new(),
         stack: frame.and_then(Stack::new),
@@ -209,9 +263,9 @@ fn dependencies(
         Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
         None => MemoryPolicy::Generic,
     };
-    let graph = SliceGraph::build_bounded(f, policy, graph_work).map_err(|_| Stop::Limit)?;
+    let graph = SliceGraph::build_bounded(f, policy, graph_work).map_err(|_| Stop::Limit(Budget::Ops))?;
     let mut needed = Slice::default();
-    let mut work = Work(graph_work);
+    let mut work = Work(graph_work, Budget::Ops);
     let mut extend = |needed: &mut Slice, seed| -> ResultOf<()> {
         let slice = graph.backward(seed).map_err(|_| Stop::Unsupported)?;
         work.charge(slice.sites.len() + slice.block_params.len() + slice.params.len() + 1)?;
@@ -329,7 +383,7 @@ impl Encoder<'_, '_> {
     }
 
     fn check(&self) -> ResultOf<()> {
-        if self.memory.exhausted() { Err(Stop::Limit) } else { Ok(()) }
+        self.memory.exhausted().map_or(Ok(()), |budget| Err(Stop::Limit(budget)))
     }
 
     fn lower(
@@ -621,7 +675,7 @@ impl Encoder<'_, '_> {
                     // fault: the path goes on only where it does not.
                     let address = match self.operand(&inst.args[0]) {
                         Ok(address) => Some(address),
-                        Err(Stop::Limit) => return Err(Stop::Limit),
+                        Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
                         Err(Stop::Unsupported) => None,
                     };
                     self.complete_in_ram(facts, site, &inst.args[0], address, *access, reach);
@@ -641,7 +695,7 @@ impl Encoder<'_, '_> {
                 for arg in &inst.args {
                     operands.push(match self.operand(arg) {
                         Ok(word) => Some(word),
-                        Err(Stop::Limit) => return Err(Stop::Limit),
+                        Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
                         Err(Stop::Unsupported) => None,
                     });
                 }

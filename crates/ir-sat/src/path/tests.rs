@@ -28,8 +28,16 @@ fn function(params: Vec<Binding>, returns: Vec<Width>, blocks: Vec<Block>) -> Fu
     Function { name: "paths".into(), params, returns, blocks }
 }
 
+/// The projection, if one was built.
+fn built(encoded: Encode) -> Option<Projection> {
+    match encoded {
+        Encode::Projected(projection) => Some(*projection),
+        Encode::Unsupported | Encode::Limit(_) => None,
+    }
+}
+
 fn projected(f: &Function, at: u32, args: &[&Operand]) -> Result<Projection, String> {
-    encode(f, &analyze(f)?, BlockId(at), args, &ReadOnlyImage::new(&[])?, None, Limits::default())?
+    built(encode(f, &analyze(f)?, BlockId(at), args, &ReadOnlyImage::new(&[])?, None, Limits::default())?)
         .ok_or_else(|| "expected a bounded projection".into())
 }
 
@@ -109,10 +117,10 @@ fn side_cycle_does_not_remove_other_arm_but_cycle_to_site_is_rejected() -> Resul
     let facts = analyze(&f)?;
     let image = ReadOnlyImage::new(&[])?;
     for at in [BlockId(1), BlockId(3)] {
-        assert!(matches!(encode_detailed(&f, &facts, at, &[&value(0)], &image, None, Limits::default())?, Encode::Unsupported));
+        assert!(matches!(encode(&f, &facts, at, &[&value(0)], &image, None, Limits::default())?, Encode::Unsupported));
     }
     let limits = Limits { max_blocks: 1, ..Limits::default() };
-    assert!(matches!(encode_detailed(&f, &facts, BlockId(2), &[&value(0)], &image, None, limits)?, Encode::Limit));
+    assert!(matches!(encode(&f, &facts, BlockId(2), &[&value(0)], &image, None, limits)?, Encode::Limit(Budget::Blocks)));
     Ok(())
 }
 
@@ -210,16 +218,8 @@ fn rom_holes_are_kept_in_the_imprecise_guard() -> Result<(), String> {
             blocks.push(block(Term::Return(vec![imm(Width::B8, 0)])));
         }
         let f = function(vec![binding(0, b2)], vec![Width::B8], blocks);
-        let p = encode(
-            &f,
-            &analyze(&f)?,
-            BlockId(1),
-            &[&value(0), &value(3)],
-            &image,
-            None,
-            Limits::default(),
-        )?
-        .ok_or("expected ROM projection")?;
+        let p = built(encode(&f, &analyze(&f)?, BlockId(1), &[&value(0), &value(3)], &image, None, Limits::default())?)
+            .ok_or("expected ROM projection")?;
         let exact = p.exact;
         let (mut q, guard, outputs, imprecise) = queries(p, exact, 3);
         assert!(matches!(holds(&mut q, guard, &outputs, &[2, 13])?, Answer::Sat(_)));
@@ -245,7 +245,7 @@ fn massive_constant_division_hits_work_limit_before_blasting() -> Result<(), Str
     let f = function(vec![], vec![width], vec![Block { insts: vec![inst], ..block(Term::Return(vec![value(0)])) }]);
     let facts = analyze(&f)?;
     let image = ReadOnlyImage::new(&[])?;
-    assert!(matches!(encode_detailed(&f, &facts, BlockId(0), &[&value(0)], &image, None, Limits::default())?, Encode::Limit));
+    assert!(matches!(encode(&f, &facts, BlockId(0), &[&value(0)], &image, None, Limits::default())?, Encode::Limit(Budget::Gates)));
     Ok(())
 }
 
@@ -350,16 +350,9 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
             vec![width],
             vec![Block { insts, ..block(Term::Return(vec![value(2)])) }],
         );
-        let p = encode(
-            &f,
-            &analyze(&f)?,
-            BlockId(0),
-            &[&value(2)],
-            &ReadOnlyImage::new(&[])?,
-            Some(&recover(&f, &abi)?),
-            Limits::default(),
-        )?
-        .ok_or("expected private spill projection")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let p = built(encode(&f, &analyze(&f)?, BlockId(0), &[&value(2)], &image, Some(&recover(&f, &abi)?), Limits::default())?)
+            .ok_or("expected private spill projection")?;
         assert!(p.exact, "{displacement:?}, depth {depth}");
         let (mut q, guard, outputs, _) = queries(p, true, 1);
         let answer = holds(&mut q, guard, &outputs, &[42])?;

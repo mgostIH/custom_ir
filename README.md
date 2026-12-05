@@ -118,13 +118,17 @@ custom-ir check --real --symbol GetMenuCursorDimensionByFont --bounds bb0:%37   
 ```
 
 `custom-ir check` decides reachability (`--reach bbN`), bounds (`--bounds
-bbN:%V`) and unsigned assertions (`--assert 'bbN:%V OP C'`) at a block
-terminator over every normal execution from entry, using the bounded SAT/SMT
-path projection with the image's immutable bytes as ROM tables. Exit status: 0
-when every query is reachable, bounded or proved; 1 when one is unreachable or
-has a counterexample (printed with its entry registers); 2 when one is unknown
-(a budget, a call or another unmodeled operation on the only satisfying paths)
-or on an error. Witnesses come only from the exact part of a projection.
+bbN:%V`) and assertions (`--assert 'bbN:%V OP C'` or `'bbN:%V OP %W'`; OP
+unsigned `== != < <= > >=` or signed `s< s<= s> s>=`, C a decimal or hex
+integer, negative for signed or equality comparisons) at a block terminator over
+every normal execution from entry, using the bounded SAT/SMT path projection
+with the image's immutable bytes as ROM tables. Exit status: 0 when every query
+is reachable, bounded or proved; 1 when one is unreachable or has a
+counterexample (printed with both compared values and its entry registers); 2
+when one is unknown or on an error. An unknown names its reason: the budget that
+ran out (`tick limit`, `gate limit`, …), unsupported semantics, or an imprecise
+path (only a call or another unmodeled operation satisfies it). Witnesses come
+only from the exact part of a projection.
 
 Loops can be proved from invariants at cut-point blocks instead of unrolling:
 `verify --demo … --inductive` uses built-in annotations of the division helpers,

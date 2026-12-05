@@ -142,7 +142,7 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
             "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures"],
             &["--fixture", "--index-all", "--project DIR"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE"], &["--who-touches"]),
-        ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP C]"], &["--demo"]),
+        ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]"], &["--demo"]),
         ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
             "--who-touches SELECTOR"], &[]),
     ];
@@ -250,7 +250,10 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
     let unknown = run(&["--reach", "bb1", "--assert", "bb4:%2<=1", "--max-ticks", "1", "--max-calls", "1"]);
     let body = text(&unknown.stdout);
     assert_eq!(unknown.status.code(), Some(2), "{body}{}", text(&unknown.stderr));
-    assert!(body.contains("UNKNOWN"), "{body}");
+    assert!(body.contains("assert bb4: %2 <= 0x1: UNKNOWN (tick limit)"), "{body}");
+    let partial = run(&["--bounds", "bb4:%2", "--max-calls", "1"]);
+    let body = text(&partial.stdout);
+    assert!(body.contains("partial (call limit): bounds sound"), "{body}{}", text(&partial.stderr));
     let emitted = run(&["--emit-ir"]);
     assert!(emitted.status.success() && text(&emitted.stdout).contains("  bb4:"), "{}", text(&emitted.stderr));
     for (args, reason) in [
@@ -270,6 +273,81 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
     let real = custom_ir(&["check", "--real", "--symbol", "CalculateChecksum", "--reach", "bb0"]);
     assert_eq!(real.status.code(), Some(2));
     assert!(text(&real.stderr).contains("POKEEMERALD_DIR"), "{}", text(&real.stderr));
+}
+
+/// `less` (bb1) runs when `%a <u %b` and defines `%next` (%4); `negative` (bb3) when
+/// `%a <s 0`. `%w` (%2) is wider than the bytes `%a` (%0) and `%b` (%1).
+const PAIR: &str = "fn @pair(%a: bv8, %b: bv8, %w: bv16) -> bv8 {
+  entry:
+    %lt: bv1 = ult %a, %b
+    br_if %lt, less, done
+  less:
+    %next: bv8 = add %a, 1:bv8
+    ret %next
+  done:
+    %neg: bv1 = slt %a, 0:bv8
+    br_if %neg, negative, other
+  negative:
+    ret %a
+  other:
+    ret %b
+}";
+
+#[test]
+fn check_asserts_signed_comparisons_and_value_pairs() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-check-pair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let ir = dir.join("pair.ir");
+    std::fs::write(&ir, PAIR).expect("write IR");
+    let ir = ir.to_str().expect("UTF-8 temporary path");
+    let run = |queries: &[&str]| custom_ir(&[&["check", "--ir", ir][..], queries].concat());
+
+    let holds = run(&[
+        "--assert", "negative:%a s< 0", "--assert", "bb3:%0 s<= -1", "--assert", "negative:%a s>= -0x80",
+        "--assert", "negative:%a >= 0x80", "--assert", "less:%a < %b", "--assert", "less:%next <= %1",
+        "--assert", "bb4:%0 >= %b",
+    ]);
+    let body = text(&holds.stdout);
+    assert_eq!(holds.status.code(), Some(0), "{body}{}", text(&holds.stderr));
+    for line in [
+        "assert bb3 (negative): %0 (%a) s< 0x0: PROVED",
+        "assert bb3: %0 s<= -1: PROVED",
+        "assert bb3 (negative): %0 (%a) s>= -128: PROVED",
+        "assert bb3 (negative): %0 (%a) >= 0x80: PROVED",
+        "assert bb1 (less): %0 (%a) < %1 (%b): PROVED",
+        "assert bb1 (less): %4 (%next) <= %1: PROVED",
+        "assert bb4: %0 >= %1 (%b): PROVED",
+    ] {
+        assert!(body.contains(line), "lacks {line:?}:\n{body}");
+    }
+    let refuted = run(&["--assert", "negative:%a s> -128", "--assert", "less:%a s< %b"]);
+    let body = text(&refuted.stdout);
+    assert_eq!(refuted.status.code(), Some(1), "{body}{}", text(&refuted.stderr));
+    assert!(body.contains("assert bb3 (negative): %0 (%a) s> -128: COUNTEREXAMPLE %0 = 0x80; params [0x80, "), "{body}");
+    // Both compared values: %a below %b unsigned, not signed, so %b has its sign bit set.
+    let line = body.lines().find(|l| l.starts_with("assert bb1 (less): %0 (%a) s< %1 (%b): COUNTEREXAMPLE %0 = 0x")).unwrap_or_else(|| panic!("{body}"));
+    let values: Vec<u64> = line.split("; ").take(2).map(|part| {
+        let hex = part.rsplit("= 0x").next().unwrap_or_else(|| panic!("{line}"));
+        u64::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("{line}"))
+    }).collect();
+    assert!(values[0] < values[1] && values[1] >= 0x80 && (values[0] < 0x80 || values[0] >= values[1]), "{line}");
+    assert!(line.contains("%1 = 0x"), "{line}");
+    for (args, reason) in [
+        (&["--assert", "less:%a == %w"][..], "different widths: 8 and 16 bits"),
+        (&["--assert", "negative:%a == %next"], "%4 is not in scope at the terminator of bb3"),
+        (&["--assert", "negative:%next == 1"], "%4 is not in scope at the terminator of bb3"),
+        (&["--assert", "negative:%a s< 128"], "does not fit the 8-bit operand of s<: -128..=127"),
+        (&["--assert", "negative:%a < -1"], "does not fit the 8-bit operand of <: 0..=255"),
+        (&["--assert", "negative:%a == -129"], "does not fit"),
+        (&["--assert", "negative:%a s<"], "invalid assertion constant"),
+        (&["--assert", "negative:%a => 1"], "expected an operator"),
+        (&["--assert", "negative:%a == %nothing"], "unknown value \"%nothing\""),
+    ] {
+        let error = run(args);
+        assert_eq!(error.status.code(), Some(2), "{args:?}");
+        assert!(text(&error.stderr).contains(reason), "{args:?}: {}", text(&error.stderr));
+    }
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
 }
 
 #[test]

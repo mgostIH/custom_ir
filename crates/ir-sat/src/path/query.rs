@@ -3,6 +3,8 @@
 use ir_core::ast::Bits;
 use sat_smt::{BvVal, Model, Reason, SolveResult, Solver, Term, Terms};
 
+use super::{Budget, Unknown};
+
 /// Largest input domain a single query may enumerate instead of solving.
 const EXHAUSTIVE_POINTS: u128 = 1 << 16;
 
@@ -10,7 +12,8 @@ const EXHAUSTIVE_POINTS: u128 = 1 << 16;
 pub(crate) enum Answer {
     Sat(Model),
     Unsat,
-    Limit,
+    /// A budget or the solver's incompleteness: neither answer.
+    Unknown(Unknown),
 }
 
 pub(crate) struct Queries {
@@ -48,8 +51,11 @@ impl Queries {
 
     pub(crate) fn solve(&mut self, assumptions: &[Term]) -> Result<Answer, String> {
         let remaining = self.max_ticks.saturating_sub(self.used());
-        if self.calls == self.max_calls || remaining == 0 {
-            return Ok(Answer::Limit);
+        if self.calls == self.max_calls {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Calls)));
+        }
+        if remaining == 0 {
+            return Ok(Answer::Unknown(Unknown::Budget(Budget::Ticks)));
         }
         self.calls += 1;
         self.solver.set_tick_limit(Some(remaining));
@@ -58,9 +64,10 @@ impl Queries {
             SolveResult::Sat(model) => Answer::Sat(model),
             SolveResult::Unsat(_) => Answer::Unsat,
             SolveResult::Unknown(Reason::Internal(error)) => return Err(format!("sat-smt: {error}")),
-            SolveResult::Unknown(
-                Reason::TickLimit | Reason::RefinementLimit | Reason::GateLimit | Reason::Incomplete(_),
-            ) => Answer::Limit,
+            SolveResult::Unknown(Reason::TickLimit) => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
+            SolveResult::Unknown(Reason::RefinementLimit) => Answer::Unknown(Unknown::Budget(Budget::Refinements)),
+            SolveResult::Unknown(Reason::GateLimit) => Answer::Unknown(Unknown::Budget(Budget::Gates)),
+            SolveResult::Unknown(Reason::Incomplete(why)) => Answer::Unknown(Unknown::Incomplete(why)),
         })
     }
 
@@ -91,11 +98,11 @@ mod tests {
             let other = if value { q.terms().not(bit) } else { bit };
             q.assert(other);
         }
-        assert!(matches!(q.solve(&[])?, Answer::Limit));
+        assert!(matches!(q.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Calls))));
         assert_eq!(q.calls(), 2);
         let mut no_ticks = Queries::new(Solver::new(), 1, 0);
         let fresh = no_ticks.terms().declare_bool("fresh");
-        assert!(matches!(no_ticks.solve(&[fresh])?, Answer::Limit));
+        assert!(matches!(no_ticks.solve(&[fresh])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
         Ok(())
     }
 
@@ -121,7 +128,7 @@ mod tests {
             let mut query = Queries::new(solver, 10, budget);
             let answer = query.solve(&[])?;
             if budget == 200 {
-                assert!(matches!(answer, Answer::Limit), "{answer:?}");
+                assert!(matches!(answer, Answer::Unknown(Unknown::Budget(Budget::Ticks))), "{answer:?}");
             } else {
                 assert!(matches!(answer, Answer::Unsat), "{answer:?}");
             }

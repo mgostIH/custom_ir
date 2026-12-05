@@ -14,7 +14,7 @@ use ir_core::{
 use ir_passes::ReadOnlyImage;
 use sat_smt::{Endian as RomEndian, RomTable, Term, Terms};
 
-use super::Limits;
+use super::{Budget, Limits};
 
 type Cell = (i64, Width);
 
@@ -57,7 +57,7 @@ pub(super) struct Memory<'a, 'i> {
     /// Immutable bytes a single load may expose, and those still available to ROM tables.
     table_bytes: usize,
     table_bytes_left: usize,
-    exhausted: bool,
+    exhausted: Option<Budget>,
 }
 
 impl<'a, 'i> Memory<'a, 'i> {
@@ -70,14 +70,15 @@ impl<'a, 'i> Memory<'a, 'i> {
     ) -> Self {
         let frame = frame.filter(|f| f.contract() == FrameContract::AbiPrivateLocals);
         let (frame, sites, exhausted) = match frame.map(|f| index_frame(f, limits.max_ops)) {
-            Some(Ok(sites)) => (frame, sites, false),
-            Some(Err(IndexError::Limit)) => (None, HashMap::new(), true),
-            Some(Err(IndexError::Invalid)) | None => (None, HashMap::new(), false),
+            Some(Ok(sites)) => (frame, sites, None),
+            Some(Err(IndexError::Limit)) => (None, HashMap::new(), Some(Budget::Ops)),
+            Some(Err(IndexError::Invalid)) | None => (None, HashMap::new(), None),
         };
         Self { readonly, frame, sites, table_bytes: limits.max_table_cells, table_bytes_left: limits.max_table_cells, exhausted }
     }
 
-    pub(super) fn exhausted(&self) -> bool {
+    /// The budget a frame index or a ROM table ran out of, if any.
+    pub(super) fn exhausted(&self) -> Option<Budget> {
         self.exhausted
     }
 
@@ -218,7 +219,7 @@ impl<'a, 'i> Memory<'a, 'i> {
             slices.push((base, bytes, from, len));
         }
         let Some(left) = self.table_bytes_left.checked_sub(needed) else {
-            self.exhausted = true;
+            self.exhausted = Some(Budget::TableBytes);
             return None;
         };
         self.table_bytes_left = left;
@@ -444,13 +445,13 @@ mod tests {
         let load = memory.load(&mut s, &State::default(), READ, BIG, addr, Some(fact))
             .ok_or("expected two table reads")?;
         assert!(load.complete, "both domain members are readable");
-        assert!(!memory.exhausted());
+        assert!(memory.exhausted().is_none());
         assert_eq!(load_value(&mut s, &load, &[(which, 0), (extra, 0)]), (true, 0x12345678));
         assert_eq!(load_value(&mut s, &load, &[(which, 1), (extra, 0)]), (true, 0x01020304));
         assert!(!load_value(&mut s, &load, &[(which, 1), (extra, 1)]).0);
         // The eight bytes used up the budget.
         assert!(memory.load(&mut s, &State::default(), READ, BIG, addr, Some(fact)).is_none());
-        assert!(memory.exhausted());
+        assert_eq!(memory.exhausted(), Some(Budget::TableBytes));
         Ok(())
     }
 
@@ -489,12 +490,12 @@ mod tests {
         // Four image bytes are reachable: a three-byte budget leaves the load unmodeled.
         let mut narrow = Memory::new(&image, None, Limits { max_table_cells: 3, ..Limits::default() });
         assert!(narrow.load(&mut s, &State::default(), READ, access, address, None).is_none());
-        assert!(!narrow.exhausted());
+        assert!(narrow.exhausted().is_none());
         // A budget used up by earlier loads cuts the projection off instead.
         let mut limited = Memory::new(&image, None, Limits { max_table_cells: 7, ..Limits::default() });
         assert!(limited.load(&mut s, &State::default(), READ, access, address, None).is_some());
         assert!(limited.load(&mut s, &State::default(), READ, access, address, None).is_none());
-        assert!(limited.exhausted());
+        assert_eq!(limited.exhausted(), Some(Budget::TableBytes));
         Ok(())
     }
 
@@ -516,7 +517,7 @@ mod tests {
         assert_eq!(low, u64::from_le_bytes([16, 17, 18, 19, 20, 21, 22, 23]));
         let mut small = Memory::new(&image, None, Limits { max_table_cells: 31, ..Limits::default() });
         assert!(small.load(&mut s, &State::default(), READ, wide, addr, None).is_none());
-        assert!(!small.exhausted(), "too wide to be a table, not a budget cut");
+        assert!(small.exhausted().is_none(), "too wide to be a table, not a budget cut");
         Ok(())
     }
 
@@ -562,7 +563,7 @@ mod tests {
         let mut memory = Memory::new(&image, Some(&frame), Limits::default());
         let mut generic = Memory::new(&image, None, Limits { max_table_cells: 0, ..Limits::default() });
         let limited = Memory::new(&image, Some(&frame), Limits { max_ops: 1, ..Limits::default() });
-        assert!(limited.exhausted());
+        assert_eq!(limited.exhausted(), Some(Budget::Ops));
         assert_eq!(limited.stack_offset(READ), None);
         assert_eq!(memory.stack_offset(READ), Some(-4));
         assert_eq!(memory.stack_offset(DISJOINT), None);
@@ -575,7 +576,7 @@ mod tests {
         let write = store_args(&mut s, 0x100, LITTLE, 123);
         assert_eq!(generic.store(&mut s, &mut state, A, LITTLE, &write), Some(tt));
         assert!(generic.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
-        assert!(!generic.exhausted());
+        assert!(generic.exhausted().is_none());
         assert_eq!(memory.store(&mut s, &mut state, A, LITTLE, &write), Some(tt));
         let misaligned = memory.load(&mut s, &state, READ, LITTLE, unknown_addr, None)
             .ok_or("expected a checked spill")?;

@@ -6,7 +6,7 @@ use ir_core::{
 };
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    check::{Cmp, Scope, Verdict, Witness, assert, reach},
+    check::{Budget, Cmp, Rhs, Scope, Unknown, Verdict, Witness, assert, reach},
     path::Limits,
 };
 
@@ -75,16 +75,17 @@ fn assertions_are_proved_or_refuted_with_the_value() -> Result<(), String> {
     // %low is a square modulo 4 at the `small` return: never 2 or 3.
     let low = value(2);
     let results = verdicts(&f, &image, |scope| Ok(vec![
-        assert(scope, BlockId(4), &low, Cmp::Ule, 1)?,
-        assert(scope, BlockId(4), &low, Cmp::Eq, 0)?,
-        assert(scope, BlockId(3), &value(0), Cmp::Ugt, 200)?,
+        assert(scope, BlockId(4), &low, Cmp::Ule, Rhs::Constant(1))?,
+        assert(scope, BlockId(4), &low, Cmp::Eq, Rhs::Constant(0))?,
+        assert(scope, BlockId(3), &value(0), Cmp::Ugt, Rhs::Constant(200))?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved);
-    let Verdict::Witnessed(Witness { value: Some(v), params, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let Verdict::Witnessed(Witness { values, params, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let [v] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert_eq!(v.low_u64(), 1);
     assert_eq!(params[0].low_u64() % 2, 1, "odd squares are 1 modulo 4");
     assert_eq!(results[2], Verdict::Proved);
-    assert!(verdicts(&f, &image, |scope| Ok(vec![assert(scope, BlockId(4), &low, Cmp::Eq, 256)?])).is_err());
+    assert!(verdicts(&f, &image, |scope| Ok(vec![assert(scope, BlockId(4), &low, Cmp::Eq, Rhs::Constant(256))?])).is_err());
     Ok(())
 }
 
@@ -104,12 +105,13 @@ fn immutable_table_loads_are_rom_reads() -> Result<(), String> {
     }")?;
     let entry = value(4);
     let results = verdicts(&f, &image, |scope| Ok(vec![
-        assert(scope, BlockId(0), &entry, Cmp::Ule, 766)?,
-        assert(scope, BlockId(0), &entry, Cmp::Ne, 3 * 77 + 1)?,
-        assert(scope, BlockId(0), &entry, Cmp::Ne, 2)?,
+        assert(scope, BlockId(0), &entry, Cmp::Ule, Rhs::Constant(766))?,
+        assert(scope, BlockId(0), &entry, Cmp::Ne, Rhs::Constant(3 * 77 + 1))?,
+        assert(scope, BlockId(0), &entry, Cmp::Ne, Rhs::Constant(2))?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved, "the largest entry is 3 * 255 + 1");
-    let Verdict::Witnessed(Witness { params, value: Some(v), .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let Verdict::Witnessed(Witness { params, values, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let [v] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert_eq!((params[0].low_u64(), v.low_u64()), (77, 232));
     assert_eq!(results[2], Verdict::Proved, "no entry is 2");
     Ok(())
@@ -125,8 +127,8 @@ fn unmodeled_values_never_yield_witnesses() -> Result<(), String> {
     }")?;
     let image = ReadOnlyImage::new(&[])?;
     let results = verdicts(&f, &image, |scope| Ok(vec![
-        assert(scope, BlockId(0), &value(1), Cmp::Ult, 16)?,
-        assert(scope, BlockId(0), &value(1), Cmp::Ult, 8)?,
+        assert(scope, BlockId(0), &value(1), Cmp::Ult, Rhs::Constant(16))?,
+        assert(scope, BlockId(0), &value(1), Cmp::Ult, Rhs::Constant(8))?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved, "a sound bound needs no exact model");
     assert!(matches!(results[1], Verdict::Unknown(_)), "{:?}", results[1]);
@@ -160,14 +162,15 @@ fn private_stack_stores_keep_later_queries_exact() -> Result<(), String> {
     let f = parse(SPILL)?;
     let queries = |scope: &Scope<'_, '_>| Ok(vec![
         reach(scope, BlockId(1))?,
-        assert(scope, BlockId(1), &value(0), Cmp::Ugt, 100)?,
-        assert(scope, BlockId(1), &value(0), Cmp::Ugt, 200)?,
+        assert(scope, BlockId(1), &value(0), Cmp::Ugt, Rhs::Constant(100))?,
+        assert(scope, BlockId(1), &value(0), Cmp::Ugt, Rhs::Constant(200))?,
     ]);
     let [reached, proved, refuted] = frame_verdicts(&f, true, queries)?.try_into().map_err(|_| "three verdicts")?;
     let Verdict::Witnessed(Witness { params, .. }) = reached else { return Err(format!("{reached:?}")) };
     assert!(params[0].low_u64() > 100, "{params:?}");
     assert_eq!(proved, Verdict::Proved);
-    let Verdict::Witnessed(Witness { value: Some(v), .. }) = refuted else { return Err(format!("{refuted:?}")) };
+    let Verdict::Witnessed(Witness { values, .. }) = refuted else { return Err(format!("{refuted:?}")) };
+    let [v] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert!((101..=200).contains(&v.low_u64()), "{v:?}");
     // Spilled and reloaded: exact through the frame, an unmodeled load without it.
     let reload = parse(&SPILL.replace(
@@ -226,5 +229,180 @@ fn unused_loads_constrain_private_stack_paths_by_their_faults() -> Result<(), St
     let [never] = frame_verdicts(&faulting, true, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;
     assert_eq!(never, Verdict::Proved);
+    Ok(())
+}
+
+/// `%a` (%0) and `%b` (%1) are bytes and `%w` (%2) a halfword; `less` (bb1) runs when
+/// `%a <u %b` and defines `%next` (%4), `negative` (bb3) when `%a <s 0`.
+const PAIR: &str = "fn @pair(%a: bv8, %b: bv8, %w: bv16) -> bv8 {
+  entry:
+    %lt: bv1 = ult %a, %b
+    br_if %lt, less, done
+  less:
+    %next: bv8 = add %a, 1:bv8
+    ret %next
+  done:
+    %neg: bv1 = slt %a, 0:bv8
+    br_if %neg, negative, other
+  negative:
+    ret %a
+  other:
+    ret %b
+}";
+
+fn signed(bits: &Bits) -> i128 {
+    let width = u32::from(bits.width().bits());
+    let value = i128::from(bits.low_u64());
+    if value >> (width - 1) & 1 == 1 { value - (1 << width) } else { value }
+}
+
+/// The one compared value of a counterexample.
+fn counterexample(verdict: &Verdict) -> Result<Bits, String> {
+    let Verdict::Witnessed(Witness { values, .. }) = verdict else { return Err(format!("{verdict:?}")) };
+    let [value] = values.as_slice() else { return Err(format!("{values:?}")) };
+    Ok(value.clone())
+}
+
+#[test]
+fn signed_comparisons_read_the_operand_as_twos_complement() -> Result<(), String> {
+    let f = parse(PAIR)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let negative = BlockId(3);
+    let a = value(0);
+    let results = verdicts(&f, &image, |scope| {
+        [(Cmp::Slt, 0), (Cmp::Sle, -1), (Cmp::Sge, -0x80), (Cmp::Uge, 0x80), (Cmp::Ne, 0x7f), (Cmp::Sgt, -0x80), (Cmp::Slt, -1), (Cmp::Eq, -1)]
+            .into_iter()
+            .map(|(cmp, c)| assert(scope, negative, &a, cmp, Rhs::Constant(c)))
+            .collect()
+    })?;
+    assert!(results[..5].iter().all(|r| *r == Verdict::Proved), "{results:?}");
+    assert_eq!(signed(&counterexample(&results[5])?), -0x80, "only the minimum is not above it");
+    assert_eq!(signed(&counterexample(&results[6])?), -1, "only -1 is not below it");
+    assert_ne!(signed(&counterexample(&results[7])?), -1);
+    // Constants outside the operand's range for the operator are errors, not verdicts.
+    for (cmp, c) in [(Cmp::Slt, 0x80), (Cmp::Sge, -0x81), (Cmp::Ult, -1), (Cmp::Ugt, 0x100), (Cmp::Eq, -0x81), (Cmp::Ne, 0x100)] {
+        let error = verdicts(&f, &image, |scope| Ok(vec![assert(scope, negative, &a, cmp, Rhs::Constant(c))?]));
+        assert!(error.as_ref().is_err_and(|e| e.contains("does not fit")), "{cmp:?} {c}: {error:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_bounds_are_exact_at_every_width() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    for width in (1..=64).chain([65, 127, 128]) {
+        let f = parse(&format!("fn @w(%x: bv{width}) -> bv{width} {{\n  entry:\n    ret %x\n}}"))?;
+        let (min, max) = if width == 128 { (i128::MIN, i128::MAX) } else { (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1) };
+        let x = value(0);
+        let results = verdicts(&f, &image, |scope| {
+            [(Cmp::Sge, min), (Cmp::Sle, max), (Cmp::Sgt, min), (Cmp::Slt, max)]
+                .into_iter()
+                .map(|(cmp, c)| assert(scope, BlockId(0), &x, cmp, Rhs::Constant(c)))
+                .collect()
+        })?;
+        assert_eq!(results[..2], [Verdict::Proved, Verdict::Proved], "bv{width}");
+        let w = Width::new(width).ok_or("width")?;
+        let pattern = |hex: String| Bits::parse(w, &hex);
+        let witnessed = |r: &Verdict| counterexample(r).map_err(|e| format!("bv{width}: {e}"));
+        // The minimum is the sign bit alone; the maximum every other bit.
+        assert_eq!(witnessed(&results[2])?, pattern(format!("{:#x}", 1u128 << (width - 1)))?, "bv{width}");
+        assert_eq!(witnessed(&results[3])?, pattern(format!("{:#x}", u128::MAX >> (128 - u32::from(width)) >> 1))?, "bv{width}");
+        if width < 128 {
+            for (cmp, c) in [(Cmp::Slt, max + 1), (Cmp::Sge, min - 1)] {
+                let error = verdicts(&f, &image, |scope| Ok(vec![assert(scope, BlockId(0), &x, cmp, Rhs::Constant(c))?]));
+                assert!(error.is_err(), "bv{width} {cmp:?} {c}: {error:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn values_compare_with_values_of_their_width_in_scope() -> Result<(), String> {
+    let f = parse(PAIR)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let (a, b, w, next) = (value(0), value(1), value(2), value(4));
+    let less = BlockId(1);
+    let results = verdicts(&f, &image, |scope| Ok(vec![
+        assert(scope, less, &a, Cmp::Ult, Rhs::Value(&b))?,
+        assert(scope, less, &next, Cmp::Ule, Rhs::Value(&b))?,
+        assert(scope, less, &a, Cmp::Slt, Rhs::Value(&b))?,
+        assert(scope, BlockId(4), &a, Cmp::Uge, Rhs::Value(&b))?,
+    ]))?;
+    assert_eq!(results[..2], [Verdict::Proved, Verdict::Proved], "{results:?}");
+    assert_eq!(results[3], Verdict::Proved, "{results:?}");
+    let Verdict::Witnessed(Witness { values, params, .. }) = &results[2] else { return Err(format!("{:?}", results[2])) };
+    let [x, y] = values.as_slice() else { return Err(format!("{values:?}")) };
+    assert!(x.low_u64() < y.low_u64() && signed(x) >= signed(y), "{x:?} {y:?}");
+    assert_eq!((&params[0], &params[1]), (x, y), "both values are the entry parameters");
+    for (at, rhs, reason) in [(less, &w, "different widths"), (BlockId(3), &next, "out of scope")] {
+        let error = verdicts(&f, &image, |scope| Ok(vec![assert(scope, at, &a, Cmp::Eq, Rhs::Value(rhs))?]));
+        assert!(error.as_ref().is_err_and(|e| e.contains(reason)), "{reason}: {error:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    // Too many inputs to enumerate, so the gate limit applies to the solver.
+    let squares = parse(&SQUARES.replace("bv8", "bv32"))?;
+    let facts = analyze(&squares)?;
+    let low = value(2);
+    let run = |f: &Function, facts, at, operand: &Operand, limits| {
+        assert(&Scope { function: f, facts, readonly: &image, frame: None, limits }, at, operand, Cmp::Ule, Rhs::Constant(1))
+    };
+    for (limits, budget) in [
+        (Limits { max_ticks: 1, ..Limits::default() }, Budget::Ticks),
+        (Limits { max_blocks: 1, ..Limits::default() }, Budget::Blocks),
+        (Limits { max_ops: 1, ..Limits::default() }, Budget::Ops),
+        (Limits { max_gates: 1, ..Limits::default() }, Budget::Gates),
+    ] {
+        assert_eq!(run(&squares, &facts, BlockId(4), &low, limits)?, Verdict::Unknown(Unknown::Budget(budget)), "{budget}");
+    }
+    let table: Vec<u8> = (0..=255).collect();
+    let ranges = [(0x1000, table.as_slice())];
+    let rom = ReadOnlyImage::new(&ranges)?;
+    // Two 16-byte tables; the budget covers only one of them.
+    let lookup = parse("fn @lookup(%i: bv8) -> bv8 {
+      entry:
+        %low: bv8 = and %i, 15:bv8
+        %index: bv32 = zext[bv32] %low
+        %first: bv32 = add %index, 0x1000:bv32
+        %second: bv32 = add %index, 0x1010:bv32
+        %a: bv8 = read_mem[bv8, le, align=1] %first
+        %b: bv8 = read_mem[bv8, le, align=1] %second
+        %sum: bv8 = add %a, %b
+        ret %sum
+    }")?;
+    let lookup_facts = analyze(&lookup)?;
+    let limits = Limits { max_table_cells: 24, ..Limits::default() };
+    let scope = Scope { function: &lookup, facts: &lookup_facts, readonly: &rom, frame: None, limits };
+    let verdict = assert(&scope, BlockId(0), &value(7), Cmp::Ule, Rhs::Constant(0x40))?;
+    assert_eq!(verdict, Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
+    let spin = parse("fn @spin(%x: bv8) -> bv8 {
+      entry:
+        jump head(%x)
+      head(%y: bv8):
+        %z: bv8 = add %y, 1:bv8
+        %done: bv1 = eq %z, 0:bv8
+        br_if %done, out, back
+      back:
+        jump head(%z)
+      out:
+        ret %z
+    }")?;
+    let spin_facts = analyze(&spin)?;
+    assert_eq!(run(&spin, &spin_facts, BlockId(3), &value(2), Limits::default())?, Verdict::Unknown(Unknown::Unsupported));
+    let device = parse("fn @device() -> bv8 {
+      entry:
+        %d: bv8 = device_read[3, bv8]
+        %masked: bv8 = and %d, 15:bv8
+        ret %masked
+    }")?;
+    let device_facts = analyze(&device)?;
+    let verdict = run(&device, &device_facts, BlockId(0), &value(1), Limits::default())?;
+    assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise));
+    assert_eq!(Unknown::Budget(Budget::Ticks).to_string(), "tick limit");
     Ok(())
 }
