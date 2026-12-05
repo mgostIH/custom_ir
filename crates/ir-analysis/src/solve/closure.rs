@@ -4,6 +4,16 @@
 //! Storage is compact and indexed: node and component ids are `u32`, labels are
 //! interned, target sets are sorted vectors and the queues hold 16-byte facts.
 //! Every set iterates in ascending order, exactly like the ordered sets it replaces.
+//!
+//! **Hubs.** Once one (component, label, access) slot holds more super targets
+//! than the hub threshold, a fresh hub node stands for all of them: each store
+//! target `t` gets `t <: hub` (each load target `hub <: t`), the slot keeps only
+//! the hub, and later targets of that slot get the same edge instead of joining
+//! it. The hub is a pseudo-target: it pairs and propagates to subtypes like any
+//! super target, so every variance pair between graph nodes is still implied by
+//! a path through hubs, and every such path implies one. Pairing K stores with M
+//! loads takes K + M edges, and subtypes inherit one hub instead of K targets.
+//! Hub nodes have ids at or above the graph's node count.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -167,6 +177,8 @@ impl Fact {
 struct Bucket {
     own: [Ids; 2],
     supers: [Ids; 2],
+    /// The hub node standing for each slot's super targets, once it has one.
+    hubs: [Option<Id>; 2],
 }
 
 impl Bucket {
@@ -194,9 +206,32 @@ impl Bucket {
     ) -> Result<(), String> {
         work.charge(1, STAGE)?;
         let slot = fact.slot();
+        if let Some(hub) = self.hubs[slot] {
+            // The hub already pairs and propagates for this slot: `t <: hub`
+            // for a store target, `hub <: t` for a load target.
+            return pending.variance(fact.variance_as_super(hub), work);
+        }
         if self.supers[slot].contains(fact.target) {
             return Ok(());
         }
+        self.insert_super(fact, pending, work)?;
+        if self.supers[slot].len() > pending.hub_threshold {
+            let hub = pending.hub(slot == 0)?;
+            let targets = std::mem::take(&mut self.supers[slot]);
+            work.charge(targets.len(), STAGE)?;
+            // Each target's super row becomes the row of its hub edge.
+            pending.rows -= targets.len();
+            for target in targets {
+                pending.variance(Fact { target, ..fact }.variance_as_super(hub), work)?;
+            }
+            self.hubs[slot] = Some(hub);
+            self.insert_super(Fact { target: hub, ..fact }, pending, work)?;
+        }
+        Ok(())
+    }
+
+    fn insert_super(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), String> {
+        let slot = fact.slot();
         pending.reserve(2)?; // the fact and its propagation delta
         self.supers[slot].insert(fact.target);
         pending.fields.push_back(fact);
@@ -332,6 +367,12 @@ impl IntoIterator for Buckets {
     }
 }
 
+/// Graph components take ranks upward from here. A store hub's targets flow
+/// into it and a load hub flows into its targets, so new store hubs take the
+/// next rank above every other and new load hubs the next one below: their
+/// target edges then need no reordering when they are added.
+const MIDDLE_RANK: Id = 1 << 31;
+
 struct Component {
     parent: Id,
     size: Id,
@@ -343,10 +384,14 @@ struct Component {
 
 impl Component {
     fn new(id: Id, size: Id) -> Self {
+        Self::ranked(id, size, MIDDLE_RANK + id)
+    }
+
+    fn ranked(id: Id, size: Id, rank: Id) -> Self {
         Self {
             parent: id,
             size,
-            rank: id,
+            rank,
             incoming: Ids::default(),
             outgoing: Ids::default(),
             buckets: Buckets::default(),
@@ -370,6 +415,11 @@ struct Pending {
     seen: FxHashSet<(Id, Id)>,
     edges: VecDeque<(Id, Id)>,
     fields: VecDeque<Fact>,
+    hub_threshold: usize,
+    /// The next node id; hubs allocated here await their components
+    /// (`true` for a load hub).
+    next_node: Id,
+    unplaced: Vec<bool>,
 }
 
 impl Pending {
@@ -389,6 +439,14 @@ impl Pending {
         }
         Ok(())
     }
+
+    fn hub(&mut self, load: bool) -> Result<Id, String> {
+        let hub = self.next_node;
+        self.next_node = hub.checked_add(1).filter(|&n| n < MIDDLE_RANK)
+            .ok_or_else(|| format!("{STAGE}: hub nodes exceed 31-bit ids"))?;
+        self.unplaced.push(load);
+        Ok(hub)
+    }
 }
 
 pub(super) struct Closure {
@@ -401,6 +459,8 @@ pub(super) struct Closure {
     // while the affected vertices receive new ones.
     affected: Vec<(Id, Id)>,
     pending: Pending,
+    /// The next free ranks below and above all others, for new hubs.
+    ranks: (Id, Id),
     failed: bool,
 }
 
@@ -412,7 +472,8 @@ impl Closure {
         work: &mut FieldWork,
     ) -> Result<Self, String> {
         relation_space(sub.len(), limits.relation_rows)?;
-        let count = Id::try_from(count).map_err(|_| format!("{STAGE}: {count} nodes exceed 32-bit ids"))?;
+        let count = Id::try_from(count).ok().filter(|&n| n < MIDDLE_RANK)
+            .ok_or_else(|| format!("{STAGE}: {count} nodes exceed 31-bit ids"))?;
         let (component_of, components) = if sub.is_empty() {
             work.charge(count as usize, STAGE)?;
             ((0..count).collect(), (0..count).map(|id| Component::new(id, 1)).collect())
@@ -435,7 +496,11 @@ impl Closure {
                 seen: FxHashSet::default(),
                 edges: VecDeque::new(),
                 fields: VecDeque::new(),
+                hub_threshold: limits.hub_threshold,
+                next_node: count,
+                unplaced: Vec::new(),
             },
+            ranks: (MIDDLE_RANK - 1, MIDDLE_RANK + count),
             failed: false,
         };
         for &(from, to) in sub {
@@ -472,7 +537,8 @@ impl Closure {
             if direct {
                 bucket.own(fact, &mut self.pending, work)?;
             }
-            bucket.add_super(fact, &mut self.pending, work)
+            bucket.add_super(fact, &mut self.pending, work)?;
+            self.place_hubs(work)
         })();
         self.failed = result.is_err();
         result
@@ -494,9 +560,38 @@ impl Closure {
         Ok(())
     }
 
+    /// Nodes including hubs; every id in a reported variance pair is below this.
+    pub(super) fn nodes(&self) -> usize {
+        self.component_of.len()
+    }
+
+    /// Give each newly allocated hub its own component. Reordering only reuses
+    /// ranks of existing components, so the next rank below or above all of them
+    /// is free (see [`MIDDLE_RANK`]).
+    fn place_hubs(&mut self, work: &mut FieldWork) -> Result<(), String> {
+        work.charge(self.pending.unplaced.len(), STAGE)?;
+        for load in std::mem::take(&mut self.pending.unplaced) {
+            let id = self.components.len() as Id;
+            let rank = if load {
+                let rank = self.ranks.0;
+                self.ranks.0 = rank.checked_sub(1).ok_or_else(|| format!("{STAGE}: hub ranks exhausted"))?;
+                rank
+            } else {
+                let rank = self.ranks.1;
+                self.ranks.1 = rank.checked_add(1).ok_or_else(|| format!("{STAGE}: hub ranks exhausted"))?;
+                rank
+            };
+            self.component_of.push(id);
+            self.components.push(Component::ranked(id, 1, rank));
+            self.marks.push(0);
+        }
+        Ok(())
+    }
+
     fn drain(&mut self, work: &mut FieldWork) -> Result<Subtypes, String> {
         let mut delta = Subtypes::new();
         loop {
+            self.place_hubs(work)?;
             // Apply newly discovered variance before copying more fields, so
             // cycles condense as soon as both directions have been proved.
             if let Some(edge) = self.pending.edges.pop_front() {

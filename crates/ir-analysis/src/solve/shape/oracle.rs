@@ -129,10 +129,12 @@ fn assert_sketches(types: &[Inferred], expected: &[Eager], case: impl Debug) {
     }
 }
 
+// The reference compares one sketch per graph node, so derived pairs stay explicit edges.
 fn closure(g: &Graph) -> Result<(Cow<'_, Subtypes>, Projected), String> {
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
-    let projected = saturate_fields(g, &mut subtypes, FIELD_LIMITS, None)?;
+    let limits = FieldLimits { hub_threshold: usize::MAX, ..FIELD_LIMITS };
+    let (projected, _) = saturate_fields(g, &mut subtypes, limits, None)?;
     Ok((subtypes, projected))
 }
 

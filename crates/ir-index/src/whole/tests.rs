@@ -8,10 +8,22 @@ use std::sync::Arc;
 
 const GETTER: Address = Address { context: ARM, pc: 0x1000 };
 const CALLER: Address = Address { context: ARM, pc: 0x2000 };
+const BIG: Address = Address { context: ARM, pc: 0x3000 };
 const RECOVERED: &str = "specialization planning: canonical cache read failed; planned from a rediscovered body";
 
+/// Passes the same selector as `CALLER`, then calls it after more blocks than
+/// the planner scans: it is analyzed after `CALLER` without requesting a key.
+fn big_body() -> String {
+    let mut body = String::from("fn @big() -> () {\nentry:\n %r: bv32 = read_reg[2, bv32]\n write_reg[1, bv32] 0:bv32\n call 0:bv32, 4096:bv32, b0\n");
+    // Distinct exits keep the blocks apart in the canonical body.
+    for i in 0..800 {
+        body += &format!("b{i}:\n %c{i}: bv1 = eq %r, {i}:bv32\n br_if %c{i}, done, b{}\n", i + 1);
+    }
+    body + "b800:\n call 0:bv32, 8192:bv32, done\ndone:\n ret\n}"
+}
+
 fn lift(address: Address) -> Result<Option<Lifted>, String> {
-    let body = match address {
+    let body: String = match address {
         // A selector-dependent field write makes the caller's constant worth planning.
         GETTER => "fn @getter() -> () {
             entry:
@@ -27,17 +39,18 @@ fn lift(address: Address) -> Result<Option<Lifted>, String> {
                 %high: bv32 = add %base, 8:bv32
                 write_mem[bv32, le, align=4] %high, 2:bv32
                 ret
-        }",
+        }".into(),
         CALLER => "fn @caller() -> () {
             entry:
                 write_reg[1, bv32] 0:bv32
                 call 0:bv32, 4096:bv32, done
             done:
                 ret
-        }",
+        }".into(),
+        BIG => big_body(),
         _ => return Ok(None),
     };
-    let function = parse(body)?;
+    let function = parse(&body)?;
     let mut provenance = Provenance::new();
     for (b, block) in function.blocks.iter().enumerate() {
         let id = BlockId(b as u32);
@@ -127,5 +140,44 @@ fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Res
     for (generic, clean) in generic.iter().zip(&clean) {
         assert_eq!((generic.entry, &generic.effects, &generic.calls), (clean.entry, &clean.effects, &clean.calls));
     }
+    Ok(())
+}
+
+#[test]
+fn variant_cache_releases_on_last_requester_and_evicts_least_recently_used() {
+    let at = |pc| Address { context: ARM, pc };
+    let key = |value| Key(RegId(1), ir_core::ast::Width::B32, value);
+    let mut cache = VariantCache::default();
+    let third = MAX_HELD_NODES / 3 + 1;
+    cache.install(at(0x10), key(1), third, 2);
+    cache.install(at(0x20), key(2), third, 1);
+    cache.touch(at(0x10), key(1));
+    cache.install(at(0x30), key(3), third, 1);
+    cache.fit(&mut []);
+    // Over the bound: the least recently used variant (0x20) goes, not the
+    // older but recently selected 0x10.
+    assert_eq!((cache.evicted, cache.held), (1, 2 * third));
+    assert!(cache.resident.contains_key(&(at(0x10), key(1))) && !cache.resident.contains_key(&(at(0x20), key(2))));
+    assert!(cache.peak <= MAX_HELD_NODES);
+    // Two requesters: the first finishing caller keeps it resident, the second releases it.
+    let request = [(at(0x10), key(1))];
+    cache.finished(&mut [], &request);
+    assert_eq!(cache.released, 0);
+    cache.finished(&mut [], &request);
+    assert_eq!((cache.released, cache.held), (1, third));
+    // Releasing with the generic scheme forgets the rest.
+    assert!(cache.forget(at(0x30), key(3)) && cache.held == 0);
+}
+
+#[test]
+fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Result<(), String> {
+    let entries = BTreeMap::from([(CALLER, "caller".to_owned()), (BIG, "big".to_owned())]);
+    let (functions, profile) = build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions::default(),
+        cache::Cache::new(CacheLimits::default()), root)?;
+    assert!(functions.iter().all(|f| f.failure.is_none()), "{functions:?}");
+    // `CALLER` requested the key and finishes first; `BIG` still selects the variant.
+    assert_eq!(profile.specialization_built, 1);
+    assert_eq!(profile.specialization_used, 2);
+    assert_eq!(profile.specialization_released, 1);
     Ok(())
 }

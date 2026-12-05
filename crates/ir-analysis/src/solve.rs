@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
-use crate::fx::FxHashMap;
+use crate::fx::{FxHashMap, FxHashSet};
 use crate::model::{Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
 
 use crate::timing::{KernelPhases, Timer};
@@ -26,6 +26,8 @@ struct FieldLimits {
     projection_rows: usize,
     shape_slots: usize,
     work: usize,
+    /// Super targets one closure slot holds before a hub node stands for them.
+    hub_threshold: usize,
 }
 
 const FIELD_LIMITS: FieldLimits = FieldLimits {
@@ -33,6 +35,7 @@ const FIELD_LIMITS: FieldLimits = FieldLimits {
     projection_rows: 1_000_000,
     shape_slots: 1_000_000,
     work: 16_000_000,
+    hub_threshold: 16,
 };
 
 struct FieldWork {
@@ -70,9 +73,22 @@ fn projection_space(rows: usize, limit: usize) -> Result<(), String> {
 type Observation = (Node, Field, Node);
 type Subtypes = BTreeSet<(Node, Node)>;
 
+/// `subtypes` may name closure hub nodes (ids from `types.len()` up to `nodes`):
+/// anonymous copy intermediates without sketches. Paths through them between
+/// graph nodes are exactly the derived pairs, and no edge touches a hub unless
+/// it lies on such a path, so weak components restricted to graph nodes are those
+/// of the pairs.
 pub(crate) struct Saturation<'a> {
     pub types: Vec<Inferred>,
     pub subtypes: Cow<'a, Subtypes>,
+    pub nodes: usize,
+}
+
+impl Saturation<'_> {
+    /// Detach the solved relation from the graph whose seed edges it may borrow.
+    pub(crate) fn into_owned(self) -> Saturation<'static> {
+        Saturation { types: self.types, subtypes: Cow::Owned(self.subtypes.into_owned()), nodes: self.nodes }
+    }
 }
 
 /// Saturate the graph, returning one sketch per input node. Edges refer to those same
@@ -103,14 +119,20 @@ fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut Ker
     types.resize_with(g.count, Inferred::default);
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
+    let mut nodes = g.count;
     if !g.fields.is_empty() {
-        let projected = saturate_fields(g, &mut subtypes, limits, phases.as_deref_mut())?;
+        let projected;
+        (projected, nodes) = saturate_fields(g, &mut subtypes, limits, phases.as_deref_mut())?;
+        // Hubs carry no sketch of their own; they only relay shape and evidence.
+        types.resize_with(nodes, Inferred::default);
         let _record = Timer::new(phases.as_deref_mut().map(|p| &mut p.sketch_record));
         shape::record(g, &subtypes, &projected, &mut types, limits.shape_slots)?;
     }
-    let _evidence = Timer::new(phases.map(|p| &mut p.scalar_evidence));
+    let evidence = Timer::new(phases.map(|p| &mut p.scalar_evidence));
     evidence::propagate(g, &subtypes, &mut types);
-    Ok(Saturation { types, subtypes })
+    drop(evidence);
+    types.truncate(g.count);
+    Ok(Saturation { types, subtypes, nodes })
 }
 
 fn saturate_fields(
@@ -118,7 +140,7 @@ fn saturate_fields(
     subtypes: &mut Cow<'_, Subtypes>,
     limits: FieldLimits,
     mut phases: Option<&mut KernelPhases>,
-) -> Result<Projected, String> {
+) -> Result<(Projected, usize), String> {
     let mut work = FieldWork {
         limit: limits.work,
         remaining: limits.work,
@@ -126,11 +148,12 @@ fn saturate_fields(
     // One observed target cannot generate variance, even after address projection.
     if g.fields.len() == 1 {
         return if g.affines.is_empty() {
-            Ok(Projected::default())
+            Ok((Projected::default(), g.count))
         } else {
             let _affine = Timer::new(phases.map(|p| &mut p.affine_projection));
-            AddressGraph::new(g, subtypes, &mut work)?
-                .project_affected(g, limits, &mut ProjectionScratch::default(), &mut work)
+            let projected = AddressGraph::new(g, subtypes, &mut work)?
+                .project_affected(g, limits, &mut ProjectionScratch::default(), &mut work)?;
+            Ok((projected, g.count))
         };
     }
     let setup = Timer::new(phases.as_deref_mut().map(|p| &mut p.rule_setup));
@@ -174,8 +197,54 @@ fn saturate_fields(
             break;
         }
     }
+    let variance = Timer::new(phases.map(|p| &mut p.variance_closure));
+    let nodes = db.nodes();
+    prune_hubs(subtypes, g.count, nodes, &mut work)?;
+    drop(variance);
+    Ok((projected, nodes))
+}
 
-    Ok(projected)
+/// Drop hub edges on no path between graph nodes. They relate no pair of graph
+/// nodes, but would still join weak components (shape groups, scheme liveness).
+/// An edge is kept iff its source is a graph node or a hub some graph node
+/// reaches, and its destination is a graph node or a hub reaching one.
+fn prune_hubs(subtypes: &mut Cow<'_, Subtypes>, original: usize, nodes: usize, work: &mut FieldWork) -> Result<(), String> {
+    if nodes == original {
+        return Ok(());
+    }
+    work.charge(subtypes.len().saturating_mul(2).saturating_add(2 * (nodes - original)), "hub pruning")?;
+    let hub = |n: Node| n.0.checked_sub(original);
+    let mut reached = vec![false; nodes - original];
+    let mut reaching = vec![false; nodes - original];
+    let mut forward = vec![Vec::new(); nodes - original];
+    let mut backward = vec![Vec::new(); nodes - original];
+    let mut pending = Vec::new();
+    for &(a, b) in subtypes.iter() {
+        match (hub(a), hub(b)) {
+            (None, Some(b)) => reached[b] = true,
+            (Some(a), None) => reaching[a] = true,
+            (Some(a), Some(b)) => {
+                forward[a].push(b);
+                backward[b].push(a);
+            }
+            (None, None) => {}
+        }
+    }
+    for (marks, edges) in [(&mut reached, &forward), (&mut reaching, &backward)] {
+        pending.extend((0..marks.len()).filter(|&h| marks[h]));
+        while let Some(h) = pending.pop() {
+            for &next in &edges[h] {
+                if !std::mem::replace(&mut marks[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    let keep = |&(a, b): &(Node, Node)| hub(a).is_none_or(|a| reached[a]) && hub(b).is_none_or(|b| reaching[b]);
+    if !subtypes.iter().all(keep) {
+        subtypes.to_mut().retain(keep);
+    }
+    Ok(())
 }
 
 // Full rescan oracle: rebuild the graph and visit every original observation
@@ -357,6 +426,8 @@ struct Demand {
 struct Frame {
     demand: Demand,
     cursor: usize,
+    // Position in the demand node's hub-derived predecessors (see `hub_preds`).
+    via_hub: usize,
     visit: usize,
     // Ancestor cuts encountered in this subtree, including hits on scoped memo entries.
     blockers: BTreeSet<usize>,
@@ -367,6 +438,7 @@ impl Frame {
         Self {
             demand,
             cursor: 0,
+            via_hub: 0,
             visit,
             blockers: BTreeSet::new(),
         }
@@ -422,12 +494,17 @@ struct AddressGraph<'a> {
     // Key into the original field set; projected and inherited fields never
     // become new seeds in a later projection round.
     first_field: Vec<Option<&'a Observation>>,
+    /// Graph nodes are below this id; closure hubs at or above it.
+    original: usize,
 }
 
 #[derive(Default)]
 struct ProjectionScratch {
     pending: Vec<Frame>,
     on_path: Vec<Option<usize>>,
+    /// Per graph node: the graph nodes reaching it through closure hubs only,
+    /// sorted and without duplicates. Valid for one projection pass.
+    hub_preds: FxHashMap<usize, Vec<Node>>,
 }
 
 impl<'a> AddressGraph<'a> {
@@ -446,6 +523,7 @@ impl<'a> AddressGraph<'a> {
             finished: Vec::new(),
             pending: Vec::new(),
             first_field: vec![None; g.count],
+            original: g.count,
         };
         for (base, result, affine) in subtypes
             .iter()
@@ -468,6 +546,16 @@ impl<'a> AddressGraph<'a> {
     fn add_subtypes(&mut self, fresh: &Subtypes, work: &mut FieldWork) -> Result<(), String> {
         work.charge(fresh.len(), AFFINE_STAGE)?;
         self.finished.clear();
+        // Closure hubs enter the graph with the first edge that names them.
+        if let Some(nodes) = fresh.iter().map(|&(a, b)| a.0.max(b.0) + 1).max()
+            && nodes > self.edges.len()
+        {
+            work.charge(nodes - self.edges.len(), AFFINE_STAGE)?;
+            self.edges.resize_with(nodes, AddressEdges::default);
+            self.component.resize(nodes, OUTSIDE);
+            self.cycles.resize(nodes, Cycle::NoShift);
+            self.first_field.resize(nodes, None);
+        }
         for &(from, to) in fresh {
             self.edges[from.0].forward.push(to);
             let incoming = &mut self.edges[to.0];
@@ -481,6 +569,18 @@ impl<'a> AddressGraph<'a> {
         for &(from, to) in fresh {
             if self.component[from.0] != OUTSIDE {
                 self.mark_descendants(to, work)?;
+            }
+        }
+        // A walk may enter a node already in the region through an edge from
+        // outside it, which leaves that node clean: sort such lists now, so every
+        // walk sees the same step order a fresh graph would.
+        for &(_, to) in fresh {
+            let incoming = &mut self.edges[to.0];
+            if incoming.unsorted && self.component[to.0] != OUTSIDE && self.component[to.0] != DIRTY {
+                let degree = incoming.backward.len();
+                work.charge(degree.saturating_mul(degree.ilog2() as usize), AFFINE_STAGE)?;
+                incoming.backward.sort_unstable_by_key(|step| (step.affine, step.to));
+                incoming.unsorted = false;
             }
         }
         // The dirty set is forward-closed: a changed SCC and every observation
@@ -598,7 +698,8 @@ impl<'a> AddressGraph<'a> {
         // (adjacent in field order) share one traversal and emit their own rows.
         let mut group: Vec<(Field, Node, Option<&Witnesses>)> = Vec::new();
         let mut observations = observations.peekable();
-        let ProjectionScratch { pending, on_path } = scratch;
+        let ProjectionScratch { pending, on_path, hub_preds } = scratch;
+        hub_preds.clear();
         while let Some(&(at, field, target)) = observations.next() {
             group.clear();
             group.push((field, target, g.field_origins.get(&(at, field, target))));
@@ -610,7 +711,7 @@ impl<'a> AddressGraph<'a> {
             if self.component[at.0] == OUTSIDE {
                 continue;
             }
-            if on_path.is_empty() {
+            if on_path.len() < self.component.len() {
                 on_path.resize(self.component.len(), None);
             }
             memo.clear();
@@ -633,8 +734,7 @@ impl<'a> AddressGraph<'a> {
                 let frame = &mut pending[tip];
                 let d = frame.demand;
                 let here = self.component[d.at.0];
-                if let Some(&step) = self.edges[d.at.0].backward.get(frame.cursor) {
-                    frame.cursor += 1;
+                if let Some(step) = self.next_step(frame, hub_preds, work)? {
                     let there = self.component[step.to.0];
                     let same = here == there;
                     if same && d.widened && step.shifts() {
@@ -686,6 +786,7 @@ impl<'a> AddressGraph<'a> {
                         kind,
                         widened: closed,
                     };
+                    debug_assert!(step.to.0 < self.original, "hubs are expanded in place");
                     match memo.get(&next).copied() {
                         Some(Scope::Global) => continue,
                         Some(Scope::Under { depth, visit })
@@ -729,6 +830,84 @@ impl<'a> AddressGraph<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// The frame's next backward step to a graph node, in the order an explicit
+    /// pair graph would list them. A closure hub stands for explicit pairs: the
+    /// graph nodes a hub-only path reaches backward are exactly the copy
+    /// predecessors the pairs would give. They are merged, sorted and without
+    /// duplicates, into the direct copy steps (which precede all affine steps),
+    /// so hubs never become walk nodes and the walk is the explicit-pair walk.
+    fn next_step(
+        &self,
+        frame: &mut Frame,
+        hub_preds: &mut FxHashMap<usize, Vec<Node>>,
+        work: &mut FieldWork,
+    ) -> Result<Option<Step<'a>>, String> {
+        let at = frame.demand.at.0;
+        let preds = match hub_preds.entry(at) {
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(self.through_hubs(at, work)?),
+        };
+        if frame.cursor == 0 && frame.via_hub == 0 {
+            // A frame's push charged its direct steps; these are charged here.
+            work.charge(preds.len(), AFFINE_STAGE)?;
+        }
+        let direct = &self.edges[at].backward;
+        loop {
+            let step = direct.get(frame.cursor).filter(|step| step.to.0 < self.original);
+            let hub = preds.get(frame.via_hub).copied();
+            match (step, hub) {
+                // A direct copy from the same node is the pair the hub path stands for.
+                (Some(step), Some(hub)) if step.affine.is_none() && step.to == hub => {
+                    frame.cursor += 1;
+                    frame.via_hub += 1;
+                    return Ok(Some(*step));
+                }
+                (Some(step), Some(hub)) if step.affine.is_none() && step.to < hub => {
+                    frame.cursor += 1;
+                    return Ok(Some(*step));
+                }
+                (_, Some(hub)) => {
+                    frame.via_hub += 1;
+                    return Ok(Some(Step { to: hub, affine: None }));
+                }
+                (Some(step), None) => {
+                    frame.cursor += 1;
+                    return Ok(Some(*step));
+                }
+                (None, None) if frame.cursor < direct.len() => frame.cursor += 1, // a hub entry
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+
+    /// Graph nodes other than `at` with a hub-only path to `at`, sorted and
+    /// deduplicated. A path from `at` back to itself stands for no pair: explicit
+    /// variance never relates a node to itself. Each hub is queued once and
+    /// charged for its edges, so the walk is linear in the hub edges it reads.
+    fn through_hubs(&self, at: usize, work: &mut FieldWork) -> Result<Vec<Node>, String> {
+        let mut found = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut pending: Vec<Node> = self.edges[at].backward.iter().map(|step| step.to)
+            .filter(|&n| n.0 >= self.original && seen.insert(n)).collect();
+        while let Some(hub) = pending.pop() {
+            let steps = &self.edges[hub.0].backward;
+            work.charge(steps.len().max(1), AFFINE_STAGE)?;
+            for step in steps {
+                if step.to.0 >= self.original {
+                    if seen.insert(step.to) {
+                        pending.push(step.to);
+                    }
+                } else if step.to.0 != at {
+                    found.push(step.to);
+                }
+            }
+        }
+        work.charge(found.len().saturating_mul(1 + found.len().max(1).ilog2() as usize), AFFINE_STAGE)?;
+        found.sort_unstable();
+        found.dedup();
+        Ok(found)
     }
 }
 

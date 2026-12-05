@@ -12,6 +12,9 @@ pub(super) struct Summary {
     pub signature: Signature,
     /// Definition widths of projected ports, including instantiated callee ports.
     pub widths: BTreeMap<Node, Width>,
+    /// Derived from the region without some oversized callee instances
+    /// (see `module::MAX_SUMMARY_NODES`), not from the full region.
+    pub reduced: bool,
 }
 
 /// Eliminate body-local transit nodes. Field witnesses and affine edges are kept as
@@ -38,11 +41,13 @@ pub(super) fn project(
             graph: out,
             signature: Signature::default(),
             widths: BTreeMap::new(),
+            reduced: false,
         });
     }
 
-    let mut connected = vec![Vec::new(); g.count];
-    let mut reverse = vec![Vec::new(); g.count];
+    // Solved subtypes may name closure hubs: they only relay (weak) reachability.
+    let mut connected = vec![Vec::new(); solved.nodes];
+    let mut reverse = vec![Vec::new(); solved.nodes];
     for (a, b) in solved
         .subtypes
         .iter()
@@ -153,7 +158,7 @@ pub(super) fn project(
     let widths = colors.into_iter().zip(port_widths)
         .filter_map(|(node, width)| Some((node, width?)))
         .collect();
-    Ok(Summary { graph, signature, widths })
+    Ok(Summary { graph, signature, widths, reduced: false })
 }
 
 fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Vec<bool> {
@@ -183,8 +188,8 @@ fn project_extensions(g: &Graph, solved: &Saturation<'_>, live: &[bool]) -> Vec<
         if extensions().next().is_none() {
             continue;
         }
-        let mut forward = vec![vec![]; g.count];
-        let mut reverse = vec![vec![]; g.count];
+        let mut forward = vec![vec![]; solved.nodes];
+        let mut reverse = vec![vec![]; solved.nodes];
         for (narrow, wide) in solved
             .subtypes
             .iter()
@@ -208,6 +213,11 @@ fn project_extensions(g: &Graph, solved: &Saturation<'_>, live: &[bool]) -> Vec<
     out
 }
 
+/// Walk steps one subtype projection may take. Each step emits at most one edge,
+/// so this also bounds the projected relations: eliminating a transit node with
+/// many ports on each side would otherwise materialize their full product.
+const PROJECTION_STEPS: usize = 16_000_000;
+
 /// Preserve directed transit, common subtypes for store/load interaction, and
 /// weak connectivity for shape inheritance, without keeping the original SSA graph.
 fn project_subtypes(
@@ -215,6 +225,16 @@ fn project_subtypes(
     ports: &[Option<Node>],
     out: &mut Graph,
     limit: usize,
+) -> Result<(), String> {
+    project_subtypes_within(g, ports, out, limit, PROJECTION_STEPS)
+}
+
+fn project_subtypes_within(
+    g: &Graph,
+    ports: &[Option<Node>],
+    out: &mut Graph,
+    limit: usize,
+    steps: usize,
 ) -> Result<(), String> {
     let mut forward = vec![Vec::new(); g.count];
     let mut weak = Disjoint::new(g.count);
@@ -236,16 +256,17 @@ fn project_subtypes(
         ports,
         seen: vec![usize::MAX; g.count],
         stack: Vec::new(),
+        remaining: steps,
     };
     let mut lower_bounds = BTreeSet::new();
     for (root, port) in ports.iter().copied().enumerate() {
         if let Some(port) = port {
-            walk.next_ports(root, |next| out.flow(port, next));
+            walk.next_ports(root, |next| out.flow(port, next))?;
         } else if !from_port[root] && forward[root].len() > 1 {
             let mut successors = BTreeSet::new();
             walk.next_ports(root, |next| {
                 successors.insert(next);
-            });
+            })?;
             if successors.len() > 1 && lower_bounds.insert(successors.clone()) {
                 let hub = fresh(out, limit)?;
                 for next in successors {
@@ -291,13 +312,16 @@ struct Walk<'a> {
     ports: &'a [Option<Node>],
     seen: Vec<usize>,
     stack: Vec<usize>,
+    remaining: usize,
 }
 
 impl Walk<'_> {
-    fn next_ports(&mut self, root: usize, mut visit: impl FnMut(Node)) {
+    fn next_ports(&mut self, root: usize, mut visit: impl FnMut(Node)) -> Result<(), String> {
         self.stack.extend(&self.graph[root]);
         self.seen[root] = root;
         while let Some(n) = self.stack.pop() {
+            self.remaining = self.remaining.checked_sub(1)
+                .ok_or("type summary projection exceeds analysis work budget")?;
             if std::mem::replace(&mut self.seen[n], root) != root {
                 if let Some(port) = self.ports[n] {
                     visit(port);
@@ -306,6 +330,7 @@ impl Walk<'_> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -514,6 +539,31 @@ mod tests {
             assert_eq!(types[loaded.0].tags.contains(&Tag::Signed), common_subtype);
             assert_eq!(types[stored.0].tags.contains(&Tag::Pointer), common_subtype);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn eliminating_a_transit_node_between_many_ports_is_metered() -> Result<(), String> {
+        // A_i <: v <: B_j keeping only the A and B ports: projecting `v` away needs
+        // an edge per pair, which the step budget bounds instead of materializing.
+        const SIDE: usize = 40;
+        let mut g = Graph::default();
+        let v = g.fresh();
+        let mut ports = vec![None; 1 + 2 * SIDE];
+        let mut out = Graph::default();
+        for i in 0..2 * SIDE {
+            let n = g.fresh();
+            if i < SIDE { g.flow(n, v) } else { g.flow(v, n) }
+            ports[n.0] = Some(out.fresh());
+        }
+        let product = SIDE * SIDE;
+        let mut full = Graph { count: out.count, ..Graph::default() };
+        project_subtypes_within(&g, &ports, &mut full, 1_000, 2 * product)?;
+        assert_eq!(full.subtypes.len(), product);
+        let error = project_subtypes_within(&g, &ports, &mut out, 1_000, product / 2)
+            .err().ok_or("the projection must exceed its budget")?;
+        assert!(error.contains("budget"), "{error}");
+        assert!(out.subtypes.len() <= product / 2);
         Ok(())
     }
 }

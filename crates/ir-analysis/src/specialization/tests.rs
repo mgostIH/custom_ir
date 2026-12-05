@@ -158,7 +158,7 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
 fn bounded_demands_cap_candidates_and_keys() -> Result<(), String> {
     let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
     for selector in 0..(2 * MAX_CANDIDATES) as u64 {
-        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1);
+        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1, 0);
     }
     assert_eq!(demand.counts.len(), MAX_CANDIDATES);
     assert_eq!(demand.keys().count(), MAX_KEYS);

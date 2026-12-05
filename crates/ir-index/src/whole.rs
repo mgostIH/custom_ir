@@ -4,7 +4,7 @@ mod record;
 #[cfg(test)]
 mod tests;
 
-use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization};
+use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization::{self, Key, MAX_HELD_NODES}};
 use crate::{CallEdge, FunctionSummary};
 use ir_analysis::Pc;
 use arch_common::Abi;
@@ -23,6 +23,82 @@ const MAX_REGION_ITEMS: usize = 200_000;
 mod memory;
 pub use cache::{CacheLimits, CacheProfile};
 pub use memory::HighWater;
+
+/// Resident guarded variants. A variant is released once every caller the planner
+/// expects to select it has been analyzed: those that requested its key, and
+/// direct callers whose call sites the planner never scanned. It also goes with its
+/// generic scheme. A caller can still select a released variant's key when its
+/// analysis finds a constant the planner's register analysis did not, or when its
+/// own variant transforms a forwarded key (forwarding assumes the key unchanged);
+/// such a site uses the generic scheme. When one function's new variants overflow
+/// [`MAX_HELD_NODES`], the least recently used variants are evicted first; their
+/// later call sites use the generic scheme.
+#[derive(Default)]
+struct VariantCache {
+    held: usize,
+    peak: usize,
+    tick: u64,
+    order: BTreeSet<(u64, Address, Key)>,
+    /// Recency stamp, nodes, and selecting callers not yet analyzed.
+    resident: BTreeMap<(Address, Key), (u64, usize, usize)>,
+    evicted: usize,
+    released: usize,
+}
+
+impl VariantCache {
+    fn install(&mut self, callee: Address, key: Key, nodes: usize, requesters: usize) {
+        self.tick += 1;
+        self.order.insert((self.tick, callee, key));
+        self.resident.insert((callee, key), (self.tick, nodes, requesters));
+        self.held += nodes;
+    }
+
+    fn touch(&mut self, callee: Address, key: Key) {
+        if let Some(entry) = self.resident.get_mut(&(callee, key)) {
+            self.order.remove(&(entry.0, callee, key));
+            self.tick += 1;
+            entry.0 = self.tick;
+            self.order.insert((self.tick, callee, key));
+        }
+    }
+
+    fn forget(&mut self, callee: Address, key: Key) -> bool {
+        let Some((tick, nodes, _)) = self.resident.remove(&(callee, key)) else { return false };
+        self.order.remove(&(tick, callee, key));
+        self.held -= nodes;
+        true
+    }
+
+    fn drop_variant(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>], callee: Address, key: Key) {
+        if self.forget(callee, key)
+            && let Some(scheme) = schemes.iter_mut().find_map(|map| map.get_mut(&callee))
+        {
+            scheme.evict(key);
+        }
+    }
+
+    /// Evict least recently used variants until the resident total fits.
+    fn fit(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>]) {
+        while self.held > MAX_HELD_NODES && let Some(&(_, callee, key)) = self.order.first() {
+            self.drop_variant(schemes, callee, key);
+            self.evicted += 1;
+        }
+        self.peak = self.peak.max(self.held);
+    }
+
+    /// A selecting caller was analyzed; release variants no other caller can select.
+    fn finished(&mut self, schemes: &mut [&mut BTreeMap<Address, Scheme>], requests: &[(Address, Key)]) {
+        for &(callee, key) in requests {
+            if let Some(entry) = self.resident.get_mut(&(callee, key)) {
+                entry.2 -= 1;
+                if entry.2 == 0 {
+                    self.drop_variant(schemes, callee, key);
+                    self.released += 1;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default, Serialize)]
 pub struct RunProfile {
@@ -44,6 +120,17 @@ pub struct RunProfile {
     /// Region nodes presented to guarded solves, including failed solves.
     pub specialization_solver_nodes: usize,
     pub specialization_peak_held_nodes: usize,
+    /// Variants dropped least recently used first to stay within the resident bound.
+    pub specialization_evicted: usize,
+    /// Variants dropped because every caller that requested them was analyzed.
+    pub specialization_released: usize,
+    /// Functions whose exported type summary exceeded the summary node limit and
+    /// was re-derived without oversized callee summaries, or withheld.
+    pub reduced_summaries: usize,
+    pub withheld_summaries: usize,
+    /// Functions typed without some callee summaries after their region exceeded
+    /// a budget (or the node budget) with all of them.
+    pub partial_regions: usize,
     /// Guarded-solve portion of `kernel_solve_us`.
     pub specialization_kernel_us: u64,
     /// Body analyses for exact planning, including uncached catalog fallbacks.
@@ -654,6 +741,7 @@ fn build_cached(
             item.times.abstract_analysis += elapsed;
             planning.scan(lanes, elapsed);
         });
+    let unplanned: Vec<bool> = hints.iter().map(|hints| !hints.planned()).collect();
     drop(hints);
     let mut shared = Times {
         aggregation: start.elapsed().saturating_sub(plan_reads + (planning.exact - exact_before)),
@@ -669,7 +757,28 @@ fn build_cached(
     };
     let mut schemes = BTreeMap::<Address, Scheme>::new();
     let mut specialization = specialization::Counts::default();
-    let mut held_guarded_nodes = 0;
+    let mut variants = VariantCache::default();
+    // Requests by callers that will be analyzed: only they can finish one. A caller
+    // the planner did not scan may select any key of a callee it calls directly.
+    let mut unscanned_callers = vec![Vec::new(); addresses.len()];
+    for (i, callees) in edges.iter().enumerate() {
+        if unplanned[i] {
+            for &j in callees.iter().filter(|&&j| component[j] != component[i]) {
+                unscanned_callers[j].push(i);
+            }
+        }
+    }
+    let mut requests = vec![Vec::new(); addresses.len()];
+    let mut requesters = BTreeMap::<(Address, Key), usize>::new();
+    for (j, demand) in demands.iter().enumerate() {
+        for key in demand.keys() {
+            let selecting: BTreeSet<_> = demand.requesters(key).chain(unscanned_callers[j].iter().copied()).collect();
+            for i in selecting.into_iter().filter(|&i| catalog[i].wire.failure.is_none()) {
+                requests[i].push((addresses[j], key));
+                *requesters.entry((addresses[j], key)).or_default() += 1;
+            }
+        }
+    }
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     for item in catalog.iter().filter(|item| item.wire.failure.is_some()) {
@@ -698,6 +807,9 @@ fn build_cached(
                     imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times,
                     frame_contract, guard: None, counts: &mut specialization, preserved: Some(&preserved),
                 });
+            for (callee, key) in specialization.uses.drain(..) {
+                variants.touch(callee, key);
+            }
             peaks.sample("type_region",Some(addresses[members[0]]),members.len());
             let mut analysis=analysis?;
             profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
@@ -771,18 +883,25 @@ fn build_cached(
             records?;
             let frames = std::mem::take(&mut analysis.frames);
             drop(analysis);
-            // Prospective variants share the same resident budget as the
-            // variants already attached to imported generic schemes.
+            // New variants count against the same resident bound as those already
+            // attached to retained schemes; the least recently used make room.
             let empty_sources = Provenance::new();
             for &i in &members {
                 let addr = addresses[i];
                 if let Some(export) = exports.get_mut(&addr) {
                     let preserved = |callee: Address, reg: RegId| imports.get(&callee).is_some_and(|e| e.preserves(reg));
-                    specialization::build(specialization::Build {
+                    let installed = specialization::build(specialization::Build {
                         addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
                         context: guarded, frame: &frames[&addr], private_stack_values,
                         demand: &demands[i], imports: &schemes, preserved: Some(&preserved),
-                    }, export, &mut analysis_times, &mut specialization, &mut held_guarded_nodes);
+                    }, export, &mut analysis_times, &mut specialization);
+                    for (callee, key) in specialization.uses.drain(..) {
+                        variants.touch(callee, key);
+                    }
+                    for (key, nodes) in installed {
+                        variants.install(addr, key, nodes, requesters.get(&(addr, key)).copied().unwrap_or(0));
+                    }
+                    variants.fit(&mut [&mut schemes, &mut exports]);
                 }
             }
             Ok(())
@@ -818,11 +937,32 @@ fn build_cached(
             item.times.abstract_analysis += times.abstract_analysis;
             item.times.retypd += times.retypd;
         }
+        if result.is_ok() {
+            for (list, count, note) in [
+                (&analysis_times.reduced_summaries, &mut profile.reduced_summaries,
+                    "type summary reduced: callers get it without its oversized callee summaries"),
+                (&analysis_times.withheld_summaries, &mut profile.withheld_summaries,
+                    "type summary withheld: callers analyze calls to it without its type constraints"),
+                (&analysis_times.partial_regions, &mut profile.partial_regions,
+                    "types analyzed without oversized callee summaries: the full region exceeded a budget"),
+            ] {
+                for addr in list.iter().collect::<BTreeSet<_>>() {
+                    *count += 1;
+                    catalog[indices[addr]].wire.diagnostics.push(note.into());
+                }
+            }
+        }
         match result {
             Ok(()) => schemes.append(&mut exports),
             Err(error) => {
                 (specialization.used, specialization.fallback, _) = selection_counts;
                 specialization.witnesses.truncate(selection_counts.2);
+                specialization.uses.clear();
+                for (&addr, scheme) in &exports {
+                    for key in scheme.variant_keys() {
+                        variants.forget(addr, key);
+                    }
+                }
                 for &i in &members {
                     let item = &mut catalog[i];
                     item.failed(format!("SCC analysis: {error}"));
@@ -832,6 +972,9 @@ fn build_cached(
                 }
             }
         }
+        for &i in &members {
+            variants.finished(&mut [&mut schemes], &requests[i]);
+        }
         for i in members {
             // Failed or oversized SCCs may leave artifacts that were never materialized.
             catalog[i].canonical = None;
@@ -840,7 +983,9 @@ fn build_cached(
                     needed[j] -= 1;
                     if needed[j] == 0 {
                         if let Some(scheme) = schemes.remove(&addresses[j]) {
-                            held_guarded_nodes -= scheme.held_nodes();
+                            for key in scheme.variant_keys() {
+                                variants.forget(addresses[j], key);
+                            }
                         }
                         imports.remove(&addresses[j]);
                     }
@@ -848,12 +993,14 @@ fn build_cached(
             }
         }
     }
-    debug_assert_eq!(held_guarded_nodes, 0);
+    debug_assert_eq!(variants.held, 0);
     profile.specialization_built = specialization.built;
     profile.specialization_used = specialization.used;
     profile.specialization_fallback = specialization.fallback;
     profile.specialization_solver_nodes = specialization.solver_nodes;
-    profile.specialization_peak_held_nodes = specialization.peak_held_nodes;
+    profile.specialization_peak_held_nodes = variants.peak;
+    profile.specialization_evicted = variants.evicted;
+    profile.specialization_released = variants.released;
     profile.specialization_kernel_us = us(specialization.kernel_solve);
     profile.specialization_witnesses = specialization.witnesses.into_iter().map(|w| SpecializationWitness {
         caller: w.caller.into(), callee: w.callee.into(), source: w.source.into(),

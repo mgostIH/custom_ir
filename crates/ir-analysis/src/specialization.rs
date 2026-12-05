@@ -11,11 +11,16 @@ use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, time::Duration};
 
-const MAX_KEYS: usize = 24;
+/// Admitted keys per callee. Switch-dispatched accessors take one constant
+/// selector per field, so this exceeds the number of fields such a table selects.
+const MAX_KEYS: usize = 96;
 const MAX_CANDIDATES: usize = 4 * MAX_KEYS;
 const MAX_BLOCKS: usize = 768;
 const MAX_OPS: usize = 12_000;
-pub const MAX_HELD_NODES: usize = 24_000;
+/// Resident guarded-variant nodes across all retained schemes. Variants of one
+/// function are built within this bound; the caller of [`build`] then evicts
+/// least recently used variants until the resident total fits it again.
+pub const MAX_HELD_NODES: usize = 128_000;
 const MAX_SOLVE_NODES: usize = 12_000;
 const MAX_WITNESSES: usize = 128;
 
@@ -57,6 +62,8 @@ pub struct Counts {
     pub peak_held_nodes: usize,
     pub kernel_solve: Duration,
     pub witnesses: Vec<Applied>,
+    /// Variants selected at call sites since the caller last drained this list.
+    pub uses: Vec<(Address, Key)>,
 }
 
 pub struct Applied {
@@ -173,6 +180,8 @@ pub struct Catalog {
     calls: Vec<Call>,
     seeds: Vec<(usize, Key)>,
     captured: bool,
+    /// See [`Catalog::planned`].
+    planned: bool,
 }
 
 impl Catalog {
@@ -251,16 +260,18 @@ impl Catalog {
             }
         }
         mark_possible_constants(f, abi, &mut out.calls);
+        out.planned = true;
         out
     }
 
+    /// Whether the register analysis ran: only then are the sites' keys known.
     fn scan<'a>(
         f: &Function,
         context: RegisterContext<'_, '_>,
         sites: impl Iterator<Item = (usize, &'a mut Call, Mask)>,
         seeds: &mut Vec<(usize, Key)>,
-    ) {
-        let Ok(ranges) = context.analyze(f, None, None) else { return; };
+    ) -> bool {
+        let Ok(ranges) = context.analyze(f, None, None) else { return false; };
         for (i, call, mask) in sites {
             for n in lanes(mask) {
                 if let Some(key) = Key::at(&ranges, call.block, context.abi.args[n]) {
@@ -269,12 +280,19 @@ impl Catalog {
                 }
             }
         }
+        true
     }
 
     pub fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &[Mask]) {
         let sites = self.calls.iter_mut().zip(masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
-        Self::scan(f, context, sites, &mut self.seeds);
+        self.planned = Self::scan(f, context, sites, &mut self.seeds);
     }
+
+    /// Every call site whose arguments could select a callee variant was scanned,
+    /// and the keys found there are this caller's requests. False for bodies the
+    /// planner skips (size, verification) or could not read or analyze: those may
+    /// select any variant of a callee they call directly.
+    pub fn planned(&self) -> bool { self.planned }
 
     /// There is no body to borrow later when the canonical cache is disabled
     /// or rejects this artifact. Capture seeds while the verified body is live.
@@ -286,7 +304,7 @@ impl Catalog {
                 let mask = call.possible_constants;
                 (i, call, mask)
             });
-            Self::scan(f, context, sites, &mut self.seeds);
+            self.planned = Self::scan(f, context, sites, &mut self.seeds);
         }
         lanes
     }
@@ -306,6 +324,8 @@ impl Catalog {
 pub struct Demand {
     interested: Mask,
     counts: BTreeMap<Key, usize>,
+    /// Catalog indices of the callers whose sites or forwarded keys requested each key.
+    requesters: BTreeMap<Key, BTreeSet<usize>>,
 }
 
 impl Demand {
@@ -319,12 +339,21 @@ impl Demand {
         keys.into_iter().take(MAX_KEYS).map(|(_, key)| key)
     }
 
-    fn record(&mut self, abi: &Abi<'_>, key: Key, weight: usize) {
+    /// The callers that requested an admitted key: the planner's register analysis
+    /// found it at their call sites, or they forward one of their own keys (assumed
+    /// unchanged: forwarding is a may-depend relation, so a caller that transforms
+    /// its key may select a different one).
+    pub fn requesters(&self, key: Key) -> impl Iterator<Item = usize> + '_ {
+        self.requesters.get(&key).into_iter().flatten().copied()
+    }
+
+    fn record(&mut self, abi: &Abi<'_>, key: Key, weight: usize, requester: usize) {
         if self.interested & lane(abi, key.0) != 0
             && (self.counts.len() < MAX_CANDIDATES || self.counts.contains_key(&key))
         {
             let count = self.counts.entry(key).or_default();
             *count = count.saturating_add(weight);
+            self.requesters.entry(key).or_default().insert(requester);
         }
     }
 }
@@ -360,6 +389,8 @@ pub fn plan(
             for n in lanes(requested & !exact) { interested |= call.forwarded[n]; }
         }
         if count != 0 {
+            // Unplanned until `resolve` scans the body (it may be unreadable).
+            item.planned = false;
             resolve(i, item, &masks, count);
             // Exact constants don't forward entry arguments. Only the
             // remaining lanes contribute to this caller's refined interest.
@@ -375,7 +406,7 @@ pub fn plan(
         for (site, key) in std::mem::take(&mut item.seeds) {
             let Some(&j) = addresses.get(&item.calls[site].target) else { continue };
             if component[i] != component[j] {
-                demands[j].record(abi, key, 1);
+                demands[j].record(abi, key, 1, i);
             }
         }
     }
@@ -392,7 +423,7 @@ pub fn plan(
                 for n in lanes(demands[j].interested) {
                     let source = call.forwarded[n];
                     if source & lane(abi, reg) != 0 {
-                        demands[j].record(abi, Key(abi.args[n], width, bits), weight);
+                        demands[j].record(abi, Key(abi.args[n], width, bits), weight, i);
                     }
                 }
             }
@@ -481,16 +512,18 @@ pub struct Build<'a, 'image> {
 
 /// Build only against already retained child schemes. Variants are attached to
 /// their generic scheme so the regular cross-region use count releases both.
+/// Returns the installed keys and their node counts, at most
+/// [`MAX_HELD_NODES`] nodes in total; the caller accounts for them as resident.
 pub fn build(
     Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, preserved }: Build<'_, '_>,
     export: &mut Scheme,
     times: &mut AnalysisTimes,
     counts: &mut Counts,
-    held: &mut usize,
-) {
+) -> Vec<(Key, usize)> {
+    let mut installed = Vec::new();
     export.mark_candidate(demand.candidate());
     if !demand.requested() {
-        return;
+        return installed;
     }
     let stack = private_stack_values.then_some(frame);
     let wanted = BTreeSet::from([addr]);
@@ -498,9 +531,10 @@ pub fn build(
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         context.analyze(f, None, stack)
     };
-    let Ok(base) = base else { return };
+    let Ok(base) = base else { return installed };
+    let mut built = 0;
     for key in demand.keys() {
-        let limit = MAX_SOLVE_NODES.min(MAX_HELD_NODES - *held);
+        let limit = MAX_SOLVE_NODES.min(MAX_HELD_NODES - built);
         if limit == 0 { break; }
         let slice = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
@@ -530,7 +564,7 @@ pub fn build(
         let fs = BTreeMap::from([(addr, slice.function)]);
         let provenance = BTreeMap::from([(addr, slice.provenance)]);
         let mut variants = BTreeMap::new();
-        let (used, fallback) = (counts.used, counts.fallback);
+        let (used, fallback, uses) = (counts.used, counts.fallback, counts.uses.len());
         let kernel_before = times.kernel_solve;
         let result = module::analyze_region(&fs, context.abi, limit, &provenance, context.image,
             module::Region {
@@ -540,16 +574,19 @@ pub fn build(
             });
         counts.kernel_solve += times.kernel_solve - kernel_before;
         if result.is_ok() && let Some(scheme) = variants.remove(&addr) {
-            *held += export.install(key, scheme);
+            let nodes = export.install(key, scheme);
+            built += nodes;
+            installed.push((key, nodes));
             counts.built += 1;
-            counts.peak_held_nodes = counts.peak_held_nodes.max(*held);
         } else {
             // Failed variants didn't publish any call decisions. Actual solver
             // work, including failed attempts, stays in the timing/node totals.
             counts.used = used;
             counts.fallback = fallback;
+            counts.uses.truncate(uses);
         }
     }
+    installed
 }
 
 #[cfg(test)]

@@ -90,9 +90,14 @@ pub(super) fn record(
     // Subtyping inherits shape in both directions. Group exact observations only
     // within their solved weak component, then use them for absent labels. An own
     // field never receives another site's origins simply because their targets match.
-    let mut components = Disjoint::new(g.count);
+    let mut components = Disjoint::new(types.len());
     for &(a, b) in subtypes {
         components.join(a.0, b.0);
+    }
+    // Closure hubs relay connectivity but are not members: sizes count graph nodes.
+    let mut members = vec![0usize; types.len()];
+    for n in 0..g.count {
+        members[components.find(n)] += 1;
     }
     // Count distinct own labels first. Labels owned by the entire component
     // have no inherited storage, regardless of the number of source records.
@@ -101,7 +106,7 @@ pub(super) fn record(
         let own = &ty.own_fields().targets;
         if !own.is_empty() {
             let component = components.find(n);
-            if components.size[component] > 1 {
+            if members[component] > 1 {
                 for &field in own.keys() {
                     *own_labels.entry((component, field)).or_insert(0) += 1;
                 }
@@ -113,7 +118,7 @@ pub(super) fn record(
     let shape_only = projected.inherited.iter().chain(&projected.sketches);
     for (&(base, field, target), origins) in direct().chain(shape_only.map(|(o, w)| (o, Some(w)))) {
         let component = components.find(base.0);
-        let size = components.size[component];
+        let size = members[component];
         let shadowed = if size == 1 {
             types[base.0].own_fields().targets.contains_key(&field)
         } else {
