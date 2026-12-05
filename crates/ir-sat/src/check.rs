@@ -252,15 +252,15 @@ fn search(
     if uncapped == imprecise {
         return Ok(Verdict::Unknown(Unknown::Imprecise));
     }
-    // A model whose only unmodeled reads are tables over the byte budget: a larger budget
-    // may model them.
+    // When every remaining model leaves only tables over the byte budget unmodeled, a
+    // larger budget may decide the query; a model with another loss stays imprecise.
     if q.terms().bool_value(uncapped) == Some(false) {
         return Ok(Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
     }
-    goal.push(q.terms().not(uncapped));
+    goal.push(uncapped);
     Ok(match q.solve(&goal)? {
-        Answer::Sat(_) => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),
-        Answer::Unsat => Verdict::Unknown(Unknown::Imprecise),
+        Answer::Sat(_) => Verdict::Unknown(Unknown::Imprecise),
+        Answer::Unsat => Verdict::Unknown(Unknown::Budget(Budget::TableBytes)),
         Answer::Unknown(why) => Verdict::Unknown(why),
     })
 }

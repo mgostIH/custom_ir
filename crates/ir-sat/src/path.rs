@@ -783,10 +783,18 @@ impl Encoder<'_, '_> {
         let addr = self.operand(addr)?;
         let result = &inst.results[0];
         self.work.charge(usize::from(result.width.bits()))?;
-        let capped = self.memory.capped();
         let load = self.memory.load(&mut self.s, &state.memory, site, access, addr, addr_fact);
         self.check()?;
         let word = match load {
+            // Only the table byte budget keeps a read of mapped bytes unmodeled.
+            Some(load) if load.capped => {
+                let mapped = self.s.and2(*reach, load.covered);
+                self.lost = self.s.or2(self.lost, mapped);
+                let unmapped = self.s.not(load.covered);
+                let unmapped = self.s.and2(*reach, unmapped);
+                self.lose(unmapped);
+                self.fresh(result.width)?
+            }
             Some(load) if load.complete => {
                 *reach = self.s.and2(*reach, load.covered);
                 load.word
@@ -799,11 +807,6 @@ impl Encoder<'_, '_> {
                 self.lose(missing);
                 let unknown = self.fresh(result.width)?;
                 self.select(load.covered, load.word, unknown)?
-            }
-            // Only the table byte budget kept this read unmodeled.
-            None if self.memory.capped() > capped => {
-                self.lost = self.s.or2(self.lost, *reach);
-                self.fresh(result.width)?
             }
             None => {
                 self.lose(*reach);

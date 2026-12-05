@@ -423,6 +423,19 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
         let scope = Scope { function: &load, facts: &load_facts, readonly: &rom, frame: None, limits };
         assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(1))?, expected, "{cells} table bytes");
     }
+    // An unconstrained 64-bit address: the span of possible reads is the whole space.
+    let anywhere = parse("fn @anywhere(%addr: bv64) -> bv8 {
+      entry:
+        %b: bv8 = read_mem[bv8, le, align=1] %addr
+        ret %b
+    }")?;
+    let anywhere_facts = analyze(&anywhere)?;
+    let pair = [7u8, 7];
+    let pair_ranges = [(0x1000, pair.as_slice())];
+    let pair_rom = ReadOnlyImage::new(&pair_ranges)?;
+    let limits = Limits { max_table_cells: 1, ..Limits::default() };
+    let scope = Scope { function: &anywhere, facts: &anywhere_facts, readonly: &pair_rom, frame: None, limits };
+    assert_eq!(assert(&scope, BlockId(0), &value(1), Cmp::Eq, Rhs::constant(7))?, Verdict::Unknown(Unknown::Imprecise));
     // Only the device arm can violate the assertion, whatever the table budget.
     let mixed = parse("fn @mixed(%pick: bv1) -> bv32 {
       entry:

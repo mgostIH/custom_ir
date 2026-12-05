@@ -48,6 +48,9 @@ pub(super) struct Load {
     /// For tables, every address in the supplied domain was covered. An
     /// incomplete load requires a guarded precision loss on the uncovered arm.
     pub complete: bool,
+    /// The table needed more immutable bytes than one load may expose: `word` is
+    /// meaningless, and `covered` is where only that budget leaves the read unmodeled.
+    pub capped: bool,
 }
 
 pub(super) struct Memory<'a, 'i> {
@@ -58,8 +61,6 @@ pub(super) struct Memory<'a, 'i> {
     table_bytes: usize,
     table_bytes_left: usize,
     exhausted: Option<Budget>,
-    /// ROM-table reads that needed more immutable bytes than a single load may expose.
-    capped: usize,
 }
 
 impl<'a, 'i> Memory<'a, 'i> {
@@ -77,7 +78,7 @@ impl<'a, 'i> Memory<'a, 'i> {
             Some(Err(IndexError::Invalid)) | None => (None, HashMap::new(), None),
         };
         let table_bytes = limits.max_table_cells;
-        Self { readonly, frame, sites, table_bytes, table_bytes_left: table_bytes, exhausted, capped: 0 }
+        Self { readonly, frame, sites, table_bytes, table_bytes_left: table_bytes, exhausted }
     }
 
     /// The budget a frame index or a ROM table ran out of, if any.
@@ -85,11 +86,6 @@ impl<'a, 'i> Memory<'a, 'i> {
         self.exhausted
     }
 
-    /// Loads that stayed unmodeled because their table needed more bytes than
-    /// `max_table_cells` (an imprecision a larger budget may remove).
-    pub(super) fn capped(&self) -> usize {
-        self.capped
-    }
 
     /// Entry-SP displacement for an instruction accessing a tracked private cell.
     pub(super) fn stack_offset(&self, site: (BlockId, usize)) -> Option<i64> {
@@ -138,7 +134,7 @@ impl<'a, 'i> Memory<'a, 'i> {
             }
             let word = byte_order(s, *state.0.get(&cell)?, access.endian);
             let covered = valid_ram_access(s, address, access)?;
-            return Some(Load { word, covered, complete: true });
+            return Some(Load { word, covered, complete: true, capped: false });
         }
         self.table_load(s, access, address, fact)
     }
@@ -214,10 +210,15 @@ impl<'a, 'i> Memory<'a, 'i> {
         // Image slices overlapping the domain's numeric span: (range base, bytes, from, len).
         let mut slices = Vec::new();
         let mut needed = 0usize;
+        // Accesses a whole range holds: (first, last) start address.
+        let mut readable = Vec::new();
         for &(base, bytes) in self.readonly.ranges() {
             let end = base + (bytes.len() as u64 - 1);
             if end < lo || base > last {
                 continue;
+            }
+            if let Some(final_start) = (end - base).checked_sub(count - 1).map(|span| base + span) {
+                readable.push((base, final_start));
             }
             let (from, to) = (base.max(lo), end.min(last));
             let len = usize::try_from(to - from + 1).ok()?;
@@ -227,12 +228,21 @@ impl<'a, 'i> Memory<'a, 'i> {
             }
         }
         if needed > self.table_bytes {
-            // Only the budget keeps a read of a fully mapped span unmodeled; addresses
-            // outside every (disjoint) range stay unknown whatever the budget.
-            if needed as u64 == last - lo + 1 {
-                self.capped += 1;
+            // Only the budget keeps a read of mapped bytes unmodeled; other addresses stay
+            // unknown whatever the budget.
+            let narrow = s.width(address);
+            let wide = if narrow < 64 { s.zext(address, 64 - narrow) } else { address };
+            let mut hits = Vec::with_capacity(readable.len());
+            for (first, final_start) in readable {
+                let (first, final_start) = (s.bv_u64(first, 64), s.bv_u64(final_start, 64));
+                let (above, below) = (s.bvule(first, wide), s.bvule(wide, final_start));
+                hits.push(s.and2(above, below));
             }
-            return None;
+            let aligned = s.aligned(address, align);
+            let any = s.or(&hits);
+            let covered = s.and2(aligned, any);
+            let word = s.bv_zero(u32::from(access.width.bits()));
+            return Some(Load { word, covered, complete: false, capped: true });
         }
         let Some(left) = self.table_bytes_left.checked_sub(needed) else {
             self.exhausted = Some(Budget::TableBytes);
@@ -251,7 +261,7 @@ impl<'a, 'i> Memory<'a, 'i> {
             }
         }
         if tables.is_empty() {
-            return Some(Load { word: s.bv_zero(u32::from(access.width.bits())), covered: s.ff(), complete: false });
+            return Some(Load { word: s.bv_zero(u32::from(access.width.bits())), covered: s.ff(), complete: false, capped: false });
         }
         let aligned = s.aligned(address, align);
         // The IR reads bytes `address + k` of the zero-extended address; ROM reads wrap
@@ -275,7 +285,7 @@ impl<'a, 'i> Memory<'a, 'i> {
         // aligned, or every member of a small domain is a readable access.
         let complete = covered_span != 0 && zeros & (align - 1) == align - 1
             || self.members_readable(fact, access);
-        Some(Load { word: word?, covered, complete })
+        Some(Load { word: word?, covered, complete, capped: false })
     }
 
     /// Whether every address of `fact` (at most `MEMBER_PROBES` of them) is readable.
@@ -503,9 +513,15 @@ mod tests {
         for (l, h) in [(1, 0), (0, 1), (1, 1)] {
             assert!(!load_value(&mut s, &load, &[(low, l), (high, h)]).0);
         }
-        // Four image bytes are reachable: a three-byte budget leaves the load unmodeled.
+        // Four image bytes are reachable: a three-byte budget leaves the load unmodeled,
+        // where it reads mapped bytes, for the budget.
         let mut narrow = Memory::new(&image, None, Limits { max_table_cells: 3, ..Limits::default() });
-        assert!(narrow.load(&mut s, &State::default(), READ, access, address, None).is_none());
+        let capped = narrow.load(&mut s, &State::default(), READ, access, address, None).ok_or("capped read")?;
+        assert!(capped.capped && !capped.complete);
+        assert!(load_value(&mut s, &capped, &[(low, 0), (high, 0)]).0);
+        for (l, h) in [(1, 0), (0, 1), (1, 1)] {
+            assert!(!load_value(&mut s, &capped, &[(low, l), (high, h)]).0);
+        }
         assert!(narrow.exhausted().is_none());
         // A budget used up by earlier loads cuts the projection off instead.
         let mut limited = Memory::new(&image, None, Limits { max_table_cells: 7, ..Limits::default() });
@@ -532,9 +548,9 @@ mod tests {
         assert!(covered);
         assert_eq!(low, u64::from_le_bytes([16, 17, 18, 19, 20, 21, 22, 23]));
         let mut small = Memory::new(&image, None, Limits { max_table_cells: 31, ..Limits::default() });
-        assert!(small.load(&mut s, &State::default(), READ, wide, addr, None).is_none());
+        let capped = small.load(&mut s, &State::default(), READ, wide, addr, None).ok_or("capped read")?;
         assert!(small.exhausted().is_none(), "too wide to be a table, not a budget cut");
-        assert_eq!((small.capped(), memory.capped()), (1, 0), "but unmodeled for the table byte budget");
+        assert!(capped.capped && !load.capped, "but unmodeled for the table byte budget");
         Ok(())
     }
 

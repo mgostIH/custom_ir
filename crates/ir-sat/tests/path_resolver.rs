@@ -208,5 +208,19 @@ fn tables_over_the_byte_budget_exhaust_it_instead_of_being_unsupported() -> Resu
         let resolver = PathSatResolver::new(Limits { max_table_cells: cells, ..Limits::default() });
         assert_eq!(resolver.resolve_with_status(request(&partly, 0, &table, 2)?)?, Resolution::Unsupported, "{cells} table bytes");
     }
+    // Both possible reads are mapped; only the unread gap between them is not.
+    let gapped = parse(
+        "fn @jump(%pick: bv1) -> () { entry:
+            %addr: bv32 = select %pick, 4104:bv32, 4096:bv32
+            %target: bv32 = read_mem[bv32, le, align=4] %addr
+            indirect_jump 0:bv32, %target
+        }",
+    )?;
+    let other = 0x5000u32.to_le_bytes();
+    let tables = [(4096, &word[..]), (4104, &other[..])];
+    for (cells, status) in [(7, Resolution::BudgetExhausted), (8, Resolution::Complete(vec![at(0, 0x3000), at(0, 0x5000)]))] {
+        let resolver = PathSatResolver::new(Limits { max_table_cells: cells, ..Limits::default() });
+        assert_eq!(resolver.resolve_with_status(request(&gapped, 0, &tables, 2)?)?, status, "{cells} table bytes");
+    }
     Ok(())
 }
