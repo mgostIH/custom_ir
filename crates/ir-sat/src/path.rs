@@ -299,6 +299,20 @@ fn dependencies(
             extend(&mut needed, Seed::BranchCondition(block_id))?;
         }
     }
+    // An FP operation may trap, which ends the path: its operands are needed even when
+    // no output reads its results.
+    for &block in &plan.order {
+        for inst in &f.blocks[block].insts {
+            if !matches!(inst.op, Op::Fp(_)) {
+                continue;
+            }
+            for arg in &inst.args {
+                if let Operand::Value(id) = arg && seen.insert(*id) {
+                    extend(&mut needed, Seed::Operand(arg))?;
+                }
+            }
+        }
+    }
     // A store to the private frame narrows the path by its address and replaces a
     // frame cell: its address is needed even when no output reads the stored value.
     if let Some((_, memory)) = frame {

@@ -571,3 +571,27 @@ fn floating_point_paths_are_exact() -> Result<(), String> {
     assert_ne!(values[0].low_u64(), 0);
     Ok(())
 }
+
+/// An FP operation traps even when its results are unused, so its operands are part
+/// of the projection: a branch it guards is decided exactly.
+#[test]
+fn unused_floating_point_results_still_trap() -> Result<(), String> {
+    let f = parse("fn @unused(%m: bv3, %x: bv32) -> bv32 {
+      entry:
+        %y: bv32 = add %x, 1:bv32
+        %v: bv32, %fl: bv5 = fadd[f32, ieee] %y, %y, %m
+        %big: bv1 = ult 3:bv3, %m
+        br_if %big, high, low
+      high:
+        ret 0:bv32
+      low:
+        ret 1:bv32
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let [high, low] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(1))?, reach(scope, BlockId(2))?]))?
+        .try_into().map_err(|_| "two verdicts")?;
+    assert_eq!(high, Verdict::Proved, "a rounding mode above 3 traps first");
+    let Verdict::Witnessed(Witness { params, .. }) = low else { return Err(format!("{low:?}")) };
+    assert!(params[0].low_u64() < 4, "{params:?}");
+    Ok(())
+}
