@@ -13,10 +13,15 @@ pub(super) struct Plan<'f> {
     pub order: Vec<usize>,
     pub included: Vec<bool>,
     pub incoming: Vec<Vec<Incoming<'f>>>,
+    /// No execution completes the site's block: it traps, or every walk to it passes a
+    /// trapping block. `order` is then empty.
+    pub vacuous: bool,
 }
 
 impl<'f> Plan<'f> {
-    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize) -> Result<Self, Stop> {
+    /// `traps[b]`: block `b` always traps before its terminator, so its edges are
+    /// never taken.
+    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize, traps: &[bool]) -> Result<Self, Stop> {
         let at = at.0 as usize;
         let count = f.blocks.len();
         if at >= count {
@@ -27,6 +32,9 @@ impl<'f> Plan<'f> {
         }
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         for (from, body) in f.blocks.iter().enumerate() {
+            if traps[from] {
+                continue;
+            }
             for (arm, edge) in body.term.edges().enumerate() {
                 incoming
                     .get_mut(edge.block.0 as usize)
@@ -34,18 +42,37 @@ impl<'f> Plan<'f> {
                     .push(Incoming { from, arm, edge });
             }
         }
+        // The verifier requires every block to be reachable from entry, but not
+        // without passing a trapping block.
+        let mut reachable = vec![false; count];
+        reachable[0] = true;
+        let mut walk = vec![0];
+        while let Some(block) = walk.pop() {
+            if traps[block] {
+                continue;
+            }
+            for edge in f.blocks[block].term.edges() {
+                let to = edge.block.0 as usize;
+                if !std::mem::replace(&mut reachable[to], true) {
+                    walk.push(to);
+                }
+            }
+        }
+        if traps[at] || !reachable[at] {
+            return Ok(Self { order: Vec::new(), included: vec![false; count], incoming, vacuous: true });
+        }
 
-        // The verifier requires every block to be reachable from entry. All ancestors
-        // of the site are therefore on an entry-to-site walk, including any backedges
-        // through the site itself. Never choose an arbitrary predecessor or ignore one
-        // on account of depth, even if the remaining path would still reach the site.
+        // All reachable ancestors of the site are therefore on an entry-to-site walk,
+        // including any backedges through the site itself. Never choose an arbitrary
+        // predecessor or ignore one on account of depth, even if the remaining path
+        // would still reach the site.
         let mut included = vec![false; count];
         included[at] = true;
         let mut ancestors = vec![at];
         let mut index = 0;
         while let Some(&block) = ancestors.get(index) {
             for pred in &incoming[block] {
-                if !std::mem::replace(&mut included[pred.from], true) {
+                if reachable[pred.from] && !std::mem::replace(&mut included[pred.from], true) {
                     if ancestors.len() == max_blocks {
                         return Err(Stop::Limit(Budget::Blocks));
                     }
@@ -60,7 +87,7 @@ impl<'f> Plan<'f> {
 
         let mut pending = vec![0; count];
         for &block in &ancestors {
-            pending[block] = incoming[block].len();
+            pending[block] = incoming[block].iter().filter(|pred| included[pred.from]).count();
         }
         let mut order = Vec::with_capacity(ancestors.len());
         order.push(0);
@@ -84,6 +111,7 @@ impl<'f> Plan<'f> {
             order,
             included,
             incoming,
+            vacuous: false,
         })
     }
 }

@@ -789,3 +789,38 @@ fn literal_trapping_rounding_modes_need_no_operands() -> Result<(), String> {
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
 }
+
+/// Nothing after a guaranteed trap completes: values defined there (or passed on from
+/// there) need none of the trapping block's operands, wherever they are observed.
+#[test]
+fn guaranteed_traps_cut_the_slice() -> Result<(), String> {
+    let f = parse(&format!("fn @f(%p: bv1) -> () {{
+      entry:
+        br_if %p, trap, other
+      trap:
+        %a: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+        %b: bv32 = read_mem[bv32, le, align=4] 0x1004:bv32
+        %c: bv1, %fl: bv5 = feq[f32, {TRAP_SUBNORMAL}] %a, %b, 4:bv3
+        br_if %c, after, join(%a)
+      other:
+        jump join(0:bv32)
+      after:
+        ret
+      join(%v: bv32):
+        ret
+    }}"))?;
+    let facts = analyze(&f)?;
+    let bytes = [7u8; 8];
+    let ranges = [(0x1000u64, &bytes[..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let limits = Limits { max_table_cells: 4, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let (fl, v) = (value(4), value(5));
+    let verdicts = [
+        assert(&scope, BlockId(1), &fl, Cmp::Slt, Rhs::constant(0))?,
+        reach(&scope, BlockId(3))?,
+        assert(&scope, BlockId(4), &v, Cmp::Eq, Rhs::constant(0))?,
+    ];
+    assert_eq!(verdicts, [Verdict::Proved, Verdict::Proved, Verdict::Proved]);
+    Ok(())
+}

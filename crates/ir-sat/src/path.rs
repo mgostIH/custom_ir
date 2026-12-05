@@ -210,12 +210,19 @@ fn build(
         // This cap is checked before allocating CFG and slice-graph storage.
         return Err(Stop::Limit(Budget::Ops));
     }
-    let plan = cfg::Plan::new(f, at, limits.max_blocks)?;
+    // A literal rounding mode above 3 traps before the block's terminator: such a
+    // block is never left, so nothing past it needs its operands.
+    let traps: Vec<bool> = f.blocks.iter().map(|body| body.insts.iter().any(traps_by_literal_mode)).collect();
+    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps)?;
     if !facts.reachable(at) || outputs.iter().any(|arg| facts.operand(at, arg).is_none()) {
         return Err(Stop::Unsupported);
     }
     let frame = frame.filter(|f| f.contract() == FrameContract::AbiPrivateLocals);
-    let needed = dependencies(f, at, outputs, &plan, frame.map(|frame| (frame, &memory)), graph_work)?;
+    let needed = if plan.vacuous {
+        Slice::default()
+    } else {
+        dependencies(f, at, outputs, &plan, frame.map(|frame| (frame, &memory)), graph_work)?
+    };
     let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
     let mut s = Solver::with_config(config);
     let lost = s.ff();
@@ -257,6 +264,10 @@ fn build(
                 enc.regs.insert(reg, (index, width));
             }
         }
+    }
+    if plan.vacuous {
+        let never = enc.s.ff();
+        return enc.finish(facts, at, outputs, never);
     }
     enc.lower(f, facts, at, outputs, &plan, &needed)
 }
@@ -308,9 +319,6 @@ fn dependencies(
     for &block in &plan.order {
         for inst in &f.blocks[block].insts {
             let Op::Fp(fp) = inst.op else { continue };
-            if traps_by_literal_mode(inst) {
-                continue;
-            }
             let first = if word::fp_data_traps(fp) { 0 } else { inst.args.len().saturating_sub(1) };
             let deciding = &inst.args[first..];
             for arg in deciding {
@@ -390,7 +398,7 @@ fn is_false(s: &Terms, t: Expr) -> bool {
 /// An FP instruction whose rounding-mode operand is a literal above 3: it traps
 /// (`TrapReason::FpRoundingMode`) before reading anything else.
 fn traps_by_literal_mode(inst: &Inst) -> bool {
-    matches!(inst.args.last(), Some(Operand::Imm(mode)) if mode.low_u64() >= 4)
+    matches!(inst.op, Op::Fp(_)) && matches!(inst.args.last(), Some(Operand::Imm(mode)) if mode.low_u64() >= 4)
 }
 
 struct Encoder<'a, 'i> {
@@ -800,12 +808,6 @@ impl Encoder<'_, '_> {
     fn fp(&mut self, inst: &Inst, fp: FpInst, selected: bool, reach: &mut Expr) -> ResultOf<()> {
         if !selected {
             self.remaining_ops.charge(1)?;
-        }
-        // A literal rounding mode above 3 traps before any operand is read; the block
-        // stops at the false guard, so nothing reads the results.
-        if traps_by_literal_mode(inst) {
-            *reach = self.s.ff();
-            return Ok(());
         }
         let completion_only = !selected && !word::fp_data_traps(fp);
         let first = if completion_only { inst.args.len().saturating_sub(1) } else { 0 };
