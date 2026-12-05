@@ -239,10 +239,10 @@ fn fail(case: &Case, input: &Input, oracle: &str, detail: &dyn std::fmt::Debug) 
     panic!("{oracle} disagrees with ir-eval: {detail:?}\ninput: {input:?}\n{}", case.describe())
 }
 
-/// The SAT oracle models neither floating point nor host input and trap events,
-/// and needs a returning run.
+/// The SAT oracle models neither host input nor trap events (floating point is lowered
+/// exactly, with its trap conditions), and needs a returning run.
 fn sat_eligible(case: &Case) -> bool {
-    case.returns_only() && !case.has_float() && !case.has_input() && !case.has_trap()
+    case.returns_only() && !case.has_input() && !case.has_trap()
 }
 
 /// `f(x) == y` by exact bit-blasting: the binary runs on fixed inputs, registers
@@ -403,6 +403,8 @@ struct Tally {
     native: Count,
     native_fast: Count,
     sat: Count,
+    /// SAT-oracle runs of functions with floating-point operations.
+    sat_float: usize,
     sat_smt_concrete: Count,
     sat_smt_tv: Count,
     z3_concrete: Count,
@@ -463,7 +465,7 @@ impl Tally {
             row("ir-eval", all, "runs (reference)"),
             row("cranelift", self.native, "runs"),
             row("cranelift-fast", self.native_fast, "runs"),
-            row("sat-exact", self.sat, "runs (returning; no float, input or trap)"),
+            row("sat-exact", self.sat, &format!("runs (returning, {} with float; no input or trap)", self.sat_float)),
             row("sat-smt-concrete", self.sat_smt_concrete, "queries, one per event-free acyclic run (offline)"),
             row("sat-smt-tv", self.sat_smt_tv, "queries, one per acyclic function (offline)"),
             row("z3-concrete", self.z3_concrete, "queries, one per event-free acyclic run"),
@@ -515,7 +517,10 @@ fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, 
             }
             tally.fast_callbacks += actual.fast_callbacks;
         });
-        if sat_eligible(case) && j < sat_inputs {
+        // A floating-point operation may trap on this input instead.
+        let returned = matches!(expected.trace[0].exit, Ok(Exit::Return(_)));
+        if sat_eligible(case) && returned && j < sat_inputs {
+            tally.sat_float += usize::from(case.has_float());
             tally.sat.check(|| {
                 sat_check(case, input, &expected.trace[0]).unwrap_or_else(|e| fail(case, input, "ir-sat", &e));
             });
@@ -986,7 +991,7 @@ fn sat_kills(case: &Case, mutant: Function) -> bool {
 
 type Row = (&'static str, &'static str, fn(&Case) -> Option<bool>);
 
-const MUTANTS: [Row; 11] = [
+const MUTANTS: [Row; 12] = [
     ("wide value, middle limb (bit 64)", "cranelift", |case| {
         let mutant = perturb(&case.function, |inst| (inst.results[0].width.bits() > 128).then(|| bit(inst.results[0].width, 64)).flatten())?;
         Some(native_kills(case, Some(mutant), Window::Callbacks))
@@ -1039,6 +1044,17 @@ const MUTANTS: [Row; 11] = [
             Some(Inst { args, ..inst.clone() })
         })?;
         Some(native_kills(case, Some(mutant), Window::Callbacks))
+    }),
+    ("fp rounding mode", "ir-sat", |case| {
+        if !sat_eligible(case) { return None; }
+        let mutant = rewrite(&case.function, |inst| {
+            let Op::Fp(_) = inst.op else { return None };
+            let Some(Operand::Imm(mode)) = inst.args.last() else { return None };
+            let mut args = inst.args.clone();
+            *args.last_mut()? = Operand::Imm(Bits::from_u64(Width::B3, mode.low_u64() ^ 1));
+            Some(Inst { args, ..inst.clone() })
+        })?;
+        Some(sat_kills(case, mutant))
     }),
     ("wrong concrete return constant", "sat-smt", |case| {
         if smt_kind(case) != Some(Kind::Concrete) { return None; }

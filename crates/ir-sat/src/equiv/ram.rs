@@ -813,9 +813,23 @@ impl Engine {
                         self.unreachable_or(state.path, "RAM equivalence does not model trap events")?;
                         continue 'path;
                     }
-                    Op::Fp(_) => {
-                        self.unreachable_or(state.path, "RAM equivalence does not support floating point")?;
-                        continue 'path;
+                    Op::Fp(fp) => {
+                        let args: Vec<Term> = inst.args.iter().map(|a| state.operand(s, a)).collect();
+                        match word::lower_fp(s, *fp, &args) {
+                            Ok(lowered) => {
+                                let trap = s.or2(lowered.rounding_trap, lowered.subnormal_trap);
+                                let trapping = s.and2(state.path, trap);
+                                self.unreachable_or(trapping, "RAM equivalence does not model floating-point traps")?;
+                                let s = &mut self.s;
+                                let completes = s.not(trap);
+                                state.path = s.and2(state.path, completes);
+                                state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
+                            }
+                            Err(what) => {
+                                self.unreachable_or(state.path, &format!("RAM equivalence: {what}"))?;
+                                continue 'path;
+                            }
+                        }
                     }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)

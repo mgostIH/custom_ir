@@ -9,7 +9,7 @@ use ir_analysis::{
     value::{AbsVal, ValueAnalysis},
 };
 use ir_core::{
-    ast::{Access, Binary, BlockId, Edge, Function, Inst, Op, Operand, RegId, Term, ValueId, Width},
+    ast::{Access, Binary, BlockId, Edge, FpInst, Function, Inst, Op, Operand, RegId, Term, ValueId, Width},
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
@@ -728,11 +728,8 @@ impl Encoder<'_, '_> {
                 self.clobber_regs(state, false)?;
                 if selected { self.opaque_results(inst)?; }
             }
-            // FP results have no lowering; even an unused FP op may trap.
-            Op::Fp(_) => {
-                self.lose(*reach);
-                if selected { self.opaque_results(inst)?; }
-            }
+            // Even an unused FP op may trap: the path goes on only where it does not.
+            Op::Fp(fp) => self.fp(inst, *fp, selected, reach)?,
         }
         self.check()
     }
@@ -756,6 +753,36 @@ impl Encoder<'_, '_> {
         let words = word::lower(&mut self.s, &inst.op, &args).map_err(|_| Stop::Unsupported)?;
         for (binding, word) in inst.results.iter().zip(words) {
             self.values.insert(binding.id, word);
+        }
+        Ok(())
+    }
+
+    fn fp(&mut self, inst: &Inst, fp: FpInst, selected: bool, reach: &mut Expr) -> ResultOf<()> {
+        let mut args = Vec::with_capacity(inst.args.len());
+        for arg in &inst.args {
+            match self.operand(arg) {
+                Ok(word) => args.push(word),
+                Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
+                Err(Stop::Unsupported) => {
+                    self.lose(*reach);
+                    return if selected { self.opaque_results(inst) } else { Ok(()) };
+                }
+            }
+        }
+        // Circuits grow with the square of the format (multiplier, divider, square root).
+        let width = usize::from(fp.format.width().bits());
+        self.work.charge(width.saturating_mul(width).saturating_mul(8))?;
+        let Ok(lowered) = word::lower_fp(&mut self.s, fp, &args) else {
+            self.lose(*reach);
+            return if selected { self.opaque_results(inst) } else { Ok(()) };
+        };
+        let trap = self.s.or2(lowered.rounding_trap, lowered.subnormal_trap);
+        let completes = self.s.not(trap);
+        *reach = self.s.and2(*reach, completes);
+        if selected {
+            for (binding, word) in inst.results.iter().zip(lowered.results) {
+                self.values.insert(binding.id, word);
+            }
         }
         Ok(())
     }

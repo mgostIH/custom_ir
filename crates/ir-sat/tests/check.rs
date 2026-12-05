@@ -527,3 +527,47 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     assert_eq!(Unknown::Budget(Budget::Ticks).to_string(), "tick limit");
     Ok(())
 }
+
+/// Floating-point comparisons, arithmetic, flags and trap conditions are exact.
+#[test]
+fn floating_point_paths_are_exact() -> Result<(), String> {
+    let f = parse("fn @fp(%x: bv32, %y: bv32, %rm: bv3) -> bv32 {
+      entry:
+        %lt: bv1, %ltf: bv5 = flt[f32, ieee] %x, %y, 0:bv3
+        br_if %lt, less, other
+      less:
+        %d: bv32, %df: bv5 = fsub[f32, ieee] %y, %x, 0:bv3
+        ret %d
+      other:
+        %s: bv32, %sf: bv5 = fadd[f32, ieee] %x, %y, %rm
+        ret %s
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let (less, other) = (BlockId(1), BlockId(2));
+    let results = verdicts(&f, &image, |scope| Ok(vec![
+        reach(scope, less)?,
+        // y - x with x < y (neither NaN): positive, without invalid.
+        assert(scope, less, &value(5), Cmp::Ult, Rhs::constant(0x8000_0000u32))?,
+        assert(scope, less, &value(6), Cmp::Ult, Rhs::constant(16))?,
+        // A rounding mode above 3 traps before the return.
+        assert(scope, other, &value(2), Cmp::Ult, Rhs::constant(4))?,
+        assert(scope, other, &value(8), Cmp::Eq, Rhs::constant(0))?,
+    ]))?;
+    let Verdict::Witnessed(Witness { params, .. }) = &results[0] else { return Err(format!("{:?}", results[0])) };
+    let lt = |a: &Bits, b: &Bits| {
+        let op = ir_core::ast::Op::Fp(ir_core::ast::FpInst {
+            kind: ir_core::ast::FpKind::Lt,
+            format: ir_core::ast::FpFormat::F32,
+            policy: ir_core::ast::FpPolicy::default(),
+        });
+        let mut out = Vec::new();
+        let rm = Bits::from_u64(Width::B3, 0);
+        ir_eval::pure::eval_pure(&op, &[a, b, &rm], &mut out).map(|()| out[0].low_u64() == 1)
+    };
+    assert_eq!(lt(&params[0], &params[1]), Ok(true), "{params:?}");
+    assert_eq!(results[1..4], [Verdict::Proved, Verdict::Proved, Verdict::Proved], "{results:?}");
+    // An inexact sum raises inexact.
+    let Verdict::Witnessed(Witness { values, .. }) = &results[4] else { return Err(format!("{:?}", results[4])) };
+    assert_ne!(values[0].low_u64(), 0);
+    Ok(())
+}

@@ -862,3 +862,24 @@ fn opaque_call_arguments_are_compared_word_by_word() -> Result<(), String> {
     }")?;
     equivalent(&wide, &wide, &opaque_calls(None))
 }
+
+/// Floating point is lowered exactly; a reachable trap (a rounding mode above 3) is not
+/// modeled and ends the check instead of proving it.
+#[test]
+fn floating_point_is_compared_and_traps_are_refused() -> Result<(), String> {
+    let program = |op: &str, rm: &str| {
+        parse(&format!("fn @f(%x: bv64, %rm: bv3) -> (bv64, bv5) {{
+            entry:
+                %r: bv64, %fl: bv5 = {op} %rm
+                ret %r, %fl
+        }}").replace("%rm\n", &format!("{rm}\n")))
+    };
+    let (added, doubled) = (program("fadd[f64, ieee] %x, %x,", "0:bv3")?, program(&format!("fmul[f64, ieee] %x, {:#x}:bv64,", 2.0f64.to_bits()), "0:bv3")?);
+    equivalent(&added, &doubled, &FLAT)?;
+    let tripled = program(&format!("fmul[f64, ieee] %x, {:#x}:bv64,", 3.0f64.to_bits()), "0:bv3")?;
+    mismatch(&added, &tripled, &FLAT)?;
+    let symbolic = program("fadd[f64, ieee] %x, %x,", "%rm")?;
+    let error = verify_ram_equivalence(&symbolic, &symbolic, &FLAT, RamLimits::default());
+    assert!(error.as_ref().is_err_and(|e| e.contains("floating-point traps")), "{error:?}");
+    Ok(())
+}

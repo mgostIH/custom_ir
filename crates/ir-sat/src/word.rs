@@ -7,6 +7,10 @@
 use ir_core::ast::{Binary, Bits, Op, Unary, Width};
 use sat_smt::{BvVal, MAX_WIDTH, Term, Terms};
 
+mod fp;
+
+pub(crate) use fp::lower as lower_fp;
+
 pub(crate) fn bv_of(bits: &Bits) -> BvVal {
     BvVal::from_le_bytes(&bits.to_le_bytes(), u32::from(bits.width().bits()))
 }
@@ -174,9 +178,9 @@ fn carry(t: &mut Terms, a: Term, b: Term, input: Term, subtract: bool) -> Result
     Ok(vec![result, out, overflow])
 }
 
-/// The results of a total pure operation, in binding order. Floating point and
-/// architectural operations have no lowering, nor do carry chains as wide as the
-/// solver's widest bitvector.
+/// The results of a total pure operation, in binding order. Floating point lowers with
+/// its trap conditions ([`lower_fp`]); architectural operations have no lowering, nor
+/// do carry chains as wide as the solver's widest bitvector.
 pub(crate) fn lower(t: &mut Terms, op: &Op, args: &[Term]) -> Result<Vec<Term>, String> {
     let arg = |i: usize| args.get(i).copied().ok_or_else(|| format!("missing operand {i}"));
     Ok(vec![match op {
@@ -209,7 +213,7 @@ pub(crate) fn lower(t: &mut Terms, op: &Op, args: &[Term]) -> Result<Vec<Term>, 
             concat_high_first(t, lanes.into_iter())
         }
         Op::ByteSelect => byte_select(t, arg(0)?, arg(1)?),
-        Op::Fp(_) => return Err("floating point has no word-level lowering".into()),
+        Op::Fp(_) => return Err("floating point lowers with its trap conditions (`lower_fp`)".into()),
         Op::ReadReg(..)
         | Op::WriteReg(..)
         | Op::ReadMem(_)

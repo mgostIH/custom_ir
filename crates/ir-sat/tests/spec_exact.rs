@@ -617,3 +617,34 @@ fn merged_arms_only_a_solver_rules_out_still_verify() -> Result<(), String> {
     contract.regions = vec![Region { base: u64::MAX, bytes: vec![Byte { value: 1, free: 0 }], kind: RegionKind::ReadOnly }];
     prove(&rom, &spec(1)?, &contract, ExactLimits::default())
 }
+
+/// Floating-point values, flags and traps: `x + x` equals `x * 2` for every encoding
+/// and supported rounding mode (NaN payloads and flags included), but not `x * 3`; a
+/// rounding mode above 3 traps on both sides, which is no successful return.
+#[test]
+fn floating_point_results_and_flags_are_compared_exactly() -> Result<(), String> {
+    let doubled = parse("fn @doubled(%x: bv32, %rm: bv3) -> (bv32, bv5) {
+        entry:
+            %r: bv32, %f: bv5 = fadd[f32, ieee] %x, %x, %rm
+            ret %r, %f
+    }")?;
+    let scaled = |factor: u32| {
+        parse(&format!("fn @scaled(%x: bv32, %rm: bv3) -> (bv32, bv5) {{
+            entry:
+                %r: bv32, %f: bv5 = fmul[f32, ieee] %x, {factor:#x}:bv32, %rm
+                ret %r, %f
+        }}"))
+    };
+    let args = vec![Source::Register(RegId(0)), Source::Register(RegId(1))];
+    let contract = Contract {
+        registers: [(RegId(0), range(Width::B32, 0, u64::from(u32::MAX))), (RegId(1), range(Width::B3, 0, 3))].into(),
+        binary_args: args.clone(),
+        spec_args: args,
+        outputs: vec![(Output::Return(0), Output::Return(0)), (Output::Return(1), Output::Return(1))],
+        ..Contract::default()
+    };
+    prove(&doubled, &scaled(2.0f32.to_bits())?, &contract, ExactLimits::default())?;
+    let witness = mismatch(&doubled, &scaled(3.0f32.to_bits())?, &contract)?;
+    assert_ne!(witness.binary_outputs, witness.spec_outputs);
+    Ok(())
+}

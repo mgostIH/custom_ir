@@ -492,8 +492,20 @@ impl Engine<'_> {
                             state.stores.push(Event { access: *access, address, value });
                         }
                     }
-                    Op::Fp(_) | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_)
-                    | Op::DeviceRead(..) | Op::DeviceWrite(..) => continue 'path,
+                    Op::Fp(fp) => {
+                        let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
+                        let width = usize::from(fp.format.width().bits());
+                        self.spend(width.saturating_mul(width).saturating_mul(8))?;
+                        let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else { continue 'path };
+                        // A trap is an unsuccessful exit, as `TrapExit` is.
+                        let trap = self.s.or2(lowered.rounding_trap, lowered.subnormal_trap);
+                        let completes = self.s.not(trap);
+                        state.path = self.s.and2(state.path, completes);
+                        state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
+                    }
+                    Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
+                        continue 'path;
+                    }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect) => {

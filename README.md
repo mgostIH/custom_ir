@@ -154,20 +154,22 @@ cargo test --locked -p arch-mips --test control -- --ignored         # Z3 delay-
 uv run tools/verify_rules.py                         # Z3 over all rewrite rules + pack registry check
 uv run tools/verify_equiv.py                         # Z3 translation-validation cases (offline: ir-sat --test equiv_suite)
 IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture
-# in ../sat_solver: sat-smt against Z3 on random QF_AUFBV scripts
+# in ../sat_solver: sat-smt against Z3 on random QF_AUFBV and QF_FP scripts
 SAT_SMT_Z3=$(command -v z3) SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored
+SAT_SMT_Z3=$(command -v z3) SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test fp_z3 -- --ignored
 ```
 
 The differential fuzzer drives `ir-eval`, the Cranelift JIT (callback and fast
 memory-window paths), the SAT bit-blaster, the SMT-LIB2 exporter (solved by
 `sat-smt` offline, and also by Z3 in the deep test, which must agree), and the
 Lean semantics on the same generated functions, including traps, the host input
-stream and floating point (which SAT, SMT and Lean do not model; the report
-counts eligible and agreeing runs per oracle). Z3 runs as one `z3 -in` process
-(`IR_FUZZ_Z3` overrides the executable). A failure prints the seed, case and IR,
-plus the input of a concrete run and, for SMT, the query kind (a
-translation-validation query covers every input); reproduce it with
-`IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
+stream and floating point (which the exact `sat-smt` check lowers bit for bit,
+flags and traps included, while the AIG bit-blaster, the SMT-LIB2 exporter and
+Lean do not model it; the report counts eligible and agreeing runs per oracle).
+Z3 runs as one `z3 -in` process (`IR_FUZZ_Z3` overrides the executable). A
+failure prints the seed, case and IR, plus the input of a concrete run and, for
+SMT, the query kind (a translation-validation query covers every input);
+reproduce it with `IR_FUZZ_SEED=… IR_FUZZ_CASES=…`.
 
 ### Manual / local sweeps
 
