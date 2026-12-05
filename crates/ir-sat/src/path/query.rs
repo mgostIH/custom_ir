@@ -67,6 +67,7 @@ impl Queries {
             SolveResult::Unknown(Reason::TickLimit) => Answer::Unknown(Unknown::Budget(Budget::Ticks)),
             SolveResult::Unknown(Reason::RefinementLimit) => Answer::Unknown(Unknown::Budget(Budget::Refinements)),
             SolveResult::Unknown(Reason::GateLimit) => Answer::Unknown(Unknown::Budget(Budget::Gates)),
+            SolveResult::Unknown(Reason::TermLimit) => Answer::Unknown(Unknown::Budget(Budget::Terms)),
             SolveResult::Unknown(Reason::Incomplete(why)) => Answer::Unknown(Unknown::Incomplete(why)),
         })
     }
@@ -111,26 +112,30 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_search_interrupted_by_its_budget_is_not_an_unsat_proof() -> Result<(), String> {
-        // Five pigeons, four holes: no preprocessing pass decides it outright.
-        for budget in [200, 100_000_000] {
-            let mut solver = Solver::with_config(sat_smt::Config { exhaustive_limit: 0, ..Default::default() });
-            let p: Vec<Vec<Term>> = (0..5).map(|i| (0..4).map(|h| solver.declare_bool(&format!("p{i}_{h}"))).collect()).collect();
-            for pigeon in &p {
-                let some = solver.or(pigeon);
-                solver.assert(some);
-            }
-            for hole in 0..4 {
-                for i in 0..5 {
-                    for j in i + 1..5 {
-                        let both = solver.and2(p[i][hole], p[j][hole]);
-                        let never = solver.not(both);
-                        solver.assert(never);
-                    }
+    /// Five pigeons, four holes: no preprocessing pass decides it outright.
+    fn pigeons(config: sat_smt::Config) -> Solver {
+        let mut solver = Solver::with_config(sat_smt::Config { exhaustive_limit: 0, ..config });
+        let p: Vec<Vec<Term>> = (0..5).map(|i| (0..4).map(|h| solver.declare_bool(&format!("p{i}_{h}"))).collect()).collect();
+        for pigeon in &p {
+            let some = solver.or(pigeon);
+            solver.assert(some);
+        }
+        for hole in 0..4 {
+            for i in 0..5 {
+                for j in i + 1..5 {
+                    let both = solver.and2(p[i][hole], p[j][hole]);
+                    let never = solver.not(both);
+                    solver.assert(never);
                 }
             }
-            let mut query = Queries::new(solver, 10, budget);
+        }
+        solver
+    }
+
+    #[test]
+    fn a_search_interrupted_by_its_budget_is_not_an_unsat_proof() -> Result<(), String> {
+        for budget in [200, 100_000_000] {
+            let mut query = Queries::new(pigeons(sat_smt::Config::default()), 10, budget);
             let answer = query.solve(&[])?;
             if budget == 200 {
                 assert!(matches!(answer, Answer::Unknown(Unknown::Budget(Budget::Ticks))), "{answer:?}");
@@ -138,6 +143,15 @@ mod tests {
                 assert!(matches!(answer, Answer::Unsat), "{answer:?}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_term_store_over_its_limit_is_not_an_unsat_proof() -> Result<(), String> {
+        let mut query = Queries::new(pigeons(sat_smt::Config { term_limit: 10, ..Default::default() }), 10, 100_000_000);
+        let answer = query.solve(&[])?;
+        assert!(matches!(answer, Answer::Unknown(Unknown::Budget(Budget::Terms))), "{answer:?}");
+        assert_eq!(Budget::Terms.to_string(), "term limit");
         Ok(())
     }
 }

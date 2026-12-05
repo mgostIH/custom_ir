@@ -19,6 +19,7 @@ use super::export;
 
 mod helpers;
 mod loops;
+pub(super) use loops::Style;
 use helpers::{ItemTable, Kind, R0, R1};
 pub(super) use helpers::SamplePlan;
 
@@ -176,7 +177,7 @@ pub(super) fn load(
 }
 
 /// Built-in loop annotations of a demo (`verify --demo NAME --inductive`).
-pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Function) -> Result<Vec<LoopAnnotation>, String> {
+pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Function, style: Style) -> Result<Vec<LoopAnnotation>, String> {
     let kind = match Demo::named(name)? {
         Demo::Helper(kind @ (Kind::SignedDiv | Kind::UnsignedDiv | Kind::SignedRem)) => kind,
         Demo::GetCamera | Demo::SetCamera | Demo::Checksum | Demo::Search | Demo::Helper(Kind::Sanitize | Kind::Item) => {
@@ -184,6 +185,9 @@ pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Functio
         }
     };
     let Some(dir) = real else {
+        if style != Style::Quotient {
+            return Err("--invariant multiplicative applies to the real helpers (--real)".into());
+        }
         // The fixture's helpers share __udivsi3's loop, which starts after four instructions.
         let elf = parse_elf(FIXTURE_ELF)?;
         let udiv = elf.symbol_by_name("__udivsi3").ok_or("missing __udivsi3 in ELF")?.address() & !1;
@@ -202,7 +206,7 @@ pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Functio
         };
         *head = found.address() & !1;
     }
-    loops::real_division(kind, binary, heads)
+    loops::real_division(kind, binary, heads, style)
 }
 
 fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[RegId]) {

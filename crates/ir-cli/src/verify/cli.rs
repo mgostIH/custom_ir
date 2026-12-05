@@ -4,11 +4,12 @@ use arch_gba::{ARM, THUMB};
 use ir_core::ast::{ContextId, RegId};
 use ir_sat::spec::{DifferentialOptions, ExactLimits};
 
+use super::demo::Style;
 use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
-       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive] [--entry-range rN=LO:HI] [OPTIONS]\n\
+       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive [--invariant STYLE]] [--entry-range rN=LO:HI] [OPTIONS]\n\
 \n\
 Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
@@ -27,6 +28,8 @@ Options:\n\
   --proof-dir DIR                          DRAT-certified proof: write miter.cnf and proof.drat\n\
   --inductive                              demo loop proof from built-in invariants at cut points\n\
                                            (division helpers) instead of unrolling\n\
+  --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: udiv/urem of\n\
+                                           the processed bits (default) or division-free q*d + r = n\n\
   --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..12) to LO..HI\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
@@ -52,7 +55,7 @@ pub(super) enum Input<'a> {
     Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
     /// `real` is `Some` for `--real`, holding an explicit `--checkout` if given;
     /// otherwise the checkout comes from `POKEEMERALD_DIR`.
-    Demo { name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, entry_range: Option<EntryRange> },
+    Demo { name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Style, entry_range: Option<EntryRange> },
 }
 
 pub(super) enum Check<'a> {
@@ -80,7 +83,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
-    let (mut export_summary, mut entry_range) = (None, None);
+    let (mut export_summary, mut entry_range, mut invariant) = (None, None, None);
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
@@ -109,6 +112,11 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--demo" => demo = Some(value()?),
             "--checkout" => checkout = Some(Path::new(value()?)),
             "--entry-range" => entry_range = Some(EntryRange::parse(value()?)?),
+            "--invariant" => invariant = Some(match value()? {
+                "quotient" => Style::Quotient,
+                "multiplicative" => Style::Multiplicative,
+                other => return Err(format!("--invariant expects quotient or multiplicative, got {other:?}")),
+            }),
             "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
@@ -133,6 +141,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let fixture = seen.contains("--fixture");
     let mutant = seen.contains("--mutant");
     let inductive = seen.contains("--inductive");
+    if invariant.is_some() && !inductive { return Err("--invariant requires --inductive".into()); }
+    let invariant = invariant.unwrap_or(Style::Quotient);
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
     let real = seen.contains("--real").then_some(checkout);
     let input = if let Some(name) = demo {
@@ -141,7 +151,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         {
             return Err("--demo supplies its own guest, spec, and contract".into());
         }
-        Input::Demo { name, real, mutant, inductive, entry_range }
+        Input::Demo { name, real, mutant, inductive, invariant, entry_range }
     } else {
         if real.is_some() || mutant || inductive || entry_range.is_some() {
             return Err("--real, --mutant, --inductive and --entry-range require --demo".into());

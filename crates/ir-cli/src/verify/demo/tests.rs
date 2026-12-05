@@ -174,7 +174,7 @@ fn hold_effect_dispatches_to_sanitizer_and_reads_table() -> Result<(), String> {
 fn division_helpers_prove_inductively() -> Result<(), String> {
     for name in ["__udivsi3", "__divsi3", "__modsi3"] {
         let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
-        contract.loops = loop_annotations(name, None, &binary)?;
+        contract.loops = loop_annotations(name, None, &binary, Style::Quotient)?;
         let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
         assert!(
             matches!(&verdict, Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } if proof.termination),
@@ -193,7 +193,7 @@ fn division_helpers_prove_inductively() -> Result<(), String> {
 fn division_loop_refutations_replay() -> Result<(), String> {
     let name = "__udivsi3";
     let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
-    contract.loops = loop_annotations(name, None, &binary)?;
+    contract.loops = loop_annotations(name, None, &binary, Style::Quotient)?;
     let mutant = load(name, None, true, false, 4096, false)?.spec;
     let Verdict::Counterexample(item) = exact(&binary, &mutant, &contract, ExactLimits::default())? else {
         return Err("the mutant spec is not refuted by a counterexample".into());
@@ -226,5 +226,81 @@ fn division_loop_refutations_replay() -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// A pure predicate's verdict in the IR interpreter.
+fn predicate_holds(function: &Function, args: &[u64]) -> Result<bool, String> {
+    struct Pure;
+    impl ir_eval::MachineEnv for Pure {
+        fn event(&mut self, _: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {
+            Err("predicates are pure".into())
+        }
+    }
+    let bits: Vec<Bits> = args.iter().map(|&v| Bits::from_u64(Width::B32, v)).collect();
+    let executable = ir_eval::Executable::new(function)?;
+    match executable.start(&bits)?.run(&mut Pure, 1 << 16)? {
+        ir_eval::Exit::Return(values) => Ok(values[0].low_u64() == 1),
+        other @ (ir_eval::Exit::IndirectJump(_) | ir_eval::Exit::Call(_) | ir_eval::Exit::Trap(_)) => {
+            Err(format!("predicate exited with {other:?}"))
+        }
+    }
+}
+
+/// Both phase-3 forms accept the division state after the quotient bits above `k`
+/// (`k = 31` included, where `k + 1` shifts out everything), and agree on states that
+/// break the remainder bound or the identity.
+#[test]
+fn multiplicative_and_quotient_phase_three_invariants_agree() -> Result<(), String> {
+    let quotient = text::parse(&loops::real_invariant(Kind::UnsignedDiv, 3, Style::Quotient))?;
+    let multiplicative = text::parse(&loops::real_invariant(Kind::UnsignedDiv, 3, Style::Multiplicative))?;
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut accepted, mut rejected) = (0, 0);
+    for round in 0..4000 {
+        let k = if round % 8 == 0 { 31 } else { (next() % 32) as u32 };
+        let n = next() as u32 as u64;
+        let d = (next() as u32 as u64 >> k).max(1);
+        let k1 = k + 1;
+        let t = if k1 == 32 { 0 } else { n >> k1 };
+        let low = if k1 == 32 { n } else { n & ((1u64 << k1) - 1) };
+        let shifted = |v: u64| if k1 == 32 { 0 } else { (v << k1) & 0xffff_ffff };
+        let mut r0 = shifted(t % d) | low;
+        let mut r2 = shifted(t / d);
+        match round % 4 {
+            1 => r0 = next() as u32 as u64,
+            2 => r2 = next() as u32 as u64,
+            3 => {
+                // Same identity, remainder one divisor too large (when that fits).
+                r0 = r0.wrapping_add(shifted(d)) & 0xffff_ffff;
+                r2 = r2.wrapping_sub(shifted(1)) & 0xffff_ffff;
+            }
+            _ => {}
+        }
+        let (e13, sp) = (0x0300_7f00, 0x0300_7efc);
+        let args = [n, d, e13, r0, (d << k) & 0xffff_ffff, r2, 1 << k, 0x8000_0000, 0, sp];
+        let (q, m) = (predicate_holds(&quotient, &args)?, predicate_holds(&multiplicative, &args)?);
+        assert_eq!(q, m, "k {k}, n {n:#x}, d {d:#x}, r0 {r0:#x}, r2 {r2:#x}");
+        if round % 4 == 0 {
+            assert!(q, "the defining state must hold: k {k}, n {n:#x}, d {d:#x}");
+        }
+        if q { accepted += 1 } else { rejected += 1 }
+    }
+    assert!(accepted >= 1000 && rejected >= 1000, "{accepted} accepted, {rejected} rejected");
+    Ok(())
+}
+
+#[test]
+fn the_multiplicative_invariant_needs_a_real_quotient_register() -> Result<(), String> {
+    let fixture = load("__udivsi3", None, false, false, 4096, false)?;
+    let error = loop_annotations("__udivsi3", None, &fixture.binary, Style::Multiplicative).err().ok_or("fixture accepted")?;
+    assert!(error.contains("--real"), "{error}");
+    let error = loops::real_division(Kind::SignedRem, &fixture.binary, [0; 3], Style::Multiplicative).err().ok_or("__modsi3 accepted")?;
+    assert!(error.contains("quotient register"), "{error}");
     Ok(())
 }

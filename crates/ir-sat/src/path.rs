@@ -97,6 +97,8 @@ pub enum Budget {
     Ticks,
     /// The solver's refinement rounds.
     Refinements,
+    /// The solver's term store (`sat_smt::Config::term_limit`).
+    Terms,
 }
 
 impl std::fmt::Display for Budget {
@@ -109,6 +111,7 @@ impl std::fmt::Display for Budget {
             Self::Calls => "call limit",
             Self::Ticks => "tick limit",
             Self::Refinements => "refinement limit",
+            Self::Terms => "term limit",
         })
     }
 }

@@ -133,6 +133,16 @@ fn magnitudes(c: &mut Clauses, signed: bool) {
     }
 }
 
+/// How a division helper's phase-3 invariant states the quotient bits done so far.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Style {
+    /// Through `udiv`/`urem` of the dividend's processed high bits (round 3).
+    Quotient,
+    /// Division-free: `zext64(r2) * zext64(d) + zext64(r0) = zext64(n)` with `r2`'s
+    /// low `k + 1` bits clear and `r0 >> (k + 1) < d`, which is equivalent.
+    Multiplicative,
+}
+
 /// The real ROM's division state at the head of loop `phase` (1 and 2 shift the divisor
 /// `r1 = d << k` and the bit `r3 = 1 << k` up by 4 and by 1 while `r1` is below `r4` and
 /// `n`; 3 subtracts `r1 >> i` for `i < 4` and shifts both down by 4). `k = ctz(r3)`, and
@@ -143,7 +153,9 @@ fn magnitudes(c: &mut Clauses, signed: bool) {
 /// saved value. For `__modsi3`, phase 1's `k` is a multiple of 4, and afterwards `k`
 /// exceeds 28 only if the divisor before the last shift was below `n`: facts that rule
 /// out unreachable high-bit states and let its proof fit a smaller tick budget.
-pub(super) fn real_invariant(kind: Kind, phase: u8) -> String {
+/// [`Style::Multiplicative`] needs the quotient register, so only the division helpers
+/// take it.
+pub(super) fn real_invariant(kind: Kind, phase: u8, style: Style) -> String {
     let signed = !matches!(kind, Kind::UnsignedDiv);
     let mut c = Clauses::new(
         "real_division(%e0: bv32, %e1: bv32, %e13: bv32, %r0: bv32, %r1: bv32, %r2: bv32, %r3: bv32, %r4: bv32, \
@@ -190,6 +202,20 @@ pub(super) fn real_invariant(kind: Kind, phase: u8) -> String {
         if !matches!(kind, Kind::SignedRem) {
             c.require("no_bits", "eq %r2, 0:bv32");
         }
+    } else if style == Style::Multiplicative {
+        c.line("k1", "bv32", "add %k, 1:bv32");
+        c.line("unit", "bv32", "shl 1:bv32, %k1");
+        c.line("mask", "bv32", "sub %unit, 1:bv32");
+        c.line("bits_low", "bv32", "and %r2, %mask");
+        c.require("aligned_bits", "eq %bits_low, 0:bv32");
+        c.line("high", "bv32", "lshr %r0, %k1");
+        c.require("below", "ult %high, %d");
+        for (wide, narrow) in [("wq", "r2"), ("wd", "d"), ("wr", "r0"), ("wn", "n")] {
+            c.line(wide, "bv64", &format!("zext[bv64] %{narrow}"));
+        }
+        c.line("product", "bv64", "mul %wq, %wd");
+        c.line("sum", "bv64", "add %product, %wr");
+        c.require("euclid", "eq %sum, %wn");
     } else {
         c.line("k1", "bv32", "add %k, 1:bv32");
         c.line("t", "bv32", "lshr %n, %k1");
@@ -215,7 +241,10 @@ pub(super) fn real_invariant(kind: Kind, phase: u8) -> String {
 /// `heads`: the invariants above, a measure ordering the phases (then `not r3`, which
 /// falls as the bit rises in phases 1 and 2, or `r3`, which falls in phase 3), and one
 /// split case per bit position of `r3`.
-pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3]) -> Result<Vec<LoopAnnotation>, String> {
+pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3], style: Style) -> Result<Vec<LoopAnnotation>, String> {
+    if style == Style::Multiplicative && matches!(kind, Kind::SignedRem) {
+        return Err("the multiplicative invariant needs a quotient register, which __modsi3 does not keep".into());
+    }
     let register = |r: u16| CutValue::Register(RegId(r));
     let args = vec![
         CutValue::Entry(R0), CutValue::Entry(R1), CutValue::Entry(SP),
@@ -234,7 +263,7 @@ pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3]) -> R
         );
         out.push(LoopAnnotation {
             header,
-            invariant: Predicate { function: text::parse(&real_invariant(kind, phase))?, args: args.clone() },
+            invariant: Predicate { function: text::parse(&real_invariant(kind, phase, style))?, args: args.clone() },
             variant: Some(Measure { function: text::parse(&measure)?, args: vec![register(3)], signed: false }),
             split: Some(Split { value: register(3), cases: (0..32).map(|k| 1u64 << k).collect() }),
         });

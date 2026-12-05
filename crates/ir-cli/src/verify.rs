@@ -41,7 +41,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             writeln!(out, "View: {layer}{view}")?;
             (binary, spec, contract, demo::SamplePlan::Default, None)
         }
-        Input::Demo { name, real, mutant, inductive, entry_range } => {
+        Input::Demo { name, real, mutant, inductive, invariant, entry_range } => {
             let (domain, layer) = demo::domain(name, aligned)?;
             // An explicit real checkout must exist; the embedded fixture is never substituted.
             let checkout = real.map(|dir| gba_image::checkout(dir.map(Path::to_path_buf))).transpose()?;
@@ -63,7 +63,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 writeln!(out, "Entry range: r{} in {lo:#x}..={hi:#x} (narrowed domain)", register.0)?;
             }
             if inductive {
-                contract.loops = demo::loop_annotations(name, checkout, &binary)?;
+                contract.loops = demo::loop_annotations(name, checkout, &binary, invariant)?;
                 let heads: Vec<String> = contract.loops.iter().map(|a| format!("bb{}", a.header)).collect();
                 writeln!(out, "Loops: built-in invariants at cut points {}", heads.join(", "))?;
             }
