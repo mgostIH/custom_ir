@@ -897,3 +897,23 @@ fn blocks_past_guaranteed_traps_cost_no_slice_work() -> Result<(), String> {
     assert_eq!(params[0].low_u64(), 0);
     Ok(())
 }
+
+/// A selected load under the RAM contract lowers its address once, for both its fault
+/// check and its value.
+#[test]
+fn selected_ram_loads_lower_their_address_once() -> Result<(), String> {
+    let f = parse("fn @f() -> () {
+      entry:
+        %x: bv8 = read_mem[bv8, le, align=1] 0x1000:bv32
+        ret
+    }")?;
+    let facts = analyze(&f)?;
+    let byte = [7u8];
+    let ranges = [(0x1000u64, &byte[..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
+    let limits = Limits { max_ops: 1, max_gates: 5, ..Limits::default() };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), limits };
+    assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(7))?, Verdict::Proved);
+    Ok(())
+}

@@ -742,18 +742,19 @@ impl Encoder<'_, '_> {
                 // Under the RAM contract an ordinary access may fault whether or not its
                 // value is used: the path goes on only where it does not. (A selected
                 // access to the private frame is guarded by its frame cell instead.)
+                let mut lowered = None;
                 if self.plain_ram && (!selected || self.memory.stack_offset(site).is_none()) {
-                    let address = match self.operand(&inst.args[0]) {
+                    lowered = match self.operand(&inst.args[0]) {
                         Ok(address) => Some(address),
                         Err(Stop::Limit(budget)) => return Err(Stop::Limit(budget)),
                         Err(Stop::Unsupported) => None,
                     };
-                    self.complete_in_ram(facts, site, &inst.args[0], address, *access, reach);
+                    self.complete_in_ram(facts, site, &inst.args[0], lowered, *access, reach);
                 }
                 // A load that cannot complete here is not modeled (nor its table bytes):
                 // the block stops at a false guard, so nothing reads its result.
                 if selected && !is_false(&self.s, *reach) {
-                    self.load(facts, site, inst, *access, state, reach)?;
+                    self.load(facts, site, inst, *access, lowered, state, reach)?;
                 }
             }
             Op::WriteMem(access) => {
@@ -875,12 +876,16 @@ impl Encoder<'_, '_> {
         Ok(())
     }
 
+    /// `inst` loading through `address`, the lowered address operand when the caller
+    /// already has it.
+    #[allow(clippy::too_many_arguments)]
     fn load(
         &mut self,
         facts: &ValueAnalysis,
         site: (BlockId, usize),
         inst: &Inst,
         access: Access,
+        address: Option<Expr>,
         state: &State,
         reach: &mut Expr,
     ) -> ResultOf<()> {
@@ -891,7 +896,10 @@ impl Encoder<'_, '_> {
             self.lose(*reach);
         }
         let addr_fact = facts.operand(site.0, addr);
-        let addr = self.operand(addr)?;
+        let addr = match address {
+            Some(address) => address,
+            None => self.operand(addr)?,
+        };
         let result = &inst.results[0];
         self.work.charge(usize::from(result.width.bits()))?;
         let load = self.memory.load(&mut self.s, &state.memory, site, access, addr, addr_fact);
