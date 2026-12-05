@@ -9,7 +9,7 @@ use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
-       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive [--invariant STYLE]] [--entry-range rN=LO:HI] [OPTIONS]\n\
+       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive [--invariant STYLE]] [--houdini] [--entry-range rN=LO:HI] [OPTIONS]\n\
 \n\
 Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
@@ -30,7 +30,12 @@ Options:\n\
                                            (division helpers) instead of unrolling\n\
   --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: udiv/urem of\n\
                                            the processed bits (default) or division-free q*d + r = n\n\
-  --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..12) to LO..HI\n\
+  --houdini                                synthesize loop invariant clauses from concrete runs and keep\n\
+                                           the inductive ones: at the contract's annotated cut points\n\
+                                           (with --demo --inductive: the fixture loop's core relation),\n\
+                                           otherwise at every loop header\n\
+  --trace-obligations                      print the 10 slowest inductive obligation queries\n\
+  --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..=12) to LO..HI\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
   --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
@@ -71,6 +76,8 @@ pub(super) struct Options<'a> {
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
     pub export_summary: Option<&'a Path>,
+    pub houdini: bool,
+    pub trace_obligations: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -117,7 +124,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 "multiplicative" => Style::Multiplicative,
                 other => return Err(format!("--invariant expects quotient or multiplicative, got {other:?}")),
             }),
-            "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" => (),
+            "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
@@ -141,7 +148,10 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let fixture = seen.contains("--fixture");
     let mutant = seen.contains("--mutant");
     let inductive = seen.contains("--inductive");
+    let (houdini, trace_obligations) = (seen.contains("--houdini"), seen.contains("--trace-obligations"));
     if invariant.is_some() && !inductive { return Err("--invariant requires --inductive".into()); }
+    if invariant.is_some() && houdini { return Err("--invariant does not apply to --houdini".into()); }
+    if houdini && trace_obligations { return Err("--trace-obligations does not apply to --houdini".into()); }
     let invariant = invariant.unwrap_or(Style::Quotient);
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
     let real = seen.contains("--real").then_some(checkout);
@@ -197,6 +207,9 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         }
     };
     if inductive && !matches!(check, Check::Exact { .. }) { return Err("--inductive requires --sat".into()); }
+    if (houdini || trace_obligations) && !matches!(check, Check::Exact { .. }) {
+        return Err("--houdini and --trace-obligations require --sat".into());
+    }
     if export_summary.is_some() {
         let Input::Demo { name, real: Some(_), mutant: false, entry_range: None, .. } = input else {
             return Err("--export-summary requires a real, non-mutated --demo on its full domain".into());
@@ -207,7 +220,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         }
         super::demo::check_export(name)?;
     }
-    Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary }))
+    Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary, houdini, trace_obligations }))
 }
 
 /// `--entry-range rN=LO:HI`: one demo entry register narrowed to an inclusive range.
@@ -216,7 +229,7 @@ pub(super) struct EntryRange { pub register: RegId, pub lo: u64, pub hi: u64 }
 
 impl EntryRange {
     fn parse(text: &str) -> Result<Self, String> {
-        let bad = || format!("--entry-range expects rN=LO:HI with N in 0..12 and LO <= HI <= 0xffffffff, got {text:?}");
+        let bad = || format!("--entry-range expects rN=LO:HI with N in 0..=12 and LO <= HI <= 0xffffffff, got {text:?}");
         let (register, range) = text.split_once('=').ok_or_else(bad)?;
         let (lo, hi) = range.split_once(':').ok_or_else(bad)?;
         let index: u16 = register.strip_prefix('r').and_then(|n| n.parse().ok()).filter(|&n| n <= 12).ok_or_else(bad)?;

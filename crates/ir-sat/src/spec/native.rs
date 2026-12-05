@@ -18,7 +18,7 @@ use self::{
     host::{Backing, Host, raw_word},
 };
 use super::{
-    BinaryExit, Bus, Case, Contract, Counterexample, DifferentialOptions, Observations, Output,
+    BinaryExit, Bus, Case, Contract, Counterexample, CutState, DifferentialOptions, Observations, Output,
     RegionKind, Source, Verdict, WordInit,
 };
 
@@ -99,6 +99,77 @@ pub(super) fn step(
             Ok(StepEnd::Exit(observations))
         }
     }
+}
+
+/// `count` entry cases drawn as [`differential`] draws them: the contract's edge values
+/// first, then seeded random values.
+pub(super) fn sample_cases(c: &Contract, seed: u64, count: usize) -> Vec<Case> {
+    let mut cases = Cases::new(c, seed);
+    (0..count).map(|i| {
+        cases.fill(i);
+        cases.input.clone()
+    }).collect()
+}
+
+/// The states in which a run of `binary` in the IR interpreter from the entry `case`
+/// enters a block of `cuts`, in order: at most `max_visits`, within `block_budget`
+/// blocks. A run that faults or exhausts its budget ends the trace; every recorded
+/// state was reached by the run.
+pub(super) fn cut_trace(
+    binary: &Function,
+    c: &Contract,
+    case: &Case,
+    cuts: &[bool],
+    max_visits: usize,
+    block_budget: u64,
+) -> Result<Vec<CutState>, String> {
+    let executable = Executable::new(binary)?;
+    let mut memory = Backing::all(c);
+    Backing::reset_all(&mut memory, case);
+    let args = Side::Binary.arguments(c).iter().map(|source| match source {
+        Source::Constant(value) => Ok(value.clone()),
+        Source::Register(reg) => register(&case.registers, *reg),
+        Source::Memory(word) => raw_word(c, &memory, *word),
+    }).collect::<Result<Vec<_>, String>>()?;
+    let mut machine = executable.start(&args)?;
+    let mut registers = case.registers.clone();
+    let mut stores = Vec::new();
+    let mut host = Host::new(c, c.binary_bus, &memory, &mut registers, &mut stores, 0);
+    let mut visits = Vec::new();
+    if max_visits == 0 {
+        return Ok(visits);
+    }
+    if cuts.first() == Some(&true) {
+        let params = binary.blocks[0].params.iter().map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter")).collect::<Result<_, _>>()?;
+        visits.push(CutState { header: 0, state: case.clone(), params });
+    }
+    'blocks: for _ in 0..block_budget {
+        loop {
+            let terminator = matches!(machine.site(), Some(Site::Term(_)));
+            match machine.step(&mut host) {
+                Ok(Step::Exit(_)) | Err(_) => break 'blocks,
+                Ok(_) => {}
+            }
+            if !terminator {
+                continue;
+            }
+            if let Some(Site::Inst(next, _) | Site::Term(next)) = machine.site()
+                && cuts.get(next.0 as usize) == Some(&true)
+            {
+                if visits.len() >= max_visits {
+                    break 'blocks;
+                }
+                let header = next.0 as usize;
+                let params = binary.blocks[header].params.iter()
+                    .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
+                    .collect::<Result<_, _>>()?;
+                let state = Case { registers: host.registers().clone(), memory: memory.iter().map(Backing::bytes).collect() };
+                visits.push(CutState { header, state, params });
+            }
+            break;
+        }
+    }
+    Ok(visits)
 }
 
 /// The spec's observations on the entry `case`, in the IR interpreter.

@@ -2,7 +2,10 @@
 //! and a mnemonic IR specification.
 use std::{error::Error, fs, io::Write, path::Path};
 
-use ir_sat::spec::{Certificate, Counterexample, Verdict, differential_with_register_cases, exact, replay};
+use ir_sat::spec::{
+    Certificate, Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases, exact,
+    exact_traced, replay, synthesize,
+};
 
 mod cli;
 mod contract;
@@ -30,6 +33,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         "lossless GBA lift"
     };
     let aligned = options.aligned;
+    let (houdini, trace_obligations) = (options.houdini, options.trace_obligations);
     let mut narrowed = None;
     let (binary, spec, contract, samples, summary) = match options.input {
         Input::Files { guest, spec, contract } => {
@@ -63,15 +67,43 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 writeln!(out, "Entry range: r{} in {lo:#x}..={hi:#x} (narrowed domain)", register.0)?;
             }
             if inductive {
-                contract.loops = demo::loop_annotations(name, checkout, &binary, invariant)?;
+                contract.loops = demo::loop_annotations(name, checkout, &binary, invariant, houdini)?;
                 let heads: Vec<String> = contract.loops.iter().map(|a| format!("bb{}", a.header)).collect();
-                writeln!(out, "Loops: built-in invariants at cut points {}", heads.join(", "))?;
+                let what = if houdini { "core relations" } else { "invariants" };
+                writeln!(out, "Loops: built-in {what} at cut points {}", heads.join(", "))?;
             }
             (binary, spec, contract, samples, export)
         }
     };
     writeln!(out, "Data buses: binary={:?}, spec={:?}", contract.binary_bus, contract.spec_bus)?;
     let (result, proof_dir, seed) = match options.check {
+        Check::Exact { limits, proof_dir } if houdini => {
+            let result = match synthesize(&binary, &spec, &contract, limits, HoudiniOptions::default()) {
+                Ok(found) => {
+                    let s = &found.stats;
+                    writeln!(
+                        out,
+                        "Houdini: {} cut states from {} runs; {} candidate clauses, {} true in every run ({} more past the clause limit, {} cut points at the generation bound), {} dropped by checker witnesses, {} kept; {} inductive checks, {} measures tried",
+                        s.cut_states, HoudiniOptions::default().runs, s.generated, s.after_runs, s.truncated, s.capped_cuts, s.dropped, s.kept, s.rounds, s.measures
+                    )?;
+                    for (header, clauses) in &found.clauses {
+                        writeln!(out, "Synthesized at bb{header}:")?;
+                        for clause in clauses {
+                            writeln!(out, "  {clause}")?;
+                        }
+                    }
+                    Ok(found.verdict)
+                }
+                Err(error) => Err(error),
+            };
+            (result, proof_dir, None)
+        }
+        Check::Exact { limits, proof_dir } if trace_obligations => {
+            let mut trace = Vec::new();
+            let result = exact_traced(&binary, &spec, &contract, limits, &mut trace);
+            print_trace(&trace, out)?;
+            (result, proof_dir, None)
+        }
         Check::Exact { limits, proof_dir } => (exact(&binary, &spec, &contract, limits), proof_dir, None),
         Check::Differential(test) => {
             writeln!(out, "Testing {} cases (seed {:#x}, block budget {} per run)", test.cases, test.seed, test.block_budget)?;
@@ -161,6 +193,39 @@ fn describe(certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, ou
             )
         }
     })
+}
+
+/// The slowest obligation queries of an inductive check, with their solver work.
+fn print_trace(trace: &[ObligationTrace], out: &mut impl Write) -> Result<()> {
+    if trace.is_empty() {
+        writeln!(out, "Obligation trace: no inductive queries")?;
+        return Ok(());
+    }
+    let total: u128 = trace.iter().map(|t| t.micros).sum();
+    let mut slowest: Vec<&ObligationTrace> = trace.iter().collect();
+    slowest.sort_by_key(|t| std::cmp::Reverse(t.micros));
+    slowest.truncate(10);
+    writeln!(out, "Obligation trace: {} queries in {:.1} ms; slowest {}:", trace.len(), total as f64 / 1000.0, slowest.len())?;
+    for t in slowest {
+        let obligation = match t.obligation {
+            Obligation::Initiation => "initiation",
+            Obligation::Consecution => "consecution",
+            Obligation::Termination => "termination",
+            Obligation::Postcondition => "postcondition",
+            Obligation::Fault => "fault",
+            Obligation::SplitRange => "split range",
+            Obligation::UncutCycle => "uncut cycle",
+        };
+        let from = t.from.map_or_else(|| "entry".to_string(), |h| format!("bb{h}"));
+        let case = t.case.map(|c| format!(" case {c:#x}")).unwrap_or_default();
+        let work = if t.counted {
+            format!("{} ticks, {} gates, {} div / {} mul refinements", t.ticks, t.gates, t.div_refinements, t.mul_refinements)
+        } else {
+            "solver counters not sampled (DRAT query)".to_owned()
+        };
+        writeln!(out, "  {obligation} from {from}{case}: {}, {:.1} ms, {work}", t.outcome, t.micros as f64 / 1000.0)?;
+    }
+    Ok(())
 }
 
 fn write_file(path: &Path, data: &[u8]) -> Result<()> {
@@ -429,6 +494,30 @@ entry:
         assert!(run(&["--demo", "CalculateChecksum", "--inductive"]).is_err());
         // Review regression: a range reaching outside the demo's domain was accepted.
         assert!(run(&["--demo", "SetCameraCoords", "--entry-range", "r0=65535:65536"]).is_err());
+        Ok(())
+    }
+
+    /// `--inductive --houdini` completes the fixture loop's core relation into a proof
+    /// and prints the synthesized clauses; `--trace-obligations` lists the slowest
+    /// queries with their solver work; the flags need an exact check.
+    #[test]
+    fn houdini_and_obligation_traces_on_the_division_loop() -> Result<()> {
+        let (status, out) = run(&["--demo", "__udivsi3", "--inductive", "--houdini"])?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("Loops: built-in core relations at cut points bb10"), "{out}");
+        assert!(out.contains("Synthesized at bb10:\n") && out.contains("\n  r1 == r1@entry\n"), "{out}");
+        assert!(out.contains("PROVED EQUIVALENT") && out.contains("termination proved"), "{out}");
+        let (status, out) = run(&["--demo", "__udivsi3", "--inductive", "--trace-obligations"])?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("Obligation trace: ") && out.contains("; slowest 10:\n"), "{out}");
+        assert!(out.lines().any(|l| l.starts_with("  consecution from bb10 case ") && l.contains(": unsat, ") && l.contains(" ticks, ")), "{out}");
+        for args in [
+            &["--demo", "__udivsi3", "--inductive", "--houdini", "--fuzz"][..],
+            &["--demo", "__udivsi3", "--inductive", "--houdini", "--trace-obligations"],
+            &["--demo", "__udivsi3", "--inductive", "--houdini", "--invariant", "quotient"],
+        ] {
+            assert!(run(args).is_err(), "{args:?}");
+        }
         Ok(())
     }
 

@@ -310,7 +310,7 @@ fn check_asserts_signed_comparisons_and_value_pairs() {
     let body = text(&holds.stdout);
     assert_eq!(holds.status.code(), Some(0), "{body}{}", text(&holds.stderr));
     for line in [
-        "assert bb3 (negative): %0 (%a) s< 0x0: PROVED",
+        "assert bb3 (negative): %0 (%a) s< 0: PROVED",
         "assert bb3: %0 s<= -1: PROVED",
         "assert bb3 (negative): %0 (%a) s>= -128: PROVED",
         "assert bb3 (negative): %0 (%a) >= 0x80: PROVED",
@@ -342,6 +342,7 @@ fn check_asserts_signed_comparisons_and_value_pairs() {
         (&["--assert", "negative:%a s<"], "invalid assertion constant"),
         (&["--assert", "negative:%a => 1"], "expected an operator"),
         (&["--assert", "negative:%a == %nothing"], "unknown value \"%nothing\""),
+        (&["--assert", "negative:%as<0"], "hint: add a space before signed operators like '%v s< 0'"),
     ] {
         let error = run(args);
         assert_eq!(error.status.code(), Some(2), "{args:?}");

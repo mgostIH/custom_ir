@@ -24,6 +24,27 @@ type Registers = BTreeMap<RegId, Term>;
 type Memory = Vec<Term>;
 
 mod inductive;
+pub use inductive::{HoudiniOptions, HoudiniStats, Synthesis};
+
+/// Synthesizes conjunctive loop invariants (Houdini) and proves the binary with them:
+/// at the contract's annotated cut points next to the user's invariants, or at the
+/// binary's loop headers when the contract has none. See
+/// [`HoudiniOptions`] for the bounds; the verdict is the inductive checker's.
+pub fn synthesize(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    options: HoudiniOptions,
+) -> Result<Synthesis, String> {
+    if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
+        .is_none_or(|bytes| bytes > limits.max_bytes)
+    {
+        return Err("exact mapped byte budget exhausted".into());
+    }
+    contract.validate(binary, spec)?;
+    inductive::synthesize(binary, spec, contract, limits, options)
+}
 
 /// Check whether every contract input completes on both sides with equal observations.
 /// `max_blocks` counts block entries along a path; `max_states` bounds exploration per side.
@@ -36,6 +57,18 @@ pub fn exact(
     contract: &Contract,
     limits: ExactLimits,
 ) -> Result<Verdict, String> {
+    exact_traced(binary, spec, contract, limits, &mut Vec::new())
+}
+
+/// [`exact`], appending to `trace` the cost of every inductive obligation query it
+/// runs, including the one that ends it inconclusive (none without loop annotations).
+pub fn exact_traced(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    trace: &mut Vec<super::ObligationTrace>,
+) -> Result<Verdict, String> {
     if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
     {
@@ -43,7 +76,7 @@ pub fn exact(
     }
     contract.validate(binary, spec)?;
     if !contract.loops.is_empty() {
-        return inductive::prove(binary, spec, contract, limits);
+        return inductive::prove_traced(binary, spec, contract, limits, trace);
     }
     let config = Config {
         tick_limit: Some(limits.max_ticks),

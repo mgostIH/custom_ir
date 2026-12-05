@@ -13,12 +13,15 @@ use super::{
 use crate::frontier::{back_edge, rpo_ranks};
 use crate::spec::{
     Case, Certificate, Contract, CutState, CutValue, ExactLimits, InductiveProof, InvariantFailure, LoopAnnotation,
-    MAX_SPLIT_CASES, MemoryWord, Obligation, ObligationProof, RegionKind, StepReplay, Verdict,
+    MAX_SPLIT_CASES, MemoryWord, Obligation, ObligationProof, ObligationTrace, RegionKind, StepReplay, Verdict,
     native::{StepEnd, spec_observations, step},
     proof::{Certified, query},
 };
 use crate::word::{self, bits_of, bv_of, is_set};
 
+mod houdini;
+pub use houdini::{HoudiniOptions, HoudiniStats, Synthesis};
+pub(super) use houdini::synthesize;
 
 /// The checked annotations: cut blocks, which blocks run before any cut point, and
 /// whether anything after one writes memory.
@@ -200,8 +203,10 @@ impl<'a> Plan<'a> {
                 }
                 Ok(function.returns.iter().map(|w| w.bits()).collect())
             };
-            if check(&annotation.invariant.function, &annotation.invariant.args, "invariant")? != [1] {
-                return Err(format!("bb{header} invariant must return one bv1"));
+            for predicate in std::iter::once(&annotation.invariant).chain(&annotation.extra) {
+                if check(&predicate.function, &predicate.args, "invariant")? != [1] {
+                    return Err(format!("bb{header} invariant must return one bv1"));
+                }
             }
             if let Some(variant) = &annotation.variant {
                 let returns = check(&variant.function, &variant.args, "measure")?;
@@ -353,10 +358,23 @@ struct Prover<'a> {
     spec_function: &'a Function,
     limits: ExactLimits,
     queries: Vec<ObligationProof>,
+    /// Every query's cost, refuted or not (see [`crate::spec::exact_traced`]).
+    trace: &'a mut Vec<ObligationTrace>,
 }
 
 /// Proves `binary` against `spec` with the contract's loop annotations.
 pub(super) fn prove(binary: &Function, spec: &Function, contract: &Contract, limits: ExactLimits) -> Result<Verdict, String> {
+    prove_traced(binary, spec, contract, limits, &mut Vec::new())
+}
+
+/// [`prove`], appending each obligation query's cost to `trace`.
+pub(super) fn prove_traced(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    trace: &mut Vec<ObligationTrace>,
+) -> Result<Verdict, String> {
     let plan = Plan::new(binary, contract)?;
     let config = sat_smt::Config {
         tick_limit: Some(limits.max_ticks),
@@ -376,7 +394,7 @@ pub(super) fn prove(binary: &Function, spec: &Function, contract: &Contract, lim
         engine.explore(binary, 0, start, &entry, Side::Binary, limits, &cuts, &uncut)?
     };
     let mut prover = Prover {
-        engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(),
+        engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(), trace,
     };
     if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
         return Ok(failure);
@@ -513,8 +531,12 @@ impl Prover<'_> {
 
     fn invariant(&mut self, header: usize, state: &State) -> Result<Term, String> {
         let annotation = self.plan.loops[&header];
-        let value = self.apply(header, state, &annotation.invariant.function, &annotation.invariant.args)?;
-        Ok(is_set(&mut self.engine.s, value))
+        let mut parts = Vec::with_capacity(1 + annotation.extra.len());
+        for predicate in std::iter::once(&annotation.invariant).chain(&annotation.extra) {
+            let value = self.apply(header, state, &predicate.function, &predicate.args)?;
+            parts.push(is_set(&mut self.engine.s, value));
+        }
+        Ok(self.engine.s.and(&parts))
     }
 
     fn measure(&mut self, header: usize, state: &State) -> Result<Option<Term>, String> {
@@ -550,7 +572,7 @@ impl Prover<'_> {
                 let among = self.s().or(&among);
                 let outside = self.s().not(among);
                 let context = [self.domain, invariant];
-                if let Some(model) = self.query(&context, outside, Some(header), None)? {
+                if let Some(model) = self.query(&context, outside, Obligation::SplitRange, Some(header), None)? {
                     return self.failure(&model, Obligation::SplitRange, &start, None, None).map(Some);
                 }
                 cases
@@ -625,7 +647,7 @@ impl Prover<'_> {
             if is_false(&self.engine.s, violation) {
                 continue;
             }
-            if let Some(model) = self.query(context, violation, from, case)? {
+            if let Some(model) = self.query(context, violation, obligation, from, case)? {
                 // A witness inside a resource cutoff is not a failure of the annotations.
                 if self.holds(&model, exits.clipped) {
                     return Err("inductive verification incomplete: block or path-state budget exhausted".into());
@@ -642,8 +664,17 @@ impl Prover<'_> {
 
     /// Checks `context ∧ violation`: `None` when unsatisfiable (recorded with its
     /// certificate), the model otherwise.
-    fn query(&mut self, context: &[Term], violation: Term, from: Option<usize>, case: Option<u64>) -> Result<Option<Model>, String> {
+    fn query(
+        &mut self,
+        context: &[Term],
+        violation: Term,
+        obligation: Obligation,
+        from: Option<usize>,
+        case: Option<u64>,
+    ) -> Result<Option<Model>, String> {
         let s = &mut self.engine.s;
+        let started = std::time::Instant::now();
+        let before = s.stats().clone();
         s.push();
         for &c in context {
             s.assert(c);
@@ -665,6 +696,23 @@ impl Prover<'_> {
             }
         };
         s.pop(1);
+        let after = s.stats();
+        self.trace.push(ObligationTrace {
+            obligation,
+            from,
+            case,
+            outcome: match &outcome {
+                Ok(Err(_)) => "unsat".into(),
+                Ok(Ok(_)) => "sat".into(),
+                Err(why) => why.clone(),
+            },
+            micros: started.elapsed().as_micros(),
+            counted: !self.limits.drat,
+            ticks: after.cdcl_ticks.saturating_sub(before.cdcl_ticks),
+            gates: after.gates.saturating_sub(before.gates),
+            div_refinements: after.div_refinements.saturating_sub(before.div_refinements),
+            mul_refinements: after.mul_refinements.saturating_sub(before.mul_refinements),
+        });
         match outcome? {
             Err(certificate) => {
                 self.queries.push(ObligationProof { from, case, certificate });
@@ -799,31 +847,18 @@ impl Prover<'_> {
 
     /// The concrete arguments of an annotation function at a cut state.
     fn concrete_args(&self, header: usize, inputs: &Case, cut: &CutState, args: &[CutValue]) -> Result<Vec<Bits>, String> {
-        let contract = self.engine.contract;
-        let word = |memory: &[Vec<u8>], word: MemoryWord| -> Result<Bits, String> {
-            let len = usize::from(word.width.bits() / 8);
-            let (region, offset) = contract.locate(word.address, len).ok_or("memory word outside the regions")?;
-            let bytes = &memory[region][offset..offset + len];
-            Ok(match word.endian {
-                ast::Endian::Little => Bits::from_le_bytes(word.width, bytes),
-                ast::Endian::Big => Bits::from_be_bytes(word.width, bytes),
-            })
-        };
-        args.iter().map(|&arg| match arg {
-            CutValue::Entry(reg) => inputs.registers.get(&reg).cloned().ok_or_else(|| format!("entry r{} missing", reg.0)),
-            CutValue::Register(reg) => {
-                cut.state.registers.get(&reg).cloned().ok_or_else(|| format!("r{} undefined at bb{header}", reg.0))
-            }
-            CutValue::Param(index) => cut.params.get(index).cloned().ok_or_else(|| "cut parameter out of range".into()),
-            CutValue::Memory(w) => word(&cut.state.memory, w),
-            CutValue::EntryMemory(w) => word(&inputs.memory, w),
-        }).collect()
+        concrete_args(self.engine.contract, header, inputs, cut, args)
     }
 
     fn concrete_invariant(&self, header: usize, inputs: &Case, cut: &CutState) -> Result<bool, String> {
-        let invariant = &self.plan.loops.get(&header).ok_or("arrival at an unannotated block")?.invariant;
-        let args = self.concrete_args(header, inputs, cut, &invariant.args)?;
-        Ok(evaluate(&invariant.function, &args)?[0].low_u64() & 1 == 1)
+        let annotation = self.plan.loops.get(&header).ok_or("arrival at an unannotated block")?;
+        for predicate in std::iter::once(&annotation.invariant).chain(&annotation.extra) {
+            let args = self.concrete_args(header, inputs, cut, &predicate.args)?;
+            if evaluate(&predicate.function, &args)?[0].low_u64() & 1 == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn concrete_measure(&self, header: usize, inputs: &Case, cut: &CutState) -> Result<Option<Bits>, String> {
@@ -833,6 +868,28 @@ impl Prover<'_> {
         let args = self.concrete_args(header, inputs, cut, &variant.args)?;
         Ok(evaluate(&variant.function, &args)?.into_iter().next())
     }
+}
+
+/// The concrete values of cut values at a cut state reached from the entry `inputs`.
+fn concrete_args(contract: &Contract, header: usize, inputs: &Case, cut: &CutState, args: &[CutValue]) -> Result<Vec<Bits>, String> {
+    let word = |memory: &[Vec<u8>], word: MemoryWord| -> Result<Bits, String> {
+        let len = usize::from(word.width.bits() / 8);
+        let (region, offset) = contract.locate(word.address, len).ok_or("memory word outside the regions")?;
+        let bytes = &memory[region][offset..offset + len];
+        Ok(match word.endian {
+            ast::Endian::Little => Bits::from_le_bytes(word.width, bytes),
+            ast::Endian::Big => Bits::from_be_bytes(word.width, bytes),
+        })
+    };
+    args.iter().map(|&arg| match arg {
+        CutValue::Entry(reg) => inputs.registers.get(&reg).cloned().ok_or_else(|| format!("entry r{} missing", reg.0)),
+        CutValue::Register(reg) => {
+            cut.state.registers.get(&reg).cloned().ok_or_else(|| format!("r{} undefined at bb{header}", reg.0))
+        }
+        CutValue::Param(index) => cut.params.get(index).cloned().ok_or_else(|| "cut parameter out of range".into()),
+        CutValue::Memory(w) => word(&cut.state.memory, w),
+        CutValue::EntryMemory(w) => word(&inputs.memory, w),
+    }).collect()
 }
 
 fn inconclusive_at(reason: Reason, from: Option<usize>) -> String {

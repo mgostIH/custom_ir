@@ -294,7 +294,16 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 (text, result)
             }
             Query::Assert(at_text, value_text, relation) => {
-                let (at, value) = (resolve_block(names, blocks, at_text)?, resolve_value(names, value_text)?);
+                let at = resolve_block(names, blocks, at_text)?;
+                // `%vs<0` names `%vs`: a signed operator needs a space before it.
+                let value = resolve_value(names, value_text).map_err(|error| {
+                    let unsigned_order = relation.as_ref().is_some_and(|(cmp, _)| matches!(cmp, Cmp::Ult | Cmp::Ule | Cmp::Ugt | Cmp::Uge));
+                    if unsigned_order && value_text.trim_end().ends_with('s') && error.starts_with("unknown value") {
+                        format!("{error} (hint: add a space before signed operators like '%v s< 0')")
+                    } else {
+                        error
+                    }
+                })?;
                 let mut compared = vec![(value, shown_value(value, value_text))];
                 if let Some((_, Operand2::Value(text))) = relation {
                     let other = resolve_value(names, text)?;
@@ -303,7 +312,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 let operands: Vec<Operand> = compared.iter().map(|&(id, _)| Operand::Value(id)).collect();
                 let name = &compared[0].1;
                 let (cmp, rhs, shown) = match relation {
-                    Some((cmp, Operand2::Constant(c))) => (*cmp, Rhs::Constant(c.clone()), format!("{name} {} {}", cmp.symbol(), literal(c))),
+                    Some((cmp, Operand2::Constant(c))) => (*cmp, Rhs::Constant(c.clone()), format!("{name} {} {}", cmp.symbol(), literal(*cmp, c))),
                     Some((cmp, Operand2::Value(_))) => (*cmp, Rhs::Value(&operands[1]), format!("{name} {} {}", cmp.symbol(), compared[1].1)),
                     None => (Cmp::Ne, Rhs::constant(0), format!("{name} != 0")),
                 };
@@ -359,9 +368,11 @@ fn bounds(value: AbsVal) -> String {
     format!("unsigned [{ulo:#x}, {uhi:#x}], signed [{slo}, {shi}], known zero {zero:#x} one {one:#x}")
 }
 
-/// An assertion constant as written back: negative in decimal, otherwise hexadecimal.
-fn literal(value: &BigInt) -> String {
-    if *value < BigInt::from(0u8) { value.to_string() } else { format!("{value:#x}") }
+/// An assertion constant as written back: decimal for signed comparisons and for
+/// negative values, otherwise hexadecimal.
+fn literal(cmp: Cmp, value: &BigInt) -> String {
+    let signed = matches!(cmp, Cmp::Slt | Cmp::Sle | Cmp::Sgt | Cmp::Sge);
+    if signed || *value < BigInt::from(0u8) { value.to_string() } else { format!("{value:#x}") }
 }
 
 fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {

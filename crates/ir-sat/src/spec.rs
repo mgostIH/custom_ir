@@ -8,7 +8,7 @@ use ir_core::{ast::{Access, Bits, Endian, Function, RegId, Width}, provenance::A
 mod exact;
 mod native;
 mod proof;
-pub use exact::exact;
+pub use exact::{HoudiniOptions, HoudiniStats, Synthesis, exact, exact_traced, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
 
 #[derive(Clone, Debug)]
@@ -110,6 +110,9 @@ pub struct LoopAnnotation {
     pub header: usize,
     /// Must return 1 at every arrival.
     pub invariant: Predicate,
+    /// Further conjuncts of the invariant, checked like it (for example clauses
+    /// synthesized by [`synthesize`] next to a user's invariant).
+    pub extra: Vec<Predicate>,
     /// Strictly decreases (in its order) from a cut point to the next one. With a
     /// measure at every cut point, termination is proved and the verdict is
     /// [`Verdict::ProvedEquivalent`]; otherwise [`Verdict::ProvedPartial`]. Every measure
@@ -245,6 +248,27 @@ pub struct ObligationProof {
     pub from: Option<usize>,
     pub case: Option<u64>,
     pub certificate: Certificate,
+}
+
+/// The cost of one inductive obligation query, whatever its outcome (see
+/// [`exact_traced`]): wall time and the solver work it added.
+#[derive(Clone, Debug)]
+pub struct ObligationTrace {
+    pub obligation: Obligation,
+    /// Start cut point (`None`: the entry).
+    pub from: Option<usize>,
+    pub case: Option<u64>,
+    /// `unsat`, `sat` or the reason the query was inconclusive.
+    pub outcome: String,
+    pub micros: u128,
+    /// CDCL work ticks, gates bit-blasted, divider and multiplier refinements of the
+    /// `sat-smt` solver; not sampled (`counted` false) for DRAT-certified queries,
+    /// whose CNF is blasted and solved separately.
+    pub counted: bool,
+    pub ticks: u64,
+    pub gates: u64,
+    pub div_refinements: u64,
+    pub mul_refinements: u64,
 }
 
 /// An inductive proof: the cut points, whether termination was proved, and the

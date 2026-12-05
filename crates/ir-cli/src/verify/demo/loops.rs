@@ -34,6 +34,10 @@ pub(super) fn block_at_pc(binary: &Function, pc: u64) -> Option<usize> {
 /// entry magnitudes, `r4` holds the sign source and `r5` selects the remainder; `sp` is
 /// the stack pointer the helper set up before the loop.
 pub(super) fn invariant(kind: Kind) -> String {
+    relation(kind, true)
+}
+
+fn relation(kind: Kind, full: bool) -> String {
     let signed = !matches!(kind, Kind::UnsignedDiv);
     let mut text = String::from(
         "fn @division_loop(%e0: bv32, %e1: bv32, %e13: bv32, %r0: bv32, %r1: bv32, %r2: bv32, %r3: bv32, \
@@ -59,29 +63,36 @@ pub(super) fn invariant(kind: Kind) -> String {
         "    %nonzero: bv1 = ne %d, 0:bv32\n    %divisor: bv1 = eq %r1, %d\n    %low: bv1 = ule 1:bv32, %r3\n    %high: bv1 = ule %r3, 32:bv32\n\
          \x20   %t: bv32 = lshr %n, %r3\n    %q: bv32 = udiv %t, %d\n    %r: bv32 = urem %t, %d\n    %rem_ok: bv1 = eq %r2, %r\n\
          \x20   %k: bv32 = sub 32:bv32, %r3\n    %top: bv32 = shl %n, %k\n    %want: bv32 = or %top, %q\n    %quo_ok: bv1 = eq %r0, %want\n\
-         \x20   %sp_ok: bv1 = eq %sp, %frame\n\
-         \x20   %a1: bv1 = and %nonzero, %divisor\n    %a2: bv1 = and %a1, %low\n    %a3: bv1 = and %a2, %high\n\
-         \x20   %a4: bv1 = and %a3, %rem_ok\n    %a5: bv1 = and %a4, %quo_ok\n    %a6: bv1 = and %a5, %sp_ok\n\
-         \x20   %a7: bv1 = and %a6, %sign_ok\n    %ok: bv1 = and %a7, %mode_ok\n    ret %ok\n}\n",
+         \x20   %sp_ok: bv1 = eq %sp, %frame\n",
     );
+    text.push_str(if full {
+        "    %a1: bv1 = and %nonzero, %divisor\n    %a2: bv1 = and %a1, %low\n    %a3: bv1 = and %a2, %high\n\
+         \x20   %a4: bv1 = and %a3, %rem_ok\n    %a5: bv1 = and %a4, %quo_ok\n    %a6: bv1 = and %a5, %sp_ok\n\
+         \x20   %a7: bv1 = and %a6, %sign_ok\n    %ok: bv1 = and %a7, %mode_ok\n    ret %ok\n}\n"
+    } else {
+        "    %ok: bv1 = and %rem_ok, %quo_ok\n    ret %ok\n}\n"
+    });
     text
 }
 
 /// The annotations of `kind`'s fixture loop (cut where the guest PC becomes `loop_pc`):
-/// the invariant above, the count `r3` as termination measure, and one split case per
-/// count so each step's shifts are constants.
-pub(super) fn division(kind: Kind, binary: &Function, loop_pc: u64) -> Result<Vec<LoopAnnotation>, String> {
+/// the [`invariant`] (with `full` false only its remainder and quotient relations, the
+/// core a `--houdini` user states; Houdini has to find the divisor, count, frame and
+/// sign clauses), the count `r3` as termination measure, and one split case per count
+/// so each step's shifts are constants.
+pub(super) fn division(kind: Kind, binary: &Function, loop_pc: u64, full: bool) -> Result<Vec<LoopAnnotation>, String> {
     let header = block_at_pc(binary, loop_pc).ok_or_else(|| format!("no unique loop head at {loop_pc:#x}"))?;
     let register = |r: u16| CutValue::Register(RegId(r));
     Ok(vec![LoopAnnotation {
         header,
         invariant: Predicate {
-            function: text::parse(&invariant(kind))?,
+            function: text::parse(&if full { invariant(kind) } else { relation(kind, false) })?,
             args: vec![
                 CutValue::Entry(R0), CutValue::Entry(R1), CutValue::Entry(SP),
                 register(0), register(1), register(2), register(3), register(4), register(5), CutValue::Register(SP),
             ],
         },
+        extra: Vec::new(),
         variant: Some(Measure {
             function: text::parse("fn @count(%r3: bv32) -> bv32 {\n  entry:\n    ret %r3\n}")?,
             args: vec![register(3)],
@@ -264,6 +275,7 @@ pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3], styl
         out.push(LoopAnnotation {
             header,
             invariant: Predicate { function: text::parse(&real_invariant(kind, phase, style))?, args: args.clone() },
+            extra: Vec::new(),
             variant: Some(Measure { function: text::parse(&measure)?, args: vec![register(3)], signed: false }),
             split: Some(Split { value: register(3), cases: (0..32).map(|k| 1u64 << k).collect() }),
         });

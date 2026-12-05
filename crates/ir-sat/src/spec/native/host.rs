@@ -162,6 +162,11 @@ impl<'a> Host<'a> {
         Self { contract, bus, memory, registers, stores, windows, window_count }
     }
 
+    /// The register bank as the run has left it so far.
+    pub(super) fn registers(&self) -> &BTreeMap<RegId, Bits> {
+        self.registers
+    }
+
     fn transfer(
         &mut self,
         address: u64,

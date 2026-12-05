@@ -56,6 +56,7 @@ fn contract(invariant: &str, variant: Option<&str>) -> Result<Contract, String> 
                 function: parse(invariant)?,
                 args: vec![CutValue::Entry(RegId(0)), CutValue::Entry(RegId(1)), CutValue::Param(0), CutValue::Param(1)],
             },
+            extra: Vec::new(),
             variant: variant
                 .map(|text| Ok::<_, String>(Measure { function: parse(text)?, args: vec![CutValue::Param(0)], signed: false }))
                 .transpose()?,
@@ -239,6 +240,7 @@ fn register_contract(
             Ok::<_, String>(LoopAnnotation {
                 header: *header,
                 invariant: Predicate { function: parse(invariant)?, args: args.clone() },
+                extra: Vec::new(),
                 variant: measure
                     .map(|text| Ok::<_, String>(Measure { function: parse(text)?, args: Vec::new(), signed: false }))
                     .transpose()?,

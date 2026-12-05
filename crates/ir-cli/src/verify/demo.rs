@@ -176,8 +176,16 @@ pub(super) fn load(
     Ok(Loaded { binary, spec, contract, samples, export })
 }
 
-/// Built-in loop annotations of a demo (`verify --demo NAME --inductive`).
-pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Function, style: Style) -> Result<Vec<LoopAnnotation>, String> {
+/// Built-in loop annotations of a demo (`verify --demo NAME --inductive`). With `core`
+/// (`--houdini`), only the fixture loop's remainder and quotient relations, for Houdini
+/// to complete.
+pub(super) fn loop_annotations(
+    name: &str,
+    real: Option<&Path>,
+    binary: &Function,
+    style: Style,
+    core: bool,
+) -> Result<Vec<LoopAnnotation>, String> {
     let kind = match Demo::named(name)? {
         Demo::Helper(kind @ (Kind::SignedDiv | Kind::UnsignedDiv | Kind::SignedRem)) => kind,
         Demo::GetCamera | Demo::SetCamera | Demo::Checksum | Demo::Search | Demo::Helper(Kind::Sanitize | Kind::Item) => {
@@ -191,8 +199,11 @@ pub(super) fn loop_annotations(name: &str, real: Option<&Path>, binary: &Functio
         // The fixture's helpers share __udivsi3's loop, which starts after four instructions.
         let elf = parse_elf(FIXTURE_ELF)?;
         let udiv = elf.symbol_by_name("__udivsi3").ok_or("missing __udivsi3 in ELF")?.address() & !1;
-        return loops::division(kind, binary, udiv + 8);
+        return loops::division(kind, binary, udiv + 8, !core);
     };
+    if core {
+        return Err("--inductive --houdini has a built-in core relation for the offline fixture only; use --houdini alone for automatic invariants".into());
+    }
     // The real helpers' loops carry the ELF's local labels Loop1..Loop3.
     let images = read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;

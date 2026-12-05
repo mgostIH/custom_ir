@@ -215,6 +215,7 @@ fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop) -> 
     Ok(LoopAnnotation {
         header,
         invariant: Predicate { function: function(&invariant.ir, "invariant")?, args: args(invariant.args)? },
+        extra: Vec::new(),
         variant: variant.map(|m| Ok::<_, String>(Measure { function: function(&m.ir, "variant")?, args: args(m.args)?, signed: m.signed }))
             .transpose()?,
         split: split.map(|s| {

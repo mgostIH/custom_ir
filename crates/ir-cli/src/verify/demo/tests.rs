@@ -1,6 +1,6 @@
 use ir_sat::spec::{
-    Case, Certificate, DifferentialOptions, ExactLimits, Obligation, StepReplay, Verdict, differential, differential_with_register_cases,
-    exact, replay,
+    Case, Certificate, DifferentialOptions, ExactLimits, HoudiniOptions, Obligation, StepReplay, Verdict, differential,
+    differential_with_register_cases, exact, replay, synthesize,
 };
 
 use super::*;
@@ -174,12 +174,39 @@ fn hold_effect_dispatches_to_sanitizer_and_reads_table() -> Result<(), String> {
 fn division_helpers_prove_inductively() -> Result<(), String> {
     for name in ["__udivsi3", "__divsi3", "__modsi3"] {
         let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
-        contract.loops = loop_annotations(name, None, &binary, Style::Quotient)?;
+        contract.loops = loop_annotations(name, None, &binary, Style::Quotient, false)?;
         let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
         assert!(
             matches!(&verdict, Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } if proof.termination),
             "{name}: {verdict:?}"
         );
+    }
+    Ok(())
+}
+
+/// Hybrid Houdini: a fixture division loop's remainder and quotient relations alone are
+/// not inductive; the clauses synthesized from concrete runs complete them into a
+/// terminating proof, including the divisor, count and sign clauses the core leaves out.
+#[test]
+fn houdini_completes_the_division_core_relation() -> Result<(), String> {
+    for (name, wanted) in [
+        ("__udivsi3", &["r1 == r1@entry", "r3 != 0", "r3 <=u 0x20"][..]),
+        ("__divsi3", &["r1 == |r1@entry|", "r4 == r0@entry ^ r1@entry", "r3 <=u 0x20"]),
+    ] {
+        let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
+        contract.loops = loop_annotations(name, None, &binary, Style::Quotient, true)?;
+        let core_only = exact(&binary, &spec, &contract, ExactLimits::default())?;
+        assert!(matches!(core_only, Verdict::InvariantFailed(_)), "{name}: {core_only:?}");
+        let found = synthesize(&binary, &spec, &contract, ExactLimits::default(), HoudiniOptions::default())?;
+        assert!(
+            matches!(&found.verdict, Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } if proof.termination),
+            "{name}: {:?}",
+            found.verdict
+        );
+        let clauses = &found.clauses[&contract.loops[0].header];
+        for wanted in wanted {
+            assert!(clauses.iter().any(|c| c == wanted), "{name}: {wanted}: {clauses:?}");
+        }
     }
     Ok(())
 }
@@ -193,7 +220,7 @@ fn division_helpers_prove_inductively() -> Result<(), String> {
 fn division_loop_refutations_replay() -> Result<(), String> {
     let name = "__udivsi3";
     let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
-    contract.loops = loop_annotations(name, None, &binary, Style::Quotient)?;
+    contract.loops = loop_annotations(name, None, &binary, Style::Quotient, false)?;
     let mutant = load(name, None, true, false, 4096, false)?.spec;
     let Verdict::Counterexample(item) = exact(&binary, &mutant, &contract, ExactLimits::default())? else {
         return Err("the mutant spec is not refuted by a counterexample".into());
@@ -298,7 +325,7 @@ fn multiplicative_and_quotient_phase_three_invariants_agree() -> Result<(), Stri
 #[test]
 fn the_multiplicative_invariant_needs_a_real_quotient_register() -> Result<(), String> {
     let fixture = load("__udivsi3", None, false, false, 4096, false)?;
-    let error = loop_annotations("__udivsi3", None, &fixture.binary, Style::Multiplicative).err().ok_or("fixture accepted")?;
+    let error = loop_annotations("__udivsi3", None, &fixture.binary, Style::Multiplicative, false).err().ok_or("fixture accepted")?;
     assert!(error.contains("--real"), "{error}");
     let error = loops::real_division(Kind::SignedRem, &fixture.binary, [0; 3], Style::Multiplicative).err().ok_or("__modsi3 accepted")?;
     assert!(error.contains("quotient register"), "{error}");
