@@ -7,7 +7,8 @@
 //! or wraps the address space faults, which ends the run and exposes RAM but not registers.
 //! Input reads, device events and barriers remain ordered observations whose host
 //! responses are shared by ordinal. Calls follow an explicit [`CallContract`] (rejected
-//! without one); traps and floating point are rejected.
+//! without one). Floating-point operations are exact; traps, floating-point ones
+//! included, are rejected unless no input reaches them.
 //!
 //! Loops are unrolled up to [`RamLimits::max_blocks`] block entries per path. A path cut by
 //! a budget makes the check inconclusive (an error), never an equivalence. Counterexamples
