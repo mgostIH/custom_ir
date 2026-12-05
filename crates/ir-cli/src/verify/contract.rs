@@ -220,7 +220,7 @@ fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop) -> 
         split: split.map(|s| {
             let value = cut_value(s.value)?;
             match (s.lo, s.hi, s.cases) {
-                (Some(lo), Some(hi), None) => Ok(Split::range(value, lo.get("split low")?, hi.get("split high")?)),
+                (Some(lo), Some(hi), None) => Split::range(value, lo.get("split low")?, hi.get("split high")?),
                 (None, None, Some(cases)) => Ok(Split {
                     value, cases: cases.into_iter().map(|c| c.get("split case")).collect::<Result<_, String>>()?,
                 }),
@@ -273,6 +273,7 @@ pub(super) fn describe_failure(failure: &InvariantFailure) -> String {
             spec.outputs.iter().map(format_bits).collect::<Vec<_>>().join(", "),
             spec.preserved.iter().map(format_bits).collect::<Vec<_>>().join(", ")),
         StepReplay::Failed(error) => writeln!(text, "replay: the step failed: {error}"),
+        StepReplay::SpecFailed { binary, error } => writeln!(text, "replay: the step exited with outputs {:?}; the spec's replay failed: {error}", binary.outputs.iter().map(format_bits).collect::<Vec<_>>()),
         StepReplay::UncutCycle { from, to } => writeln!(text, "replay: the step took bb{from} -> bb{to}, which closes a cycle avoiding every cut point"),
         StepReplay::Start { invariant } => writeln!(text, "replay: the start state's invariant is {invariant}, with the split value outside the cases"),
     };

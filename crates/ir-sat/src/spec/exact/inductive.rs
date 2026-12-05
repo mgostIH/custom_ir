@@ -7,20 +7,18 @@ use ir_core::ast::{self, Bits, Function, Op, RegId, ValueId};
 use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
-    Engine, Entry, Side, State, Summary, inconclusive, is_false, raw_word, read_bytes, DRAT_ROM_LIMIT,
+    Engine, Entry, Registers, Side, State, Summary, inconclusive, is_false, raw_word, read_bytes, DRAT_ROM_LIMIT,
     MAX_SYMBOLIC_WORK,
 };
 use crate::frontier::{back_edge, rpo_ranks};
 use crate::spec::{
     Case, Certificate, Contract, CutState, CutValue, ExactLimits, InductiveProof, InvariantFailure, LoopAnnotation,
-    MemoryWord, Obligation, ObligationProof, RegionKind, StepReplay, Verdict,
+    MAX_SPLIT_CASES, MemoryWord, Obligation, ObligationProof, RegionKind, StepReplay, Verdict,
     native::{StepEnd, spec_observations, step},
     proof::{Certified, query},
 };
 use crate::word::{self, bits_of, bv_of, is_set};
 
-/// Most cases one split may enumerate.
-const MAX_SPLIT_CASES: usize = 4096;
 
 /// The checked annotations: cut blocks, which blocks run before any cut point, and
 /// whether anything after one writes memory.
@@ -34,6 +32,11 @@ struct Plan<'a> {
     writes_after_cuts: bool,
     /// Registers some block a cut point reaches writes (the others keep their value).
     registers_after_cuts: BTreeSet<RegId>,
+    /// Registers defined on every path into each block, and each register's width.
+    defined: Vec<BTreeSet<RegId>>,
+    widths: BTreeMap<RegId, ast::Width>,
+    /// For each block, the cut points it is reachable from (itself included if a cut).
+    reached_from: Vec<BTreeSet<usize>>,
     /// Termination is proved only with a measure at every cut point.
     termination: bool,
 }
@@ -45,6 +48,51 @@ fn successors(block: &ast::Block) -> Vec<usize> {
         ast::Term::Call { continuation, .. } => vec![continuation.block.0 as usize],
         ast::Term::Return(_) | ast::Term::IndirectJump { .. } | ast::Term::TrapExit(_) => Vec::new(),
     }
+}
+
+/// Registers defined on every path into each block, and each register's width.
+type Defined = (Vec<BTreeSet<RegId>>, BTreeMap<RegId, ast::Width>);
+
+/// The registers defined on every path from the entry into each block (the contract's
+/// at the entry, plus every register a block writes), and each register's width.
+fn defined_registers(binary: &Function, contract: &Contract) -> Result<Defined, String> {
+    let n = binary.blocks.len();
+    let mut widths: BTreeMap<RegId, ast::Width> = contract.registers.iter().map(|(&r, init)| (r, init.width())).collect();
+    let mut writes = vec![BTreeSet::new(); n];
+    let mut preds = vec![Vec::new(); n];
+    for (index, block) in binary.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Op::WriteReg(reg, width) = inst.op {
+                if *widths.entry(reg).or_insert(width) != width {
+                    return Err(format!("r{} is written at different widths", reg.0));
+                }
+                writes[index].insert(reg);
+            }
+        }
+        for to in successors(block) {
+            preds[to].push(index);
+        }
+    }
+    let entry: BTreeSet<RegId> = contract.registers.keys().copied().collect();
+    let every: BTreeSet<RegId> = widths.keys().copied().collect();
+    let mut defined = vec![every; n];
+    defined[0] = entry.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for index in 0..n {
+            let mut into = if index == 0 { entry.clone() } else { widths.keys().copied().collect() };
+            for &pred in &preds[index] {
+                let out: BTreeSet<RegId> = defined[pred].union(&writes[pred]).copied().collect();
+                into = into.intersection(&out).copied().collect();
+            }
+            if into != defined[index] {
+                defined[index] = into;
+                changed = true;
+            }
+        }
+    }
+    Ok((defined, widths))
 }
 
 impl<'a> Plan<'a> {
@@ -113,9 +161,22 @@ impl<'a> Plan<'a> {
             .flat_map(|(block, _)| block.insts.iter().filter_map(|i| if let Op::WriteReg(reg, _) = i.op { Some(reg) } else { None }))
             .collect();
         let termination = loops.values().all(|a| a.variant.is_some());
+        let (defined, widths) = defined_registers(binary, contract)?;
+        let mut reached_from = vec![BTreeSet::new(); n];
+        for &cut in loops.keys() {
+            let mut seen = vec![false; n];
+            let mut work = vec![cut];
+            while let Some(block) = work.pop() {
+                if std::mem::replace(&mut seen[block], true) {
+                    continue;
+                }
+                reached_from[block].insert(cut);
+                work.extend(successors(&binary.blocks[block]));
+            }
+        }
         let plan = Plan {
             loops, cuts, uncut, before_cuts: after.iter().map(|&a| !a).collect(), writes_after_cuts, registers_after_cuts,
-            termination,
+            defined, widths, reached_from, termination,
         };
         plan.check_annotations(binary, contract)?;
         Ok(plan)
@@ -308,21 +369,26 @@ pub(super) fn prove(binary: &Function, spec: &Function, contract: &Contract, lim
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
     let start = engine.start(binary, &entry, Side::Binary);
     let (cuts, uncut) = (plan.cuts.clone(), plan.uncut.clone());
-    let (exits, arrivals) = engine.explore(binary, 0, start, &entry, Side::Binary, limits, &cuts, &uncut)?;
+    let (exits, arrivals) = if cuts[0] {
+        // An annotated entry block: the entry state arrives there before its body runs.
+        (Summary::new(&mut engine.s), vec![(0, start)])
+    } else {
+        engine.explore(binary, 0, start, &entry, Side::Binary, limits, &cuts, &uncut)?
+    };
     let mut prover = Prover {
         engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(),
     };
     if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
         return Ok(failure);
     }
-    // The state every cut point starts from (only reachable cut points need one).
-    if let Some(base) = prover.base(arrivals)? {
-        let headers: Vec<usize> = prover.plan.loops.keys().copied().collect();
-        for header in headers {
-            let state = prover.fresh(header, &base)?;
-            if let Some(failure) = prover.cut(header, state)? {
-                return Ok(failure);
-            }
+    // Each cut point starts from the entry paths of the cut points it is reachable from
+    // (a cut point no entry path reaches has no obligations).
+    let headers: Vec<usize> = prover.plan.loops.keys().copied().collect();
+    for header in headers {
+        let Some(base) = prover.base(header, &arrivals) else { continue };
+        let state = prover.fresh(header, &base)?;
+        if let Some(failure) = prover.cut(header, state)? {
+            return Ok(failure);
         }
     }
     let proof = InductiveProof {
@@ -343,34 +409,40 @@ impl Prover<'_> {
         &mut self.engine.s
     }
 
-    /// The entry-path states merged over every arrival at a cut point.
-    fn base(&mut self, arrivals: Vec<(usize, State)>) -> Result<Option<State>, String> {
-        let mut states = arrivals.into_iter().map(|(_, state)| state);
-        let Some(mut base) = states.next() else { return Ok(None) };
-        for state in states {
-            if !base.registers.keys().eq(state.registers.keys()) {
-                return Err("cut points are reached with different defined registers".into());
-            }
+    /// The entry-path states at the cut points `header` is reachable from, merged: the
+    /// registers defined on all of them, and the values computed on all of them (every
+    /// value a later block uses dominates it, so it is on each such path).
+    fn base(&mut self, header: usize, arrivals: &[(usize, State)]) -> Option<State> {
+        let from = &self.plan.reached_from[header];
+        let mut states = arrivals.iter().filter(|(cut, _)| from.contains(cut)).map(|(_, state)| state.clone());
+        let mut base = states.next()?;
+        for mut state in states {
+            base.registers.retain(|reg, _| state.registers.contains_key(reg));
+            state.registers.retain(|reg, _| base.registers.contains_key(reg));
             // Store events never occur without observed regions; join ignores them then.
             base.join(&mut self.engine.s, state);
         }
-        Ok(Some(base))
+        Some(base)
     }
 
-    /// A fresh state at `header`: unconstrained registers, parameters and values of
-    /// blocks a cut point reaches; entry-path values of blocks before every cut point;
-    /// unconstrained writable memory if anything after a cut point writes memory.
+    /// A fresh state at `header`: the registers defined on every path into it,
+    /// unconstrained if a block a cut point reaches writes them; unconstrained
+    /// parameters and values of blocks a cut point reaches; entry-path values of blocks
+    /// before every cut point (unconstrained where the entry paths do not all compute
+    /// them); unconstrained writable memory if anything after a cut point writes memory.
     fn fresh(&mut self, header: usize, base: &State) -> Result<State, String> {
         let binary = self.binary;
         let s = &mut self.engine.s;
-        // A register no block after a cut point writes keeps its entry-path value.
-        let registers = base.registers.iter().map(|(&reg, &value)| {
-            if !self.plan.registers_after_cuts.contains(&reg) {
-                return (reg, value);
-            }
-            let width = s.width(value);
-            (reg, s.declare_bv(&format!("cut{header}_r{}", reg.0), width))
-        }).collect();
+        let mut registers = Registers::new();
+        for &reg in &self.plan.defined[header] {
+            let value = if self.plan.registers_after_cuts.contains(&reg) {
+                s.declare_bv(&format!("cut{header}_r{}", reg.0), u32::from(self.plan.widths[&reg].bits()))
+            } else {
+                // Only entry paths write it, and each defines it before the cut point.
+                *base.registers.get(&reg).ok_or_else(|| format!("r{} is undefined on an entry path to bb{header}", reg.0))?
+            };
+            registers.insert(reg, value);
+        }
         // Function parameters are bound once, at entry.
         let mut values: HashMap<ValueId, Term> =
             binary.params.iter().filter_map(|p| base.values.get(&p.id).map(|&v| (p.id, v))).collect();
@@ -378,9 +450,11 @@ impl Prover<'_> {
             let bindings = block.params.iter().chain(block.insts.iter().flat_map(|i| &i.results));
             if self.plan.before_cuts[index] && index != header {
                 for binding in bindings {
-                    if let Some(&value) = base.values.get(&binding.id) {
-                        values.insert(binding.id, value);
-                    }
+                    let value = match base.values.get(&binding.id) {
+                        Some(&value) => value,
+                        None => s.declare_bv(&format!("cut{header}_v{}", binding.id.0), u32::from(binding.width.bits())),
+                    };
+                    values.insert(binding.id, value);
                 }
             } else {
                 for binding in bindings {
@@ -461,6 +535,9 @@ impl Prover<'_> {
             Some(split) => {
                 let value = self.cut_value(header, start_state, split.value)?;
                 let width = self.engine.s.width(value);
+                if let Some(&c) = split.cases.iter().find(|&&c| width < 64 && c >> width != 0) {
+                    return Err(format!("bb{header} split case {c} exceeds its {width}-bit value"));
+                }
                 let cases: Vec<_> = split.cases.iter().map(|&c| {
                     let k = self.engine.s.bv_u64(c, width);
                     Some((self.engine.s.eq(value, k), c))
@@ -623,15 +700,20 @@ impl Prover<'_> {
         let replay = if obligation == Obligation::SplitRange {
             let Some(cut) = &from else { return Err("split range obligation without a cut point".into()) };
             StepReplay::Start { invariant: self.concrete_invariant(cut.header, &inputs, cut)? }
+        } else if from.is_none() && self.plan.cuts[0] {
+            // An annotated entry block: the entry state itself is the arrival.
+            let params = self.binary.blocks[0].params.iter().map(|p| values.get(&p.id).cloned().ok_or("unbound entry parameter")).collect::<Result<_, _>>()?;
+            let arrived = CutState { header: 0, state, params };
+            let invariant = self.concrete_invariant(0, &inputs, &arrived)?;
+            StepReplay::Arrived { header: 0, state: arrived, invariant, measure_before: None, measure_after: None }
         } else {
             match step(self.binary, contract, block, values, &state, &inputs.registers, &self.plan.cuts, &self.plan.uncut, budget) {
                 Err(error) => StepReplay::Failed(error),
                 Ok(StepEnd::Uncut { from, to }) => StepReplay::UncutCycle { from, to },
-                Ok(StepEnd::Exit(binary)) => {
-                    let spec = spec_observations(self.spec_function, contract, &inputs, budget)
-                        .map_err(|e| format!("spec replay of the witness: {e}"))?;
-                    StepReplay::Exited { binary, spec }
-                }
+                Ok(StepEnd::Exit(binary)) => match spec_observations(self.spec_function, contract, &inputs, budget) {
+                    Ok(spec) => StepReplay::Exited { binary, spec },
+                    Err(error) => StepReplay::SpecFailed { binary, error },
+                },
                 Ok(StepEnd::Cut { block, params, state }) => {
                     let arrived = CutState { header: block, state, params };
                     let invariant = self.concrete_invariant(block, &inputs, &arrived)?;
@@ -655,6 +737,7 @@ impl Prover<'_> {
                 !(if signed { a.slt(&b) } else { a.ult(&b) })
             }
             (StepReplay::Exited { binary, spec }, Obligation::Postcondition) => binary != spec,
+            (StepReplay::SpecFailed { .. }, Obligation::Postcondition) => true,
             (StepReplay::Failed(_), Obligation::Fault | Obligation::Postcondition) => true,
             (StepReplay::UncutCycle { .. }, Obligation::UncutCycle) => true,
             _ => false,

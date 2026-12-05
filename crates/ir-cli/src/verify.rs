@@ -52,9 +52,12 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             let origin = if checkout.is_some() { "real paired ELF/ROM" } else { "embedded offline fixture" };
             writeln!(out, "Demo: {name} ({origin}{})\nView: {layer} of {view}\nDomain: {domain}", if mutant { ", mutant spec" } else { "" })?;
             if let Some(cli::EntryRange { register, lo, hi }) = entry_range {
-                let Some(ir_sat::spec::WordInit::Range { width, .. }) = contract.registers.get(&register).cloned() else {
+                let Some(ir_sat::spec::WordInit::Range { width, lo: was_lo, hi: was_hi }) = contract.registers.get(&register).cloned() else {
                     return Err(format!("{name} has no ranged entry register r{}", register.0).into());
                 };
+                if lo < was_lo || hi > was_hi {
+                    return Err(format!("--entry-range must narrow r{}'s domain {was_lo:#x}..={was_hi:#x}", register.0).into());
+                }
                 contract.registers.insert(register, ir_sat::spec::WordInit::Range { width, lo, hi });
                 narrowed = Some((register, lo..=hi));
                 writeln!(out, "Entry range: r{} in {lo:#x}..={hi:#x} (narrowed domain)", register.0)?;
@@ -424,6 +427,8 @@ entry:
         assert_eq!(status, Outcome::Success, "{out}");
         assert!(out.contains("Entry range: r0 in 0x0..=0xffff") && out.contains("PROVED EQUIVALENT"), "{out}");
         assert!(run(&["--demo", "CalculateChecksum", "--inductive"]).is_err());
+        // Review regression: a range reaching outside the demo's domain was accepted.
+        assert!(run(&["--demo", "SetCameraCoords", "--entry-range", "r0=65535:65536"]).is_err());
         Ok(())
     }
 
@@ -492,6 +497,9 @@ entry:
         assert!(out.contains("INVARIANT FAILED") && out.contains("SplitRange"), "{out}");
         let range = serde_json::json!({"value": {"param": 0}, "lo": 0, "cases": [1]});
         assert!(run_with(&contract(INVARIANT, true, Some(range))?).is_err());
+        // Review regression: a huge range was materialized before its size was checked.
+        let huge = serde_json::json!({"value": {"param": 0}, "lo": 0, "hi": "0xffffffffffffffff"});
+        assert!(run_with(&contract(INVARIANT, true, Some(huge))?).is_err());
         Ok(())
     }
 

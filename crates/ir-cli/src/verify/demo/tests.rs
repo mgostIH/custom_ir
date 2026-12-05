@@ -221,7 +221,7 @@ fn division_loop_refutations_replay() -> Result<(), String> {
         match &failure.replay {
             StepReplay::Exited { binary, spec } => assert_ne!(binary, spec),
             StepReplay::Arrived { header, invariant, .. } => assert!(*header == 10 && !invariant),
-            other @ (StepReplay::Failed(_) | StepReplay::UncutCycle { .. } | StepReplay::Start { .. }) => {
+            other @ (StepReplay::Failed(_) | StepReplay::SpecFailed { .. } | StepReplay::UncutCycle { .. } | StepReplay::Start { .. }) => {
                 return Err(format!("unexpected replay {other:?}"));
             }
         }

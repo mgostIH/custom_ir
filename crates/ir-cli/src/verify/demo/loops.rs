@@ -87,7 +87,7 @@ pub(super) fn division(kind: Kind, binary: &Function, loop_pc: u64) -> Result<Ve
             args: vec![register(3)],
             signed: false,
         }),
-        split: Some(Split::range(register(3), 1, 32)),
+        split: Some(Split::range(register(3), 1, 32)?),
     }])
 }
 

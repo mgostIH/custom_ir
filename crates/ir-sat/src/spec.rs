@@ -135,9 +135,17 @@ pub struct Measure { pub function: Function, pub args: Vec<CutValue>, pub signed
 #[derive(Clone, Debug)]
 pub struct Split { pub value: CutValue, pub cases: Vec<u64> }
 
+/// Most cases one split may list.
+pub const MAX_SPLIT_CASES: usize = 4096;
+
 impl Split {
-    /// Every value from `lo` to `hi`, inclusive.
-    pub fn range(value: CutValue, lo: u64, hi: u64) -> Self { Self { value, cases: (lo..=hi).collect() } }
+    /// Every value from `lo` to `hi`, inclusive (at most [`MAX_SPLIT_CASES`]).
+    pub fn range(value: CutValue, lo: u64, hi: u64) -> Result<Self, String> {
+        if lo > hi || hi - lo >= MAX_SPLIT_CASES as u64 {
+            return Err(format!("a split range covers 1 to {MAX_SPLIT_CASES} values, not {lo}..={hi}"));
+        }
+        Ok(Self { value, cases: (lo..=hi).collect() })
+    }
 }
 
 /// A value of the state at a cut point.
@@ -204,6 +212,9 @@ pub enum StepReplay {
     Exited { binary: Observations, spec: Observations },
     /// The step ended unsuccessfully.
     Failed(String),
+    /// The step exited with these observations, and the spec's replay of the entry
+    /// inputs failed (a trap, a wrong exit, an invalid access, or its block budget).
+    SpecFailed { binary: Observations, error: String },
     /// The step took the edge `from -> to`, closing a cycle that avoids every cut point.
     UncutCycle { from: usize, to: usize },
     /// The start state itself (split range obligation): its invariant value.
