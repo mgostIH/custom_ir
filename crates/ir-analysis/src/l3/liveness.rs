@@ -152,7 +152,7 @@ struct ResultUses {
 
 impl ResultUses {
     fn recover(summary: &BoundSummary) -> Result<Self, String> {
-        let spec = &summary.spec;
+        let spec = summary.scalar_spec()?;
         let contract = &summary.record.contract;
         let graph = SliceGraph::new(spec)?;
         let registers = |params: &BTreeSet<ValueId>| {

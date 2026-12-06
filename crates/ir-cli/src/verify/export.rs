@@ -24,6 +24,7 @@ pub(super) struct Source {
     pub body_len: u64,
     pub rom: Vec<u8>,
     pub catalog: BTreeMap<Address, (String, u64)>,
+    pub readonly: Vec<(u64, usize)>,
     pub spec_text: String,
     pub projection: SummaryContract,
     pub footprint: SummaryFootprint,
@@ -73,22 +74,25 @@ impl Source {
     }
 
     /// Seals and appends the receipt with `verification` as its evidence.
-    pub(super) fn write(self, dir: &Path, verification: Verification) -> Result<VerifiedSummary, String> {
-        let Self { name, entry, body_len, rom, catalog, spec_text, projection, footprint } = self;
+    pub(super) fn write(self, dir: &Path, verification: Verification) -> Result<BoundSummary, String> {
+        let Self { name, entry, body_len, rom, catalog, readonly, spec_text, projection, footprint } = self;
         let fetch = |entry: Address, len: u64| {
             if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
                 return Err(format!("summary extent does not match executable ELF function {entry:?}"));
             }
             rom_bytes(&rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
         };
-        let summary = VerifiedSummary::seal(
+        let ranges = readonly.into_iter().map(|(base, len)| Ok((base, rom_bytes(&rom, base, len)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+        let bound = VerifiedSummary::seal_with_readonly(
             entry.into(), &rom, fetch(entry, body_len)?, format!("specs/{name}.ir"), &spec_text,
-            projection, verification, footprint, &AAPCS,
+            projection, verification, footprint, &AAPCS, &image,
         )?;
-        append(dir, &summary, &spec_text, |project| {
-            project.bind_summaries(&rom, "gba", "aapcs", &AAPCS, fetch).map(|_| ())
+        append(dir, &bound.record, &spec_text, |project| {
+            project.bind_summaries_with_readonly(&rom, "gba", "aapcs", &AAPCS, &ranges, fetch).map(|_| ())
         })?;
-        Ok(summary)
+        Ok(bound)
     }
 }
 
@@ -110,7 +114,7 @@ pub(super) fn from_contract(
     }
     // Widths, regions and the interface first: what follows assumes them valid.
     contract.validate(binary, spec)?;
-    let (entry, body_len, catalog) = {
+    let (entry, body_len, catalog, readonly) = {
         let elf = parse_elf(elf)?;
         let cartridge = ExecutableRom::new(&elf, &rom)?;
         let entry = cartridge.select(&[symbol.to_owned()], &[], None)?.roots[0];
@@ -118,7 +122,7 @@ pub(super) fn from_contract(
         let body_len = catalog.get(&entry).map(|(_, len)| *len)
             .ok_or_else(|| format!("{symbol} is not an executable ELF function with a size"))?;
         contract_rom_bytes(contract, cartridge.readonly())?;
-        (entry, body_len, catalog)
+        (entry, body_len, catalog, cartridge.readonly().iter().map(|&(base, bytes)| (base, bytes.len())).collect())
     };
     if !matches!(contract.binary_exit, BinaryExit::Indirect(_)) {
         return Err("receipts need the machine return: declare an indirect binary exit to the fixed LR".into());
@@ -243,7 +247,7 @@ pub(super) fn from_contract(
         }
     }
     let stack = if below_sp == 0 { SummaryStack::None } else { SummaryStack::AbiPrivate { below_sp } };
-    spec_reads_within(spec, &memory_reads)?;
+    spec_reads_within(spec, contract.spec_bus, &memory_reads)?;
     // May-clobbers: every register the guest writes and the contract does not preserve or
     // map as a result, and the PC the return changes.
     let result_registers: BTreeSet<u16> = results.iter().map(|b| b.register).collect();
@@ -282,7 +286,7 @@ pub(super) fn from_contract(
         preconditions, stack, bus: SummaryBus::Gba,
     };
     let footprint = SummaryFootprint { register_reads, register_writes, memory_reads, memory_writes, ..SummaryFootprint::default() };
-    Ok(Source { name: symbol.to_owned(), entry, body_len, rom, catalog, spec_text, projection, footprint })
+    Ok(Source { name: symbol.to_owned(), entry, body_len, rom, catalog, readonly, spec_text, projection, footprint })
 }
 
 fn names(registers: impl Iterator<Item = u16>) -> String {
@@ -331,9 +335,9 @@ fn register_flow(f: &Function) -> (BTreeSet<RegId>, BTreeSet<RegId>) {
 /// export generalizes the guest's SP, not an address in the spec, so a spec read of
 /// the proof's private window (or anything else outside the envelope) refuses, as does
 /// a spec store or a computed spec address.
-fn spec_reads_within(spec: &Function, envelope: &[ByteRange]) -> Result<(), String> {
-    let constants: BTreeMap<_, u64> = spec.blocks.iter().flat_map(|b| &b.insts)
-        .filter_map(|inst| if let Op::Const(bits) = &inst.op { Some((inst.results.first()?.id, bits.low_u64())) } else { None })
+fn spec_reads_within(spec: &Function, bus: Bus, envelope: &[ByteRange]) -> Result<(), String> {
+    let constants: BTreeMap<_, _> = spec.blocks.iter().flat_map(|b| &b.insts)
+        .filter_map(|inst| if let Op::Const(bits) = &inst.op { Some((inst.results[0].id, bits)) } else { None })
         .collect();
     for inst in spec.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::WriteMem(_) = inst.op {
@@ -341,10 +345,12 @@ fn spec_reads_within(spec: &Function, envelope: &[ByteRange]) -> Result<(), Stri
         }
         let Op::ReadMem(access) = inst.op else { continue };
         let address = match inst.args.first() {
-            Some(Operand::Imm(bits)) => Some(bits.low_u64()),
+            Some(Operand::Imm(bits)) => Some(bits),
             Some(Operand::Value(id)) => constants.get(id).copied(),
             None => None,
-        }.ok_or("the spec reads memory at a computed address; only fixed spec addresses inside the read envelope export")?;
+        }.filter(|bits| bits.width().bits() <= 64)
+            .ok_or("the spec reads memory at a computed or wide address; only fixed spec addresses inside the read envelope export")?;
+        let address = bus.physical(address.low_u64(), access)?;
         let end = address.checked_add(u64::from(access.width.bits() / 8)).ok_or("spec read wraps the address space")?;
         if !envelope.iter().any(|r| r.start <= address && end <= r.end) {
             return Err(format!("the spec reads {address:#010x}, outside the contract's arbitrary or immutable read regions"));
@@ -375,13 +381,14 @@ fn contract_rom_bytes(contract: &Contract, spans: &[(u64, &[u8])]) -> Result<(),
 
 /// Whether `check`/`verify --callee-summary` (the L3 ABI-private projection) can
 /// substitute the written receipt at direct calls: exportable is not substitutable.
-pub(super) fn substitution(receipt: &VerifiedSummary, spec: &Function) -> String {
-    let bound = BoundSummary::without_image(receipt.clone(), spec.clone());
-    match ir_analysis::l3::substitutable(&bound, &AAPCS) {
-        Ok(()) if receipt.contract.preconditions.is_empty() => "Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls".into(),
-        Ok(()) => "Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls, behind its precondition guard".into(),
-        Err(_) if !receipt.footprint.memory_reads.is_empty() && receipt.footprint.memory_writes.is_empty() =>
-            "Substitution: requires matched immutable coverage of all absolute reads, pure spec and ABI checks at the call".into(),
+pub(super) fn substitution(bound: &BoundSummary) -> String {
+    match ir_analysis::l3::substitutable(bound, &AAPCS) {
+        Ok(()) => {
+            let guard = if bound.record.contract.preconditions.is_empty() { "" } else { ", behind its precondition guard" };
+            let memory = if bound.record.footprint.memory_reads.is_empty() { "" }
+                else { "; the caller must admit the same sealed immutable bytes" };
+            format!("Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls{guard}{memory}")
+        }
         Err(reason) => format!("Substitution: exported, but L3 substitution keeps calls to it ({reason})"),
     }
 }

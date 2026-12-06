@@ -375,7 +375,7 @@ impl Checker<'_> {
             }
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
             | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) => {
-                pure(inst, &args)
+                pure(inst, &args, self.window > 0)
             }
         };
         for (binding, value) in inst.results.iter().zip(results) {
@@ -402,6 +402,7 @@ impl Checker<'_> {
     /// behavior instead of the relocated one. An input-dependent one is recorded for the
     /// exact window query.
     fn outside_window(&mut self, block: BlockId, index: usize, address: Option<&Bits>, bytes: i64) -> Result<(), String> {
+        if self.window == 0 { return Ok(()); }
         let Some(address) = address else {
             self.dependent.insert((block, index));
             return Ok(());
@@ -498,7 +499,7 @@ impl Checker<'_> {
     }
 }
 
-fn pure(inst: &Inst, args: &[Abs]) -> Vec<Abs> {
+fn pure(inst: &Inst, args: &[Abs], private_stack: bool) -> Vec<Abs> {
     let n = inst.results.len();
     let width = inst.results.first().map_or(Width::B32, |r| r.width);
     let offset = |bits: &Bits| {
@@ -515,6 +516,14 @@ fn pure(inst: &Inst, args: &[Abs]) -> Vec<Abs> {
         (Op::Binary(Binary::Sub), [Abs::Stack(a), Abs::Stack(b)]) => {
             vec![Abs::Clean(Some(Bits::from_u64(width, a.wrapping_sub(*b) as u64))); n]
         }
+        // A projected call's private window requires word-aligned call SP.
+        // Lossless ARM7 loads use these invariant low bits to select rotation.
+        (Op::Binary(Binary::And), [Abs::Stack(s), Abs::Clean(Some(k))] | [Abs::Clean(Some(k)), Abs::Stack(s)])
+            if private_stack && width == Width::B32 && k.low_u64() <= 3 =>
+        {
+            vec![Abs::Clean(Some(Bits::from_u64(width, *s as u64 & k.low_u64()))); n]
+        }
+        (Op::Binary(Binary::Ror), [value, amount]) if amount.equals(0) => vec![value.clone(); n],
         (_, args) if args.iter().any(|a| matches!(a, Abs::Stack(_))) => vec![Abs::Mixed; n],
         (Op::Extract { lo: 0, width: Width::B1 }, [Abs::Link]) => vec![Abs::LinkBit],
         (_, args) if !args.iter().all(Abs::is_clean) => vec![Abs::Tainted; n],
@@ -583,6 +592,20 @@ mod tests {
     #[test]
     fn a_push_pop_bx_return_is_parametric() -> Result<(), String> {
         verdict(&guest("jump tail", "indirect_jump %mode, %to")?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_private_word_load_rotation_keeps_the_return_link_parametric() -> Result<(), String> {
+        let f = guest("jump tail",
+            "%low: bv32 = and %sp2, 3:bv32\n %shift: bv32 = shl %low, 3:bv32\n \
+             %restored: bv32 = ror %link, %shift\n write_reg[14, bv32] %restored\n indirect_jump %mode, %to")?;
+        verdict(&f)?;
+        // Call SP is not necessarily eight-aligned inside the caller. A
+        // word-aligned private projection cannot rely on its third low bit.
+        let f = guest("%wide: bv32 = and %sp, 7:bv32\n write_reg[0, bv32] %wide\n jump tail",
+            "indirect_jump %mode, %to")?;
+        assert!(verdict(&f).is_err_and(|e| e.contains("observed r0")));
         Ok(())
     }
 

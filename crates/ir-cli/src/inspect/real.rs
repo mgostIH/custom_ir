@@ -35,7 +35,7 @@ pub(super) fn bind_summaries(
 ) -> Result<ir_analysis::project::BoundSummaries, String> {
     let catalog = cartridge.function_catalog();
     let (isa, abi) = Target::Gba.identity();
-    project.bind_summaries(rom, isa, abi, &AAPCS, |entry, len| {
+    project.bind_summaries_with_readonly(rom, isa, abi, &AAPCS, cartridge.readonly(), |entry, len| {
         if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
             return Err(format!("summary extent does not match executable ELF function {entry:?}"));
         }

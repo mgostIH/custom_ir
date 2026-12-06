@@ -17,7 +17,7 @@ pub(super) fn materialize(
     let Term::Call { context, target, continuation } = f.blocks[n].term.clone() else {
         return Err("summary plan lost its original call".into());
     };
-    let spec = &plan.summary.spec;
+    let spec = plan.summary.scalar_spec()?;
     let contract = &plan.summary.record.contract;
     let mut operands = HashMap::new();
     let mut inputs = Vec::with_capacity(contract.parameters.len());

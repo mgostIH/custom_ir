@@ -321,14 +321,15 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                         return Ok(Outcome::NotProved);
                     }
                 };
-                let receipt = source.exact(narrowed, &kind, &fixed)?.write(dir, evidence)?;
+                let bound = source.exact(narrowed, &kind, &fixed)?.write(dir, evidence)?;
+                let receipt = &bound.record;
                 if let Some(record) = record {
                     record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
                 }
                 writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={} (exact: {kind})\nSpec artifact: {}/facts/{} sha1={}",
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}", receipt.contract.domain)?;
-                writeln!(out, "{}", export::substitution(&receipt, &spec))?;
+                writeln!(out, "{}", export::substitution(&bound))?;
             }
             *decision = evidence::Decision::Total(cert_kind);
             Ok(Outcome::Success)
@@ -358,7 +359,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
             writeln!(out, "DIFFERENTIAL PASSED: {cases} cases in {elapsed_ms} ms (not a proof)")?;
             if let Some((source, dir)) = summary.zip(options.export_summary) {
                 let evidence = Verification::CraneliftDifferential { cases, seed: seed.expect("differential test seed") };
-                let receipt = source.write(dir, evidence)?;
+                let receipt = source.write(dir, evidence)?.record;
                 if let Some(record) = record {
                     record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
                 }
@@ -420,10 +421,6 @@ fn compose(
     let image = ir_passes::ReadOnlyImage::new(cartridge.readonly())?;
     let memory = crate::check::Memory { readonly: &image, private_stack: true, ordinary_ram: true };
     let subject = crate::check::lift(&cartridge, crate::check::ElfRoot::Symbol(symbol), memory, 0, Some(&bound), false)?;
-    writeln!(out, "Composed: {}", subject.label)?;
-    for call in &subject.summarized {
-        writeln!(out, "  {}", call.line)?;
-    }
     let fallbacks: BTreeMap<BlockId, String> = subject.summarized.iter()
         .flat_map(|call| call.fallbacks.iter().map(|&block| (block, call.callee.clone()))).collect();
     let function = subject.prepared.function();
@@ -437,8 +434,9 @@ fn compose(
     if !subject.summarized.is_empty() && contract.binary_bus != Bus::Gba {
         return Err("--callee-summary substitutes receipts proved on the GBA bus; the contract's binary bus must be gba".into());
     }
-    // The scalar projection may remove reads from the paired immutable image.
-    // The caller must actually admit those bytes, not just agree on overlaps.
+    // The prepared caller used the same ROM offsets sealed by each applied
+    // receipt. Coverage plus the byte comparison below bind those offsets to
+    // this proof's declared memory, not merely to the cartridge on disk.
     for call in &subject.summarized {
         let receipt = bound.get(&call.entry).ok_or("applied receipt missing at composition")?;
         for r in &receipt.record.footprint.memory_reads {
@@ -510,6 +508,10 @@ fn compose(
                 window.start, window.end
             ).into());
         }
+    }
+    writeln!(out, "Composed: {}", subject.label)?;
+    for call in &subject.summarized {
+        writeln!(out, "  {}", call.line)?;
     }
     let receipts = bound.iter().map(|(entry, summary)| (format!("{entry:?}"), summary.record.receipt_sha1.clone())).collect();
     Ok(Composition { binary: subject.prepared.into_function(), fallbacks, windows, receipts })

@@ -19,7 +19,7 @@ use crate::{extract::destination, project::{
 }};
 
 pub const ABI_REGISTER_PROJECTION_CONTRACT: &str = "normal memory (no fault register snapshots); normal returns expose ABI result and preserved registers, not the full register bank; live continuation register uses and opaque observations are preserved";
-pub const ABI_PRIVATE_PROJECTION_CONTRACT: &str = "normal memory; ABI result and preserved registers are observable, not other registers after return; uncovered calls and their external events only consume declared ABI arguments, link, SP and preserved inputs (no undeclared scratch/flags); projected callee stack bytes below call SP are mapped nonfaulting plain RAM, do not alias any nonprivate observation, and are not observed by bus tracing, callbacks, interrupts or after return";
+pub const ABI_PRIVATE_PROJECTION_CONTRACT: &str = "normal memory; ABI result and preserved registers are observable, not other registers after return; uncovered calls and their external events only consume declared ABI arguments, link, SP and preserved inputs (no undeclared scratch/flags); projected callee stack bytes below a word-aligned call SP are mapped nonfaulting plain RAM, do not alias any nonprivate observation, and are not observed by bus tracing, callbacks, interrupts or after return";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Projection {
@@ -269,7 +269,6 @@ pub fn substitutable(summary: &BoundSummary, abi: &Abi<'_>) -> Result<(), String
 fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Result<(), String> {
     let record = &summary.record;
     let c = &record.contract;
-    let s = &summary.spec;
     let footprint = &record.footprint;
     if abi.call_return_stack_adjust != 0 {
         return Err("ABI return has an implicit stack effect not modeled by scalar substitution".into());
@@ -277,12 +276,15 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
         return Err("callee needs the ABI-private stack projection".into());
     }
-    if (!footprint.memory_reads.is_empty() && summary.immutable_reads.is_none()) || !footprint.memory_writes.is_empty()
-        || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
+    if !footprint.memory_reads.is_empty() && !summary.immutable_reads {
+        return Err("summary absolute reads lack exact immutable image coverage; keep executable call for L2".into());
+    }
+    if !footprint.memory_writes.is_empty() || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
         || footprint.unknown_memory_read || footprint.unknown_memory_write || footprint.may_trap
     {
         return Err("summary has nonprivate memory or observable effects; keep executable call for L2".into());
     }
+    let s = summary.scalar_spec()?;
     let bindings_match = |widths: &mut dyn Iterator<Item = Width>, b: &[crate::project::RegisterBinding], allowed: &dyn Fn(RegId) -> bool| {
         b.iter().map(|p| p.width).eq(widths.map(Width::bits))
             && b.iter().all(|p| allowed(RegId(p.register)))

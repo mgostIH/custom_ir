@@ -388,6 +388,7 @@ pub(crate) fn lift<'a, 'i>(
             }
             (proof, source, applied, kept)
         } else {
+            bound.check_proof_image(cartridge.image_bytes(), readonly)?;
             let substitution = l3::substitute(&mut function, &provenance, &AAPCS, bound)?;
             let proof = PreparedFunction::new(Cow::Owned(function), readonly, None, ordinary_ram)?;
             (proof, substitution.provenance, substitution.applied, substitution.retained)
@@ -499,6 +500,9 @@ fn erased_windows(f: &Function, source: &Provenance, applied: &[Application], bo
         let sp = call.and_then(|at| offsets.get(&at).copied().flatten()).ok_or_else(|| {
             format!("SP at the summarized call {:?} is not a known offset of the entry SP", application.pc)
         })?;
+        if sp.rem_euclid(i64::from(AAPCS.pointer_width.bits() / 8)) != 0 {
+            return Err(format!("SP at the summarized call {:?} is not word-aligned", application.pc));
+        }
         windows.push(sp - below..sp);
     }
     Ok(windows)

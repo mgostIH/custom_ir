@@ -222,8 +222,9 @@ pub(super) fn load_lifting(
     let export = if export_summary {
         let (projection, footprint) = summary_contract(demo, table.as_ref(), &contract, samples, assume_aligned_loads, extra)?;
         let catalog = cart.function_catalog();
+        let readonly = cart.readonly().iter().map(|&(base, bytes)| (base, bytes.len())).collect();
         let rom = images.ok_or("summary export requires real paired ELF/ROM")?.rom;
-        Some(export::Source { name: name.to_owned(), entry, body_len, rom, catalog, spec_text: spec_text.into_owned(), projection, footprint })
+        Some(export::Source { name: name.to_owned(), entry, body_len, rom, catalog, readonly, spec_text: spec_text.into_owned(), projection, footprint })
     } else {
         None
     };

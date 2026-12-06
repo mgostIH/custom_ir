@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use arch_common::{Abi, image_sha1};
-use ir_core::{ast::{Function, Op, RegId, Term}, provenance::Address};
+use ir_core::{ast::{Endian, Function, Op, Operand, RegId, Term}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 use super::{Manifest, label};
@@ -22,6 +22,10 @@ pub struct VerifiedSummary {
     pub contract: SummaryContract,
     pub verification: Verification,
     pub footprint: SummaryFootprint,
+    /// Canonical image offsets, in footprint order, used by the verifier for
+    /// this exact receipt. A receipt without these cannot erase public reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    immutable_read_offsets: Vec<u64>,
     pub receipt_sha1: String,
 }
 
@@ -132,13 +136,35 @@ pub struct RelativeRange {
 pub struct BoundSummary {
     pub record: VerifiedSummary,
     pub spec: Function,
-    pub(crate) immutable_reads: Option<Vec<usize>>,
+    pub(crate) immutable_reads: bool,
+    folded_spec: Result<Option<Function>, String>,
 }
 
 impl BoundSummary {
     /// Inspect a receipt without granting any immutable memory assumption.
     pub fn without_image(record: VerifiedSummary, spec: Function) -> Self {
-        Self { record, spec, immutable_reads: None }
+        Self { record, spec, immutable_reads: false, folded_spec: Ok(None) }
+    }
+
+    pub(super) fn with_image(record: VerifiedSummary, spec: Function, image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>) -> Self {
+        let immutable_reads = !record.immutable_read_offsets.is_empty() && record.verification.is_exact()
+            && record.immutable_read_offsets.len() == record.footprint.memory_reads.len()
+            && record.footprint.memory_reads.iter().zip(&record.immutable_read_offsets)
+                .all(|(r, &offset)| mapped_offset(image, readonly, r) == Some(offset));
+        Self::with_checked_reads(record, spec, immutable_reads, readonly)
+    }
+
+    fn with_checked_reads(record: VerifiedSummary, spec: Function, immutable_reads: bool, readonly: &ir_passes::ReadOnlyImage<'_>) -> Self {
+        let folded_spec = if immutable_reads {
+            fold_spec_reads(&spec, &record, readonly)
+        } else {
+            Ok(None)
+        };
+        Self { record, spec, immutable_reads, folded_spec }
+    }
+
+    pub(crate) fn scalar_spec(&self) -> Result<&Function, String> {
+        self.folded_spec.as_ref().map(|folded| folded.as_ref().unwrap_or(&self.spec)).map_err(Clone::clone)
     }
 }
 
@@ -160,8 +186,8 @@ impl BoundSummaries {
         let digest = sha1(image);
         for (_, s) in self.iter() {
             if digest != s.record.image_sha1 { return Err("proof and receipt image SHA-1 mismatch".into()); }
-            if let Some(offsets) = &s.immutable_reads {
-                for (range, &offset) in s.record.footprint.memory_reads.iter().zip(offsets) {
+            if s.immutable_reads {
+                for (range, &offset) in s.record.footprint.memory_reads.iter().zip(&s.record.immutable_read_offsets) {
                     if mapped_offset(image, readonly, range) != Some(offset) {
                         return Err("proof and receipt immutable read mappings differ".into());
                     }
@@ -172,12 +198,51 @@ impl BoundSummaries {
     }
 }
 
-pub(super) fn mapped_offset(image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>, range: &ByteRange) -> Option<usize> {
+fn mapped_offset(image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>, range: &ByteRange) -> Option<u64> {
     let spans = readonly.ranges();
     let n = spans.partition_point(|(start, _)| *start <= range.start).checked_sub(1)?;
     let (base, span) = spans[n];
-    if range.end - base > span.len() as u64 || !is_backed_by(image, span) { return None; }
-    (span.as_ptr() as usize - image.as_ptr() as usize).checked_add((range.start - base) as usize)
+    if range.start >= range.end || range.end - base > span.len() as u64 || !is_backed_by(image, span) { return None; }
+    let offset = (span.as_ptr().addr() - image.as_ptr().addr()) as u64;
+    offset.checked_add(range.start - base)
+}
+
+/// Remove only fixed, bus-independent spec reads wholly inside a sealed range.
+/// We intentionally do not use general value facts or drop unresolved reads,
+/// including unused loads: these might fault or select different bus bytes.
+fn fold_spec_reads(spec: &Function, record: &VerifiedSummary, readonly: &ir_passes::ReadOnlyImage<'_>) -> Result<Option<Function>, String> {
+    if !spec.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ReadMem(_))) {
+        return Ok(None);
+    }
+    let constants: BTreeMap<_, _> = spec.blocks.iter().flat_map(|b| &b.insts)
+        .filter_map(|inst| if let Op::Const(bits) = &inst.op { Some((inst.results[0].id, bits)) } else { None })
+        .collect();
+    let mut folded = spec.clone();
+    for inst in folded.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        let Op::ReadMem(access) = inst.op else { continue };
+        let bits = match &inst.args[0] {
+            Operand::Imm(bits) => Some(bits),
+            Operand::Value(id) => constants.get(id).copied(),
+        }.filter(|bits| bits.width().bits() <= 64).ok_or("spec memory reads require fixed scalar addresses")?;
+        let start = bits.low_u64();
+        let width = access.width.bits();
+        // A GBA export's spec can use either flat or GBA memory semantics.
+        // Naturally aligned supported little-endian accesses agree on both.
+        if !width.is_multiple_of(8) || (record.contract.bus == SummaryBus::Gba
+            && (bits.width().bits() != 32 || access.endian != Endian::Little || !matches!(width, 8 | 16 | 32)
+                || !(access.align == 1 || access.align == width / 8)))
+        {
+            return Err(format!("spec read at {start:#x} is not a supported immutable bus access"));
+        }
+        let end = start.checked_add(u64::from(width / 8)).ok_or("spec read wraps the address space")?;
+        if !record.footprint.memory_reads.iter().any(|r| r.start <= start && end <= r.end) {
+            return Err(format!("spec read [{start:#x},{end:#x}) is outside the sealed immutable read envelope"));
+        }
+        let value = readonly.read(start, access).ok_or_else(|| format!("spec read [{start:#x},{end:#x}) is unaligned or not mapped immutably"))?;
+        inst.op = Op::Const(value);
+        inst.args.clear();
+    }
+    Ok(Some(folded))
 }
 
 impl VerifiedSummary {
@@ -191,17 +256,34 @@ impl VerifiedSummary {
         contract: SummaryContract, verification: Verification, footprint: SummaryFootprint,
         abi: &Abi<'_>,
     ) -> Result<Self, String> {
+        Self::seal_with_readonly(entry, image, body, spec, spec_text, contract, verification, footprint, abi, &ir_passes::ReadOnlyImage::new(&[])?)
+            .map(|bound| bound.record)
+    }
+
+    /// Also records the verified immutable image offsets and prepares a local
+    /// substitution assessment using precisely those bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_with_readonly(
+        entry: Pc, image: &[u8], body: &[u8], spec: String, spec_text: &str,
+        contract: SummaryContract, verification: Verification, footprint: SummaryFootprint,
+        abi: &Abi<'_>, readonly: &ir_passes::ReadOnlyImage<'_>,
+    ) -> Result<BoundSummary, String> {
         if !is_backed_by(image, body) { return Err("summary target is not a slice of the verified image".into()); }
         let mut receipt = Self {
             entry, image_sha1: sha1(image), body_len: body.len() as u64, body_sha1: sha1(body),
-            spec, spec_sha1: sha1(spec_text.as_bytes()), contract, verification, footprint,
+            spec, spec_sha1: sha1(spec_text.as_bytes()), contract, verification, footprint, immutable_read_offsets: Vec::new(),
             receipt_sha1: String::new(),
         };
         receipt.validate_fields()?;
         receipt.validate_abi(abi)?;
-        receipt.parse_spec(spec_text)?;
+        let spec = receipt.parse_spec(spec_text)?;
+        if receipt.verification.is_exact() && !receipt.footprint.memory_reads.is_empty() {
+            receipt.immutable_read_offsets = receipt.footprint.memory_reads.iter()
+                .map(|r| mapped_offset(image, readonly, r)).collect::<Option<_>>().unwrap_or_default();
+        }
+        let immutable_reads = !receipt.immutable_read_offsets.is_empty();
         receipt.receipt_sha1 = receipt.computed_seal()?;
-        Ok(receipt)
+        Ok(BoundSummary::with_checked_reads(receipt, spec, immutable_reads, readonly))
     }
 
     fn computed_seal(&self) -> Result<String, String> {
@@ -212,6 +294,10 @@ impl VerifiedSummary {
             &self.body_sha1, &self.spec, &self.spec_sha1, &self.contract, &self.verification,
             &self.footprint,
         );
+        if !self.immutable_read_offsets.is_empty() {
+            let bound = ("ir-analysis-summary-immutable-v1", fields, &self.immutable_read_offsets);
+            return serde_json::to_vec(&bound).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string());
+        }
         serde_json::to_vec(&fields).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string())
     }
 
@@ -241,6 +327,13 @@ impl VerifiedSummary {
             return Err("empty or overflowing summary target extent".into());
         }
         for hash in [&self.image_sha1, &self.body_sha1, &self.spec_sha1] { check_digest(hash)?; }
+        if !self.immutable_read_offsets.is_empty() && (!self.verification.is_exact()
+            || self.immutable_read_offsets.len() != self.footprint.memory_reads.len()
+            || self.immutable_read_offsets.iter().zip(&self.footprint.memory_reads)
+                .any(|(&offset, r)| r.end.checked_sub(r.start).and_then(|len| offset.checked_add(len)).is_none()))
+        {
+            return Err("invalid immutable summary read binding".into());
+        }
         let name = self.spec.strip_prefix("specs/").filter(|name| !name.contains(['/', '\\', ':']));
         if name.and_then(|name| Path::new(name).extension()).and_then(|ext| ext.to_str()) != Some("ir") {
             return Err(format!("expected a facts-relative specs/*.ir reference, got {:?}", self.spec));
@@ -441,3 +534,6 @@ pub(crate) fn is_backed_by(image: &[u8], body: &[u8]) -> bool {
     let body = body.as_ptr_range();
     !body.is_empty() && image.start.addr() <= body.start.addr() && body.end.addr() <= image.end.addr()
 }
+
+#[cfg(test)]
+mod tests;

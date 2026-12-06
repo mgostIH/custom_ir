@@ -167,7 +167,7 @@ fn division_extra_receipt_drops_entry_r2_only_for_a_nonzero_divisor() -> Result<
             let (projection, footprint) = summary_contract(Demo::Helper(kind), None, &contract, kind.plan(), false, Some(extra))?;
             let source = export::Source {
                 name: String::new(), entry: Address { pc: ROM, context: THUMB }, body_len: 0,
-                rom: Vec::new(), catalog: Default::default(), spec_text: extra.spec.to_owned(), projection, footprint,
+                rom: Vec::new(), catalog: Default::default(), readonly: Vec::new(), spec_text: extra.spec.to_owned(), projection, footprint,
             }.exact(domain.map(|(r, lo, hi)| (r, lo..=hi)), "test", "test")?;
 
             let parameters = if needs_r2 { &[0, 1, 2][..] } else { &[0, 1][..] };
