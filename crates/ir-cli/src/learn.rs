@@ -16,12 +16,14 @@ use std::{
 #[cfg(test)]
 mod tests;
 mod tree;
+mod wire;
 
-pub(super) const USAGE: &str = "Usage: custom-ir learn MACHINE.json [--rom IMAGE --project DIR] [--format text|json]\n\nLearn reachable state-field transitions under a finite reset-input contract.\nMACHINE declares initial (numeric state), state {address,width}, optional memory\n[{address,width,value}], inputs [{name,address,width,values}], registers {id:value},\nresult_register and link_register. Addresses are unsigned numeric byte addresses.\nSupply handlers [pc,...] and bodies {pc:IR_file} (relative to MACHINE), or an N64\ntable {address,count} in admitted immutable-boot-ranges. assume_disjoint [pc,...]\npermits specific unavailable/open helpers to return with other state unchanged.\nMemory not specified is initially zero. Only the state field persists between ticks.\nHelper predicates are 0/1 per target per tick, not full-width unrestricted returns.";
+pub(super) const USAGE: &str = "Usage: custom-ir learn MACHINE.json [--rom IMAGE --project DIR] [--format text|json]\n\nDeclare initial, state {address,width}, inputs [{name,address,width,values}], optional reset memory [{address,width,value}], registers, result_register and link_register. Addresses and values accept unsigned integers or hex strings. Register names require abi (o32 or aapcs; --rom implies o32). Supply handlers and bodies {pc:IR_file}, or an admitted immutable table {address,count}. assume_disjoint explicitly abstracts listed open helpers. private_stack declares that ABI-private local slots cannot overlap state. Only the state cell persists; unspecified RAM/registers reset to zero.";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cell {
+    #[serde(deserialize_with = "wire::scalar")]
     address: u64,
     width: u16,
 }
@@ -41,44 +43,54 @@ impl Cell {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Init {
+    #[serde(deserialize_with = "wire::scalar")]
     address: u64,
     width: u16,
+    #[serde(deserialize_with = "wire::scalar")]
     value: u64,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     name: String,
+    #[serde(deserialize_with = "wire::scalar")]
     address: u64,
     width: u16,
+    #[serde(deserialize_with = "wire::numbers")]
     values: Vec<u64>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Table {
+    #[serde(deserialize_with = "wire::scalar")]
     pub address: u64,
     pub count: usize,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Contract {
+    #[serde(default)]
+    abi: Option<wire::Abi>,
+    #[serde(default)]
+    private_stack: bool,
+    #[serde(deserialize_with = "wire::scalar")]
     initial: u64,
     state: Cell,
     #[serde(default)]
     memory: Vec<Init>,
     #[serde(default)]
     inputs: Vec<Input>,
-    #[serde(default)]
-    registers: BTreeMap<u16, u64>,
-    result_register: u16,
-    link_register: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::registers")]
+    registers: BTreeMap<String, u64>,
+    result_register: wire::Register,
+    link_register: wire::Register,
+    #[serde(default, deserialize_with = "wire::numbers")]
     handlers: Vec<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::bodies")]
     bodies: BTreeMap<u64, PathBuf>,
     #[serde(default)]
     table: Option<Table>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::addresses")]
     assume_disjoint: BTreeSet<u64>,
     #[serde(default)]
     big_endian: bool,
@@ -181,20 +193,42 @@ impl MachineEnv for Bus<'_> {
     }
 }
 
-/// A leaf with explicit exits and only non-overlapping constant writes proves
-/// state disjointness. A computed store or nested call is not a negative fact.
-fn disjoint(f: &Function, state: Cell) -> bool {
-    f.blocks.iter().all(|block| {
-        matches!(block.term, Term::Return(_) | Term::Jump(_) | Term::BranchIf { .. })
-            && block.insts.iter().all(|inst| {
-                if inst.op.is_pure() { return true; }
-                if let Op::WriteMem(a) = inst.op {
-                    return matches!(&inst.args[0], Operand::Imm(p) if p.width().bits() <= 64 &&
-                        state.overlaps(Cell { address: p.low_u64(), width: a.width.bits() }) == Ok(false));
-                }
-                matches!(inst.op, Op::ReadMem(_) | Op::ReadReg(..) | Op::WriteReg(..))
-            })
-    })
+/// Classify every store, not merely the stores recognized by frame recovery.
+/// A stack reload used as a pointer is not itself a stack-relative address.
+fn classify(f: &Function, c: &Contract) -> Result<Helper, String> {
+    use ir_analysis::frame::{self, SlotKind, SlotLifetime};
+    let mut conditional = false;
+    let mut frame = None;
+    for (n, b) in f.blocks.iter().enumerate() {
+        let id = BlockId(n as u32);
+        for (i, inst) in b.insts.iter().enumerate() {
+            if inst.op.is_pure() || matches!(inst.op, Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::Trap(_)) { continue; }
+            let Op::WriteMem(access) = inst.op else { return Ok(Helper::Execute); };
+            if let Operand::Imm(p) = &inst.args[0] {
+                if p.width().bits() <= 64 && c.state.overlaps(Cell { address: p.low_u64(), width: access.width.bits() }) == Ok(false) { continue; }
+                return Ok(Helper::Execute);
+            }
+            let Some(abi) = c.abi.filter(|_| c.private_stack) else { return Ok(Helper::Execute); };
+            if frame.is_none() { frame = Some(frame::recover(f, abi.frame())?); }
+            let site = Site::Inst(id, i);
+            if !frame.as_ref().is_some_and(|fr| fr.slots.values().any(|s|
+                s.kind == SlotKind::Local && s.lifetime == SlotLifetime::NonEscaping &&
+                s.offset <= -i64::from(s.width.bits().div_ceil(8)) && s.writes.contains(&site)
+            )) { return Ok(Helper::Execute); }
+            conditional = true;
+        }
+        match b.term {
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => {}
+            Term::IndirectJump { .. } => {
+                let Some(abi) = c.abi.filter(|_| c.private_stack) else { return Ok(Helper::Execute); };
+                if frame.is_none() { frame = Some(frame::recover(f, abi.frame())?); }
+                if !frame.as_ref().is_some_and(|fr| fr.machine_returns.contains_key(&id)) { return Ok(Helper::Execute); }
+                conditional = true;
+            }
+            Term::Call { .. } => return Ok(Helper::Execute),
+        }
+    }
+    Ok(if conditional { Helper::Private } else { Helper::Disjoint })
 }
 fn read_result(f: &Function, entry: BlockId, reg: u16) -> bool {
     let mut pending = vec![entry];
@@ -220,18 +254,29 @@ fn read_result(f: &Function, entry: BlockId, reg: u16) -> bool {
 enum Helper {
     Execute,
     Disjoint,
+    Private,
     Assumed,
 }
 struct Machine<'a> {
     contract: &'a Contract,
     program: &'a Program,
     exe: BTreeMap<u64, Executable<'a>>,
+    registers: BTreeMap<RegId, u64>,
+    link: u16,
+    result: u16,
     mode: BTreeMap<u64, Helper>,
     predicates: BTreeMap<(u64, BlockId), usize>,
     axes: Vec<(String, Vec<u64>)>,
 }
 impl<'a> Machine<'a> {
     fn new(c: &'a Contract, p: &'a Program) -> Result<Self, String> {
+        if c.private_stack && c.abi.is_none() { return Err("private_stack requires a known ABI".into()); }
+        let link = c.link_register.resolve(c.abi)?;
+        let result = c.result_register.resolve(c.abi)?;
+        let mut registers = BTreeMap::new();
+        for (name, &v) in &c.registers {
+            if registers.insert(RegId(wire::register(name, c.abi)?), v).is_some() { return Err("duplicate reset register".into()); }
+        }
         if p.handlers.is_empty()
             || p.handlers.len() > 64
             || !p.handlers.iter().all(|pc| p.bodies.contains_key(pc))
@@ -286,6 +331,7 @@ impl<'a> Machine<'a> {
         let mut dims = BTreeMap::new();
         let mut pending = p.handlers.clone();
         let mut seen = BTreeSet::new();
+        let mut open = BTreeSet::new();
         while let Some(pc) = pending.pop() {
             if !seen.insert(pc) {
                 continue;
@@ -301,29 +347,23 @@ impl<'a> Machine<'a> {
                     continue;
                 };
                 let (Operand::Imm(ctx), Operand::Imm(target)) = (context, target) else {
-                    return Err(format!("open indirect helper at {pc:#x} bb{n}"));
+                    open.insert(format!("indirect at {pc:#x} bb{n}")); continue;
                 };
                 if ctx.low_u64() != 0 {
-                    return Err("nonzero call context outside machine contract".into());
+                    open.insert(format!("context {:#x} at {pc:#x} bb{n}", ctx.low_u64())); continue;
                 }
                 let dest = target.low_u64();
                 let kind = if let Some(body) = p.bodies.get(&dest) {
-                    if disjoint(body, c.state) {
-                        Helper::Disjoint
-                    } else {
-                        Helper::Execute
-                    }
+                    if let Some(&known) = mode.get(&dest) { known } else { classify(body, c)? }
                 } else if c.assume_disjoint.contains(&dest) {
                     Helper::Assumed
                 } else {
-                    return Err(format!(
-                        "open helper {dest:#x}: supply body or explicitly assume_disjoint"
-                    ));
+                    open.insert(format!("{dest:#x}")); continue;
                 };
                 mode.insert(dest, kind);
                 if matches!(kind, Helper::Execute) {
                     pending.push(dest);
-                } else if read_result(f, continuation.block, c.result_register) {
+                } else if read_result(f, continuation.block, result) {
                     let j = *dims.entry(dest).or_insert_with(|| {
                         let j = axes.len();
                         axes.push((format!("call_ret@{dest:#x}"), vec![0, 1]));
@@ -333,9 +373,11 @@ impl<'a> Machine<'a> {
                 }
             }
         }
+        if !open.is_empty() { return Err(format!("open helpers: {}; supply bodies or explicitly assume_disjoint for direct targets", open.into_iter().collect::<Vec<_>>().join(", "))); }
         Ok(Self {
             contract: c,
             program: p,
+            registers, result, link,
             exe,
             mode,
             predicates,
@@ -354,8 +396,7 @@ impl<'a> Machine<'a> {
         if depth > 6 {
             return Err("state-mutating call depth exceeded".into());
         }
-        let c = self.contract;
-        let link = *bus.host.regs.get(&RegId(c.link_register)).unwrap_or(&0);
+        let link = *bus.host.regs.get(&RegId(self.link)).unwrap_or(&0);
         let mut m = self.exe[&pc].start(&[])?;
         loop {
             *fuel = fuel
@@ -378,9 +419,9 @@ impl<'a> Machine<'a> {
                         Helper::Execute => {
                             self.invoke(dest, bus, letter, events, fuel, depth + 1)?
                         }
-                        Helper::Disjoint | Helper::Assumed => {
+                        Helper::Disjoint | Helper::Private | Helper::Assumed => {
                             if let Some(&j) = self.predicates.get(&(pc, at)) {
-                                bus.host.regs.insert(RegId(c.result_register), letter[j]);
+                                bus.host.regs.insert(RegId(self.result), letter[j]);
                             }
                         }
                     }
@@ -399,8 +440,7 @@ impl<'a> Machine<'a> {
             .get(usize::try_from(state).map_err(|_| "state overflow")?)
             .ok_or_else(|| format!("open state {state}: outside declared table"))?;
         let mut host = Host::default();
-        host.regs
-            .extend(c.registers.iter().map(|(&r, &v)| (RegId(r), v)));
+        host.regs.clone_from(&self.registers);
         for i in &c.memory {
             host.store(
                 Cell {
@@ -458,14 +498,16 @@ pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String>
             _ => return Err(USAGE.into()),
         }
     }
-    let c: Contract =
+    let mut c: Contract =
         serde_json::from_slice(&ir_core::io::read_file(path, 1 << 20).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     let p = match (rom, project, &c.table) {
         (Some(r), Some(dir), Some(t))
             if c.handlers.is_empty() && c.bodies.is_empty() && c.big_endian =>
         {
-            crate::n64::learning::load(r, dir, t)?
+            if c.abi.is_some_and(|a| a != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
+            c.abi = Some(wire::Abi::O32);
+            crate::n64::learning::load(r, dir, t, &c.assume_disjoint)?
         }
         (None, None, None) => {
             let mut p = Program {
@@ -496,7 +538,8 @@ pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String>
                 match k {
                     Helper::Execute => "execute body (possible state writer)",
                     Helper::Disjoint => "proved state-disjoint leaf",
-                    Helper::Assumed => "assumed state-disjoint (unavailable body)",
+                    Helper::Private => "contract-proved state-disjoint leaf (ABI-private local frame, disjoint from state; ABI return)",
+                    Helper::Assumed => "assumed state-disjoint (explicit contract)",
                 },
             )
         })

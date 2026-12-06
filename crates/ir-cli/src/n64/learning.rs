@@ -10,9 +10,9 @@ use ir_core::{
     provenance::Address,
 };
 use ir_passes::ReadOnlyImage;
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
-pub(crate) fn load(path: &Path, dir: &Path, table: &Table) -> Result<Program, String> {
+pub(crate) fn load(path: &Path, dir: &Path, table: &Table, assumed: &BTreeSet<u64>) -> Result<Program, String> {
     let rom = image::Image::read(path)?;
     let project = Project::load(dir)?;
     project.check_image(&dossier::sha1_hex(rom.sha1), "mips", "o32")?;
@@ -62,7 +62,7 @@ pub(crate) fn load(path: &Path, dir: &Path, table: &Table) -> Result<Program, St
             continue;
         }
         if p.bodies.len() >= 128 {
-            return Err("helper body budget exceeded".into());
+            return Err(format!("transitive helper body budget (128) exhausted lifting {pc:#x}; narrow code or explicitly classify open calls"));
         }
         let root = Address { pc, context: MIPS };
         let decode = |a| match code_end(&code, a) {
@@ -91,6 +91,7 @@ pub(crate) fn load(path: &Path, dir: &Path, table: &Table) -> Result<Program, St
                 ..
             } = &b.term
                 && c.low_u64() == u64::from(MIPS.0)
+                && !assumed.contains(&v.low_u64())
                 && code_end(
                     &code,
                     Address {

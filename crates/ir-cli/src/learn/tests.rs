@@ -96,3 +96,22 @@ fn reachable_basis_separates_predicate_effect_and_mutating_helpers() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn private_slot_is_not_a_proof_about_a_reloaded_pointer() -> Result<(), String> {
+    let c: Contract = serde_json::from_str(r#"{"abi":"aapcs","private_stack":true,"initial":"0x0","state":{"address":"0x10","width":8},"result_register":"r0","link_register":"lr","registers":{"sp":"0x1000"}}"#).map_err(|e|e.to_string())?;
+    let store = "%sp: bv32 = read_reg[13, bv32]\n %slot: bv32 = sub %sp, 4:bv32\n write_mem[bv32, le, align=4] %slot, 16:bv32";
+    assert!(matches!(classify(&function(&format!("{store}\n ret"))?, &c)?, Helper::Private));
+    let alias = function(&format!("{store}\n %alias: bv32 = read_mem[bv32, le, align=4] %slot\n write_mem[bv8, le, align=1] %alias, 1:bv8\n ret"))?;
+    assert!(matches!(classify(&alias, &c)?, Helper::Execute));
+    Ok(())
+}
+
+#[test]
+fn missing_targets_are_reported_together() -> Result<(), String> {
+    let c: Contract = serde_json::from_str(r#"{"initial":0,"state":{"address":0,"width":8},"result_register":0,"link_register":1,"assume_disjoint":["0x63"]}"#).map_err(|e|e.to_string())?;
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([(0, function("call 0:bv32, 90:bv32, a\n a:\n call 0:bv32, 91:bv32, b\n b:\n ret")?)]), ..Default::default() };
+    let e = Machine::new(&c,&p).err().ok_or("accepted missing helpers")?;
+    assert!(e.contains("0x5a") && e.contains("0x5b"), "{e}");
+    Ok(())
+}
