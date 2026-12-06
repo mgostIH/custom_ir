@@ -93,6 +93,14 @@ fn interwork_requires_preserved_link_payload_and_the_matching_mode_mask() -> Res
     const MASKS: &str = "%bit, 0xfffffffe:bv32, 0xfffffffc:bv32";
     let f = parse(&gba_return(SAVE, LOAD, "%ctx", MASKS))?;
     assert_eq!(recover(&f, &AAPCS)?.machine_returns[&BlockId(0)].scratch, Some(RegId(1)));
+    let leaf = Address { context: THUMB, pc: 0x1000 };
+    let parent = Address { context: THUMB, pc: 0x2000 };
+    let caller = parse("fn @parent() -> () { entry: call 1:bv32, 4096:bv32, next
+        next: %after: bv32 = read_reg[1, bv32]
+        ret }")?;
+    let analysis = analyze(&[(leaf,f.clone()), (parent,caller)].into(), &AAPCS)?;
+    assert!(!analysis.signatures[&leaf].outputs.contains_key(&RegId(1)));
+    assert!(!analysis.signatures[&parent].inputs.contains_key(&RegId(1)));
     assert!(recover(&f, &Abi { return_address: ReturnAddress::None, ..AAPCS })?.machine_returns.is_empty());
     for (save, load, mode, masks) in [
         ("", LOAD, "%ctx", MASKS), // The local slot is not initialized with the entry value.

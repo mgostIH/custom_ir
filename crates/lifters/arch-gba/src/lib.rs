@@ -67,6 +67,7 @@ struct GbaLifter {
 
 pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: SP,
+    program_counter: Some(PC),
     stack_alignment: 8,
     call_return_stack_adjust: 0,
     call_stack_home: 0,

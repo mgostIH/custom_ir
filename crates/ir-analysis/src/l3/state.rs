@@ -131,6 +131,8 @@ fn summary(target: Address, record: &VerifiedSummary, abi: &Abi<'_>) -> Summary 
     let interface = Interface {
         inputs: effects.register_inputs.iter().copied().filter(|r| abi.args.contains(r)).collect(),
         outputs: effects.register_outputs.iter().copied().filter(|r| abi.results.contains(r)).collect(),
+        definite: effects.register_outputs.iter().copied().filter(|r| abi.results.contains(r)).collect(),
+        clobbers: Default::default(), // opaque: not a closed body
         opaque: true,
     };
     Summary { contract: c.clone(), verification: record.verification.clone(), interface, effects }

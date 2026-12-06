@@ -122,6 +122,8 @@ pub type CodePointer = fn(u64) -> Option<Address>;
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
     pub stack_pointer: RegId,
+    /// State of instruction fetch, not a data argument or return port.
+    pub program_counter: Option<RegId>,
     pub stack_alignment: u16,
     /// Bytes added to SP by an ABI-conforming return on a `Term::Call` continuation.
     /// The call instruction's explicit effects, such as pushing a return address, precede it.

@@ -71,6 +71,7 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 /// requires source-level aggregate information and is not inferred by this preset.
 pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: RSP,
+    program_counter: Some(RIP),
     stack_alignment: 8,
     call_return_stack_adjust: 8,
     call_stack_home: 0,

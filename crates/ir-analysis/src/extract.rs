@@ -59,6 +59,10 @@ type Regs = BTreeSet<RegId>;
 pub(crate) struct Interface {
     pub inputs: Regs,
     pub outputs: Regs,
+    /// Definition on every modeled returning path (not merely one such path).
+    pub definite: Regs,
+    /// Syntactic may-writes, including bookkeeping not shown as data ports.
+    pub clobbers: Regs,
     /// An uncovered call or host effect could change registers not listed as outputs.
     pub opaque: bool,
 }
@@ -122,19 +126,21 @@ fn preserved(abi: &Abi<'_>, r: RegId) -> bool {
 // an argument simply because a prologue or a machine return reads it.
 fn data_lane(abi: &Abi<'_>, r: RegId) -> bool {
     use arch_common::ReturnAddress;
-    r != abi.stack_pointer && !matches!(abi.return_address,
+    r != abi.stack_pointer && Some(r) != abi.program_counter && !matches!(abi.return_address,
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } if reg == r)
 }
 
 impl Interface {
     fn forwards(&self, abi: &Abi<'_>, r: RegId) -> bool {
-        !self.outputs.contains(&r) && (preserved(abi, r) || !self.opaque && data_lane(abi, r))
+        !self.definite.contains(&r) && (preserved(abi, r) || !self.opaque && data_lane(abi, r))
     }
 }
 fn fallback_interface(abi: &Abi<'_>) -> Interface {
     Interface {
         inputs: abi.args.iter().copied().collect(),
         outputs: abi.results.iter().copied().collect(),
+        definite: abi.results.iter().copied().collect(),
+        clobbers: Regs::new(), // opaque: no closed write set
         opaque: true,
     }
 }
@@ -203,12 +209,15 @@ fn liveness(
 /// May-definitions of data registers, restricted to paths reaching a normal exit.
 /// A callee can produce a new return or clobber a caller-saved value; neither a dead-end
 /// trap branch nor a pre-call value killed on every path contributes a return register.
-fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Regs {
+fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame, definite: bool) -> Regs {
+    let join = |prior: &mut Regs, next: &Regs| {
+        if definite { prior.retain(|r| next.contains(r)); } else { prior.extend(next); }
+    };
     let mut before = vec![None; f.blocks.len()];
     before[0] = Some(Regs::new());
     let mut work = VecDeque::from([0]);
     let mut queued = vec![false; f.blocks.len()];
-    let mut results = Regs::new();
+    let mut results: Option<Regs> = None;
     while let Some(n) = work.pop_front() {
         queued[n] = false;
         let b = &f.blocks[n];
@@ -218,24 +227,32 @@ fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Re
                 if data_lane(abi, r) && !frame.preserved_registers.contains(&r) {
                     state.insert(r);
                 }
-            } else if opaque(&i.op) {
+            } else if !definite && opaque(&i.op) {
                 state.clear();
             }
         }
         if matches!(b.term, Term::Call { .. }) {
             let callee = calls.interface(BlockId(n as u32), &b.term);
-            state.retain(|r| callee.forwards(abi, *r));
-            state.extend(&callee.outputs);
+            if definite {
+                state.extend(&callee.definite);
+            } else {
+                state.retain(|r| callee.forwards(abi, *r));
+                state.extend(&callee.outputs);
+            }
         }
         if ordinary_exit(&b.term) {
             let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
-            results.extend(state.iter().copied().filter(|r| Some(*r) != scratch));
+            let valid = |r: &RegId| (definite || Some(*r) != scratch) && !frame.preserved_registers.contains(r);
+            if let Some(out) = &mut results {
+                if definite { out.retain(|r| valid(r) && state.contains(r)); }
+                else { out.extend(state.iter().copied().filter(valid)); }
+            } else { results = Some(state.iter().copied().filter(valid).collect()); }
         }
         for e in b.term.edges() {
             let idx = e.block.0 as usize;
             let changed = if let Some(prev) = before[idx].as_mut() {
                 let len = prev.len();
-                prev.extend(&state);
+                join(prev, &state);
                 prev.len() != len
             } else {
                 before[idx] = Some(state.clone());
@@ -247,7 +264,7 @@ fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Re
             }
         }
     }
-    results
+    results.unwrap_or_default()
 }
 /// Recompute only the resident functions; imported interfaces are fixed callee facts.
 pub(crate) fn interfaces(
@@ -262,25 +279,66 @@ pub(crate) fn interfaces(
     let fallback = fallback_interface(abi);
     for members in components {
         let members: Vec<_> = members.into_iter().collect();
+        // Definite writes are universal over finite returns. In a cycle,
+        // start at the finite candidate universe and intersect down: a
+        // recursive arm which returns via its base case inherits its kills.
+        if members.len() > 1 || fs[&members[0]].blocks.iter().any(|b| destination(&b.term) == Some(members[0])) {
+            let mut candidates = Regs::new();
+            for a in &members {
+                let calls = Calls { known: &known, stateful: stateful.get(a), fallback: &fallback };
+                for (n,b) in fs[a].blocks.iter().enumerate() {
+                    for i in &b.insts {
+                        if let Op::WriteReg(r, _) = i.op && data_lane(abi, r) { candidates.insert(r); }
+                    }
+                    if matches!(b.term, Term::Call { .. }) { candidates.extend(&calls.interface(BlockId(n as u32), &b.term).definite); }
+                }
+            }
+            for a in &members { known.get_mut(a).expect("resident interface").definite.clone_from(&candidates); }
+        }
         loop {
             let mut changed = false;
             for &a in &members {
                 let f = &fs[&a];
                 let calls = Calls { known: &known, stateful: stateful.get(&a), fallback: &fallback };
-                let outputs = returned(f, abi, &calls, &frames[&a]);
-                // Only real reads (not the implicit observation of an exit
-                // port on an unwritten path) name discovered arguments.
-                let mut live = liveness(f, &Regs::new(), &calls, abi, &frames[&a], true);
-                let mut inputs = std::mem::take(&mut live[0]);
-                inputs.retain(|&r| data_lane(abi, r));
+                let definite = returned(f, abi, &calls, &frames[&a], true);
                 let opaque = f.blocks.iter().enumerate().any(|(n, b)| {
                     b.insts.iter().any(|i| opaque(&i.op)) ||
                     matches!(b.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &b.term).opaque ||
                     matches!(b.term, Term::IndirectJump { .. }) && !frames[&a].machine_returns.contains_key(&BlockId(n as u32))
                 });
-                let new = Interface { inputs, outputs, opaque };
-                if known[&a] != new {
-                    known.insert(a, new);
+                let mut clobbers = Regs::new();
+                if !opaque {
+                    for (n,b) in f.blocks.iter().enumerate() {
+                        for i in &b.insts {
+                            if let Op::WriteReg(r, _) = i.op { clobbers.insert(r); }
+                        }
+                        if matches!(b.term, Term::Call { .. }) { clobbers.extend(&calls.interface(BlockId(n as u32), &b.term).clobbers); }
+                    }
+                }
+                let prior = known.get_mut(&a).expect("resident interface");
+                if prior.definite != definite || prior.opaque != opaque || prior.clobbers != clobbers {
+                    prior.clobbers = clobbers;
+                    prior.definite = definite;
+                    prior.opaque = opaque;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        // Transfer kills are now fixed; both may-outputs and entry reads
+        // grow monotonically, even on recursive call cycles.
+        loop {
+            let mut changed = false;
+            for &a in &members {
+                let calls = Calls { known: &known, stateful: stateful.get(&a), fallback: &fallback };
+                let outputs = returned(&fs[&a], abi, &calls, &frames[&a], false);
+                let mut live = liveness(&fs[&a], &Regs::new(), &calls, abi, &frames[&a], true);
+                let mut inputs = std::mem::take(&mut live[0]);
+                inputs.retain(|&r| data_lane(abi, r));
+                let prior = known.get_mut(&a).expect("resident interface");
+                if prior.inputs != inputs || prior.outputs != outputs {
+                    prior.inputs = inputs;
+                    prior.outputs = outputs;
                     changed = true;
                 }
             }
@@ -949,7 +1007,12 @@ pub(crate) fn extract(
                 for &r in &footprint.outputs {
                     let val = x.register(r);
                     sig.outputs.insert(r, val);
-                    regs.insert(r, val);
+                    if let Some(previous) = regs.insert(r, val) {
+                        let joined = x.register(r);
+                        x.g.flow(previous, joined);
+                        x.g.flow(val, joined);
+                        regs.insert(r, joined);
+                    }
                 }
                 calls.insert(
                     block,

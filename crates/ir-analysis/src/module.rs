@@ -545,6 +545,7 @@ fn analyze_impl(
         widths: BTreeMap::new(),
         facts: BTreeMap::new(),
         signatures: BTreeMap::new(),
+        closed_writes: BTreeMap::new(),
         frames,
         scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),
@@ -911,6 +912,7 @@ fn analyze_impl(
         }
         result.types.append(&mut types);
     }
+    result.closed_writes.extend(known.into_iter().filter(|(_, s)| !s.opaque).map(|(a, s)| (a, s.clobbers)));
     Ok(result)
 }
 

@@ -61,6 +61,7 @@ fn from_graph(graph: Graph) -> Result<Analysis, String> {
         facts: BTreeMap::new(),
         values: BTreeMap::new(),
         signatures: BTreeMap::new(),
+        closed_writes: Default::default(),
         frames: BTreeMap::new(),
         scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),

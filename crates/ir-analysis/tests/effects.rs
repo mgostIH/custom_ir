@@ -49,6 +49,31 @@ fn reg(reg: u16) -> RegionBase {
 }
 
 #[test]
+fn saved_lane_overwritten_by_known_callee_loses_its_entry_origin() -> Result<(), String> {
+    for event in ["", "barrier[fence]"] {
+    let setter = format!("fn @other() -> () {{
+        entry: write_reg[4, bv32] 0x02002000:bv32
+            {event}
+            ret
+    }}");
+    let effects = run([
+        (4096, "fn @caller() -> () {
+            entry: %p: bv32 = read_reg[4, bv32]
+                write_reg[2, bv32] %p
+                call 0:bv32, 8192:bv32, next
+            next: %q: bv32 = read_reg[4, bv32]
+                %b: bv8 = read_mem[bv8, le, align=1] %q
+                ret
+        }"),
+        (8192, &setter),
+    ])?;
+    let e = &effects[&at(4096)];
+    assert!(!e.memory_reads.iter().any(|r| r.base == reg(4)));
+    assert!(e.unknown_memory_read || e.memory_reads.contains(&region(RegionBase::Global(0x02002000), 0, Width::B8)));
+    }
+    Ok(())
+}
+#[test]
 fn scc_saturates_effects_and_keeps_direct_edges_separate() -> Result<(), String> {
     let effects = run([
         (

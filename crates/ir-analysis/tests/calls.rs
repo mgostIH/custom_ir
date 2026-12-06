@@ -63,6 +63,64 @@ fn recursive_calls_terminate_without_collapsing_unrelated_roots() -> Result<(), 
     assert!(analyze_bounded(&fs, &AAPCS, 1).is_err());
     Ok(())
 }
+
+#[test]
+fn recursive_partial_definition_only_requires_an_input_if_read() -> Result<(), String> {
+    for read in [true, false] {
+        let body = format!("fn @partial() -> () {{
+            entry: %c: bv1 = read_reg[3, bv1]
+                br_if %c, done, again
+            again: write_reg[3, bv1] 1:bv1
+                call 0:bv32, 4096:bv32, after
+            after: {}
+                write_reg[0, bv32] 7:bv32
+                jump done
+            done: ret
+        }}", if read { "%before: bv32 = read_reg[0, bv32]" } else { "" });
+        let r = analyze(&BTreeMap::from([(at(4096), parse(&body)?)]), &AAPCS)?;
+        assert_eq!(r.signatures[&at(4096)].inputs.contains_key(&RegId(0)), read);
+        assert!(r.signatures[&at(4096)].outputs.contains_key(&RegId(0)));
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_return_through_defining_base_case_does_not_forward_entry() -> Result<(), String> {
+    let rec = parse("fn @rec() -> () {
+        entry: %c: bv1 = read_reg[3,bv1]
+            br_if %c, done, again
+        again: write_reg[3,bv1] 1:bv1
+            call 0:bv32, 4096:bv32, end
+        done: write_reg[0,bv32] 7:bv32
+            jump end
+        end: ret
+    }")?;
+    let caller = parse("fn @caller() -> () {
+        entry: call 0:bv32, 4096:bv32, after
+        after: %used: bv32 = read_reg[0,bv32]
+            ret
+    }")?;
+    let r = analyze(&[(at(4096),rec), (at(8192),caller)].into(), &AAPCS)?;
+    assert!(!r.signatures[&at(8192)].inputs.contains_key(&RegId(0)));
+    Ok(())
+}
+
+#[test]
+fn recursive_overwrites_stabilize_before_input_propagation() -> Result<(), String> {
+    let body = |next, ops| parse(&format!("fn @member() -> () {{
+        entry: call 0:bv32, {next}:bv32, after
+        after: {ops}
+            ret
+    }}"));
+    let functions = BTreeMap::from([
+        (at(4096), body(8192, "%x: bv32 = read_reg[0, bv32]")?),
+        (at(8192), body(12288, "write_reg[0, bv32] 7:bv32")?),
+        (at(12288), body(4096, "")?),
+    ]);
+    let r = analyze(&functions, &AAPCS)?;
+    assert!(r.signatures.values().all(|s| !s.inputs.contains_key(&RegId(0))));
+    Ok(())
+}
 #[test]
 fn thumb_bundle_reports_call_but_standalone_suffix_does_not() -> Result<(), String> {
     let address = Address {

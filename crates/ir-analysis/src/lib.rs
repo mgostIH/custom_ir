@@ -66,7 +66,7 @@ impl fmt::Display for Pc {
 
 #[derive(Clone, Debug, Default)]
 pub struct Signature {
-    /// ABI registers actually observed as live-ins; outputs are possible returned registers,
+    /// Data registers observed as live-ins; outputs are possible returned registers,
     /// not a claim about a C prototype. Explicit IR params/results remain separately ordered.
     pub inputs: BTreeMap<RegId, Node>,
     pub outputs: BTreeMap<RegId, Node>,
@@ -86,6 +86,9 @@ pub struct Analysis {
     pub types: Vec<Inferred>,
     pub values: BTreeMap<(Address, ValueId), Node>,
     pub signatures: BTreeMap<Address, Signature>,
+    /// Raw (including bookkeeping) possible register writes across closed
+    /// bodies. Missing entries have unknown clobbers.
+    pub closed_writes: BTreeMap<Address, std::collections::BTreeSet<RegId>>,
     pub frames: BTreeMap<Address, frame::Frame>,
     /// Content type of each non-escaping def-use web, indexed by `ScopedSlot::web_id`.
     pub scoped_nodes: BTreeMap<(Address, usize), Node>,

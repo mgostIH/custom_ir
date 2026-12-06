@@ -29,6 +29,7 @@ pub const FCSR: RegId = RegId(67);
 /// is caller-saved under O32 PIC. `$ra` is written by link instructions, before the slot.
 pub const O32: Abi<'static> = Abi {
     stack_pointer: RegId(29),
+    program_counter: Some(PC),
     stack_alignment: 8,
     call_return_stack_adjust: 0,
     pointer_width: Width::B64,

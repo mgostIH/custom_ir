@@ -498,10 +498,10 @@ impl State {
         }
     }
 
-    fn after_call(&mut self, abi: &Abi<'_>) {
-        // Use the same caller-clobber and stack-return convention as frame recovery.
-        self.regs
-            .retain(|reg, _| *reg == abi.stack_pointer || abi.callee_saved.contains(reg));
+    fn after_call(&mut self, abi: &Abi<'_>, writes: Option<&BTreeSet<RegId>>) {
+        // SP follows the frame contract. Other exact origins need a closed
+        // machine write set; a high-level result list is not a clobber list.
+        self.regs.retain(|r, _| *r == abi.stack_pointer || writes.is_some_and(|w| !w.contains(r)));
         if abi.call_return_stack_adjust != 0
             && let Some(sp) = self.regs.get_mut(&abi.stack_pointer)
         {
@@ -748,7 +748,8 @@ fn origins(
         }
         let taken = match &body.term {
             Term::Call { .. } => {
-                state.after_call(abi);
+                let writes = crate::extract::destination(&body.term).and_then(|callee| analysis.closed_writes.get(&callee));
+                state.after_call(abi, writes);
                 None
             }
             Term::BranchIf { cond, .. } => at_block(ranges, BlockId(block as u32), cond)
