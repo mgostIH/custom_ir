@@ -911,7 +911,7 @@ mod tests {
         };
         let check = |index: &Index, completeness, expected: &[u64]| {
             let f = index.functions.iter().find(|f| f.entry.1 == dispatcher).expect("dispatcher");
-            let site = f.indirect_sites.as_ref().unwrap().iter().find(|s| s.evidence.parameter_table.is_some())
+            let site = f.indirect_sites.iter().flatten().find(|s| s.evidence.parameter_table.is_some())
                 .unwrap_or_else(|| panic!("missing parameter site: {f:?}"));
             assert!(f.local_unresolved, "candidate roots cannot close its computed call");
             assert!(site.evidence.conditions.stack_frame, "reloaded target relies on the frame contract");

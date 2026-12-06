@@ -440,6 +440,7 @@ fn informative(kind: &DiagnosticKind) -> bool {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn collect_catalog(
     entries: &BTreeMap<Address, String>,
     limits: Limits,
@@ -761,6 +762,7 @@ pub fn build_with_parameter_table_seeds(
     build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), load)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cached(
     entries: &BTreeMap<Address, String>,
     abi: &Abi<'_>,
