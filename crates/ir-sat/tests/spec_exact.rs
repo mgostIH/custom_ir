@@ -718,6 +718,10 @@ fn reachability_queries_witness_calls_and_accesses_and_stay_open_at_cuts() -> Re
     let wide = "%w: bv65535 = zext[bv65535] %x\n %s: bv65535, %c: bv1, %o: bv1 = adc %w, %w, 0:bv1";
     let error = reachable_call(&binary(wide)?, &contract(0x20), limits).expect_err("an unlowered operation cuts the path");
     assert!(error.contains("cut a path"), "{error}");
+    // A register outside the contract leaves the path open, never closed.
+    let error = reachable_call(&binary("%u: bv32 = read_reg[5, bv32]")?, &contract(0x20), limits)
+        .expect_err("an uninitialized register read cuts the path to the call");
+    assert!(error.contains("cut a path"), "{error}");
 
     let (low, high) = (std::slice::from_ref(&(0x8..0xc)), std::slice::from_ref(&(0x30..0x40)));
     assert!(reachable_access(&plain, &contract(0x10), limits, None, low)?);

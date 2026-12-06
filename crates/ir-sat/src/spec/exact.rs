@@ -85,7 +85,7 @@ pub fn exact_traced(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None, open: false };
     let (entry, domain) = engine.entry()?;
     let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
@@ -178,7 +178,7 @@ pub fn reachable_access(
 
 /// A binary-only query's model satisfied only a path it could not follow to the end.
 const OPEN_PATH: &str =
-    "exact verification incomplete: a block or path-state budget, a call, or an input, device, trap or barrier operation cut a path";
+    "exact verification incomplete: a block or path-state budget, a call, an uninitialized register, or an input, device, trap or barrier operation cut a path";
 
 /// Runs `binary` alone over the contract domain and asks whether an input satisfies
 /// one of the path conditions `pick` selects, or takes a path a budget, a call or an
@@ -203,7 +203,7 @@ fn query_binary<'a>(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch, open: true };
     let (entry, domain) = engine.entry()?;
     let summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let s = &mut engine.s;
@@ -488,12 +488,22 @@ struct Engine<'a> {
     /// Regions whose array reads go through ROM tables.
     tables: Vec<bool>,
     watch: Option<Watch>,
+    /// A binary-only query: record the paths an unmodeled operation cuts, which it treats
+    /// as open. A proof never succeeds on them and reads nothing more about them.
+    open: bool,
 }
 
 impl Engine<'_> {
     fn spend(&mut self, amount: usize) -> Result<(), String> {
         self.work = self.work.checked_sub(amount).ok_or("exact symbolic work budget exhausted")?;
         Ok(())
+    }
+
+    /// Ends `path` at an unmodeled operation (see [`Engine::open`]).
+    fn cut(&mut self, result: &mut Summary, path: Term) {
+        if self.open {
+            result.unsupported = self.s.or2(result.unsupported, path);
+        }
     }
 
     fn entry(&mut self) -> Result<(Entry, Term), String> {
@@ -606,7 +616,12 @@ impl Engine<'_> {
                 self.spend(1)?;
                 match &inst.op {
                     Op::ReadReg(id, _) => {
-                        let Some(&value) = state.registers.get(id) else { continue 'path };
+                        // A register outside the contract: never a success, and open to a
+                        // binary-only query (the path may reach anything beyond the read).
+                        let Some(&value) = state.registers.get(id) else {
+                            self.cut(&mut result, state.path);
+                            continue 'path;
+                        };
                         state.values.insert(inst.results[0].id, value);
                     }
                     Op::WriteReg(id, _) => {
@@ -651,7 +666,7 @@ impl Engine<'_> {
                             // Nothing reads the results: only whether it completes
                             // matters, which the rounding mode decides.
                             let Some(mode) = inst.args.last() else {
-                                result.unsupported = self.s.or2(result.unsupported, state.path);
+                                self.cut(&mut result, state.path);
                                 continue 'path;
                             };
                             let mode = state.operand(&mut self.s, mode);
@@ -661,7 +676,7 @@ impl Engine<'_> {
                             let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
                             self.spend(word::fp_work(*fp))?;
                             let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else {
-                                result.unsupported = self.s.or2(result.unsupported, state.path);
+                                self.cut(&mut result, state.path);
                                 continue 'path;
                             };
                             state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
@@ -673,7 +688,7 @@ impl Engine<'_> {
                     Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         // Unmodeled: never a success here; a binary-only query treats the
                         // path as open (it may continue past the operation).
-                        result.unsupported = self.s.or2(result.unsupported, state.path);
+                        self.cut(&mut result, state.path);
                         continue 'path;
                     }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
@@ -688,7 +703,7 @@ impl Engine<'_> {
                         // unsuccessfully (an arm no input reaches, on a merged state); a
                         // binary-only query treats it as open.
                         let Ok(values) = word::lower(&mut self.s, pure, &args) else {
-                            result.unsupported = self.s.or2(result.unsupported, state.path);
+                            self.cut(&mut result, state.path);
                             continue 'path;
                         };
                         state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
@@ -1071,4 +1086,24 @@ fn unequal_unsigned(s: &mut Terms, a: Term, b: Term) -> Term {
     let (a, b) = widen(s, a, b);
     let equal = s.eq(a, b);
     s.not(equal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review regression: only a binary-only query records the paths an unmodeled
+    /// operation (here a register outside the contract) cuts; a proof never reads that
+    /// disjunction, so it builds no term for it.
+    #[test]
+    fn cut_paths_are_recorded_only_for_binary_only_queries() {
+        let binary = ir_core::text::parse("fn @g() -> () { entry:\n %u: bv32 = read_reg[5, bv32]\n ret }").expect("parses");
+        let contract = Contract::default();
+        for open in [false, true] {
+            let mut engine = Engine { s: Solver::new(), contract: &contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None, open };
+            let (entry, _) = engine.entry().expect("an empty contract has an entry state");
+            let summary = engine.run(&binary, &entry, Side::Binary, ExactLimits::default()).expect("runs");
+            assert_eq!(!is_false(&engine.s, summary.unsupported), open, "open={open}");
+        }
+    }
 }
