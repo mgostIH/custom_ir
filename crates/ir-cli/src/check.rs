@@ -5,10 +5,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use arch_common::Lifter;
 use arch_gba::{AAPCS, Gba, THUMB};
 use gba_image::{ExecutableRom, Images, checkout, parse_elf, read_images, rom_bytes};
 use ir_analysis::{
+    codeptr::Trampoline,
     discover::{self, Discovery, discover},
+    extract::destination,
     frame::{Frame, FrameContract, SlotLifetime},
     l3::{self, Application, RetainedCall},
     project::{BoundSummaries, Project, SummaryStack},
@@ -37,7 +40,11 @@ Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR]) QUERY
 Decide properties of one function at block terminators and sink sites, using the
 bounded SAT/SMT path projection from entry. Blocks and values use the printed IR
 numbering (bbN, %N); with --ir they may also use the file's block labels and %names.
---emit-ir prints the checked function.
+Where a query takes a value %V it also takes a register REG, meaning the value REG holds
+at the terminator of bbN: regN, or with --real an ABI name (r0..r12, sp, lr, pc, n, z, c,
+v, t). It resolves to the last write (or an unoverwritten read) of REG in bbN or in its
+single non-call predecessors; otherwise the query fails, naming the register.
+--emit-ir prints the checked function (with --real, register accesses carry ABI names).
 
 Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
@@ -46,22 +53,29 @@ Queries (repeatable):
   --assert bbN:%V[OP RHS]  %V OP RHS on every execution reaching bbN: proved (exit 0) or a
                            counterexample with both values (exit 1). OP: == != < <= > >= (unsigned)
                            or s< s<= s> s>= (signed); RHS: an integer (decimal, 0x hex, or negative:
-                           -1, -0x80000000) in the operand's range for OP, or another value %W of the
-                           same width in scope at bbN; without OP: %V != 0. A name runs to the first
-                           non-name character, so write `%v s< 0` (`%vs<0` compares %vs).
+                           -1, -0x80000000) in the operand's range for OP, or another value %W (or
+                           register) of the same width in scope at bbN; without OP: %V != 0. A name
+                           runs to the first non-name character, so write `%v s< 0` (`%vs<0`
+                           compares %vs).
   --sink SELECTOR          analyze each trap, device operation, indirect control transfer,
                            or a block terminator (SELECTOR: trap, device, indirect, or block:bbN).
                            Report reachability, an entry witness, and operand sets or bounds.
                            The indirect selector excludes explicit and proved machine returns.
+                           With --real it includes direct calls to recognized pure register trampolines.
   --depends-on bbN:%V:INPUT
                            does %V differ between two executions that both reach bbN and agree
-                           on all entry inputs except INPUT? INDEPENDENT (exit 0) proves there
-                           is no differing output among such pairs. DEPENDENT (exit 1) gives both
-                           witnesses. INPUT: regN, %entry_parameter, or mem:ADDR:BYTES (decimal or
-                           0x hex). Register and parameter inputs may end in [LO+COUNT] to vary
-                           just those bits, numbered from the least significant bit.
-                           Fixed-address RAM loads use byte-addressed entry memory; other
-                           mutable reads may not be modeled.
+                           on all entry inputs except INPUT? INDEPENDENT (exit 0) proves the value
+                           is the same on every such pair of jointly reaching runs; whether INPUT
+                           decides reaching bbN is a separate question (--reach). UNREACHABLE
+                           (exit 1): no execution reaches bbN. DEPENDENT (exit 1) gives both
+                           witnesses. INPUT: a register (regN, or an ABI name with --real),
+                           %entry_parameter, or mem:ADDR:BYTES (decimal or 0x hex). Register and
+                           parameter inputs may end in [LO+COUNT] to vary just those bits,
+                           numbered from the least significant bit. Under --ram, fixed-address
+                           RAM loads see the path's own fixed-address stores, else entry bytes;
+                           after a call, device event, input callback or store to a computed
+                           address they are unknown (imprecise); other mutable reads may not be
+                           modeled.
 
 Inputs:
   --ir FILE                a text IR function; no immutable image bytes
@@ -73,7 +87,9 @@ Inputs:
                            written bytes, not a device's reply, so both runs share fixed-address
                            entry bytes; the other queries do not use a memory contract
   --inline-depth N         (--real) inline direct calls to acyclic callees of at most 64 blocks, and
-                           their calls, N levels deep (default 0: calls stay calls)
+                           their calls, N levels deep (default 0: calls stay calls), while the
+                           function stays within 512 blocks and 8192 instructions (a call past that
+                           is kept and reported: call retained: expansion budget)
   --callee-summary DIR     (--real) substitute the exact callee summaries (L3 refinement receipts) of
                            project DIR at direct calls instead of inlining; a precondition the static
                            guard analysis cannot prove keeps the original call on the guard's false
@@ -87,9 +103,11 @@ Options:
 
 Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable, refuted or dependent,
 else 0. An unknown names its reason: a budget (block, op, gate, table byte, call, tick or
-refinement limit), unsupported semantics in the slice, an imprecise path (only an inexact part of
-the projection satisfies the query), or solver incompleteness. Witnesses and counterexamples come
-only from the exact part of a projection; budgets never prove or refute.";
+refinement limit), unsupported semantics in the slice, a loop on an entry-to-site path, an
+imprecise path (only an inexact part of the projection satisfies the query; the first
+unmodeled site on such a path, e.g. a call, a device event or a load of mutable bytes), or
+solver incompleteness. Witnesses and counterexamples come only from the exact part of a
+projection; budgets never prove or refute.";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Outcome {
@@ -141,6 +159,7 @@ pub(crate) struct Subject {
     facts: ValueAnalysis,
     frame: Option<Frame>,
     names: Option<Names>,
+    trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
     /// Callee summaries applied (`--callee-summary`), and calls kept.
@@ -176,6 +195,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             let subject = Subject {
                 label, function, facts, frame: None, names: Some(names), inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
                 windows: Vec::new(),
+                trampolines: BTreeMap::new(),
             };
             report(out, &options, &subject, &ReadOnlyImage::new(&[])?)
         }
@@ -187,7 +207,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             let elf = parse_elf(&elf)?;
             let cartridge = ExecutableRom::new(&elf, &rom)?;
             let bound = options.summaries.map(|dir| exact_summaries(dir, &cartridge, &rom)).transpose()?;
-            let subject = lift(&cartridge, symbol, options.private_stack, options.inline_depth, bound.as_ref())?;
+            let indirect = options.queries.iter().any(|query| matches!(query, Query::Sink("indirect")));
+            let subject = lift(&cartridge, symbol, options.private_stack, options.inline_depth, bound.as_ref(), indirect)?;
             report(out, &options, &subject, &ReadOnlyImage::new(cartridge.readonly())?)
         }
     }
@@ -195,6 +216,18 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
 
 /// Inlined callees have at most this many blocks and no cycle.
 const INLINE_MAX_BLOCKS: usize = 64;
+/// Inlining stops growing the function past these totals.
+const INLINE_MAX_TOTAL_BLOCKS: usize = 512;
+const INLINE_MAX_TOTAL_INSTS: usize = 8192;
+
+/// The block and instruction counts of `caller` after `inline_call` (with a jump
+/// return) inlines `callee` at one call, at most: each callee machine return also adds
+/// a fallback block and three guard instructions.
+fn inlined_size(caller: &Function, callee: &Function) -> (usize, usize) {
+    let insts = |f: &Function| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+    let returns = callee.blocks.iter().filter(|b| matches!(b.term, Term::IndirectJump { .. })).count();
+    (caller.blocks.len() + callee.blocks.len() + returns, insts(caller) + insts(callee) + 3 * returns)
+}
 
 /// The canonical discovery L1 of the function at `entry` alone (calls stay calls), as
 /// `custom-ir inspect` lifts it, with its provenance.
@@ -235,6 +268,7 @@ pub(crate) fn lift(
     private_stack: bool,
     inline_depth: usize,
     summaries: Option<&BoundSummaries>,
+    trampolines: bool,
 ) -> Result<Subject, String> {
     let selection = cartridge.select(&[symbol.to_owned()], &[], None)?;
     let &[root] = selection.roots.as_slice() else {
@@ -245,6 +279,7 @@ pub(crate) fn lift(
         direct_calls(&function, &provenance).into_iter().map(|(at, callee, back)| (at, callee, back, 1)).collect();
     let mut callees: BTreeMap<Address, Option<(Function, Provenance)>> = BTreeMap::new();
     let mut inlined = Vec::new();
+    let mut over_budget = Vec::new();
     while let Some((at, callee, back, level)) = pending.pop_front() {
         if level > inline_depth {
             continue;
@@ -257,9 +292,15 @@ pub(crate) fn lift(
             })
         });
         let Some((body, body_provenance)) = body else { continue };
+        let name = selection.names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
+        // The expansion budget is checked before `inline_call` copies the caller.
+        let (blocks, ops) = inlined_size(&function, body);
+        if blocks > INLINE_MAX_TOTAL_BLOCKS || ops > INLINE_MAX_TOTAL_INSTS {
+            over_budget.push(format!("call to {name} retained: expansion budget (inlining would reach {blocks} blocks, {ops} instructions)"));
+            continue;
+        }
         let next = inline_call(&function, at, body, CalleeReturn::Jump(back))?;
         function = next.function;
-        let name = selection.names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
         inlined.push(name);
         // Earlier call sites move with their blocks (or vanish when only this callee's
         // return reached them).
@@ -279,7 +320,7 @@ pub(crate) fn lift(
         let names = if inlined.is_empty() { "none".to_owned() } else { inlined.join(", ") };
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, inline depth {inline_depth}; inlined: {names})", root.pc)
     };
-    let (mut summarized, mut retained, mut windows) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut summarized, mut retained, mut windows) = (Vec::new(), over_budget, Vec::new());
     let (facts, frame) = if let Some(bound) = summaries {
         let (substituted, source, applied, kept, frame, facts) = if private_stack {
             // The callee's private frame lies below the caller's stack pointer at the call.
@@ -357,7 +398,27 @@ pub(crate) fn lift(
         // No contract beyond the immutable image, which the projection models itself.
         (ir_analysis::value::analyze(&function)?, None)
     };
-    Ok(Subject { label, function, facts, frame, names: None, inlined, summarized, retained, windows })
+    // Block IDs refer to the final body, including surviving calls after inlining
+    // or summary substitution. Recognition always uses a canonical callee body, and
+    // runs only for `--sink indirect`, its only consumer.
+    let mut trampoline_registers = BTreeMap::new();
+    let mut recognized = BTreeMap::new();
+    for (index, block) in function.blocks.iter().enumerate().filter(|_| trampolines) {
+        let Some(callee) = destination(&block.term) else { continue };
+        let register = trampoline_registers.entry(callee).or_insert_with(|| {
+            let recognize = |body: &Function| Trampoline::recognize(body, &AAPCS).map(|trampoline| trampoline.register);
+            if let Some(Some((body, _))) = callees.get(&callee) {
+                recognize(body)
+            } else {
+                discover_one(cartridge, callee).ok().and_then(|(_, body, _)| recognize(&body))
+            }
+        });
+        if let Some(reg) = *register {
+            let name = selection.names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
+            recognized.insert(BlockId(index as u32), (reg, name));
+        }
+    }
+    Ok(Subject { label, function, facts, frame, names: None, inlined, summarized, retained, windows, trampolines: recognized })
 }
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
@@ -524,7 +585,7 @@ fn summary_call(application: &Application, f: &Function, source: &Provenance, ca
 }
 
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readonly: &ReadOnlyImage<'_>) -> Result<Outcome, String> {
-    let Subject { label, function, facts, frame, names, inlined, summarized, retained, windows: _ } = subject;
+    let Subject { label, function, facts, frame, names, inlined, summarized, retained, trampolines, .. } = subject;
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
@@ -547,9 +608,15 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     for line in summarized.iter().map(|call| &call.line).chain(retained) {
         writeln!(out, "  {line}").map_err(w)?;
     }
+    let real = matches!(options.source, Source::Real { .. });
     if options.emit_ir {
-        write!(out, "{function}").map_err(w)?;
+        if real {
+            write!(out, "{}", with_register_names(&function.to_string())).map_err(w)?;
+        } else {
+            write!(out, "{function}").map_err(w)?;
+        }
     }
+    let resolve = |at: BlockId, text: &str| resolve_operand(names, real, function, at, text);
     let ordinary_ram = options.ordinary_ram || options.private_stack;
     let scope = Scope { function, facts, readonly, frame: frame.as_ref(), ordinary_ram, limits: options.limits };
     let blocks = function.blocks.len();
@@ -585,10 +652,10 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
             Query::Bounds(at_text, value_text) => {
-                let (at, value) = (resolve_block(names, blocks, at_text)?, resolve_value(names, value_text)?);
-                let operand = Operand::Value(value);
+                let at = resolve_block(names, blocks, at_text)?;
+                let (operand, shown) = resolve(at, value_text)?;
                 if facts.operand(at, &operand).is_none() && facts.reachable(at) {
-                    return Err(format!("%{} is not in scope at the terminator of bb{}", value.0, at.0));
+                    return Err(format!("{shown} is not in scope at the terminator of bb{}", at.0));
                 }
                 let report = symabs::tighten(function, facts, at, &operand, readonly, frame.as_ref(), options.limits)?;
                 let why = report.stopped.as_ref().map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
@@ -598,7 +665,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                     Status::Partial => (format!("partial ({why}): bounds sound"), Outcome::Holds),
                     Status::Complete => ("complete: optimal for the projection".to_owned(), Outcome::Holds),
                 };
-                let mut text = format!("bounds {}:{}: ", shown_block(at, at_text), shown_value(value, value_text));
+                let mut text = format!("bounds {}:{shown}: ", shown_block(at, at_text));
                 if let Some(outer) = report.outer {
                     text += &bounds(outer);
                     text += "; ";
@@ -613,7 +680,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
             Query::Assert(at_text, value_text, relation) => {
                 let at = resolve_block(names, blocks, at_text)?;
                 // `%vs<0` names `%vs`: a signed operator needs a space before it.
-                let value = resolve_value(names, value_text).map_err(|error| {
+                let (value, value_shown) = resolve(at, value_text).map_err(|error| {
                     let unsigned_order = relation.as_ref().is_some_and(|(cmp, _)| matches!(cmp, Cmp::Ult | Cmp::Ule | Cmp::Ugt | Cmp::Uge));
                     if unsigned_order && value_text.trim_end().ends_with('s') && error.starts_with("unknown value") {
                         format!("{error} (hint: add a space before signed operators like '%v s< 0')")
@@ -621,12 +688,11 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                         error
                     }
                 })?;
-                let mut compared = vec![(value, shown_value(value, value_text))];
+                let mut compared = vec![(value, value_shown)];
                 if let Some((_, Operand2::Value(text))) = relation {
-                    let other = resolve_value(names, text)?;
-                    compared.push((other, shown_value(other, text)));
+                    compared.push(resolve(at, text)?);
                 }
-                let operands: Vec<Operand> = compared.iter().map(|&(id, _)| Operand::Value(id)).collect();
+                let operands: Vec<Operand> = compared.iter().map(|(operand, _)| operand.clone()).collect();
                 let name = &compared[0].1;
                 let (cmp, rhs, shown) = match relation {
                     Some((cmp, Operand2::Constant(c))) => (*cmp, Rhs::Constant(c.clone()), format!("{name} {} {}", cmp.symbol(), literal(*cmp, c))),
@@ -636,7 +702,11 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 let (text, result) = match check::assert(&scope, at, &operands[0], cmp, rhs)? {
                     Verdict::Proved => ("PROVED".to_owned(), Outcome::Holds),
                     Verdict::Witnessed(witness) => {
-                        let got: String = compared.iter().zip(&witness.values).map(|((id, _), v)| format!("%{} = {}; ", id.0, hex(v))).collect();
+                        let label = |operand: &Operand| match operand {
+                            Operand::Value(id) => format!("%{}", id.0),
+                            Operand::Imm(bits) => hex(bits),
+                        };
+                        let got: String = operands.iter().zip(&witness.values).map(|(operand, v)| format!("{} = {}; ", label(operand), hex(v))).collect();
                         (format!("COUNTEREXAMPLE {got}{}", entry(&witness)), Outcome::Refuted)
                     }
                     Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
@@ -653,15 +723,18 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                         sink::Selector::Block(resolve_block(names, blocks, block)?)
                     }
                 };
-                outcome = outcome.max(report_sinks(out, &scope, selector, text)?);
+                outcome = outcome.max(report_sinks(out, &scope, selector, text, trampolines)?);
                 continue;
             }
             Query::DependsOn(at_text, value_text, input_text) => {
                 let at = resolve_block(names, blocks, at_text)?;
-                let value = resolve_value(names, value_text)?;
-                let input = dependence_input(names, input_text)?;
-                let (status, result) = match dep::analyze(&scope, at, &Operand::Value(value), input)? {
-                    dep::Verdict::Independent => ("INDEPENDENT (proved)".to_owned(), Outcome::Holds),
+                let (output, shown) = resolve(at, value_text)?;
+                let input = dependence_input(names, real, input_text)?;
+                let (status, result) = match dep::analyze(&scope, at, &output, input)? {
+                    dep::Verdict::Independent => ("INDEPENDENT (proved: value independent on jointly reaching runs)".to_owned(), Outcome::Holds),
+                    dep::Verdict::Unreachable => {
+                        (format!("UNREACHABLE (proved: no execution reaches bb{}, so no pair of runs observes the value)", at.0), Outcome::Refuted)
+                    }
                     dep::Verdict::Dependent { first, second } => {
                         let show = |w: &Witness| {
                             let values = w.values.iter().map(hex).collect::<Vec<_>>().join(", ");
@@ -671,7 +744,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                     }
                     dep::Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
                 };
-                (format!("depends-on {}:{}:{input_text}: {status}", shown_block(at, at_text), shown_value(value, value_text)), result)
+                (format!("depends-on {}:{shown}:{input_text}: {status}", shown_block(at, at_text)), result)
             }
         };
         writeln!(out, "{line}").map_err(w)?;
@@ -680,13 +753,19 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     Ok(outcome)
 }
 
-fn report_sinks(out: &mut impl Write, scope: &Scope<'_, '_>, selector: sink::Selector, text: &str) -> Result<Outcome, String> {
+fn report_sinks(
+    out: &mut impl Write,
+    scope: &Scope<'_, '_>,
+    selector: sink::Selector,
+    text: &str,
+    trampolines: &BTreeMap<BlockId, (RegId, String)>,
+) -> Result<Outcome, String> {
     let w = |e: std::io::Error| e.to_string();
     // Real L1 expresses even a return as `indirect_jump`. Its classification as a
     // machine return rests on the private-stack contract (a saved link is read back
     // unchanged and callees preserve callee-saved registers), so only that requested
     // contract hides it as an indirect sink.
-    let reports = sink::analyze(scope, selector, |at| scope.frame.is_some_and(|frame| frame.machine_returns.contains_key(&at)))?;
+    let reports = sink::analyze(scope, selector, trampolines, |at| scope.frame.is_some_and(|frame| frame.machine_returns.contains_key(&at)))?;
     writeln!(out, "sink {text}: {} sites; per site, the backward slice of the site and its reported operands / all ops", reports.len()).map_err(w)?;
     if selector == sink::Selector::Trap {
         writeln!(out, "  sites are explicit trap and trap_exit operations; floating-point exception traps are not enumerated").map_err(w)?;
@@ -883,6 +962,58 @@ fn resolve_value(names: Option<&Names>, text: &str) -> Result<ValueId, String> {
     }
 }
 
+/// A register as a query names it: `regN`, or with `--real` a GBA name (`r0`..`r12`,
+/// `sp`, `lr`, `pc`, `n`, `z`, `c`, `v`, `t`).
+fn register(text: &str, real: bool) -> Result<RegId, String> {
+    if let Some(digits) = text.strip_prefix("reg").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
+        return digits.parse().map(RegId).map_err(|_| format!("register number {text:?} is out of range"));
+    }
+    let abi = (0..=u16::MAX).map_while(|id| Gba.register(RegId(id))).find(|reg| reg.name == text).map(|reg| reg.id);
+    match abi {
+        Some(id) if real => Ok(id),
+        Some(_) => Err(format!("register name {text:?} needs --real (with --ir write regN)")),
+        None if real => Err(format!("unknown register {text:?}: expected regN or a GBA name (r0..r12, sp, lr, pc, n, z, c, v, t)")),
+        None => Err(format!("unknown register {text:?}: expected regN")),
+    }
+}
+
+/// A query operand at the terminator of `at`, with how it is shown: a value `%N` or
+/// `%name`, or what a register holds there ([`check::register_at_terminator`]: a value,
+/// or the constant its last write stored).
+fn resolve_operand(names: Option<&Names>, real: bool, f: &Function, at: BlockId, text: &str) -> Result<(Operand, String), String> {
+    let text = text.trim();
+    if text.starts_with('%') {
+        let value = resolve_value(names, text)?;
+        return Ok((Operand::Value(value), shown_value(value, text)));
+    }
+    let reg = register(text, real)?;
+    let operand = check::register_at_terminator(f, at, reg).map_err(|error| format!("{text}: {error}"))?;
+    let shown = match &operand {
+        Operand::Value(value) => format!("%{} ({text})", value.0),
+        Operand::Imm(bits) => format!("{} ({text})", hex(bits)),
+    };
+    Ok((operand, shown))
+}
+
+/// Printed IR with each register access annotated by its GBA name (`//` comments).
+fn with_register_names(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for line in text.lines() {
+        out.push_str(line);
+        let name = ["read_reg[", "write_reg["].iter()
+            .find_map(|op| line.find(op).map(|at| &line[at + op.len()..]))
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .and_then(|id| Gba.register(RegId(id)));
+        if let Some(reg) = name {
+            out.push_str("  // ");
+            out.push_str(reg.name);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// `bbN`, followed by the label the query used if it differs.
 fn shown_block(at: BlockId, text: &str) -> String {
     let number = format!("bb{}", at.0);
@@ -900,7 +1031,7 @@ fn site(text: &str) -> Result<(&str, &str), String> {
     text.split_once(':').ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
 }
 
-fn dependence_input(names: Option<&Names>, text: &str) -> Result<dep::Input, String> {
+fn dependence_input(names: Option<&Names>, real: bool, text: &str) -> Result<dep::Input, String> {
     if let Some(memory) = text.strip_prefix("mem:") {
         let (address, bytes) = memory.split_once(':').ok_or("expected mem:ADDR:BYTES")?;
         let address = number(address, "memory address")?;
@@ -915,25 +1046,24 @@ fn dependence_input(names: Option<&Names>, text: &str) -> Result<dep::Input, Str
     } else {
         (text, None)
     };
-    if let Some(register) = name.strip_prefix("reg") {
-        let register = number(register, "register number")?.try_into().map_err(|_| "register number is out of range")?;
-        Ok(dep::Input::Register(RegId(register), bits))
-    } else if name.starts_with('%') {
+    if name.starts_with('%') {
         Ok(dep::Input::Parameter(resolve_value(names, name)?, bits))
     } else {
-        Err(format!("expected regN, %parameter or mem:ADDR:BYTES, got {text:?}"))
+        let register = register(name, real).map_err(|error| format!("{error}; an input is a register, %parameter or mem:ADDR:BYTES"))?;
+        Ok(dep::Input::Register(register, bits))
     }
 }
 
-/// `%V`, `%V OP C` or `%V OP %W`. A value is `%` and a maximal run of name characters,
-/// so the operator starts at the first character that cannot continue the name.
+/// `%V`, `%V OP C` or `%V OP %W`, where a value may also be a register name. A value
+/// is `%` and a maximal run of name characters (or a register name), so the operator
+/// starts at the first character that cannot continue it.
 fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
     const OPS: [(&str, Cmp); 10] = [
         ("s<=", Cmp::Sle), ("s>=", Cmp::Sge), ("s<", Cmp::Slt), ("s>", Cmp::Sgt),
         ("==", Cmp::Eq), ("!=", Cmp::Ne), ("<=", Cmp::Ule), (">=", Cmp::Uge), ("<", Cmp::Ult), (">", Cmp::Ugt),
     ];
     let text = text.trim();
-    let (value, rest) = text.split_at(value_end(text).ok_or_else(|| format!("expected a value %N or %name, optionally then OP RHS, got {text:?}"))?);
+    let (value, rest) = text.split_at(value_end(text).ok_or_else(|| format!("expected a value %N, %name or register, optionally then OP RHS, got {text:?}"))?);
     let rest = rest.trim_start();
     if rest.is_empty() {
         return Ok(Query::Assert(at, value, None));
@@ -942,22 +1072,24 @@ fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
         return Err(format!("expected an operator (== != < <= > >= s< s<= s> s>=) after {value}, got {rest:?}"));
     };
     let rhs = rest[op.len()..].trim();
-    let rhs = if rhs.starts_with('%') {
-        if value_end(rhs) != Some(rhs.len()) {
-            return Err(format!("expected a value %W after {op}, got {rhs:?}"));
-        }
-        Operand2::Value(rhs)
-    } else {
-        Operand2::Constant(integer(rhs)?)
+    let rhs = match value_end(rhs) {
+        Some(end) if end == rhs.len() => Operand2::Value(rhs),
+        Some(_) => return Err(format!("expected a value %W after {op}, got {rhs:?}")),
+        None if rhs.starts_with('%') => return Err(format!("expected a value %W after {op}, got {rhs:?}")),
+        None => Operand2::Constant(integer(rhs)?),
     };
     Ok(Query::Assert(at, value, Some((cmp, rhs))))
 }
 
-/// The end of the `%name` at the start of `text`, if one is there.
+/// The end of the `%name`, or of the register name (`regN` or a GBA name), at the start
+/// of `text`, if one is there.
 fn value_end(text: &str) -> Option<usize> {
-    let name = text.strip_prefix('%')?;
-    let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len());
-    (len > 0).then_some(1 + len)
+    if let Some(name) = text.strip_prefix('%') {
+        let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len());
+        return (len > 0).then_some(1 + len);
+    }
+    let len = text.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(text.len());
+    (len > 0 && register(&text[..len], true).is_ok()).then_some(len)
 }
 
 /// A decimal or `0x` hexadecimal integer of any size, optionally signed.
@@ -1075,6 +1207,35 @@ mod tests {
             }",
         )?;
         assert_eq!(call_stack_offsets(&joined), BTreeMap::from([(BlockId(3), None)]));
+        Ok(())
+    }
+
+    /// Review regression: the expansion budget counts what `inline_call` adds for each
+    /// callee machine return (a fallback block and its guard), not just the two bodies.
+    #[test]
+    fn the_inline_budget_bounds_the_inlined_function() -> Result<(), String> {
+        let caller = ir_core::text::parse(
+            "fn @caller() -> () { entry:
+                call 1:bv32, 0x08001000:bv32, after
+            after:
+                ret
+            }",
+        )?;
+        let callee = ir_core::text::parse(
+            "fn @callee() -> () { entry:
+                %lr: bv32 = read_reg[14, bv32]
+                %bit: bv1 = extract[0, bv1] %lr
+                br_if %bit, thumb, arm
+            thumb:
+                indirect_jump 1:bv32, %lr
+            arm:
+                indirect_jump 0:bv32, %lr
+            }",
+        )?;
+        let back = Address { context: THUMB, pc: 0x0800_0004 };
+        let inlined = inline_call(&caller, BlockId(0), &callee, CalleeReturn::Jump(back))?.function;
+        let insts = inlined.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+        assert_eq!(inlined_size(&caller, &callee), (inlined.blocks.len(), insts));
         Ok(())
     }
 

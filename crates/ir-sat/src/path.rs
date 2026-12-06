@@ -85,6 +85,60 @@ pub(crate) struct Projection {
     /// `uncapped`, where something else is unmodeled (they may overlap).
     pub capped: Expr,
     pub uncapped: Expr,
+    /// Every point where `uncapped` grew, in encoding order, with the path reaching it.
+    pub losses: Vec<(Expr, Loss)>,
+}
+
+/// Where and why a projection stopped being exact on some path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Loss {
+    pub site: Site,
+    pub cause: Cause,
+}
+
+/// What a projection does not model at a [`Loss`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cause {
+    /// A call: its effects on registers and memory.
+    Call,
+    /// A device access, barrier or trap event, which may change registers and memory.
+    Event,
+    /// A load of bytes that are not (provably) immutable image bytes.
+    Load,
+    /// A fixed-address RAM load of bytes a call, event, input callback or store may
+    /// have changed to values the projection does not model.
+    OverwrittenRam,
+    /// A store whose effect on the tracked private frame is not modeled.
+    Store,
+    /// An access whose completion in ordinary RAM is not decided.
+    RamAccess,
+    /// A private-frame access that cannot be tied to the entry stack pointer.
+    Frame,
+    /// A branch, address, value or completion depending on the entry stack pointer,
+    /// which the private frame leaves abstract.
+    StackPointer,
+    /// A floating-point operation the projection does not lower.
+    Fp,
+}
+
+impl std::fmt::Display for Loss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.cause {
+            Cause::Call => "call (effects not modeled)",
+            Cause::Event => "device access, barrier or trap event (effects not modeled)",
+            Cause::Load => "load of bytes that are not immutable image bytes",
+            Cause::OverwrittenRam => "fixed-address RAM load of bytes a call, event, input callback or store may have changed to unmodeled values",
+            Cause::Store => "store not modeled in the private frame",
+            Cause::RamAccess => "RAM access whose completion is not decided",
+            Cause::Frame => "private-frame access not tied to the entry stack pointer",
+            Cause::StackPointer => "dependence on the abstract entry stack pointer",
+            Cause::Fp => "floating-point operation not lowered",
+        })?;
+        match self.site {
+            Site::Inst(block, index) => write!(f, " at bb{}[{index}]", block.0),
+            Site::Term(block) => write!(f, " at the terminator of bb{}", block.0),
+        }
+    }
 }
 
 /// A resource cap of a projection ([`Limits`]) or of the queries made against it.
@@ -130,8 +184,11 @@ pub enum Unknown {
     Budget(Budget),
     /// The slice needs semantics the projection does not model.
     Unsupported,
-    /// Only executions through an unmodeled operation, address or byte satisfy it.
-    Imprecise,
+    /// An entry-to-site path repeats a block: the projection is acyclic.
+    Loop,
+    /// Only executions through an unmodeled operation, address or byte satisfy it; the
+    /// first loss on such an execution, when one is identified.
+    Imprecise(Option<Loss>),
     /// `sat-smt` cannot decide the query (the message says why).
     Incomplete(String),
     /// A model did not survive concrete replay of the checked observation.
@@ -143,7 +200,11 @@ impl std::fmt::Display for Unknown {
         match self {
             Self::Budget(budget) => budget.fmt(f),
             Self::Unsupported => f.write_str("unsupported semantics in the slice"),
-            Self::Imprecise => f.write_str("imprecise path: only an inexact part of the projection satisfies the query"),
+            Self::Loop => f.write_str("loop: an entry-to-site path repeats a block, and the projection is acyclic"),
+            Self::Imprecise(loss) => {
+                f.write_str("imprecise path: only an inexact part of the projection satisfies the query")?;
+                loss.as_ref().map_or(Ok(()), |loss| write!(f, "; first loss: {loss}"))
+            }
             Self::Incomplete(why) => write!(f, "solver incomplete: {why}"),
             Self::Replay(why) => write!(f, "witness replay: {why}"),
         }
@@ -153,6 +214,7 @@ impl std::fmt::Display for Unknown {
 pub(crate) enum Encode {
     Projected(Box<Projection>),
     Unsupported,
+    Loop,
     Limit(Budget),
 }
 
@@ -162,6 +224,7 @@ impl Encode {
         match self {
             Self::Projected(_) => None,
             Self::Unsupported => Some(Unknown::Unsupported),
+            Self::Loop => Some(Unknown::Loop),
             Self::Limit(budget) => Some(Unknown::Budget(*budget)),
         }
     }
@@ -169,6 +232,7 @@ impl Encode {
 
 enum Stop {
     Unsupported,
+    Loop,
     Limit(Budget),
     Solver(String),
 }
@@ -252,6 +316,7 @@ fn encode_target(
     match build(scope, &target, options, resume) {
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
+        Err(Stop::Loop) => Ok(Encode::Loop),
         Err(Stop::Limit(budget)) => Ok(Encode::Limit(budget)),
         Err(Stop::Solver(message)) => Err(message),
     }
@@ -314,15 +379,10 @@ fn build(
     }
     // Sharing fixed-address entry bytes assumes ordinary RAM, which the scope or its
     // private frame contract must assert (a generic bus may answer each read
-    // differently), and is valid only where no operation may overwrite them (an
-    // input callback may write RAM). Other reads keep the existing model.
-    let readonly_ram = coupled_ram && (ordinary_ram || frame.is_some()) && plan.order.iter().all(|&block| {
-        let id = BlockId(block as u32);
-        let body = &f.blocks[block];
-        (id == at || !matches!(body.term, Term::Call { .. }))
-            && target.prefix(id, body).iter().all(|inst| !matches!(inst.op,
-                Op::WriteMem(_) | Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Trap(_) | Op::Barrier(_)))
-    });
+    // differently). Each path then tracks the fixed-address bytes it writes, and where
+    // a call, event, input callback or non-fixed store may have overwritten the others
+    // (`Ram`). Other reads keep the existing model.
+    let coupled_ram = coupled_ram && (ordinary_ram || frame.is_some());
     let lost = s.ff();
     let mut enc = Encoder {
         s,
@@ -341,10 +401,11 @@ fn build(
         lost,
         capped: lost,
         uncapped: lost,
+        losses: Vec::new(),
         fresh: 0,
         entry: Vec::new(),
         inputs: Vec::new(),
-        readonly_ram: readonly_ram.then_some(readonly),
+        coupled_ram: coupled_ram.then_some(readonly),
         entry_memory: BTreeMap::new(),
         prefix_of: target.before.map(|_| at),
     };
@@ -471,6 +532,42 @@ fn dependencies(
 struct State {
     regs: Vec<Expr>,
     memory: memory::State,
+    ram: Ram,
+}
+
+/// Fixed-address ordinary RAM on a path, under the coupled dependence contract.
+/// `written` holds the bytes fixed-address stores wrote (with every later store
+/// applied); any other byte holds its entry value, except where `clobbered` (a call,
+/// event, input callback or store with an unencoded address may have changed it),
+/// then each of `computed` in order. `None` stands for false.
+#[derive(Clone, Default)]
+struct Ram {
+    clobbered: Option<Expr>,
+    /// Bytes written on the path: the value, and where it is unknown.
+    written: BTreeMap<u64, (Expr, Option<Expr>)>,
+    /// Stores to computed (or image-overlapping) addresses since the last clobber.
+    computed: Vec<Computed>,
+}
+
+/// A store to an encoded but not fixed address: it changes a fixed byte exactly where
+/// its address range covers it (and `guard` holds, for stores of one predecessor).
+#[derive(Clone, PartialEq)]
+struct Computed {
+    guard: Option<Expr>,
+    address: Expr,
+    /// The stored bytes in address order.
+    bytes: Vec<Expr>,
+    /// The stored value was not encoded: `bytes` are fresh.
+    unknown: bool,
+}
+
+impl Ram {
+    /// Forget written bytes: every byte may now hold anything.
+    fn clobber(&mut self, s: &mut Terms) {
+        self.written.clear();
+        self.computed.clear();
+        self.clobbered = Some(s.tt());
+    }
 }
 
 struct Exit {
@@ -549,10 +646,13 @@ struct Encoder<'a, 'i> {
     /// other loss; together they are `lost`.
     capped: Expr,
     uncapped: Expr,
+    /// Where `uncapped` grew, and why (see [`Projection::losses`]).
+    losses: Vec<(Expr, Loss)>,
     fresh: usize,
     entry: Vec<(RegId, Expr)>,
     inputs: Vec<((BlockId, usize), u32, Expr)>,
-    readonly_ram: Option<&'a ReadOnlyImage<'i>>,
+    /// The immutable image, when fixed-address ordinary RAM is coupled (`Ram`).
+    coupled_ram: Option<&'a ReadOnlyImage<'i>>,
     entry_memory: BTreeMap<u64, Expr>,
     prefix_of: Option<BlockId>,
 }
@@ -635,7 +735,7 @@ impl Encoder<'_, '_> {
                 Term::Jump(_) => [reach, none],
                 Term::BranchIf { cond, yes, no } => {
                     if self.uses_stack(cond) {
-                        self.lose(reach);
+                        self.lose(reach, Site::Term(id), Cause::StackPointer);
                     }
                     let cond = self.operand(cond)?;
                     let cond = word::is_set(&mut self.s, cond);
@@ -649,9 +749,10 @@ impl Encoder<'_, '_> {
                     [then, otherwise]
                 }
                 Term::Call { .. } => {
-                    self.lose(reach);
+                    self.lose(reach, Site::Term(id), Cause::Call);
                     self.clobber_regs(&mut state, false)?;
                     state.memory.clear();
+                    state.ram.clobber(&mut self.s);
                     [reach, none]
                 }
                 Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {
@@ -699,8 +800,129 @@ impl Encoder<'_, '_> {
             let states: Vec<_> = live.iter().map(|(guard, _, state)| (*guard, &state.memory)).collect();
             self.memory.merge(&mut self.s, &states)
         };
+        let ram = if live.len() == 1 { first.ram.clone() } else { self.merge_ram(live)? };
         self.check()?;
-        Ok(State { regs, memory })
+        Ok(State { regs, memory, ram })
+    }
+
+    /// Joins fixed-address RAM on mutually exclusive incoming guards. A byte some
+    /// predecessor wrote takes each predecessor's value of it ([`Self::ram_byte`]);
+    /// computed-address stores keep a shared prefix, then each predecessor's own
+    /// stores under its guard.
+    fn merge_ram(&mut self, live: &[Live<'_>]) -> ResultOf<Ram> {
+        if self.coupled_ram.is_none() {
+            return Ok(Ram::default());
+        }
+        let mut clobbered = None;
+        for &(guard, _, state) in live {
+            if let Some(here) = state.ram.clobbered {
+                let here = self.s.and2(guard, here);
+                clobbered = Some(clobbered.map_or(here, |old| self.s.or2(old, here)));
+            }
+        }
+        let addresses: BTreeSet<u64> = live.iter().flat_map(|(_, _, state)| state.ram.written.keys().copied()).collect();
+        let mut written = BTreeMap::new();
+        for address in addresses {
+            let mut value = None;
+            let mut unknown = None;
+            for &(guard, _, state) in live {
+                let (incoming, unknown_here) = self.ram_byte(&state.ram, address)?;
+                value = Some(match value {
+                    None => incoming,
+                    Some(old) => self.select(guard, incoming, old)?,
+                });
+                if let Some(here) = unknown_here {
+                    let here = self.s.and2(guard, here);
+                    unknown = Some(unknown.map_or(here, |old| self.s.or2(old, here)));
+                }
+            }
+            written.insert(address, (value.expect("a live predecessor"), unknown));
+        }
+        let first = &live[0].2.ram.computed;
+        let shared = (0..first.len()).take_while(|&i| live.iter().all(|(_, _, state)| state.ram.computed.get(i) == Some(&first[i]))).count();
+        let mut computed = first[..shared].to_vec();
+        for &(guard, _, state) in live {
+            for store in &state.ram.computed[shared..] {
+                let guard = store.guard.map_or(guard, |own| self.s.and2(guard, own));
+                computed.push(Computed { guard: Some(guard), ..store.clone() });
+            }
+        }
+        self.work.charge(computed.len())?;
+        Ok(Ram { clobbered, written, computed })
+    }
+
+    /// A fixed RAM byte's value in `ram`, and where it is unknown: the written byte,
+    /// else its unwritten value ([`Self::unwritten`]) after every computed-address store.
+    fn ram_byte(&mut self, ram: &Ram, address: u64) -> ResultOf<(Expr, Option<Expr>)> {
+        if let Some(&byte) = ram.written.get(&address) {
+            return Ok(byte);
+        }
+        let mut byte = self.unwritten(address, ram.clobbered)?;
+        for store in &ram.computed {
+            byte = self.apply_store(store, address, byte)?;
+        }
+        Ok(byte)
+    }
+
+    /// `byte` (the fixed RAM byte at `address`, and where it is unknown) after `store`,
+    /// which replaces it exactly where its byte range covers `address` (in the 64-bit
+    /// address space a narrower address zero-extends into).
+    fn apply_store(&mut self, store: &Computed, address: u64, (value, unknown): (Expr, Option<Expr>)) -> ResultOf<(Expr, Option<Expr>)> {
+        let width = self.s.width(store.address);
+        self.work.charge(64 * (1 + store.bytes.len()))?;
+        let wide = if width < 64 { self.s.zext(store.address, 64 - width) } else { store.address };
+        let at = self.s.bv_u64(address, 64);
+        let offset = self.s.bvsub(at, wide);
+        let count = self.s.bv_u64(store.bytes.len() as u64, 64);
+        let mut covers = self.s.bvult(offset, count);
+        if let Some(guard) = store.guard {
+            covers = self.s.and2(guard, covers);
+        }
+        if is_false(&self.s, covers) {
+            return Ok((value, unknown));
+        }
+        let (&last, rest) = store.bytes.split_last().expect("a store has bytes");
+        let mut stored = last;
+        for (k, &byte) in rest.iter().enumerate().rev() {
+            let k = self.s.bv_u64(k as u64, 64);
+            let here = self.s.eq(offset, k);
+            stored = self.s.ite(here, byte, stored);
+        }
+        let value = self.s.ite(covers, stored, value);
+        let unknown = if store.unknown {
+            Some(unknown.map_or(covers, |old| self.s.or2(old, covers)))
+        } else {
+            unknown.map(|old| {
+                let kept = self.s.not(covers);
+                self.s.and2(old, kept)
+            })
+        };
+        Ok((value, unknown))
+    }
+
+    /// The value of a fixed RAM byte a path has not written, and where it is unknown:
+    /// the shared entry byte, or a fresh byte where `clobbered`.
+    fn unwritten(&mut self, address: u64, clobbered: Option<Expr>) -> ResultOf<(Expr, Option<Expr>)> {
+        let byte = Width::new(8).expect("byte width");
+        let Some(clobbered) = clobbered.filter(|&c| !is_false(&self.s, c)) else {
+            return Ok((self.entry_byte(address)?, None));
+        };
+        let fresh = self.fresh(byte)?;
+        if self.s.bool_value(clobbered) == Some(true) {
+            return Ok((fresh, Some(clobbered)));
+        }
+        let entry = self.entry_byte(address)?;
+        Ok((self.select(clobbered, fresh, entry)?, Some(clobbered)))
+    }
+
+    /// The entry value of the fixed RAM byte at `address`, shared by every read.
+    fn entry_byte(&mut self, address: u64) -> ResultOf<Expr> {
+        if let Some(&byte) = self.entry_memory.get(&address) {
+            return Ok(byte);
+        }
+        let byte = self.fresh(Width::new(8).expect("byte width"))?;
+        self.entry_memory.insert(address, byte);
+        Ok(byte)
     }
 
     fn clobber_regs(&mut self, state: &mut State, entry: bool) -> ResultOf<()> {
@@ -764,25 +986,26 @@ impl Encoder<'_, '_> {
         }
     }
 
-    fn guard_stack(&mut self, offset: i64, arg: &Operand, reach: &mut Expr) -> ResultOf<()> {
+    fn guard_stack(&mut self, site: (BlockId, usize), offset: i64, arg: &Operand, reach: &mut Expr) -> ResultOf<()> {
+        let lost = Site::Inst(site.0, site.1);
         let Some((sp, room)) = self.stack.as_ref().and_then(|stack| {
             let (sp, _) = stack.entry?;
             Some((sp, stack.signed_bits))
         }) else {
-            self.lose(*reach);
+            self.lose(*reach, lost, Cause::Frame);
             return Ok(());
         };
         let addr = match self.operand(arg) {
             Ok(addr) => addr,
             Err(Stop::Unsupported) => {
-                self.lose(*reach);
+                self.lose(*reach, lost, Cause::Frame);
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
         let width = self.s.width(sp);
         if width != self.s.width(addr) || width > 64 {
-            self.lose(*reach);
+            self.lose(*reach, lost, Cause::Frame);
             return Ok(());
         }
         self.work.charge(width as usize)?;
@@ -815,13 +1038,87 @@ impl Encoder<'_, '_> {
         };
         match valid {
             Some(valid) => *reach = self.s.and2(*reach, valid),
-            None => self.lose(*reach),
+            None => self.lose(*reach, Site::Inst(site.0, site.1), Cause::RamAccess),
         }
     }
 
-    fn lose(&mut self, reach: Expr) {
+    /// Records that the projection is inexact where `reach` holds, at `site`.
+    fn lose(&mut self, reach: Expr, site: Site, cause: Cause) {
+        if is_false(&self.s, reach) {
+            return;
+        }
         self.uncapped = self.s.or2(self.uncapped, reach);
         self.lost = self.s.or2(self.lost, reach);
+        self.losses.push((reach, Loss { site, cause }));
+    }
+
+    /// A store under coupled RAM ([`Ram`]), which completes only where ordinary RAM
+    /// completes it: a fixed-address store outside the image replaces its bytes; a store
+    /// to another encoded address (a private-frame store too: a fixed-address load may
+    /// alias the stack) changes every fixed byte its range covers; a store whose address
+    /// is not encoded may overwrite any byte. Bytes of an unencoded value are unknown.
+    fn ram_store(&mut self, state: &mut State, access: Access, operands: &[Option<Expr>], reach: &mut Expr) -> ResultOf<()> {
+        let Some(image) = self.coupled_ram else { return Ok(()) };
+        let width = access.width.bits();
+        let Some(address) = operands[0].filter(|&address| width.is_multiple_of(8) && self.s.width(address) <= 64) else {
+            state.ram.clobber(&mut self.s);
+            return Ok(());
+        };
+        let count = u64::from(width / 8);
+        let value = operands.get(1).copied().flatten().filter(|&value| self.s.width(value) == u32::from(width));
+        // The stored bytes in address order: little-endian puts the least significant
+        // byte first, big-endian last.
+        let mut bytes = Vec::with_capacity(usize::from(width / 8));
+        for k in 0..count {
+            let significance = if access.endian == Endian::Little { k } else { count - 1 - k };
+            bytes.push(match value {
+                Some(value) => {
+                    self.work.charge(8)?;
+                    let low = u32::try_from(8 * significance).map_err(|_| Stop::Unsupported)?;
+                    self.s.extract(value, low + 7, low)
+                }
+                None => self.fresh(Width::new(8).expect("byte width"))?,
+            });
+        }
+        let unknown = value.is_none();
+        // Every encoded store completes only where ordinary RAM completes it (aligned,
+        // not wrapping the address space), which the byte offsets below rely on.
+        let Some(valid) = memory::valid_ram_access(&mut self.s, address, access) else {
+            state.ram.clobber(&mut self.s);
+            return Ok(());
+        };
+        *reach = self.s.and2(*reach, valid);
+        if let Some((base, _)) = self.fixed_span(image, address, access) {
+            let unknown = unknown.then(|| self.s.tt());
+            // `fixed_span` checked that `base + count - 1` does not overflow.
+            for (offset, byte) in (0..count).zip(bytes) {
+                state.ram.written.insert(base + offset, (byte, unknown));
+            }
+            return Ok(());
+        }
+        let store = Computed { guard: None, address, bytes, unknown };
+        let written: Vec<(u64, (Expr, Option<Expr>))> = state.ram.written.iter().map(|(&at, &byte)| (at, byte)).collect();
+        for (at, byte) in written {
+            let updated = self.apply_store(&store, at, byte)?;
+            state.ram.written.insert(at, updated);
+        }
+        state.ram.computed.push(store);
+        self.work.charge(state.ram.computed.len())?;
+        Ok(())
+    }
+
+    /// The first address and byte count of a fixed-address access of whole bytes that
+    /// lies outside the immutable image (which the table model keeps).
+    fn fixed_span(&self, image: &ReadOnlyImage<'_>, address: Expr, access: Access) -> Option<(u64, u64)> {
+        let base = self.s.bv_value(address).filter(|v| v.width() <= 64).map(sat_smt::BvVal::low_u64)?;
+        let width = access.width.bits();
+        if !width.is_multiple_of(8) {
+            return None;
+        }
+        let bytes = u64::from(width / 8);
+        let last = base.checked_add(bytes - 1)?;
+        let overlaps = image.ranges().iter().any(|(start, data)| *start <= last && *start + (data.len() as u64 - 1) >= base);
+        (!overlaps).then_some((base, bytes))
     }
 
     fn inst(
@@ -852,6 +1149,8 @@ impl Encoder<'_, '_> {
                 }
             }
             Op::ReadInput(source, _) => {
+                // An input callback may write RAM.
+                state.ram.clobber(&mut self.s);
                 if selected {
                     self.opaque_results(inst)?;
                     if let Some(&reply) = self.values.get(&inst.results[0].id) {
@@ -867,7 +1166,7 @@ impl Encoder<'_, '_> {
                 if self.plain_ram && (!selected || self.memory.stack_offset(site).is_none()) {
                     lowered = match self.operand(&inst.args[0]) {
                         Ok(address) => Some(address),
-                        Err(error @ (Stop::Limit(_) | Stop::Solver(_))) => return Err(error),
+                        Err(error @ (Stop::Limit(_) | Stop::Solver(_) | Stop::Loop)) => return Err(error),
                         Err(Stop::Unsupported) => None,
                     };
                     self.complete_in_ram(facts, site, &inst.args[0], lowered, *access, reach);
@@ -879,20 +1178,21 @@ impl Encoder<'_, '_> {
                 }
             }
             Op::WriteMem(access) => {
+                let lost = Site::Inst(site.0, site.1);
                 let offset = self.memory.stack_offset(site);
                 if self.uses_stack(&inst.args[1])
                     || (offset.is_none() && self.uses_stack(&inst.args[0]))
                 {
-                    self.lose(*reach);
+                    self.lose(*reach, lost, Cause::StackPointer);
                 }
                 if let Some(offset) = offset {
-                    self.guard_stack(offset, &inst.args[0], reach)?;
+                    self.guard_stack(site, offset, &inst.args[0], reach)?;
                 }
                 let mut operands = Vec::with_capacity(inst.args.len());
                 for arg in &inst.args {
                     operands.push(match self.operand(arg) {
                         Ok(word) => Some(word),
-                        Err(error @ (Stop::Limit(_) | Stop::Solver(_))) => return Err(error),
+                        Err(error @ (Stop::Limit(_) | Stop::Solver(_) | Stop::Loop)) => return Err(error),
                         Err(Stop::Unsupported) => None,
                     });
                 }
@@ -900,21 +1200,24 @@ impl Encoder<'_, '_> {
                 if let Some(valid) = effect {
                     *reach = self.s.and2(*reach, valid);
                 } else {
-                    self.lose(*reach);
+                    self.lose(*reach, lost, Cause::Store);
                 }
-                // A store to a tracked cell carries its own validity in `effect`.
-                if self.plain_ram && offset.is_none() {
+                // A store to a tracked cell carries its own validity in `effect`. Every
+                // store reaches coupled RAM: a fixed-address load may alias the stack.
+                if offset.is_none() && self.plain_ram {
                     self.complete_in_ram(facts, site, &inst.args[0], operands[0], *access, reach);
                 }
+                self.ram_store(state, *access, &operands, reach)?;
             }
             Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
                 state.memory.clear();
-                self.lose(*reach);
+                state.ram.clobber(&mut self.s);
+                self.lose(*reach, Site::Inst(site.0, site.1), Cause::Event);
                 self.clobber_regs(state, false)?;
                 if selected { self.opaque_results(inst)?; }
             }
             // Even an unused FP op may trap: the path goes on only where it does not.
-            Op::Fp(fp) => self.fp(inst, *fp, selected, reach)?,
+            Op::Fp(fp) => self.fp(site, inst, *fp, selected, reach)?,
         }
         self.check()
     }
@@ -945,7 +1248,8 @@ impl Encoder<'_, '_> {
     /// An FP instruction: lowered for its results when selected, otherwise only for
     /// whether it completes, which its rounding mode decides (and its data operands
     /// when they can trap, `word::fp_data_traps`).
-    fn fp(&mut self, inst: &Inst, fp: FpInst, selected: bool, reach: &mut Expr) -> ResultOf<()> {
+    fn fp(&mut self, site: (BlockId, usize), inst: &Inst, fp: FpInst, selected: bool, reach: &mut Expr) -> ResultOf<()> {
+        let lost = Site::Inst(site.0, site.1);
         if !selected {
             self.remaining_ops.charge(1)?;
         }
@@ -956,9 +1260,9 @@ impl Encoder<'_, '_> {
         for arg in needed {
             match self.operand(arg) {
                 Ok(word) => args.push(word),
-                Err(error @ (Stop::Limit(_) | Stop::Solver(_))) => return Err(error),
+                Err(error @ (Stop::Limit(_) | Stop::Solver(_) | Stop::Loop)) => return Err(error),
                 Err(Stop::Unsupported) => {
-                    self.lose(*reach);
+                    self.lose(*reach, lost, Cause::Fp);
                     return if selected { self.opaque_results(inst) } else { Ok(()) };
                 }
             }
@@ -969,7 +1273,7 @@ impl Encoder<'_, '_> {
         } else {
             self.work.charge(word::fp_work(fp))?;
             let Ok(lowered) = word::lower_fp(&mut self.s, fp, &args) else {
-                self.lose(*reach);
+                self.lose(*reach, lost, Cause::Fp);
                 return if selected { self.opaque_results(inst) } else { Ok(()) };
             };
             if selected {
@@ -982,7 +1286,7 @@ impl Encoder<'_, '_> {
         // As for a branch condition: completion that depends on the stack pointer is no
         // exact guard (the private frame stands for any ABI-valid stack).
         if self.stack_derived(trap) {
-            self.lose(*reach);
+            self.lose(*reach, lost, Cause::StackPointer);
         }
         let completes = self.s.not(trap);
         *reach = self.s.and2(*reach, completes);
@@ -1011,10 +1315,11 @@ impl Encoder<'_, '_> {
         reach: &mut Expr,
     ) -> ResultOf<()> {
         let addr = &inst.args[0];
+        let lost = Site::Inst(site.0, site.1);
         if let Some(offset) = self.memory.stack_offset(site) {
-            self.guard_stack(offset, addr, reach)?;
+            self.guard_stack(site, offset, addr, reach)?;
         } else if self.uses_stack(addr) {
-            self.lose(*reach);
+            self.lose(*reach, lost, Cause::StackPointer);
         }
         let addr_fact = self.operand_fact(facts, site.0, addr);
         let addr = match address {
@@ -1024,7 +1329,7 @@ impl Encoder<'_, '_> {
         let result = &inst.results[0];
         self.work.charge(usize::from(result.width.bits()))?;
         if self.memory.stack_offset(site).is_none()
-            && let Some((word, valid)) = self.fixed_ram(addr, access)?
+            && let Some((word, valid)) = self.fixed_ram(lost, addr, access, &state.ram, *reach)?
         {
             *reach = self.s.and2(*reach, valid);
             self.values.insert(result.id, word);
@@ -1051,7 +1356,7 @@ impl Encoder<'_, '_> {
                 self.capped = self.s.or2(self.capped, mapped);
                 let unmapped = self.s.not(load.covered);
                 let unmapped = self.s.and2(*reach, unmapped);
-                self.lose(unmapped);
+                self.lose(unmapped, lost, Cause::Load);
                 self.fresh(result.width)?
             }
             Some(load) if load.complete => {
@@ -1065,14 +1370,16 @@ impl Encoder<'_, '_> {
                 if !self.discovery {
                     let uncovered = self.s.not(load.covered);
                     let missing = self.s.and2(*reach, uncovered);
-                    self.lose(missing);
+                    self.lose(missing, lost, Cause::Load);
                 }
                 let unknown = self.fresh(result.width)?;
                 self.select(load.covered, load.word, unknown)?
             }
             None => {
-                if !self.discovery || self.memory.stack_offset(site).is_some() {
-                    self.lose(*reach);
+                if self.memory.stack_offset(site).is_some() {
+                    self.lose(*reach, lost, Cause::Frame);
+                } else if !self.discovery {
+                    self.lose(*reach, lost, Cause::Load);
                 }
                 self.fresh(result.width)?
             }
@@ -1081,35 +1388,36 @@ impl Encoder<'_, '_> {
         Ok(())
     }
 
-    /// Concrete-address ordinary RAM reads share byte cells, including across
-    /// differently sized or ordered accesses. ROM reads keep the usual table
-    /// model and budget; a partially mapped read is not modeled as RAM.
-    fn fixed_ram(&mut self, addr: Expr, access: Access) -> ResultOf<Option<(Expr, Expr)>> {
-        let Some(image) = self.readonly_ram else { return Ok(None) };
-        let Some(base) = self.s.bv_value(addr).filter(|v| v.width() <= 64).map(sat_smt::BvVal::low_u64) else {
-            return Ok(None);
-        };
-        let width = access.width.bits();
-        if !width.is_multiple_of(8) { return Ok(None); }
-        let bytes = u64::from(width / 8);
-        let Some(last) = base.checked_add(bytes - 1) else { return Ok(None) };
-        if image.ranges().iter().any(|(start, data)| *start <= last && *start + (data.len() as u64 - 1) >= base) {
-            return Ok(None);
-        }
+    /// Concrete-address ordinary RAM reads under coupled RAM ([`Ram`]) share byte
+    /// cells, including across differently sized or ordered accesses: each byte is
+    /// [`Self::ram_byte`]; where that is unknown, precision is lost at `site`. ROM
+    /// reads keep the usual table model and budget; a partially mapped read is not
+    /// modeled as RAM.
+    fn fixed_ram(&mut self, site: Site, addr: Expr, access: Access, ram: &Ram, reach: Expr) -> ResultOf<Option<(Expr, Expr)>> {
+        let Some(image) = self.coupled_ram else { return Ok(None) };
+        let Some((base, bytes)) = self.fixed_span(image, addr, access) else { return Ok(None) };
         let Some(valid) = memory::valid_ram_access(&mut self.s, addr, access) else { return Ok(None) };
-        let byte = |enc: &mut Self, slot: u64| -> ResultOf<Expr> {
-            if let Some(&v) = enc.entry_memory.get(&slot) { return Ok(v); }
-            let v = enc.fresh(Width::new(8).expect("byte width"))?;
-            enc.entry_memory.insert(slot, v);
-            Ok(v)
-        };
+        let last = base + (bytes - 1);
+        // Most significant byte first.
         let address = |i| if access.endian == Endian::Little { last - i } else { base + i };
-        let mut word = byte(self, address(0))?;
-        for i in 1..bytes {
-            let lo = byte(self, address(i))?;
-            word = self.s.concat(word, lo);
+        let mut word = None;
+        let mut unknown = None;
+        for i in 0..bytes {
+            let at = address(i);
+            let (byte, unknown_here) = self.ram_byte(ram, at)?;
+            if let Some(here) = unknown_here {
+                unknown = Some(unknown.map_or(here, |old| self.s.or2(old, here)));
+            }
+            word = Some(match word {
+                None => byte,
+                Some(high) => self.s.concat(high, byte),
+            });
         }
-        Ok(Some((word, valid)))
+        if let Some(unknown) = unknown {
+            let lost = self.s.and2(reach, unknown);
+            self.lose(lost, site, Cause::OverwrittenRam);
+        }
+        Ok(word.map(|word| (word, valid)))
     }
 
     fn operand_fact(&self, facts: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<AbsVal> {
@@ -1155,7 +1463,8 @@ impl Encoder<'_, '_> {
         // realization of the modeled private storage, not a witness for an
         // arbitrary observable or tested stack address.
         if target.outputs.iter().any(|arg| self.uses_stack(arg)) {
-            self.lose(guard);
+            let site = target.before.map_or(Site::Term(target.block), |index| Site::Inst(target.block, index));
+            self.lose(guard, site, Cause::StackPointer);
         }
         let outputs = target.outputs.iter().map(|arg| {
             if is_false(&self.s, guard) {
@@ -1180,8 +1489,8 @@ impl Encoder<'_, '_> {
         let inputs = self.inputs;
         let mut query_budget = self.query_budget;
         query_budget.set_table_bytes_left(self.memory.table_bytes_left());
-        Ok(Projection { solver: self.s, query_budget,
-            guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs, entry_memory: self.entry_memory })
+        Ok(Projection { solver: self.s, query_budget, guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs,
+            entry_memory: self.entry_memory, losses: self.losses })
     }
 }
 

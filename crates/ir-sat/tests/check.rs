@@ -2,13 +2,19 @@
 use ir_analysis::value::analyze;
 use ir_core::{
     ast::{BlockId, Bits, Function, Operand, ValueId, Width},
+    provenance::Site,
     text::parse,
 };
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    check::{BigInt, Budget, Cmp, Rhs, Scope, Unknown, Verdict, Witness, assert, reach},
+    check::{BigInt, Budget, Cause, Cmp, Loss, Rhs, Scope, Unknown, Verdict, Witness, assert, reach},
     path::Limits,
 };
+
+/// An imprecise verdict whose first loss is instruction `index` of `block`.
+fn imprecise(block: u32, index: usize, cause: Cause) -> Verdict {
+    Verdict::Unknown(Unknown::Imprecise(Some(Loss { site: Site::Inst(BlockId(block), index), cause })))
+}
 
 fn verdicts(f: &Function, image: &ReadOnlyImage<'_>, run: impl FnOnce(&Scope<'_, '_>) -> Result<Vec<Verdict>, String>) -> Result<Vec<Verdict>, String> {
     let facts = analyze(f)?;
@@ -184,6 +190,28 @@ fn private_stack_stores_keep_later_queries_exact() -> Result<(), String> {
     let [unmodeled] = frame_verdicts(&reload, false, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
         .try_into().map_err(|_| "one verdict")?;
     assert!(matches!(unmodeled, Verdict::Unknown(_)), "{unmodeled:?}");
+    Ok(())
+}
+
+/// Review regression: a fixed-address load may read a byte a private-frame store wrote
+/// (the entry SP is abstract, so the stack may alias it); the store's value reaches
+/// the load there, and dependence on it is never claimed absent.
+#[test]
+fn private_frame_stores_reach_aliasing_fixed_ram_loads() -> Result<(), String> {
+    let f = parse("fn @alias(%p: bv32) -> bv8 {
+      entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = sub %sp, 8:bv32
+        write_mem[bv32, le, align=4] %slot, %p
+        %b: bv8 = read_mem[bv8, le, align=1] 0x02000000:bv32
+        ret %b
+    }")?;
+    let facts = analyze(&f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), ordinary_ram: true, limits: Limits::default() };
+    let verdict = ir_sat::dep::analyze(&scope, BlockId(0), &value(3), ir_sat::dep::Input::Parameter(ValueId(0), None))?;
+    assert!(!matches!(verdict, ir_sat::dep::Verdict::Independent | ir_sat::dep::Verdict::Unreachable), "{verdict:?}");
     Ok(())
 }
 
@@ -435,7 +463,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let pair_rom = ReadOnlyImage::new(&pair_ranges)?;
     let limits = Limits { max_table_cells: 1, ..Limits::default() };
     let scope = Scope { function: &anywhere, facts: &anywhere_facts, readonly: &pair_rom, frame: None, ordinary_ram: false, limits };
-    assert_eq!(assert(&scope, BlockId(0), &value(1), Cmp::Eq, Rhs::constant(7))?, Verdict::Unknown(Unknown::Imprecise));
+    assert_eq!(assert(&scope, BlockId(0), &value(1), Cmp::Eq, Rhs::constant(7))?, imprecise(0, 0, Cause::Load));
     // An unrelated device read leaves every model imprecise, but each one reads the
     // capped table: no third query is needed.
     let noisy = parse("fn @noisy() -> bv32 {
@@ -459,7 +487,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let unmapped_facts = analyze(&unmapped)?;
     let limits = Limits { max_table_cells: 3, max_calls: 2, ..Limits::default() };
     let scope = Scope { function: &unmapped, facts: &unmapped_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
-    assert_eq!(assert(&scope, BlockId(0), &value(3), Cmp::Eq, Rhs::constant(1))?, Verdict::Unknown(Unknown::Imprecise));
+    assert_eq!(assert(&scope, BlockId(0), &value(3), Cmp::Eq, Rhs::constant(1))?, imprecise(0, 1, Cause::Load));
     // A device read reachable only through the capped read's unknown value.
     let through = parse("fn @through() -> bv32 {
       entry:
@@ -499,7 +527,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
         let limits = Limits { max_table_cells: cells, ..Limits::default() };
         let scope = Scope { function: &mixed, facts: &mixed_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
         let verdict = assert(&scope, BlockId(3), &value(4), Cmp::Ne, Rhs::constant(0))?;
-        assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise), "{cells} table bytes");
+        assert_eq!(verdict, imprecise(2, 0, Cause::Event), "{cells} table bytes");
     }
     let spin = parse("fn @spin(%x: bv8) -> bv8 {
       entry:
@@ -514,7 +542,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
         ret %z
     }")?;
     let spin_facts = analyze(&spin)?;
-    assert_eq!(run(&spin, &spin_facts, BlockId(3), &value(2), Limits::default())?, Verdict::Unknown(Unknown::Unsupported));
+    assert_eq!(run(&spin, &spin_facts, BlockId(3), &value(2), Limits::default())?, Verdict::Unknown(Unknown::Loop));
     let device = parse("fn @device() -> bv8 {
       entry:
         %d: bv8 = device_read[3, bv8]
@@ -523,7 +551,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     }")?;
     let device_facts = analyze(&device)?;
     let verdict = run(&device, &device_facts, BlockId(0), &value(1), Limits::default())?;
-    assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise));
+    assert_eq!(verdict, imprecise(0, 0, Cause::Event));
     assert_eq!(Unknown::Budget(Budget::Ticks).to_string(), "tick limit");
     Ok(())
 }
@@ -615,7 +643,7 @@ fn unused_floating_point_data_matters_only_under_trap_subnormal() -> Result<(), 
     // The loaded word decides a subnormal trap, and it is not modeled.
     let [unknown] = verdicts(&parse(&text(TRAP_SUBNORMAL))?, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;
-    assert_eq!(unknown, Verdict::Unknown(Unknown::Imprecise));
+    assert_eq!(unknown, imprecise(0, 0, Cause::Load));
     Ok(())
 }
 
@@ -635,7 +663,7 @@ fn stack_dependent_floating_point_completion_is_not_witnessed() -> Result<(), St
     }")?;
     let [verdict] = frame_verdicts(&f, true, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;
-    assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise));
+    assert_eq!(verdict, imprecise(0, 5, Cause::StackPointer));
     Ok(())
 }
 

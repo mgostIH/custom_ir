@@ -178,7 +178,7 @@ entry:
         "--depends-on", "bb0:%same:%c",
         "--depends-on", "bb0:%low:%x[8+8]",
     ], 0);
-    assert_eq!(text.matches("INDEPENDENT (proved)").count(), 4, "{text}");
+    assert_eq!(text.matches("INDEPENDENT (proved: value independent on jointly reaching runs)").count(), 4, "{text}");
 }
 
 fn witnesses(text: &str) -> [(&str, &str); 2] {
@@ -250,7 +250,7 @@ entry:
     ret %cancel
 }");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%cancel:mem:0x02000000:2"], 0);
-    assert!(text.contains("INDEPENDENT (proved)"), "{text}");
+    assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%cancel:mem:0x02000000:2", "--max-ops", "1"], 2);
     assert!(text.contains("UNKNOWN") && !text.contains("INDEPENDENT"), "{text}");
 }
@@ -273,6 +273,96 @@ join:
     assert!(text.contains("UNKNOWN") && !text.contains("INDEPENDENT"), "{text}");
 }
 
+/// Under `--ram`, fixed-address stores update the bytes later fixed-address loads see
+/// (a load after a store sees the stored value, not the entry byte); a store to a
+/// computed address, or a call, may overwrite any byte, and the answer names it.
+#[test]
+fn fixed_address_stores_are_tracked_and_aliasing_effects_are_named() {
+    let fixture = Fixture::new("rng", "fn @rng() -> bv32 {
+entry:
+    %seed: bv32 = read_mem[bv32, le, align=4] 0x03005d80:bv32
+    %scaled: bv32 = mul %seed, 0x41c64e6d:bv32
+    %next: bv32 = add %scaled, 0x6073:bv32
+    write_mem[bv32, le, align=4] 0x03005d80:bv32, %next
+    %count: bv32 = read_mem[bv32, le, align=4] 0x020249c0:bv32
+    %inc: bv32 = add %count, 1:bv32
+    write_mem[bv32, le, align=4] 0x020249c0:bv32, %inc
+    %again: bv32 = read_mem[bv32, le, align=4] 0x03005d80:bv32
+    %same: bv32 = xor %again, %next
+    %out: bv32 = lshr %again, 16:bv32
+    ret %out
+}");
+    let text = fixture.check(&["--ram", "--depends-on", "bb0:%out:mem:0x020249c0:4", "--depends-on", "bb0:%same:mem:0x03005d80:4"], 0);
+    assert_eq!(text.matches("INDEPENDENT (proved: value independent on jointly reaching runs)").count(), 2, "{text}");
+    let text = fixture.check(&["--ram", "--depends-on", "bb0:%out:mem:0x03005d80:4"], 1);
+    let [(_, first), (_, second)] = witnesses(&text);
+    assert!(first.contains("entry memory ") && first.contains(" 0x3005d81=0x") && first != second, "{text}");
+
+    let alias = Fixture::new("alias", "fn @alias(%p: bv32, %v: bv8) -> bv8 {
+entry:
+    write_mem[bv8, le, align=1] %p, %v
+    %b: bv8 = read_mem[bv8, le, align=1] 0x02000000:bv32
+    ret %b
+}");
+    // The store's address is encoded: where it covers the loaded byte, the load reads it.
+    let text = alias.check(&["--ram", "--depends-on", "bb0:%b:%v"], 1);
+    let [(_, first), (_, second)] = witnesses(&text);
+    assert!(first.starts_with("params [0x2000000, ") && second.starts_with("params [0x2000000, "), "{text}");
+    let call = Fixture::new("call", "fn @call() -> bv8 {
+entry:
+    call 1:bv32, 0x08001000:bv32, after
+after:
+    %b: bv8 = read_mem[bv8, le, align=1] 0x02000000:bv32
+    ret %b
+}");
+    let text = call.check(&["--ram", "--depends-on", "after:%b:mem:0x02000000:1"], 2);
+    assert!(text.contains("first loss: call (effects not modeled) at the terminator of bb0"), "{text}");
+    // Review regressions: a byte store at the last address is tracked (no overflow),
+    // and a halfword store there always faults, so nothing after it is reached.
+    let top = |name: &str, store: &str, load: &str| Fixture::new(name, &format!("fn @top(%v: bv16) -> bv8 {{
+entry:
+    {store}
+    %b: bv8 = read_mem[bv8, le, align=1] {load}:bv64
+    ret %b
+}}"));
+    let last = top("last-byte", "%low: bv8 = trunc[bv8] %v\n    write_mem[bv8, le, align=1] 0xffffffffffffffff:bv64, %low", "0xffffffffffffffff");
+    witnesses(&last.check(&["--ram", "--depends-on", "bb0:%b:%v"], 1));
+    let wrap = top("wrapping-half", "write_mem[bv16, le, align=1] 0xffffffffffffffff:bv64, %v", "0x0");
+    let text = wrap.check(&["--ram", "--depends-on", "bb0:%b:%v"], 1);
+    assert!(text.contains("UNREACHABLE (proved"), "{text}");
+}
+
+/// Registers name the value they hold at a block's terminator; ABI names need --real,
+/// and a register the block (and its single non-call predecessors) never accesses
+/// fails closed.
+#[test]
+fn registers_name_their_value_at_the_terminator() {
+    let fixture = Fixture::new("registers", "fn @regs(%p: bv8) -> () {
+entry:
+    %x: bv32 = read_reg[0, bv32]
+    %low: bv32 = and %x, 15:bv32
+    write_reg[1, bv32] %low
+    write_reg[2, bv32] 7:bv32
+    jump next
+next:
+    ret
+}");
+    let text = fixture.check(&["--bounds", "next:reg1", "--assert", "bb1:reg1 < 16", "--depends-on", "bb1:reg1:reg0[4+28]"], 0);
+    assert!(text.contains("bounds bb1 (next):%2 (reg1): unsigned [0x0, 0xf]"), "{text}");
+    assert!(text.contains("assert bb1: %2 (reg1) < 0x10: PROVED"), "{text}");
+    assert!(text.contains("depends-on bb1:%2 (reg1):reg0[4+28]: INDEPENDENT"), "{text}");
+    let refused = |args: &[&str], expected: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check", "--ir"]).arg(&fixture.0).args(args).output().expect("run");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.code() == Some(2) && stderr.contains(expected), "{stderr}");
+    };
+    // Review regression: a register whose last write is a constant still answers.
+    let text = fixture.check(&["--assert", "bb1:reg2 == 8"], 1);
+    assert!(text.contains("assert bb1: 0x7 (reg2) == 0x8: COUNTEREXAMPLE"), "{text}");
+    refused(&["--bounds", "bb1:r1"], "needs --real");
+    refused(&["--bounds", "bb1:reg3"], "register 3 is not read or written");
+}
+
 #[test]
 fn varying_whether_the_site_is_reached_is_not_output_dependence() {
     let fixture = Fixture::new("two-reaches", "fn @guarded(%p: bv1) -> bv1 {
@@ -284,7 +374,22 @@ other:
     ret 0:bv1
 }");
     let text = fixture.check(&["--depends-on", "observed:%p:%p"], 0);
-    assert!(text.contains("INDEPENDENT (proved)"), "{text}");
+    assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
+    // No run reaches a block behind a contradiction: that is not independence.
+    let never = Fixture::new("never", "fn @never(%p: bv8) -> bv8 {
+entry:
+    %small: bv1 = ult %p, 4:bv8
+    br_if %small, test, out
+test:
+    %big: bv1 = ult 10:bv8, %p
+    br_if %big, dead, out
+dead:
+    ret %p
+out:
+    ret 0:bv8
+}");
+    let text = never.check(&["--depends-on", "dead:%p:%p"], 1);
+    assert!(text.contains("UNREACHABLE (proved: no execution reaches bb2"), "{text}");
 }
 
 #[test]
@@ -313,7 +418,7 @@ fn real_dependence_checks_on_emerald_helpers() {
         .args(["check", "--real", "--symbol", symbol, "--private-stack"])
         .args(args).output().expect("check real Emerald helper"), code);
     let text = run("SanitizeItemId", &["--depends-on", "bb2:%136:reg0[16+16]"], 0);
-    assert!(text.contains("INDEPENDENT (proved)"), "{text}");
+    assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
     witnesses(&run("SanitizeItemId", &["--depends-on", "bb1:%9:reg0[0+16]"], 1));
     let text = run("SanitizeItemId", &["--sink", "indirect"], 0);
     assert!(text.contains("0 sites"), "{text}");
@@ -334,5 +439,24 @@ fn real_dependence_checks_on_emerald_helpers() {
     // %21 is the word count before the loop; %73 is the final checksum.
     witnesses(&run("CalculateChecksum", &["--depends-on", "bb0:%21:reg1[2+14]"], 1));
     let text = run("CalculateChecksum", &["--depends-on", "bb2:%73:reg1[0+16]"], 2);
-    assert!(text.contains("UNKNOWN (unsupported semantics in the slice)"), "{text}");
+    assert!(text.contains("UNKNOWN (loop: an entry-to-site path repeats a block"), "{text}");
+
+    // Random's return register at its only block: the RNG state store is tracked under
+    // --ram, so the call counter it also updates is irrelevant and the seed is not.
+    let random = |args: &[&str], code| checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["check", "--real", "--symbol", "Random", "--ram"]).args(args).output().expect("check real Random"), code);
+    let text = random(&["--depends-on", "bb0:r0:mem:0x020249c0:4"], 0);
+    assert!(text.contains("(r0):mem:0x020249c0:4: INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
+    witnesses(&random(&["--depends-on", "bb0:r0:mem:0x03005d80:4"], 1));
+    // Both dispatches through the `_call_via_r0` trampoline are indirect call sinks.
+    let text = run("CallCallbacks", &["--sink", "indirect"], 2);
+    assert_eq!(text.matches("indirect call via trampoline _call_via_r0 (r0)").count(), 2, "{text}");
+    // Deep inlining stops at the expansion budget before copying the caller again.
+    let text = checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["check", "--real", "--symbol", "CalculateMonStats", "--inline-depth", "6", "--emit-ir"])
+        .output().expect("check real CalculateMonStats"), 0);
+    assert!(text.contains("call to GetMonData2 retained: expansion budget (inlining would reach"), "{text}");
+    let blocks: usize = text.lines().next().and_then(|line| line.rsplit(", ").next()).and_then(|tail| tail.strip_suffix(" blocks"))
+        .and_then(|count| count.parse().ok()).expect("a block count");
+    assert!(blocks <= 512, "{text}");
 }

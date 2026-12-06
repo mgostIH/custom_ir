@@ -100,7 +100,7 @@ impl<'abi> PathSatResolver<'abi> {
             options,
         )? {
             Encode::Projected(projection) => *projection,
-            Encode::Unsupported => return Ok(Resolution::Unsupported),
+            Encode::Unsupported | Encode::Loop => return Ok(Resolution::Unsupported),
             Encode::Limit(_) => return Ok(Resolution::BudgetExhausted),
         };
         let &[context, pc] = outputs.as_slice() else {
@@ -119,8 +119,8 @@ impl<'abi> PathSatResolver<'abi> {
                 // Holes that every model reaches through tables over the byte budget: a
                 // larger budget may model them.
                 Answer::Sat(model) => {
-                    return Ok(match imprecision(&mut queries, &model, &[imprecise], capped, uncapped)? {
-                        Imprecision::Independent => Resolution::Unsupported,
+                    return Ok(match imprecision(&mut queries, &model, &[imprecise], capped, uncapped, &[])? {
+                        Imprecision::Independent(_) => Resolution::Unsupported,
                         Imprecision::Capped | Imprecision::Unknown(_) => Resolution::BudgetExhausted,
                     });
                 }

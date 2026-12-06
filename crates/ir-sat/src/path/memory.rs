@@ -386,7 +386,7 @@ impl<'a, 'i> Memory<'a, 'i> {
 fn query_stop(why: Unknown) -> Stop {
     match why {
         Unknown::Budget(budget) => Stop::Limit(budget),
-        Unknown::Unsupported | Unknown::Imprecise | Unknown::Incomplete(_) | Unknown::Replay(_) => Stop::Unsupported,
+        Unknown::Unsupported | Unknown::Loop | Unknown::Imprecise(_) | Unknown::Incomplete(_) | Unknown::Replay(_) => Stop::Unsupported,
     }
 }
 

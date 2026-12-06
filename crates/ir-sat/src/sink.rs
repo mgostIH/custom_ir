@@ -1,17 +1,17 @@
 //! Backward slices and bounded queries at architectural sinks.
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use ir_analysis::slice::{MemoryPolicy, Seed, SliceGraph};
 use ir_core::{
-    ast::{Bits, BlockId, Op, Operand, Term, TrapReason, Width},
+    ast::{Bits, BlockId, Op, Operand, RegId, Term, TrapReason, Width},
     provenance::Site,
 };
 use ir_eval::Executable;
 use sat_smt::{Model, Term as Expr};
 
 use crate::{
-    check::{Budget, Imprecision, Scope, Unknown, Witness, entry_witness, imprecision, replay},
-    path::{self, Encode, Projection, query::{Answer, Queries}},
+    check::{Budget, Imprecision, Scope, Unknown, Witness, entry_witness, imprecision, register_at_terminator, replay},
+    path::{self, Encode, Loss, Projection, query::{Answer, Queries}},
     word,
 };
 
@@ -26,7 +26,7 @@ pub enum Selector {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Report {
     pub site: Site,
-    pub kind: &'static str,
+    pub kind: Cow<'static, str>,
     /// Number of influencing instructions, excluding the sink itself.
     pub slice_ops: Option<usize>,
     pub total_ops: usize,
@@ -35,7 +35,7 @@ pub struct Report {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
-    Reachable { witness: Witness, operands: Vec<(&'static str, Values)> },
+    Reachable { witness: Witness, operands: Vec<(Cow<'static, str>, Values)> },
     Unreachable,
     Unknown(Unknown),
 }
@@ -49,8 +49,13 @@ pub enum Values {
 
 struct Sink<'a> {
     site: Site,
-    kind: &'static str,
+    kind: Kind<'a>,
     operands: Vec<(&'static str, Cow<'a, Operand>)>,
+}
+
+enum Kind<'a> {
+    Explicit(&'static str),
+    Trampoline { reg: RegId, name: &'a str },
 }
 
 fn literal(name: &'static str, value: u32) -> (&'static str, Cow<'static, Operand>) {
@@ -80,11 +85,14 @@ fn terminator(term: &Term) -> (&'static str, Vec<(&'static str, Cow<'_, Operand>
     (kind, operands)
 }
 
-/// Enumerate explicitly represented sinks in IR order. The caller can identify
-/// machine returns still represented as indirect jumps by its lift.
+/// Enumerate sinks in IR order. For `Indirect`, `trampolines` maps direct call
+/// blocks to their recognized callee's input register and display name, and
+/// `is_machine_return` excludes indirect jumps proved to be machine returns.
+/// The reported trampoline target is the raw register value before the call.
 pub fn analyze(
     scope: &Scope<'_, '_>,
     selector: Selector,
+    trampolines: &BTreeMap<BlockId, (RegId, String)>,
     is_machine_return: impl Fn(BlockId) -> bool,
 ) -> Result<Vec<Report>, String> {
     let f = scope.function;
@@ -105,8 +113,17 @@ pub fn analyze(
                     }
                     _ => continue,
                 };
-                sinks.push(Sink { site: Site::Inst(at, i), kind, operands });
+                sinks.push(Sink { site: Site::Inst(at, i), kind: Kind::Explicit(kind), operands });
             }
+        }
+        if selector == Selector::Indirect
+            && matches!(body.term, Term::Call { context: Operand::Imm(_), target: Operand::Imm(_), .. })
+            && let Some((reg, name)) = trampolines.get(&at)
+        {
+            let operands = register_at_terminator(f, at, *reg).ok().into_iter()
+                .map(|value| ("target", Cow::Owned(value))).collect();
+            sinks.push(Sink { site: Site::Term(at), kind: Kind::Trampoline { reg: *reg, name }, operands });
+            continue;
         }
         if selector == Selector::Block(at)
             || (selector == Selector::Trap && matches!(body.term, Term::TrapExit(_)))
@@ -115,7 +132,7 @@ pub fn analyze(
                     || (matches!(body.term, Term::IndirectJump { .. }) && !is_machine_return(at))))
         {
             let (kind, operands) = terminator(&body.term);
-            sinks.push(Sink { site: Site::Term(at), kind, operands });
+            sinks.push(Sink { site: Site::Term(at), kind: Kind::Explicit(kind), operands });
         }
     }
     if sinks.is_empty() { return Ok(Vec::new()); }
@@ -131,12 +148,27 @@ pub fn analyze(
             let sites = graph.backward_all(seeds)?.sites;
             Ok::<_, String>(sites.iter().filter(|&&site| site != sink.site && matches!(site, Site::Inst(..))).count())
         }).transpose()?;
-        let result = if slice_ops.is_some() {
+        let mut result = if slice_ops.is_some() {
             decide(scope, &executable, &sink)?
         } else {
             Verdict::Unknown(Unknown::Budget(Budget::Ops))
         };
-        Ok(Report { site: sink.site, kind: sink.kind, slice_ops, total_ops, result })
+        let kind = match sink.kind {
+            Kind::Explicit(kind) => Cow::Borrowed(kind),
+            Kind::Trampoline { reg, name } => {
+                if let Verdict::Reachable { operands, .. } = &mut result {
+                    let label = Cow::Owned(format!("target (r{})", reg.0));
+                    if let Some((target, _)) = operands.first_mut() {
+                        *target = label;
+                    } else {
+                        // Reachability was witnessed without resolving a target operand.
+                        operands.push((label, Values::Unknown(Unknown::Unsupported)));
+                    }
+                }
+                Cow::Owned(format!("indirect call via trampoline {name} (r{})", reg.0))
+            }
+        };
+        Ok(Report { site: sink.site, kind, slice_ops, total_ops, result })
     }).collect()
 }
 
@@ -171,7 +203,7 @@ fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -
     let Encode::Projected(p) = encoded else {
         return Ok(Verdict::Unknown(encoded.unknown().expect("encoding failure has a reason")));
     };
-    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory } = *p;
+    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, losses } = *p;
     let (params, words) = words.split_at(params.len());
     let observation = Observation { scope, executable, site: sink.site, operands: &outputs[params.len()..],
         entry: &entry, inputs: &inputs, memory: &entry_memory, params, words };
@@ -187,7 +219,7 @@ fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -
         Answer::Unsat => return Ok(match q.solve(&[imprecise])? {
             Answer::Unsat => Verdict::Unreachable,
             Answer::Unknown(why) => Verdict::Unknown(why),
-            Answer::Sat(model) => Verdict::Unknown(imprecise_reason(&mut q, &model, imprecise, capped, uncapped)?),
+            Answer::Sat(model) => Verdict::Unknown(imprecise_reason(&mut q, &model, imprecise, capped, uncapped, &losses)?),
         }),
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
     };
@@ -195,7 +227,7 @@ fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -
         match q.solve(&[imprecise])? {
             Answer::Unsat => None,
             Answer::Unknown(why) => Some(why),
-            Answer::Sat(model) => Some(imprecise_reason(&mut q, &model, imprecise, capped, uncapped)?),
+            Answer::Sat(model) => Some(imprecise_reason(&mut q, &model, imprecise, capped, uncapped, &losses)?),
         }
     };
     let mut operands = Vec::with_capacity(words.len());
@@ -204,14 +236,16 @@ fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -
             Some(why) => Values::Unknown(why.clone()),
             None => values(&mut q, &observation, guard, word, i, &first.values[i])?,
         };
-        operands.push((*name, values));
+        operands.push((Cow::Borrowed(*name), values));
     }
     Ok(Verdict::Reachable { witness: first, operands })
 }
 
-fn imprecise_reason(q: &mut Queries, model: &Model, imprecise: Expr, capped: Expr, uncapped: Expr) -> Result<Unknown, String> {
-    Ok(match imprecision(q, model, &[imprecise], capped, uncapped)? {
-        Imprecision::Independent => Unknown::Imprecise,
+fn imprecise_reason(
+    q: &mut Queries, model: &Model, imprecise: Expr, capped: Expr, uncapped: Expr, losses: &[(Expr, Loss)],
+) -> Result<Unknown, String> {
+    Ok(match imprecision(q, model, &[imprecise], capped, uncapped, losses)? {
+        Imprecision::Independent(loss) => Unknown::Imprecise(loss),
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
         Imprecision::Unknown(why) => why,
     })

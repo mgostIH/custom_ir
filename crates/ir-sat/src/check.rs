@@ -5,12 +5,12 @@
 use std::collections::BTreeMap;
 
 use ir_analysis::{frame::Frame, value::ValueAnalysis};
-use ir_core::ast::{BlockId, Bits, Function, Operand, RegId, Width};
+use ir_core::ast::{BlockId, Bits, Function, Op, Operand, RegId, Width};
 use ir_passes::ReadOnlyImage;
 pub use num_bigint::BigInt;
 use sat_smt::{Model, Term};
 
-pub use crate::path::{Budget, Unknown};
+pub use crate::path::{Budget, Cause, Loss, Unknown};
 use crate::path::{
     self, Encode, Limits, Projection,
     query::{Answer, Queries},
@@ -216,6 +216,53 @@ fn width_at(f: &Function, operand: &Operand, at: BlockId) -> Result<Width, Strin
     })
 }
 
+/// The value register `reg` holds at the terminator of `at`, as an operand of `f`: the
+/// value of the last write of `reg`, else the result of a read of `reg` not overwritten
+/// later, searching `at` and then, while the current block has a single predecessor
+/// that is not a call (so it dominates `at` and its exit state reaches it unchanged),
+/// that predecessor. Fails closed when no such access is found (the value at the
+/// terminator is no operand of `f`) or when an explicit event after the access (a
+/// device access, barrier or trap) may replace registers.
+pub fn register_at_terminator(f: &Function, at: BlockId, reg: RegId) -> Result<Operand, String> {
+    if f.blocks.get(at.0 as usize).is_none() {
+        return Err(format!("block {} does not exist", at.0));
+    }
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (n, block) in f.blocks.iter().enumerate() {
+        for edge in block.term.edges() {
+            let from = &mut predecessors[edge.block.0 as usize];
+            if !from.contains(&n) {
+                from.push(n);
+            }
+        }
+    }
+    let mut current = at.0 as usize;
+    let mut visited = vec![false; f.blocks.len()];
+    while !std::mem::replace(&mut visited[current], true) {
+        for inst in f.blocks[current].insts.iter().rev() {
+            match &inst.op {
+                Op::WriteReg(id, _) if *id == reg => return Ok(inst.args[0].clone()),
+                Op::ReadReg(id, _) if *id == reg => return Ok(Operand::Value(inst.results[0].id)),
+                Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
+                    return Err(format!("an event in bb{current} after the last access of register {} may replace it", reg.0));
+                }
+                Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat
+                | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
+                | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) => {}
+            }
+        }
+        match predecessors[current].as_slice() {
+            &[only] if current != 0 && !matches!(f.blocks[only].term, ir_core::ast::Term::Call { .. }) => current = only,
+            _ => break,
+        }
+    }
+    Err(format!(
+        "register {} is not read or written on the single-predecessor path ending at bb{}, so its value at the terminator is \
+         no value of the function",
+        reg.0, at.0
+    ))
+}
+
 /// `value` as a `width`-bit two's-complement word.
 fn constant(t: &mut sat_smt::Terms, value: &BigInt, width: Width) -> Term {
     let modulus = BigInt::from(1u8) << width.bits();
@@ -239,7 +286,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, .. } = *projection;
+    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, losses, .. } = *projection;
     let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
@@ -262,8 +309,8 @@ fn search(
         Answer::Sat(model) => model,
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
     };
-    Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped)? {
-        Imprecision::Independent => Unknown::Imprecise,
+    Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
+        Imprecision::Independent(loss) => Unknown::Imprecise(loss),
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
         Imprecision::Unknown(why) => why,
     }))
@@ -293,19 +340,22 @@ pub(crate) fn entry_witness(
 /// Why the imprecise part satisfies `goal` (`model` satisfies it there).
 pub(crate) enum Imprecision {
     /// Some such model leaves something unmodeled without any table read over the byte
-    /// budget: a larger budget cannot remove it.
-    Independent,
+    /// budget: a larger budget cannot remove it. The first loss on such a model's
+    /// path, when one of `losses` is identified.
+    Independent(Option<Loss>),
     /// Every such model reads a table over the byte budget: a larger budget may decide.
     Capped,
     Unknown(Unknown),
 }
 
-pub(crate) fn imprecision(q: &mut Queries, model: &Model, goal: &[Term], capped: Term, uncapped: Term) -> Result<Imprecision, String> {
+pub(crate) fn imprecision(
+    q: &mut Queries, model: &Model, goal: &[Term], capped: Term, uncapped: Term, losses: &[(Term, Loss)],
+) -> Result<Imprecision, String> {
     let t = q.terms();
     let (no_cap, no_other, all_capped) =
         (t.bool_value(capped) == Some(false), t.bool_value(uncapped) == Some(false), t.bool_value(capped) == Some(true));
     if no_cap || (q.holds(model, uncapped) && !q.holds(model, capped)) {
-        return Ok(Imprecision::Independent);
+        return Ok(Imprecision::Independent(first_loss(q, model, losses)));
     }
     if no_other || all_capped {
         return Ok(Imprecision::Capped);
@@ -314,8 +364,13 @@ pub(crate) fn imprecision(q: &mut Queries, model: &Model, goal: &[Term], capped:
     independent.push(uncapped);
     independent.push(q.terms().not(capped));
     Ok(match q.solve(&independent)? {
-        Answer::Sat(_) => Imprecision::Independent,
+        Answer::Sat(model) => Imprecision::Independent(first_loss(q, &model, losses)),
         Answer::Unsat => Imprecision::Capped,
         Answer::Unknown(why) => Imprecision::Unknown(why),
     })
+}
+
+/// The first of `losses` (in encoding order) on `model`'s path.
+fn first_loss(q: &Queries, model: &Model, losses: &[(Term, Loss)]) -> Option<Loss> {
+    losses.iter().find(|&&(reach, _)| q.holds(model, reach)).map(|(_, loss)| loss.clone())
 }

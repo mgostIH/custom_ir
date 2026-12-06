@@ -32,7 +32,7 @@ fn function(params: Vec<Binding>, returns: Vec<Width>, blocks: Vec<Block>) -> Fu
 fn built(encoded: Encode) -> Option<Projection> {
     match encoded {
         Encode::Projected(projection) => Some(*projection),
-        Encode::Unsupported | Encode::Limit(_) => None,
+        Encode::Unsupported | Encode::Loop | Encode::Limit(_) => None,
     }
 }
 
@@ -116,9 +116,8 @@ fn side_cycle_does_not_remove_other_arm_but_cycle_to_site_is_rejected() -> Resul
     assert!(matches!(holds(&mut q, guard, &outputs, &[1])?, Answer::Unsat));
     let facts = analyze(&f)?;
     let image = ReadOnlyImage::new(&[])?;
-    for at in [BlockId(1), BlockId(3)] {
-        assert!(matches!(encode(&f, &facts, at, &[&value(0)], &image, None, Limits::default())?, Encode::Unsupported));
-    }
+    assert!(matches!(encode(&f, &facts, BlockId(1), &[&value(0)], &image, None, Limits::default())?, Encode::Loop));
+    assert!(matches!(encode(&f, &facts, BlockId(3), &[&value(0)], &image, None, Limits::default())?, Encode::Unsupported));
     let limits = Limits { max_blocks: 1, ..Limits::default() };
     assert!(matches!(encode(&f, &facts, BlockId(2), &[&value(0)], &image, None, limits)?, Encode::Limit(Budget::Blocks)));
     Ok(())

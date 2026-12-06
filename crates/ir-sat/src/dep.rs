@@ -7,7 +7,7 @@ use ir_eval::Executable;
 use sat_smt::{Model, Term, Terms};
 
 use crate::{
-    check::{self, Budget, Imprecision, Scope, Unknown, Witness, replay},
+    check::{self, Budget, Imprecision, Loss, Scope, Unknown, Witness, replay},
     path::{self, Encode, Projection, query::{Answer, Queries}},
 };
 
@@ -23,7 +23,12 @@ pub enum Input {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
+    /// No two executions that both reach the observation (and agree on every other
+    /// entry input) see different values there.
     Independent,
+    /// No execution reaches the observation: there is no value to compare (whether
+    /// the input decides reaching it is a different question).
+    Unreachable,
     Dependent { first: Witness, second: Box<Witness> },
     Unknown(Unknown),
 }
@@ -37,13 +42,14 @@ struct Run {
     entry: Vec<(RegId, Term)>,
     inputs: Vec<((BlockId, usize), u32, Term)>,
     memory: BTreeMap<u64, Term>,
+    losses: Vec<(Term, Loss)>,
 }
 
 impl Run {
     fn split(p: Projection) -> (Self, sat_smt::Solver, path::query::QueryBudget) {
-        let Projection { mut solver, query_budget, guard, outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, .. } = p;
+        let Projection { mut solver, query_budget, guard, outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, losses, .. } = p;
         let precise = solver.not(imprecise);
-        (Self { guard, precise, capped, uncapped, outputs, entry, inputs, memory: entry_memory }, solver, query_budget)
+        (Self { guard, precise, capped, uncapped, outputs, entry, inputs, memory: entry_memory, losses }, solver, query_budget)
     }
 
     fn word(&self) -> Term {
@@ -86,7 +92,7 @@ pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Inpu
             Selected::Memory(address..=end)
         }
     };
-    if !scope.facts.reachable(at) { return Ok(Verdict::Independent); }
+    if !scope.facts.reachable(at) { return Ok(Verdict::Unreachable); }
     let site = Site::Term(at);
     let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<_> = params.iter().chain(std::iter::once(output)).collect();
@@ -113,21 +119,22 @@ pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Inpu
         Answer::Sat(model) => Some(model),
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
         Answer::Unsat if q.terms().bool_value(a.precise) == Some(true) && q.terms().bool_value(b.precise) == Some(true) => {
-            return Ok(Verdict::Independent);
+            return independent(&mut q, a.guard);
         }
         Answer::Unsat => None,
     };
     let Some(model) = concrete else {
         goal.truncate(base);
         return Ok(match q.solve(&goal)? {
-            Answer::Unsat => Verdict::Independent,
+            Answer::Unsat => independent(&mut q, a.guard)?,
             Answer::Unknown(why) => Verdict::Unknown(why),
             Answer::Sat(model) => {
                 let t = q.terms();
                 let capped = t.or2(a.capped, b.capped);
                 let uncapped = t.or2(a.uncapped, b.uncapped);
-                let why = match check::imprecision(&mut q, &model, &goal, capped, uncapped)? {
-                    Imprecision::Independent => Unknown::Imprecise,
+                let losses: Vec<_> = a.losses.iter().chain(&b.losses).cloned().collect();
+                let why = match check::imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
+                    Imprecision::Independent(loss) => Unknown::Imprecise(loss),
                     Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
                     Imprecision::Unknown(why) => why,
                 };
@@ -153,6 +160,15 @@ pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Inpu
         }
     }
     Ok(Verdict::Dependent { first, second: Box::new(second) })
+}
+
+/// An UNSAT dependence query: `Unreachable` when no run reaches the observation at all
+/// (`guard` is UNSAT), else `Independent` (also when reachability stays undecided).
+fn independent(q: &mut Queries, guard: Term) -> Result<Verdict, String> {
+    Ok(match q.solve(&[guard])? {
+        Answer::Unsat => Verdict::Unreachable,
+        Answer::Sat(_) | Answer::Unknown(_) => Verdict::Independent,
+    })
 }
 
 fn range(width: Width, selection: Option<(u16, u16)>) -> Result<(u32, u32), String> {

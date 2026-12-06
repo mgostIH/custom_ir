@@ -86,7 +86,7 @@ impl<'f> Plan<'f> {
             index += 1;
         }
         if !included[0] || incoming[0].iter().any(|pred| included[pred.from]) {
-            return Err(Stop::Unsupported);
+            return Err(if included[0] { Stop::Loop } else { Stop::Unsupported });
         }
 
         let mut pending = vec![0; count];
@@ -109,7 +109,7 @@ impl<'f> Plan<'f> {
             index += 1;
         }
         if order.len() != ancestors.len() {
-            return Err(Stop::Unsupported);
+            return Err(Stop::Loop);
         }
         Ok(Self {
             order,

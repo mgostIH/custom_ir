@@ -342,7 +342,7 @@ fn compose(
     let elf = gba_image::parse_elf(elf)?;
     let cartridge = gba_image::ExecutableRom::new(&elf, rom)?;
     let bound = crate::check::exact_summaries(dir, &cartridge, rom)?;
-    let subject = crate::check::lift(&cartridge, symbol, true, 0, Some(&bound))?;
+    let subject = crate::check::lift(&cartridge, symbol, true, 0, Some(&bound), false)?;
     writeln!(out, "Composed: {}", subject.label)?;
     for call in &subject.summarized {
         writeln!(out, "  {}", call.line)?;
