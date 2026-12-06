@@ -341,6 +341,28 @@ fn indexed_pointer_fields_keep_both_the_cell_offset_and_local_expression() -> Re
 }
 
 #[test]
+fn narrow_selector_indexes_a_loaded_pointer_by_bytes() -> Result<(), String> {
+    let entry = arm(4096);
+    for (selector, expected) in [("%small", true), ("%opaque", false)] {
+        let f = parse(&format!("fn @lookup(%x: bv8, %opaque: bv32) -> (bv8) {{
+            entry:
+                %base: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+                %small: bv32 = zext[bv32] %x
+                %address: bv32 = add {selector}, %base
+                %byte: bv8 = read_mem[bv8, le, align=1] %address
+                ret %byte
+        }}"))?;
+        let fs = BTreeMap::from([(entry, f)]);
+        let analysis = analyze(&fs, &AAPCS)?;
+        let globals = aggregate_aapcs(&analysis, &fs)?;
+        let key = CellKey {address: 8192, width: Width::B32};
+        assert_eq!(globals.pointer_cells.get(&key).is_some_and(|c| c.strided
+            .get(&1).is_some_and(|s| s.contains_key(&(0, Width::B8)))), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn infeasible_operands_do_not_hide_a_pointer_cell() -> Result<(), String> {
     let entry = arm(4096);
     let f = parse("fn @conditional(%yes: bv1) -> () {
@@ -462,7 +484,11 @@ fn thumb_byte_index_can_use_a_readonly_base_without_rewriting_the_read() -> Resu
     let bytes = base.to_le_bytes();
     let readonly: &[(u64, &[u8])] = &[(entry.pc + 12, &bytes)];
     let plain = analyze(&functions, &AAPCS)?;
-    assert!(plain.strided.is_empty(), "the literal read must actually supply an exact value");
+    let plain_globals = aggregate_aapcs(&plain, &functions)?;
+    let cell = CellKey {address: entry.pc + 12, width: Width::B32};
+    assert!(plain_globals.pointer_cells[&cell].strided[&1].contains_key(&(0, Width::B8)));
+    assert!(plain_globals.clusters.iter().all(|c| c.strided.keys().all(|k| k.base != u64::from(base))),
+        "without immutable contents the lookup is relative to the loaded word, not an absolute table");
     let analysis = analyze_with_readonly(
         &functions, &AAPCS, 100_000, &BTreeMap::new(), FrameContract::AbiPrivateLocals, readonly,
     )?;

@@ -907,6 +907,19 @@ impl<'a> Recovery<'a> {
         (lo < hi && hi < bound && start.checked_add(hi)? <= mask(width)).then_some((lo, hi))
     }
 
+    /// A word loaded from a fixed cell plus a bounded nonnegative selector
+    /// has an exact byte-stride decomposition even when the cell value is
+    /// not constant. This does not establish an array extent or exclude wrap.
+    fn loaded_unit_bound(&self, block: BlockId, base: ValueId, index: ValueId, width: Width) -> Option<(u64, u64)> {
+        let range = self.numeric_bound(block, index, width)?;
+        if range.0 == range.1 || range.1 > mask(width) >> 1 { return None; }
+        let def = self.values.0.get(&self.values.root(base))?;
+        let (_, load) = def.inst?;
+        if !matches!(load.op, Op::ReadMem(m) if m.width == width) { return None; }
+        self.constant_at(BlockId(def.block? as u32), &load.args[0])?;
+        Some(range)
+    }
+
     fn invariant_limit(&self, header: usize, rhs: ValueId) -> bool {
         let outside_loop = |id| {
             self.values
@@ -1024,27 +1037,30 @@ impl<'a> Recovery<'a> {
         let mut unit_bound = None;
         let (mut base, offset, stride, index, index_kind, mut projection_barrier) = match affine.terms {
             [Some(a), Some(b)] => {
-                // A proven constant in an SSA operand (e.g. a readonly literal
-                // load) is also a base. Retain the original SSA operand.
+                // In a unit sum, require independent base and selector
+                // evidence. If either orientation fits equally well, abstain.
                 let bounded = |base: TermValue, index: TermValue| {
-                    let base = self.constant_at(block, &Operand::Value(base.id))?;
-                    self.absolute_unit_bound(block, index.id, width, base, affine.constant)
+                    if let Some(address) = self.constant_at(block, &Operand::Value(base.id)) {
+                        self.absolute_unit_bound(block, index.id, width, address, affine.constant)
+                    } else {
+                        self.loaded_unit_bound(block, base.id, index.id, width)
+                    }
                 };
-                let (absolute_a, absolute_b) = if a.coeff == 1 && b.coeff == 1 {
+                let (bound_a, bound_b) = if a.coeff == 1 && b.coeff == 1 {
                     (bounded(a, b), bounded(b, a))
                 } else {
                     (None, None)
                 };
                 let a_base = a.coeff == 1
-                    && (b.coeff != 1 || absolute_a.is_some() || self.unit_index(a.id, b.id));
+                    && (b.coeff != 1 || bound_a.is_some() || self.unit_index(a.id, b.id));
                 let b_base = b.coeff == 1
-                    && (a.coeff != 1 || absolute_b.is_some() || self.unit_index(b.id, a.id));
+                    && (a.coeff != 1 || bound_b.is_some() || self.unit_index(b.id, a.id));
                 let (base, index) = match (a_base, b_base) {
                     (true, false) => (a, b),
                     (false, true) => (b, a),
                     (false, false) | (true, true) => return None,
                 };
-                unit_bound = if base.id == a.id { absolute_a } else { absolute_b };
+                unit_bound = if base.id == a.id { bound_a } else { bound_b };
                 let (base, offset) = if unit_bound.is_none()
                     && let Some(carried) = self.carried_base(base.id)
                 {
