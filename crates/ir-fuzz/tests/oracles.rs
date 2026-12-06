@@ -8,7 +8,8 @@
 //! 4. the SMT-LIB2 exporter, solved offline by `sat-smt` (`ir_sat::smtlib`) and, in
 //!    the deep test, also by `z3 -in`: concretely for event-free acyclic functions
 //!    (one query per run), as `f == canonicalize(f)` translation validation
-//!    otherwise (one query per function);
+//!    otherwise (one query per function); RAM translation validation (`ir_sat::equiv`)
+//!    independently compares memory and device shapes at host observation boundaries.
 //! 5. the Lean 4 operational semantics (`CustomIR.runSegment`), checked by the
 //!    kernel with `decide` on every exit of each run, resuming after calls as
 //!    `drive` does.
@@ -47,6 +48,7 @@ use ir_cranelift::{CompileOptions, FastAlignment, FastMemoryEnv, FastRegion, Nat
 use ir_eval::{Event, Executable, Exit, MachineEnv};
 use ir_eval::trace::Request;
 use ir_fuzz::{Case, FAST_BASE, Input, REGION_LEN, REGISTERS, SLOW_BASE, Shape, generate, input_word};
+use ir_sat::equiv::{ObservationKind, RamContract, RamLimits, verify_ram_equivalence};
 use ir_sat::spec::{
     Byte, Contract, ExactLimits, MemoryWord, Output, Region, RegionKind, Source, Verdict, WordInit,
     exact,
@@ -424,21 +426,30 @@ fn smt_kind(case: &Case) -> Option<Kind> {
     }
 }
 
-/// An SMT-LIB2 query whose `unsat` confirms the case: concretely against the
-/// returned values, or by translation validation against canonical L1.
-fn smt_query(case: &Case, kind: Kind, input: &Input, returned: &[Bits]) -> Result<String, String> {
-    match kind {
-        Kind::Concrete => {
-            let mut constant = case.function.clone();
-            constant.blocks = vec![Block {
-                params: Vec::new(),
-                insts: Vec::new(),
-                term: Term::Return(returned.iter().cloned().map(Operand::Imm).collect()),
-            }];
-            smt::equivalence(&specialize(&case.function, &input.args), &constant)
-        }
-        Kind::Tv => smt::equivalence(&case.function, &ir_passes::canonicalize(&case.function)?),
+fn ram_eligible(case: &Case) -> bool {
+    // Called only for acyclic translation-validation cases. A Memory shape can
+    // generate no memory ops; loop unrolling is exercised separately in ir-sat.
+    matches!(case.shape, Shape::Memory | Shape::Device)
+        && case.function.blocks.iter().flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_)))
+}
+
+fn ram_translation_validation(case: &Case, canonical: &Function) -> Result<(), String> {
+    match verify_ram_equivalence(&case.function, canonical, &RamContract::default(), RamLimits::default())? {
+        None => Ok(()),
+        Some(cex) => Err(format!("counterexample: {cex:#?}\ncanonical:\n{canonical}")),
     }
+}
+
+/// An SMT-LIB2 query whose `unsat` confirms the interpreter's returned values.
+fn concrete_smt_query(case: &Case, input: &Input, returned: &[Bits]) -> Result<String, String> {
+    let mut constant = case.function.clone();
+    constant.blocks = vec![Block {
+        params: Vec::new(),
+        insts: Vec::new(),
+        term: Term::Return(returned.iter().cloned().map(Operand::Imm).collect()),
+    }];
+    smt::equivalence(&specialize(&case.function, &input.args), &constant)
 }
 
 struct Query {
@@ -475,6 +486,7 @@ struct Tally {
     sat_float: usize,
     fp_completion: Count,
     fp_traps: usize,
+    ram_tv: Count,
     sat_smt_concrete: Count,
     sat_smt_tv: Count,
     z3_concrete: Count,
@@ -499,6 +511,7 @@ impl Tally {
             ("cranelift-fast", self.native_fast),
             ("sat-exact", self.sat),
             ("sat-fp-completion", self.fp_completion),
+            ("sat-ram-tv", self.ram_tv),
             ("sat-smt-concrete", self.sat_smt_concrete),
             ("sat-smt-tv", self.sat_smt_tv),
         ];
@@ -525,7 +538,7 @@ impl Tally {
         };
         let all = Count { eligible: self.runs, agreeing: self.runs };
         format!(
-            "{label} seed={seed:#x}: {} cases {:?}, {} concrete runs\n  {:<16} {:>8} {:>9}{}{}{}{}{}{}{}{}{}{}\n  \
+            "{label} seed={seed:#x}: {} cases {:?}, {} concrete runs\n  {:<16} {:>8} {:>9}{}{}{}{}{}{}{}{}{}{}{}\n  \
              fast window: {} accesses in reference runs, {} still through callbacks, {} direct",
             self.cases,
             self.shapes,
@@ -538,6 +551,7 @@ impl Tally {
             row("cranelift-fast", self.native_fast, "runs"),
             row("sat-exact", self.sat, &format!("returning runs ({} with float; no host events)", self.sat_float)),
             row("sat-fp-completion", self.fp_completion, &format!("fixed-input queries ({} trapping)", self.fp_traps)),
+            row("sat-ram-tv", self.ram_tv, "queries, one per eligible memory/device function"),
             row("sat-smt-concrete", self.sat_smt_concrete, "queries, one per event-free acyclic run (offline)"),
             row("sat-smt-tv", self.sat_smt_tv, "queries, one per acyclic function (offline)"),
             row("z3-concrete", self.z3_concrete, "queries, one per event-free acyclic run"),
@@ -555,11 +569,23 @@ impl Tally {
 fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, Vec<Vec<Snapshot>>) {
     tally.cases += 1;
     *tally.shapes.entry(case.shape.name()).or_default() += 1;
+    let kind = smt_kind(case);
+    let canonical = (kind == Some(Kind::Tv)).then(|| {
+        ir_passes::canonicalize(&case.function)
+            .unwrap_or_else(|e| fail(case, &case.inputs[0], "canonicalize", &e))
+    });
+    if let Some(canonical) = &canonical
+        && ram_eligible(case)
+    {
+        tally.ram_tv.check(|| {
+            ram_translation_validation(case, canonical)
+                .unwrap_or_else(|e| panic!("RAM translation validation failed: {e}\n{}", case.describe()));
+        });
+    }
     let plain = Native::compile(&case.function)
         .unwrap_or_else(|e| fail(case, &case.inputs[0], "cranelift compile", &e));
     let fast = Native::compile_with(&case.function, CompileOptions { fast_regions: 1 })
         .unwrap_or_else(|e| fail(case, &case.inputs[0], "cranelift fast compile", &e));
-    let kind = smt_kind(case);
     let lean = !case.has_float() && !case.has_device_events();
     tally.lean_cases += usize::from(lean);
     let mut queries = Vec::new();
@@ -616,8 +642,10 @@ fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, 
             (Some(Kind::Tv), _) | (None, _) => None,
         };
         if let Some((kind, input_index, returned)) = query {
-            let text = smt_query(case, kind, input, returned)
-                .unwrap_or_else(|e| fail(case, input, "SMT-LIB2 exporter", &e));
+            let text = match kind {
+                Kind::Concrete => concrete_smt_query(case, input, returned),
+                Kind::Tv => smt::equivalence(&case.function, canonical.as_ref().expect("TV query")),
+            }.unwrap_or_else(|e| fail(case, input, "SMT-LIB2 exporter", &e));
             match kind {
                 Kind::Concrete => tally.z3_concrete.eligible += 1,
                 Kind::Tv => tally.z3_tv.eligible += 1,
@@ -655,6 +683,7 @@ fn offline_three_oracle_differential() {
     tally.assert_agreement();
     assert!(tally.sat.eligible >= OFFLINE_CASES / Shape::ALL.len() * 5);
     assert!(tally.fp_completion.agreeing > 0);
+    assert!(tally.ram_tv.agreeing > tally.shapes[Shape::Device.name()], "RAM oracle must cover memory and devices");
     assert!(tally.z3_concrete.eligible > 0 && tally.z3_tv.eligible > 0);
     // Every emitted query was solved offline, and proved `unsat`.
     assert_eq!(
@@ -674,7 +703,10 @@ fn event_fault_and_fp_oracle_smoke() {
         let (_, traces) = pure_rust(&case, &mut tally, case.inputs.len());
         match shape {
             Shape::Float => assert_eq!(tally.fp_completion.agreeing, case.inputs.len()),
-            Shape::Device => assert!(traces.iter().all(|t| t[0].peripherals.len() == 3)),
+            Shape::Device => {
+                assert!(traces.iter().all(|t| t[0].peripherals.len() == 3));
+                assert_eq!(tally.ram_tv.agreeing, 1);
+            }
             Shape::Fault => assert!(traces.iter().any(|t| t[0].exit.is_err())),
             Shape::Straight | Shape::Diamond | Shape::Loop | Shape::Memory | Shape::Registers
             | Shape::Call | Shape::Trap | Shape::Input => unreachable!("not a smoke fixture"),
@@ -682,6 +714,37 @@ fn event_fault_and_fp_oracle_smoke() {
     }
     assert!(tally.fast_accesses > 0);
     tally.assert_agreement();
+}
+
+#[test]
+fn ram_oracle_kills_pre_barrier_register_mutant() -> Result<(), String> {
+    let case = generate(DEEP_SEED, 9);
+    assert_eq!(case.shape, Shape::Device);
+    let reg = RegId(0);
+    let mut left = case.function.clone();
+    let insts = &mut left.blocks[0].insts;
+    let barrier = insts.iter().position(|i| matches!(i.op, Op::Barrier(_)))
+        .expect("generated device case has a barrier");
+    let value = Bits::from_u64(Width::B32, 0);
+    insts.insert(barrier, Inst {
+        results: Vec::new(),
+        op: Op::WriteReg(reg, value.width()),
+        args: vec![Operand::Imm(value.clone())],
+    });
+    let mut right = left.clone();
+    right.blocks[0].insts[barrier].args[0] = Operand::Imm(flip_low_bit(&value));
+
+    let cex = verify_ram_equivalence(&left, &right, &RamContract::default(), RamLimits::default())?
+        .unwrap_or_else(|| panic!("RAM oracle missed a pre-barrier register change\n{}", case.describe()));
+    assert_eq!(cex.left.events, cex.right.events);
+    assert_eq!(cex.left.exit, cex.right.exit);
+    assert_eq!(cex.left.registers, cex.right.registers);
+    assert_eq!(cex.left.memory, cex.right.memory);
+    let ordinal = cex.left.events.iter().position(|(kind, _)| matches!(kind, ObservationKind::Barrier(_)))
+        .expect("replay reaches the barrier");
+    assert_eq!(cex.left.host_state[&ordinal].registers[&reg], value);
+    assert_eq!(cex.right.host_state[&ordinal].registers[&reg], flip_low_bit(&value));
+    Ok(())
 }
 
 fn env_number(name: &str, default: u64) -> u64 {
@@ -988,7 +1051,7 @@ fn deep_mutant_controls(seed: u64) -> usize {
     let input = &case.inputs[0];
     let Ok(Exit::Return(mut values)) = trace[0][0].exit.clone() else { unreachable!("selected above") };
     values[0] = flip_low_bit(&values[0]);
-    let wrong = smt_query(&case, Kind::Concrete, input, &values).expect("mutant query");
+    let wrong = concrete_smt_query(&case, input, &values).expect("mutant query");
     let status = z3_statuses(&[&wrong]).expect("Z3 mutant");
     assert_eq!(status, ["sat"], "Z3 accepted a wrong return constant\n{}", case.describe());
     assert_eq!(sat_smt_status(&wrong), Ok("sat"), "sat-smt accepted a wrong return constant\n{}", case.describe());
@@ -1169,7 +1232,7 @@ const MUTANTS: [Row; 13] = [
         let Ok(Exit::Return(mut values)) = reference(case, input).trace[0].exit.clone() else { return None };
         let first = values.first_mut()?;
         *first = flip_low_bit(first);
-        let wrong = smt_query(case, Kind::Concrete, input, &values).ok()?;
+        let wrong = concrete_smt_query(case, input, &values).ok()?;
         Some(sat_smt_status(&wrong) == Ok("sat"))
     }),
     ("perturbed function vs canonical L1", "sat-smt", |case| {
