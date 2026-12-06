@@ -1,0 +1,497 @@
+//! Compare snapshot evidence, not the semantics of the binaries.
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fmt,
+    fs::File,
+    io::{self, BufReader, Write},
+    path::Path,
+};
+
+use ir_analysis::Pc;
+use ir_index::{Access, FunctionSummary, Header, Index, IndirectRecord, ObjectName};
+use serde::Serialize;
+
+pub(super) const USAGE: &str = "\
+Usage: custom-ir diff A.index B.index [--format text|json]
+
+Compare two index snapshots of the same ISA, without lifting or loading a ROM.
+In the same image, match functions by entry (including context). Otherwise, match
+unique symbol names first; use exact entries for remaining equal names or when
+at least one label is synthetic. No fuzzy matching of relocated stripped code.
+Compare touch geometry rather than witness PCs, normalizing shared object names
+across images. Indirect sites pair by position relative to the function, then by
+kind only when unique among remaining sites. Indexed targets use function matches;
+other targets keep their raw PCs. Deltas are structural evidence, not equivalence.";
+
+pub(super) fn run(args: &[OsString], mut out: impl Write) -> Result<(), String> {
+    let (a, b, format) = match args {
+        [a, b] => (a, b, "text"),
+        [a, b, flag, value] if flag == "--format" => {
+            match value.to_str() {
+                Some(format @ ("text" | "json")) => (a, b, format),
+                _ => return Err(format!("expected --format text or json, got {value:?}")),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    };
+    if [a, b].iter().any(|a| a.as_encoded_bytes().starts_with(b"-")) {
+        return Err(USAGE.into());
+    }
+    let load = |path: &OsString| {
+        let file = File::open(Path::new(path)).map_err(|e| format!("open index {path:?}: {e}"))?;
+        Index::read(BufReader::new(file)).map_err(|e| format!("read index {path:?}: {e}"))
+    };
+    let (before, after) = (load(a)?, load(b)?);
+    let diff = compare(&before, &after)?;
+    if format == "json" {
+        serde_json::to_writer_pretty(&mut out, &diff).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())
+    } else {
+        diff.text(&mut out).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct FunctionId<'a> {
+    name: &'a str,
+    entry: Pc,
+}
+
+impl<'a> From<&'a FunctionSummary> for FunctionId<'a> {
+    fn from(f: &'a FunctionSummary) -> Self {
+        Self { name: &f.name, entry: f.entry }
+    }
+}
+
+impl fmt::Display for FunctionId<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}@{}", self.name, self.entry)
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FunctionMatch { Name, Entry }
+
+fn symbol(f: &FunctionSummary) -> Option<&str> {
+    let name = f.name.trim();
+    if name.is_empty() { return None; }
+    let generated = name.strip_prefix("sub_").and_then(|s| s.split_once('_'))
+        .is_some_and(|(ctx, pc)| ctx.parse() == Ok(f.entry.0) && u64::from_str_radix(pc, 16) == Ok(f.entry.1));
+    let address_label = name.strip_prefix("0x")
+        .is_some_and(|pc| u64::from_str_radix(pc, 16) == Ok(f.entry.1));
+    (!generated && !address_label).then_some(name)
+}
+
+/// The map distinguishes absent keys from ambiguous ones.
+fn unique<K: Ord, V>(items: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, Option<V>> {
+    let mut keys = BTreeMap::new();
+    for (key, value) in items {
+        keys.entry(key).and_modify(|v| *v = None).or_insert(Some(value));
+    }
+    keys
+}
+
+#[derive(Serialize)]
+struct Change<T> { before: T, after: T }
+
+fn changed<T: PartialEq>(before: T, after: T) -> Option<Change<T>> {
+    (before != after).then_some(Change { before, after })
+}
+
+#[derive(Serialize)]
+struct Delta<T> { removed: Vec<T>, added: Vec<T> }
+
+impl<T> Delta<T> {
+    fn is_empty(&self) -> bool { self.removed.is_empty() && self.added.is_empty() }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+enum Location<'a> {
+    Object { object: &'a str, displacement: u64 },
+    Absolute { address: u64 },
+}
+
+impl fmt::Display for Location<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Object { object, displacement: 0 } => write!(out, "{object}"),
+            Self::Object { object, displacement } => write!(out, "{object}+{displacement:#x}"),
+            Self::Absolute { address } => write!(out, "{address:#x}"),
+        }
+    }
+}
+
+type Objects<'a> = BTreeMap<u64, Option<&'a ObjectName>>;
+
+fn locate<'a>(objects: &Objects<'a>, address: u64) -> Location<'a> {
+    // Use the nearest shared symbol base only if it is unambiguous and either
+    // exact or known to cover the address; a zero-size label covers only itself.
+    if let Some((&base, Some(object))) = objects.range(..=address).next_back() {
+        let displacement = address - base;
+        if displacement == 0 || displacement < object.size {
+            return Location::Object { object: &object.name, displacement };
+        }
+    }
+    Location::Absolute { address }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Touch<'a> {
+    location: Location<'a>,
+    via_call: bool,
+    cell: bool,
+    write: bool,
+    width: u16,
+    offset: i64,
+    stride: i64,
+    bounds: Option<(u64, u64)>,
+    field_offset: Option<i64>,
+    cell_width: Option<u16>,
+    index_kind: Option<&'a str>,
+    address_bits: u16,
+    arithmetic: &'a str,
+}
+
+fn touches<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> BTreeSet<Touch<'a>> {
+    let touch = |a: &'a Access, via_call| Touch {
+        location: locate(objects, a.base), via_call, cell: a.cell, write: a.write, width: a.width,
+        offset: a.offset, stride: a.stride, bounds: a.bounds, field_offset: a.field_offset,
+        cell_width: a.cell_width, index_kind: a.index_kind.as_deref(), address_bits: a.address_bits,
+        arithmetic: &a.arithmetic,
+    };
+    f.accesses.iter().map(|a| touch(a, false))
+        .chain(f.delegated_accesses.iter().map(|a| touch(&a.access, true))).collect()
+}
+
+impl fmt::Display for Touch<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let base = self.location;
+        let use_ = if self.write { "write" } else { "read" };
+        let kind = if self.cell { "pointer-cell" } else { "global" };
+        write!(out, "{use_} bv{} {kind} {base}", self.width)?;
+        if self.offset != 0 {
+            let sign = if self.offset < 0 { '-' } else { '+' };
+            write!(out, " offset={sign}{:#x}", self.offset.unsigned_abs())?;
+        }
+        if self.stride != 0 { write!(out, " stride={}", self.stride)?; }
+        if let Some((lo, hi)) = self.bounds { write!(out, " index={lo}..={hi}")?; }
+        if let Some(kind) = self.index_kind { write!(out, " index-kind={kind}")?; }
+        if let Some(field) = self.field_offset { write!(out, " field={field:+}")?; }
+        if let Some(width) = self.cell_width { write!(out, " cell=bv{width}")?; }
+        if self.via_call { write!(out, " via call")?; }
+        write!(out, " [{} bv{}]", self.arithmetic, self.address_bits)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Position { Source(u32, i128), Block(u32), Unknown }
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum TargetKey { Matched(Pc), Raw(Pc) }
+
+#[derive(Clone, Copy, Serialize)]
+struct Target<'a> {
+    entry: Pc,
+    name: Option<&'a str>,
+}
+
+impl fmt::Display for Target<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(name) = self.name { write!(out, "{name}@")?; }
+        fmt::Display::fmt(&self.entry, out)
+    }
+}
+
+type Entries<'a> = BTreeMap<Pc, &'a FunctionSummary>;
+
+struct Side<'a> {
+    entries: Entries<'a>,
+    objects: Objects<'a>,
+    target_keys: BTreeMap<Pc, Pc>,
+}
+
+struct Site<'a> {
+    record: &'a IndirectRecord,
+    position: Position,
+    location: Option<Location<'a>>,
+    targets: BTreeMap<TargetKey, Target<'a>>,
+}
+
+#[derive(Serialize)]
+struct SiteReport<'a> {
+    source: Option<Pc>,
+    block: Option<u32>,
+    kind: ir_index::SiteKind,
+    origin: ir_index::SiteOrigin,
+    completeness: ir_index::Completeness,
+    location: Option<Location<'a>>,
+    reason: Option<&'a str>,
+    targets: Vec<Target<'a>>,
+}
+
+impl<'a> Site<'a> {
+    fn new(record: &'a IndirectRecord, entry: Pc, side: &Side<'a>) -> Self {
+        Self {
+            record,
+            position: match (record.source, record.block) {
+                (Some(at), _) => Position::Source(at.0, i128::from(at.1) - i128::from(entry.1)),
+                (None, Some(block)) => Position::Block(block),
+                (None, None) => Position::Unknown,
+            },
+            location: record.location.map(|base| locate(&side.objects, base)),
+            targets: record.targets.iter().map(|&entry| {
+                let key = side.target_keys.get(&entry).copied().map_or(TargetKey::Raw(entry), TargetKey::Matched);
+                (key, Target { entry, name: side.entries.get(&entry).and_then(|f| symbol(f)) })
+            }).collect(),
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |site: &Self| (site.position, site.record.kind as u8, site.record.origin as u8,
+            site.record.completeness as u8, site.location, site.record.reason.as_deref());
+        key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
+    }
+
+    fn report(&self) -> SiteReport<'a> {
+        let r = self.record;
+        let mut targets: Vec<_> = self.targets.values().copied().collect();
+        targets.sort_unstable_by_key(|t| t.entry);
+        SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin,
+            completeness: r.completeness, location: self.location, reason: r.reason.as_deref(), targets }
+    }
+}
+
+impl fmt::Display for SiteReport<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{:?} {:?} {:?}", self.kind, self.origin, self.completeness)?;
+        if let Some(source) = self.source { write!(out, " at {source}")?; }
+        if let Some(block) = self.block { write!(out, " bb{block}")?; }
+        if let Some(location) = self.location { write!(out, " from {location}")?; }
+        if let Some(reason) = self.reason { write!(out, " ({reason})")?; }
+        write!(out, " targets={}", self.targets.len())?;
+        for target in &self.targets { write!(out, " {target}")?; }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct SiteChange<'a> {
+    #[serde(flatten)]
+    site: Change<SiteReport<'a>>,
+    targets: Delta<Target<'a>>,
+}
+
+#[derive(Serialize)]
+struct Sites<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available: Option<Change<bool>>,
+    #[serde(flatten)]
+    sites: Delta<SiteReport<'a>>,
+    changed: Vec<SiteChange<'a>>,
+}
+
+impl Sites<'_> {
+    fn is_empty(&self) -> bool { self.available.is_none() && self.sites.is_empty() && self.changed.is_empty() }
+}
+
+fn pair_sites<'a, K: Ord>(
+    left: &mut [Option<Site<'a>>], right: &mut [Option<Site<'a>>],
+    key: impl Fn(&Site<'a>) -> Option<K>, changes: &mut Vec<SiteChange<'a>>,
+) {
+    let keys = |side: &[Option<Site<'a>>]| unique(side.iter().enumerate().filter_map(|(i, s)| Some((key(s.as_ref()?)?, i))));
+    let right_keys = keys(right);
+    for (k, li) in keys(left) {
+        if let (Some(li), Some(Some(ri))) = (li, right_keys.get(&k)) {
+            let (l, r) = (left[li].take().expect("unique left site"), right[*ri].take().expect("unique right site"));
+            let removed = l.targets.iter().filter(|(k, _)| !r.targets.contains_key(*k)).map(|(_, t)| *t).collect();
+            let added = r.targets.iter().filter(|(k, _)| !l.targets.contains_key(*k)).map(|(_, t)| *t).collect();
+            changes.push(SiteChange { site: Change { before: l.report(), after: r.report() }, targets: Delta { removed, added } });
+        }
+    }
+}
+
+fn sites<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, left: &Side<'a>, right: &Side<'a>) -> Sites<'a> {
+    let mut diff = Sites { available: changed(a.indirect_sites.is_some(), b.indirect_sites.is_some()),
+        sites: Delta { removed: Vec::new(), added: Vec::new() }, changed: Vec::new() };
+    // Missing inventories are unknown, not empty.
+    let (Some(a_sites), Some(b_sites)) = (&a.indirect_sites, &b.indirect_sites) else { return diff };
+    let mut l: Vec<_> = a_sites.iter().map(|s| Site::new(s, a.entry, left)).collect();
+    let mut r: Vec<_> = b_sites.iter().map(|s| Site::new(s, b.entry, right)).collect();
+    l.sort_unstable_by(Site::cmp);
+    r.sort_unstable_by(Site::cmp);
+    let (mut li, mut ri) = (l.into_iter().peekable(), r.into_iter().peekable());
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    while let (Some(a), Some(b)) = (li.peek(), ri.peek()) {
+        match a.cmp(b) {
+            Ordering::Less => l.push(li.next()),
+            Ordering::Greater => r.push(ri.next()),
+            Ordering::Equal => { li.next(); ri.next(); }
+        }
+    }
+    l.extend(li.map(Some));
+    r.extend(ri.map(Some));
+    pair_sites(&mut l, &mut r, |s| (s.position != Position::Unknown).then_some(s.position), &mut diff.changed);
+    pair_sites(&mut l, &mut r, |s| Some(s.record.kind as u8), &mut diff.changed);
+    diff.sites.removed = l.iter().flatten().map(Site::report).collect();
+    diff.sites.added = r.iter().flatten().map(Site::report).collect();
+    diff
+}
+
+#[derive(Serialize)]
+struct FunctionChange<'a> {
+    #[serde(flatten)]
+    function: Change<FunctionId<'a>>,
+    matched_by: FunctionMatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<Change<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ops: Option<Change<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Change<Option<&'a str>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<Change<Vec<u16>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outputs: Option<Change<Vec<u16>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preserved: Option<Change<Vec<u16>>>,
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    touches: Delta<Touch<'a>>,
+    #[serde(skip_serializing_if = "Sites::is_empty")]
+    indirect_sites: Sites<'a>,
+}
+
+fn registers(a: &[u16], b: &[u16]) -> Option<Change<Vec<u16>>> {
+    let set = |xs: &[u16]| {
+        let mut xs = xs.to_vec();
+        xs.sort_unstable();
+        xs.dedup();
+        xs
+    };
+    if a == b { None } else { changed(set(a), set(b)) }
+}
+
+fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_by: FunctionMatch,
+    left: &Side<'a>, right: &Side<'a>) -> Option<FunctionChange<'a>>
+{
+    let known = a.failure.is_none() && b.failure.is_none();
+    let (l, r) = if known { (touches(a, &left.objects), touches(b, &right.objects)) } else { Default::default() };
+    let diff = FunctionChange {
+        function: Change { before: a.into(), after: b.into() }, matched_by,
+        blocks: known.then(|| changed(a.blocks, b.blocks)).flatten(),
+        ops: known.then(|| changed(a.ops, b.ops)).flatten(),
+        failure: changed(a.failure.as_deref(), b.failure.as_deref()),
+        inputs: known.then(|| registers(&a.inputs, &b.inputs)).flatten(),
+        outputs: known.then(|| registers(&a.outputs, &b.outputs)).flatten(),
+        preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
+        touches: Delta { removed: l.difference(&r).copied().collect(), added: r.difference(&l).copied().collect() },
+        indirect_sites: sites(a, b, left, right),
+    };
+    (diff.blocks.is_some() || diff.ops.is_some() || diff.failure.is_some() || diff.inputs.is_some()
+        || diff.outputs.is_some() || diff.preserved.is_some() || !diff.touches.is_empty()
+        || !diff.indirect_sites.is_empty()).then_some(diff)
+}
+
+#[derive(Serialize)]
+struct Diff<'a> {
+    format: &'static str,
+    before: &'a Header,
+    after: &'a Header,
+    matched_functions: usize,
+    removed_functions: Vec<FunctionId<'a>>,
+    added_functions: Vec<FunctionId<'a>>,
+    changed_functions: Vec<FunctionChange<'a>>,
+}
+
+fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> {
+    if before.header.isa != after.header.isa {
+        return Err(format!("index ISA mismatch: {:?} vs {:?}", before.header.isa, after.header.isa));
+    }
+    let same_image = before.header.sha1.eq_ignore_ascii_case(&after.header.sha1);
+    let mut left = Side { entries: before.functions.iter().map(|f| (f.entry, f)).collect(),
+        objects: BTreeMap::new(), target_keys: BTreeMap::new() };
+    let mut right = Side { entries: after.functions.iter().map(|f| (f.entry, f)).collect(),
+        objects: BTreeMap::new(), target_keys: BTreeMap::new() };
+    let mut pairs = BTreeMap::new();
+    let mut paired_right = BTreeSet::new();
+    if !same_image {
+        let left_names = unique(before.functions.iter().filter_map(|f| Some((symbol(f)?, f.entry))));
+        let right_names = unique(after.functions.iter().filter_map(|f| Some((symbol(f)?, f.entry))));
+        for (name, a) in left_names {
+            if let (Some(a), Some(Some(b))) = (a, right_names.get(name)) {
+                pairs.insert(a, (*b, FunctionMatch::Name));
+                paired_right.insert(*b);
+            }
+        }
+        let l_names = unique(before.objects.iter().map(|o| (o.name.as_str(), o)));
+        let r_names = unique(after.objects.iter().map(|o| (o.name.as_str(), o)));
+        let shared = l_names.into_iter().filter_map(|(name, l)| Some((l?, (*r_names.get(name)?)?)));
+        let (l, r): (Vec<_>, Vec<_>) = shared.map(|(l, r)| ((l.base, l), (r.base, r))).unzip();
+        left.objects = unique(l);
+        right.objects = unique(r);
+    }
+    for (&entry, a) in &left.entries {
+        if let Some(b) = right.entries.get(&entry)
+            && !pairs.contains_key(&entry) && !paired_right.contains(&entry)
+            && (same_image || symbol(a).is_none() || symbol(b).is_none() || symbol(a) == symbol(b))
+        {
+            pairs.insert(entry, (entry, FunctionMatch::Entry));
+            paired_right.insert(entry);
+        }
+    }
+    left.target_keys.extend(pairs.iter().map(|(&a, &(b, _))| (a, b)));
+    right.target_keys.extend(paired_right.iter().map(|&b| (b, b)));
+    Ok(Diff {
+        format: "custom-ir-index-diff-v1", before: &before.header, after: &after.header,
+        matched_functions: pairs.len(),
+        removed_functions: left.entries.iter().filter(|(entry, _)| !pairs.contains_key(*entry)).map(|(_, &f)| f.into()).collect(),
+        added_functions: right.entries.iter().filter(|(entry, _)| !paired_right.contains(*entry)).map(|(_, &f)| f.into()).collect(),
+        changed_functions: pairs.into_iter().filter_map(|(a, (b, method))| {
+            function_change(left.entries[&a], right.entries[&b], method, &left, &right)
+        }).collect(),
+    })
+}
+
+impl Diff<'_> {
+    fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "Index diff {} ({}/{}/{}) -> {} ({}/{}/{})", self.before.sha1, self.before.isa,
+            self.before.abi, self.before.view, self.after.sha1, self.after.isa, self.after.abi, self.after.view)?;
+        writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
+            self.added_functions.len(), self.removed_functions.len(), self.changed_functions.len())?;
+        for f in &self.removed_functions { writeln!(out, "- {f}")?; }
+        for f in &self.added_functions { writeln!(out, "+ {f}")?; }
+        for f in &self.changed_functions {
+            writeln!(out, "~ {} -> {} (by {})", f.function.before, f.function.after, match f.matched_by {
+                FunctionMatch::Name => "name", FunctionMatch::Entry => "entry",
+            })?;
+            text_change(out, "blocks", &f.blocks)?;
+            text_change(out, "ops", &f.ops)?;
+            text_change(out, "analysis failure", &f.failure)?;
+            text_change(out, "inputs", &f.inputs)?;
+            text_change(out, "outputs", &f.outputs)?;
+            text_change(out, "preserved", &f.preserved)?;
+            for touch in &f.touches.removed { writeln!(out, "  - touch {touch}")?; }
+            for touch in &f.touches.added { writeln!(out, "  + touch {touch}")?; }
+            text_change(out, "indirect sites available", &f.indirect_sites.available)?;
+            for site in &f.indirect_sites.sites.removed { writeln!(out, "  - indirect {site}")?; }
+            for site in &f.indirect_sites.sites.added { writeln!(out, "  + indirect {site}")?; }
+            for change in &f.indirect_sites.changed {
+                writeln!(out, "  ~ indirect {} -> {}", change.site.before, change.site.after)?;
+                for target in &change.targets.removed { writeln!(out, "    - target {target}")?; }
+                for target in &change.targets.added { writeln!(out, "    + target {target}")?; }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn text_change<T: fmt::Debug>(out: &mut impl Write, label: &str, change: &Option<Change<T>>) -> io::Result<()> {
+    if let Some(c) = change { writeln!(out, "  {label}: {:?} -> {:?}", c.before, c.after)?; }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

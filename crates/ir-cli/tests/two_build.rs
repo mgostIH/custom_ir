@@ -245,3 +245,77 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
     if evidence.is_none() { fs::remove_dir_all(root)?; }
     Ok(())
 }
+
+#[test]
+fn diff_three_optimization_indexes() -> Result<()> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build");
+    let root = std::env::temp_dir().join(format!("multi-opt-diff-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let result = (|| {
+        let mut indexes = Vec::new();
+        for name in BUILDS {
+            let build = Build::new(&root, &fixture, name)?;
+            let index = build.dir.join("image.index");
+            cli(&["inspect", "--real", "--checkout", path(&build.dir), "--index-all",
+                "--index-out", path(&index)], 0)?;
+            indexes.push(index);
+        }
+        let workload = ["helper", "caller", "install", "dispatch", "choose", "sample", "bounded"];
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            let (left, right) = (path(&indexes[a]), path(&indexes[b]));
+            let args = ["diff", left, right, "--format", "json"];
+            let json = cli(&args, 0)?;
+            assert_eq!(json, cli(&args, 0)?, "{left} -> {right}: nondeterministic JSON");
+            let report: Value = serde_json::from_str(&json)?;
+            assert_eq!(report["format"], "custom-ir-index-diff-v1");
+            assert_ne!(report["before"]["sha1"], report["after"]["sha1"]);
+            assert!(report["matched_functions"].as_u64().expect("match count") >= workload.len() as u64);
+            for key in ["added_functions", "removed_functions"] {
+                for f in report[key].as_array().expect("function delta") {
+                    assert!(!workload.contains(&f["name"].as_str().expect("fixture name")), "{json}");
+                }
+            }
+            let changes = report["changed_functions"].as_array().expect("changed functions");
+            let choose = changes.iter().find(|f| f["before"]["name"] == "choose")
+                .unwrap_or_else(|| panic!("missing switch delta: {json}"));
+            assert_eq!(choose["matched_by"], "name");
+            assert_ne!(choose["before"]["entry"], choose["after"]["entry"]);
+            let sites = &choose["indirect_sites"];
+            if a == 0 {
+                // -O0's branch tree becomes an eight-target switch in both optimized images.
+                assert!(sites["removed"].as_array().expect("removed sites").is_empty(), "{json}");
+                let added = sites["added"].as_array().expect("added sites");
+                assert_eq!(added.len(), 1, "{json}");
+                assert_eq!(added[0]["kind"], "indirect_jump");
+                assert_eq!(added[0]["completeness"], "exhaustive");
+                assert_eq!(added[0]["targets"].as_array().expect("switch cases").len(), 8);
+            } else {
+                // The optimized images both have the switch, but its local target PCs differ.
+                let jump = sites["changed"].as_array().expect("changed sites").iter()
+                    .find(|s| s["after"]["kind"] == "indirect_jump").expect("matched switch site");
+                for side in ["before", "after"] {
+                    assert_eq!(jump[side]["targets"].as_array().expect("switch cases").len(), 8, "{json}");
+                }
+                assert!(!jump["targets"]["added"].as_array().expect("added targets").is_empty(), "{json}");
+                assert!(!jump["targets"]["removed"].as_array().expect("removed targets").is_empty(), "{json}");
+            }
+            if let Some(dispatch) = changes.iter().find(|f| f["before"]["name"] == "dispatch")
+                && let Some(sites) = dispatch["indirect_sites"].as_object()
+            {
+                for site in sites["changed"].as_array().expect("changed sites") {
+                    assert_eq!(site["before"]["targets"][0]["name"], "helper");
+                    assert_eq!(site["after"]["targets"][0]["name"], "helper");
+                    assert_eq!(site["targets"], json!({"removed":[],"added":[]}));
+                }
+            }
+            let text = cli(&["diff", left, right], 0)?;
+            assert_eq!(text, cli(&["diff", left, right, "--format", "text"], 0)?);
+            assert!(text.contains("~ choose@") && text.contains("IndirectJump") && text.contains("targets=8"), "{text}");
+        }
+        let identical = cli(&["diff", path(&indexes[0]), path(&indexes[0]), "--format", "json"], 0)?;
+        assert_eq!(serde_json::from_str::<Value>(&identical)?["changed_functions"], json!([]));
+        Ok(())
+    })();
+    let cleanup = fs::remove_dir_all(root);
+    result.and_then(|()| Ok(cleanup?))
+}
