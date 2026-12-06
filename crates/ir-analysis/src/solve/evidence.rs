@@ -1,5 +1,5 @@
 use super::Subtypes;
-use crate::model::{AffineKind, Claim, Direction, Graph, Inferred, Node, Origin, Strength, Tag};
+use crate::model::{AffineKind, Claim, Direction, Graph, Inferred, Node, Origin, Strength, Tag, Witnesses};
 use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) {
@@ -60,14 +60,25 @@ pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) 
         filtered.entry((wide, tag)).or_default().push(narrow);
     }
     let mut pending = Vec::new();
+    // Sharing is local to one propagation wave; do not retain all historical
+    // unions. Every node starting with the same set gets the same Arc.
+    let mut previous = None;
+    let mut singleton = Witnesses::default();
+    let mut unions = BTreeMap::<Witnesses, Witnesses>::new();
     for (origin, seed, claim) in seeds {
+        if origin != previous {
+            unions.clear();
+            singleton = Witnesses::default();
+            if let Some(&o) = origin { singleton.insert(o); }
+            previous = origin;
+        }
         let use_filtered = claim.direction == Direction::Requires
             && (claim.tag == Tag::Pointer
                 || (claim.strength == Strength::Strong
                     && matches!(claim.tag, Tag::Signed | Tag::Unsigned)));
         pending.push(seed);
         while let Some(node) = pending.pop() {
-            if record(&mut types[node.0], claim, origin.copied()) {
+            if record(&mut types[node.0], claim, origin.copied(), &singleton, &mut unions) {
                 match claim.direction {
                     Direction::Requires => pending.extend(&required[node.0]),
                     Direction::Produces => pending.extend(&produced[node.0]),
@@ -80,16 +91,28 @@ pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) 
     }
 }
 
-fn record(ty: &mut Inferred, claim: Claim, origin: Option<Origin>) -> bool {
+fn record(ty: &mut Inferred, claim: Claim, origin: Option<Origin>, singleton: &Witnesses,
+          unions: &mut BTreeMap<Witnesses, Witnesses>) -> bool {
     match ty.evidence.entry(claim) {
         Entry::Vacant(slot) => {
             ty.tags.insert(claim.tag);
-            let origins = slot.insert(Default::default());
-            if let Some(origin) = origin {
-                origins.insert(origin);
-            }
+            slot.insert(singleton.clone());
             true
         }
-        Entry::Occupied(mut slot) => origin.is_some_and(|origin| slot.get_mut().insert(origin)),
+        Entry::Occupied(mut slot) => {
+            let Some(origin) = origin else { return false; };
+            let old = slot.get();
+            // Seeds arrive in increasing origin order.
+            if old.iter().len() == Witnesses::LIMIT || old.iter().last() == Some(&origin) { return false; }
+            let next = if old.is_empty() { singleton } else {
+                unions.entry(old.clone()).or_insert_with_key(|old| {
+                    let mut next = old.clone();
+                    next.insert(origin);
+                    next
+                })
+            };
+            *slot.get_mut() = next.clone();
+            true
+        }
     }
 }

@@ -160,11 +160,41 @@ pub(super) fn project(
             .collect::<Result<_, String>>()?,
         ..Signature::default()
     };
-    let graph = remap(out, &colors);
+    let mut graph = remap(out, &colors);
+    compact_scalar_seeds(&mut graph);
     let widths = colors.into_iter().zip(port_widths)
         .filter_map(|(node, width)| Some((node, width?)))
         .collect();
     Ok(Summary { graph, signature, widths, reduced: false, widened: false })
+}
+
+/// Solving the body also propagated scalar claims *between* its surviving
+/// ports. Do not retain and instantiate the same evidence at every transit
+/// port. Only discharge a seed against an actual retained subtype edge and
+/// an identical claim/witness set; monotone top-k union remains exact when
+/// a caller adds constraints. Ascending subtype IDs orient the justifications
+/// acyclically (in reverse order for requirements), even on recursive types.
+fn compact_scalar_seeds(graph: &mut Graph) {
+    use crate::model::{Direction, Strength};
+    let bit = |c: Claim| 1u64 << ((c.direction as usize * 2 + c.strength as usize) * 8 + c.tag as usize);
+    let mut redundant = vec![0u64; graph.count];
+    for &(sub, sup) in &graph.subtypes {
+        if sub >= sup { continue; }
+        for (src, dst, direction) in [(sub, sup, Direction::Produces), (sup, sub, Direction::Requires)] {
+            let first = Claim { direction, strength: Strength::Weak, tag: Tag::Integer };
+            let last = Claim { direction, strength: Strength::Strong, tag: Tag::CodePointer };
+            for (&(_, claim), evidence) in graph.tag_origins.range((src, first)..=(src, last)) {
+                if redundant[dst.0] & bit(claim) == 0 && graph.tag_origins.get(&(dst, claim)) == Some(evidence) {
+                    redundant[dst.0] |= bit(claim);
+                }
+            }
+        }
+    }
+    graph.tag_origins.retain(|&(n, c), _| redundant[n.0] & bit(c) == 0);
+    // Every projected observation is an explicit Claim. The two bare sets
+    // are for input graphs that provide a tag without strength or origins.
+    graph.requires.clear();
+    graph.produces.clear();
 }
 
 fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Vec<bool> {
