@@ -75,6 +75,9 @@ graph LR
 
 ```sh
 # Offline gate (what CI tier 1 runs)
+# CI checks out exactly this commit in the sibling sat_solver checkout.
+sh tools/check_solver_pin.sh --print
+sh tools/check_solver_pin.sh
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
@@ -85,6 +88,32 @@ cargo run --release -p ir-cli --bin custom-ir -- verify --demo GetCameraCoords -
 cargo run --release -p ir-cli --bin custom-ir -- check \
   --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --bounds bb0:%3 --assert 'bb0:%3 <= 376'
 ```
+
+### Proofs, samples and replay
+
+Use `verify --format json --require exact-total` in automation. Exit 0 means
+equivalence **and termination under the stated contract**. A partial inductive
+proof, a fuzz pass and a concrete replay match do not pass that gate. An exported
+receipt belongs to one image and function extent; the `.ir` specification can be
+re-proved on another build. `verify --scaffold-contract --elf ELF --rom ROM
+--symbol NAME` prints an editable starting point, not verified preconditions.
+GBA contracts admit only physical EWRAM/IWRAM as byte-writable RAM. I/O writes
+require an MMIO declaration; RAM mirrors, saves, cartridge GPIO and the EEPROM
+window are not ordinary bytes. `from_rom` requires matched backing bytes.
+
+`inspect --emit-ir` and `n64 --emit-ir` in text mode do not run type inference.
+Use `--export-ir FILE` for a single parseable function. `check --format json`
+reports path observations, not whole-function equivalence. For O32 use
+`check --n64 --rom ROM --entry ADDR`; quote register operands such as
+`'bb0:$v0'` in the shell. Load checks keep their trap branches by default.
+`n64 --immutable-boot-payload` is an explicit assumption about **mapped RDRAM**,
+not a property established by hashing the ROM file.
+
+`query INDEX --indirect-sites` includes sites with no recovered destination.
+`--open-only`, `--origin`, and `--witness-limit` restrict the listing. Snapshot
+evidence in a brief is an annotation, not an extra live proof premise. See
+[PROFILE §9](PROFILE.md#9-round-7-site-coverage-and-o32-pointer-cells) for
+coverage and the cost of each contract.
 
 ### Real Emerald ROM
 

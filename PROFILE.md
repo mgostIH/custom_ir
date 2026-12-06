@@ -634,3 +634,49 @@ I=target/release/custom-ir; CK=../Github/pokeemerald
   --max-functions 4096 --index-all --index-out /tmp/sm64.index --profile-out /tmp/sm64.profile.json
 "$I" query /tmp/r6.index --stats; "$I" query /tmp/sm64.index --stats
 ```
+
+## 9. Round 7: site coverage and O32 pointer cells
+
+Release `7fbf38bf9c`, SHA-256 `843aa9106b08ac2f1c659ebb2533bdb5730fd1f5ee4b3fbc6c68746bc10edc8a`.
+Same inputs and root selection as §8. One fresh process per index with an
+8 GiB limit; other verification jobs were active. The timings are not medians.
+
+| Emerald, full executable ELF map | R6 | R7 |
+|---|---:|---:|
+| Analyzed / failed | 15,913 / 0 | 15,913 / 0 |
+| All sites: closed / partial / open | not inventoried | 677 / 234 / 959 |
+| Trampoline calls: closed / partial / open | not inventoried | 64 / 234 / 265 |
+| Code-pointer call edges | 11,564 | 11,564 |
+| Gzipped index, bytes | 1,947,175 | 2,042,518 |
+| Wall, s / peak RSS, KiB | 65.8 / 763,108 | 77.43 / 760,808 |
+
+`CallCallbacks` bb1 has corroborated field evidence, not a closed target set.
+Its bb4 is now visible without an edge: `unclassified_origin`. The index does
+not establish the field address or a writer for that second site. Counts of
+known edges alone previously concealed this distinction.
+
+| SM64, boot mapping + 2,300 `jal` roots | R6 | R7 default | R7 immutable boot |
+|---|---:|---:|---:|
+| Records / failed | 2,356 / 55 | 2,356 / 55 | 2,357 / 56 |
+| Pointer-cell layouts | 0 | 53 | 13 |
+| Computed calls | 17 | 17 | 16 |
+| All sites: closed / partial / open | not inventoried | 0 / 0 / 305 | 6 / 4 / 275 |
+| Code-pointer call edges | 0 | 0 | 0 |
+| Gzipped index, bytes | 210,994 | 265,113 | 255,085 |
+| Wall, s / peak RSS, KiB | 8.99 / 101,040 | 9.87 / 100,320 | 9.43 / 96,196 |
+
+Without immutability, all 17 computed calls are open (3 field, 14 unclassified).
+The other 288 sites are jumps. Under the stronger contract, 3 computed calls
+are exhaustive constants and 13 remain open. The 269 jumps account for the
+other 3 closed sites and all 4 partial sites. Discovery resolution is not an
+additional code-pointer call edge. `query --stats` counts all three site kinds;
+the profile's historical `indirect.sites` counts calls, not the whole inventory.
+Failed functions have no inventory; they do not prove an absence of sites.
+
+`--global-struct 0x80361160` now distinguishes the 4-byte O32 pointer cell from
+64-bit address arithmetic. The default profile has 4,011 direct reads at that
+location and 5,730 through-cell observations across all locations. An immutable
+boot payload changes which loads and branches survive folding; it is a
+different assumption and population, not a strictly more precise analysis of
+the default population. Text `--emit-ir` produced 2,301 functions (41,844,634
+bytes) from the default whole closure without type inference.

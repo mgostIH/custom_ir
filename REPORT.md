@@ -9,6 +9,119 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 7: what a verdict actually establishes
+
+The Rust release is `7fbf38bf9c` (SHA-256
+`843aa9106b08ac2f1c659ebb2533bdb5730fd1f5ee4b3fbc6c68746bc10edc8a`).
+`6eff1e17b5` changes the Python benchmark accounting only. The solver pin is
+`d92dd79efd18ecd6e52d55f7017ea99b38a4a9cc`; CI checks out the pin before
+building. The solver's subsequent documentation-only commit intentionally
+does not match the strict HEAD check. Use a sibling checkout at the pin rather
+than treating source similarity as evidence of revision identity.
+
+Evidence archive: `~/.cache/custom_ir-round7-evidence.tar.gz`, 838,760 bytes,
+SHA-256 `189b0e409b869adac812b9ddc0bbb20aa95eb4aa80d10f5148a331d7aee1270c`.
+It contains frozen logs, per-formula timings, profile JSON, exact-verdict
+records, owned-fixture manifests and checked refutations, not commercial ROMs.
+Workspace Clippy and tests were repeated on `6eff1e17b5`; the release rebuilt
+with the same hash. The external oracles and live profiles were run at the
+Rust freeze before the Python-only correction. Hosted CI was not executed.
+
+### Proof obligations and held-out workflow
+
+`check` derives its value facts and private frame from the function it checks.
+The discovery-backed path retains its immutable image and ABI. Imported
+immutable reads require the same image, address mapping and compatible bus.
+The caller must map the discharged reads and agree on every immutable byte.
+Receipts remain trusted verification products, not signatures of an external
+authority. `verify --require exact-total` distinguishes total equivalence from
+a partial proof, replay or sampling; the versioned JSON records the difference.
+In the fixture, the checked DRAT artifacts certify the caller miter *using*
+the imported receipt. They do not retroactively convert the helper's SMT
+UNSAT proof into a DRAT proof.
+
+| Owned binary-only task | Build A | Relocated build B |
+|---|---|---|
+| Dispatch target vs independently read ELF entry | Matched helper; corroborated, not exhaustive | Matched helper; corroborated, not exhaustive |
+| Output depends on counter / unrelated state | Dependent / independent | Dependent / independent |
+| Helper spec with build-local `from_rom` contract | Exact total, receipt exported | A's `.ir` reused; exact total, new receipt |
+| Caller composition | Checked DRAT miter and manifest bindings | Checked DRAT miter and manifest bindings |
+| Attempt to apply A's receipt to B before reproof | — | Rejected: image SHA-1 mismatch |
+
+Score: 5/5 primary observations on A, 6/6 on B (two dependence observations
+per image); zero unexpected unknowns or observed false claims. Corroboration
+is the justified limit of the dispatch answer. No manual address lookups or
+source reads during the test: names, the queried return block, scalar specs,
+the mapped ROM region and caller stack window were supplied by the test
+author, not inferred. A bounded loop exists in the fixture; the workflow does
+not prove every function in the module. Both builds also rejected a wrong
+same-image body, missing immutable read mapping, and foreign proof image.
+
+### Verification and costs
+
+The offline Rust workspace run passed 1,145 tests with 27 ignored. Separate
+gates passed: 16 Lean tests, 256 generated cases (768 concrete runs), the
+Z3 controls, two real-ROM `emerald-save` tests, x86 host and MIPS QEMU
+differentials, rewrite rules, `verify_equiv`, `rewrite_corpus`, and 43/43 CLI
+release smoke checks. The first debug-symbol-heavy workspace build and the
+first parallel Lean run hit their cgroup limits. Completed runs used compact
+test artifacts and serial Lean tests; the 8 GiB limit was not raised.
+
+At the pinned solver revision, formatting, Clippy, workspace tests and all
+seven sampled BV/FP Z3 differential tests passed. Z3 did not decide every
+wide-arithmetic query; there were no contrary decisions. The warm/cold
+11-obligation comparison produced 7 SAT and 4 UNSAT in each of four arms.
+Fingerprints identify emitted SMT-LIB bytes, not equivalent formulas or
+proof certificates. See the [solver experiment](../sat_solver/docs/experiments/2026-12-06-sat-smt-round7.md)
+and [live coverage tables](PROFILE.md#9-round-7-site-coverage-and-o32-pointer-cells).
+
+| Real Emerald, seconds | R6 | R7 |
+|---|---:|---:|
+| `GetItemHoldEffect` exact | 0.26 | 0.276 |
+| `CalculateChecksum` exact, 4,096 bytes | 18.50 | 20.078 |
+| Signed/unsigned division multiplicative inductive, with R7 `r0` export | 0.50 / 0.20 | 0.577 / 0.226 |
+
+`GetCameraCoords`, `SetCameraCoords` and `SanitizeItemId` also proved total.
+Single runs under competing load, different tick caps and export work are not
+a throughput comparison. The sweep selects entries by address and separates
+conditional replacements from proved guard obligations. The signed remainder
+receipt uses its supported quotient invariant and `r0 ≤ 0x1fffffff`, not the
+extra-result contract used for division.
+
+| 452 indexed caller entries, applied call sites | R6 | R7 | R7 guarded sites | R7 callers with unresolved guard outcomes |
+|---|---:|---:|---:|---:|
+| `r0` | 491 | 507 | 45 | 39 |
+| Extra result | 503 | 519 | 44 | 37 |
+| Nonzero divisor | 456 | 472 | 156 | 128 |
+
+No R7 entry was refused before analysis. These are counts of replacements,
+not proofs that all calls on all paths satisfy their guards. The R6 sweep used
+symbol names; R7 uses exact indexed entries. Do not attribute the full
+difference to improved analysis precision. The live run first exposed an
+accounting error on `AdvanceReeltimeReel`: an inconclusive guard was being
+counted as a refusal and hid a replacement. The corrected sweep used the same
+verified receipts and the same release binary across all 452 entries.
+
+### Review and limits
+
+Four scoped reviews and three cross-reviews found issues that passing positive
+examples missed: pre-resolution transfers lost from the inventory, pointer
+storage confused with address width, unproved alignment erased from checks,
+foreign receipt assumptions, and telemetry lost on SMT-LIB `reset`. Regressions
+cover the main false-proof and workflow paths. Not every review correction was
+demonstrated failing in isolation before its fix. The last review fixes did
+not receive another complete independent review round.
+
+`--emit-ir` bypasses type inference for text output; annotated reports still
+need it, and slice/summary-only requests never fall back to dumping all bodies.
+The aligned N64 check refuses a body if it cannot establish every remaining
+reachable load's alignment. A proof about a canonical function is not a
+certificate for DMA, overlays, an entire console, or the absence of other
+callers. The index deliberately does not join open transfers to exact
+store-side writer PCs. Future work with the highest payoff is a stable,
+independently consumable contract digest (today it uses Rust debug rendering)
+and structured receipt-application events instead of mining presentation text.
+
 ## Round 6: regression closure, RE ergonomics, MIPS `jalr` (from `2603975`)
 
 Five milestones across `custom_ir` and `sat_solver`:
