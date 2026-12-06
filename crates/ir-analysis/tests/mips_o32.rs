@@ -356,5 +356,17 @@ fn computed_call_table_targets_are_discovered_as_callees() -> Result<(), String>
     // return, since the link overwrote `ra`.
     let call = Address { pc: entry.pc + 0x14, ..entry };
     assert!(!found.diagnostics.iter().any(|d| d.source == call && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.diagnostics);
+    // M5 review regression: an observed callee at the resume address (the call's own
+    // source PC also labels the synthetic resume) does not unlink the resume.
+    let source = found.edges().iter().find(|e| e.evidence == EdgeEvidence::RomStatic { exhaustive: true })
+        .map(|e| e.source).ok_or("no static call edge")?;
+    let resume = Address { pc: entry.pc + 0x1c, ..entry };
+    let mut observed = ir_analysis::discover::ObservedTargets::default();
+    observed.insert(source, resume, ir_analysis::discover::ObservedTargetKind::ExternalEntry);
+    let found = ir_analysis::discover::discover_with_observed(&[entry], &O32, &image, Limits::default(), decode, None, &observed)?;
+    assert!(!found.diagnostics.iter().any(|d| d.source == source && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.diagnostics);
+    let unlinked = found.functions[&entry].blocks.iter().any(|b| matches!(&b.term,
+        ir_core::ast::Term::IndirectJump { target: ir_core::ast::Operand::Imm(t), .. } if t.low_u64() == resume.pc));
+    assert!(!unlinked, "the resume stays linked locally");
     Ok(())
 }

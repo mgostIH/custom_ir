@@ -107,10 +107,12 @@ pub fn link_calls(
     ir_passes::canonicalize(&ir_passes::cfg::link(entry, &units)?)
 }
 
-pub(crate) fn attach_call(unit: &mut Lifted, abi: &Abi<'_>) -> Result<(), String> {
+/// Turns a window's call metadata into `Term::Call`, returning the synthesized resume
+/// block (an empty jump to the return address labeled with the call's bundle).
+pub(crate) fn attach_call(unit: &mut Lifted, abi: &Abi<'_>) -> Result<Option<BlockId>, String> {
     let width = abi.pointer_width;
     let (block, call, resume) = match (unit.direct_call.take(), unit.computed_call.take()) {
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(None),
         (Some(_), Some(_)) => return Err("a window recognizes both a direct and a computed call".into()),
         (Some(call), None) => {
             if !fits(width, call.target.pc) {
@@ -141,5 +143,5 @@ pub(crate) fn attach_call(unit: &mut Lifted, abi: &Abi<'_>) -> Result<(), String
     if let Some(bundle) = unit.provenance.get(&Site::Term(block)).cloned() {
         unit.provenance.insert(Site::Term(next), bundle);
     }
-    Ok(())
+    Ok(Some(next))
 }

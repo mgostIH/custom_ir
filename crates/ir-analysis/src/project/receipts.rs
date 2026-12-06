@@ -181,7 +181,9 @@ impl VerifiedSummary {
         serde_json::to_vec(&fields).map(|bytes| sha1(&bytes)).map_err(|error| error.to_string())
     }
 
-    pub(super) fn validate_for(&self, manifest: &Manifest) -> Result<Address, String> {
+    /// The checks [`Project::load`](super::Project::load) applies to this receipt under
+    /// `manifest`, so a writer can refuse a record its own project would reject.
+    pub fn validate_for(&self, manifest: &Manifest) -> Result<Address, String> {
         self.validate_fields()?;
         check_digest(&self.receipt_sha1)?;
         if self.receipt_sha1 != self.computed_seal()? { return Err("summary receipt SHA-1 mismatch (seal)".into()); }

@@ -458,8 +458,9 @@ fn describe(
             let dir = proof_dir.ok_or("INCONCLUSIVE: DRAT certificate without a proof directory")?;
             fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
             let (cnf, drat) = (dir.join(format!("{prefix}miter.cnf")), dir.join(format!("{prefix}proof.drat")));
-            write_file(&cnf, &proof.dimacs)?;
-            write_file(&drat, &proof.drat)?;
+            // Fresh regular files: a link left in the directory cannot redirect the write.
+            proofs::publish(&cnf, &proof.dimacs)?;
+            proofs::publish(&drat, &proof.drat)?;
             writeln!(out, "Proof artifacts: {} and {}", cnf.display(), drat.display())?;
             "DRAT refutation".to_string()
         }
@@ -1000,6 +1001,22 @@ entry:
             let cnf = Path::new(&linked).join("miter.cnf");
             assert!(fs::symlink_metadata(&cnf)?.file_type().is_file(), "the CNF artifact is still a link");
             assert!(fs::read_to_string(&cnf)?.contains("p cnf") && !fs::read_to_string(Path::new(&linked).join("miter.drat"))?.contains("p cnf"));
+            // M5 review regression: a lock left as a link (here onto the CNF artifact the
+            // run replaces, which would free the lock) is refused, not followed.
+            fs::remove_file(Path::new(&linked).join(proofs::LOCK))?;
+            std::os::unix::fs::symlink(&cnf, Path::new(&linked).join(proofs::LOCK))?;
+            let error = proofs::invalidate(Path::new(&linked)).err().ok_or("a linked lock was followed")?;
+            assert!(error.contains("not a regular file"), "{error}");
+            // M5 review regression: a standalone proof writes fresh files too, so a link
+            // into another certified directory cannot rewrite that directory's CNF.
+            let certified = Path::new(&drat).join("miter.cnf");
+            let before = fs::read(&certified)?;
+            let other = tmp.path("other");
+            fs::create_dir(&other)?;
+            std::os::unix::fs::symlink(&certified, Path::new(&other).join("miter.cnf"))?;
+            run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--proof-dir", &other])?;
+            assert_eq!(fs::read(&certified)?, before, "the standalone proof rewrote a linked certified CNF");
+            assert!(fs::symlink_metadata(Path::new(&other).join("miter.cnf"))?.file_type().is_file());
         }
         // Review regression: a demo's generated regions also honor --max-bytes.
         let error = run(&["--demo", "CalculateChecksum", "--fuzz", "--cases", "1", "--max-bytes", "1"]).expect_err("over budget");

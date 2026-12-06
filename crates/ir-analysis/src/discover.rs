@@ -363,8 +363,12 @@ fn discover_inner(
                     }
                 }
                 // One deduplicated target budget per computed call, shared by static
-                // recovery and project hints, as for an indirect jump.
+                // recovery and project hints, as for an indirect jump. Candidates must fit
+                // both the ABI and the call's own target operand.
                 let mut counted = BTreeSet::new();
+                let width = direct.is_none()
+                    .then(|| definitions.get_or_insert_with(|| Definitions::new(&linked.function)).width(target));
+                let fits = |pc: u64| view::fits(abi.pointer_width, pc) && width.is_none_or(|width| view::fits(width, pc));
                 if direct.is_none() {
                     // A computed call's statically recovered targets (a constant, or words
                     // of a read-only table the value analysis bounds) are independent
@@ -405,7 +409,7 @@ fn discover_inner(
                     // Excess new targets are skipped, so evidence for counted ones survives.
                     for (target, kind) in input.observed.targets(source) {
                         if kind != ObservedTargetKind::ExternalEntry { continue; }
-                        if !view::fits(abi.pointer_width, target.pc) {
+                        if !fits(target.pc) {
                             local.report(source, Some(target), DiagnosticKind::InvalidTarget);
                             continue;
                         }
@@ -421,7 +425,7 @@ fn discover_inner(
                 }
                 for hint in hints_at(input.hints, source).iter().filter(|hint| hint.kind != TargetKind::Branch) {
                     if direct.is_some_and(|target| target != hint.target) { continue; }
-                    if !view::fits(abi.pointer_width, hint.target.pc) {
+                    if !fits(hint.target.pc) {
                         local.report(source, Some(hint.target), DiagnosticKind::InvalidTarget);
                         continue;
                     }
@@ -483,6 +487,8 @@ struct DecodedWindow {
     unit: Lifted,
     count: usize,
     exits: StaticExits,
+    /// The block `attach_call` synthesized as the call's resume, if any.
+    resume: Option<BlockId>,
 }
 
 fn decode_window<D>(
@@ -504,13 +510,13 @@ where D: FnMut(Address) -> Result<Option<Lifted>, String>,
     if address != entry && !unit.function.params.is_empty() {
         return Err(DiagnosticKind::InvalidLift("local destination declares function parameters".into()));
     }
-    view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
+    let resume = view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
     if unit.function.blocks.len() > remaining {
         return Err(DiagnosticKind::BlockLimit);
     }
     let (count, exits) = cfg::window_exits(address, &unit).map_err(DiagnosticKind::InvalidLift)?;
     let exits = exits.into_iter().map(|(block, target)| ((address, block), target)).collect();
-    Ok(DecodedWindow { unit, count, exits })
+    Ok(DecodedWindow { unit, count, exits, resume })
 }
 
 struct Local {
@@ -526,6 +532,9 @@ struct Local {
     /// Final-round residual transfers with an exhaustive, empty SAT target set.
     dead: BTreeSet<Location>,
     edges: BTreeMap<(Location, Address, Address), BTreeSet<EdgeEvidence>>,
+    /// Synthesized call resumes: they share the call's source PC, so an observation
+    /// there names the callee and never the resume.
+    resumes: BTreeSet<Location>,
 }
 
 impl Local {
@@ -536,7 +545,7 @@ impl Local {
             units: BTreeMap::new(), refuted: BTreeMap::new(), blocked_static: BTreeMap::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
             dead: BTreeSet::new(),
-            edges: BTreeMap::new(),
+            edges: BTreeMap::new(), resumes: BTreeSet::new(),
         }
     }
 
@@ -581,7 +590,7 @@ impl Local {
             return if reserve <= remaining { Ok(Vec::new()) } else { Err(DiagnosticKind::BlockLimit) };
         }
         if reserve >= remaining { return Err(DiagnosticKind::BlockLimit); }
-        let DecodedWindow { unit, count, exits } = match decode_window(input, self.entry, address, remaining) {
+        let DecodedWindow { unit, count, exits, resume } = match decode_window(input, self.entry, address, remaining) {
             Ok(unit) => unit,
             Err(kind) => {
                 self.refuted.insert(address, kind.clone());
@@ -590,6 +599,7 @@ impl Local {
         };
         if count > remaining - reserve { return Err(DiagnosticKind::BlockLimit); }
         self.blocks += count;
+        self.resumes.extend(resume.map(|block| (address, block)));
         self.units.insert(address, unit);
         Ok(exits)
     }
@@ -601,7 +611,9 @@ impl Local {
         while let Some((site, target)) = pending.pop_front() {
             let unit = &self.units[&site.0];
             let source = view::source_address(&unit.provenance, Site::Term(site.1), site.0);
-            if input.observed.is_external(source, target) {
+            // A call's synthesized resume shares the call's source PC: an observation
+            // there names the callee, never the resume, which always links locally.
+            if !self.resumes.contains(&site) && input.observed.is_external(source, target) {
                 // Keep a machine transfer to this independently witnessed entry,
                 // rather than requiring it to decode as a parameter-free local.
                 continue;
@@ -853,8 +865,9 @@ impl Local {
         let origin = (exit.location.0, exit.dispatch.origin);
         let mut pending = Vec::new();
         for (target, window) in staged {
-            if let Some(DecodedWindow { unit, count, exits }) = window {
+            if let Some(DecodedWindow { unit, count, exits, resume }) = window {
                 self.blocks += count;
+                self.resumes.extend(resume.map(|block| (target, block)));
                 self.units.insert(target, unit);
                 pending.extend(exits);
             }

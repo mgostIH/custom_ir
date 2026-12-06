@@ -449,3 +449,102 @@ fn an_out_of_width_observation_does_not_spend_the_budget() -> Result<(), String>
     assert!(result.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
     Ok(())
 }
+
+/// M5 review regression: an observation wider than the computed call's own target
+/// operand (here 16 bits) cannot be reached by that call and is rejected.
+#[test]
+fn an_observation_wider_than_the_target_operand_is_rejected() -> Result<(), String> {
+    let entry = at(ARM, 0x1000);
+    let wide = at(ARM, 0x1_0000);
+    let mut observed = ObservedTargets::default();
+    observed.insert(entry, wide, ObservedTargetKind::ExternalEntry);
+    let narrow = |address: Address| match address.pc {
+        0x1000 => text_unit("fn @dispatch() -> () {
+  entry:
+    %x: bv32 = read_reg[4, bv32]
+    %t: bv16 = trunc[bv16] %x
+    call 0:bv32, %t, after
+  after:
+    ret
+}"),
+        0x1_0000 => text_unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
+        _ => Ok(None),
+    };
+    let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), narrow, None, &observed)?;
+    assert!(!result.edges().iter().any(|e| e.target == wide), "{:?}", result.edges());
+    assert!(result.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
+    Ok(())
+}
+
+/// M5 review regressions: only a call's synthesized resume (empty, labeled with the
+/// call's own bundle) ignores observations; a lifted continuation jump at its own PC
+/// keeps its witnessed external target. Project hints at a computed call must fit the
+/// call's target operand too.
+#[test]
+fn lifted_continuations_keep_observations_and_hints_fit_the_operand() -> Result<(), String> {
+    use ir_analysis::project::{Project, TargetHint, TargetKind, TargetOrigin};
+    use ir_core::provenance::SourceInst;
+    let entry = at(ARM, 0x1000);
+    let bundle = |pc: u64| -> ir_core::provenance::Bundle { vec![SourceInst { address: at(ARM, pc), bytes: [0; 4].into() }].into() };
+    let lifted = |address: Address| -> Result<Option<Lifted>, String> {
+        match address.pc {
+            0x1000 => Ok(Some(Lifted {
+                function: ir_core::text::parse("fn @f() -> () {
+  entry:
+    %x: bv32 = read_reg[4, bv32]
+    call 0:bv32, %x, after
+  after:
+    indirect_jump 0:bv32, 0x3000:bv32
+}")?,
+                provenance: BTreeMap::from([(Site::Term(BlockId(0)), bundle(0x1000)), (Site::Term(BlockId(1)), bundle(0x1004))]),
+                direct_call: None, computed_call: None, len: 8,
+            })),
+            0x3000 => text_unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
+            _ => Ok(None),
+        }
+    };
+    let mut observed = ObservedTargets::default();
+    observed.insert(at(ARM, 0x1004), at(ARM, 0x3000), ObservedTargetKind::ExternalEntry);
+    let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), lifted, None, &observed)?;
+    assert!(result.edges().iter().any(|e| e.source == at(ARM, 0x1004) && e.target == at(ARM, 0x3000)
+        && e.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)), "{:?}", result.edges());
+    // Round 3: without provenance every terminator shares the window address, but a
+    // supplied continuation is still not a synthesized resume.
+    let bare = |address: Address| match address.pc {
+        0x1000 => text_unit("fn @f() -> () {
+  entry:
+    call 0:bv32, 0x2000:bv32, after
+  after:
+    indirect_jump 0:bv32, 0x3000:bv32
+}"),
+        0x2000 | 0x3000 => text_unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
+        _ => Ok(None),
+    };
+    let mut observed = ObservedTargets::default();
+    observed.insert(entry, at(ARM, 0x3000), ObservedTargetKind::ExternalEntry);
+    let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), bare, None, &observed)?;
+    assert!(result.edges().iter().any(|e| e.target == at(ARM, 0x3000)
+        && e.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)), "{:?}", result.edges());
+
+    let mut project = Project::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project"))?;
+    project.manifest.code.clear();
+    project.targets = [0x1_0000, 0x4000].into_iter().map(|pc| TargetHint {
+        source: entry, target: at(ARM, pc), origin: TargetOrigin::Human, kind: TargetKind::Call, evidence: None,
+    }).collect();
+    let narrow = |address: Address| match address.pc {
+        0x1000 => text_unit("fn @dispatch() -> () {
+  entry:
+    %x: bv32 = read_reg[4, bv32]
+    %t: bv16 = trunc[bv16] %x
+    call 0:bv32, %t, after
+  after:
+    ret
+}"),
+        _ => computed_decode(address),
+    };
+    let limits = Limits { max_indirect_targets: 1, ..Limits::default() };
+    let result = project.discover(&[entry], &AAPCS, &[], limits, narrow, None)?;
+    assert!(!result.edges().iter().any(|e| e.target == at(ARM, 0x1_0000)), "{:?}", result.edges());
+    assert!(result.edges().iter().any(|e| e.target == at(ARM, 0x4000)), "{:?}", result.edges());
+    Ok(())
+}

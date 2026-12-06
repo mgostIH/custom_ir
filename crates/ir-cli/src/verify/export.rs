@@ -215,6 +215,10 @@ pub(super) fn from_contract(
         let end = region.base.checked_add(region.bytes.len() as u64)
             .ok_or_else(|| format!("the region at {:#x} reaches the end of the address space", region.base))?;
         let (start, end) = (region.base, end);
+        // A GBA receipt's footprint must load in a GBA project (32-bit addresses).
+        if end > start && u32::try_from(end - 1).is_err() {
+            return Err(format!("the region at {start:#x} exceeds the GBA address space"));
+        }
         let fixed_byte = region.bytes.iter().position(|byte| byte.free != 0xff).map(|at| start + at as u64);
         match region.kind {
             RegionKind::MmioWrite => {
@@ -354,10 +358,33 @@ fn spec_reads_within(spec: &Function, envelope: &[ByteRange]) -> Result<(), Stri
     Ok(())
 }
 
+/// Every cartridge ROM window (wait states 0–2; SRAM starts at its end) is read-only.
+const CARTRIDGE_ROM: (u64, u64) = (gba_image::ROM, 0x0e00_0000);
+/// The cartridge save bus: 8-bit lanes (a word load replicates one byte), which the
+/// proof's ordinary byte memory does not model.
+const SAVE_BUS: (u64, u64) = (0x0e00_0000, 0x1000_0000);
+
 /// Fixed bits of every read-only contract byte inside the image's immutable spans must
 /// equal the image's: elsewhere fixed read-only bytes are a restriction on the caller's
-/// memory, refused.
+/// memory, refused. Writable regions anywhere in the cartridge ROM windows (matched
+/// sections or not) are refused too: a proof that stores there describes bytes the
+/// sealed cartridge never holds.
 fn contract_rom_bytes(contract: &Contract, spans: &[(u64, &[u8])]) -> Result<(), String> {
+    for region in contract.regions.iter().filter(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ObservedRam)) {
+        let end = region.base.saturating_add(region.bytes.len() as u64);
+        if CARTRIDGE_ROM.0 < end && region.base < CARTRIDGE_ROM.1 {
+            return Err(format!(
+                "the contract declares writable memory at {:#010x}..{end:#010x} over read-only cartridge ROM; a receipt cannot describe stores to the sealed image",
+                region.base
+            ));
+        }
+        if SAVE_BUS.0 < end && region.base < SAVE_BUS.1 {
+            return Err(format!(
+                "the contract declares ordinary memory at {:#010x}..{end:#010x} on the cartridge save bus, whose 8-bit lanes the proof does not model",
+                region.base
+            ));
+        }
+    }
     for region in contract.regions.iter().filter(|r| r.kind == RegionKind::ReadOnly) {
         for (offset, byte) in region.bytes.iter().enumerate() {
             // Validated regions end at or below the top of the address space.
@@ -386,6 +413,12 @@ pub(super) fn substitution(receipt: &VerifiedSummary, spec: &Function) -> String
 }
 
 fn append(dir: &Path, record: &VerifiedSummary, text: &str, check: impl FnOnce(&Project) -> Result<(), String>) -> Result<(), String> {
+    let contents = Manifest {
+        version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
+        contracts: Vec::new(), rule_packs: Vec::new(), code: Vec::new(), memory: Vec::new(),
+    };
+    // Refuse what the project loader would reject before anything is written.
+    record.validate_for(&contents)?;
     let manifest = dir.join("manifest.json");
     // Do not turn a nonempty directory of unrecognized files into a project.
     let new_project = match fs::symlink_metadata(&manifest) {
@@ -411,16 +444,13 @@ fn append(dir: &Path, record: &VerifiedSummary, text: &str, check: impl FnOnce(&
     directory(&facts)?;
     let (pending, mut file) = Pending::begin(facts.join(".summaries.pending"))?;
     let mut records = if new_project {
-        let contents = Manifest {
-            version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
-            contracts: Vec::new(), rule_packs: Vec::new(), code: Vec::new(), memory: Vec::new(),
-        };
         let bytes = serde_json::to_vec_pretty(&contents).map_err(|error| path_error(&manifest, error))?;
         write_new(&manifest, &bytes)?;
         Vec::new()
     } else {
         let project = Project::load(dir)?;
         check(&project)?;
+        record.validate_for(&project.manifest)?;
         project.summaries
     };
     if let Some(prior) = records.iter().find(|prior| prior.entry == record.entry) {
@@ -643,6 +673,30 @@ mod tests {
         c.regions.push(Region { base: u64::MAX, bytes: vec![Byte::ANY], kind: RegionKind::Ram });
         let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("a region at the top of the address space");
         assert!(error.contains("end of the address space"), "{error}");
+        // M5 review regressions: a region beyond the GBA address space would make the
+        // project unloadable, and writable memory in the cartridge ROM windows (matched
+        // sections, unmatched padding past them, or a mirror) describes stores the sealed
+        // image never holds; all refuse.
+        let mut c = contract();
+        c.regions.push(Region { base: 0x1_0000_0000, bytes: vec![Byte::ANY], kind: RegionKind::ReadOnly });
+        let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("a region beyond 32 bits");
+        assert!(error.contains("GBA address space"), "{error}");
+        let rom = image();
+        let elf = parse_elf(ELF).expect("fixture ELF");
+        let cartridge = ExecutableRom::new(&elf, &rom).expect("fixture cartridge");
+        let &(start, _) = cartridge.readonly().first().expect("an immutable span");
+        let padding = cartridge.readonly().iter().map(|&(s, b)| s + b.len() as u64).max().expect("spans") + 0x100;
+        for base in [start, padding, 0x0c00_0000] {
+            let mut c = contract();
+            c.regions.push(Region { base, bytes: vec![Byte::ANY; 4], kind: RegionKind::Ram });
+            let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("RAM over cartridge ROM");
+            assert!(error.contains("over read-only cartridge ROM"), "{base:#x}: {error}");
+        }
+        // Round 3: save-bus bytes are not ordinary memory (byte lanes).
+        let mut c = contract();
+        c.regions.push(Region { base: 0x0e00_0000, bytes: vec![Byte::ANY; 4], kind: RegionKind::Ram });
+        let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("ordinary memory on the save bus");
+        assert!(error.contains("save bus"), "{error}");
         // Round 2: a fixed parameter wider than a receipt range refuses (no shift overflow).
         let wide = "fn @w(%x: bv65) -> bv32 { entry:\n %t: bv32 = trunc[bv32] %x\n ret %t }";
         let mut c = contract();

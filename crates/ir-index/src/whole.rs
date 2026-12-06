@@ -845,10 +845,11 @@ fn build_cached(
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     for item in &catalog {
-        // Continuation reads at computed-call sites are not aggregated (as at indirect
-        // sites below): caller-dead conclusions for their targets would not cover them.
+        // Continuation reads at computed-call sites, and at transfers whose target is
+        // only witnessed or hinted as an entry, are not aggregated (as at indirect sites
+        // below): caller-dead conclusions for their targets would not cover them.
         let computed = item.edges.iter()
-            .filter(|e| matches!(e.wire.kind.as_str(), "static_call" | "trace:call" | "trace:project_call" | "human:call"))
+            .filter(|e| independent_target(&e.wire.kind))
             .map(|e| (e.site, Address::from(e.wire.target)))
             .filter(|&(site, target)| !site.is_some_and(|block| item.direct.contains(&(block, target))))
             .map(|(_, target)| target);

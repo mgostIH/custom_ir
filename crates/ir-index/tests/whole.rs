@@ -988,3 +988,35 @@ fn static_computed_callees_are_indexed_without_caller_dead_claims() -> Result<()
     assert!(summary(&index, CALLEE).caller_dead.is_empty());
     Ok(())
 }
+
+/// M5 review regression: a callee witnessed only as an entry behind an indirect
+/// transfer has a caller whose continuation reads are not aggregated, so a direct
+/// caller ignoring r0 alone does not make r0 caller-dead.
+#[test]
+fn witnessed_entry_targets_withhold_caller_dead_claims() -> Result<(), String> {
+    const DIRECT: u64 = 16384;
+    let dispatch = "fn @dispatch() -> () {
+    entry:
+        %address: bv32 = read_reg[4, bv32]
+        indirect_jump 0:bv32, %address
+    }";
+    let direct = "fn @direct() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, after
+    after:
+        write_reg[0, bv32] 0:bv32
+        write_reg[1, bv32] 0:bv32
+        ret
+    }";
+    let mut observed = ObservedTargets::default();
+    observed.insert(at(MAIN), at(CALLEE), ObservedTargetKind::ExternalEntry);
+    let programs = [(MAIN, dispatch), (CALLEE, BODY), (DIRECT, direct)];
+    let entries = BTreeMap::from([named(MAIN, "dispatch"), named(DIRECT, "direct")]);
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let (index, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+        discover_with_observed(&[entry], &AAPCS, &[], limits, |a| decode(a, &programs), None, &observed)
+    })?;
+    assert!(summary(&index, MAIN).calls.iter().any(|e| e.kind == "trace:entry" && e.target == at(CALLEE).into()));
+    assert!(summary(&index, CALLEE).caller_dead.is_empty(), "{:?}", summary(&index, CALLEE).caller_dead);
+    Ok(())
+}

@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::n64::dossier::sha1_hex;
 
 pub(super) const MANIFEST: &str = "proof-manifest.json";
-const LOCK: &str = ".proof-dir.lock";
+pub(super) const LOCK: &str = ".proof-dir.lock";
 const FORMAT: &str = "custom-ir-verify-proof-manifest-v1";
 /// Clause-literal visits the quadratic checker may spend on one refutation.
 const CHECK_WORK: u64 = 1 << 34;
@@ -81,7 +81,7 @@ fn unlink(path: &Path) -> Result<(), String> {
 
 /// Writes `bytes` to a fresh regular file at `path`: an existing entry is unlinked
 /// first, so a link left in a reused directory cannot redirect the write.
-fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
     unlink(path)?;
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|error| path_error(path, error))?;
     file.write_all(bytes).map_err(|error| path_error(path, error))
@@ -92,7 +92,22 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub(super) fn invalidate(dir: &Path) -> Result<DirLock, String> {
     fs::create_dir_all(dir).map_err(|error| path_error(dir, error))?;
     let path = dir.join(LOCK);
+    // A link left in a reused directory must not move the lock onto another file
+    // (such as an artifact this run later replaces, which would free the lock).
+    let irregular = || format!("{}: the proof-directory lock is not a regular file", path.display());
+    if fs::symlink_metadata(&path).is_ok_and(|entry| !entry.file_type().is_file()) {
+        return Err(irregular());
+    }
     let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|error| path_error(&path, error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata().map_err(|error| path_error(&path, error))?;
+        let entry = fs::symlink_metadata(&path).map_err(|error| path_error(&path, error))?;
+        if !entry.file_type().is_file() || (opened.dev(), opened.ino()) != (entry.dev(), entry.ino()) {
+            return Err(irregular());
+        }
+    }
     file.try_lock().map_err(|error| match error {
         fs::TryLockError::WouldBlock => format!("{}: the proof directory is in use by another run", dir.display()),
         fs::TryLockError::Error(error) => path_error(&path, error),
