@@ -460,12 +460,12 @@ fn real_dependence_checks_on_emerald_helpers() {
     witnesses(&run("SanitizeItemId", &["--depends-on", "bb1:%9:reg0[0+16]"], 1));
     let text = run("SanitizeItemId", &["--sink", "indirect"], 0);
     assert!(text.contains("0 sites"), "{text}");
-    // Classifying the final jump as a machine return rests on the private-stack
-    // contract; without it the jump stays an indirect sink.
+    // This exit also has a strict-frame return proof: private-stack
+    // promotion is not a prerequisite for excluding it from indirect sinks.
     let strict = checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["check", "--real", "--symbol", "SanitizeItemId", "--sink", "indirect", "--max-ticks", "1"])
-        .output().expect("check real SanitizeItemId"), 2);
-    assert!(strict.contains("1 sites"), "{strict}");
+        .output().expect("check real SanitizeItemId"), 0);
+    assert!(strict.contains("0 sites"), "{strict}");
 
     // At the direct call, %11 is the truncated argument passed to SanitizeItemId.
     witnesses(&run("GetItemHoldEffect", &["--depends-on", "bb0:%11:reg0[0+16]"], 1));
@@ -490,10 +490,14 @@ fn real_dependence_checks_on_emerald_helpers() {
     let text = run("CallCallbacks", &["--sink", "indirect"], 2);
     assert_eq!(text.matches("indirect call via trampoline _call_via_r0 (r0)").count(), 2, "{text}");
     // Deep inlining stops at the expansion budget before copying the caller again.
-    let text = checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["check", "--real", "--symbol", "CalculateMonStats", "--inline-depth", "6", "--emit-ir"])
+    let budget = checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["check", "--real", "--symbol", "CalculateMonStats", "--inline-depth", "6", "--emit-ir", "--format", "json"])
         .output().expect("check real CalculateMonStats"), 0);
-    assert!(text.contains("expansion budget (inlining would reach"), "{text}");
+    let budget: serde_json::Value = serde_json::from_str(&budget).expect("structured budget report");
+    let over: Vec<_> = budget["retained_calls"].as_array().expect("retained calls").iter()
+        .filter(|call| call["reason"].as_str().is_some_and(|s| s.contains("expansion budget"))).collect();
+    assert!(!over.is_empty() && over.iter().all(|call| !call["pc"].is_null()), "{over:?}");
+    let text = budget["report"].as_str().expect("rendered report");
     let blocks: usize = text.lines().next().and_then(|line| line.rsplit(", ").next()).and_then(|tail| tail.strip_suffix(" blocks"))
         .and_then(|count| count.parse().ok()).expect("a block count");
     assert!(blocks <= 512, "{text}");
