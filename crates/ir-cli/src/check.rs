@@ -786,11 +786,16 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         let (line, result) = match query {
             Query::Reach(at_text) => {
                 let at = block(at_text)?;
-                let (text, result) = match check::reach(&scope, at)? {
+                let (text, result) = match check::reach_report(&scope, at)? {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
-                    Verdict::Witnessed(witness) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
-                    Verdict::Proved => { decision = ("unreachable", "bounded_proof"); ("UNREACHABLE (proved)".to_owned(), Outcome::Refuted) }
-                    Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
+                    (Verdict::Witnessed(witness), _) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
+                    (Verdict::Proved, Some(proof)) => {
+                        decision = ("unreachable", "inductive_proof");
+                        if let Some(d) = &mut data { d["invariants"] = json!(proof.invariants); }
+                        (format!("UNREACHABLE (Houdini; {} solver calls); {}", proof.calls, proof.invariants.join("; ")), Outcome::Refuted)
+                    }
+                    (Verdict::Proved, None) => { decision = ("unreachable", "bounded_proof"); ("UNREACHABLE (proved)".to_owned(), Outcome::Refuted) }
+                    (Verdict::Unknown(why), _) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
                 };
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
@@ -868,9 +873,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 }).collect()).collect();
                 if let Some(d) = &mut data { d["predicate"] = json!(shown); }
                 let (verdict, proof) = check::assert_formula(&scope, at, &formula)?;
-                let (text, result) = match verdict {
-                    Verdict::Proved if proof.is_some() => {
-                        let proof = proof.expect("inductive report");
+                let (text, result) = match (verdict, proof) {
+                    (Verdict::Proved, Some(proof)) => {
                         decision = ("proved","inductive_proof");
                         if let Some(d) = &mut data {
                             d["invariants"] = json!(proof.invariants);
@@ -879,8 +883,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         let rank = proof.increasing.map_or(String::new(), |v| format!("; backedge ranking: %{} strictly increases without wrap",v.0));
                         (format!("PROVED (Houdini; {} solver calls{rank}); {}",proof.calls,proof.invariants.join("; ")), Outcome::Holds)
                     }
-                    Verdict::Proved => { decision = ("proved","bounded_proof"); ("PROVED".to_owned(), Outcome::Holds) }
-                    Verdict::Witnessed(witness) => {
+                    (Verdict::Proved, None) => { decision = ("proved","bounded_proof"); ("PROVED".to_owned(), Outcome::Holds) }
+                    (Verdict::Witnessed(witness), _) => {
                         decision = ("refuted", "counterexample");
                         if let Some(d) = &mut data { d["witness"] = witness_json(&witness); }
                         let label = |operand: &Operand| match operand {
@@ -890,7 +894,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         let got: String = operands.iter().zip(&witness.values).map(|(operand, v)| format!("{} = {}; ", label(operand), hex(v))).collect();
                         (format!("COUNTEREXAMPLE {got}{}", entry(&witness)), Outcome::Refuted)
                     }
-                    Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
+                    (Verdict::Unknown(why), _) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
                 };
                 (format!("assert {}: {shown}: {text}", shown_block(at, at_text)), result)
             }

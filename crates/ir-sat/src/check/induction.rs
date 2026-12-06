@@ -304,13 +304,16 @@ pub(super) fn prove(
                         state.registers.insert(r, args[0]);
                         vec![]
                     }
-                    ref op if op.is_total_pure() => match word::lower(t, op, &args) {
+                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select |
+                    Op::Extract{..} | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) |
+                    Op::LaneMap{..} | Op::ByteSelect => match word::lower(t, &inst.op, &args) {
                         Ok(words) => words,
                         Err(_) => return Ok(Err(Unknown::Unsupported)),
                     },
-                    ref op => {
+                    Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
+                    Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         if matches!(
-                            op,
+                            inst.op,
                             Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_)
                         ) {
                             state.registers.clear();

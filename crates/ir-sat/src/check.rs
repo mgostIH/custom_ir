@@ -177,15 +177,22 @@ pub enum Verdict {
 
 /// Whether the terminator of `at` is reachable from entry.
 pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
+    Ok(reach_report(scope, at)?.0)
+}
+
+/// Includes the cutpoint certificate when unreachable was proved by induction.
+pub fn reach_report(scope: &Scope<'_, '_>, at: BlockId) -> Result<(Verdict, Option<LoopProof>), String> {
     if scope.function().blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
     if !scope.facts().reachable(at) {
-        return Ok(Verdict::Proved);
+        return Ok((Verdict::Proved, None));
     }
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
-    search(scope, at, &outputs, 0, &mut None, |_, _| None)
+    let mut proof = None;
+    let verdict = search(scope, at, &outputs, 0, &mut proof, |_, _| None)?;
+    Ok((verdict, proof))
 }
 
 /// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
