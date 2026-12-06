@@ -9,6 +9,104 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 10: proving loop exits and recovering a dispatch machine
+
+Rust freeze `e50b6ecc64eb74052c90604aaca05e059f3b25ed`. Full workspace
+Clippy (`--all-targets -- -D warnings`) passed. Unfiltered
+`cargo test --locked --workspace`: **1,237 passed, 0 failed, 28 ignored**.
+The external gates ran separately, not as part of that count.
+
+Lean, 140 Z3 rules, 17 translation cases, both `emerald-save` differentials,
+the real receipt composition, and `rewrite_corpus` passed. Native x86 matched
+87,147 compared cases out of 118,560 generated; MIPS QEMU matched 706.
+Both fuzzers ran 256 cases at seed `0xdee95eed`. The differential agreed
+on all 768 concrete runs, 38 eligible memory/device RAM-equivalence queries
+and 630 eligible Lean runs. The new pre-barrier register mutant and both deep
+solver controls were killed. The verdict/effects oracle checked all five
+query kinds, including loop exits, with 90 concrete memory faults. An
+inconclusive query is not counted as a proof. Release CLI smoke: 43/43.
+The [whole-image measurements and evidence archive](PROFILE.md#12-round-10-frozen-whole-image-measurements)
+include both byte-identical comparisons against R9.
+
+The `check --ram` contract now covers reachability, assertions, bounds and
+sinks as well as dependence. A single execution sees a byte-addressed RAM,
+not independent fresh values on every load. Repeated reads, overlapping
+stores, endianness and immutable image bytes matter. Without `--ram`, private
+stack recovery alone does not grant that contract to unrelated loads.
+Reachability witnesses and assertion counterexamples require concrete
+execution; satisfiability in an overapproximation is not a witness.
+
+**Emerald.** With private frames and `--ram`, `DestroyTask` reaches its
+machine return. So does `Cmd_get_hold_effect` after applying the real
+`GetItemHoldEffect` receipt at both call sites. With `--inline-depth 2`,
+`AddMoney` has a usable caller `return:r0`: the money cap is an *intermediate*
+bound (`bb4:%209` is 0–999,999), not the range of the restored return
+register (`bb6:r0` spans the full 32-bit word). `GetItemHoldEffect
+--mem2reg --slice return --slice-only` selects the two possible ABI result
+writes and return control, not five status/mode writes. An individual flag
+remains selectable explicitly.
+The alignment gate is also path-scoped: SM64 boot `0x80246000` can be asked
+about bb1 without proving an unrelated downstream load aligned. A predecessor
+on any path to the query, including a backedge, is not exempted.
+
+| Emerald query | What the cutpoint proof establishes |
+|---|---|
+| `FindTaskIdByFunc --assert 'return:r0 <= 15 || return:r0 == 255'` | The return is a slot or the sentinel; at bb1 the pointer advances 40 bytes per slot. |
+| `CalculateChecksum --assert 'return:r0 <= 0xffff'` | At bb1, `%200 <u %198` and `%201 == %5 + 4*%200` modulo the word width. The unsigned index strictly increases on every backedge without wrap. |
+| `CreateTask --assert 'bb2:r0 <= 15'` | The selected scan exit carries a valid slot index. It does not summarize subsequent calls. |
+
+These are inductive proofs, not bounded unrollings. Initiation and preservation
+are checked separately from the query. An opaque load may yield any bit
+pattern; a returning opaque call may clobber registers. The checksum ranking
+excludes an infinite sequence of loop iterations; it does **not** prove that
+the caller supplied a mapped buffer, that `base + size` never wraps, or that
+a suspended host operation completes.
+Inductive discharge is implemented for `--assert` and `--reach`; it is not
+a general loop summary for `--bounds`, `--sink` or two-run dependence.
+
+**SM64.** At `0x802a3e30`, known callers pass constant `$a0` values into a
+parameter-indexed call. Declaring the two action tables immutable supplies
+six target witnesses, not a closed caller set. `--index-seed-parameter-tables`
+also admits candidates within explicitly declared code; seeding a function
+is not proof that the dispatcher calls it. Without admitted table bytes the
+site stays open.
+
+`custom-ir learn` takes an explicit finite machine contract. The state field
+is the only persistent value between ticks. A possible state-writing helper
+with a supplied body runs in the evaluator; a disjoint leaf may be abstracted.
+Missing helpers require an explicit disjointness assumption. Abstract calls
+emit ordered target labels; used results have a named per-tick Boolean axis.
+The output distinguishes proved state disjointness from assumptions about
+return, register preservation and other memory. The equivalence query compares
+a hypothesis with the finite evaluator transition relation, **not** directly
+with unrestricted firmware. Every distinguishing access word must replay.
+
+For the four-entry table at `0x803303e8`, start at action 3; action is
+`object+0x14c`, timer is `object+0x154`. The immutable sentinel table at
+`[0x803303c0,0x803303e8)` is needed by action 1. Six admitted timer values
+and five Boolean helper results give 192 input letters. Twelve unavailable
+helpers are explicitly **assumed** disjoint. The following machine is exact
+only for those inputs and the reset contract:
+
+| From | Guard | Next | Observable calls, in order (low 32-bit PCs) |
+|---:|---|---:|---|
+| 3 | `ret(8029ff04) = 0 / 1` | 3 / 1 | `8029f514` only if timer = 1, then `8029ff04` |
+| 1 | timer ∈ {0, 1, 2, 30} | 1 | `8029fe6c`, `8029f514` |
+| 1 | timer ∈ {118, 119} | 2 | `8029fe6c` |
+| 2 | any admitted letter | 2 | `802a15ac`, `8029f514`, `8029e530` |
+
+Action 0 is not reachable **from this initial state in this model**. The
+owned fixture separately exercises a state-mutating helper, a Boolean
+predicate, a void output and an unreachable fifth state without commercial
+image dependencies.
+
+**Comparing builds.** `custom-ir diff A.index B.index --format json`
+matches unique names before entry identities; ambiguous names are not
+silently paired. It distinguishes missing site inventories from empty ones.
+On the owned builds the `-O0` branch tree becomes an eight-target switch
+at `-O2` and `-Os`; between optimized builds the switch remains, but its
+local target PCs change. This is a structural diff, not an equivalence proof.
+
 ## Round 9: witnesses, call boundaries and whole-image evidence
 
 Code freeze `48ed2eb4237a968c7bd455caa7e27d62a198788a`. See the

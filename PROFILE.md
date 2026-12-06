@@ -840,3 +840,79 @@ POKEEMERALD_DIR="$C" cargo test --locked -p ir-cli --test emerald_receipt -- --i
 "$B" check --real --checkout "$C" --symbol SanitizeItemId --private-stack \
   --assert 'return:r0 < 376'   # exit 1, concrete counterexample
 ```
+
+## 12. Round 10: frozen whole-image measurements
+
+Code `e50b6ecc64eb74052c90604aaca05e059f3b25ed`; release executable SHA-256
+`c3590d21cca38b5ebbb04e172e7fd4575431b422ba5666f0b5dc7671561df443`.
+Same paired Emerald ELF/GBA and normalized SM64 SHA-1s as §11. One release
+process per index, `/usr/bin/time` elapsed seconds and peak KiB, serial
+after the external gates. These are individual runs, not medians.
+
+| Full release index | Wall s | Peak KiB | Scheme projection s | Scalar evidence s | Records / failed |
+|---|---:|---:|---:|---:|---:|
+| SM64 default, R9 | 52.06 | 794,104 | 16.180 | 5.584 | 2,356 / 55 |
+| SM64 default, R10 | 31.58 | 337,608 | 4.867 | 3.116 | 2,356 / 55 |
+| SM64 switch words only, R9 | 44.29 | 795,432 | 12.368 | 4.992 | 2,356 / 55 |
+| SM64 switch + action tables, seeded R10 | 32.57 | 336,260 | 4.904 | 3.151 | 2,362 / 55 |
+| Emerald, R9 | 101.99 | 930,392 | 15.845 | 9.864 | 15,913 / 0 |
+| Emerald, R10 | 79.39 | 493,388 | 9.255 | 5.553 | 15,913 / 0 |
+
+Phase times are nested counters from the archived profiles matched to their
+whole-process `.time` files. For the default SM64 index, total Retypd time
+fell from 32.867 to 16.875 s, and aggregation from 9.546 to 7.553 s.
+
+**SM64 default.** The compressed R9 and R10 indexes are byte-identical:
+SHA-256 `c1dae6e7a421c4a27485714bf6f70925c00643361641b15727ab203f1d1000bf`.
+The 77,178-node largest region, 21 reduced summaries, 37 partial regions
+and 55 missing-body records are unchanged. The improvement did not come
+from dropping O32 ports, evidence, roots or callees. Projection refines
+changed partitions rather than rebuilding every signature each round.
+Immutable witness sets share storage, and projected scalar claims need not
+be re-seeded at every port when a retained subtype edge propagates identical
+evidence. The result remains above R7's 9.87 s and 100,320 KiB.
+
+**Explicit SM64 contract.** The 2,301 starting roots and boot mapping are
+unchanged. In addition to R9's five switch words, this project admits
+`[0x803303e8,0x803303f8)` and `[0x80330408,0x80330410)` (sign-extended
+guest addresses). With `--index-seed-parameter-tables`, six new handler
+records bring the total to 2,362. The 305 indirect sites divide into
+1 exhaustive, 1 partially evidenced, and 303 open. The latter two categories
+are not proved targets. At `0x802a3e60`, the four candidates from the first
+table are `802b20a0`, `802b1d7c`, `802b1e6c`, `802b1ff4`; the second gives
+`802b26a4` and `802b27d8`. The stack-reloaded dispatch argument remains
+ABI-conditional. This run's extra roots and immutable bytes make it a
+different workload from the R9 20-byte experiment.
+
+**Emerald.** The compressed index is also byte-identical to R9 (SHA-256
+`fbfb331383d29cbeed327015d025f9451a99981915856f85b14dac17ef404182`).
+No failed functions; 161 pointer-cell layouts, 27,614 strided observations,
+4,488 delegated reads and 1,682 delegated writes. The largest region is
+99,846 nodes, with 28 reduced summaries and 108 partial regions across the
+image. None of these counts is evidence that all calls or memory are closed.
+
+**Reproduction.** The local bundle
+`~/.cache/custom_ir-round10-e50b6ecc64-evidence.tar.gz` has SHA-256
+`00240ef493a6a4223f5631661a7fc9bf15ba37cfc9dc8ca2db2fe637b5d3dc66`;
+all 200 inventoried files were checksum-verified from the archive. It includes
+the three indexes, input manifests, gate and live-query commands, per-process
+timings, solver output, learned machine and owned fixture diffs. Neither
+commercial ROM nor the host executable is bundled. Run from the repository
+root, with fresh copies of the archived project directories and machine
+contract; `B`, `C`, `ROM`, `D` have the meanings in §11:
+
+```sh
+"$B" n64 --rom "$ROM" --project "$D/sm64-range" --max-functions 4096 \
+  --index-all --index-seed-parameter-tables --index-out "$D/sm64-range.index" \
+  --profile-out "$D/sm64-range.profile.json"
+"$B" query "$D/sm64-range.index" --indirect-sites 0x802a3e30 --witness-limit 6
+"$B" learn "$D/machine.json" --rom "$ROM" --project "$D/sm64-machine-project" --format json
+"$B" check --real --checkout "$C" --symbol FindTaskIdByFunc --private-stack --ram \
+  --assert 'return:r0 <= 15 || return:r0 == 255'
+```
+
+In the contracted real-machine run, 597 evaluator membership queries and 19
+SAT equivalence queries produced 16 replayed counterexamples and 17 guarded
+rows over three reachable states. In the owned build diffs, seven named
+functions matched in each pair: all seven changed structurally from `-O0`
+to either optimized build; two changed from `-O2` to `-Os`.
