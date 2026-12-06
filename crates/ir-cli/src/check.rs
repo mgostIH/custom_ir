@@ -41,8 +41,9 @@ pub const USAGE: &str = "\
 Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 --rom FILE --entry ADDR) QUERY... [OPTIONS]
 
 Decide properties of one function at block terminators and sink sites, using the
-bounded SAT/SMT path projection from entry. Blocks and values use the printed IR
-numbering (bbN, %N); with --ir they may also use the file's block labels and %names.
+bounded SAT/SMT path projection from entry, with cutpoint induction for supported
+loops. Blocks and values use the printed IR numbering (bbN, %N); with --ir they
+may also use the file's block labels and %names.
 The pseudo-block return denotes the unique explicit return or frame-proved machine return.
 Where a query takes a value %V it also takes a register REG, meaning the value REG holds
 at the terminator of bbN: regN, or with --real an ABI name (r0..r12, sp, lr, pc, n, z, c,
@@ -54,6 +55,7 @@ Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
+                           Loop bounds are outer only: they do not supply witnesses.
   --assert bbN:%V[OP RHS]  Combine comparisons with && (higher precedence) and || at the same site.
                            Proved on every execution reaching bbN (exit 0) or counterexample (exit 1).
                            OP: == != < <= > >= (unsigned)
@@ -115,8 +117,8 @@ else 0. An unknown names its reason: a budget (block, op, gate, table byte, call
 refinement limit), unsupported semantics in the slice, a loop on an entry-to-site path, an
 imprecise path (only an inexact part of the projection satisfies the query; the first
 unmodeled site on such a path, e.g. a call, a device event or a load of mutable bytes), or
-solver incompleteness. Witnesses and counterexamples come only from the exact part of a
-projection; budgets never prove or refute.";
+solver incompleteness. Witnesses and counterexamples require concrete replay;
+budgets never prove or refute.";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Outcome {
@@ -810,6 +812,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     d["outer"] = json!(report.outer.map(|v| json!({"width":v.width().bits(),"unsigned":v.unsigned(),"signed":v.signed(),"known_bits_zero_one":v.known_bits()})));
                     d["solver_calls"] = report.calls.into();
                     d["values"] = json!(report.witnesses);
+                    d["projection_exact"] = report.projection_exact.into();
+                    if let Some(why) = &report.stopped { d["stopped"] = json!(why.to_string()); }
                 }
                 let replay_failed = matches!(report.stopped, Some(check::Unknown::Replay(_)));
                 let why = report.stopped.as_ref().map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
@@ -817,6 +821,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     Status::Unreachable => ("unreachable","bounded_proof"), Status::NotProjected => ("not_projected","inconclusive"),
                     Status::Partial if replay_failed => ("unknown", "inconclusive"),
                     Status::Partial => ("sound_outer_bounds","partial_projection"), Status::Complete => ("complete_bounds","bounded_proof"),
+                    Status::OuterOnly => ("sound_outer_bounds", "inductive_projection"),
                 };
                 let (status, result) = match report.status {
                     Status::Unreachable => ("unreachable (proved)".to_owned(), Outcome::Refuted),
@@ -824,6 +829,13 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     Status::Partial if replay_failed => (format!("UNKNOWN ({why}): bounds sound"), Outcome::Unknown),
                     Status::Partial => (format!("partial ({why}): bounds sound"), Outcome::Holds),
                     Status::Complete => ("complete: optimal for the projection".to_owned(), Outcome::Holds),
+                    Status::OuterOnly => (
+                        report.stopped.as_ref().map_or_else(
+                            || "outer only (inductive overapproximation)".to_owned(),
+                            |_| format!("outer only (inductive overapproximation; {why})"),
+                        ),
+                        Outcome::Holds,
+                    ),
                 };
                 let mut text = format!("bounds {}:{shown}: ", shown_block(at, at_text));
                 if let Some(outer) = report.outer {

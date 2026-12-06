@@ -274,9 +274,20 @@ fn check_bounds(
     if (report.status == symabs::Status::Unreachable) != report.outer.is_none() {
         return Err(format!("bounds disagree with their reachability status: {report:?}"));
     }
+    if report.status == symabs::Status::OuterOnly && (report.projection_exact || !report.witnesses.is_empty()) {
+        return Err(format!("outer-only bounds claim exactness or concrete witnesses: {report:?}"));
+    }
     for values in concrete {
         let value = &values[0];
-        if !report.outer.is_some_and(|outer| outer.width() == value.width() && outer.contains(value.low_u64())) {
+        let word = value.low_u64();
+        let outer = report.outer.filter(|outer| outer.width() == value.width())
+            .ok_or_else(|| format!("bounds miss concrete value {value} at {at:?}: {report:?}"))?;
+        if let Some((zero, one)) = outer.known_bits()
+            && (word & zero != 0 || word & one != one)
+        {
+            return Err(format!("known bits exclude concrete value {value} at {at:?}: {report:?}"));
+        }
+        if !outer.contains(word) {
             return Err(format!("bounds exclude concrete value {value} at {at:?}: {report:?}"));
         }
     }
@@ -293,7 +304,9 @@ fn check_bounds(
     }
     Ok(match (report.status, report.witnesses.is_empty()) {
         (symabs::Status::Unreachable, _) => "unreachable",
+        (symabs::Status::NotProjected, _) => "not-projected",
         (_, false) => "witness",
+        (symabs::Status::OuterOnly, true) => "inductive outer-only",
         (symabs::Status::Complete, true) => "proved",
         _ => "outer-only",
     })
@@ -596,7 +609,17 @@ fn crosscheck(case: &Case, tally: &mut Tally) -> Result<(), String> {
     let rhs_query = if constant { Rhs::constant(0) } else { Rhs::Value(&rhs) };
     let mut ops = vec![op.clone()];
     if !constant { ops.push(rhs.clone()); }
-    let observations = BTreeMap::from([(site, ops)]);
+    let mut observations = BTreeMap::from([(site, ops)]);
+    // At a loop cut, include *every* concrete visit, not just the final one.
+    let loop_cut = (case.shape == Shape::Loop).then(|| {
+        f.blocks.iter().enumerate().find_map(|(n, block)| {
+            if !matches!(block.term, Term::BranchIf { .. }) { return None; }
+            block.params.first().map(|p| (BlockId(n as u32), Operand::Value(p.id)))
+        }).expect("generated loop has a header counter")
+    });
+    if let Some((cut, counter)) = &loop_cut {
+        observations.insert(Site::Term(*cut), vec![counter.clone()]);
+    }
 
     let mut pairs = Vec::new();
     for input in &case.inputs {
@@ -618,6 +641,12 @@ fn crosscheck(case: &Case, tally: &mut Tally) -> Result<(), String> {
     tally.add("reach", check_reach(&exe, site, &concrete, &check::reach(&scope, at)?)?);
     tally.add("assert", assertion.validate(&exe, site, &op, &concrete, &check::assert(&scope, at, &op, cmp, rhs_query)?)?);
     tally.add("bounds", check_bounds(&scope, &exe, at, &op, &concrete, &symabs::tighten(&scope, at, &op)?)?);
+    if let Some((cut, counter)) = loop_cut {
+        let site = Site::Term(cut);
+        let concrete: Vec<_> = pairs.iter().flat_map(|(a, b)| a.at(site).iter().chain(b.at(site))).collect();
+        if concrete.is_empty() { return Err("generated loop cut was never visited".into()); }
+        tally.add("loop bounds", check_bounds(&scope, &exe, cut, &counter, &concrete, &symabs::tighten(&scope, cut, &counter)?)?);
+    }
     tally.add("depends-on", check_dep(&exe, site, &op, vary, &pairs, &dep::analyze(&scope, at, &op, vary.query(f))?)?);
 
     let selector = match case.shape {
@@ -655,7 +684,7 @@ fn verdict_and_effects_fuzz() {
     eprintln!("verdict/effects seed={seed:#x} cases={count}: {:?}", tally.0);
     if count >= Shape::ALL.len() {
         for family in ["reach", "assert", "bounds", "depends-on", "sink"] {
-            assert!(tally.0.keys().any(|&(query, result)| query == family && !matches!(result, "unknown" | "outer-only")),
+            assert!(tally.0.keys().any(|&(query, result)| query == family && !matches!(result, "unknown" | "outer-only" | "not-projected")),
                 "no conclusive {family} checks");
         }
     }

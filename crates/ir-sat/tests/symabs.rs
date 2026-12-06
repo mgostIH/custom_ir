@@ -333,6 +333,73 @@ fn @opaque() -> bv8 {
 }
 
 #[test]
+fn inductive_bounds_use_inclusive_cutpoint_order_without_witnesses() -> Result<(), String> {
+    use ir_sat::check::{Cmp, Rhs, Verdict, assert_formula};
+
+    let f = ir("
+fn @scans() -> bv8 {
+  entry:
+    jump header(0:bv8, 0:bv8)
+  header(%i: bv8, %count: bv8):
+    %more: bv1 = ult %i, 8:bv8
+    br_if %more, body, exit
+  body:
+    %byte: bv8 = read_mem[bv8, le, align=1] 16:bv32
+    %step: bv8 = and %byte, 1:bv8
+    %count_next: bv8 = add %count, %step
+    %i_next: bv8 = add %i, 1:bv8
+    jump header(%i_next, %count_next)
+  exit:
+    %even: bv8 = add %count, %count
+    %odd: bv8 = or %even, 1:bv8
+    ret %odd
+}");
+    let at = BlockId(3);
+    let target = returned(&f, at);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let baseline = prepared.facts().operand(at, target).expect("return facts");
+    let mut values = outcomes(&f, at, target, &mut Host(0))?;
+    values.extend(outcomes(&f, at, target, &mut Host(1))?);
+    assert_eq!(values, BTreeSet::from([1, 17]));
+    let limits = Limits::default();
+    let scope = Scope::new(&prepared, limits);
+    let (verdict, proof) = assert_formula(&scope, at, &[vec![(target, Cmp::Ule, Rhs::constant(17))]])?;
+    assert_eq!(verdict, Verdict::Proved);
+    assert!(proof.expect("cutpoint proof").invariants.iter().any(|c| c.contains("<=u %")));
+    assert!(matches!(
+        assert_formula(&scope, at, &[vec![(target, Cmp::Ule, Rhs::constant(16))]])?.0,
+        Verdict::Witnessed(w) if w.values[0].low_u64() == 17 && w.memory.get(&16) == Some(&1)
+    ));
+    let report = solve(&prepared, at, target, limits)?;
+    assert_sound(&report, baseline, &values, limits.max_calls);
+    assert_eq!(report.status, Status::OuterOnly, "{report:?}");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.outer, hull(baseline.width(), (1..=17).step_by(2)));
+    assert_ne!(report.outer, Some(baseline));
+    assert!(!report.projection_exact);
+    assert!(report.witnesses.is_empty());
+
+    let capped = solve(&prepared, at, target, Limits { max_calls: 1, ..limits })?;
+    assert_sound(&capped, baseline, &values, 1);
+    assert_eq!(capped.calls, 1);
+    assert_eq!(capped.stopped, Some(ir_sat::path::Unknown::Budget(ir_sat::path::Budget::Calls)));
+    assert!(capped.witnesses.is_empty());
+
+    for (limits, expected) in [
+        (Limits { max_ticks: 0, ..limits }, ir_sat::path::Budget::Ticks),
+        (Limits { max_gates: 1, ..limits }, ir_sat::path::Budget::Gates),
+    ] {
+        let report = solve(&prepared, at, target, limits)?;
+        assert_sound(&report, baseline, &values, limits.max_calls);
+        assert_eq!(report.status, Status::NotProjected);
+        assert_eq!(report.stopped, Some(ir_sat::path::Unknown::Budget(expected)));
+        assert!(report.witnesses.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn infeasible_guard_requires_a_proof_not_a_budget_failure() -> Result<(), String> {
     let f = ir("
 fn @empty(%x: bv4) -> bv4 {

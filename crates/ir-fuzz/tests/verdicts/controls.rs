@@ -68,6 +68,49 @@ fn verdict_mutant_controls() -> Result<(), String> {
 }
 
 #[test]
+fn loop_outer_only_mutant_controls() -> Result<(), String> {
+    let f = parse("fn @walk(%input: bv8) -> bv8 {
+        entry:
+            jump header(1:bv8)
+        header(%word: bv8):
+            %within: bv1 = ult %word, 7:bv8
+            br_if %within, back, exit
+        back:
+            %flag: bv8 = and %input, 2:bv8
+            %step: bv8 = add %flag, 2:bv8
+            %next: bv8 = add %word, %step
+            jump header(%next)
+        exit:
+            ret %word
+    }")?;
+    let exe = Executable::new(&f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let cut = BlockId(1);
+    let site = Site::Term(cut);
+    let word = Operand::Value(f.blocks[1].params[0].id);
+    let points = BTreeMap::from([(site, vec![word.clone()])]);
+    let traces = (0..=u8::MAX).map(|param| {
+        execute(&exe, Entry { args: vec![bits(param.into())], ..Entry::default() }, &points, None)
+    }).collect::<Result<Vec<_>, _>>()?;
+    let concrete: Vec<_> = traces.iter().flat_map(|trace| trace.at(site)).collect();
+    assert_eq!(concrete.iter().map(|v| v[0].low_u64()).collect::<BTreeSet<_>>(), BTreeSet::from([1, 3, 5, 7, 9]));
+
+    let mut bounds = symabs::tighten(&scope, cut, &word)?;
+    assert_eq!(check_bounds(&scope, &exe, cut, &word, &concrete, &bounds)?, "inductive outer-only");
+    // The value 9 fits the mask of 0..=8, but not its endpoint.
+    bounds.outer = AbsVal::top(Width::B8).restrict_unsigned(0, 8);
+    assert!(check_bounds(&scope, &exe, cut, &word, &concrete, &bounds)
+        .expect_err("narrowed range survived").starts_with("bounds exclude concrete value"));
+    // A broad interval still cannot stand in for correct known bits.
+    bounds.outer = AbsVal::top(Width::B8).restrict_known_bits(1, 0);
+    assert!(check_bounds(&scope, &exe, cut, &word, &concrete, &bounds)
+        .expect_err("incorrect bit mask survived").starts_with("known bits exclude concrete value"));
+    Ok(())
+}
+
+#[test]
 fn dead_fault_witness_mutant() -> Result<(), String> {
     let f = parse("fn @dead_fault() -> bv8 {
         entry:

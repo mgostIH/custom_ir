@@ -351,6 +351,47 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
     assert!(text(&real.stderr).contains("POKEEMERALD_DIR"), "{}", text(&real.stderr));
 }
 
+#[test]
+fn check_loop_bounds_are_outer_only_in_text_and_json() {
+    let dir = std::env::temp_dir().join(format!("custom-ir-loop-bounds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let ir = dir.join("loop.ir");
+    std::fs::write(&ir, "fn @scan(%skip: bv1) -> bv8 {
+        entry:
+            br_if %skip, early, start
+        early:
+            jump exit(2:bv8)
+        start:
+            jump header(0:bv8)
+        header(%i: bv8):
+            %more: bv1 = ult %i, 8:bv8
+            br_if %more, next, done
+        next:
+            %new: bv8 = add %i, 1:bv8
+            jump header(%new)
+        done:
+            jump exit(%i)
+        exit(%ret: bv8):
+            ret %ret
+    }").expect("write IR");
+    let ir = ir.to_str().expect("UTF-8 path");
+    let body = custom_ir(&["check", "--ir", ir, "--bounds", "exit:%ret"]);
+    assert_eq!(body.status.code(), Some(0), "{}", text(&body.stderr));
+    let body = text(&body.stdout);
+    assert!(body.contains("unsigned [0x2, 0x8]") && body.contains("outer only (inductive overapproximation)"), "{body}");
+    assert!(!body.contains("witnesses"), "{body}");
+    let structured = custom_ir(&["check", "--ir", ir, "--format", "json", "--bounds", "exit:%ret"]);
+    assert_eq!(structured.status.code(), Some(0), "{}", text(&structured.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&structured.stdout).expect("check JSON");
+    let row = &report["observations"][0];
+    assert_eq!(row["outer"]["unsigned"], serde_json::json!([2, 8]));
+    assert_eq!(row["verdict"], "sound_outer_bounds");
+    assert_eq!(row["evidence_kind"], "inductive_projection");
+    assert_eq!(row["projection_exact"], false);
+    assert_eq!(row["values"], serde_json::json!([]));
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
+}
+
 /// `less` (bb1) runs when `%a <u %b` and defines `%next` (%4); `negative` (bb3) when
 /// `%a <s 0`. `%w` (%2) is wider than the bytes `%a` (%0) and `%b` (%1).
 const PAIR: &str = "fn @pair(%a: bv8, %b: bv8, %w: bv16) -> bv8 {

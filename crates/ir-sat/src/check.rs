@@ -19,7 +19,7 @@ use crate::path::{
 };
 
 pub(crate) mod replay;
-mod induction;
+pub(crate) mod induction;
 pub use induction::LoopProof;
 
 /// A comparison of two words of one width: equality, unsigned, or signed (two's
@@ -334,17 +334,25 @@ fn search(
     let site = Site::Term(at);
     let encoded = path::encode_site(scope, site, outputs, false, None)?;
     let selected = &outputs[outputs.len() - checked..];
-    let sample = || {
+    let sample = |looping| {
+        const ZERO_RAM: &[(u64, u8)] = &[(0, 0), (1, 0), (u64::MAX, 0)];
+        const NONZERO_RAM: &[(u64, u8)] = &[(1, 1), (u64::MAX, u8::MAX)];
+        let extra = if looping { NONZERO_RAM } else { &[] };
+        let executable = Executable::new(scope.function()).ok()?;
         let mut t = sat_smt::Terms::new();
-        [0, 1, u64::MAX].into_iter().find_map(|seed| {
-            let w = replay::sample(scope, site, selected, seed)?;
+        ZERO_RAM.iter().chain(extra).find_map(|&(seed, fill)| {
+            let w = replay::sample(scope, &executable, site, selected, seed, fill)?;
             let values: Vec<_> = w.values.iter().map(|b| crate::word::constant(&mut t, b)).collect();
             let goal = bad(&mut t, &values);
-            goal.is_none_or(|x| t.bool_value(x) == Some(true)).then_some(w)
+            let violates = goal.is_none_or(|x| t.bool_value(x) == Some(true));
+            // Validate discovered RAM bytes with the standard host (no sampling fill).
+            (violates && (fill == 0 || replay::at(scope, &executable, site, selected, &w).is_ok())).then_some(w)
         })
     };
     if matches!(encoded, Encode::Loop) {
-        if let Some(w) = sample() { return Ok(Verdict::Witnessed(w)); }
+        if let Some(w) = sample(true) {
+            return Ok(Verdict::Witnessed(w));
+        }
         return match induction::prove(scope, at, selected, &bad)? {
             Ok(report) => { *proof = Some(report); Ok(Verdict::Proved) }
             Err(why) => Ok(Verdict::Unknown(why)),
@@ -385,7 +393,7 @@ fn search(
         Answer::Sat(model) => model,
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
     };
-    if scope.model_ram_values && let Some(w) = sample() { return Ok(Verdict::Witnessed(w)); }
+    if scope.model_ram_values && let Some(w) = sample(false) { return Ok(Verdict::Witnessed(w)); }
     Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
         Imprecision::Independent(loss) => Unknown::Imprecise(loss),
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),

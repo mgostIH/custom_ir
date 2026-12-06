@@ -39,7 +39,7 @@ pub fn sample_facts(
                 status: match report.status {
                     Status::Unreachable => SatStatus::Unreachable,
                     Status::NotProjected => SatStatus::NotProjected,
-                    Status::Partial => SatStatus::Partial,
+                    Status::Partial | Status::OuterOnly => SatStatus::Partial,
                     Status::Complete => SatStatus::Complete,
                 },
                 calls: report.calls, projection_exact: report.projection_exact, witnesses: report.witnesses,

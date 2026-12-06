@@ -2,10 +2,10 @@
 use ir_analysis::value::AbsVal;
 use ir_core::{ast::{BlockId, Operand}, provenance::Site};
 use ir_eval::Executable;
-use sat_smt::{Model, Term};
+use sat_smt::{Model, Term, Terms};
 
 use crate::{
-    check::{Scope, replay::Observation},
+    check::{Scope, induction, replay::Observation},
     path::{self, Encode, Projection, Unknown, query::{Answer, Queries}},
 };
 
@@ -19,6 +19,9 @@ pub enum Status {
     Partial,
     /// The bounds and known bits are optimal for the completed projection.
     Complete,
+    /// Bounds certified by a cutpoint overapproximation, not concrete optimality.
+    /// A solver limit may have stopped further refinement; no witnesses are supplied.
+    OuterOnly,
 }
 
 /// The two sides of a single abstraction query, with its proof status.
@@ -34,7 +37,7 @@ pub struct Report {
     pub calls: usize,
     /// Whether an exact projection was built. Inexact SAT models are never reported as witnesses.
     pub projection_exact: bool,
-    /// Why the bounds are [`Status::NotProjected`] or [`Status::Partial`].
+    /// Why the projection or its refinement stopped, if limited.
     pub stopped: Option<Unknown>,
 }
 
@@ -81,6 +84,22 @@ pub fn tighten(
     let operands = [target];
     let outputs: Vec<_> = params.iter().chain(operands).collect();
     let encoded = path::encode_site(scope, site, &outputs, false, None)?;
+    if matches!(encoded, Encode::Loop) {
+        let induction::ScalarProjection { mut query, guard, word } = match induction::project_scalar(scope, at, target, baseline.width())? {
+            Ok(projection) => projection,
+            Err((why, calls)) => {
+                report.calls = calls;
+                report.stopped = Some(why);
+                return Ok(report);
+            }
+        };
+        // The loop abstraction may admit states excluded by independent value
+        // analysis. Intersect the two sound overapproximations before probing.
+        let input_facts = domain_test(query.terms(), word, baseline);
+        let guard = query.terms().and2(guard, input_facts);
+        report.status = Status::OuterOnly;
+        return refine(report, query, guard, word, None);
+    }
     report.stopped = encoded.unknown();
     let Encode::Projected(projection) = encoded else {
         return Ok(report);
@@ -90,11 +109,55 @@ pub fn tighten(
     let &[word] = words else {
         return Err("symbolic abstraction projection must have one observation".into());
     };
-    if solver.width(word) != u32::from(width) {
+    report.projection_exact = exact;
+    let executable = (exact && limits.max_calls != 0 && limits.max_ticks != 0
+        && solver.bool_value(guard) != Some(false)).then(|| Executable::new(f)).transpose()?;
+    let observation = executable.as_ref().map(|executable| Observation { scope, executable, site, operands: &operands,
+        entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words });
+    report.status = Status::Partial;
+    refine(report, Queries::from_budget(solver, query_budget), guard, word, observation)
+}
+
+fn domain_test(t: &mut Terms, word: Term, domain: AbsVal) -> Term {
+    let width = u32::from(domain.width().bits());
+    let mask = u64::MAX >> (64 - width);
+    let sign = 1u64 << (width - 1);
+    let (ulo, uhi) = domain.unsigned().expect("bounded width");
+    let (slo, shi) = domain.signed().expect("bounded width");
+    let (zero, one) = domain.known_bits().expect("bounded width");
+    let mut guard = t.tt();
+    for (cmp, lhs, bound, needed) in [
+        (Terms::bvule as fn(&mut Terms, Term, Term) -> Term, true, ulo, ulo != 0),
+        (Terms::bvule, false, uhi, uhi != mask),
+        (Terms::bvsle, true, slo as u64, slo as u64 & mask != sign),
+        (Terms::bvsle, false, shi as u64, shi as u64 != sign - 1),
+    ] {
+        if needed {
+            let bound = t.bv_u64(bound & mask, width);
+            let test = if lhs { cmp(t, bound, word) } else { cmp(t, word, bound) };
+            guard = t.and2(guard, test);
+        }
+    }
+    if zero | one != 0 {
+        let fixed = t.bv_u64(zero | one, width);
+        let wanted = t.bv_u64(one, width);
+        let actual = t.bvand(word, fixed);
+        let test = t.eq(actual, wanted);
+        guard = t.and2(guard, test);
+    }
+    guard
+}
+
+fn refine(
+    mut report: Report, mut query: Queries, guard: Term, word: Term, observation: Option<Observation<'_, '_, '_>>,
+) -> Result<Report, String> {
+    report.calls = query.calls();
+    let baseline = report.outer.expect("refinement has input facts");
+    let width = baseline.width().bits();
+    if query.terms().width(word) != u32::from(width) {
         return Err("symbolic abstraction projection has the wrong width".into());
     }
-    report.projection_exact = exact;
-    if solver.bool_value(guard) == Some(false) {
+    if query.terms().bool_value(guard) == Some(false) {
         report.outer = None;
         report.status = Status::Unreachable;
         return Ok(report);
@@ -102,7 +165,7 @@ pub fn tighten(
 
     // Statically known bits of the term are proofs even without a SAT call.
     let mask = u64::MAX >> (64 - width);
-    let (zero, one) = solver.domain(word).map_or((0, 0), |d| (d.zeros & mask, d.ones & mask));
+    let (zero, one) = query.terms().domain(word).map_or((0, 0), |d| (d.zeros & mask, d.ones & mask));
     let outer = if (zero | one) == 0 {
         baseline
     } else if let Some(outer) = baseline.restrict_known_bits(zero, one) {
@@ -113,13 +176,6 @@ pub fn tighten(
         return Ok(report);
     };
     report.outer = Some(outer);
-    report.status = Status::Partial;
-    if limits.max_calls == 0 || limits.max_ticks == 0 {
-        let budget = if limits.max_calls == 0 { path::Budget::Calls } else { path::Budget::Ticks };
-        report.stopped = Some(Unknown::Budget(budget));
-        return Ok(report);
-    }
-    let mut query = Queries::from_budget(solver, query_budget);
     let seed = match query.solve(&[guard])? {
         Answer::Sat(model) => model,
         Answer::Unsat => {
@@ -134,9 +190,6 @@ pub fn tighten(
             return Ok(report);
         }
     };
-    let executable = exact.then(|| Executable::new(f)).transpose()?;
-    let observation = executable.as_ref().map(|executable| Observation { scope, executable, site, operands: &operands,
-        entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words });
     let value = match projected_value(observation.as_ref(), &query, &seed, word) {
         Ok(value) => value,
         Err(why) => {
@@ -149,7 +202,7 @@ pub fn tighten(
     if !outer.contains(value) {
         return Err("symbolic abstraction model contradicts input facts".into());
     }
-    if exact {
+    if observation.is_some() {
         report.witnesses.push(value);
     }
     let mut search = Search {
@@ -175,11 +228,9 @@ pub fn tighten(
             }
         }
     }
-    report.status = if search.stopped.is_none() && search.outer == search.inner {
-        Status::Complete
-    } else {
-        Status::Partial
-    };
+    if report.status == Status::Partial && search.stopped.is_none() && search.outer == search.inner {
+        report.status = Status::Complete;
+    }
     report.stopped = search.stopped.take();
     if matches!(report.stopped, Some(Unknown::Replay(_))) {
         report.projection_exact = false;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ir_analysis::frame::{Frame, SlotKind, SlotLifetime};
 
@@ -49,7 +49,7 @@ pub(crate) fn at(
     outputs: &[&Operand],
     witness: &Witness,
 ) -> Result<(), String> {
-    let actual = observe(scope, executable, site, outputs, witness)?;
+    let actual = observe(scope, executable, site, outputs, witness, None)?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -57,9 +57,10 @@ pub(crate) fn at(
 }
 
 /// One concrete attempt, not a proof by testing. Never resume unknown calls.
-pub(super) fn sample(scope: &Scope<'_, '_>, site: Site, outputs: &[&Operand], seed: u64) -> Option<Witness> {
+pub(super) fn sample(
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand], seed: u64, fill: u8,
+) -> Option<Witness> {
     let f = scope.function();
-    let executable = Executable::new(f).ok()?;
     let mut w = Witness { params: f.params.iter().map(|p| Bits::from_u64(p.width, seed)).collect(), ..Witness::default() };
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let ir_core::ast::Op::ReadReg(reg, width) = inst.op {
@@ -68,11 +69,17 @@ pub(super) fn sample(scope: &Scope<'_, '_>, site: Site, outputs: &[&Operand], se
             w.registers.insert(reg, Bits::from_u64(width, raw));
         }
     }
-    w.values = observe(scope, &executable, site, outputs, &w).ok()?;
+    let mut initialized = BTreeMap::new();
+    let ram = (fill != 0).then_some((fill, &mut initialized));
+    w.values = observe(scope, executable, site, outputs, &w, ram).ok()?;
+    w.memory = initialized;
     Some(w)
 }
 
-fn observe(scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand], witness: &Witness) -> Result<Vec<Bits>, String> {
+fn observe(
+    scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand],
+    witness: &Witness, sampled_ram: Option<(u8, &mut BTreeMap<u64, u8>)>,
+) -> Result<Vec<Bits>, String> {
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
     if inputs.len() != witness.inputs.len() {
         return Err("duplicate modeled input reply site".into());
@@ -84,6 +91,7 @@ fn observe(scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outpu
         inputs,
         registers: HashMap::new(),
         ram: HashMap::new(),
+        sampled_ram,
         site: Site::Inst(BlockId(0), 0),
         accept_sink: false,
         observed_sink: false,
@@ -176,6 +184,8 @@ struct Host<'a, 'i> {
     // Record only writes; fall back to the model's initial state, then zero.
     registers: HashMap<RegId, Bits>,
     ram: HashMap<u64, u8>,
+    // Sample a consistent initial RAM image, retaining only the bytes read.
+    sampled_ram: Option<(u8, &'a mut BTreeMap<u64, u8>)>,
     site: Site,
     accept_sink: bool,
     observed_sink: bool,
@@ -228,7 +238,7 @@ impl Host<'_, '_> {
         Ok(())
     }
 
-    fn load(&self, address: u64, access: Access) -> Result<Bits, String> {
+    fn load(&mut self, address: u64, access: Access) -> Result<Bits, String> {
         let len = Self::access_len(address, access)?;
         self.check_private_ram(address, access)?;
         let mut inline = [0; 8];
@@ -243,7 +253,12 @@ impl Host<'_, '_> {
             let addr = address + i as u64;
             *byte = self.immutable_byte(addr)
                 .or_else(|| self.ram.get(&addr).or_else(|| self.witness.memory.get(&addr)).copied())
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    if let Some((fill, initialized)) = &mut self.sampled_ram {
+                        initialized.insert(addr, *fill);
+                        *fill
+                    } else { 0 }
+                });
         }
         Ok(match access.endian {
             Endian::Little => Bits::from_le_bytes(access.width, bytes),

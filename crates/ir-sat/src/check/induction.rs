@@ -46,7 +46,7 @@ impl State {
 #[derive(Debug)]
 enum Candidate {
     Bound(ValueId, u64, bool),
-    Less(ValueId, ValueId),
+    Order(ValueId, ValueId, bool),
     Affine {
         pointer: ValueId,
         base: Operand,
@@ -64,10 +64,10 @@ impl Candidate {
                 let b = t.bv_u64(bound, widths[&id].bits().into());
                 if upper { t.bvule(a, b) } else { t.bvule(b, a) }
             }
-            Self::Less(a, b) => {
+            Self::Order(a, b, inclusive) => {
                 let a = state.value(t, widths, a);
                 let b = state.value(t, widths, b);
-                t.bvult(a, b)
+                if inclusive { t.bvule(a, b) } else { t.bvult(a, b) }
             }
             Self::Affine {
                 pointer,
@@ -94,7 +94,9 @@ impl Candidate {
             Self::Bound(id, n, upper) => {
                 format!("%{} {} {n:#x}", id.0, if *upper { "<=u" } else { ">=u" })
             }
-            Self::Less(a, b) => format!("%{} <u %{}", a.0, b.0),
+            Self::Order(a, b, inclusive) => {
+                format!("%{} {} %{}", a.0, if *inclusive { "<=u" } else { "<u" }, b.0)
+            }
             Self::Affine {
                 pointer,
                 base,
@@ -146,16 +148,97 @@ struct Segment {
     ranks: Vec<Term>,
 }
 
+struct Observation {
+    guard: Term,
+    words: Vec<Term>,
+}
+
+struct InductiveProjection {
+    query: Queries,
+    observations: Vec<Observation>,
+    invariants: Vec<String>,
+    ranking: Option<(BlockId, Term, Vec<Segment>)>,
+}
+
+type Stopped = (Unknown, usize);
+
+pub(crate) struct ScalarProjection {
+    pub query: Queries,
+    pub guard: Term,
+    pub word: Term,
+}
+
+/// A guarded scalar over all certified cut-to-observation paths. Its models
+/// overapproximate executions and must not be used as concrete witnesses.
+pub(crate) fn project_scalar(
+    scope: &Scope<'_, '_>, at: BlockId, target: &Operand, width: Width,
+) -> Result<Result<ScalarProjection, Stopped>, String> {
+    let InductiveProjection { mut query, observations, .. } = match build(scope, at, &[target], false)? {
+        Ok(projection) => projection,
+        Err(stopped) => return Ok(Err(stopped)),
+    };
+    let t = query.terms();
+    let (guard, word) = if let [only] = observations.as_slice() {
+        (only.guard, only.words[0])
+    } else {
+        let word = t.declare_bv("cut_observation", width.bits().into());
+        let guard = observations.into_iter().fold(t.ff(), |union, obs| {
+            let same = t.eq(word, obs.words[0]);
+            let arm = t.and2(obs.guard, same);
+            t.or2(union, arm)
+        });
+        (guard, word)
+    };
+    if t.len() > scope.limits().max_gates {
+        return Ok(Err((Unknown::Budget(Budget::Gates), query.calls())));
+    }
+    Ok(Ok(ScalarProjection { query, guard, word }))
+}
+
 pub(super) fn prove(
     scope: &Scope<'_, '_>,
     at: BlockId,
     outputs: &[&Operand],
     bad: &impl Fn(&mut Terms, &[Term]) -> Option<Term>,
 ) -> Result<Result<LoopProof, Unknown>, String> {
+    let InductiveProjection { mut query, observations, invariants, ranking } = match build(scope, at, outputs, true)? {
+        Ok(projection) => projection,
+        Err((why, _)) => return Ok(Err(why)),
+    };
+    for obs in observations {
+        let goal = bad(query.terms(), &obs.words).map_or(obs.guard, |g| query.terms().and2(obs.guard, g));
+        match query.solve(&[goal])? {
+            Answer::Unsat => {}
+            Answer::Unknown(why) => return Ok(Err(why)),
+            Answer::Sat(_) => return Ok(Err(Unknown::Incomplete(
+                "inductive overapproximation admits the observation; no replayed counterexample".into(),
+            ))),
+        }
+    }
+    let mut increasing = None;
+    if let Some((cut, init, back)) = ranking {
+        'rank: for (i, p) in scope.function().blocks[cut.0 as usize].params.iter().enumerate() {
+            for s in &back {
+                let not = query.terms().not(s.ranks[i]);
+                if !matches!(query.solve(&[init, s.guard, not])?, Answer::Unsat) {
+                    continue 'rank;
+                }
+            }
+            increasing = Some(p.id);
+            break;
+        }
+    }
+    Ok(Ok(LoopProof { invariants, increasing, calls: query.calls() }))
+}
+
+fn build(
+    scope: &Scope<'_, '_>, at: BlockId, outputs: &[&Operand], proof: bool,
+) -> Result<Result<InductiveProjection, Stopped>, String> {
+    let stopped = |why| Ok(Err((why, 0)));
     let limits = scope.limits();
     let f = scope.function();
     if f.blocks.len() > limits.max_blocks.min(256) {
-        return Ok(Err(Unknown::Budget(Budget::Blocks)));
+        return stopped(Unknown::Budget(Budget::Blocks));
     }
     if f.blocks
         .iter()
@@ -163,9 +246,10 @@ pub(super) fn prove(
         .sum::<usize>()
         > limits.max_ops
     {
-        return Ok(Err(Unknown::Budget(Budget::Ops)));
+        return stopped(Unknown::Budget(Budget::Ops));
     }
     let cuts = cutpoints(f);
+    let rank_cut = cuts.first().copied().filter(|_| proof && cuts.len() == 1);
     let widths: HashMap<_, _> = f
         .params
         .iter()
@@ -177,7 +261,7 @@ pub(super) fn prove(
         .map(|b| (b.id, b.width))
         .collect();
     if widths.values().any(|w| w.bits() > 64) {
-        return Ok(Err(Unknown::Unsupported));
+        return stopped(Unknown::Unsupported);
     }
     let recurrences = stride::inductions(f, scope.facts())?;
     let imms: BTreeSet<_> = f
@@ -218,7 +302,8 @@ pub(super) fn prove(
                 }
             }
             for b in params.iter().filter(|b| b.width == a.width && b.id != a.id) {
-                list.push(Candidate::Less(a.id, b.id));
+                list.push(Candidate::Order(a.id, b.id, false));
+                list.push(Candidate::Order(a.id, b.id, true));
             }
             for p in recurrences
                 .iter()
@@ -233,7 +318,7 @@ pub(super) fn prove(
                 });
             }
             if list.len() > limits.max_ops {
-                return Ok(Err(Unknown::Budget(Budget::Ops)));
+                return stopped(Unknown::Budget(Budget::Ops));
             }
         }
         candidates.insert(cut, list);
@@ -259,12 +344,14 @@ pub(super) fn prove(
                     .map(|c| c.test(t, &mut initial, &widths))
                     .collect::<Vec<_>>(),
             );
-            rank_start.extend(
-                f.blocks[id.0 as usize]
-                    .params
-                    .iter()
-                    .map(|p| initial.value(t, &widths, p.id)),
-            );
+            if Some(id) == rank_cut {
+                rank_start.extend(
+                    f.blocks[id.0 as usize]
+                        .params
+                        .iter()
+                        .map(|p| initial.value(t, &widths, p.id)),
+                );
+            }
         }
         let first = source.unwrap_or(BlockId(0));
         if source.is_none() && cuts.contains(&first) {
@@ -284,8 +371,11 @@ pub(super) fn prove(
         while let Some((id, guard, mut state)) = pending.pop() {
             let block = &f.blocks[id.0 as usize];
             steps = steps.saturating_add(block.insts.len() + 1);
-            if steps > limits.max_ops.saturating_mul(8) || t.len() > limits.max_gates {
-                return Ok(Err(Unknown::Budget(Budget::Ops)));
+            if steps > limits.max_ops.saturating_mul(8) {
+                return stopped(Unknown::Budget(Budget::Ops));
+            }
+            if t.len() > limits.max_gates {
+                return stopped(Unknown::Budget(Budget::Gates));
             }
             for inst in &block.insts {
                 let args: Vec<_> = inst
@@ -308,7 +398,7 @@ pub(super) fn prove(
                     Op::Extract{..} | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) |
                     Op::LaneMap{..} | Op::ByteSelect => match word::lower(t, &inst.op, &args) {
                         Ok(words) => words,
-                        Err(_) => return Ok(Err(Unknown::Unsupported)),
+                        Err(_) => return stopped(Unknown::Unsupported),
                     },
                     Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
                     Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
@@ -333,8 +423,7 @@ pub(super) fn prove(
                     .iter()
                     .map(|op| state.operand(t, &widths, op))
                     .collect();
-                let goal = bad(t, &words).map_or(guard, |g| t.and2(guard, g));
-                observations.push((source, goal));
+                observations.push((source, Observation { guard, words }));
             }
             let condition = if let Exit::BranchIf { cond, .. } = &block.term {
                 let x = state.operand(t, &widths, cond);
@@ -370,7 +459,7 @@ pub(super) fn prove(
                 );
                 if let Some(cs) = candidates.get(&e.block) {
                     let post = cs.iter().map(|c| c.test(t, &mut next, &widths)).collect();
-                    let ranks = if Some(e.block) == source {
+                    let ranks = if source == rank_cut && Some(e.block) == source {
                         rank_start
                             .iter()
                             .zip(vals)
@@ -392,28 +481,27 @@ pub(super) fn prove(
             }
         }
     }
+    if t.len() > limits.max_gates {
+        return stopped(Unknown::Budget(Budget::Gates));
+    }
     let mut active: BTreeMap<_, _> = candidates
         .iter()
         .map(|(&id, cs)| (id, vec![true; cs.len()]))
         .collect();
-    let pre = |q: &mut Queries, source: Option<BlockId>, active: &BTreeMap<BlockId, Vec<bool>>| {
-        source
-            .map_or_else(Vec::new, |id| {
-                start[&id]
-                    .iter()
-                    .zip(&active[&id])
-                    .filter_map(|(&term, &keep)| keep.then_some(term))
-                    .collect::<Vec<_>>()
-            })
-            .into_iter()
-            .fold(q.terms().tt(), |acc, v| q.terms().and2(acc, v))
+    let pre = |t: &mut Terms, source: Option<BlockId>, active: &BTreeMap<BlockId, Vec<bool>>| {
+        let Some(id) = source else { return t.tt() };
+        start[&id]
+            .iter()
+            .zip(&active[&id])
+            .filter_map(|(&term, &keep)| keep.then_some(term))
+            .fold(t.tt(), |acc, v| t.and2(acc, v))
     };
     // Greatest inductive subset. Each SAT countermodel eliminates all violated
     // candidates at its destination; shrinking a source reopens its obligations.
     loop {
         let mut removed = false;
         for seg in &segments {
-            let init = pre(&mut q, seg.source, &active);
+            let init = pre(q.terms(), seg.source, &active);
             let enabled = active.get_mut(&seg.end).expect("cut");
             let terms: Vec<_> = seg
                 .post
@@ -423,9 +511,12 @@ pub(super) fn prove(
                 .collect();
             let all = q.terms().and(&terms);
             let fail = q.terms().not(all);
+            if q.terms().bool_value(fail) == Some(false) {
+                continue;
+            }
             match q.solve(&[init, seg.guard, fail])? {
                 Answer::Unsat => {}
-                Answer::Unknown(why) => return Ok(Err(why)),
+                Answer::Unknown(why) => return Ok(Err((why, q.calls()))),
                 Answer::Sat(m) => {
                     let mut changed = false;
                     for (keep, &test) in enabled.iter_mut().zip(&seg.post) {
@@ -445,46 +536,28 @@ pub(super) fn prove(
             break;
         }
     }
-    for (source, goal) in observations {
-        let init = pre(&mut q, source, &active);
-        match q.solve(&[init, goal])? {
-            Answer::Unsat => {}
-            Answer::Unknown(why) => return Ok(Err(why)),
-            Answer::Sat(_) => return Ok(Err(Unknown::Incomplete(
-                "inductive overapproximation admits the observation; no replayed counterexample"
-                    .into(),
-            ))),
-        }
-    }
-    let mut increasing = None;
-    if let Some(&cut) = cuts.first().filter(|_| cuts.len() == 1) {
-        let init = pre(&mut q, Some(cut), &active);
-        let back: Vec<_> = segments.iter().filter(|s| s.source == Some(cut)).collect();
-        'rank: for (i, p) in f.blocks[cut.0 as usize].params.iter().enumerate() {
-            for s in &back {
-                let not = q.terms().not(s.ranks[i]);
-                if !matches!(q.solve(&[init, s.guard, not])?, Answer::Unsat) {
-                    continue 'rank;
-                }
-            }
-            if !back.is_empty() {
-                increasing = Some(p.id);
-            }
-            break;
-        }
-    }
-    let invariants = candidates
-        .iter()
-        .flat_map(|(id, cs)| {
-            cs.iter()
-                .zip(&active[id])
-                .filter(|(_, on)| **on)
-                .map(move |(c, _)| format!("bb{}: {}", id.0, c.describe()))
-        })
-        .collect();
-    Ok(Ok(LoopProof {
-        invariants,
-        increasing,
-        calls: q.calls(),
-    }))
+    let observations = observations.into_iter().map(|(source, mut obs)| {
+        let t = q.terms();
+        let init = pre(t, source, &active);
+        obs.guard = t.and2(init, obs.guard);
+        obs
+    }).collect();
+    let invariants = if proof {
+        candidates
+            .iter()
+            .flat_map(|(id, cs)| {
+                cs.iter()
+                    .zip(&active[id])
+                    .filter(|(_, on)| **on)
+                    .map(move |(c, _)| format!("bb{}: {}", id.0, c.describe()))
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let ranking = rank_cut.and_then(|cut| {
+        let back: Vec<_> = segments.into_iter().filter(|s| s.source == Some(cut)).collect();
+        (!back.is_empty()).then(|| (cut, pre(q.terms(), Some(cut), &active), back))
+    });
+    Ok(Ok(InductiveProjection { query: q, observations, invariants, ranking }))
 }
