@@ -19,6 +19,8 @@ use crate::path::{
 };
 
 pub(crate) mod replay;
+mod induction;
+pub use induction::LoopProof;
 
 /// A comparison of two words of one width: equality, unsigned, or signed (two's
 /// complement at that width).
@@ -183,19 +185,35 @@ pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
     }
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
-    search(scope, at, &outputs, 0, |_, _| None)
+    search(scope, at, &outputs, 0, &mut None, |_, _| None)
 }
 
 /// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
 /// reaching it. `Witnessed` is a counterexample with both compared values. The
 /// comparison is checked against the declared widths even where `at` is unreachable.
 pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, rhs: Rhs<'_>) -> Result<Verdict, String> {
+    Ok(assert_formula(scope, at, &[vec![(operand, cmp, rhs)]])?.0)
+}
+
+/// Disjunction of conjunctions. Operand observations in a counterexample
+/// follow source order, excluding literal right-hand sides.
+pub type Atom<'a> = (&'a Operand, Cmp, Rhs<'a>);
+pub fn assert_formula(scope: &Scope<'_, '_>, at: BlockId, clauses: &[Vec<Atom<'_>>]) -> Result<(Verdict, Option<LoopProof>), String> {
     let f = scope.function();
     if f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
+    if clauses.is_empty() || clauses.iter().any(Vec::is_empty) { return Err("empty assertion clause".into()); }
+    let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
+    let mut outputs: Vec<_> = params.iter().collect();
+    let mut formula = Vec::new();
+    for clause in clauses {
+      let mut atoms = Vec::new();
+      for (operand, cmp, rhs) in clause {
+        let left = outputs.len() - params.len();
+        outputs.push(*operand);
     let width = width_at(f, operand, at)?;
-    match &rhs {
+    match rhs {
         Rhs::Constant(value) => {
             let (lo, hi) = cmp.constants(width.bits());
             if *value < lo || *value > hi {
@@ -207,30 +225,29 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
             if other_width != width {
                 return Err(format!("compared values have different widths: {} and {} bits", width.bits(), other_width.bits()));
             }
+            outputs.push(*other);
         }
     }
-    if !scope.facts().reachable(at) {
-        return Ok(Verdict::Proved);
+        atoms.push((left, *cmp, rhs, width));
+      }
+      formula.push(atoms);
     }
-    let params: Vec<Operand> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
-    let mut outputs: Vec<&Operand> = params.iter().collect();
-    outputs.push(operand);
-    match rhs {
-        Rhs::Constant(value) => search(scope, at, &outputs, 1, |q, words| {
-            let t = q.terms();
-            let c = constant(t, &value, width);
-            let holds = cmp.holds(t, words[0], c);
-            Some(t.not(holds))
-        }),
-        Rhs::Value(other) => {
-            outputs.push(other);
-            search(scope, at, &outputs, 2, |q, words| {
-                let t = q.terms();
-                let holds = cmp.holds(t, words[0], words[1]);
-                Some(t.not(holds))
-            })
+    if !scope.facts().reachable(at) { return Ok((Verdict::Proved, None)); }
+    let mut proof = None;
+    let verdict = search(scope, at, &outputs, outputs.len() - params.len(), &mut proof, |t, words| {
+        let mut holds = t.ff();
+        for clause in &formula {
+            let mut arm = t.tt();
+            for &(left, cmp, rhs, width) in clause {
+                let right = match rhs { Rhs::Constant(n) => constant(t, n, width), Rhs::Value(_) => words[left + 1] };
+                let test = cmp.holds(t, words[left], right);
+                arm = t.and2(arm, test);
+            }
+            holds = t.or2(holds, arm);
         }
-    }
+        Some(t.not(holds))
+    })?;
+    Ok((verdict, proof))
 }
 
 /// The width of `operand` at the terminator of `at`, where it must be in scope (whether
@@ -304,10 +321,28 @@ fn search(
     at: BlockId,
     outputs: &[&Operand],
     checked: usize,
-    bad: impl FnOnce(&mut Queries, &[Term]) -> Option<Term>,
+    proof: &mut Option<LoopProof>,
+    bad: impl Fn(&mut sat_smt::Terms, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
     let site = Site::Term(at);
     let encoded = path::encode_site(scope, site, outputs, false, None)?;
+    let selected = &outputs[outputs.len() - checked..];
+    let sample = || {
+        let mut t = sat_smt::Terms::new();
+        [0, 1, u64::MAX].into_iter().find_map(|seed| {
+            let w = replay::sample(scope, site, selected, seed)?;
+            let values: Vec<_> = w.values.iter().map(|b| crate::word::constant(&mut t, b)).collect();
+            let goal = bad(&mut t, &values);
+            goal.is_none_or(|x| t.bool_value(x) == Some(true)).then_some(w)
+        })
+    };
+    if matches!(encoded, Encode::Loop) {
+        if let Some(w) = sample() { return Ok(Verdict::Witnessed(w)); }
+        return match induction::prove(scope, at, selected, &bad)? {
+            Ok(report) => { *proof = Some(report); Ok(Verdict::Proved) }
+            Err(why) => Ok(Verdict::Unknown(why)),
+        };
+    }
     if let Some(why) = encoded.unknown() {
         return Ok(Verdict::Unknown(why));
     }
@@ -315,7 +350,7 @@ fn search(
     let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses } = *projection;
     let mut q = Queries::from_budget(solver, query_budget);
     let mut goal = vec![guard];
-    if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
+    if let Some(bad) = bad(q.terms(), &words[words.len() - checked..]) {
         goal.push(bad);
     }
     // Outside the imprecise part, models describe real executions.
@@ -343,6 +378,7 @@ fn search(
         Answer::Sat(model) => model,
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
     };
+    if scope.model_ram_values && let Some(w) = sample() { return Ok(Verdict::Witnessed(w)); }
     Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
         Imprecision::Independent(loss) => Unknown::Imprecise(loss),
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),

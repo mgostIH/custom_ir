@@ -734,7 +734,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
         ret %z
     }")?;
     let spin = PreparedFunction::new(Cow::Owned(spin), &image, None, false)?;
-    assert_eq!(run(&spin, BlockId(3), &value(2), Limits::default())?, Verdict::Unknown(Unknown::Loop));
+    assert_eq!(run(&spin, BlockId(3), &value(2), Limits::default())?, Verdict::Proved);
     let device = parse("fn @device() -> bv8 {
       entry:
         %d: bv8 = device_read[3, bv8]

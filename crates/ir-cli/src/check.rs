@@ -54,8 +54,9 @@ Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
                            unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
-  --assert bbN:%V[OP RHS]  %V OP RHS on every execution reaching bbN: proved (exit 0) or a
-                           counterexample with both values (exit 1). OP: == != < <= > >= (unsigned)
+  --assert bbN:%V[OP RHS]  Combine comparisons with && (higher precedence) and || at the same site.
+                           Proved on every execution reaching bbN (exit 0) or counterexample (exit 1).
+                           OP: == != < <= > >= (unsigned)
                            or s< s<= s> s>= (signed); RHS: an integer (decimal, 0x hex, or negative:
                            -1, -0x80000000) in the operand's range for OP, or another value %W (or
                            register) of the same width in scope at bbN; without OP: %V != 0. A name
@@ -131,10 +132,12 @@ pub enum Outcome {
 enum Query<'a> {
     Reach(&'a str),
     Bounds(&'a str, &'a str),
-    Assert(&'a str, &'a str, Option<(Cmp, Operand2<'a>)>),
+    Assert(&'a str, Vec<Vec<AssertionAtom<'a>>>),
     Sink(&'a str),
     DependsOn(&'a str, &'a str, &'a str),
 }
+
+type AssertionAtom<'a> = (&'a str, Cmp, Operand2<'a>);
 
 /// The right-hand side of an assertion as written.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -829,30 +832,53 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 }
                 (text, result)
             }
-            Query::Assert(at_text, value_text, relation) => {
+            Query::Assert(at_text, clauses) => {
                 let at = block(at_text)?;
-                // `%vs<0` names `%vs`: a signed operator needs a space before it.
-                let (value, value_shown) = resolve(at, value_text).map_err(|error| {
-                    let unsigned_order = relation.as_ref().is_some_and(|(cmp, _)| matches!(cmp, Cmp::Ult | Cmp::Ule | Cmp::Ugt | Cmp::Uge));
-                    if unsigned_order && value_text.trim_end().ends_with('s') && error.starts_with("unknown value") {
-                        format!("{error} (hint: add a space before signed operators like '%v s< 0')")
-                    } else {
-                        error
+                let mut operands = Vec::new();
+                let mut groups = Vec::new();
+                let mut names = Vec::new();
+                for clause in clauses {
+                    let mut group = Vec::new();
+                    let mut labels = Vec::new();
+                    for &(lhs, cmp, ref right) in clause {
+                        let (value, name) = resolve(at, lhs).map_err(|error| {
+                            if lhs.ends_with('s') && matches!(cmp, Cmp::Ult|Cmp::Ule|Cmp::Ugt|Cmp::Uge) && error.starts_with("unknown value") {
+                                format!("{error} (hint: add a space before signed operators like '%v s< 0')")
+                            } else { error }
+                        })?;
+                        let index = operands.len();
+                        operands.push(value);
+                        let label = match right {
+                            Operand2::Constant(c) => literal(cmp, c),
+                            Operand2::Value(other) => {
+                                let (v, label) = resolve(at, other)?;
+                                operands.push(v);
+                                label
+                            }
+                        };
+                        labels.push(format!("{name} {} {label}", cmp.symbol()));
+                        group.push((index, cmp, right));
                     }
-                })?;
-                let mut compared = vec![(value, value_shown)];
-                if let Some((_, Operand2::Value(text))) = relation {
-                    compared.push(resolve(at, text)?);
+                    names.push(labels.join(" && "));
+                    groups.push(group);
                 }
-                let operands: Vec<Operand> = compared.iter().map(|(operand, _)| operand.clone()).collect();
-                let name = &compared[0].1;
-                let (cmp, rhs, shown) = match relation {
-                    Some((cmp, Operand2::Constant(c))) => (*cmp, Rhs::Constant(c.clone()), format!("{name} {} {}", cmp.symbol(), literal(*cmp, c))),
-                    Some((cmp, Operand2::Value(_))) => (*cmp, Rhs::Value(&operands[1]), format!("{name} {} {}", cmp.symbol(), compared[1].1)),
-                    None => (Cmp::Ne, Rhs::constant(0), format!("{name} != 0")),
-                };
+                let shown = names.join(" || ");
+                let formula: Vec<_> = groups.iter().map(|g| g.iter().map(|&(i,cmp,r)| {
+                    (&operands[i],cmp,match r { Operand2::Value(_) => Rhs::Value(&operands[i+1]), Operand2::Constant(c) => Rhs::Constant(c.clone()) })
+                }).collect()).collect();
                 if let Some(d) = &mut data { d["predicate"] = json!(shown); }
-                let (text, result) = match check::assert(&scope, at, &operands[0], cmp, rhs)? {
+                let (verdict, proof) = check::assert_formula(&scope, at, &formula)?;
+                let (text, result) = match verdict {
+                    Verdict::Proved if proof.is_some() => {
+                        let proof = proof.expect("inductive report");
+                        decision = ("proved","inductive_proof");
+                        if let Some(d) = &mut data {
+                            d["invariants"] = json!(proof.invariants);
+                            d["strictly_increasing_backedge_lane"] = json!(proof.increasing.map(|v|v.0));
+                        }
+                        let rank = proof.increasing.map_or(String::new(), |v| format!("; backedge ranking: %{} strictly increases without wrap",v.0));
+                        (format!("PROVED (Houdini; {} solver calls{rank}); {}",proof.calls,proof.invariants.join("; ")), Outcome::Holds)
+                    }
                     Verdict::Proved => { decision = ("proved","bounded_proof"); ("PROVED".to_owned(), Outcome::Holds) }
                     Verdict::Witnessed(witness) => {
                         decision = ("refuted", "counterexample");
@@ -912,7 +938,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         if let (Some(rows),Some(mut row)) = (records.as_deref_mut(),data) {
             let (query,at,operand,input) = match query {
                 Query::Reach(b) => ("reach",*b,None,None), Query::Bounds(b,v) => ("bounds",*b,Some(*v),None),
-                Query::Assert(b,v,_) => ("assert",*b,Some(*v),None), Query::DependsOn(b,v,i) => ("depends_on",*b,Some(*v),Some(*i)),
+                Query::Assert(b,clauses) => ("assert",*b,Some(clauses[0][0].0),None), Query::DependsOn(b,v,i) => ("depends_on",*b,Some(*v),Some(*i)),
                 Query::Sink(_) => unreachable!("sink already recorded"),
             };
             row["query"]=query.into(); row["block"]=at.into(); row["operand"]=json!(operand); row["input"]=json!(input);
@@ -1289,6 +1315,15 @@ fn dependence_input(names: Option<&Names>, arch: Option<&dyn Lifter>, text: &str
 /// is `%` and a maximal run of name characters (or a register name), so the operator
 /// starts at the first character that cannot continue it.
 fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
+    let clauses = text.split("||").map(|group| group.split("&&").map(|atom| {
+        let atom = atom.trim();
+        let atom = atom.strip_prefix(at).and_then(|tail| tail.strip_prefix(':')).unwrap_or(atom);
+        assertion_atom(atom)
+    }).collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
+    Ok(Query::Assert(at, clauses))
+}
+
+fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
     const OPS: [(&str, Cmp); 10] = [
         ("s<=", Cmp::Sle), ("s>=", Cmp::Sge), ("s<", Cmp::Slt), ("s>", Cmp::Sgt),
         ("==", Cmp::Eq), ("!=", Cmp::Ne), ("<=", Cmp::Ule), (">=", Cmp::Uge), ("<", Cmp::Ult), (">", Cmp::Ugt),
@@ -1297,7 +1332,7 @@ fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
     let (value, rest) = text.split_at(value_end(text).ok_or_else(|| format!("expected a value %N, %name or register, optionally then OP RHS, got {text:?}"))?);
     let rest = rest.trim_start();
     if rest.is_empty() {
-        return Ok(Query::Assert(at, value, None));
+        return Ok((value, Cmp::Ne, Operand2::Constant(BigInt::from(0))));
     }
     let Some(&(op, cmp)) = OPS.iter().find(|(op, _)| rest.starts_with(op)) else {
         return Err(format!("expected an operator (== != < <= > >= s< s<= s> s>=) after {value}, got {rest:?}"));
@@ -1309,7 +1344,7 @@ fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Query<'a>, String> {
         None if rhs.starts_with('%') => return Err(format!("expected a value %W after {op}, got {rhs:?}")),
         None => Operand2::Constant(integer(rhs)?),
     };
-    Ok(Query::Assert(at, value, Some((cmp, rhs))))
+    Ok((value, cmp, rhs))
 }
 
 /// The end of the `%name`, or of the register name (`regN` or a GBA name), at the start
@@ -1496,13 +1531,9 @@ mod tests {
             ("%vs<0", "%vs", Cmp::Ult, c(0)),
             ("%v s<0", "%v", Cmp::Slt, c(0)),
         ] {
-            let Query::Assert("bb2", got_value, Some(got)) = assertion("bb2", text)? else {
-                return Err(format!("{text}: not an assertion at bb2"));
-            };
-            assert_eq!((got_value, got), (value, (cmp, rhs)), "{text}");
+            assert_eq!(assertion_atom(text)?, (value, cmp, rhs), "{text}");
         }
-        assert!(matches!(assertion("bb0", "%4")?, Query::Assert(_, "%4", None)));
-        assert!(matches!(assertion("bb0", " %low ")?, Query::Assert(_, "%low", None)));
+        assert_eq!(assertion_atom(" %low ")?, ("%low", Cmp::Ne, c(0)));
         for bad in ["%4 <", "% < 1", "%4 = 1", "%4 <> 1", "%4 < --1", "%4 < -", "%4 < +-1", "%4 < 0x", "%4 < 0x+1", "%4 < 1 2",
             "%4 < 1_0", "%4 < %", "%4 < %5 + 1", "4 < 1", "%4 s 1", "%4 =< 1", "%v<=s1"]
         {

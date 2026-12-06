@@ -547,11 +547,16 @@ impl Tally {
 }
 
 fn observations(f: &Function, case: &Case) -> (BlockId, Operand, Vary) {
-    let at = BlockId((case.index.wrapping_add(case.seed as usize) % f.blocks.len()) as u32);
+    let random = case.index.wrapping_add(case.seed as usize) % f.blocks.len();
+    let at = BlockId(if case.shape == Shape::Loop {
+        f.blocks.iter().position(|b| matches!(b.term, Term::Return(_))).unwrap_or(random)
+    } else { random } as u32);
     let block = &f.blocks[at.0 as usize];
     let param = Operand::Value(f.params[0].id);
     let op = if case.shape == Shape::Fault {
         param
+    } else if case.shape == Shape::Loop && let Term::Return(words) = &block.term && let Some(value) = words.first() {
+        value.clone()
     } else if let Term::BranchIf { cond, .. } = &block.term {
         // Exercise some actual expressions, not only free input bounds.
         cond.clone()
