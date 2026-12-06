@@ -279,10 +279,16 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     use ir_index::{Completeness, EdgeKind, IndirectRecord, SiteKind, SiteOrigin};
 
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @fixture() -> () { entry: call 1:bv32, 7:bv32, resume\n resume: ret }")?);
+    discovery.functions.insert(ENTRY, parse("fn @fixture(%p: bv1, %dest: bv32) -> () {
+        entry: call 1:bv32, 7:bv32, predicate
+        predicate: br_if %p, taken, skipped
+        taken: indirect_jump 1:bv32, %dest
+        skipped: indirect_jump 1:bv32, 0x08000018:bv32 }")?);
     discovery.provenance.insert(ENTRY, [
         (Site::Term(BlockId(0)), vec![source(0x10), source(0x12)].into()),
-        (Site::Term(BlockId(1)), vec![source(0x10), source(0x12)].into()),
+        (Site::Term(BlockId(1)), vec![source(0x14)].into()),
+        (Site::Term(BlockId(2)), vec![source(0x14)].into()),
+        (Site::Term(BlockId(3)), vec![source(0x14)].into()),
     ].into());
     let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
     let sha1 = "34".repeat(20);
@@ -295,6 +301,9 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
                 IndirectRecord { block: Some(1), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
                     origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
                     reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new() },
+                IndirectRecord { block: Some(0), source: Some(at(0x14).into()), kind: SiteKind::IndirectJump,
+                    origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
+                    reason: Some("unclassified_origin".into()), targets: Vec::new() },
                 IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
                     origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive, location: None,
                     reason: None, targets: vec![at(0x40).into()] },
@@ -316,6 +325,8 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     let out = String::from_utf8(out)?;
     assert!(!out.contains("bounded test bytes"), "{out}");
     assert!(out.contains("bb0 0x8000010/1 ComputedCall Field Open targets=0 from 0x3020"), "{out}");
+    let taken = out.lines().find(|line| line.contains("0x8000014/1 IndirectJump")).ok_or("missing jump site")?;
+    assert!(taken.trim_start().starts_with("bb2 0x8000014/1"), "{taken}");
     assert!(out.contains("no_live_block no_pc IndirectJump Unclassified Exhaustive targets=1 0x8000040/1"), "{out}");
     assert!(!out.contains("0x8000044/1"), "{out}");
     Ok(())

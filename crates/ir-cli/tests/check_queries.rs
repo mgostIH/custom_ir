@@ -56,6 +56,11 @@ fn return_selector_uses_the_unique_current_exit() {
     assert_eq!(v["verdict"], "holds");
     let labeled = Fixture::new("return-label", "fn @f() -> () { entry: jump return\n return: indirect_jump 1:bv32, 0x104:bv32 }");
     assert!(labeled.check(&["--reach","return"], 0).contains("REACHABLE"));
+    let tail = Fixture::new("return-or-tail", "fn @f(%p: bv1) -> () {
+        entry: br_if %p, return, tail
+        return: ret
+        tail: indirect_jump 1:bv32, 0x104:bv32 }");
+    assert!(tail.check(&["--reach","return"], 0).contains("REACHABLE"));
     let two = Fixture::new("two-returns", DISPATCH);
     let r = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check","--ir"]).arg(&two.0)
         .args(["--reach","return","--format","json"]).output().expect("run check");

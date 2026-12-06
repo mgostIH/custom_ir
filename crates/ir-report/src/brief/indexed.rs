@@ -102,6 +102,9 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
                 && let Some(body) = input.functions.get(&owner).and_then(|f| f.blocks.get(block.0 as usize)) {
                 let call = match body.term {
                     ir_core::ast::Term::Call { .. } => true,
+                    // A predicated jump's skipped path can leave the admitted
+                    // range as an unlinked, fixed-target fallthrough at the same PC.
+                    ir_core::ast::Term::IndirectJump { context: ir_core::ast::Operand::Imm(_), target: ir_core::ast::Operand::Imm(_) } => continue,
                     ir_core::ast::Term::IndirectJump { .. } => false,
                     ir_core::ast::Term::Jump(_) | ir_core::ast::Term::BranchIf { .. }
                     | ir_core::ast::Term::Return(_) | ir_core::ast::Term::TrapExit(_) => continue,

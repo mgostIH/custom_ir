@@ -716,11 +716,12 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             return names.and_then(|n| n.blocks.get("return")).copied().ok_or_else(||
                 "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned());
         };
-        if function.blocks.iter().enumerate().any(|(n,b)| matches!(b.term, Term::IndirectJump { .. })
+        let literal = names.and_then(|n| n.blocks.get("return")).copied();
+        if literal != Some(at) && function.blocks.iter().enumerate().any(|(n,b)| matches!(b.term, Term::IndirectJump { .. })
             && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&BlockId(n as u32)))) {
             return Err("unclassified indirect exit; select an explicit bbN".to_owned());
         }
-        if exits.next().is_some() || names.and_then(|n| n.blocks.get("return")).is_some_and(|&label| label != at) {
+        if exits.next().is_some() || literal.is_some_and(|label| label != at) {
             return Err("ambiguous return target; select the desired bbN".to_owned());
         }
         Ok(at)
