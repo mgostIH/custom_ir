@@ -1,9 +1,11 @@
 //! Contract-bound active recovery of a finite, observable state register in RAM.
+use ir_core::ast::Width;
 use ir_core::{
     ast::{Access, Bits, BlockId, Endian, Function, Op, Operand, RegId, Term},
     provenance::Site,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
+use ir_sat::machine::Domain;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -13,12 +15,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+mod symbolic;
 #[cfg(test)]
 mod tests;
 mod tree;
 mod wire;
 
-pub(super) const USAGE: &str = "Usage: custom-ir learn MACHINE.json [--rom IMAGE --project DIR] [--format text|json]\n\nDeclare initial, state {address,width}, inputs [{name,address,width,values}], optional reset memory [{address,width,value}], registers, result_register and link_register. Addresses and values accept unsigned integers or hex strings. Register names require abi (o32 or aapcs; --rom implies o32). Supply handlers and bodies {pc:IR_file}, or an admitted immutable table {address,count}. assume_disjoint explicitly abstracts listed open helpers. private_stack declares that ABI-private local slots cannot overlap state. Only the state cell persists; unspecified RAM/registers reset to zero.";
+pub(super) const USAGE: &str = "Usage: custom-ir learn MACHINE.json [--rom IMAGE --project DIR] [--format text|json]\n\nDeclare initial, state {address,width}, inputs [{name,address,width,values|range|domain}], optional reset memory [{address,width,value}], registers, result_register and link_register. An inclusive range [lo,hi] or domain \"full\" selects symbolic equivalence against lifted IR; values-only contracts use finite ir-eval equivalence. Addresses and values accept unsigned integers or hex strings. Register names require abi (o32 or aapcs; --rom implies o32). Supply handlers and bodies {pc:IR_file}, or an admitted immutable table {address,count}. assume_disjoint explicitly abstracts listed open helpers. private_stack declares that ABI-private local slots cannot overlap state. Only the state cell persists; unspecified RAM/registers reset to zero.";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -56,8 +59,20 @@ struct Input {
     #[serde(deserialize_with = "wire::scalar")]
     address: u64,
     width: u16,
-    #[serde(deserialize_with = "wire::numbers")]
-    values: Vec<u64>,
+    #[serde(
+        default,
+        deserialize_with = "wire::optional_numbers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    values: Option<Vec<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "wire::optional_numbers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    range: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -187,8 +202,13 @@ impl MachineEnv for Bus<'_> {
                     .store(c, v.low_u64(), access.endian == Endian::Big)?;
                 None
             }
-            Event::ReadReg(..) | Event::WriteReg(..) | Event::ReadInput(..) | Event::DeviceRead(..) |
-            Event::DeviceWrite(..) | Event::Trap(_) | Event::Barrier(_) => return Err(format!("unmodeled machine event {e:?}")),
+            Event::ReadReg(..)
+            | Event::WriteReg(..)
+            | Event::ReadInput(..)
+            | Event::DeviceRead(..)
+            | Event::DeviceWrite(..)
+            | Event::Trap(_)
+            | Event::Barrier(_) => return Err(format!("unmodeled machine event {e:?}")),
         })
     }
 }
@@ -202,33 +222,72 @@ fn classify(f: &Function, c: &Contract) -> Result<Helper, String> {
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
         for (i, inst) in b.insts.iter().enumerate() {
-            if inst.op.is_pure() || matches!(inst.op, Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::Trap(_)) { continue; }
-            let Op::WriteMem(access) = inst.op else { return Ok(Helper::Execute); };
+            if inst.op.is_pure()
+                || matches!(inst.op, Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_))
+                || matches!((&inst.op, &b.term), (Op::Trap(r), Term::TrapExit(e))
+                    if r == e && *r != ir_core::ast::TrapReason::Unimplemented)
+            {
+                continue;
+            }
+            let Op::WriteMem(access) = inst.op else {
+                return Ok(Helper::Execute);
+            };
             if let Operand::Imm(p) = &inst.args[0] {
-                if p.width().bits() <= 64 && c.state.overlaps(Cell { address: p.low_u64(), width: access.width.bits() }) == Ok(false) { continue; }
+                if p.width().bits() <= 64
+                    && c.state.overlaps(Cell {
+                        address: p.low_u64(),
+                        width: access.width.bits(),
+                    }) == Ok(false)
+                {
+                    continue;
+                }
                 return Ok(Helper::Execute);
             }
-            let Some(abi) = c.abi.filter(|_| c.private_stack) else { return Ok(Helper::Execute); };
-            if frame.is_none() { frame = Some(frame::recover(f, abi.frame())?); }
+            let Some(abi) = c.abi.filter(|_| c.private_stack) else {
+                return Ok(Helper::Execute);
+            };
+            if frame.is_none() {
+                frame = Some(frame::recover(f, abi.frame())?);
+            }
             let site = Site::Inst(id, i);
-            if !frame.as_ref().is_some_and(|fr| fr.slots.values().any(|s|
-                s.kind == SlotKind::Local && s.lifetime == SlotLifetime::NonEscaping &&
-                s.offset <= -i64::from(s.width.bits().div_ceil(8)) && s.writes.contains(&site)
-            )) { return Ok(Helper::Execute); }
+            if !frame.as_ref().is_some_and(|fr| {
+                fr.slots.values().any(|s| {
+                    s.kind == SlotKind::Local
+                        && s.lifetime == SlotLifetime::NonEscaping
+                        && s.offset <= -i64::from(s.width.bits().div_ceil(8))
+                        && s.writes.contains(&site)
+                })
+            }) {
+                return Ok(Helper::Execute);
+            }
             conditional = true;
         }
         match b.term {
+            Term::TrapExit(ir_core::ast::TrapReason::Unimplemented) => return Ok(Helper::Execute),
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => {}
             Term::IndirectJump { .. } => {
-                let Some(abi) = c.abi.filter(|_| c.private_stack) else { return Ok(Helper::Execute); };
-                if frame.is_none() { frame = Some(frame::recover(f, abi.frame())?); }
-                if !frame.as_ref().is_some_and(|fr| fr.machine_returns.contains_key(&id)) { return Ok(Helper::Execute); }
+                let Some(abi) = c.abi.filter(|_| c.private_stack) else {
+                    return Ok(Helper::Execute);
+                };
+                if frame.is_none() {
+                    frame = Some(frame::recover(f, abi.frame())?);
+                }
+                if !frame
+                    .as_ref()
+                    .is_some_and(|fr| fr.machine_returns.contains_key(&id))
+                {
+                    return Ok(Helper::Execute);
+                }
                 conditional = true;
             }
             Term::Call { .. } => return Ok(Helper::Execute),
         }
     }
-    Ok(if conditional { Helper::Private } else { Helper::Disjoint })
+    Ok(if conditional {
+        Helper::Private
+    } else {
+        Helper::Disjoint
+    })
 }
 fn read_result(f: &Function, entry: BlockId, reg: u16) -> bool {
     let mut pending = vec![entry];
@@ -239,9 +298,13 @@ fn read_result(f: &Function, entry: BlockId, reg: u16) -> bool {
         }
         let b = &f.blocks[at.0 as usize];
         match b.insts.iter().find_map(|i| {
-            if matches!(i.op, Op::ReadReg(r, _) if r.0 == reg) { Some(true) }
-            else if matches!(i.op, Op::WriteReg(r, _) if r.0 == reg) { Some(false) }
-            else { None }
+            if matches!(i.op, Op::ReadReg(r, _) if r.0 == reg) {
+                Some(true)
+            } else if matches!(i.op, Op::WriteReg(r, _) if r.0 == reg) {
+                Some(false)
+            } else {
+                None
+            }
         }) {
             Some(true) => return true,
             Some(false) => {}
@@ -266,16 +329,34 @@ struct Machine<'a> {
     result: u16,
     mode: BTreeMap<u64, Helper>,
     predicates: BTreeMap<(u64, BlockId), usize>,
-    axes: Vec<(String, Vec<u64>)>,
+    names: Vec<String>,
+    axes: Vec<(Width, Domain)>,
 }
 impl<'a> Machine<'a> {
+    fn finite_axes(&self) -> Option<Vec<(String, Vec<u64>)>> {
+        self.names
+            .iter()
+            .zip(&self.axes)
+            .map(|(name, (_, d))| match d {
+                Domain::Values(v) => Some((name.clone(), v.clone())),
+                Domain::Range(..) => None,
+            })
+            .collect()
+    }
     fn new(c: &'a Contract, p: &'a Program) -> Result<Self, String> {
-        if c.private_stack && c.abi.is_none() { return Err("private_stack requires a known ABI".into()); }
+        if c.private_stack && c.abi.is_none() {
+            return Err("private_stack requires a known ABI".into());
+        }
         let link = c.link_register.resolve(c.abi)?;
         let result = c.result_register.resolve(c.abi)?;
         let mut registers = BTreeMap::new();
         for (name, &v) in &c.registers {
-            if registers.insert(RegId(wire::register(name, c.abi)?), v).is_some() { return Err("duplicate reset register".into()); }
+            if registers
+                .insert(RegId(wire::register(name, c.abi)?), v)
+                .is_some()
+            {
+                return Err("duplicate reset register".into());
+            }
         }
         if p.handlers.is_empty()
             || p.handlers.len() > 64
@@ -285,19 +366,37 @@ impl<'a> Machine<'a> {
         }
         let mut cells = vec![c.state];
         let mut axes = Vec::new();
+        let mut axis_names = Vec::new();
         let mut names = BTreeSet::new();
         for i in &c.inputs {
-            if i.name.is_empty()
-                || !names.insert(&i.name)
-                || i.name.starts_with("call_ret@")
-                || i.values.is_empty()
-            {
+            if i.name.is_empty() || !names.insert(&i.name) || i.name.starts_with("call_ret@") {
                 return Err("empty or duplicate input dimension".into());
             }
-            let mut vs = i.values.clone();
-            vs.sort_unstable();
-            vs.dedup();
-            axes.push((i.name.clone(), vs));
+            Cell {
+                address: i.address,
+                width: i.width,
+            }
+            .end()?;
+            let width = Width::new(i.width).ok_or("invalid input width")?;
+            let max = u64::MAX >> (64 - i.width);
+            let set = match (&i.values, i.range.as_deref(), i.domain.as_deref()) {
+                (Some(v), None, None) if !v.is_empty() && v.iter().all(|n| *n <= max) => {
+                    let mut vs = v.clone();
+                    vs.sort_unstable();
+                    vs.dedup();
+                    Domain::Values(vs)
+                }
+                (None, Some([lo, hi]), None) if lo <= hi && *hi <= max => Domain::Range(*lo, *hi),
+                (None, None, Some("full")) => Domain::Range(0, max),
+                _ => {
+                    return Err(format!(
+                        "{}: specify exactly one nonempty in-width values, inclusive range, or domain \"full\"",
+                        i.name
+                    ));
+                }
+            };
+            axes.push((width, set));
+            axis_names.push(i.name.clone());
             cells.push(Cell {
                 address: i.address,
                 width: i.width,
@@ -329,6 +428,7 @@ impl<'a> Machine<'a> {
         let mut mode = BTreeMap::new();
         let mut predicates = BTreeMap::new();
         let mut dims = BTreeMap::new();
+        let symbolic = axes.iter().any(|(_, d)| matches!(d, Domain::Range(..)));
         let mut pending = p.handlers.clone();
         let mut seen = BTreeSet::new();
         let mut open = BTreeSet::new();
@@ -347,40 +447,56 @@ impl<'a> Machine<'a> {
                     continue;
                 };
                 let (Operand::Imm(ctx), Operand::Imm(target)) = (context, target) else {
-                    open.insert(format!("indirect at {pc:#x} bb{n}")); continue;
+                    open.insert(format!("indirect at {pc:#x} bb{n}"));
+                    continue;
                 };
                 if ctx.low_u64() != 0 {
-                    open.insert(format!("context {:#x} at {pc:#x} bb{n}", ctx.low_u64())); continue;
+                    open.insert(format!("context {:#x} at {pc:#x} bb{n}", ctx.low_u64()));
+                    continue;
                 }
                 let dest = target.low_u64();
                 let kind = if let Some(body) = p.bodies.get(&dest) {
-                    if let Some(&known) = mode.get(&dest) { known } else { classify(body, c)? }
+                    if let Some(&known) = mode.get(&dest) {
+                        known
+                    } else {
+                        classify(body, c)?
+                    }
                 } else if c.assume_disjoint.contains(&dest) {
                     Helper::Assumed
                 } else {
-                    open.insert(format!("{dest:#x}")); continue;
+                    open.insert(format!("{dest:#x}"));
+                    continue;
                 };
                 mode.insert(dest, kind);
                 if matches!(kind, Helper::Execute) {
                     pending.push(dest);
-                } else if read_result(f, continuation.block, result) {
+                } else if symbolic || read_result(f, continuation.block, result) {
                     let j = *dims.entry(dest).or_insert_with(|| {
                         let j = axes.len();
-                        axes.push((format!("call_ret@{dest:#x}"), vec![0, 1]));
+                        axis_names.push(format!("call_ret@{dest:#x}"));
+                        axes.push((Width::B1, Domain::Values(vec![0, 1])));
                         j
                     });
                     predicates.insert((pc, BlockId(n as u32)), j);
                 }
             }
         }
-        if !open.is_empty() { return Err(format!("open helpers: {}; supply bodies or explicitly assume_disjoint for direct targets", open.into_iter().collect::<Vec<_>>().join(", "))); }
+        if !open.is_empty() {
+            return Err(format!(
+                "open helpers: {}; supply bodies or explicitly assume_disjoint for direct targets",
+                open.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
         Ok(Self {
             contract: c,
             program: p,
-            registers, result, link,
+            registers,
+            result,
+            link,
             exe,
             mode,
             predicates,
+            names: axis_names,
             axes,
         })
     }
@@ -505,7 +621,9 @@ pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String>
         (Some(r), Some(dir), Some(t))
             if c.handlers.is_empty() && c.bodies.is_empty() && c.big_endian =>
         {
-            if c.abi.is_some_and(|a| a != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
+            if c.abi.is_some_and(|a| a != wire::Abi::O32) {
+                return Err("ROM table requires o32 ABI".into());
+            }
             c.abi = Some(wire::Abi::O32);
             crate::n64::learning::load(r, dir, t, &c.assume_disjoint)?
         }
@@ -528,7 +646,6 @@ pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String>
         ),
     };
     let m = Machine::new(&c, &p)?;
-    let tree = tree::learn(c.initial, &m.axes, |s, l| m.step(s, l))?;
     let helpers: BTreeMap<_, _> = m
         .mode
         .iter()
@@ -544,7 +661,11 @@ pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String>
             )
         })
         .collect();
+    let Some(axes) = m.finite_axes() else {
+        return symbolic::run(&m, helpers, format, out);
+    };
+    let tree = tree::learn(c.initial, &axes, |s, l| m.step(s, l))?;
     let scope = "finite reset alphabet: only the state field persists; uninitialized RAM/registers zero; abstract helpers return normally, preserve all other memory/registers, and emit the call label; predicate returns are per-target 0/1 per tick. SAT equivalence against the enumerated ir-eval transition relation, not unrestricted firmware equivalence";
-    match format{"json"=>{serde_json::to_writer_pretty(&mut *out,&json!({"format":"custom-ir-machine-v1","scope":scope,"contract":c,"axes":m.axes,"helpers":helpers,"machine":tree})).map_err(|e|e.to_string())?;writeln!(out)},"text"=>{writeln!(out,"{scope}\n{} membership queries; {} SAT equivalence queries; {} replayed counterexamples",tree.membership_queries,tree.equivalence_queries,tree.replayed_counterexamples.len()).map_err(|e|e.to_string())?;
+    match format{"json"=>{serde_json::to_writer_pretty(&mut *out,&json!({"format":"custom-ir-machine-v1","scope":scope,"contract":c,"axes":axes,"helpers":helpers,"machine":tree})).map_err(|e|e.to_string())?;writeln!(out)},"text"=>{writeln!(out,"{scope}\n{} membership queries; {} SAT equivalence queries; {} replayed counterexamples",tree.membership_queries,tree.equivalence_queries,tree.replayed_counterexamples.len()).map_err(|e|e.to_string())?;
         for (pc,kind) in helpers{writeln!(out,"helper {pc}: {kind}").map_err(|e|e.to_string())?;}for row in tree.transitions{writeln!(out,"{} -- {:?} --> {}; emits: {}",row.state,row.guard,row.output.next,row.output.emits.join(", ")).map_err(|e|e.to_string())?;}Ok(())},_=>return Err("expected --format text or json".into())}.map_err(|e:std::io::Error|e.to_string())
 }

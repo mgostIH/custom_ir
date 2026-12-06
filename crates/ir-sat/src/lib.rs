@@ -7,6 +7,7 @@ pub mod concolic;
 pub mod dep;
 pub mod dossier;
 pub mod equiv;
+pub mod machine;
 pub mod path;
 pub mod resolve;
 pub mod sink;

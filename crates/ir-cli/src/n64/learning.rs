@@ -12,7 +12,12 @@ use ir_core::{
 use ir_passes::ReadOnlyImage;
 use std::{collections::BTreeSet, path::Path};
 
-pub(crate) fn load(path: &Path, dir: &Path, table: &Table, assumed: &BTreeSet<u64>) -> Result<Program, String> {
+pub(crate) fn load(
+    path: &Path,
+    dir: &Path,
+    table: &Table,
+    assumed: &BTreeSet<u64>,
+) -> Result<Program, String> {
     let rom = image::Image::read(path)?;
     let project = Project::load(dir)?;
     project.check_image(&dossier::sha1_hex(rom.sha1), "mips", "o32")?;
@@ -57,12 +62,15 @@ pub(crate) fn load(path: &Path, dir: &Path, table: &Table, assumed: &BTreeSet<u6
         p.handlers.push(pc);
     }
     let mut pending = p.handlers.clone();
+    let mut attempted = BTreeSet::new();
     while let Some(pc) = pending.pop() {
-        if p.bodies.contains_key(&pc) {
+        if !attempted.insert(pc) {
             continue;
         }
-        if p.bodies.len() >= 128 {
-            return Err(format!("transitive helper body budget (128) exhausted lifting {pc:#x}; narrow code or explicitly classify open calls"));
+        if attempted.len() > 128 {
+            return Err(format!(
+                "transitive helper body budget (128) exhausted lifting {pc:#x}; narrow code or explicitly classify open calls"
+            ));
         }
         let root = Address { pc, context: MIPS };
         let decode = |a| match code_end(&code, a) {
@@ -80,10 +88,13 @@ pub(crate) fn load(path: &Path, dir: &Path, table: &Table, assumed: &BTreeSet<u6
             decode,
             None,
         )?;
-        let f = d
-            .functions
-            .remove(&root)
-            .ok_or_else(|| format!("missing handler {pc:#x}"))?;
+        let Some(f) = d.functions.remove(&root) else {
+            if p.handlers.contains(&pc) {
+                return Err(format!("missing handler {pc:#x}"));
+            }
+            // Let machine classification report this open helper with its peers.
+            continue;
+        };
         for b in &f.blocks {
             if let Term::Call {
                 context: Operand::Imm(c),
