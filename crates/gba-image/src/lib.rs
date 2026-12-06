@@ -3,7 +3,7 @@
 //! index and report types are built from these by their consumers.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,9 @@ use object::{
 
 pub const ROM: u64 = 0x0800_0000;
 pub const ROM_END: u64 = 0x0a00_0000;
+/// An unstripped ELF can include non-ROM debug, symbol and string tables.
+pub const MAX_ELF_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_ROM_BYTES: usize = (ROM_END - ROM) as usize;
 // The cartridge entry branch itself is not patched by gbafix.
 pub const OVERLAY_START: u64 = ROM + 4;
 pub const HEADER_END: u64 = ROM + 0xc0;
@@ -46,16 +49,16 @@ pub struct Images {
 }
 
 pub fn read_images(dir: &Path) -> Result<Option<Images>, String> {
-    let read = |name| {
+    let read = |name, limit| {
         let path = dir.join(name);
-        match fs::read(&path) {
+        match ir_core::io::read_file(&path, limit) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!("{}: {err}", path.display())),
         }
     };
-    let Some(elf) = read("pokeemerald.elf")? else { return Ok(None) };
-    Ok(read("pokeemerald.gba")?.map(|rom| Images { elf, rom }))
+    let Some(elf) = read("pokeemerald.elf", MAX_ELF_BYTES)? else { return Ok(None) };
+    Ok(read("pokeemerald.gba", MAX_ROM_BYTES)?.map(|rom| Images { elf, rom }))
 }
 
 pub fn parse_elf(bytes: &[u8]) -> Result<Elf<'_>, String> {

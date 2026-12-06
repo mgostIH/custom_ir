@@ -174,7 +174,7 @@ pub fn saturate_with_pack_sources(
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
     transform_with_sources(f, source, |op| !op.is_total_pure(),
-        |f| super::saturate::saturate_with_packs(f, facts, packs), |_, _| None)
+        |f| super::saturate::saturate_with_packs(f, facts, packs).map(|_| ()), |_, _| None)
 }
 
 /// Opt-in compiler/ISA presentation pass. Local value numbering after extraction

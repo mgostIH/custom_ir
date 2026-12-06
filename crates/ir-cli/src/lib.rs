@@ -4,6 +4,7 @@
 //! in `ir_index::driver`. Real Emerald runs resolve their checkout with
 //! [`gba_image::checkout`]: `--checkout DIR`, else `$POKEEMERALD_DIR`.
 use std::{
+    borrow::Cow,
     ffi::OsString,
     io::{self, Write},
     process::ExitCode,
@@ -49,13 +50,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let command = args.next();
     let rest: Vec<OsString> = args.collect();
-    match command.as_ref().map(|c| c.to_str()) {
-        None | Some(Some("help" | "--help" | "-h")) => help(rest.first()),
-        Some(Some("inspect")) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
-        Some(Some("query")) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
+    match command.as_ref().map(|c| (c.to_str(), c)) {
+        None | Some((Some("help" | "--help" | "-h"), _)) => help(rest.first()),
+        Some((Some("inspect"), _)) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
+        Some((Some("query"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
             help(Some(&OsString::from("query")))
         }
-        Some(Some("query")) => {
+        Some((Some("query"), _)) => {
             let Some((index, queries)) = strings(rest).ok().and_then(|args| {
                 let (index, queries) = args.split_first()?;
                 (!index.starts_with('-')).then(|| (index.clone(), queries.to_vec()))
@@ -65,11 +66,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             let args = ["--query-index".to_owned(), index].into_iter().chain(queries);
             finish("query", stdout(|out| inspect::run_to(args, out)))
         }
-        Some(Some("n64")) => finish("n64", stdout(|out| {
+        Some((Some("n64"), _)) => finish("n64", stdout(|out| {
             n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
         })),
-        Some(Some("verify")) => {
-            let args = match strings(rest) {
+        Some((Some("verify"), _)) => {
+            let args = match verdict_args(&rest, verify::write_error) {
                 Ok(args) => args,
                 Err(error) => return verify_failed(&error),
             };
@@ -82,8 +83,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(verify::Outcome::NotProved) => ExitCode::from(2),
             }
         }
-        Some(Some("check")) => {
-            let args = match strings(rest) {
+        Some((Some("check"), _)) => {
+            let args = match verdict_args(&rest, check::write_error) {
                 Ok(args) => args,
                 Err(error) => return check_failed(&error),
             };
@@ -94,31 +95,31 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(check::Outcome::Unknown) => ExitCode::from(2),
             }
         }
-        Some(other) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
+        Some((_, other)) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     }
 }
 
 fn help(command: Option<&OsString>) -> ExitCode {
-    let text = match command.map(|c| c.to_str()) {
+    let text = match command.map(|c| (c.to_str(), c)) {
         None => USAGE,
-        Some(Some("inspect")) => {
+        Some((Some("inspect"), _)) => {
             return finish("help", stdout(|out| inspect::run_to(["--help".to_owned()].into_iter(), out)));
         }
-        Some(Some("query")) => {
+        Some((Some("query"), _)) => {
             return finish("help", stdout(|out| {
                 writeln!(out, "{QUERY_USAGE}\n{}", ir_index::driver::QUERY_USAGE).map_err(|e| e.to_string())
             }));
         }
-        Some(Some("verify")) => {
+        Some((Some("verify"), _)) => {
             let mut sink = Vec::new();
             return match verify::run_to(&["--help"], &mut sink) {
                 Ok(_) => finish("help", stdout(|out| out.write_all(&sink).map_err(|e| e.to_string()))),
                 Err(error) => verify_failed(&error.to_string()),
             };
         }
-        Some(Some("check")) => check::USAGE,
-        Some(Some("n64")) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
-        Some(other) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
+        Some((Some("check"), _)) => check::USAGE,
+        Some((Some("n64"), _)) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
+        Some((_, other)) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     };
     finish("help", stdout(|out| writeln!(out, "{text}").map_err(|e| e.to_string())))
 }
@@ -127,6 +128,30 @@ fn strings(args: Vec<OsString>) -> Result<Vec<String>, String> {
     args.into_iter()
         .map(|arg| arg.into_string().map_err(|arg| format!("argument {arg:?} is not UTF-8")))
         .collect()
+}
+
+fn verdict_args<'a>(
+    rest: &'a [OsString],
+    emit_error: impl FnOnce(&[Cow<'a, str>], &mut CliOutput<io::StdoutLock<'static>>, &str) -> Result<(), String>,
+) -> Result<Vec<&'a str>, String> {
+    let args: Result<Vec<_>, _> = rest.iter().map(|arg| {
+        arg.to_str().ok_or_else(|| format!("argument {arg:?} is not UTF-8"))
+    }).collect();
+    if let Err(error) = &args
+        && wants_json(rest.iter().map(|arg| arg.to_str())) {
+        let display: Vec<_> = rest.iter().map(|arg| arg.to_string_lossy()).collect();
+        stdout(|out| emit_error(&display, out, error))?;
+    }
+    args
+}
+
+fn wants_json<'a>(args: impl Iterator<Item = Option<&'a str>>) -> bool {
+    // Detect the request even when parsing fails before reaching --format.
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == Some("--format") && args.peek() == Some(&Some("json")) { return true; }
+    }
+    false
 }
 
 fn stdout(render: impl FnOnce(&mut CliOutput<io::StdoutLock<'static>>) -> Result<(), String>) -> Result<(), String> {

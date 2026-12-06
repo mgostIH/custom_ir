@@ -23,7 +23,7 @@ use crate::frontier::{back_edge, rpo_ranks};
 use crate::spec::{
     Case, Contract, CutState, CutValue, ExactLimits, LoopAnnotation, Measure, Obligation, Predicate, StepReplay,
     Verdict,
-    native::{cut_trace, sample_cases},
+    native::{CutTraceEnd, cut_trace, sample_cases},
 };
 
 /// Bounds of one synthesis.
@@ -55,6 +55,9 @@ impl Default for HoudiniOptions {
 pub struct HoudiniStats {
     /// Cut point states the concrete runs recorded.
     pub cut_states: usize,
+    /// Concrete runs that stopped at the cut visit limit or interpreter block limit.
+    pub visit_limited_runs: usize,
+    pub block_limited_runs: usize,
     /// Candidate clauses evaluated, true in every run (up to
     /// [`HoudiniOptions::max_clauses`]), and eligible but past that limit (not kept),
     /// in generation or in restoration.
@@ -536,13 +539,18 @@ pub(crate) fn synthesize(
     let mut runs: Vec<Vec<(usize, Vec<u64>)>> = Vec::new();
     for case in sample_cases(&base, options.seed, options.runs) {
         let trace = cut_trace(binary, &base, &case, &plan.cuts, options.max_visits, options.block_budget)?;
-        let mut run = Vec::with_capacity(trace.len());
-        for cut in &trace {
+        match trace.end {
+            CutTraceEnd::VisitLimit => stats.visit_limited_runs += 1,
+            CutTraceEnd::BlockLimit => stats.block_limited_runs += 1,
+            CutTraceEnd::Finished => {}
+        }
+        let mut run = Vec::with_capacity(trace.visits.len());
+        for cut in &trace.visits {
             let v = concrete(&base, cut.header, &case, cut, &values[&cut.header])?;
             states.entry(cut.header).or_default().push(v.clone());
             run.push((cut.header, v));
         }
-        stats.cut_states += trace.len();
+        stats.cut_states += trace.visits.len();
         runs.push(run);
     }
     let mut clauses: BTreeMap<usize, Vec<Clause>> = BTreeMap::new();

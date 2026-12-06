@@ -25,7 +25,8 @@ Choose one source:\n\
 Options:\n\
   --format text|json                       versioned machine-readable evidence; text is the default\n\
   --require exact-total                    exit 2 unless exact equivalence with termination was proved\n\
-  --scaffold-contract                      print editable AAPCS starter JSON for an ELF entry or --demo\n\
+  --scaffold-contract                      print editable AAPCS starter JSON (no proof)\n\
+                                           --real [--checkout DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
@@ -71,7 +72,7 @@ Options:\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
   --lift-budget N                          maximum decoded windows (default 4096)\n\
   --assume-aligned-loads                   GBA view requiring naturally aligned dynamic loads\n\
-  --real [--checkout DIR]                  demo on pokeemerald.elf/.gba in DIR (default: $POKEEMERALD_DIR)\n\
+  --real [--checkout DIR]                  use pokeemerald.elf/.gba in DIR (default: $POKEEMERALD_DIR)\n\
   --help                                   show usage and interface JSON format\n\
 \n\
 Real checksum example: --demo CalculateChecksum --real --fuzz";

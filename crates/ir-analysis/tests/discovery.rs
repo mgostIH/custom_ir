@@ -154,7 +154,7 @@ fn partial_table_and_hook_preserve_the_original_residual() -> Result<(), String>
         assert!(matches!(&request.function.blocks[request.block.0 as usize].term, Term::IndirectJump { context, target }
             if context == request.context && target == request.target));
         assert_eq!(request.readonly[0].0, 0x2000);
-        Ok(IndirectTargets { targets: vec![at(LONG, CASES[1]), unavailable], exhaustive: false })
+        Ok(IndirectTargets { targets: vec![at(LONG, CASES[1]), unavailable], ..IndirectTargets::default() })
     };
     let result = discover(&[X86], &SYSV, &[(0x2000, &table)], Limits::default(), |address| {
         assert!(decoded.insert(address), "repeated decode of {address:?}");

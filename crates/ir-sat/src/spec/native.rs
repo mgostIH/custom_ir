@@ -111,6 +111,19 @@ pub(super) fn sample_cases(c: &Contract, seed: u64, count: usize) -> Vec<Case> {
     }).collect()
 }
 
+pub(super) struct CutTrace {
+    pub(super) visits: Vec<CutState>,
+    pub(super) end: CutTraceEnd,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CutTraceEnd {
+    /// Exited or faulted without exhausting a trace resource cap.
+    Finished,
+    VisitLimit,
+    BlockLimit,
+}
+
 /// The states in which a run of `binary` in the IR interpreter from the entry `case`
 /// enters a block of `cuts`, in order: at most `max_visits`, within `block_budget`
 /// blocks. A run that faults or exhausts its budget ends the trace; every recorded
@@ -122,7 +135,7 @@ pub(super) fn cut_trace(
     cuts: &[bool],
     max_visits: usize,
     block_budget: u64,
-) -> Result<Vec<CutState>, String> {
+) -> Result<CutTrace, String> {
     let executable = Executable::new(binary)?;
     let mut memory = Backing::all(c);
     Backing::reset_all(&mut memory, case);
@@ -136,40 +149,43 @@ pub(super) fn cut_trace(
     let mut stores = Vec::new();
     let mut host = Host::new(c, c.binary_bus, &memory, &mut registers, &mut stores, 0);
     let mut visits = Vec::new();
-    if max_visits == 0 {
-        return Ok(visits);
-    }
     if cuts.first() == Some(&true) {
+        if max_visits == 0 {
+            return Ok(CutTrace { visits, end: CutTraceEnd::VisitLimit });
+        }
         let params = binary.blocks[0].params.iter().map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter")).collect::<Result<_, _>>()?;
         visits.push(CutState { header: 0, state: case.clone(), params });
     }
-    'blocks: for _ in 0..block_budget {
-        loop {
-            let terminator = matches!(machine.site(), Some(Site::Term(_)));
-            match machine.step(&mut host) {
-                Ok(Step::Exit(_)) | Err(_) => break 'blocks,
-                Ok(_) => {}
-            }
-            if !terminator {
-                continue;
-            }
-            if let Some(Site::Inst(next, _) | Site::Term(next)) = machine.site()
-                && cuts.get(next.0 as usize) == Some(&true)
-            {
-                if visits.len() >= max_visits {
-                    break 'blocks;
+    let end = 'trace: {
+        for _ in 0..block_budget {
+            loop {
+                let terminator = matches!(machine.site(), Some(Site::Term(_)));
+                match machine.step(&mut host) {
+                    Ok(Step::Exit(_)) | Err(_) => break 'trace CutTraceEnd::Finished,
+                    Ok(_) => {}
                 }
-                let header = next.0 as usize;
-                let params = binary.blocks[header].params.iter()
-                    .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
-                    .collect::<Result<_, _>>()?;
-                let state = Case { registers: host.registers().clone(), memory: memory.iter().map(Backing::bytes).collect() };
-                visits.push(CutState { header, state, params });
+                if !terminator {
+                    continue;
+                }
+                if let Some(Site::Inst(next, _) | Site::Term(next)) = machine.site()
+                    && cuts.get(next.0 as usize) == Some(&true)
+                {
+                    if visits.len() >= max_visits {
+                        break 'trace CutTraceEnd::VisitLimit;
+                    }
+                    let header = next.0 as usize;
+                    let params = binary.blocks[header].params.iter()
+                        .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
+                        .collect::<Result<_, _>>()?;
+                    let state = Case { registers: host.registers().clone(), memory: memory.iter().map(Backing::bytes).collect() };
+                    visits.push(CutState { header, state, params });
+                }
+                break;
             }
-            break;
         }
-    }
-    Ok(visits)
+        CutTraceEnd::BlockLimit
+    };
+    Ok(CutTrace { visits, end })
 }
 
 /// The spec's observations on the entry `case`, in the IR interpreter.
@@ -510,5 +526,28 @@ impl<'a> State<'a> {
         );
         let exit = execute(&self.args, &mut host)?;
         observe(c, side, exit, &self.registers, &self.memory, &case.registers, observations)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::text::parse;
+
+    #[test]
+    fn cut_trace_reports_only_actual_limit_stops() -> Result<(), String> {
+        let looping = parse("fn @looping() -> () { entry: jump again\n again: jump again }")?;
+        let returning = parse("fn @returning() -> () { entry: ret }")?;
+        let c = Contract::default();
+        let case = Case { registers: BTreeMap::new(), memory: Vec::new() };
+        let trace = cut_trace(&looping, &c, &case, &[false, true], 1, 8)?;
+        assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::VisitLimit, 1));
+        let trace = cut_trace(&looping, &c, &case, &[false, true], 1, 1)?;
+        assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::BlockLimit, 1));
+        let trace = cut_trace(&returning, &c, &case, &[true], 1, 1)?;
+        assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::Finished, 1));
+        let trace = cut_trace(&returning, &c, &case, &[false], 0, 1)?;
+        assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::Finished, 0));
+        Ok(())
     }
 }

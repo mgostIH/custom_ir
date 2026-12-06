@@ -107,6 +107,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let sat = [SatSample {
         function: ENTRY, block: BlockId(1), operand: Operand::Value(idx),
         baseline, outer: baseline, status: SatStatus::Partial,
+        stopped: Some("call limit".into()),
         calls: 2, projection_exact: true, witnesses: vec![3],
     }];
     let focus = [Focus {
@@ -126,6 +127,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     write(&mut repeated, &input)?;
     assert_eq!(full, repeated);
     let full = String::from_utf8(full)?;
+    assert!(full.contains("stopped: call limit"));
     for evidence in ["fact-guided L1", "assume-aligned-loads=true", "preserved at normal exits [r4]",
         "local#0 entry-SP-4:bv32", "0x3000:bv32 W=1", "generic shared bus",
         "backward \"indexed read\"", "bb1.2 @0x800006a/", "SAT %",

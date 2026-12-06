@@ -25,8 +25,13 @@ use ir_core::{ast::ContextId, memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet}, fs, io::{self, BufRead, BufReader}, path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet}, fs, io::{self, BufRead, BufReader, Read}, path::{Path, PathBuf},
 };
+
+const MAX_PROJECT_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROOF_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FACT_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PROJECT_SPEC_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -226,7 +231,7 @@ impl Project {
         let root = dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?;
         if !root.is_dir() { return Err(format!("{}: expected project directory", root.display())); }
         let path = project_file(&root, "manifest.json", false)?.expect("required project file");
-        let mut manifest: Manifest = serde_json::from_reader(BufReader::new(open(&path)?))
+        let mut manifest: Manifest = serde_json::from_slice(&read(&path, MAX_PROJECT_TEXT_BYTES)?)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         manifest.validate().map_err(|error| format!("manifest.json: {error}"))?;
 
@@ -285,6 +290,8 @@ impl Project {
 
         let mut summaries = Vec::new();
         let mut specs = BTreeMap::new();
+        // Specs remain resident for subsequent receipt substitutions.
+        let mut remaining_spec_bytes = MAX_PROJECT_SPEC_BYTES;
         let mut summary_entries = BTreeSet::new();
         let mut proof_artifacts = BTreeSet::new();
         jsonl(&root, "facts/summaries.jsonl", |summary: VerifiedSummary| {
@@ -292,7 +299,10 @@ impl Project {
             if !summary_entries.insert(summary.entry) { return Err("duplicate summary entry".into()); }
             if !specs.contains_key(&summary.spec) {
                 let path = project_file(&root, &format!("facts/{}", summary.spec), false)?.expect("required spec file");
-                let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                let bytes = read(&path, remaining_spec_bytes.min(MAX_PROJECT_TEXT_BYTES))?;
+                remaining_spec_bytes -= bytes.len();
+                let text = String::from_utf8(bytes)
+                    .map_err(|error| format!("{}: invalid UTF-8: {error}", path.display()))?;
                 specs.insert(summary.spec.clone(), text);
             }
             summary.parse_spec(&specs[&summary.spec])?;
@@ -301,7 +311,7 @@ impl Project {
                     let name = proof_path(digest, extension);
                     if !proof_artifacts.contains(&name) {
                         let path = project_file(&root, &name, false)?.expect("required proof artifact");
-                        let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                        let bytes = read(&path, MAX_PROOF_BYTES)?;
                         if receipts::sha1(&bytes) != digest { return Err(format!("summary proof SHA-1 mismatch: {name}")); }
                         proof_artifacts.insert(name);
                     }
@@ -624,17 +634,37 @@ fn project_file(root: &Path, relative: &str, optional: bool) -> Result<Option<Pa
     Ok(Some(path))
 }
 
-fn open(path: &Path) -> Result<fs::File, String> {
-    fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    ir_core::io::read_file(path, limit).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn jsonl<T: DeserializeOwned>(root: &Path, name: &str, mut load: impl FnMut(T) -> Result<(), String>) -> Result<(), String> {
     let Some(path) = project_file(root, name, true)? else { return Ok(()); };
-    for (index, line) in BufReader::new(open(&path)?).lines().enumerate() {
-        let error = |message: String| format!("{name}:{}: {message}", index + 1);
-        let line = line.map_err(|err| error(err.to_string()))?;
+    let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut input = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut remaining = MAX_FACT_FILE_BYTES;
+    for index in 1.. {
+        let error = |message: String| format!("{name}:{index}: {message}");
+        line.clear();
+        let limit = remaining.min(MAX_PROJECT_TEXT_BYTES);
+        let count = (&mut input).take(limit as u64).read_until(b'\n', &mut line)
+            .map_err(|err| error(err.to_string()))?;
+        // A final row need not end in a newline. At the limit, look for more
+        // bytes without allocating space for an oversized line.
+        if count == limit && !line.ends_with(b"\n")
+            && !input.fill_buf().map_err(|err| error(err.to_string()))?.is_empty() {
+            return Err(error(if remaining < MAX_PROJECT_TEXT_BYTES {
+                format!("fact file exceeds {MAX_FACT_FILE_BYTES}-byte limit")
+            } else {
+                format!("JSONL line exceeds {MAX_PROJECT_TEXT_BYTES}-byte limit")
+            }));
+        }
+        if count == 0 { break; }
+        remaining -= count;
+        let line = std::str::from_utf8(&line).map_err(|err| error(format!("invalid UTF-8: {err}")))?;
         if line.trim().is_empty() { continue; }
-        let record = serde_json::from_str(&line).map_err(|err| error(err.to_string()))?;
+        let record = serde_json::from_str(line).map_err(|err| error(err.to_string()))?;
         load(record).map_err(error)?;
     }
     Ok(())

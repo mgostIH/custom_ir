@@ -189,7 +189,7 @@ struct IrExit { address: Number, context: u32 }
 enum JsonBus { Flat, Gba }
 
 pub(super) fn read(path: &Path, rom: Option<RomSpans<'_>>, max_bytes: usize) -> Result<Contract, String> {
-    decode(&load::read(path)?, rom, max_bytes).map_err(|error| format!("{}: {error}", path.display()))
+    decode(&load::read_data(path)?, rom, max_bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Decodes a contract; its regions together may hold at most `max_bytes` bytes, checked
@@ -497,7 +497,7 @@ fn observations(observations: &Observations) -> Value {
 }
 
 pub(super) fn replay_case(path: &Path, contract: &Contract, aligned: bool) -> Result<Case, String> {
-    decode_witness(&load::read(path)?, contract, aligned).map_err(|error| format!("{}: {error}", path.display()))
+    decode_witness(&load::read_data(path)?, contract, aligned).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<Case, String> {

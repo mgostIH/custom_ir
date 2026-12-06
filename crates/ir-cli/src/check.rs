@@ -217,19 +217,32 @@ pub(crate) struct SummaryCall {
 
 /// Run `custom-ir check` with its arguments (after the subcommand name).
 pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome, String> {
-    let Some(options) = parse(args)? else {
+    let options = match parse(args) {
+        Ok(options) => options,
+        Err(reason) => {
+            if crate::wants_json(args.iter().map(|arg| Some(arg.as_ref()))) {
+                write_error(args, out, &reason)?;
+            }
+            return Err(reason);
+        }
+    };
+    let Some(options) = options else {
         writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(Outcome::Holds);
     };
     let result = run_prepared(&options, out);
     if options.json && let Err(reason) = &result {
-        let record = json!({"format":"custom-ir-check-v2","arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
-            "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
-            "receipt_applications":[],"guards":[],"retained_calls":[]});
-        serde_json::to_writer(&mut *out,&record).map_err(|e|e.to_string())?;
-        writeln!(out).map_err(|e|e.to_string())?;
+        write_error(args, out, reason)?;
     }
     result
+}
+
+pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reason: &str) -> Result<(), String> {
+    let record = json!({"format":"custom-ir-check-v2","arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
+        "receipt_applications":[],"guards":[],"retained_calls":[]});
+    serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
+    writeln!(out).map_err(|e| e.to_string())
 }
 
 fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,String> {

@@ -40,6 +40,7 @@ impl fmt::Display for Evidence<'_> {
                 DiagnosticKind::ReadOnlyBytesUnavailable => "immutable bytes unavailable",
                 DiagnosticKind::ValueAnalysisFailed(msg) => return write!(out, "value analysis failed {msg:?}"),
                 DiagnosticKind::ResolverFailed(msg) => return write!(out, "resolver failed {msg:?}"),
+                DiagnosticKind::ResolverStopped(stop) => return write!(out, "resolver stopped: {}", stop.reason()),
                 DiagnosticKind::MachineReturn => "machine-return (proved under ABI)",
                 DiagnosticKind::ResidualIndirect => "residual-indirect (unresolved)",
                 DiagnosticKind::ObservedGuard => "observed-guard",

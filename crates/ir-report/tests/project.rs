@@ -139,6 +139,20 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn rejects_oversized_project_files_and_jsonl_lines() -> std::io::Result<()> {
+    let dir = Scratch::new();
+    dir.write("manifest.json", MANIFEST);
+    fs::OpenOptions::new().write(true).open(dir.0.join("manifest.json"))?.set_len(16 * 1024 * 1024 + 1)?;
+    dir.load_error("manifest.json: file exceeds");
+
+    dir.write("manifest.json", MANIFEST);
+    dir.write("facts/entries.jsonl", b"\n");
+    fs::OpenOptions::new().write(true).open(dir.0.join("facts/entries.jsonl"))?.set_len(16 * 1024 * 1024 + 2)?;
+    dir.load_error("facts/entries.jsonl:2: JSONL line exceeds");
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_types_ranges_targets_and_annotation_records() {
     let dir = Scratch::new();
     let mut manifest: Value = serde_json::from_str(MANIFEST).expect("valid fixture manifest");

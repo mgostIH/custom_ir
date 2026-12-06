@@ -925,9 +925,18 @@ fn local<'a>(
                     effects.device_write = true;
                     continue;
                 }
+                Op::Fp(fp) => {
+                    // This includes synchronous FP exits, which notify the host
+                    // without an explicit Trap instruction or TrapExit.
+                    let rounding_can_trap = inst.args.last().and_then(|mode| ranges.operand(block, mode))
+                        .and_then(AbsVal::unsigned).is_none_or(|(_, hi)| hi >= 4);
+                    effects.trap |= rounding_can_trap
+                        || (fp.policy.trap_subnormal && !matches!(fp.kind, FpKind::FromInt { .. }));
+                    continue;
+                }
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                 | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
-                | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) => continue,
+                | Op::LaneMap { .. } | Op::ByteSelect => continue,
             };
             let arg = &inst.args[0];
             let input = ranges

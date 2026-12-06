@@ -147,8 +147,9 @@ fn profiled_counts_engine_matches_across_rounds_and_regions() -> Result<(), Stri
     verify(&single)?;
     verify(&multiple)?;
     let mut unprofiled = multiple.clone();
-    saturate(&mut unprofiled)?;
+    let stops = saturate(&mut unprofiled)?;
     let all = saturate_profiled(&mut multiple)?;
+    assert_eq!(all.stops, stops);
     let once = saturate_profiled(&mut single)?;
     assert_eq!(multiple, unprofiled);
     verify(&multiple)?;
@@ -177,6 +178,7 @@ fn profiled_includes_unmatched_rules_without_live_regions() -> Result<(), String
     verify(&f)?;
     let stats = saturate_profiled(&mut f)?;
     assert_eq!(stats.matches["xor-self"], 0);
+    assert_eq!(stats.stops, Default::default());
     assert!(stats.matches.values().all(|&count| count == 0));
     assert!(f.blocks[0].insts.is_empty());
     Ok(())

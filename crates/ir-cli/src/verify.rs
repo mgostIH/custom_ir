@@ -30,10 +30,16 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 /// Run `custom-ir verify` with its arguments (after the subcommand name).
 pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
     if args.iter().any(|arg| arg.as_ref() == "--scaffold-contract") {
-        scaffold::run(args, out)?;
-        return Ok(Outcome::Success);
+        return match scaffold::run(args, out) {
+            Ok(()) => Ok(Outcome::Success),
+            Err(error) => argument_error(args, out, error),
+        };
     }
-    let Some(options) = cli::parse(args)? else {
+    let options = match cli::parse(args) {
+        Ok(options) => options,
+        Err(error) => return argument_error(args, out, error.into()),
+    };
+    let Some(options) = options else {
         writeln!(out, "{}\n\n{}", cli::USAGE, contract::HELP)?;
         return Ok(Outcome::Success);
     };
@@ -61,6 +67,20 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     Ok(if required && status == Outcome::Success && !matches!(decision, evidence::Decision::Total(_)) {
         Outcome::NotProved
     } else { status })
+}
+
+fn argument_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, error: Box<dyn Error>) -> Result<Outcome> {
+    if crate::wants_json(args.iter().map(|arg| Some(arg.as_ref()))) {
+        write_error(args, out, &error.to_string())?;
+    }
+    Err(error)
+}
+
+pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reason: &str) -> Result<(), String> {
+    let record = serde_json::json!({"format":"custom-ir-verify-v2","arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"artifacts":{}});
+    serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
+    writeln!(out).map_err(|e| e.to_string())
 }
 
 fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<serde_json::Value>,
@@ -93,9 +113,9 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
             let view = if matches!(guest, Guest::Ir(_)) { "supplied mnemonic guest IR" } else { view };
             let layer = if matches!(guest, Guest::Ir(_)) { "" } else { "L0 of " };
             // One snapshot of every input: what is proved is what a receipt seals.
-            let spec_text = fs::read_to_string(spec).map_err(|error| format!("{}: {error}", spec.display()))?;
+            let spec_text = load::read_text(spec)?;
             let spec = ir_core::text::parse(&spec_text).map_err(|error| format!("{}: {error}", spec.display()))?;
-            let images = if let Guest::Elf { elf, rom, .. } = &guest { Some((load::read(elf)?, load::read(rom)?)) } else { None };
+            let images = if let Guest::Elf { elf, rom, .. } = &guest { Some((load::read_elf(elf)?, load::read_rom(rom)?)) } else { None };
             let symbol = if let Guest::Elf { entry: load::ElfEntry::Symbol(symbol), .. } = &guest { Some((*symbol).to_owned()) } else { None };
             let (contract, binary) = if let Some((elf_bytes, image)) = &images {
                 let elf = gba_image::parse_elf(elf_bytes)?;
@@ -238,8 +258,8 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                     let s = &found.stats;
                     writeln!(
                         out,
-                        "Houdini: {} cut states from {} runs; {} candidate clauses, {} true in every run ({} more past the clause limit, {} cut points at a generation or restoration work bound), {} dropped by checker witnesses, {} restored from dropped constants, {} kept; {} inductive checks, {} measures tried",
-                        s.cut_states, HoudiniOptions::default().runs, s.generated, s.after_runs, s.truncated, s.capped_cuts, s.dropped, s.restored, s.kept, s.rounds, s.measures
+                        "Houdini: {} cut states from {} runs ({} at the visit limit, {} at the block limit); {} candidate clauses, {} true in every run ({} more past the clause limit, {} cut points at a generation or restoration work bound), {} dropped by checker witnesses, {} restored from dropped constants, {} kept; {} inductive checks, {} measures tried",
+                        s.cut_states, HoudiniOptions::default().runs, s.visit_limited_runs, s.block_limited_runs, s.generated, s.after_runs, s.truncated, s.capped_cuts, s.dropped, s.restored, s.kept, s.rounds, s.measures
                     )?;
                     for (header, clauses) in &found.clauses {
                         writeln!(out, "Synthesized at bb{header}:")?;
@@ -251,6 +271,12 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                     if let Some(record) = record {
                         record["contract"] = evidence::contract(&contract);
                         record["contract_sha1"] = evidence::contract_sha1(&record["contract"]).into();
+                        record["houdini_trace"] = serde_json::json!({
+                            "runs": HoudiniOptions::default().runs,
+                            "cut_states": s.cut_states,
+                            "visit_limited_runs": s.visit_limited_runs,
+                            "block_limited_runs": s.block_limited_runs,
+                        });
                     }
                     Ok(found.verdict)
                 }
@@ -704,6 +730,45 @@ entry:
         let mut out = Vec::new();
         let status = run_to(args, &mut out)?;
         Ok((status, String::from_utf8(out)?))
+    }
+
+    #[test]
+    fn scaffold_selects_a_symbol_from_the_checkout_pair() -> Result<()> {
+        let tmp = Temp::new()?;
+        let elf = demo::FIXTURE_ELF;
+        let elf_path = tmp.file("pokeemerald.elf", elf)?;
+        let rom_path = tmp.file("pokeemerald.gba", demo::fixture_rom(&gba_image::parse_elf(elf)?)?)?;
+        let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
+        let args = ["--scaffold-contract", "--symbol", "GetItemHoldEffect"];
+        let (status, scaffold) = run(&[&args[..], &["--real", "--checkout", checkout, "--format", "json"]].concat())?;
+        assert_eq!(status, Outcome::Success);
+        let (_, explicit) = run(&[&args[..], &["--elf", &elf_path, "--rom", &rom_path]].concat())?;
+        assert_eq!(scaffold, explicit);
+        let contract: serde_json::Value = serde_json::from_str(&scaffold)?;
+        assert_eq!(contract["binary_exit"]["indirect"]["mode"], "thumb");
+        fs::remove_file(rom_path)?;
+        let err = run(&[&args[..], &["--real", "--checkout", checkout]].concat())
+            .expect_err("missing checkout ROM must be rejected").to_string();
+        assert!(err.contains("missing pokeemerald.elf or pokeemerald.gba") && err.contains(checkout), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_verify_inputs_before_parsing() -> Result<()> {
+        let tmp = Temp::new()?;
+        let spec = tmp.file("spec.ir", GUEST)?;
+        let contract = tmp.file("contract.json", FILE_CONTRACT)?;
+        let oversized = tmp.path("oversized");
+        fs::File::create(&oversized)?.set_len(16 * 1024 * 1024 + 1)?;
+        for args in [
+            ["--guest-ir", &oversized, "--spec", &spec, "--contract", &contract],
+            ["--guest-ir", &spec, "--spec", &oversized, "--contract", &contract],
+            ["--guest-ir", &spec, "--spec", &spec, "--contract", &oversized],
+        ] {
+            let err = run(&args).expect_err("oversized verify input must be rejected").to_string();
+            assert!(err.contains(&oversized) && err.contains("byte limit"), "{err}");
+        }
+        Ok(())
     }
 
     #[test]

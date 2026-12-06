@@ -144,10 +144,55 @@ fn help_and_unknown_commands() {
     let body = text(&help.stdout);
     let emerald = body.split_once("Real Emerald runs").expect("Emerald help note").1;
     assert!(emerald.contains("check --real") && emerald.contains("$POKEEMERALD_DIR"), "{body}");
-    let unknown = custom_ir(&["frobnicate"]);
-    assert!(!unknown.status.success() && text(&unknown.stderr).contains("unknown command"));
+    for args in [&["frobnicate"][..], &["help", "frobnicate"]] {
+        let unknown = custom_ir(args);
+        assert_eq!(unknown.status.code(), Some(1));
+        let stderr = text(&unknown.stderr);
+        assert!(stderr.contains("unknown command \"frobnicate\""), "{stderr}");
+        assert!(!stderr.contains("Some("), "{stderr}");
+    }
     let no_source = custom_ir(&["n64"]);
     assert!(!no_source.status.success() && text(&no_source.stderr).contains("--rom PATH or --fixture"));
+}
+
+#[test]
+fn json_verdict_commands_envelope_argument_errors() {
+    for (command, format, extra) in [
+        ("check", "custom-ir-check-v2", &[][..]),
+        ("verify", "custom-ir-verify-v2", &[][..]),
+        ("verify", "custom-ir-verify-v2", &["--scaffold-contract"][..]),
+    ] {
+        let args = [&[command][..], extra, &["--bogus", "--format", "json"]].concat();
+        let output = custom_ir(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let record: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}; {}", text(&output.stderr)));
+        assert_eq!(record["format"], format);
+        assert_eq!(record["verdict"], "error");
+        assert_eq!(record["arguments"], serde_json::json!(&args[1..]));
+        assert!(record["error"].as_str().is_some_and(|s| s.contains("--bogus")), "{record}");
+
+        let output = custom_ir(&args[..args.len() - 2]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(text(&output.stderr).contains("--bogus"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn json_verdict_commands_envelope_non_utf8_arguments() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    for command in ["check", "verify"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+            .args([OsStr::new(command), OsStr::from_bytes(b"\xff"), OsStr::new("--format"), OsStr::new("json")])
+            .output().expect("custom-ir runs");
+        assert_eq!(output.status.code(), Some(2));
+        let record: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON argument error");
+        assert_eq!(record["format"], format!("custom-ir-{command}-v2"));
+        assert_eq!(record["verdict"], "error");
+        assert!(record["error"].as_str().is_some_and(|s| s.contains("not UTF-8")), "{record}");
+    }
 }
 
 #[test]

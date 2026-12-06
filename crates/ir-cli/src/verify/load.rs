@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet, VecDeque}, fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::Path};
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, checked_assume_aligned_loads};
@@ -12,6 +12,7 @@ use ir_passes::cfg::{link, window_exits};
 use super::cli::Guest;
 
 pub(super) const DEFAULT_LIFT_BUDGET: usize = 4096;
+const MAX_DATA_BYTES: usize = 16 * 1024 * 1024;
 // Thumb adds r0, #1; bx lr. The padding is outside the fixture's executed code.
 pub(super) const FIXTURE_ENTRY: u64 = HEADER_END;
 const FIXTURE_ROM: [u8; (HEADER_END - ROM) as usize + 4] = {
@@ -27,12 +28,20 @@ const FIXTURE_ROM: [u8; (HEADER_END - ROM) as usize + 4] = {
 #[derive(Clone, Copy)]
 pub(super) enum ElfEntry<'a> { Symbol(&'a str), Address(u64) }
 
-pub(super) fn read(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    ir_core::io::read_file(path, limit).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub(super) fn read_elf(path: &Path) -> Result<Vec<u8>, String> { read(path, gba_image::MAX_ELF_BYTES) }
+pub(super) fn read_rom(path: &Path) -> Result<Vec<u8>, String> { read(path, gba_image::MAX_ROM_BYTES) }
+pub(super) fn read_data(path: &Path) -> Result<Vec<u8>, String> { read(path, MAX_DATA_BYTES) }
+
+pub(super) fn read_text(path: &Path) -> Result<String, String> {
+    String::from_utf8(read_data(path)?).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub(super) fn ir(path: &Path) -> Result<Function, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = read_text(path)?;
     ir_core::text::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -40,13 +49,13 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
     match source {
         Guest::Ir(path) => ir(path),
         Guest::Elf { elf, rom, entry, mode } => {
-            let elf_bytes = read(elf)?;
+            let elf_bytes = read_elf(elf)?;
             let elf = parse_elf(&elf_bytes)?;
-            let image = read(rom)?;
+            let image = read_rom(rom)?;
             let cartridge = ExecutableRom::new(&elf, &image)?;
             elf_guest(&cartridge, entry, mode, aligned, budget)
         }
-        Guest::Raw { rom, entry, mode } => raw_guest(&read(rom)?, entry, mode, aligned, budget),
+        Guest::Raw { rom, entry, mode } => raw_guest(&read_rom(rom)?, entry, mode, aligned, budget),
         Guest::Fixture => raw_guest(&FIXTURE_ROM, FIXTURE_ENTRY, THUMB, aligned, budget),
     }
 }

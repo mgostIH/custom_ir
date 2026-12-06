@@ -9,19 +9,19 @@
 //! `INT_MIN / -1`, carry/borrow overflow, width conversions, phi merges, bounded
 //! loops, calls with resumed continuations, little/big-endian memory over a
 //! window the JIT maps directly and one it reaches only through host callbacks,
-//! host trap notifications and `trap_exit`, the host's deterministic input stream
-//! ([`input_word`]), and IEEE floating point under every rounding mode and policy.
-//! Every generated function passes [`ir_core::verify::verify`], every memory
-//! access is in bounds and meets its declared alignment, and every loop is
-//! bounded, so no oracle has to agree on a fault or an exhausted budget.
+//! host trap notifications and `trap_exit`, ordered device and barrier requests,
+//! valid unaligned and faulting memory accesses, the host's deterministic input
+//! stream ([`input_word`]), and IEEE floating point under every rounding mode and
+//! policy. Every function passes [`ir_core::verify::verify`] and every loop is
+//! bounded, so an exhausted execution budget is never an expected outcome.
 
 use std::collections::BTreeMap;
 
 use ir_core::{
     ast::{
-        Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst, FpKind,
-        FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, TrapReason, Unary,
-        ValueId, Width,
+        Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat,
+        FpInst, FpKind, FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess,
+        TrapReason, Unary, ValueId, Width,
     },
     verify::{result_widths, verify},
 };
@@ -124,10 +124,14 @@ pub enum Shape {
     Input,
     /// IEEE floating-point operations under random formats, policies and rounding.
     Float,
+    /// Ordered device traffic and barriers, interleaved with RAM and registers.
+    Device,
+    /// Unaligned accesses that either complete or fault, including address wrap.
+    Fault,
 }
 
 impl Shape {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Straight,
         Self::Diamond,
         Self::Loop,
@@ -137,6 +141,8 @@ impl Shape {
         Self::Trap,
         Self::Input,
         Self::Float,
+        Self::Device,
+        Self::Fault,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -150,6 +156,8 @@ impl Shape {
             Self::Trap => "trap",
             Self::Input => "input",
             Self::Float => "float",
+            Self::Device => "device",
+            Self::Fault => "fault",
         }
     }
 }
@@ -158,7 +166,7 @@ impl Shape {
 /// (counting every source, from zero) for source `id` and `width`. The 64-bit
 /// word repeats in every limb, so wide reads also have nonzero high limbs.
 pub fn input_word(n: u64, id: u32, width: Width) -> Bits {
-    let word = (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(id).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let word = n.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(id).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let bytes: Vec<u8> = (0..width.bits().div_ceil(64)).flat_map(|_| word.to_le_bytes()).collect();
     Bits::from_le_bytes(width, &bytes)
 }
@@ -205,6 +213,10 @@ impl Case {
 
     pub fn has_input(&self) -> bool {
         self.ops().any(|op| matches!(op, Op::ReadInput(..)))
+    }
+
+    pub fn has_device_events(&self) -> bool {
+        self.ops().any(|op| matches!(op, Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_)))
     }
 
     /// A host trap notification or a `trap_exit` terminator.
@@ -269,9 +281,15 @@ pub fn generate(seed: u64, index: usize) -> Case {
             rng.pick(&[Cfg::Straight, Cfg::Diamond, Cfg::Loop])
         }
         Shape::Trap => rng.pick(&[Cfg::Trap, Cfg::Trap, Cfg::Straight, Cfg::Diamond, Cfg::Loop]),
+        Shape::Device => Cfg::Device,
+        Shape::Fault => Cfg::Fault,
         Shape::Call => Cfg::Call,
     };
-    let params: Vec<Width> = (0..1 + rng.below(4)).map(|_| width(rng.pick(&WIDTHS))).collect();
+    let params: Vec<Width> = if shape == Shape::Fault {
+        vec![Width::B1]
+    } else {
+        (0..1 + rng.below(4)).map(|_| width(rng.pick(&WIDTHS))).collect()
+    };
     let mut g = Gen {
         rng,
         widths: Vec::new(),
@@ -290,6 +308,8 @@ pub fn generate(seed: u64, index: usize) -> Case {
         Cfg::Loop => g.bounded_loop(),
         Cfg::Call => g.call(),
         Cfg::Trap => g.trap_exit(),
+        Cfg::Device => g.device(),
+        Cfg::Fault => g.fault(),
     };
     let function = Function {
         name: format!("fuzz_{seed:x}_{index}"),
@@ -301,7 +321,13 @@ pub fn generate(seed: u64, index: usize) -> Case {
         seed,
         index,
         shape,
-        inputs: (0..INPUTS).map(|_| g.input(&function)).collect(),
+        inputs: (0..INPUTS).map(|i| {
+            let mut input = g.input(&function);
+            if shape == Shape::Fault {
+                input.args[0] = Bits::from_u64(Width::B1, (i % 2) as u64);
+            }
+            input
+        }).collect(),
         function,
     };
     if let Err(error) = verify(&case.function) {
@@ -317,6 +343,8 @@ enum Cfg {
     Loop,
     Call,
     Trap,
+    Device,
+    Fault,
 }
 
 struct Gen {
@@ -600,10 +628,10 @@ impl Gen {
             | FpKind::Le | FpKind::Unordered => (float, 2),
         };
         let mut args: Vec<Operand> = (0..count).map(|_| self.value(input)).collect();
-        args.push(if self.rng.chance(90) {
-            Self::imm(Width::B3, self.rng.below(4) as u64)
-        } else {
-            self.value(Width::B3)
+        args.push(match self.rng.below(20) {
+            0 => Self::imm(Width::B3, 4 + self.rng.below(4) as u64),
+            1..=17 => Self::imm(Width::B3, self.rng.below(4) as u64),
+            _ => self.value(Width::B3),
         });
         self.emit(Op::Fp(FpInst { kind, format, policy }), args);
     }
@@ -775,6 +803,50 @@ impl Gen {
         self.ops(count);
         let (term, returns) = self.returns();
         (vec![self.close(Vec::new(), term)], returns)
+    }
+
+    fn device(&mut self) -> (Vec<Block>, Vec<Width>) {
+        let w = self.rng.pick(&[Width::B8, Width::B32, Width::B64]);
+        let read_id = self.rng.below(3) as u32;
+        let write_id = self.rng.below(3) as u32;
+        let barrier = if self.rng.chance(50) { BarrierReason::Fence } else { BarrierReason::Arch(write_id) };
+        let value = self.value(Width::B32);
+        self.emit(Op::WriteReg(RegId(0), Width::B32), vec![value.clone()]);
+        let access = Access { width: Width::B32, endian: Endian::Little, align: 1 };
+        // Known unaligned accesses ensure summaries have concrete addresses to cover.
+        let addr = Self::imm(Width::B32, FAST_BASE + 1 + 4 * self.rng.below(7) as u64);
+        self.emit(Op::WriteMem(access), vec![addr.clone(), value]);
+        let reply = self.emit1(Op::DeviceRead(read_id, w), Vec::new());
+        self.emit(Op::DeviceWrite(write_id, w), vec![reply]);
+        self.emit(Op::Barrier(barrier), Vec::new());
+        self.emit(Op::ReadMem(access), vec![addr]);
+        self.emit(Op::ReadReg(RegId(0), Width::B32), Vec::new());
+        let (term, returns) = self.returns();
+        (vec![self.close(Vec::new(), term)], returns)
+    }
+
+    fn fault(&mut self) -> (Vec<Block>, Vec<Width>) {
+        let endian = self.rng.pick(&[Endian::Little, Endian::Big]);
+        let align = self.rng.pick(&[1, 2, 4]);
+        let base = self.rng.pick(&[FAST_BASE, SLOW_BASE]);
+        let param = Operand::Value(self.pool[0]);
+        let (address, align) = match self.rng.below(4) {
+            0 => (Self::imm(Width::B64, u64::MAX - 1), 1), // aligned, but its span wraps
+            1 => (Self::imm(Width::B32, base + 1), align),
+            _ => {
+                let bit = self.emit1(Op::ZExt(Width::B32), vec![param.clone()]);
+                (self.emit1(Op::Binary(Binary::Add), vec![Self::imm(Width::B32, base), bit]), align)
+            }
+        };
+        let access = Access { width: Width::B32, endian, align };
+        if self.rng.chance(50) {
+            self.emit(Op::WriteMem(access), vec![address, Self::imm(Width::B32, base ^ 0xab)]);
+        } else {
+            // Deliberately dead: removing it from the value slice must not erase its fault.
+            self.emit(Op::ReadMem(access), vec![address]);
+        }
+        let term = Term::Return(vec![param]);
+        (vec![self.close(Vec::new(), term)], vec![Width::B1])
     }
 
     /// A branch to a block ending in `trap_exit`, else to a normal return.

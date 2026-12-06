@@ -13,6 +13,8 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty()).ok_or_else(|| format!("{flag} needs a value"));
         match flag {
             "--scaffold-contract" | "--real" => (),
+            "--format" if matches!(value()?, "json" | "text") => (),
+            "--format" => return Err("--format expects text or json".into()),
             "--elf" => elf = Some(Path::new(value()?)), "--rom" => rom = Some(Path::new(value()?)),
             "--symbol" => symbol = Some(value()?), "--entry" => address = Some(cli::integer(value()?, flag)?),
             "--mode" => mode = Some(cli::gba_mode(value()?)?), "--demo" => demo = Some(value()?),
@@ -38,11 +40,17 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
                 (demo::FIXTURE_ELF, fixture_rom.as_slice())
             }
         }
+        (None, None, None, Some(_), None) if real => {
+            let dir = gba_image::checkout(checkout)?;
+            paired = gba_image::read_images(&dir)?
+                .ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+            (&*paired.elf, &*paired.rom)
+        }
         (None, Some(e), Some(r), Some(_), None) | (None, Some(e), Some(r), None, Some(_)) if !real && checkout.is_none() => {
-            raw_elf = load::read(e)?; raw_rom = load::read(r)?;
+            raw_elf = load::read_elf(e)?; raw_rom = load::read_rom(r)?;
             (raw_elf.as_slice(), raw_rom.as_slice())
         }
-        _ => return Err("--scaffold-contract requires --demo NAME [--real], or paired --elf/--rom with one --symbol/--entry".into()),
+        _ => return Err("--scaffold-contract requires --real [--checkout DIR] --symbol NAME, --demo NAME [--real], or paired --elf/--rom with one --symbol/--entry".into()),
     };
     let elf = gba_image::parse_elf(elf_bytes)?;
     let cart = gba_image::ExecutableRom::new(&elf, rom_bytes)?;

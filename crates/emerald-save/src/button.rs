@@ -87,7 +87,7 @@ pub fn solve(trace: &Trace) -> Result<Solution<'_>, String> {
     verify(trace).map_err(|error| format!("M4 original: {error}"))?;
 
     // Both destinations of the last conditional remain real machine exits.
-    let (l0, source, _) = link_with_sources(trace.initial.address(), &units)?;
+    let (l0, source, _) = link_with_sources(trace.initial.address(), &units, |_, _| true)?;
     let mut l1 = l0.clone();
     let canonical = canonicalize_with_sources(&mut l1, &source, &ReadOnlyImage::new(&[])?)?;
     let fuel = 1024 * steps.len();

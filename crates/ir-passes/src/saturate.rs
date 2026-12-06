@@ -21,7 +21,8 @@ type Widths = HashMap<ValueId, Width>;
 
 /// Simplify total bitvector DAGs in verified L1 without moving any architectural events.
 /// Block boundaries, effects, and operations without an egglog encoding cut the DAG into regions.
-pub fn saturate(f: &mut Function) -> Result<(), String> {
+/// Reports regions stopped by a budget; their extracted rewrites remain sound.
+pub fn saturate(f: &mut Function) -> Result<SaturationStops, String> {
     saturate_with_facts(f, &HashMap::new())
 }
 
@@ -38,7 +39,7 @@ pub struct KnownBits {
 pub fn saturate_with_facts(
     f: &mut Function,
     facts: &HashMap<ValueId, KnownBits>,
-) -> Result<(), String> {
+) -> Result<SaturationStops, String> {
     saturate_with_packs(f, facts, RulePacks::CORE)
 }
 
@@ -48,16 +49,24 @@ pub fn saturate_with_packs(
     f: &mut Function,
     facts: &HashMap<ValueId, KnownBits>,
     packs: RulePacks,
-) -> Result<(), String> {
+) -> Result<SaturationStops, String> {
     saturate_impl(f, facts, packs, None)
 }
 
-/// Egglog match counts for a single saturation pass.
+/// Counts of regions that stopped at a saturation cap rather than a fixed point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaturationStops {
+    pub tuple_limited_regions: usize,
+    pub iteration_limited_regions: usize,
+}
+
+/// Egglog match and stop counts for a single saturation pass.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SaturationStats {
     /// Matches across all executed rounds and regions, keyed by registry slug.
     /// Rules with no matches are included.
     pub matches: BTreeMap<String, usize>,
+    pub stops: SaturationStops,
 }
 
 /// Run [`saturate`] and also collect counts from egglog's run reports.
@@ -79,10 +88,8 @@ pub fn saturate_with_packs_profiled(
     packs: RulePacks,
 ) -> Result<SaturationStats, String> {
     let mut profile = Profile::new(packs.source())?;
-    saturate_impl(f, facts, packs, Some(&mut profile))?;
-    Ok(SaturationStats {
-        matches: profile.matches,
-    })
+    let stops = saturate_impl(f, facts, packs, Some(&mut profile))?;
+    Ok(SaturationStats { matches: profile.matches, stops })
 }
 
 struct Profile {
@@ -155,7 +162,7 @@ fn saturate_impl(
     facts: &HashMap<ValueId, KnownBits>,
     packs: RulePacks,
     mut profile: Option<&mut Profile>,
-) -> Result<(), String> {
+) -> Result<SaturationStops, String> {
     let mut widths = Widths::new();
     let mut uses = HashMap::new();
     let mut constants = HashMap::new();
@@ -207,7 +214,7 @@ fn saturate_impl(
 
     let mut fresh = 0;
     let mut aliases = HashMap::new();
-    let mut template = Template { packs, graph: None };
+    let mut template = Template { packs, graph: None, stops: SaturationStops::default() };
     let mut local_uses = HashMap::new();
     let mut edits = Vec::new();
     for (block_id, block) in f.blocks.iter().enumerate() {
@@ -283,7 +290,7 @@ fn saturate_impl(
             block.term.visit_operands_mut(&mut replace);
         }
     }
-    Ok(())
+    Ok(template.stops)
 }
 
 fn value_id(operand: &Operand) -> Option<ValueId> {
@@ -697,6 +704,36 @@ type RegionRewrite = (Vec<Inst>, Vec<(ValueId, Operand)>, u64);
 struct Template {
     packs: RulePacks,
     graph: Option<EGraph>,
+    stops: SaturationStops,
+}
+
+enum SaturationStop {
+    Tuples,
+    Iterations,
+}
+
+fn run_rounds(
+    graph: &mut EGraph,
+    max_iterations: usize,
+    max_tuples: usize,
+) -> Result<Option<SaturationStop>, String> {
+    for _ in 0..max_iterations {
+        if graph.num_tuples() >= max_tuples {
+            return Ok(Some(SaturationStop::Tuples));
+        }
+        let output = run_ruleset(graph, "").map_err(egg_error)?;
+        if !output
+            .iter()
+            .any(|o| matches!(o, CommandOutput::RunSchedule(report) if report.updated))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(if graph.num_tuples() >= max_tuples {
+        SaturationStop::Tuples
+    } else {
+        SaturationStop::Iterations
+    }))
 }
 
 fn rewrite_region(
@@ -712,7 +749,7 @@ fn rewrite_region(
     if roots.is_empty() {
         return Ok(Some((Vec::new(), Vec::new(), fresh)));
     }
-    let template = match &mut template.graph {
+    let graph_template = match &mut template.graph {
         Some(template) => template,
         None => {
             let mut graph = EGraph::default().with_num_threads(1);
@@ -722,7 +759,7 @@ fn rewrite_region(
             template.graph.insert(graph)
         }
     };
-    let mut graph = template.clone();
+    let mut graph = graph_template.clone();
     let mut inputs = Inputs {
         widths,
         facts,
@@ -743,17 +780,10 @@ fn rewrite_region(
         })
         .map_err(egg_error)?;
 
-    for _ in 0..ITERATION_LIMIT {
-        if graph.num_tuples() >= TUPLE_LIMIT {
-            break;
-        }
-        let output = run_ruleset(&mut graph, "").map_err(egg_error)?;
-        if !output
-            .iter()
-            .any(|o| matches!(o, CommandOutput::RunSchedule(report) if report.updated))
-        {
-            break;
-        }
+    match run_rounds(&mut graph, ITERATION_LIMIT, TUPLE_LIMIT)? {
+        Some(SaturationStop::Tuples) => template.stops.tuple_limited_regions += 1,
+        Some(SaturationStop::Iterations) => template.stops.iteration_limited_regions += 1,
+        None => {}
     }
     if let Some(profile) = profile {
         // Each region clones the untouched template; its accumulated report
@@ -1005,5 +1035,19 @@ impl Output<'_> {
                 return Ok((width, Operand::Value(id)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_rounds_distinguish_fixed_point_tuple_cap_and_iteration_cap() -> Result<(), String> {
+        let mut graph = EGraph::default().with_num_threads(1);
+        assert!(run_rounds(&mut graph, 1, usize::MAX)?.is_none());
+        assert!(matches!(run_rounds(&mut graph, 1, 0)?, Some(SaturationStop::Tuples)));
+        assert!(matches!(run_rounds(&mut graph, 0, usize::MAX)?, Some(SaturationStop::Iterations)));
+        Ok(())
     }
 }

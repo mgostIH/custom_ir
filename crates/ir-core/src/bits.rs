@@ -167,10 +167,28 @@ impl Bits {
             [b'0', b'b' | b'B', ..] => (2, &text[2..]),
             _ => (10, text),
         };
+        // Never repeat an unbounded token in a parse diagnostic.
+        let preview = || match text.char_indices().nth(80) {
+            Some((end, _)) => format!("{:?}...", &text[..end]),
+            None => format!("{text:?}"),
+        };
         if digits.is_empty() || !digits.bytes().all(|b| char::from(b).is_digit(radix)) {
-            return Err(format!("invalid bitvector literal {text:?}"));
+            return Err(format!("invalid bitvector literal {}", preview()));
         }
-        let overflow = || format!("bitvector literal {text:?} does not fit {width}");
+        let overflow = || format!("bitvector literal {} does not fit {width}", preview());
+        let significant = digits.trim_start_matches('0');
+        let digits = if significant.is_empty() { "0" } else { significant };
+        let bits = u32::from(width.bits());
+        let max_digits = match radix {
+            2 => bits,
+            // 30103/100000 is a conservative upper bound for log10(2).
+            10 => (bits * 30_103).div_ceil(100_000),
+            16 => bits.div_ceil(4),
+            _ => unreachable!(),
+        };
+        if digits.len() > max_digits as usize {
+            return Err(overflow());
+        }
         if width.bits() <= 64 {
             let value = u64::from_str_radix(digits, radix).map_err(|_| overflow())?;
             if value > u64::MAX >> (64 - width.bits()) {
@@ -179,7 +197,7 @@ impl Bits {
             return Ok(Self::from_u64(width, value));
         }
         let value = BigUint::parse_bytes(digits.as_bytes(), radix)
-            .ok_or_else(|| format!("invalid bitvector literal {text:?}"))?;
+            .ok_or_else(|| format!("invalid bitvector literal {}", preview()))?;
         if value.bits() > u64::from(width.bits()) {
             return Err(overflow());
         }
@@ -232,6 +250,18 @@ mod tests {
         for invalid in ["", "-1", "+1", "0x", "0b2", "1_2", " 1", "９"] {
             assert!(Bits::parse(Width::B8, invalid).is_err(), "{invalid:?}");
             assert!(Bits::parse(width, invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_literals_are_rejected_without_copying_the_token() {
+        let width = Width::new(65).unwrap();
+        for prefix in ["", "0x", "0b"] {
+            let oversized = format!("{prefix}{}", "1".repeat(100_000));
+            let err = Bits::parse(width, &oversized).unwrap_err();
+            assert!(err.ends_with("does not fit bv65") && err.len() < 128, "diagnostic length: {}", err.len());
+            let padded = format!("{prefix}{}1", "0".repeat(100_000));
+            assert_eq!(Bits::parse(width, &padded).unwrap(), Bits::from_u64(width, 1));
         }
     }
 

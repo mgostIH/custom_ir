@@ -19,6 +19,8 @@ mod structure;
 
 use structure::{FixedRows, Label, bisimulation};
 
+const MAX_INHERITED_LAYOUT_WORK: usize = 1_000_000;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ShapeId(pub usize);
 
@@ -439,7 +441,7 @@ impl<'a> Layout<'a> {
             });
             node_views.push(view);
         }
-        inherited.finish(&mut shape_fields);
+        inherited.finish(&mut shape_fields, MAX_INHERITED_LAYOUT_WORK)?;
         let mut shapes: Vec<_> = shape_fields
             .into_iter()
             .enumerate()
@@ -875,6 +877,14 @@ struct InheritedObservations<'a> {
     overrides: BTreeMap<Field, usize>,
 }
 
+impl<'a> InheritedObservations<'a> {
+    fn fields(self) -> impl Iterator<Item = (&'a Field, &'a BTreeSet<Node>)> {
+        self.sketch.targets.iter().filter(move |&(field, _)| {
+            self.overrides.get(field) != Some(&self.members)
+        })
+    }
+}
+
 impl<K> Default for SharedLabels<'_, K> {
     fn default() -> Self {
         Self(BTreeMap::new())
@@ -906,14 +916,8 @@ impl<'a, K: Copy + Ord> SharedLabels<'a, K> {
         self,
     ) -> impl Iterator<Item = (K, &'a SketchFields, &'a Field, &'a BTreeSet<Node>)> {
         self.0.into_iter().flat_map(|((key, _), shared)| {
-            shared
-                .sketch
-                .targets
-                .iter()
-                .filter_map(move |(field, payloads)| {
-                    (shared.overrides.get(field) != Some(&shared.members))
-                        .then_some((key, shared.sketch, field, payloads))
-                })
+            let sketch = shared.sketch;
+            shared.fields().map(move |(field, payloads)| (key, sketch, field, payloads))
         })
     }
 }
@@ -930,14 +934,24 @@ impl<'a> ShapeInheritance<'a> {
         }
     }
 
-    fn finish(self, fields: &mut [Fields]) {
-        for ((shape, offset), sketch, &field, payloads) in self.fields() {
-            let translated = displayed_field(field, offset);
-            for &payload in payloads {
-                let origins = sketch.origins.get(&(field, payload));
-                fields[shape.0].insert(translated, payload, origins);
+    fn finish(self, fields: &mut [Fields], max_work: usize) -> Result<(), String> {
+        let mut remaining = max_work;
+        let exhausted = || format!("inherited layout expansion exceeds the {max_work} row budget");
+        for (((shape, offset), _), shared) in self.0 {
+            let sketch = shared.sketch;
+            // Charge the scan even if every label is shadowed. Different shape/displacement
+            // groups can reuse a sketch, so its original size alone is not a bound.
+            remaining = remaining.checked_sub(sketch.targets.len()).ok_or_else(exhausted)?;
+            for (&field, payloads) in shared.fields() {
+                remaining = remaining.checked_sub(payloads.len()).ok_or_else(exhausted)?;
+                let translated = displayed_field(field, offset);
+                for &payload in payloads {
+                    let origins = sketch.origins.get(&(field, payload));
+                    fields[shape.0].insert(translated, payload, origins);
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -1047,9 +1061,26 @@ mod tests {
         observations.record(ShapeId(1), -4, &types[shadow.0], &mut fields);
         observations.record(ShapeId(1), -4, &types[heir.0], &mut fields);
         assert_eq!(observations.0.len(), 2);
-        observations.finish(&mut fields);
+        observations.finish(&mut fields, 3)?;
         assert!(fields[0].0[&(8, Width::B32)].reads[&payload].is_empty());
         assert_eq!(fields[1].0[&(-4, Width::B32)].reads[&payload], origin);
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_layout_budget_counts_sketch_reuse_before_inserting_payloads() -> Result<(), String> {
+        let mut graph = Graph::default();
+        let [source, heir, payload] = std::array::from_fn(|_| graph.fresh());
+        graph.field(source, Field { offset: 0, width: Width::B32, access: AccessKind::Load, big_endian: false }, payload);
+        graph.flow(source, heir);
+        let types = solve(&graph)?;
+        let mut observations = ShapeInheritance::default();
+        let mut fields = [Fields::default(), Fields::default()];
+        observations.record(ShapeId(0), 0, &types[heir.0], &mut fields);
+        observations.record(ShapeId(1), 0, &types[heir.0], &mut fields);
+        assert!(observations.finish(&mut fields, 3).expect_err("two groups need four rows").contains("row budget"));
+        assert!(fields[0].0.contains_key(&(0, Width::B32)));
+        assert!(fields[1].0.is_empty());
         Ok(())
     }
 }

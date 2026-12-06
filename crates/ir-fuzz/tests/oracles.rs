@@ -12,13 +12,19 @@
 //! 5. the Lean 4 operational semantics (`CustomIR.runSegment`), checked by the
 //!    kernel with `decide` on every exit of each run, resuming after calls as
 //!    `drive` does.
+//! 6. Check verdicts and effect summaries against independent interpreter runs
+//!    and replay (see `verdicts`).
 //!
 //! The default tests run oracles 1-4 offline (the SMT-LIB2 queries through
-//! `sat-smt`) and the mutant controls. The ignored deep test adds Z3, which must
-//! agree with `sat-smt` on every query, and Lean; configure it with
+//! `sat-smt`), the verdict/effects cross-check and mutant controls. The ignored
+//! deep test adds Z3, which must agree with `sat-smt` on every query, and Lean.
+//! Configure the generated batches with
 //! `IR_FUZZ_SEED`, `IR_FUZZ_CASES` and `IR_FUZZ_Z3` (the Z3 executable, default
 //! `z3`). Every report counts eligible and agreeing checks per oracle; every
 //! mismatch reports the seed, case index and printed IR.
+
+#[path = "verdicts/checks.rs"]
+mod verdicts;
 
 use std::{
     cell::Cell,
@@ -39,6 +45,7 @@ use ir_core::{
 };
 use ir_cranelift::{CompileOptions, FastAlignment, FastMemoryEnv, FastRegion, Native};
 use ir_eval::{Event, Executable, Exit, MachineEnv};
+use ir_eval::trace::Request;
 use ir_fuzz::{Case, FAST_BASE, Input, REGION_LEN, REGISTERS, SLOW_BASE, Shape, generate, input_word};
 use ir_sat::spec::{
     Byte, Contract, ExactLimits, MemoryWord, Output, Region, RegionKind, Source, Verdict, WordInit,
@@ -63,8 +70,9 @@ struct Host<'m> {
     fast: &'m [Cell<u8>],
     slow: &'m [Cell<u8>],
     windows: Vec<FastRegion<'m>>,
-    /// `read_input` events answered so far: the next stream index.
-    inputs: u64,
+    /// Ordered requests: an extra unused input read is still observable.
+    inputs: Vec<(u32, Width)>,
+    peripherals: Vec<Request>,
     /// Trap notifications, oldest first; execution continues after each.
     traps: Vec<TrapReason>,
     /// Memory callbacks that addressed the fast window.
@@ -78,6 +86,9 @@ impl<'m> Host<'m> {
         }
         if !access.align.is_power_of_two() || !address.is_multiple_of(u64::from(access.align)) {
             return Err(format!("misaligned access at {address:#x}"));
+        }
+        if address.checked_add((usize::from(access.width.bits() / 8) - 1) as u64).is_none() {
+            return Err(format!("wrapped access at {address:#x}"));
         }
         let len = usize::from(access.width.bits() / 8);
         let (fast, slow) = (self.fast, self.slow);
@@ -128,8 +139,8 @@ impl MachineEnv for Host<'_> {
                 Ok(None)
             }
             Event::ReadInput(source, width) => {
-                let value = input_word(self.inputs, source, width);
-                self.inputs += 1;
+                let value = input_word(self.inputs.len() as u64, source, width);
+                self.inputs.push((source, width));
                 Ok(Some(value))
             }
             Event::Trap(reason) => {
@@ -137,10 +148,34 @@ impl MachineEnv for Host<'_> {
                 Ok(None)
             }
             Event::Barrier(_) | Event::DeviceRead(..) | Event::DeviceWrite(..) => {
-                Err(format!("unexpected event {event:?}"))
+                let reply = peripheral(&mut self.regs, self.peripherals.len(), event);
+                self.peripherals.push(event.into());
+                Ok(reply)
             }
         }
     }
+}
+
+/// An accepting, deterministic host that can observe and replace registers at
+/// device/barrier boundaries. Ordinary memory and ReadInput do not do this.
+fn peripheral(regs: &mut BTreeMap<RegId, Bits>, index: usize, event: Event<'_>) -> Option<Bits> {
+    let (tag, payload, read) = match event {
+        Event::DeviceRead(id, width) => (u64::from(id), 0, Some((id, width))),
+        Event::DeviceWrite(id, value) => (u64::from(id) | 0x100, value.low_u64(), None),
+        Event::Barrier(reason) => {
+            let code = match reason {
+                ir_core::ast::BarrierReason::Fence => 0,
+                ir_core::ast::BarrierReason::Arch(code) => u64::from(code) + 1,
+            };
+            (code | 0x200, 0, None)
+        }
+        Event::ReadReg(..) | Event::WriteReg(..) | Event::ReadMem(..) | Event::WriteMem(..)
+        | Event::ReadInput(..) | Event::Trap(_) => unreachable!("not a peripheral event"),
+    };
+    let prior = regs.get(&RegId(0)).map_or(0, Bits::low_u64);
+    let next = (prior ^ payload ^ tag ^ index as u64).rotate_left(13).wrapping_add(1);
+    regs.insert(RegId(0), Bits::from_u64(Width::B32, next));
+    read.map(|(id, width)| input_word(next, id, width))
 }
 
 impl<'m> FastMemoryEnv<'m> for Host<'m> {
@@ -158,6 +193,8 @@ struct Snapshot {
     fast: Vec<u8>,
     slow: Vec<u8>,
     traps: Vec<TrapReason>,
+    inputs: Vec<(u32, Width)>,
+    peripherals: Vec<Request>,
 }
 
 /// Every exit of one run, and how many memory callbacks addressed the fast window.
@@ -191,7 +228,8 @@ fn drive(input: &Input, window: Window, mut resume: impl FnMut(&mut Host<'_>) ->
         fast: &fast,
         slow: &slow,
         windows,
-        inputs: 0,
+        inputs: Vec::new(),
+        peripherals: Vec::new(),
         traps: Vec::new(),
         fast_callbacks: 0,
     };
@@ -205,6 +243,8 @@ fn drive(input: &Input, window: Window, mut resume: impl FnMut(&mut Host<'_>) ->
             fast: bytes(&fast),
             slow: bytes(&slow),
             traps: host.traps.clone(),
+            inputs: host.inputs.clone(),
+            peripherals: host.peripherals.clone(),
         });
         match exit {
             Ok(Exit::Call(address)) if trace.len() <= MAX_CALLS => {
@@ -242,7 +282,7 @@ fn fail(case: &Case, input: &Input, oracle: &str, detail: &dyn std::fmt::Debug) 
 /// The SAT oracle models neither host input nor trap events (floating point is lowered
 /// exactly, with its trap conditions), and needs a returning run.
 fn sat_eligible(case: &Case) -> bool {
-    case.returns_only() && !case.has_input() && !case.has_trap()
+    case.returns_only() && !case.has_input() && !case.has_trap() && !case.has_device_events()
 }
 
 /// `f(x) == y` by exact bit-blasting: the binary runs on fixed inputs, registers
@@ -253,6 +293,45 @@ fn sat_check(case: &Case, input: &Input, expected: &Snapshot) -> Result<(), Stri
         Verdict::Counterexample(counterexample) => Err(format!("SAT counterexample: {counterexample:?}")),
         Verdict::DifferentialPassed { .. } => Err("exact check returned a differential verdict".into()),
         Verdict::ProvedPartial { .. } | Verdict::InvariantFailed(_) => Err("exact check without loop annotations returned an inductive verdict".into()),
+    }
+}
+
+fn fixed_entry(input: &Input) -> Contract {
+    let region = |base, bytes: &[u8]| Region {
+        base,
+        bytes: bytes.iter().copied().map(Byte::fixed).collect(),
+        kind: RegionKind::Ram,
+    };
+    Contract {
+        registers: input.registers.iter().map(|(&r, v)| (r, WordInit::Fixed(v.clone()))).collect(),
+        regions: vec![region(FAST_BASE, &input.fast), region(SLOW_BASE, &input.slow)],
+        binary_args: input.args.iter().cloned().map(Source::Constant).collect(),
+        ..Contract::default()
+    }
+}
+
+/// Turn every normal return into a sentinel call and ask the exact symbolic
+/// executor whether the fixed input reaches it. On these FP-only-effect
+/// functions the only alternative to returning is an FP trap. The query
+/// independently exercises the solver's FP completion predicate, including
+/// when the interpreter has no outputs to compare.
+fn sat_fp_completes(f: &Function, input: &Input) -> Result<bool, String> {
+    use ir_core::ast::{BlockId, Edge};
+    use ir_sat::spec::{Reach, reachable_call};
+
+    let mut sentinel = f.clone();
+    let continuation = Edge { block: BlockId(f.blocks.len() as u32), args: Vec::new() };
+    let zero = || Operand::Imm(Bits::from_u64(Width::B32, 0));
+    for block in &mut sentinel.blocks {
+        if matches!(block.term, Term::Return(_)) {
+            block.term = Term::Call { context: zero(), target: zero(), continuation: continuation.clone() };
+        }
+    }
+    sentinel.returns.clear();
+    sentinel.blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::Return(Vec::new()) });
+    match reachable_call(&sentinel, &fixed_entry(input), ExactLimits::default())? {
+        Reach::Reached(_) => Ok(true),
+        Reach::Unreachable { .. } => Ok(false),
     }
 }
 
@@ -272,18 +351,7 @@ fn sat_verdict(case: &Case, input: &Input, expected: &Snapshot) -> Result<Verdic
         (0..values.len()).map(|i| (Output::Return(i), Output::Return(i))).collect();
     outputs.extend(REGISTERS.iter().map(|&(r, _)| (Output::Register(r), Output::Register(r))));
     outputs.extend(words(FAST_BASE).chain(words(SLOW_BASE)).map(|w| (Output::Memory(w), Output::Memory(w))));
-    let region = |base, bytes: &[u8]| Region {
-        base,
-        bytes: bytes.iter().copied().map(Byte::fixed).collect(),
-        kind: RegionKind::Ram,
-    };
-    let contract = Contract {
-        registers: input.registers.iter().map(|(&r, v)| (r, WordInit::Fixed(v.clone()))).collect(),
-        regions: vec![region(FAST_BASE, &input.fast), region(SLOW_BASE, &input.slow)],
-        binary_args: input.args.iter().cloned().map(Source::Constant).collect(),
-        outputs,
-        ..Contract::default()
-    };
+    let contract = Contract { outputs, ..fixed_entry(input) };
     let mut insts: Vec<Inst> = expected
         .regs
         .iter()
@@ -405,6 +473,8 @@ struct Tally {
     sat: Count,
     /// SAT-oracle runs of functions with floating-point operations.
     sat_float: usize,
+    fp_completion: Count,
+    fp_traps: usize,
     sat_smt_concrete: Count,
     sat_smt_tv: Count,
     z3_concrete: Count,
@@ -428,6 +498,7 @@ impl Tally {
             ("cranelift", self.native),
             ("cranelift-fast", self.native_fast),
             ("sat-exact", self.sat),
+            ("sat-fp-completion", self.fp_completion),
             ("sat-smt-concrete", self.sat_smt_concrete),
             ("sat-smt-tv", self.sat_smt_tv),
         ];
@@ -454,7 +525,7 @@ impl Tally {
         };
         let all = Count { eligible: self.runs, agreeing: self.runs };
         format!(
-            "{label} seed={seed:#x}: {} cases {:?}, {} concrete runs\n  {:<16} {:>8} {:>9}{}{}{}{}{}{}{}{}{}\n  \
+            "{label} seed={seed:#x}: {} cases {:?}, {} concrete runs\n  {:<16} {:>8} {:>9}{}{}{}{}{}{}{}{}{}{}\n  \
              fast window: {} accesses in reference runs, {} still through callbacks, {} direct",
             self.cases,
             self.shapes,
@@ -465,12 +536,13 @@ impl Tally {
             row("ir-eval", all, "runs (reference)"),
             row("cranelift", self.native, "runs"),
             row("cranelift-fast", self.native_fast, "runs"),
-            row("sat-exact", self.sat, &format!("runs (returning, {} with float; no input or trap)", self.sat_float)),
+            row("sat-exact", self.sat, &format!("returning runs ({} with float; no host events)", self.sat_float)),
+            row("sat-fp-completion", self.fp_completion, &format!("fixed-input queries ({} trapping)", self.fp_traps)),
             row("sat-smt-concrete", self.sat_smt_concrete, "queries, one per event-free acyclic run (offline)"),
             row("sat-smt-tv", self.sat_smt_tv, "queries, one per acyclic function (offline)"),
             row("z3-concrete", self.z3_concrete, "queries, one per event-free acyclic run"),
             row("z3-tv", self.z3_tv, "queries, one per acyclic function (f == canonicalize(f))"),
-            row("lean", self.lean, &format!("runs ({} cases, {} exits; no float)", self.lean_cases, self.lean_steps)),
+            row("lean", self.lean, &format!("runs ({} cases, {} exits or faults; no float or devices)", self.lean_cases, self.lean_steps)),
             self.fast_accesses,
             self.fast_callbacks,
             self.fast_accesses.saturating_sub(self.fast_callbacks),
@@ -488,15 +560,16 @@ fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, 
     let fast = Native::compile_with(&case.function, CompileOptions { fast_regions: 1 })
         .unwrap_or_else(|e| fail(case, &case.inputs[0], "cranelift fast compile", &e));
     let kind = smt_kind(case);
-    // Lean models no floating point.
-    let lean = !case.has_float();
+    let lean = !case.has_float() && !case.has_device_events();
     tally.lean_cases += usize::from(lean);
     let mut queries = Vec::new();
     let mut traces = Vec::new();
     for (j, input) in case.inputs.iter().enumerate() {
         let expected = reference(case, input);
-        if let Some(error) = expected.trace.iter().find_map(|s| s.exit.as_ref().err()) {
-            fail(case, input, "generator (reference run failed)", error);
+        if let Some(error) = expected.trace.iter().find_map(|s| s.exit.as_ref().err())
+            && !(case.shape == Shape::Fault && (error.starts_with("misaligned access") || error.starts_with("wrapped access")))
+        {
+            fail(case, input, "generator (unexpected reference fault)", error);
         }
         tally.runs += 1;
         tally.fast_accesses += expected.fast_callbacks;
@@ -517,7 +590,18 @@ fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, 
             }
             tally.fast_callbacks += actual.fast_callbacks;
         });
-        // A floating-point operation may trap on this input instead.
+        if case.has_float() {
+            let completed = match expected.trace[0].exit {
+                Ok(Exit::Return(_)) => true,
+                Ok(Exit::Trap(TrapReason::FpSubnormal | TrapReason::FpRoundingMode)) => false,
+                ref other => fail(case, input, "generator (unexpected FP outcome)", other),
+            };
+            tally.fp_traps += usize::from(!completed);
+            tally.fp_completion.check(|| match sat_fp_completes(&case.function, input) {
+                Ok(symbolic) if symbolic == completed => {}
+                other => fail(case, input, "SAT FP completion predicate", &(other, completed)),
+            });
+        }
         let returned = matches!(expected.trace[0].exit, Ok(Exit::Return(_)));
         if sat_eligible(case) && returned && j < sat_inputs {
             tally.sat_float += usize::from(case.has_float());
@@ -569,8 +653,8 @@ fn offline_three_oracle_differential() {
     eprintln!("{}", tally.report("offline", OFFLINE_SEED));
     assert!(Shape::ALL.iter().all(|s| tally.shapes.contains_key(s.name())));
     tally.assert_agreement();
-    // Five of the nine shapes are SAT-eligible; one input per case offline.
-    assert!(tally.sat.eligible >= OFFLINE_CASES * 5 / 9 && tally.sat.agreeing == tally.sat.eligible);
+    assert!(tally.sat.eligible >= OFFLINE_CASES / Shape::ALL.len() * 5);
+    assert!(tally.fp_completion.agreeing > 0);
     assert!(tally.z3_concrete.eligible > 0 && tally.z3_tv.eligible > 0);
     // Every emitted query was solved offline, and proved `unsat`.
     assert_eq!(
@@ -579,6 +663,25 @@ fn offline_three_oracle_differential() {
     );
     // The corpus reaches the fast window, so `assert_agreement` saw direct accesses.
     assert!(tally.fast_accesses > 0);
+}
+
+#[test]
+fn event_fault_and_fp_oracle_smoke() {
+    let mut tally = Tally::default();
+    for (index, shape) in [(8, Shape::Float), (9, Shape::Device), (10, Shape::Fault)] {
+        let case = generate(DEEP_SEED, index);
+        assert_eq!(case.shape, shape);
+        let (_, traces) = pure_rust(&case, &mut tally, case.inputs.len());
+        match shape {
+            Shape::Float => assert_eq!(tally.fp_completion.agreeing, case.inputs.len()),
+            Shape::Device => assert!(traces.iter().all(|t| t[0].peripherals.len() == 3)),
+            Shape::Fault => assert!(traces.iter().any(|t| t[0].exit.is_err())),
+            Shape::Straight | Shape::Diamond | Shape::Loop | Shape::Memory | Shape::Registers
+            | Shape::Call | Shape::Trap | Shape::Input => unreachable!("not a smoke fixture"),
+        }
+    }
+    assert!(tally.fast_accesses > 0);
+    tally.assert_agreement();
 }
 
 fn env_number(name: &str, default: u64) -> u64 {
@@ -673,12 +776,16 @@ def fuzzTrace (f : Function) (args : List Word) (regs : Cells) (memory : Memory)
 
 /// One kernel-checked `example` per (case, input), over every exit of its trace.
 fn lean_example(name: &str, input: &Input, trace: &[Snapshot]) -> String {
+    let outcome = if trace.iter().any(|snapshot| snapshot.exit.is_err()) {
+        "none".into()
+    } else {
+        format!("some {}", lean_list(trace, lean_final))
+    };
     format!(
-        "example : fuzzTrace {name} {} {} {} = some {} := by decide\n",
+        "example : fuzzTrace {name} {} {} {} = {outcome} := by decide\n",
         lean_list(&input.args, word),
         lean_cells(&input.registers),
         lean_memory(&input.fast, &input.slow),
-        lean_list(trace, lean_final),
     )
 }
 
@@ -836,9 +943,9 @@ fn deep_five_oracle_differential() {
             Kind::Tv => tally.z3_tv.agreeing += 1,
         }
     }
-    // Lean models no floating point.
+    // Lean does not model floating point or device/barrier events.
     let batch: Vec<(&Case, &[Vec<Snapshot>])> = cases.iter().zip(&traces)
-        .filter(|(c, _)| !c.has_float())
+        .filter(|(c, _)| !c.has_float() && !c.has_device_events())
         .map(|(c, t)| (c, t.as_slice()))
         .collect();
     let (source, checked) = lean_source(&batch);
@@ -991,7 +1098,7 @@ fn sat_kills(case: &Case, mutant: Function) -> bool {
 
 type Row = (&'static str, &'static str, fn(&Case) -> Option<bool>);
 
-const MUTANTS: [Row; 12] = [
+const MUTANTS: [Row; 13] = [
     ("wide value, middle limb (bit 64)", "cranelift", |case| {
         let mutant = perturb(&case.function, |inst| (inst.results[0].width.bits() > 128).then(|| bit(inst.results[0].width, 64)).flatten())?;
         Some(native_kills(case, Some(mutant), Window::Callbacks))
@@ -1078,6 +1185,22 @@ const MUTANTS: [Row; 12] = [
         })?;
         Some(native_kills(case, Some(mutant), Window::Callbacks))
     }),
+    ("unused duplicate input read", "cranelift", |case| {
+        let mut g = case.function.clone();
+        // The original already executes this request on every returning path.
+        let op = g.blocks[0].insts.iter().find_map(|i| {
+            matches!(i.op, Op::ReadInput(..)).then(|| i.op.clone())
+        })?;
+        let Op::ReadInput(_, width) = op else { unreachable!() };
+        let mut id = next_id(&g);
+        for b in &mut g.blocks {
+            if matches!(b.term, Term::Return(_)) {
+                b.insts.push(Inst { results: vec![Binding { id, width }], op: op.clone(), args: Vec::new() });
+                id.0 += 1;
+            }
+        }
+        Some(native_kills(case, Some(g), Window::Callbacks))
+    }),
 ];
 
 #[test]
@@ -1093,4 +1216,34 @@ fn mutant_controls_are_killed() {
         let _ = write!(report, "\n  {fault:<40} {oracle:<15} case {index}");
     }
     eprintln!("{report}\nkilled {}/{}", MUTANTS.len(), MUTANTS.len());
+}
+
+#[test]
+fn fp_completion_mutant_controls() -> Result<(), String> {
+    let f = ir_core::text::parse("fn @fp_completion(%x: bv32, %mode: bv3) -> () {
+        entry:
+            %unused: bv32, %flags: bv5 = fadd[f32, daz=off, ftz=off, nan=first, tininess=after, trap_subnormal=on] %x, %x, %mode
+            ret
+    }")?;
+    let case = with(&generate(OFFLINE_SEED, 8), f);
+    for (x, mode, reason) in [
+        (0x3f80_0000, 0, None),
+        (0x3f80_0000, 7, Some(TrapReason::FpRoundingMode)),
+        (1, 0, Some(TrapReason::FpSubnormal)),
+    ] {
+        let mut input = case.inputs[0].clone();
+        input.args = vec![Bits::from_u64(Width::B32, x), Bits::from_u64(Width::B3, mode)];
+        let concrete = reference(&case, &input);
+        assert_eq!(concrete.trace[0].exit, Ok(reason.map_or_else(|| Exit::Return(Vec::new()), Exit::Trap)));
+        assert_eq!(sat_fp_completes(&case.function, &input)?, reason.is_none());
+        let mutant = rewrite(&case.function, |inst| {
+            let Op::Fp(mut fp) = inst.op else { return None };
+            fp.policy.trap_subnormal = false;
+            let mut args = inst.args.clone();
+            *args.last_mut()? = Operand::Imm(Bits::from_u64(Width::B3, if reason.is_none() { 7 } else { 0 }));
+            Some(Inst { op: Op::Fp(fp), args, ..inst.clone() })
+        }).expect("FP policy and mode mutant is verified");
+        assert_ne!(sat_fp_completes(&mutant, &input)?, reason.is_none(), "completion mutant survived: {reason:?}");
+    }
+    Ok(())
 }

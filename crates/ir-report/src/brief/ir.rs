@@ -349,6 +349,7 @@ fn sat_note(out: &mut impl Write, sample: &SatSample) -> io::Result<()> {
     write!(out, "SAT {}: {status} ({} queries", sample.operand, sample.calls)?;
     if sample.projection_exact { write!(out, ", exact projection")?; }
     else if matches!(sample.status, SatStatus::Partial | SatStatus::Complete) { write!(out, ", abstract projection")?; }
+    if let Some(reason) = &sample.stopped { write!(out, ", stopped: {reason}")?; }
     write!(out, ")")?;
     if let Some(baseline) = sample.baseline { write!(out, " baseline {}", Fact(baseline))?; }
     if let Some(outer) = sample.outer {

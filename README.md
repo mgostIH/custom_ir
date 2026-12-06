@@ -118,7 +118,7 @@ assumption is about mapped RDRAM, not about the ROM file. The broader
 `--immutable-boot-payload` also freezes boot-time copies of writable data.
 
 `query INDEX --indirect-sites` includes sites with no recovered destination.
-`--open-only`, `--origin`, and `--witness-limit` restrict the listing. Snapshot
+`--open-only` and `--witness-limit` restrict the listing. Snapshot
 evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.

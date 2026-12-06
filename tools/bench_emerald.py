@@ -56,6 +56,8 @@ def main():
     p.add_argument('--limit-callers', type=int)
     p.add_argument('--suite-only', action='store_true')
     args = p.parse_args()
+    # A bare filename passed to subprocess is looked up on PATH, unlike Path.open.
+    args.bin = args.bin.resolve(strict=True)
     if args.limit_callers is not None and args.limit_callers < 0:
         p.error('--limit-callers must be nonnegative')
     # Scope the complete process tree once (not each caller or solver process).

@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 // Only available cells are present. A true bit means at least one path has an uncommitted write.
 type Facts = BTreeMap<RegId, bool>;
 
+const MAX_PROMOTED_ROWS: usize = 1_000_000;
+
 enum RegisterOp {
     Read(RegId, Width),
     Write(RegId, Width),
@@ -68,7 +70,13 @@ fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
 }
 /// A missing predecessor has not been visited yet (not bottom). Meet known cells by intersection,
 /// dirty bits by union. Entry always has an additional incoming edge from the external caller.
-fn incoming(f: &Function, contract: MemoryContract) -> Vec<Facts> {
+fn incoming(f: &Function, contract: MemoryContract, limit: usize) -> Result<Vec<Facts>, String> {
+    // Each carried cell needs one parameter and an argument on every incoming edge.
+    let mut row_cost = vec![1usize; f.blocks.len()];
+    for edge in f.blocks.iter().flat_map(|b| b.term.edges()) {
+        row_cost[edge.block.0 as usize] += 1;
+    }
+    let mut remaining = limit;
     let mut ins = vec![None; f.blocks.len()];
     ins[0] = Some(Facts::new());
     let mut work = VecDeque::from([0]);
@@ -83,6 +91,7 @@ fn incoming(f: &Function, contract: MemoryContract) -> Vec<Facts> {
                 continue;
             }
             let changed = if let Some(current) = &mut ins[dest] {
+                let before = current.len();
                 let mut changed = false;
                 current.retain(|r, dirty| {
                     if let Some(&d) = out.get(r) {
@@ -96,8 +105,13 @@ fn incoming(f: &Function, contract: MemoryContract) -> Vec<Facts> {
                         false
                     }
                 });
+                remaining += (before - current.len()) * row_cost[dest];
                 changed
             } else {
+                let cost = out.len().saturating_mul(row_cost[dest]);
+                remaining = remaining.checked_sub(cost).ok_or_else(|| {
+                    format!("register promotion exceeds the {limit} block parameter and edge argument budget")
+                })?;
                 ins[dest] = Some(out.clone());
                 true
             };
@@ -107,9 +121,9 @@ fn incoming(f: &Function, contract: MemoryContract) -> Vec<Facts> {
             }
         }
     }
-    ins.into_iter()
+    Ok(ins.into_iter()
         .map(|s| s.expect("verified CFG is reachable"))
-        .collect()
+        .collect())
 }
 #[derive(Clone)]
 struct Cell {
@@ -144,7 +158,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
     if widths.is_empty() {
         return Ok(());
     }
-    let incoming = incoming(f, contract);
+    let incoming = incoming(f, contract, MAX_PROMOTED_ROWS)?;
     let used: HashSet<_> = f
         .params
         .iter()
@@ -284,4 +298,30 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         b.term.visit_operands_mut(replace);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promotion_preflight_counts_parameters_and_all_incoming_arguments() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @diamond(%cond: bv1) -> bv8 {
+            entry:
+                write_reg[0, bv8] 1:bv8
+                br_if %cond, left, right
+            left:
+                jump join
+            right:
+                jump join
+            join:
+                %out: bv8 = read_reg[0, bv8]
+                ret %out
+        }")?;
+        let err = incoming(&f, MemoryContract::Normal, 6).expect_err("a join parameter needs two arguments");
+        assert!(err.contains("block parameter and edge argument budget"));
+        let bounded = incoming(&f, MemoryContract::Normal, 7)?;
+        assert!(bounded[1..].iter().all(|cells| cells.len() == 1));
+        Ok(())
+    }
 }

@@ -135,7 +135,7 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
 pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool)
     -> Result<(ir_core::ast::Function, Address, String), String> {
     let root = address(at)?;
-    let image = image::Image::parse(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)?;
+    let image = image::Image::read(path)?;
     let digest = dossier::sha1_hex(image.sha1);
     let project = project.map(Project::load).transpose()?;
     let span = image.kernel_range();
@@ -420,8 +420,7 @@ pub fn run(
     let boot = if fixture {
         Boot::Fixture(fixture::image())
     } else if let Some(path) = rom {
-        let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Boot::Rom(image::Image::parse(raw)?)
+        Boot::Rom(image::Image::read(&path)?)
     } else {
         if has_inspection_args || index.project.is_some() || index.index_out.is_some() {
             return Err(USAGE.into());
@@ -715,6 +714,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn rejects_oversized_rom_before_parsing() -> Result<(), Box<dyn Error>> {
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("oversized.n64");
+        fs::File::create(&path)?.set_len(64 * 1024 * 1024 + 4)?;
+        let err = cli(&["--rom", path.to_str().ok_or("non-UTF8 scratch path")?])
+            .expect_err("oversized ROM must be rejected").to_string();
+        assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
+        let err = check_root(&path, "80000400", None, false).expect_err("oversized check ROM must be rejected");
+        assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
+        Ok(())
     }
 
     #[test]

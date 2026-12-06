@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::Lifted;
 use arch_gba::AAPCS;
-use ir_analysis::discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectResolver, discover};
+use ir_analysis::discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectResolver, ResolverStop, discover};
 use ir_analysis::effects;
 use ir_core::{
     ast::{BlockId, ContextId, Function, Term},
@@ -71,6 +71,7 @@ fn model_blocking_keeps_mode_and_pc_correlated_and_rejects_partial_answers() -> 
         let found = resolver.resolve(query(2)?)?;
         assert!(found.exhaustive);
         assert_eq!(found.targets, [at(0, 4096), at(1, 8192)]);
+        assert_eq!(found.stopped, None);
 
         assert_eq!(
             resolver.resolve_with_status(query(1)?)?,
@@ -79,6 +80,7 @@ fn model_blocking_keeps_mode_and_pc_correlated_and_rejects_partial_answers() -> 
         let unknown = resolver.resolve(query(1)?)?;
         assert!(!unknown.exhaustive);
         assert!(unknown.targets.is_empty());
+        assert_eq!(unknown.stopped, Some(ResolverStop::TargetLimit));
 
         let mut budget = PathSatResolver::new(Limits {
             max_calls: 2,
@@ -92,6 +94,7 @@ fn model_blocking_keeps_mode_and_pc_correlated_and_rejects_partial_answers() -> 
         let unknown = budget.resolve(query(2)?)?;
         assert!(!unknown.exhaustive);
         assert!(unknown.targets.is_empty());
+        assert_eq!(unknown.stopped, Some(ResolverStop::BudgetExhausted));
     }
     Ok(())
 }
@@ -127,6 +130,7 @@ fn only_missing_bytes_on_reaching_paths_keep_the_exit_unknown() -> Result<(), St
     let unknown = resolver.resolve(request(&f, 1, &table[..1], 2)?)?;
     assert!(!unknown.exhaustive);
     assert!(unknown.targets.is_empty());
+    assert_eq!(unknown.stopped, Some(ResolverStop::Unsupported));
     Ok(())
 }
 
@@ -296,6 +300,25 @@ fn guarded_rom_window_closes_a_switch_after_static_analysis_gives_up() -> Result
             assert!(sat_targets.is_empty(), "an incomplete or invalid table must not add edges");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn discovery_reports_a_solver_stop_without_claiming_completeness() -> Result<(), String> {
+    let image = switch_image();
+    let table = [(0x2000, image.as_slice())];
+    let mut resolver = switch_resolver(0);
+    let found = discover(&[ENTRY], &AAPCS, &table, Default::default(), |address| {
+        if address == ENTRY {
+            Ok(Some(Lifted::new(switch()?, Default::default(), 2)))
+        } else {
+            Ok(None)
+        }
+    }, Some(&mut resolver))?;
+    assert!(found.diagnostics.iter().any(|d| d.function == ENTRY
+        && d.kind == DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted)), "{:?}", found.diagnostics);
+    assert!(found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(!found.edges().iter().any(|edge| edge.evidence == EdgeEvidence::SatExhaustive));
     Ok(())
 }
 

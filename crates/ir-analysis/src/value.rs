@@ -1248,6 +1248,8 @@ pub struct SatSample {
     pub baseline: Option<AbsVal>,
     pub outer: Option<AbsVal>,
     pub status: SatStatus,
+    /// Why an incomplete projection or bounds search stopped. Not a proof claim.
+    pub stopped: Option<String>,
     pub calls: usize,
     pub projection_exact: bool,
     pub witnesses: Vec<u64>,

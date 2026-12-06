@@ -66,6 +66,8 @@ fn an_accumulator_loop_proves_with_no_hand_written_invariant() -> Result<(), Str
     assert!(clauses.iter().any(|c| c == "p1 == p0 + p0"), "{clauses:?}");
     assert!(clauses.iter().any(|c| c == "p0 <=u r0@entry"), "{clauses:?}");
     assert!(found.stats.after_runs < found.stats.generated, "{:?}", found.stats);
+    assert!(found.stats.visit_limited_runs > 0, "the upper endpoint exceeds max_visits");
+    assert_eq!(found.stats.block_limited_runs, 0);
     assert_eq!(found.loops[0].header, 1);
     assert!(found.loops[0].variant.is_some());
     Ok(())

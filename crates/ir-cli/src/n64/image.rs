@@ -1,11 +1,12 @@
 use arch_common::{Lifted, Window};
 use arch_mips::{MIPS, Vr4300};
 use ir_core::provenance::Address;
-use std::{fmt, ops::Range};
+use std::{fmt, ops::Range, path::Path};
 
 const HEADER_LEN: usize = 0x40;
 pub const BOOT_START: usize = 0x1000;
 const BOOT_LIMIT: usize = BOOT_START + 0x10_0000;
+const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ByteOrder {
@@ -49,6 +50,12 @@ fn sign_extend(word: u32) -> u64 {
 }
 
 impl Image {
+    pub(super) fn read(path: &Path) -> Result<Self, String> {
+        let bytes = ir_core::io::read_file(path, MAX_ROM_BYTES)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(bytes)
+    }
+
     pub fn parse(mut bytes: Vec<u8>) -> Result<Self, String> {
         if bytes.len() < HEADER_LEN {
             return Err("truncated N64 ROM header".into());

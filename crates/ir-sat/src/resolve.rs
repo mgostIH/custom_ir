@@ -2,7 +2,7 @@
 
 use arch_common::Abi;
 use ir_analysis::{
-    discover::{IndirectRequest, IndirectResolver, IndirectTargets, ResolverProofKind},
+    discover::{IndirectRequest, IndirectResolver, IndirectTargets, ResolverProofKind, ResolverStop},
     frame, value,
 };
 use ir_core::{ast::ContextId, provenance::Address};
@@ -165,14 +165,16 @@ impl IndirectResolver for PathSatResolver<'_> {
     }
 
     fn resolve(&mut self, request: IndirectRequest<'_>) -> Result<IndirectTargets, String> {
-        match self.resolve_with_status(request)? {
-            Resolution::Complete(targets) => Ok(IndirectTargets {
+        let stopped = match self.resolve_with_status(request)? {
+            Resolution::Complete(targets) => return Ok(IndirectTargets {
                 targets,
                 exhaustive: true,
+                stopped: None,
             }),
-            Resolution::Unsupported | Resolution::BudgetExhausted | Resolution::TargetLimit => {
-                Ok(IndirectTargets::default())
-            }
-        }
+            Resolution::Unsupported => ResolverStop::Unsupported,
+            Resolution::BudgetExhausted => ResolverStop::BudgetExhausted,
+            Resolution::TargetLimit => ResolverStop::TargetLimit,
+        };
+        Ok(IndirectTargets { stopped: Some(stopped), ..IndirectTargets::default() })
     }
 }

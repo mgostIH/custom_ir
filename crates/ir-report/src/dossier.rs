@@ -342,7 +342,7 @@ fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) ->
 }
 
 fn write_diagnostic(out: &mut impl Write, diagnostic: &Diagnostic) -> io::Result<()> {
-    let (kind, message, certainty) = match &diagnostic.kind {
+    let (kind, message, certainty): (&str, Option<&str>, &str) = match &diagnostic.kind {
         DiagnosticKind::Unavailable => ("unavailable", None, "unknown"),
         DiagnosticKind::DecodeFailed(msg) => ("decode_failed", Some(msg), "unknown"),
         DiagnosticKind::InvalidLift(msg) => ("invalid_lift", Some(msg), "unknown"),
@@ -355,6 +355,7 @@ fn write_diagnostic(out: &mut impl Write, diagnostic: &Diagnostic) -> io::Result
         DiagnosticKind::ReadOnlyBytesUnavailable => ("readonly_bytes_unavailable", None, "unknown"),
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value_analysis_failed", Some(msg), "unknown"),
         DiagnosticKind::ResolverFailed(msg) => ("resolver_failed", Some(msg), "unknown"),
+        DiagnosticKind::ResolverStopped(stop) => ("resolver_stopped", Some(stop.reason()), "unknown"),
         DiagnosticKind::MachineReturn => ("machine_return", None, "proved_under_abi"),
         DiagnosticKind::ResidualIndirect => ("residual_indirect", None, "unknown"),
         DiagnosticKind::ObservedGuard => ("observed_guard", None, "observed"),

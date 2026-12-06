@@ -248,6 +248,7 @@ fn write_sat_sample(out: &mut impl Write, input: &Input<'_>, sample: &SatSample)
         "scope": "scalar_at_block_terminator_under_projection_contract",
         "operand": operand(&sample.operand),
         "status": status,
+        "stopped": sample.stopped,
         "certainty": certainty,
         "baseline": sample.baseline.map(abs_value),
         "outer": sample.outer.map(abs_value),

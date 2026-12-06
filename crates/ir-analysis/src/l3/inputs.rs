@@ -43,7 +43,10 @@ impl CalleeInputs {
             .map(|e| (e.function, e.source, e.target)).collect();
         let mut incomplete: BTreeSet<_> = discovery.diagnostics.iter().filter(|d| {
             match d.kind {
-                DiagnosticKind::MachineReturn | DiagnosticKind::ResidualIndirect | DiagnosticKind::FunctionLimit => false,
+                // A resolver stop is diagnostic only; the residual transfer itself
+                // is handled as opaque at its actual site by the register graph.
+                DiagnosticKind::MachineReturn | DiagnosticKind::ResidualIndirect
+                | DiagnosticKind::ResolverStopped(_) | DiagnosticKind::FunctionLimit => false,
                 DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
                 | DiagnosticKind::InvalidTarget | DiagnosticKind::BlockLimit => {
                     // A refused child is represented by its Call. Rejecting its
@@ -74,7 +77,7 @@ impl CalleeInputs {
                     .and_then(|a| indices.get(&a).copied()).map_or(Target::Unknown, Target::Resident)
             });
         }
-        let Some(facts) = graph.solve(true) else { return Ok(Self::default()); };
+        let facts = graph.solve(true).ok_or("L3 callee input recovery exhausted the register-transfer work budget")?;
         let mut result = Self { abi: Some(AbiKey::new(abi)), ..Self::default() };
         for ((&address, _), mut facts) in complete.into_iter().zip(facts) {
             facts.inputs.retain(|r| abi.args.contains(r));
@@ -138,5 +141,28 @@ impl AbiKey {
         let (scalars, contexts) = AbiScalars::of(abi);
         self.scalars == scalars && self.return_contexts == contexts && self.args == abi.args
             && self.results == abi.results && self.callee_saved == abi.callee_saved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_exhaustion_is_not_an_empty_successful_input_scan() -> Result<(), String> {
+        let mut f = ir_core::text::parse("fn @wide_bank() -> () { entry: ret }")?;
+        // Distinct registers force the graph to solve many banks over the same block.
+        f.blocks[0].insts.extend((0..12_000).map(|reg| Inst {
+            results: vec![],
+            op: Op::WriteReg(RegId(reg), Width::B8),
+            args: vec![Operand::Imm(Bits::from_u64(Width::B8, 0))],
+        }));
+        let mut discovery = Discovery::default();
+        discovery.functions.insert(Address { context: ContextId(0), pc: 0 }, f);
+        match CalleeInputs::recover(&discovery, &arch_gba::AAPCS) {
+            Err(error) => assert!(error.contains("register-transfer work budget"), "{error}"),
+            Ok(_) => panic!("register-transfer work exhaustion must be reported"),
+        }
+        Ok(())
     }
 }

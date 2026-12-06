@@ -18,3 +18,6 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 wildcard_enum_match_arm = "deny"
+
+[profile.dev]
+debug = "line-tables-only"

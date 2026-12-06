@@ -106,6 +106,7 @@ fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
         DiagnosticKind::ReadOnlyBytesUnavailable => ("read-only bytes unavailable", None),
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value analysis failed", Some(msg)),
         DiagnosticKind::ResolverFailed(msg) => ("resolver failed", Some(msg)),
+        DiagnosticKind::ResolverStopped(stop) => ("resolver stopped", Some(stop.reason())),
         DiagnosticKind::MachineReturn => ("machine return (ABI)", None),
         DiagnosticKind::ResidualIndirect => ("residual indirect transfer", None),
         DiagnosticKind::ObservedGuard => ("observed local target guarded", None),

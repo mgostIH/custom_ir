@@ -443,7 +443,7 @@ fn append(dir: &Path, record: &VerifiedSummary, text: &str, check: impl FnOnce(&
     let path = facts.join(&record.spec);
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {
-            if fs::read(&path).map_err(|error| path_error(&path, error))? != text.as_bytes() {
+            if super::load::read_data(&path)? != text.as_bytes() {
                 return Err(format!("{}: summary spec already exists with different content", path.display()));
             }
         }

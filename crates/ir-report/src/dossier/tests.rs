@@ -187,21 +187,25 @@ fn webs_relations_slices_and_sat_samples_keep_their_own_sites() -> TestResult {
         SatSample {
             function: ENTRY, block: BlockId(1), operand: index,
             baseline, outer: baseline, status: SatStatus::Partial, calls: 65,
+            stopped: Some("call limit".into()),
             projection_exact: true, witnesses: (0..65).collect(),
         },
         SatSample {
             function: ENTRY, block: BlockId(0), operand: Operand::Value(len),
             baseline: unsupported, outer: unsupported, status: SatStatus::NotProjected, calls: 0,
+            stopped: Some("unsupported semantics in the slice".into()),
             projection_exact: false, witnesses: vec![],
         },
         SatSample {
             function: ENTRY, block: BlockId(3), operand: Operand::Imm(Bits::from_u64(Width::B32, 0)),
             baseline: None, outer: None, status: SatStatus::Unreachable, calls: 0,
+            stopped: None,
             projection_exact: false, witnesses: vec![],
         },
         SatSample {
             function: ENTRY, block: BlockId(1), operand: Operand::Value(idx),
             baseline, outer: baseline, status: SatStatus::Complete, calls: 8,
+            stopped: None,
             projection_exact: false, witnesses: vec![],
         },
     ];
@@ -231,16 +235,19 @@ fn webs_relations_slices_and_sat_samples_keep_their_own_sites() -> TestResult {
     let samples: Vec<_> = rows(&all, "sat_sample").collect();
     assert_eq!(samples[0]["certainty"], "sound_outer_bounds");
     assert_eq!(samples[0]["queries"], 65);
+    assert_eq!(samples[0]["stopped"], "call limit");
     assert_eq!(samples[0]["witnesses_omitted"], 1);
     assert_eq!(samples[0]["baseline"], samples[0]["outer"]);
     assert_eq!(samples[0]["witness_site"], relation["witness_site"]);
     assert_eq!(samples[0]["outer"]["signed_inclusive"], json!(["-2147483648", "2147483646"]));
     assert_eq!(samples[1]["status"], "not_projected");
+    assert_eq!(samples[1]["stopped"], "unsupported semantics in the slice");
     assert_eq!(samples[1]["certainty"], "baseline_only");
     assert_eq!(samples[2]["status"], "unreachable");
     assert!(samples[2]["outer"].is_null());
     assert_ne!(samples[1]["certainty"], samples[2]["certainty"]);
     assert_eq!(samples[3]["certainty"], "optimal_for_projection");
+    assert!(samples[3]["stopped"].is_null());
     assert_eq!(samples[3]["projection_exact"], false);
     assert_eq!(samples[3]["witnesses"], json!([]));
     let backward = rows(&all, "focus_slice").find(|row| row["direction"] == "backward").ok_or("missing backward slice")?;

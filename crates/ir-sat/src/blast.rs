@@ -8,6 +8,8 @@ use ir_core::{
 use crate::{Aig, Lit, Word};
 
 const WIDTH_BITS: usize = u16::BITS as usize;
+// Bound quadratic partial-product construction even for callers with an unbounded AIG.
+const MAX_MULTIPLY_CELLS: usize = 1 << 18;
 
 /// Encode a total pure IR operation, returning its little-endian results in binding order.
 /// Operand literals must belong to `aig`. Floating-point and architectural operations
@@ -28,6 +30,27 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
     } else {
         Vec::new()
     };
+    let multiply_lane = if let Op::Binary(Binary::Mul) = op {
+        Some(args[0].len())
+    } else if let Op::LaneMap { lane, op: Binary::Mul } = op {
+        Some(usize::from(lane.bits()))
+    } else {
+        None
+    };
+    if let Some(lane) = multiply_lane
+        && args[1].len() * (lane + 1) / 2 > MAX_MULTIPLY_CELLS
+    {
+        let mut remaining = MAX_MULTIPLY_CELLS;
+        for rhs in args[1].chunks_exact(lane) {
+            for (shift, &bit) in rhs.iter().enumerate() {
+                if bit != Lit::FALSE {
+                    remaining = remaining.checked_sub(lane - shift).ok_or_else(|| {
+                        format!("bit-blast multiply exceeds the {MAX_MULTIPLY_CELLS} partial-product cell budget")
+                    })?;
+                }
+            }
+        }
+    }
 
     let result = match op {
         Op::Const(value) => Aig::constant(value),
@@ -573,5 +596,28 @@ fn select_byte(aig: &mut Aig, source: &[[Lit; 8]], index: &[Lit]) -> [Lit; 8] {
             let second = select_byte(aig, second, lo);
             std::array::from_fn(|i| aig.mux(hi, second[i], first[i]))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_multiply_preflights_all_lanes_before_emitting_gates() -> Result<(), String> {
+        let mut aig = Aig::default();
+        let (x, y) = (aig.input(), aig.input());
+        let width = 1024;
+        let (lhs, rhs) = (vec![x; width], vec![y; width]);
+        let lane = Width::new(512).ok_or("test lane")?;
+        for op in [Op::Binary(Binary::Mul), Op::LaneMap { lane, op: Binary::Mul }] {
+            let err = blast(&mut aig, &op, &[&lhs, &rhs]).expect_err("dense multiply exceeds budget");
+            assert!(err.contains("partial-product cell budget"));
+            assert_eq!(aig.node_count(), 2);
+        }
+        let mut one = vec![Lit::FALSE; width];
+        one[0] = Lit::TRUE;
+        assert_eq!(blast(&mut aig, &Op::Binary(Binary::Mul), &[&lhs, &one])?, [lhs]);
+        Ok(())
     }
 }

@@ -8,6 +8,8 @@ publish = false
 ir-core = { path = "../ir-core" }
 
 [dev-dependencies]
+arch-gba = { path = "../lifters/arch-gba" }
+ir-analysis = { path = "../ir-analysis" }
 ir-cranelift = { path = "../ir-cranelift" }
 ir-eval = { path = "../ir-eval" }
 ir-lean = { path = "../ir-lean" }

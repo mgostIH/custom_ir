@@ -53,6 +53,25 @@ pub struct IndirectTargets {
     /// A sound overapproximation of *all* transfers reaching the requested site.
     /// A bounded search, timeout, model sample, or unchecked memory read is not proof.
     pub exhaustive: bool,
+    /// Why the resolver could not finish; never a completeness claim.
+    pub stopped: Option<ResolverStop>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ResolverStop {
+    Unsupported,
+    BudgetExhausted,
+    TargetLimit,
+}
+
+impl ResolverStop {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported projection",
+            Self::BudgetExhausted => "solver work budget exhausted",
+            Self::TargetLimit => "target limit exceeded",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +114,7 @@ pub enum DiagnosticKind {
     ReadOnlyBytesUnavailable,
     ValueAnalysisFailed(String),
     ResolverFailed(String),
+    ResolverStopped(ResolverStop),
     /// Proven transfer to the entry return address under the selected ABI.
     MachineReturn,
     ResidualIndirect,
@@ -429,10 +449,14 @@ fn discover_inner(
                     // of a read-only table the value analysis bounds) are independent
                     // callees, discovered as entries, never local branches.
                     let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
-                    let found = facts.as_ref().ok().map(|facts| {
-                        definitions.get_or_insert_with(|| Definitions::new(&linked.function))
-                            .targets(facts, BlockId(index as u32), &input.image, context, target)
-                    });
+                    let found = match facts {
+                        Ok(facts) => Some(definitions.get_or_insert_with(|| Definitions::new(&linked.function))
+                            .targets(facts, BlockId(index as u32), &input.image, context, target)),
+                        Err(message) => {
+                            local.report(source, None, DiagnosticKind::ValueAnalysisFailed(message.clone()));
+                            None
+                        }
+                    };
                     let mut complete = false;
                     if let Some(found) = found {
                         if found.missing_memory {
@@ -873,6 +897,9 @@ impl Local {
                                 found.targets.truncate(input.limits.max_indirect_targets);
                                 self.report(source, None, DiagnosticKind::IndirectLimit);
                                 found.exhaustive = false;
+                            }
+                            if !found.exhaustive && let Some(stop) = found.stopped {
+                                round.issues.push((source, None, DiagnosticKind::ResolverStopped(stop)));
                             }
                             exhaustive = match (proof_kind, found.exhaustive) {
                                 (ResolverProofKind::SatProjection, true) => {

@@ -58,7 +58,7 @@ fn compact_target_keeps_static_sat_and_dynamic_evidence_separate() -> TestResult
         fn proof_kind(&self) -> ResolverProofKind { ResolverProofKind::SatProjection }
         fn resolve(&mut self, req: IndirectRequest<'_>) -> Result<IndirectTargets, String> {
             assert_eq!(req.source, at(0x10));
-            Ok(IndirectTargets { targets: vec![at(0x20)], exhaustive: true })
+            Ok(IndirectTargets { targets: vec![at(0x20)], exhaustive: true, stopped: None })
         }
     }
 

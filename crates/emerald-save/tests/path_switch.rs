@@ -73,6 +73,7 @@ impl Switch<'_> {
                     Ok(IndirectTargets {
                         targets,
                         exhaustive: true,
+                        stopped: None,
                     })
                 }
                 reason @ (Resolution::Unsupported
