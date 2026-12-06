@@ -28,7 +28,7 @@ fn camera_proofs_and_one_bit_mutants_use_ordered_stores() -> Result<(), String> 
     for (name, addresses) in [
         ("GetCameraCoords", [OUT_X, OUT_Y]), ("SetCameraCoords", [SAVE, SAVE + 2]),
     ] {
-        let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, false, 4096, false)?;
+        let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, false, 4096, false, false)?;
         assert!(matches!(exact(&guest, &spec, &contract, ExactLimits::default())?, Verdict::ProvedEquivalent { .. }));
         let mutant = text::parse(&Demo::named(name)?.spec_text(true, None)?)?;
         let Verdict::Counterexample(cex) = exact(&guest, &mutant, &contract, ExactLimits::default())? else {
@@ -54,7 +54,7 @@ fn camera_proofs_and_one_bit_mutants_use_ordered_stores() -> Result<(), String> 
 #[test]
 fn checksum_native_edges_and_off_by_one() -> Result<(), String> {
     let name = "CalculateChecksum";
-    let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, false, 4096, false)?;
+    let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, false, 4096, false, false)?;
     let options = DifferentialOptions { cases: 24, ..DifferentialOptions::default() };
     assert!(matches!(differential(&guest, &spec, &contract, options)?, Verdict::DifferentialPassed { cases: 24, .. }));
     let mutant = text::parse(&Demo::named(name)?.spec_text(true, None)?)?;
@@ -88,7 +88,7 @@ fn checksum_native_edges_and_off_by_one() -> Result<(), String> {
 #[test]
 fn search_aligned_proof_is_not_vacuous_and_odd_lift_has_witness() -> Result<(), String> {
     let name = "GetBackgroundEventAtPosition";
-    let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, true, 4096, false)?;
+    let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, true, 4096, false, false)?;
     assert!(matches!(exact(&guest, &spec, &contract, ExactLimits::default())?, Verdict::ProvedEquivalent { .. }));
     let mut case = fixture_case(&contract);
     case.registers.insert(X, word(0x1234));
@@ -106,7 +106,7 @@ fn search_aligned_proof_is_not_vacuous_and_odd_lift_has_witness() -> Result<(), 
         assert_eq!(binary.outputs, [word(expected)], "count={count}, elevation={elevation}");
     }
 
-    let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, false, 4096, false)?;
+    let Loaded { binary: guest, spec, contract, .. } = load(name, None, false, false, 4096, false, false)?;
     let Verdict::Counterexample(cex) = exact(&guest, &spec, &contract, ExactLimits::default())? else {
         panic!("expected an odd-address search counterexample");
     };
@@ -120,7 +120,7 @@ fn search_aligned_proof_is_not_vacuous_and_odd_lift_has_witness() -> Result<(), 
 #[test]
 fn division_helpers_match_native_edges_then_reject_bad_zero_specs() -> Result<(), String> {
     for (name, overflow) in [("__divsi3", 0x8000_0000), ("__udivsi3", 0), ("__modsi3", 0)] {
-        let Loaded { binary, spec, contract, samples, .. } = load(name, None, false, false, 4096, false)?;
+        let Loaded { binary, spec, contract, samples, .. } = load(name, None, false, false, 4096, false, false)?;
         let options = DifferentialOptions { cases: 192, ..DifferentialOptions::default() };
         let compare = |spec| differential_with_register_cases(&binary, spec, &contract, options, |i| samples.overrides(i));
         assert!(matches!(compare(&spec)?, Verdict::DifferentialPassed { cases: 192, .. }));
@@ -147,11 +147,11 @@ fn division_helpers_match_native_edges_then_reject_bad_zero_specs() -> Result<()
 #[test]
 fn hold_effect_dispatches_to_sanitizer_and_reads_table() -> Result<(), String> {
     for name in ["SanitizeItemId", "GetItemHoldEffect"] {
-        let Loaded { binary, spec, contract, samples, .. } = load(name, None, false, false, 4096, false)?;
+        let Loaded { binary, spec, contract, samples, .. } = load(name, None, false, false, 4096, false, false)?;
         let options = DifferentialOptions { cases: 400, ..DifferentialOptions::default() };
         let compare = |spec| differential_with_register_cases(&binary, spec, &contract, options, |i| samples.overrides(i));
         assert!(matches!(compare(&spec)?, Verdict::DifferentialPassed { cases: 400, .. }));
-        let mutant = load(name, None, true, false, 4096, false)?.spec;
+        let mutant = load(name, None, true, false, 4096, false, false)?.spec;
         let Verdict::Counterexample(cex) = compare(&mutant)? else {
             panic!("expected a bad {name} field/bound to fail");
         };
@@ -173,7 +173,7 @@ fn hold_effect_dispatches_to_sanitizer_and_reads_table() -> Result<(), String> {
 #[test]
 fn division_helpers_prove_inductively() -> Result<(), String> {
     for name in ["__udivsi3", "__divsi3", "__modsi3"] {
-        let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
+        let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false, false)?;
         contract.loops = loop_annotations(name, None, &binary, Style::Quotient, false)?;
         let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
         assert!(
@@ -193,7 +193,7 @@ fn houdini_completes_the_division_core_relation() -> Result<(), String> {
         ("__udivsi3", &["r1 == r1@entry", "r3 != 0", "r3 <=u 0x20"][..]),
         ("__divsi3", &["r1 == |r1@entry|", "r4 == r0@entry ^ r1@entry", "r3 <=u 0x20"]),
     ] {
-        let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
+        let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false, false)?;
         contract.loops = loop_annotations(name, None, &binary, Style::Quotient, true)?;
         let core_only = exact(&binary, &spec, &contract, ExactLimits::default())?;
         assert!(matches!(core_only, Verdict::InvariantFailed(_)), "{name}: {core_only:?}");
@@ -219,9 +219,9 @@ fn houdini_completes_the_division_core_relation() -> Result<(), String> {
 #[test]
 fn division_loop_refutations_replay() -> Result<(), String> {
     let name = "__udivsi3";
-    let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false)?;
+    let Loaded { binary, spec, mut contract, .. } = load(name, None, false, false, 4096, false, false)?;
     contract.loops = loop_annotations(name, None, &binary, Style::Quotient, false)?;
-    let mutant = load(name, None, true, false, 4096, false)?.spec;
+    let mutant = load(name, None, true, false, 4096, false, false)?.spec;
     let Verdict::Counterexample(item) = exact(&binary, &mutant, &contract, ExactLimits::default())? else {
         return Err("the mutant spec is not refuted by a counterexample".into());
     };
@@ -324,7 +324,7 @@ fn multiplicative_and_quotient_phase_three_invariants_agree() -> Result<(), Stri
 
 #[test]
 fn the_multiplicative_invariant_needs_a_real_quotient_register() -> Result<(), String> {
-    let fixture = load("__udivsi3", None, false, false, 4096, false)?;
+    let fixture = load("__udivsi3", None, false, false, 4096, false, false)?;
     let error = loop_annotations("__udivsi3", None, &fixture.binary, Style::Multiplicative, false).err().ok_or("fixture accepted")?;
     assert!(error.contains("--real"), "{error}");
     let error = loops::real_division(Kind::SignedRem, &fixture.binary, [0; 3], Style::Multiplicative, true).err().ok_or("__modsi3 accepted")?;

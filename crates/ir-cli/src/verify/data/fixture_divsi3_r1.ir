@@ -1,0 +1,17 @@
+// The offline fixture's signed quotient truncated toward zero (r0), and the remainder's magnitude
+// |dividend| % |divisor| (unsigned) in r1; both zero for a zero divisor.
+fn @signed_quotient_r1(%dividend: bv32, %divisor: bv32) -> (bv32, bv32) {
+entry:
+    %zero: bv1 = eq %divisor, 0:bv32
+    %value: bv32 = sdiv %dividend, %divisor
+    %result: bv32 = select %zero, 0:bv32, %value
+    %n_negative: bv1 = slt %dividend, 0:bv32
+    %n_negated: bv32 = neg %dividend
+    %n: bv32 = select %n_negative, %n_negated, %dividend
+    %d_negative: bv1 = slt %divisor, 0:bv32
+    %d_negated: bv32 = neg %divisor
+    %d: bv32 = select %d_negative, %d_negated, %divisor
+    %magnitude: bv32 = urem %n, %d
+    %extra: bv32 = select %zero, 0:bv32, %magnitude
+    ret %result, %extra
+}

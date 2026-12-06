@@ -20,7 +20,7 @@ use super::export;
 mod helpers;
 mod loops;
 pub(super) use loops::Style;
-use helpers::{ItemTable, Kind, R0, R1};
+use helpers::{ExtraResult, ItemTable, Kind, R0, R1};
 pub(super) use helpers::SamplePlan;
 
 const FIXTURE_ELF: &[u8] = include_bytes!("data/thumb.elf");
@@ -112,6 +112,7 @@ pub(super) fn load(
     assume_aligned_loads: bool,
     lift_budget: usize,
     export_summary: bool,
+    extra_results: bool,
 ) -> Result<Loaded, String> {
     let demo = Demo::named(name)?;
     if export_summary { check_export(name)?; }
@@ -126,6 +127,15 @@ pub(super) fn load(
     let symbol = elf.symbol_by_name(name).ok_or_else(|| format!("missing {name} in ELF"))?;
     let entry = entry_address(symbol.address(), THUMB)?;
     let body_len = symbol.size();
+    let libgcc = match demo {
+        Demo::Helper(kind) if matches!(kind.plan(), SamplePlan::Division) => helper_layout(&elf, &rom, name, symbol.address() & !1, body_len)?,
+        Demo::Helper(_) | Demo::GetCamera | Demo::SetCamera | Demo::Checksum | Demo::Search => false,
+    };
+    let extra = extra_results.then(|| {
+        let Demo::Helper(kind) = demo else { return Err(format!("--extra-results applies to the division helpers, not {name}")) };
+        if mutant { return Err("--extra-results has no mutant spec".into()); }
+        kind.extra_result(libgcc).ok_or_else(|| format!("{name} in this image leaves no further result register exactly defined"))
+    }).transpose()?;
     let cart = ExecutableRom::new(&elf, &rom)?;
     let binary = elf_guest(&cart, ElfEntry::Symbol(name), Some(THUMB), assume_aligned_loads, lift_budget)?;
     let table = if matches!(demo, Demo::Helper(Kind::Item)) {
@@ -133,7 +143,10 @@ pub(super) fn load(
     } else {
         None
     };
-    let spec_text = demo.spec_text(mutant, table.as_ref())?;
+    let spec_text = match extra {
+        Some(extra) => Cow::Borrowed(extra.spec),
+        None => demo.spec_text(mutant, table.as_ref())?,
+    };
     let spec = text::parse(&spec_text)?;
     let mut contract = Contract { binary_bus: Bus::Gba, binary_exit: BinaryExit::Indirect(RETURN), ..Contract::default() };
     fixed(&mut contract, LR, RETURN.pc | 1);
@@ -156,17 +169,23 @@ pub(super) fn load(
             binary
         }
         Demo::Helper(kind) => {
-            helper_state(&mut contract, entry.pc, kind.private_bytes(real.is_some()), kind.clobbers());
+            helper_state(&mut contract, entry.pc, kind.private_bytes(libgcc), kind.clobbers());
             let args = if matches!(kind.plan(), SamplePlan::Division) { &[R0, R1][..] } else { &[R0][..] };
             contract.spec_args = args.iter().copied().map(Source::Register).collect();
             contract.outputs.push((Output::Register(R0), Output::Return(0)));
+            if let Some(extra) = extra {
+                if extra.entry_input {
+                    contract.spec_args.push(Source::Register(extra.register));
+                }
+                contract.outputs.push((Output::Register(extra.register), Output::Return(1)));
+            }
             if let Some(table) = &table { table.contract_regions(&mut contract); }
             samples = kind.plan();
             binary
         }
     };
     let export = if export_summary {
-        let (projection, footprint) = summary_contract(demo, table.as_ref(), &contract, samples, assume_aligned_loads)?;
+        let (projection, footprint) = summary_contract(demo, table.as_ref(), &contract, samples, assume_aligned_loads, extra)?;
         let catalog = cart.function_catalog();
         let rom = images.ok_or("summary export requires real paired ELF/ROM")?.rom;
         Some(export::Source { name: name.to_owned(), entry, body_len, rom, catalog, spec_text: spec_text.into_owned(), projection, footprint })
@@ -229,16 +248,18 @@ fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[R
 }
 
 fn summary_contract(
-    demo: Demo, table: Option<&ItemTable<'_>>, contract: &Contract, plan: SamplePlan, aligned: bool,
+    demo: Demo, table: Option<&ItemTable<'_>>, contract: &Contract, plan: SamplePlan, aligned: bool, extra: Option<ExtraResult>,
 ) -> Result<(SummaryContract, SummaryFootprint), String> {
-    let (params, clobbers, stack, meaning, preconditions, memory_reads, relative_reads) = match demo {
+    let (mut params, clobbers, stack, meaning, preconditions, memory_reads, relative_reads) = match demo {
         Demo::Helper(kind) => {
             let params: &[RegId] = if matches!(plan, SamplePlan::Division) { &[R0, R1] } else { &[R0] };
             let memory: Vec<ByteRange> = table.map_or_else(Vec::new, ItemTable::read_envelopes);
-            (params, kind.clobbers(), kind.private_bytes(true), kind.domain(), Vec::new(), memory, Vec::new())
+            // The receipt's private window is the proof's stack region below entry SP.
+            let stack = contract.regions.iter().find(|r| r.base + r.bytes.len() as u64 == STACK_TOP).map_or(0, |r| r.bytes.len());
+            (params.to_vec(), kind.clobbers(), stack, kind.domain(), Vec::new(), memory, Vec::new())
         }
         Demo::Checksum => (
-            &[R0, R1][..], CHECKSUM_CLOBBERS, 8,
+            vec![R0, R1], CHECKSUM_CLOBBERS, 8,
             "r0 is the fixed word-aligned readable EWRAM buffer at 0x02000000, r1 is byte length 0..4096 inclusive; read floor(length/4) little-endian words, ignore trailing bytes, observe r0, callee-saved registers, Thumb state and normal exit",
             vec![bounded(R0, BUFFER, BUFFER), bounded(R1, 0, MAX_LENGTH as u64)], Vec::new(),
             vec![RelativeRange { register: R0.0, start: 0, end: MAX_LENGTH as i64 }],
@@ -262,14 +283,22 @@ fn summary_contract(
         if aligned { "assume-aligned" } else { "lossless" }, RETURN.pc | 1, plan.schedule(),
     );
     let domain = format!(
-        "{meaning}; normal GBA ordinary-memory bus; the {stack} bytes directly below entry SP are aligned, writable, disjoint, ABI-private and unobserved (including transient spills); no MMIO, traps or async observers; remaining caller-saved state is not an output",
+        "{meaning}{}; normal GBA ordinary-memory bus; the {stack} bytes directly below entry SP are aligned, writable, disjoint, ABI-private and unobserved (including transient spills); no MMIO, traps or async observers; remaining caller-saved state is not an output",
+        extra.map_or_else(String::new, |extra| format!("; {}", extra.meaning)),
     );
+    let mut results = vec![R0];
+    if let Some(extra) = extra {
+        results.push(extra.register);
+        if extra.entry_input {
+            params.push(extra.register);
+        }
+    }
     let binding = |&r: &RegId| RegisterBinding { register: r.0, width: 32 };
     let register_writes = std::iter::once(R0.0).chain(clobbers.iter().map(|r| r.0)).collect();
     Ok((SummaryContract {
-        domain, test_domain, parameters: params.iter().map(binding).collect(), results: vec![binding(&R0)],
+        domain, test_domain, parameters: params.iter().map(binding).collect(), results: results.iter().map(binding).collect(),
         preserved: contract.preserved.iter().map(|r| r.0).collect(),
-        clobbers: clobbers.iter().map(|r| r.0).collect(),
+        clobbers: clobbers.iter().filter(|r| !results.contains(r)).map(|r| r.0).collect(),
         preconditions, stack: SummaryStack::AbiPrivate { below_sp: stack as u64 }, bus: SummaryBus::Gba,
     }, SummaryFootprint {
         register_reads: params.iter().map(|r| r.0).collect(), register_writes, memory_reads, relative_reads,
@@ -430,6 +459,27 @@ fn search(contract: &mut Contract, aligned: bool) {
         Source::Register(X), Source::Register(Y), Source::Register(ELEVATION),
     ];
     contract.outputs.push((Output::Register(RegId(0)), Output::Return(0)));
+}
+
+/// Whether the division helper `name` at `start` is libgcc's (its loops carry the local
+/// `Loop1` label) rather than the offline fixture's (its bytes are the embedded
+/// fixture's); the two keep different frames and result registers, and any other
+/// layout is refused.
+fn helper_layout(elf: &Elf<'_>, rom: &[u8], name: &str, start: u64, len: u64) -> Result<bool, String> {
+    let labelled = elf.symbols().any(|s| s.name() == Ok("Loop1") && (start..start + len).contains(&(s.address() & !1)));
+    let fixture_elf = parse_elf(FIXTURE_ELF)?;
+    let fixture_rom = fixture_rom(&fixture_elf)?;
+    let bytes = gba_image::rom_bytes(rom, start, usize::try_from(len).map_err(|e| e.to_string())?)?;
+    let fixture = fixture_elf.symbol_by_name(name).is_some_and(|s| {
+        usize::try_from(s.size()).ok().and_then(|n| gba_image::rom_bytes(&fixture_rom, s.address() & !1, n).ok()) == Some(bytes)
+    });
+    match (labelled, fixture) {
+        (true, false) => Ok(true),
+        (false, true) => Ok(false),
+        (true, true) | (false, false) => Err(format!(
+            "{name}: unrecognized division helper layout (neither libgcc's Loop1-labelled loops nor the offline fixture)"
+        )),
+    }
 }
 
 #[cfg(test)]

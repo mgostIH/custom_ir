@@ -276,13 +276,15 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     {
         return Err("summary has nonprivate memory or observable effects; keep executable call for L2".into());
     }
-    let bindings_match = |widths: &mut dyn Iterator<Item = Width>, b: &[crate::project::RegisterBinding], regs: &[RegId]| {
+    let bindings_match = |widths: &mut dyn Iterator<Item = Width>, b: &[crate::project::RegisterBinding], allowed: &dyn Fn(RegId) -> bool| {
         b.iter().map(|p| p.width).eq(widths.map(Width::bits))
-            && b.iter().all(|p| regs.contains(&RegId(p.register)))
+            && b.iter().all(|p| allowed(RegId(p.register)))
             && b.iter().map(|p| p.register).collect::<BTreeSet<_>>().len() == b.len()
     };
-    if !bindings_match(&mut s.params.iter().map(|p| p.width), &c.parameters, abi.args)
-        || !bindings_match(&mut s.returns.iter().copied(), &c.results, abi.results)
+    // A result is an ABI result or argument register (see `VerifiedSummary::validate_abi`).
+    let result = |reg: RegId| abi.results.contains(&reg) || abi.args.contains(&reg);
+    if !bindings_match(&mut s.params.iter().map(|p| p.width), &c.parameters, &|reg| abi.args.contains(&reg))
+        || !bindings_match(&mut s.returns.iter().copied(), &c.results, &result)
     {
         return Err("spec and typed ABI register bindings disagree".into());
     }

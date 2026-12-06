@@ -16,7 +16,7 @@ use ir_core::{
     ast::{Function, RegId},
     provenance::Address,
 };
-use ir_sat::spec::Contract;
+use ir_sat::spec::{Contract, ExactLimits};
 
 pub(super) struct Source {
     pub name: String,
@@ -31,13 +31,14 @@ pub(super) struct Source {
 
 impl Source {
     /// Whether the proved `binary` is parametric in the entry SP and link the verify
-    /// `contract` fixed (see [`super::parametric`]); the receipt's fixed-state note.
-    pub(super) fn parametric(&self, binary: &Function, contract: &Contract) -> Result<String, String> {
+    /// `contract` fixed (see [`super::parametric`]; `limits` bound its exact query); the
+    /// receipt's fixed-state note.
+    pub(super) fn parametric(&self, binary: &Function, contract: &Contract, limits: ExactLimits) -> Result<String, String> {
         let below_sp = match self.projection.stack {
             SummaryStack::AbiPrivate { below_sp } => below_sp,
             SummaryStack::None => 0,
         };
-        super::parametric::check(binary, contract, self.entry, self.body_len, below_sp)
+        super::parametric::check(binary, contract, self.entry, self.body_len, below_sp, limits)
     }
 
     /// The projection of an exact proof: a narrowed entry range (`--entry-range`) of a

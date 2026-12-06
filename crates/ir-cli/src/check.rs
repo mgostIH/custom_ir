@@ -115,26 +115,29 @@ struct Options<'a> {
 
 /// The checked function with its value analysis, optional frame contract and, for
 /// `--ir`, its source names.
-struct Subject {
-    label: String,
-    function: Function,
+pub(crate) struct Subject {
+    pub(crate) label: String,
+    pub(crate) function: Function,
     facts: ValueAnalysis,
     frame: Option<Frame>,
     names: Option<Names>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
     /// Callee summaries applied (`--callee-summary`), and calls kept.
-    summarized: Vec<SummaryCall>,
-    retained: Vec<String>,
+    pub(crate) summarized: Vec<SummaryCall>,
+    pub(crate) retained: Vec<String>,
+    /// Entry-SP offset ranges the erased calls of applied summaries may write (their
+    /// private windows below SP at each call).
+    pub(crate) windows: Vec<Range<i64>>,
 }
 
 /// A call replaced by its callee's summary: its description, and the blocks that
 /// still make the original call when the summary's precondition guard is false.
-struct SummaryCall {
-    line: String,
-    callee: String,
+pub(crate) struct SummaryCall {
+    pub(crate) line: String,
+    pub(crate) callee: String,
     guarded: bool,
-    fallbacks: Vec<BlockId>,
+    pub(crate) fallbacks: Vec<BlockId>,
 }
 
 /// Run `custom-ir check` with its arguments (after the subcommand name).
@@ -152,6 +155,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             let label = format!("{} (@{})", path.display(), function.name);
             let subject = Subject {
                 label, function, facts, frame: None, names: Some(names), inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+                windows: Vec::new(),
             };
             report(out, &options, &subject, &ReadOnlyImage::new(&[])?)
         }
@@ -205,7 +209,7 @@ fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address,
 /// The canonical discovery L1 of `symbol`, with direct calls to small acyclic callees
 /// (and theirs) inlined `inline_depth` levels deep, or with `summaries` substituted at
 /// direct calls.
-fn lift(
+pub(crate) fn lift(
     cartridge: &ExecutableRom<'_, '_>,
     symbol: &str,
     private_stack: bool,
@@ -255,7 +259,7 @@ fn lift(
         let names = if inlined.is_empty() { "none".to_owned() } else { inlined.join(", ") };
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, inline depth {inline_depth}; inlined: {names})", root.pc)
     };
-    let (mut summarized, mut retained) = (Vec::new(), Vec::new());
+    let (mut summarized, mut retained, mut windows) = (Vec::new(), Vec::new(), Vec::new());
     let (facts, frame) = if let Some(bound) = summaries {
         let (substituted, source, applied, kept, frame, facts) = if private_stack {
             // The callee's private frame lies below the caller's stack pointer at the call.
@@ -279,7 +283,9 @@ fn lift(
             let original = prepare_module(&discovered, &AAPCS, contract, IrView::Canonical, None, SupportInputs::default())?;
             let before = original.functions.get(&root).ok_or("the canonical function is missing")?;
             let before_source = original.provenance.get(&root).cloned().unwrap_or_default();
-            let hidden = hidden_slots(&frame, &erased_windows(before, &before_source, &applied, bound)?);
+            let erased = erased_windows(before, &before_source, &applied, bound)?;
+            let hidden = hidden_slots(&frame, &erased);
+            windows = erased;
             if !hidden.is_empty() {
                 return Err(format!(
                     "callee summaries would make stack bytes at entry-SP offsets {hidden:?} private although an erased call may \
@@ -331,12 +337,12 @@ fn lift(
         // No contract beyond the immutable image, which the projection models itself.
         (ir_analysis::value::analyze(&function)?, None)
     };
-    Ok(Subject { label, function, facts, frame, names: None, inlined, summarized, retained })
+    Ok(Subject { label, function, facts, frame, names: None, inlined, summarized, retained, windows })
 }
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
 /// differential (fuzz) receipt is refused: it is a sample, not a proof.
-fn exact_summaries(dir: &Path, cartridge: &ExecutableRom<'_, '_>, rom: &[u8]) -> Result<BoundSummaries, String> {
+pub(crate) fn exact_summaries(dir: &Path, cartridge: &ExecutableRom<'_, '_>, rom: &[u8]) -> Result<BoundSummaries, String> {
     let project = Project::load(dir)?;
     let catalog = cartridge.function_catalog();
     let bound = project.bind_summaries(rom, "gba", "aapcs", &AAPCS, |entry, len| {
@@ -498,7 +504,7 @@ fn summary_call(application: &Application, f: &Function, source: &Provenance, ca
 }
 
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readonly: &ReadOnlyImage<'_>) -> Result<Outcome, String> {
-    let Subject { label, function, facts, frame, names, inlined, summarized, retained } = subject;
+    let Subject { label, function, facts, frame, names, inlined, summarized, retained, windows: _ } = subject;
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;

@@ -336,6 +336,21 @@ pub fn replay(
     Ok((actual, expected))
 }
 
+/// Replays only the binary side of a concrete case: `Err` says how the run left the
+/// contract (for example `got Call(..)` at a call the contract does not model).
+pub(super) fn replay_binary(binary: &Function, c: &Contract, case: &Case, block_budget: u64) -> Result<Observations, String> {
+    c.validate_case(case)?;
+    let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
+    let mut state = State::new(c);
+    let mut actual = empty_observations(c);
+    state
+        .run(case, Side::Binary, 0, &mut actual, |args, host| {
+            interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
+        })
+        .map_err(|error| format!("binary replay: {error}"))?;
+    Ok(actual)
+}
+
 fn run_native(
     program: &Native<'_>,
     args: &[Bits],

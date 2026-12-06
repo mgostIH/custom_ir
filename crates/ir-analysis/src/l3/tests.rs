@@ -263,6 +263,35 @@ fn lifted_thumb_call_rebinds_parallel_results_and_refuses_other_mode() -> Result
     Ok(())
 }
 
+/// A receipt may return an ABI argument register outside the ABI results (here r2,
+/// a copy of r0); a callee-saved or non-argument result register is refused when sealing.
+#[test]
+fn receipts_may_return_abi_argument_registers() -> Result<(), String> {
+    const COPY: &[u8] = &[0x02, 0x00, 0x70, 0x47]; // lsls r2,r0,#0; bx lr
+    let abi = &arch_gba::AAPCS;
+    let spec = "fn @copy(%a: bv32) -> (bv32, bv32) { entry: ret %a, %a }";
+    let with_result = |register: u16| {
+        let mut c = contract(abi, 1, 1);
+        c.results.push(RegisterBinding { register, width: 32 });
+        c.preserved.retain(|&r| r != register);
+        c.preserved.push(1);
+        bound(abi, GBA_HELPER, COPY, spec, c, vec![])
+    };
+    for register in [4, 12] {
+        let error = with_result(register).err().ok_or("a callee-saved or scratch result register was accepted")?;
+        assert!(error.contains("incompatible ABI register/width"), "{error}");
+    }
+    let bound = with_result(2)?;
+    let mut f = caller("", "%copy: bv32 = read_reg[2, bv32]\nwrite_mem[bv32, le, align=1] 0x02000000:bv32, %copy")?;
+    let result = substitute(&mut f, &provenance(Site::Term(BlockId(0)), GBA_CALLER), abi, &bound)?;
+    assert_eq!((result.applied.len(), result.retained.len()), (1, 0), "{:?}", result.retained.iter().map(|r| &r.reason).collect::<Vec<_>>());
+    let mut env = Probe::default();
+    env.regs.insert(RegId(0), Bits::from_u64(Width::B32, 0x1234));
+    assert_eq!(run(&f, &mut env)?, Exit::Return(vec![Bits::from_u64(Width::B32, 0x1234)]));
+    assert_eq!(env.stores, [(0x02000000, Bits::from_u64(Width::B32, 0x1234))]);
+    Ok(())
+}
+
 #[test]
 fn lifted_mips_call_reads_argument_after_delay_slot() -> Result<(), String> {
     let abi = &arch_mips::O32;

@@ -1,11 +1,12 @@
 //! `custom-ir verify`: prove or test an explicit interface between a lifted guest
 //! and a mnemonic IR specification.
-use std::{error::Error, fs, io::Write, path::Path};
+use std::{collections::BTreeMap, error::Error, fs, io::Write, ops::Range, path::Path};
 
 use ir_analysis::project::Verification;
+use ir_core::ast::{BlockId, Function, RegId, Term};
 use ir_sat::spec::{
-    Certificate, Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases, exact,
-    exact_traced, replay, synthesize,
+    Bus, Certificate, Contract, Counterexample, HoudiniOptions, Obligation, ObligationTrace, Output, RegionKind, Verdict, WordInit,
+    differential_with_register_cases, exact, exact_traced, reachable_access, reachable_call, replay, synthesize,
 };
 
 mod cli;
@@ -37,24 +38,42 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     let aligned = options.aligned;
     let (houdini, trace_obligations) = (options.houdini, options.trace_obligations);
     let mut narrowed = None;
-    let (binary, spec, contract, samples, summary) = match options.input {
+    // An exported receipt's parametricity query and `--callee-summary` use the proof's limits.
+    let exact_limits = match &options.check {
+        Check::Exact { limits, .. } => *limits,
+        Check::Differential(_) | Check::Replay { .. } => ir_sat::spec::ExactLimits::default(),
+    };
+    // `--callee-summary`: the ELF and ROM bytes and the symbol to compose.
+    let mut composed = None;
+    let (binary, spec, mut contract, samples, summary) = match options.input {
         Input::Files { guest, spec, contract } => {
             let view = if matches!(guest, Guest::Ir(_)) { "supplied mnemonic guest IR" } else { view };
             let layer = if matches!(guest, Guest::Ir(_)) { "" } else { "L0 of " };
-            let binary = load::guest(guest, aligned, options.lift_budget)?;
             let spec = load::ir(spec)?;
             let contract = contract::read(contract)?;
-            writeln!(out, "View: {layer}{view}")?;
+            // The composed L1 replaces the L0, which is then not lifted.
+            let binary = if let (Some(_), Guest::Elf { elf, rom, entry: load::ElfEntry::Symbol(symbol), .. }) = (options.callee_summary, &guest) {
+                composed = Some((fs::read(elf)?, fs::read(rom)?, (*symbol).to_owned(), false));
+                None
+            } else {
+                writeln!(out, "View: {layer}{view}")?;
+                Some(load::guest(guest, aligned, options.lift_budget)?)
+            };
             (binary, spec, contract, demo::SamplePlan::Default, None)
         }
-        Input::Demo { name, real, mutant, inductive, invariant, entry_range } => {
+        Input::Demo { name, real, mutant, inductive, invariant, entry_range, extra_results } => {
             let (domain, layer) = demo::domain(name, aligned)?;
             // An explicit real checkout must exist; the embedded fixture is never substituted.
             let checkout = real.map(|dir| gba_image::checkout(dir.map(Path::to_path_buf))).transpose()?;
             let checkout = checkout.as_deref();
             let demo::Loaded { binary, spec, mut contract, samples, export } = demo::load(
-                name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(),
+                name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(), extra_results,
             )?;
+            if options.callee_summary.is_some() {
+                let dir = checkout.ok_or("--callee-summary requires --real")?;
+                let images = gba_image::read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
+                composed = Some((images.elf, images.rom, name.to_owned(), true));
+            }
             let origin = if checkout.is_some() { "real paired ELF/ROM" } else { "embedded offline fixture" };
             writeln!(out, "Demo: {name} ({origin}{})\nView: {layer} of {view}\nDomain: {domain}", if mutant { ", mutant spec" } else { "" })?;
             if let Some(cli::EntryRange { register, lo, hi }) = entry_range {
@@ -74,10 +93,49 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 let what = if houdini { "core relations" } else { "invariants" };
                 writeln!(out, "Loops: built-in {what} at cut points {}", heads.join(", "))?;
             }
-            (binary, spec, contract, samples, export)
+            (Some(binary), spec, contract, samples, export)
         }
     };
+    let (mut fallbacks, mut windows) = (BTreeMap::new(), Vec::new());
+    let binary = match (binary, options.callee_summary.zip(composed.as_ref())) {
+        (Some(_) | None, Some((dir, (elf, rom, symbol, demo)))) => {
+            let composition = compose(dir, (elf, rom), symbol, &spec, &mut contract, *demo, out)?;
+            (fallbacks, windows) = (composition.fallbacks, composition.windows);
+            composition.binary
+        }
+        (Some(binary), None) => binary,
+        (None, None) => return Err("no guest to verify".into()),
+    };
     writeln!(out, "Data buses: binary={:?}, spec={:?}", contract.binary_bus, contract.spec_bus)?;
+    if !fallbacks.is_empty() {
+        // Each guarded receipt's precondition is an obligation: no contract input may
+        // reach the original call its false edge keeps.
+        match reachable_call(&binary, &contract, exact_limits) {
+            Ok(None) => writeln!(out, "Summary preconditions: no contract input reaches the {} guarded fallback call(s)", fallbacks.len())?,
+            Ok(Some((block, case))) => {
+                let callee = fallbacks.get(&block).map_or("a callee", String::as_str);
+                writeln!(out, "SUMMARY PRECONDITION MAY FAIL (not a proof): a contract input reaches the fallback call of {callee} at bb{}", block.0)?;
+                let registers: Vec<String> = case.registers.iter().map(|(reg, value)| format!("r{}={:#x}", reg.0, value.low_u64())).collect();
+                writeln!(out, "Witness entry registers: {}", registers.join(", "))?;
+                for (region, bytes) in contract.regions.iter().zip(&case.memory) {
+                    if region.bytes.iter().any(|byte| byte.free != 0) {
+                        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                        writeln!(out, "Witness memory {:#010x}: {hex}", region.base)?;
+                    }
+                }
+                return Ok(Outcome::NotProved);
+            }
+            Err(error) => return Err(format!("INCONCLUSIVE: summary precondition obligation: {error}").into()),
+        }
+    }
+    if !windows.is_empty() {
+        // With every fallback call unreachable, no path stops at a call here.
+        match reachable_access(&binary, &contract, exact_limits, None, &windows) {
+            Ok(false) => writeln!(out, "Erased callee windows: no access of the composed caller touches the {} window(s) below SP", windows.len())?,
+            Ok(true) => return Err("INCONCLUSIVE: an access of the composed caller may touch an erased callee window below SP".into()),
+            Err(error) => return Err(format!("INCONCLUSIVE: erased callee windows: {error}").into()),
+        }
+    }
     let (result, proof_dir, seed) = match options.check {
         Check::Exact { limits, proof_dir } if houdini => {
             let result = match synthesize(&binary, &spec, &contract, limits, HoudiniOptions::default()) {
@@ -142,7 +200,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view\nCertificate: {kind}")?;
             if let Some((source, dir)) = summary.zip(options.export_summary) {
                 let evidence = evidence.ok_or("this certificate has no summary receipt form")?;
-                let fixed = match source.parametric(&binary, &contract) {
+                let fixed = match source.parametric(&binary, &contract, exact_limits) {
                     Ok(fixed) => fixed,
                     Err(reason) => {
                         writeln!(out, "Summary receipt: none (exact export refused: {reason})")?;
@@ -189,6 +247,134 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             Ok(Outcome::Counterexample)
         }
     }
+}
+
+/// A `--callee-summary` composition: the binary to prove, its guards' fallback calls
+/// by block, and the absolute private windows of its erased calls.
+struct Composition {
+    binary: Function,
+    fallbacks: BTreeMap<BlockId, String>,
+    windows: Vec<Range<u64>>,
+}
+
+/// The canonical discovery L1 of `symbol` with project `dir`'s exact callee receipts
+/// substituted at its direct calls (`--callee-summary`), as `check --private-stack
+/// --callee-summary` builds it. That projection differs from the machine in three ways
+/// the verify `contract` must not observe, which this checks before any proof:
+///
+/// - it folds the image's read-only bytes, so every contract byte there must lie in a
+///   read-only region and be fixed to the image's;
+/// - it keeps only ABI results, callee-saved registers and SP exact, so other register
+///   outputs refuse, as do other preserved registers of a supplied contract; a `demo`
+///   contract is narrowed instead (printed);
+/// - an erased call no longer writes its private window below SP, so each window must
+///   lie in unobserved contract RAM that no access of the composed caller touches (the
+///   returned windows, for an exact query once the guards' obligations hold).
+///
+/// The receipts assume the GBA bus, which the contract must select. Any call other than
+/// a guard fallback refuses: the exact engine does not model calls.
+fn compose(
+    dir: &Path, (elf, rom): (&[u8], &[u8]), symbol: &str, spec: &Function, contract: &mut Contract, demo: bool,
+    out: &mut impl Write,
+) -> Result<Composition> {
+    let elf = gba_image::parse_elf(elf)?;
+    let cartridge = gba_image::ExecutableRom::new(&elf, rom)?;
+    let bound = crate::check::exact_summaries(dir, &cartridge, rom)?;
+    let subject = crate::check::lift(&cartridge, symbol, true, 0, Some(&bound))?;
+    writeln!(out, "Composed: {}", subject.label)?;
+    for call in &subject.summarized {
+        writeln!(out, "  {}", call.line)?;
+    }
+    let fallbacks: BTreeMap<BlockId, String> = subject.summarized.iter()
+        .flat_map(|call| call.fallbacks.iter().map(|&block| (block, call.callee.clone()))).collect();
+    let unmodeled = subject.function.blocks.iter().enumerate()
+        .any(|(n, block)| matches!(block.term, Term::Call { .. }) && !fallbacks.contains_key(&BlockId(n as u32)));
+    if unmodeled {
+        return Err(format!("INCONCLUSIVE: --callee-summary needs every call substituted: {}", subject.retained.join("; ")).into());
+    }
+    // Validation also refuses wrapping regions, so inclusive region ends below do not overflow.
+    contract.validate(&subject.function, spec)?;
+    if !subject.summarized.is_empty() && contract.binary_bus != Bus::Gba {
+        return Err("--callee-summary substitutes receipts proved on the GBA bus; the contract's binary bus must be gba".into());
+    }
+    let last = |base: u64, len: usize| base + (len as u64 - 1);
+    for &(base, bytes) in cartridge.readonly().iter().filter(|(_, bytes)| !bytes.is_empty()) {
+        let image_last = last(base, bytes.len());
+        for region in &contract.regions {
+            let region_last = last(region.base, region.bytes.len());
+            if region.base > image_last || region_last < base {
+                continue;
+            }
+            if region.kind != RegionKind::ReadOnly {
+                return Err(format!(
+                    "INCONCLUSIVE: --callee-summary folds the image's read-only bytes, but the contract region at {:#010x} over them is writable",
+                    region.base
+                ).into());
+            }
+            for at in region.base.max(base)..=region_last.min(image_last) {
+                let (byte, image) = (region.bytes[(at - region.base) as usize], bytes[(at - base) as usize]);
+                if byte.free != 0 || byte.value != image {
+                    return Err(format!(
+                        "INCONCLUSIVE: --callee-summary folds the image's read-only bytes, but the contract does not fix {at:#010x} to the image's {image:#04x}"
+                    ).into());
+                }
+            }
+        }
+    }
+    let abi = &arch_gba::AAPCS;
+    let exact = |reg: &RegId| abi.results.contains(reg) || abi.callee_saved.contains(reg) || *reg == abi.stack_pointer;
+    for (binary, _) in &contract.outputs {
+        match binary {
+            Output::Register(reg) if !exact(reg) => {
+                return Err(format!("--callee-summary keeps only ABI results, callee-saved registers and SP exact; the contract outputs r{}", reg.0).into());
+            }
+            Output::Register(_) | Output::Return(_) | Output::Memory(_) => {}
+        }
+    }
+    let dropped: Vec<String> = contract.preserved.iter().filter(|reg| !exact(reg)).map(|reg| format!("r{}", reg.0)).collect();
+    if !dropped.is_empty() {
+        let dropped = dropped.join(", ");
+        if !demo {
+            return Err(format!(
+                "--callee-summary keeps only ABI results, callee-saved registers and SP exact; the contract preserves {dropped}"
+            ).into());
+        }
+        contract.preserved.retain(exact);
+        writeln!(out, "Demo contract narrowed to the ABI projection: preservation of {dropped} is not part of this proof")?;
+    }
+    let sp = match contract.registers.get(&abi.stack_pointer) {
+        Some(WordInit::Fixed(bits)) => bits.low_u64(),
+        Some(WordInit::Range { .. }) | None => return Err("--callee-summary needs a fixed entry SP".into()),
+    };
+    let windows = call_windows(sp, &subject.windows, u64::from(abi.pointer_width.bits() / 8))?;
+    for window in &windows {
+        let private = contract.regions.iter()
+            .any(|r| r.kind == RegionKind::Ram && r.base <= window.start && window.end - 1 <= last(r.base, r.bytes.len()));
+        let observed = contract.outputs.iter().any(|(binary, _)| {
+            matches!(binary, Output::Memory(word) if word.address < window.end && word.address.saturating_add(u64::from(word.width.bits() / 8)) > window.start)
+        });
+        if !private || observed {
+            return Err(format!(
+                "INCONCLUSIVE: an erased call may write [{:#010x}, {:#010x}) below SP, which the contract must map as unobserved RAM",
+                window.start, window.end
+            ).into());
+        }
+    }
+    Ok(Composition { binary: subject.function, fallbacks, windows })
+}
+
+/// The absolute windows of entry-SP offset `ranges` at the fixed entry `sp`. The callee's
+/// `word`-byte accesses in its window round down on the bus, so each window must start
+/// and end word-aligned, inside the 32-bit address space.
+fn call_windows(sp: u64, ranges: &[Range<i64>], word: u64) -> Result<Vec<Range<u64>>, String> {
+    let at = |offset: i64| sp.checked_add_signed(offset).filter(|&a| a <= 1 << 32 && a.is_multiple_of(word));
+    ranges.iter().filter(|w| w.start < w.end).map(|w| match (at(w.start), at(w.end)) {
+        (Some(start), Some(end)) => Ok(start..end),
+        (Some(_) | None, Some(_) | None) => Err(format!(
+            "INCONCLUSIVE: an erased call's window [SP{:+}, SP{:+}) is not word-aligned in the 32-bit address space at the contract's SP {sp:#010x}",
+            w.start, w.end
+        )),
+    }).collect()
 }
 
 /// The certificate's description; DRAT proofs are written to `proof_dir` (prefixed by
@@ -562,15 +748,18 @@ entry:
         assert_eq!(outcome, Check::Unknown, "{text}");
         assert!(text.contains("guarded") && text.contains("precondition of SanitizeItemId: MAY FAIL"), "{text}");
 
-        // CalculateChecksum proves, but reads its buffer through an input-dependent
-        // address that could alias the stack window at the proof's SP: export refused.
-        let refused = tmp.path("refused");
+        // CalculateChecksum reads its buffer through an input-dependent address; an
+        // exact query shows no input of the proof's domain touches the stack window at
+        // the proof's SP, so the receipt exports. Its memory footprint keeps L3 from
+        // substituting it (fail-closed).
+        let checksum = tmp.path("checksum");
         let args = ["--demo", "CalculateChecksum", "--real", "--checkout", checkout, "--entry-range", "r1=0:4"];
-        let (status, out) = run(&[&args[..], &["--export-summary", &refused]].concat())?;
-        assert_eq!(status, Outcome::NotProved, "{out}");
-        assert!(out.contains("PROVED EQUIVALENT") && out.contains("exact export refused") && out.contains("input-dependent address"), "{out}");
+        let (status, out) = run(&[&args[..], &["--export-summary", &checksum]].concat())?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        let receipt = &Project::load(Path::new(&checksum))?.summaries[0];
+        assert!(receipt.contract.test_domain.contains("its 1 input-dependent memory accesses are proved"), "{}", receipt.contract.test_domain);
         // Narrowing a register that already has a precondition keeps one guard.
-        let source = demo::load("CalculateChecksum", Some(Path::new(checkout)), false, false, 4096, true)?.export.ok_or("no export source")?;
+        let source = demo::load("CalculateChecksum", Some(Path::new(checkout)), false, false, 4096, true, false)?.export.ok_or("no export source")?;
         let narrowed = source.exact(Some((ir_core::ast::RegId(1), 0..=4)), "test", "test")?;
         let r1: Vec<_> = narrowed.projection.preconditions.iter().filter(|p| p.register == 1).map(|p| p.constraint).collect();
         assert_eq!(r1, [ir_analysis::project::ValueConstraint::UnsignedRange { min: 0, max: 4 }]);
@@ -579,14 +768,14 @@ entry:
         // the real helpers'). Its receipt binds, but __modsi3 reads the remainder r1 after
         // the call, which the receipt only clobbers: the call is kept.
         let demo::Loaded { binary, spec, mut contract, export, .. } =
-            demo::load("__udivsi3", Some(Path::new(checkout)), false, false, 4096, true)?;
+            demo::load("__udivsi3", Some(Path::new(checkout)), false, false, 4096, true, false)?;
         contract.loops = demo::loop_annotations("__udivsi3", None, &binary, demo::Style::Quotient, false)?;
         let Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } = super::exact(&binary, &spec, &contract, ExactLimits::default())? else {
             return Err("the fixture division loop did not prove".into());
         };
         let udiv = tmp.path("udiv");
         let source = export.ok_or("no export source")?;
-        let fixed = source.parametric(&binary, &contract)?;
+        let fixed = source.parametric(&binary, &contract, ExactLimits::default())?;
         let source = source.exact(None, "inductive", &fixed)?;
         source.write(Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
         let caller = ["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0"];
@@ -597,6 +786,159 @@ entry:
         run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--fuzz", "--export-summary", &fuzz])?;
         let error = checked(&[&getter[..], &["--reach", "bb0", "--callee-summary", &fuzz]].concat()).expect_err("a differential receipt is not a proof");
         assert!(error.to_string().contains("differential evidence"), "{error}");
+        Ok(())
+    }
+
+    /// `verify --callee-summary` proves a caller over substituted exact receipts without
+    /// inlining: the getter over SanitizeItemId, and the fixture __modsi3 over a
+    /// two-result __udivsi3 receipt (quotient r0, remainder r1) that `check` applies
+    /// where the quotient-only receipt keeps the call. A receipt precondition the
+    /// caller does not establish fails closed with a witness reaching the fallback.
+    #[test]
+    fn callee_summaries_compose_into_verified_callers() -> Result<()> {
+        use ir_analysis::project::Project;
+        use ir_sat::spec::ExactLimits;
+
+        let tmp = Temp::new()?;
+        let elf = include_bytes!("verify/data/thumb.elf");
+        tmp.file("pokeemerald.elf", elf)?;
+        tmp.file("pokeemerald.gba", &demo::fixture_rom(&gba_image::parse_elf(elf)?)?)?;
+        let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
+
+        let exact = tmp.path("exact");
+        run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--export-summary", &exact])?;
+        let getter = ["--demo", "GetItemHoldEffect", "--real", "--checkout", checkout, "--callee-summary"];
+        let (status, out) = run(&[&getter[..], &[&exact]].concat())?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("Composed: GetItemHoldEffect") && out.contains("summary of SanitizeItemId at"), "{out}");
+        assert!(out.contains("PROVED EQUIVALENT") && !out.contains("Summary preconditions"), "{out}");
+        assert!(out.contains("ABI projection: preservation of r2, r3, r12") && out.contains("Erased callee windows: no access"), "{out}");
+
+        let narrow = tmp.path("narrow");
+        let args = ["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--entry-range", "r0=0:0x100"];
+        run(&[&args[..], &["--export-summary", &narrow]].concat())?;
+        let (status, out) = run(&[&getter[..], &[&narrow]].concat())?;
+        assert_eq!(status, Outcome::NotProved, "{out}");
+        assert!(out.contains("SUMMARY PRECONDITION MAY FAIL") && out.contains("fallback call of SanitizeItemId"), "{out}");
+        let witness = out.lines().find_map(|l| l.strip_prefix("Witness entry registers: r0=0x")).ok_or("no witness")?;
+        let r0 = u64::from_str_radix(witness.split(',').next().unwrap_or_default(), 16)?;
+        assert!(r0 > 0x100, "the witness violates the receipt's precondition: {out}");
+        assert!(out.contains("Witness memory 0x"), "the witness names its symbolic RAM: {out}");
+
+        let demo::Loaded { binary, spec, mut contract, export, .. } =
+            demo::load("__udivsi3", Some(Path::new(checkout)), false, false, 4096, true, true)?;
+        contract.loops = demo::loop_annotations("__udivsi3", None, &binary, demo::Style::Quotient, false)?;
+        let Verdict::ProvedEquivalent { certificate: Certificate::Inductive(proof) } = super::exact(&binary, &spec, &contract, ExactLimits::default())? else {
+            return Err("the fixture division loop did not prove with its remainder".into());
+        };
+        let udiv = tmp.path("udiv");
+        let source = export.ok_or("no export source")?;
+        let fixed = source.parametric(&binary, &contract, ExactLimits::default())?;
+        source.exact(None, "inductive", &fixed)?.write(Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
+        let results: Vec<u16> = Project::load(Path::new(&udiv))?.summaries[0].contract.results.iter().map(|b| b.register).collect();
+        assert_eq!(results, [0, 1]);
+        let mut text = Vec::new();
+        crate::check::run_to(&["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0", "--callee-summary", &udiv], &mut text)?;
+        let text = String::from_utf8(text)?;
+        assert!(text.contains("1 applied") && text.contains("summary of __udivsi3 at 0x080001d6 applied"), "{text}");
+        // An arbitrary 32-bit divisor makes the signed/unsigned remainder miter SAT-hard
+        // without the loop; a 4-bit divisor range keeps the composed proof quick.
+        let modulo = ["--demo", "__modsi3", "--real", "--checkout", checkout, "--entry-range", "r1=0:15", "--callee-summary"];
+        let (status, out) = run(&[&modulo[..], &[&udiv]].concat())?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("summary of __udivsi3 at 0x080001d6 applied") && out.contains("PROVED EQUIVALENT"), "{out}");
+
+        for args in [
+            &["--demo", "GetItemHoldEffect", "--callee-summary", &exact][..],
+            &[&getter[..], &[&exact, "--fuzz"]].concat(),
+            &["--demo", "__modsi3", "--real", "--checkout", checkout, "--inductive", "--callee-summary", &udiv],
+        ] {
+            assert!(run(args).is_err(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    /// `verify --callee-summary` refuses contracts that observe what the composed L1 does
+    /// not keep: an erased callee window in observed RAM, a scratch-register output or
+    /// preservation, image bytes the contract leaves free or writable (discovery folds
+    /// them), and a non-GBA bus under GBA receipts; lift options do not apply.
+    #[test]
+    fn callee_summary_contracts_must_match_the_projection() -> Result<()> {
+        let tmp = Temp::new()?;
+        let elf = include_bytes!("verify/data/thumb.elf");
+        let elf_path = tmp.file("pokeemerald.elf", elf)?;
+        let rom_path = tmp.file("pokeemerald.gba", &demo::fixture_rom(&gba_image::parse_elf(elf)?)?)?;
+        let checkout = tmp.0.to_str().ok_or("temporary path is not UTF-8")?;
+        let exact = tmp.path("exact");
+        run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--export-summary", &exact])?;
+        let spec = tmp.file("spec.ir", "fn @s(%x: bv32) -> bv32 { entry: ret %x }")?;
+        let saved: Vec<String> = (4..=11).map(|r| format!(r#"{{"id": {r}, "init": {{"range": {{"width": 32, "lo": 0, "hi": "0xffffffff"}}}}}}"#)).collect();
+        let saved = saved.join(", ");
+        let contract = |stack: &str, output: &str, rom: &str, preserved: &str| format!(
+            r#"{{"registers": [{{"id": 0, "init": {{"range": {{"width": 32, "lo": 0, "hi": "0xffffffff"}}}}}},
+                {{"id": 2, "init": {{"range": {{"width": 32, "lo": 0, "hi": "0xffffffff"}}}}}}, {saved},
+                {{"id": 13, "init": {{"fixed": "0x03007f00:bv32"}}}}, {{"id": 14, "init": {{"fixed": "0x0800ff01:bv32"}}}}],
+              "regions": [{{"base": "0x03007ec0", "kind": "{stack}", "bytes": [{{"fill": {{"count": 64, "value": 0, "free": "0xff"}}}}]}}{rom}],
+              "binary_args": [], "spec_args": [{{"register": 0}}],
+              "outputs": [{{"binary": {{"register": 0}}, "spec": {{"return": 0}}}}{output}],
+              "preserved": [{preserved}4, 5, 6, 7, 8, 9, 10, 11, 13],
+              "binary_exit": {{"indirect": {{"address": "0x0800ff00", "mode": "thumb"}}}},
+              "binary_bus": "gba", "spec_bus": "flat"}}"#
+        );
+        let refused = |name: &str, json: String, extra: &[&str]| -> Result<String> {
+            let path = tmp.file(name, json)?;
+            let args = ["--elf", &elf_path, "--rom", &rom_path, "--symbol", "GetItemHoldEffect", "--spec", &spec, "--contract", &path];
+            Ok(run(&[&args[..], extra, &["--callee-summary", &exact]].concat()).expect_err(name).to_string())
+        };
+        let error = refused("observed.json", contract("observed_ram", "", "", ""), &[])?;
+        assert!(error.contains("must map as unobserved RAM"), "{error}");
+        let error = refused("scratch.json", contract("ram", r#", {"binary": {"register": 2}, "spec": {"return": 0}}"#, "", ""), &[])?;
+        assert!(error.contains("the contract outputs r2"), "{error}");
+        let error = refused("preserved.json", contract("ram", "", "", "2, "), &[])?;
+        assert!(error.contains("the contract preserves r2"), "{error}");
+        let free = r#", {"base": "0x08000200", "kind": "read_only", "bytes": [{"fill": {"count": 4, "value": 0, "free": "0xff"}}]}"#;
+        let error = refused("image.json", contract("ram", "", free, ""), &[])?;
+        assert!(error.contains("does not fix 0x08000200"), "{error}");
+        let writable = r#", {"base": "0x08000200", "kind": "ram", "bytes": [{"fill": {"count": 4, "value": 0, "free": "0xff"}}]}"#;
+        let error = refused("writable.json", contract("ram", "", writable, ""), &[])?;
+        assert!(error.contains("over them is writable"), "{error}");
+        let error = refused("mode.json", contract("ram", "", "", ""), &["--mode", "arm"])?;
+        assert!(error.contains("do not apply"), "{error}");
+        let flat = contract("ram", "", "", "").replace(r#""binary_bus": "gba""#, r#""binary_bus": "flat""#);
+        let error = refused("flat.json", flat, &[])?;
+        assert!(error.contains("binary bus must be gba"), "{error}");
+        Ok(())
+    }
+
+    /// Erased callee windows are word-aligned absolute ranges in the 32-bit space.
+    #[test]
+    fn erased_windows_must_be_word_aligned_in_the_address_space() {
+        let windows = call_windows(0x0300_7f00, &[-12..-8, -4..-4], 4);
+        assert_eq!(windows.as_deref().map(<[_]>::len), Ok(1));
+        assert_eq!(windows.ok().and_then(|w| w.into_iter().next()), Some(0x0300_7ef4..0x0300_7ef8));
+        let one = std::slice::from_ref;
+        assert!(call_windows(0x0300_7ef9, one(&(-4..0)), 4).is_err_and(|e| e.contains("not word-aligned")));
+        assert!(call_windows(0x10, one(&(-20..-16)), 4).is_err());
+        assert!(call_windows(0xffff_fffc, one(&(4..12)), 4).is_err());
+    }
+
+    /// `--extra-results` also proves a helper's further exactly defined result register
+    /// (the fixture's remainder in r1, inductively); it refuses demos that are not
+    /// division helpers, mutant specs, and use without a demo.
+    #[test]
+    fn extra_results_prove_the_fixture_remainder() -> Result<()> {
+        for name in ["__udivsi3", "__divsi3", "__modsi3"] {
+            let (status, out) = run(&["--demo", name, "--inductive", "--extra-results"])?;
+            assert_eq!(status, Outcome::Success, "{out}");
+            assert!(out.contains("PROVED EQUIVALENT") && out.contains("termination proved"), "{out}");
+        }
+        for args in [
+            &["--demo", "SanitizeItemId", "--extra-results"][..],
+            &["--demo", "__udivsi3", "--mutant", "--extra-results"],
+            &["--guest-ir", "g.ir", "--spec", "s.ir", "--contract", "c.json", "--extra-results"],
+        ] {
+            assert!(run(args).is_err(), "{args:?}");
+        }
         Ok(())
     }
 

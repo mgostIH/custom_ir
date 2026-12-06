@@ -225,11 +225,17 @@ impl VerifiedSummary {
 
     pub(super) fn validate_abi(&self, abi: &Abi<'_>) -> Result<(), String> {
         let c = &self.contract;
-        for (bindings, allowed, name) in [(&c.parameters, abi.args, "parameter"), (&c.results, abi.results, "result")] {
-            for binding in bindings {
-                if !allowed.contains(&RegId(binding.register)) || binding.width > abi.pointer_width.bits() {
-                    return Err(format!("summary {name} has incompatible ABI register/width: {binding:?}"));
-                }
+        // Parameters are ABI arguments. A result is an ABI result or argument register:
+        // caller-saved and of the pointer width under every supported ABI.
+        let result = |reg: RegId| abi.results.contains(&reg) || abi.args.contains(&reg);
+        for binding in &c.parameters {
+            if !abi.args.contains(&RegId(binding.register)) || binding.width > abi.pointer_width.bits() {
+                return Err(format!("summary parameter has incompatible ABI register/width: {binding:?}"));
+            }
+        }
+        for binding in &c.results {
+            if !result(RegId(binding.register)) || binding.width > abi.pointer_width.bits() {
+                return Err(format!("summary result has incompatible ABI register/width: {binding:?}"));
             }
         }
         for &reg in c.clobbers.iter().chain(&self.footprint.register_writes) {

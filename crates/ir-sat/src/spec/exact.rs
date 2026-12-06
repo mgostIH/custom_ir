@@ -2,14 +2,14 @@
 //! Each modeled region is a byte array over 64-bit physical addresses: fixed bytes are a
 //! ROM table, free bits an overlaid unconstrained array. A symbolic address therefore
 //! costs lazy read-over-write and ROM lemmas instead of a mux per mapped byte.
-use std::collections::{BTreeMap, HashMap};
+use std::{collections::{BTreeMap, HashMap}, ops::Range};
 
-use ir_core::ast::{self, Access, Binary, Edge, Endian, Function, Op, Operand, RegId, ValueId};
+use ir_core::ast::{self, Access, Binary, BlockId, Edge, Endian, Function, Op, Operand, RegId, ValueId};
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region, RegionKind,
-    Source, Verdict, native::replay, proof::{Certified, query},
+    Source, Verdict, native::{replay, replay_binary}, proof::{Certified, query},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
@@ -85,7 +85,7 @@ pub fn exact_traced(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new() };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None };
     let (entry, domain) = engine.entry()?;
     let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
@@ -132,6 +132,90 @@ pub fn exact_traced(
         return Err("exact SAT input did not reproduce a contract difference in concrete replay".into());
     }
     Ok(Verdict::Counterexample(Box::new(Counterexample { inputs, binary_outputs, spec_outputs, case: None })))
+}
+
+/// Whether a contract input drives `binary` to a `call` terminator, which the exact
+/// engine does not model (such as the fallback call of a callee summary whose
+/// precondition may fail): `Ok(None)` proves that no input does; `Ok(Some((block,
+/// case)))` is a witness, replayed concretely to that call; a budget is an error.
+pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimits) -> Result<Option<(BlockId, Case)>, String> {
+    let (engine, entry, summary, model) = query_binary(binary, contract, limits, None, |summary| &summary.calls)?;
+    let Some(model) = model else { return Ok(None) };
+    let terms: &Terms = &engine.s;
+    let Some(&(block, _)) = summary.calls.iter().find(|&&(_, path)| model.eval_bool(terms, path) == Some(true)) else {
+        return Err(OPEN_PATH.into());
+    };
+    let case = entry.decode(terms, &model, contract)?;
+    let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
+    // The witness must reach a call concretely: the interpreter suspends there.
+    match replay_binary(binary, contract, &case, budget) {
+        Err(error) if error.contains("got Call(") => Ok(Some((BlockId(block as u32), case))),
+        Err(error) => Err(format!("exact SAT input does not reach the call in concrete replay: {error}")),
+        Ok(_) => Err("exact SAT input completes instead of reaching the call in concrete replay".into()),
+    }
+}
+
+/// Whether a contract input makes a memory access of `binary` (one of `sites`, block
+/// and instruction index, or any with `None`) touch a byte of `ranges` (half-open
+/// physical address ranges): `Ok(false)` proves that none does; a budget, a call or an
+/// unsupported operation on the way is an error.
+pub fn reachable_access(
+    binary: &Function, contract: &Contract, limits: ExactLimits, sites: Option<&[(BlockId, usize)]>, ranges: &[Range<u64>],
+) -> Result<bool, String> {
+    let sites = sites.map(|sites| sites.iter().map(|&(block, index)| (block.0 as usize, index)).collect());
+    let ranges = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+    let watch = Some(Watch { sites, ranges });
+    let (engine, _, summary, model) = query_binary(binary, contract, limits, watch, |summary| &summary.touched)?;
+    let Some(model) = model else { return Ok(false) };
+    if summary.touched.iter().any(|&(_, path)| model.eval_bool(&engine.s, path) == Some(true)) {
+        Ok(true)
+    } else {
+        Err(OPEN_PATH.into())
+    }
+}
+
+/// A binary-only query's model satisfied only a path it could not follow to the end.
+const OPEN_PATH: &str =
+    "exact verification incomplete: a block or path-state budget, a call, or an input, device, trap or barrier operation cut a path";
+
+/// Runs `binary` alone over the contract domain and asks whether an input satisfies
+/// one of the path conditions `pick` selects, or takes a path a budget, a call or an
+/// unsupported operation cut (which may reach one beyond the cut): a model if so.
+fn query_binary<'a>(
+    binary: &Function, contract: &'a Contract, limits: ExactLimits, watch: Option<Watch>,
+    pick: fn(&Summary) -> &[(usize, Term)],
+) -> Result<(Engine<'a>, Entry, Summary, Option<Model>), String> {
+    contract.validate_binary(binary)?;
+    if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
+        .is_none_or(|bytes| bytes > limits.max_bytes)
+    {
+        return Err("exact mapped byte budget exhausted".into());
+    }
+    let config = Config {
+        tick_limit: Some(limits.max_ticks),
+        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
+        exhaustive_limit: limits.exhaustive_limit,
+        term_limit: limits.max_terms,
+        ..Config::default()
+    };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch };
+    let (entry, domain) = engine.entry()?;
+    let summary = engine.run(binary, &entry, Side::Binary, limits)?;
+    let s = &mut engine.s;
+    let paths: Vec<Term> = pick(&summary).iter().map(|&(_, path)| path).collect();
+    let reached = s.or(&paths);
+    // The interpreter resumes after an unmodeled call: a path reaching one is open too.
+    let calls: Vec<Term> = summary.calls.iter().map(|&(_, path)| path).collect();
+    let calls = s.or(&calls);
+    let open = s.or(&[reached, calls, summary.clipped, summary.unsupported]);
+    s.assert(domain);
+    s.assert(open);
+    let model = match s.check_sat() {
+        SolveResult::Unsat(_) => None,
+        SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+        SolveResult::Sat(model) => Some(model),
+    };
+    Ok((engine, entry, summary, model))
 }
 
 fn inconclusive(reason: Reason) -> String {
@@ -347,6 +431,15 @@ struct Transfer {
     valid: Term,
     observed: Term,
     read: Option<Term>,
+    /// When the transfer lies in the watched region (see [`Watch`]).
+    touched: Term,
+}
+
+/// Memory accesses (block and instruction index; `None`: all) watched for touching
+/// half-open physical address ranges, for [`reachable_access`].
+struct Watch {
+    sites: Option<std::collections::BTreeSet<(usize, usize)>>,
+    ranges: Vec<Range<u64>>,
 }
 
 fn byte_shift(endian: Endian, len: usize, i: usize) -> u32 {
@@ -389,6 +482,7 @@ struct Engine<'a> {
     work: usize,
     /// Regions whose array reads go through ROM tables.
     tables: Vec<bool>,
+    watch: Option<Watch>,
 }
 
 impl Engine<'_> {
@@ -518,6 +612,7 @@ impl Engine<'_> {
                         let address = state.operand(&mut self.s, &inst.args[0]);
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, None)?;
                         state.path = self.s.and2(state.path, transfer.valid);
+                        self.touch(&mut result, (block, index), state.path, &transfer);
                         let value = transfer.read.unwrap_or_else(|| self.s.bv_zero(u32::from(access.width.bits())));
                         state.values.insert(inst.results[0].id, value);
                     }
@@ -526,6 +621,7 @@ impl Engine<'_> {
                         let value = state.operand(&mut self.s, &inst.args[1]);
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value))?;
                         state.path = self.s.and2(state.path, transfer.valid);
+                        self.touch(&mut result, (block, index), state.path, &transfer);
                         let taken = self.s.and2(state.path, transfer.observed);
                         if !is_false(&self.s, taken) {
                             let hidden = self.s.not(transfer.observed);
@@ -547,14 +643,20 @@ impl Engine<'_> {
                         let trap = if inst.results.iter().all(|r| !used.contains(&r.id)) && !word::fp_data_traps(*fp) {
                             // Nothing reads the results: only whether it completes
                             // matters, which the rounding mode decides.
-                            let Some(mode) = inst.args.last() else { continue 'path };
+                            let Some(mode) = inst.args.last() else {
+                                result.unsupported = self.s.or2(result.unsupported, state.path);
+                                continue 'path;
+                            };
                             let mode = state.operand(&mut self.s, mode);
                             self.spend(3)?;
                             word::fp_rounding_trap(&mut self.s, mode)
                         } else {
                             let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
                             self.spend(word::fp_work(*fp))?;
-                            let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else { continue 'path };
+                            let Ok(lowered) = word::lower_fp(&mut self.s, *fp, &args) else {
+                                result.unsupported = self.s.or2(result.unsupported, state.path);
+                                continue 'path;
+                            };
                             state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
                             self.s.or2(lowered.rounding_trap, lowered.subnormal_trap)
                         };
@@ -562,6 +664,9 @@ impl Engine<'_> {
                         state.path = self.s.and2(state.path, completes);
                     }
                     Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
+                        // Unmodeled: never a success here; a binary-only query treats the
+                        // path as open (it may continue past the operation).
+                        result.unsupported = self.s.or2(result.unsupported, state.path);
                         continue 'path;
                     }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
@@ -573,8 +678,12 @@ impl Engine<'_> {
                         let factor = operation_factor(&self.s, pure, &args);
                         self.spend(bits.saturating_mul(factor))?;
                         // Like floating point, an operation without a lowering ends the path
-                        // unsuccessfully (an arm no input reaches, on a merged state).
-                        let Ok(values) = word::lower(&mut self.s, pure, &args) else { continue 'path };
+                        // unsuccessfully (an arm no input reaches, on a merged state); a
+                        // binary-only query treats it as open.
+                        let Ok(values) = word::lower(&mut self.s, pure, &args) else {
+                            result.unsupported = self.s.or2(result.unsupported, state.path);
+                            continue 'path;
+                        };
                         state.values.extend(inst.results.iter().map(|r| r.id).zip(values));
                     }
                 }
@@ -621,12 +730,26 @@ impl Engine<'_> {
                     self.finish(&mut result, state, &[], entry, side)?;
                 }
                 (ast::Term::Return(_), BinaryExit::Indirect(_)) | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
-                | (ast::Term::TrapExit(_) | ast::Term::Call { .. }, _) => {}
+                | (ast::Term::TrapExit(_), _) => {}
+                (ast::Term::Call { .. }, _) => {
+                    // Unmodeled: an unsuccessful exit, recorded for [`reachable_call`].
+                    result.calls.push((block, state.path));
+                }
             }
         }
         result.clipped = paths.clipped;
         result.looped = paths.looped;
         Ok((result, paths.arrivals))
+    }
+
+    /// Records the paths on which the access at `site`, if watched, touches a watched range.
+    fn touch(&mut self, result: &mut Summary, site: (usize, usize), path: Term, transfer: &Transfer) {
+        if self.watch.as_ref().is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| sites.contains(&site))) {
+            let touched = self.s.and2(path, transfer.touched);
+            if !is_false(&self.s, touched) {
+                result.touched.push((site.0, touched));
+            }
+        }
     }
 
     fn fork(&mut self, state: &State) -> Result<State, String> {
@@ -650,7 +773,7 @@ impl Engine<'_> {
             RegionKind::MmioWrite => write.is_some(),
         };
         let none = self.s.ff();
-        let mut transfer = Transfer { access, write, valid: none, observed: none, read: None };
+        let mut transfer = Transfer { access, write, valid: none, observed: none, read: None, touched: none };
         if let Some(constant) = self.s.bv_value(address).cloned() {
             let wide = constant.width() > 64 && !constant.extract(constant.width() - 1, 64).is_zero();
             let constant = constant.low_u64();
@@ -660,6 +783,10 @@ impl Engine<'_> {
                 && permits(self.contract.regions[region].kind)
             {
                 transfer.valid = self.s.tt();
+                let end = physical.saturating_add(len as u64);
+                if self.watch.as_ref().is_some_and(|watch| watch.ranges.iter().any(|r| physical < r.end && end > r.start)) {
+                    transfer.touched = transfer.valid;
+                }
                 let at = self.s.bv_u64(physical, 64);
                 self.at(&mut transfer, memory, region, at, None);
             }
@@ -707,6 +834,19 @@ impl Engine<'_> {
             transfer.valid = s.or2(transfer.valid, hit);
             let guard = if single { None } else { Some(hit) };
             self.at(&mut transfer, memory, region, physical, guard);
+        }
+        if let Some(watch) = &self.watch {
+            // [p, p + len) meets [start, end) iff start - (len - 1) <= p <= end - 1.
+            let s = &mut self.s;
+            let overlaps: Vec<Term> = watch.ranges.iter().map(|r| {
+                let first = s.bv_u64(r.start.saturating_sub(len as u64 - 1), 64);
+                let last = s.bv_u64(r.end - 1, 64);
+                let above = s.bvule(first, physical);
+                let below = s.bvule(physical, last);
+                s.and2(above, below)
+            }).collect();
+            let any = s.or(&overlaps);
+            transfer.touched = s.and2(transfer.valid, any);
         }
         Ok(transfer)
     }
@@ -824,6 +964,12 @@ struct Summary {
     clipped: Term,
     /// Paths that took an uncut cycle edge (inductive mode).
     looped: Term,
+    /// Paths ending at a `call` terminator, by block.
+    calls: Vec<(usize, Term)>,
+    /// Paths on which a watched access touches a watched range, by block.
+    touched: Vec<(usize, Term)>,
+    /// Paths cut at an input, device, trap or barrier operation.
+    unsupported: Term,
     values: Vec<Term>,
     stores: Vec<Slot>,
 }
@@ -831,7 +977,10 @@ struct Summary {
 impl Summary {
     fn new(s: &mut Terms) -> Self {
         let none = s.ff();
-        Self { success: none, clipped: none, looped: none, values: Vec::new(), stores: Vec::new() }
+        Self {
+            success: none, clipped: none, looped: none, calls: Vec::new(), touched: Vec::new(), unsupported: none,
+            values: Vec::new(), stores: Vec::new(),
+        }
     }
 
     fn finish(&mut self, s: &mut Terms, path: Term, values: Vec<Term>, stores: Vec<Event>) {

@@ -383,7 +383,7 @@ pub(super) fn prove_traced(
         term_limit: limits.max_terms,
         ..sat_smt::Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new() };
+    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None };
     let (entry, domain) = engine.entry()?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
     let start = engine.start(binary, &entry, Side::Binary);

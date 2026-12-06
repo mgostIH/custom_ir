@@ -5,7 +5,7 @@ use ir_core::{
 };
 use ir_sat::spec::{
     BinaryExit, Bus, Byte, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region,
-    RegionKind, Source, Verdict, WordInit, exact,
+    RegionKind, Source, Verdict, WordInit, exact, reachable_access, reachable_call,
 };
 
 /// Proves in both modes: word-level `sat-smt`, and the eager DRAT-certified encoding.
@@ -679,5 +679,54 @@ fn unused_floating_point_results_cost_only_their_completion() -> Result<(), Stri
     };
     let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
     assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "{verdict:?}");
+    Ok(())
+}
+
+/// Binary-only reachability: a call or an access behind a branch is reported only when
+/// an input reaches it; a path cut by an unmodeled barrier, an operation without a
+/// symbolic lowering, a call or a block budget stays open, never proof that the call or
+/// access is unreachable.
+#[test]
+fn reachability_queries_witness_calls_and_accesses_and_stay_open_at_cuts() -> Result<(), String> {
+    let binary = |middle: &str| parse(&format!("fn @g() -> () {{
+        entry:
+            %x: bv32 = read_reg[0, bv32]
+            %big: bv1 = ult 0x10:bv32, %x
+            br_if %big, far, near
+        far:
+            {middle}
+            call 0:bv32, 0x100:bv32, near
+        near:
+            %v: bv32 = read_mem[bv32, le, align=1] %x
+            ret
+    }}"));
+    let contract = |hi: u64| Contract {
+        registers: [(RegId(0), range(Width::B32, 0, hi))].into(),
+        regions: vec![Region { base: 0, bytes: vec![Byte::ANY; 0x40], kind: RegionKind::Ram }],
+        ..Contract::default()
+    };
+    let limits = ExactLimits::default();
+    let plain = binary("")?;
+    let (block, case) = reachable_call(&plain, &contract(0x20), limits)?.ok_or("the call is reachable for r0 > 0x10")?;
+    assert_eq!(block.0, 1);
+    assert!(case.registers[&RegId(0)].low_u64() > 0x10, "{case:?}");
+    assert!(reachable_call(&plain, &contract(0x10), limits)?.is_none());
+    let error = reachable_call(&binary("barrier[23]")?, &contract(0x20), limits).expect_err("a barrier cuts the path to the call");
+    assert!(error.contains("barrier"), "{error}");
+    // The interpreter runs an operation the symbolic lowering rejects (a carry chain past
+    // the solver's width limit): the path stays open.
+    let wide = "%w: bv65535 = zext[bv65535] %x\n %s: bv65535, %c: bv1, %o: bv1 = adc %w, %w, 0:bv1";
+    let error = reachable_call(&binary(wide)?, &contract(0x20), limits).expect_err("an unlowered operation cuts the path");
+    assert!(error.contains("cut a path"), "{error}");
+
+    let (low, high) = (std::slice::from_ref(&(0x8..0xc)), std::slice::from_ref(&(0x30..0x40)));
+    assert!(reachable_access(&plain, &contract(0x10), limits, None, low)?);
+    assert!(!reachable_access(&plain, &contract(0x10), limits, None, high)?);
+    // The interpreter resumes after a call, so a path reaching one stays open too.
+    let error = reachable_access(&plain, &contract(0x20), limits, None, high).expect_err("the call cuts a path");
+    assert!(error.contains("a call"), "{error}");
+    let clipped = ExactLimits { max_blocks: 1, ..limits };
+    let error = reachable_access(&plain, &contract(0x10), clipped, None, high).expect_err("the budget cuts every path");
+    assert!(error.contains("budget"), "{error}");
     Ok(())
 }

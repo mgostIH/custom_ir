@@ -1,0 +1,19 @@
+// Wrapping signed 32-bit division truncated toward zero (r0, zero for this
+// build's __div0 path). This image's helper also leaves the quotient's
+// magnitude |dividend| / |divisor| (unsigned) in r2, which keeps its entry
+// value on the __div0 path.
+fn @signed_quotient_r2(%dividend: bv32, %divisor: bv32, %r2: bv32) -> (bv32, bv32) {
+entry:
+    %zero: bv1 = eq %divisor, 0:bv32
+    %quotient: bv32 = sdiv %dividend, %divisor
+    %result: bv32 = select %zero, 0:bv32, %quotient
+    %n_negative: bv1 = slt %dividend, 0:bv32
+    %n_negated: bv32 = neg %dividend
+    %n: bv32 = select %n_negative, %n_negated, %dividend
+    %d_negative: bv1 = slt %divisor, 0:bv32
+    %d_negated: bv32 = neg %divisor
+    %d: bv32 = select %d_negative, %d_negated, %divisor
+    %magnitude: bv32 = udiv %n, %d
+    %extra: bv32 = select %zero, %r2, %magnitude
+    ret %result, %extra
+}

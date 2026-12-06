@@ -93,6 +93,33 @@ impl Contract {
     /// a backend. All accepted domains are nonempty; an impossible range cannot
     /// turn an arbitrary candidate spec into a vacuous proof.
     pub fn validate(&self, binary: &Function, spec: &Function) -> Result<(), String> {
+        self.validate_domain()?;
+        let lhs = self.side(binary, &self.binary_args)?;
+        let rhs = self.side(spec, &self.spec_args)?;
+        for &(a, b) in &self.outputs {
+            let left = self.output_width(a, binary, &lhs, self.binary_exit)?;
+            let right = self.output_width(b, spec, &rhs, BinaryExit::Return)?;
+            if left != right { return Err(format!("output mapping {a:?} ({left}) vs {b:?} ({right}) has incompatible widths")); }
+        }
+        if self.outputs.is_empty() && self.preserved.is_empty()
+            && !self.regions.iter().any(|r| matches!(r.kind, RegionKind::ObservedRam | RegionKind::MmioWrite)) {
+            return Err("empty observation contract: map an output, preserve a register, or monitor stores".into());
+        }
+        Ok(())
+    }
+
+    /// Check the binary's typed interface and the input domain, as a binary-only query
+    /// ([`super::reachable_call`], [`super::reachable_access`]) needs.
+    pub fn validate_binary(&self, binary: &Function) -> Result<(), String> {
+        self.validate_domain()?;
+        let lhs = self.side(binary, &self.binary_args)?;
+        for &(place, _) in &self.outputs {
+            self.output_width(place, binary, &lhs, self.binary_exit)?;
+        }
+        Ok(())
+    }
+
+    fn validate_domain(&self) -> Result<(), String> {
         for (&r, init) in &self.registers {
             if let WordInit::Range { width, lo, hi } = *init
                 && (width.bits() > 64 || lo > hi || hi > (u64::MAX >> (64 - width.bits()))) {
@@ -113,22 +140,11 @@ impl Contract {
         }
         spans.sort_unstable();
         if spans.windows(2).any(|p| p[0].1 >= p[1].0) { return Err("overlapping interface regions".into()) }
-        let lhs = self.side(binary, &self.binary_args)?;
-        let rhs = self.side(spec, &self.spec_args)?;
-        for &(a, b) in &self.outputs {
-            let left = self.output_width(a, binary, &lhs, self.binary_exit)?;
-            let right = self.output_width(b, spec, &rhs, BinaryExit::Return)?;
-            if left != right { return Err(format!("output mapping {a:?} ({left}) vs {b:?} ({right}) has incompatible widths")); }
-        }
         let mut saved = BTreeSet::new();
         for &r in &self.preserved {
             if !self.registers.contains_key(&r) || !saved.insert(r) {
                 return Err(format!("undeclared or duplicate preserved register {}", r.0));
             }
-        }
-        if self.outputs.is_empty() && saved.is_empty()
-            && !self.regions.iter().any(|r| matches!(r.kind, RegionKind::ObservedRam | RegionKind::MmioWrite)) {
-            return Err("empty observation contract: map an output, preserve a register, or monitor stores".into());
         }
         Ok(())
     }

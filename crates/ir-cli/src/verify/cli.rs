@@ -37,8 +37,17 @@ Options:\n\
                                            otherwise at every loop header\n\
   --trace-obligations                      print the 10 slowest inductive obligation queries\n\
   --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..=12) to LO..HI\n\
+  --extra-results                          division helpers: also prove (and export) the further result\n\
+                                           register this image's helper defines exactly (real __udivsi3 /\n\
+                                           __divsi3: r2, the quotient's magnitude; the fixture's: r1, the\n\
+                                           remainder's magnitude)\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
+  --callee-summary DIR                     (--sat) prove the ELF function's canonical discovery L1 with the\n\
+                                           exact callee receipts of project DIR substituted at its direct\n\
+                                           calls (no inlining); every other call refuses, and a receipt\n\
+                                           precondition guard becomes an obligation: a contract input\n\
+                                           reaching its fallback call is reported with a witness (exit 2)\n\
   --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
   --counterexample FILE                    save a mismatch as replayable JSON\n\
   --replay FILE                            run that concrete case, not a proof\n\
@@ -61,7 +70,10 @@ pub(super) enum Input<'a> {
     Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
     /// `real` is `Some` for `--real`, holding an explicit `--checkout` if given;
     /// otherwise the checkout comes from `POKEEMERALD_DIR`.
-    Demo { name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Style, entry_range: Option<EntryRange> },
+    Demo {
+        name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Style, entry_range: Option<EntryRange>,
+        extra_results: bool,
+    },
 }
 
 pub(super) enum Check<'a> {
@@ -79,6 +91,9 @@ pub(super) struct Options<'a> {
     pub export_summary: Option<&'a Path>,
     pub houdini: bool,
     pub trace_obligations: bool,
+    /// `--callee-summary DIR`: prove the canonical L1 with the project's exact callee
+    /// receipts substituted at its direct calls (see `verify::compose`).
+    pub callee_summary: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +106,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
-    let (mut export_summary, mut entry_range, mut invariant) = (None, None, None);
+    let (mut export_summary, mut entry_range, mut invariant, mut callee_summary) = (None, None, None, None);
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
@@ -125,12 +140,14 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 "multiplicative" => Style::Multiplicative,
                 other => return Err(format!("--invariant expects quotient or multiplicative, got {other:?}")),
             }),
-            "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations" => (),
+            "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations"
+            | "--extra-results" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
             "--counterexample" => counterexample = Some(Path::new(value()?)),
             "--export-summary" => export_summary = Some(Path::new(value()?)),
+            "--callee-summary" => callee_summary = Some(Path::new(value()?)),
             "--replay" => replay = Some(Path::new(value()?)),
             "--seed" => diff.seed = integer(value()?, flag)?,
             "--cases" => diff.cases = size(value()?, flag)?,
@@ -164,10 +181,10 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         {
             return Err("--demo supplies its own guest, spec, and contract".into());
         }
-        Input::Demo { name, real, mutant, inductive, invariant, entry_range }
+        Input::Demo { name, real, mutant, inductive, invariant, entry_range, extra_results: seen.contains("--extra-results") }
     } else {
-        if real.is_some() || mutant || inductive || entry_range.is_some() {
-            return Err("--real, --mutant, --inductive and --entry-range require --demo".into());
+        if real.is_some() || mutant || inductive || entry_range.is_some() || seen.contains("--extra-results") {
+            return Err("--real, --mutant, --inductive, --entry-range and --extra-results require --demo".into());
         }
         let guest = match (guest_ir, elf, rom, entry, symbol, mode, fixture) {
             (Some(path), None, None, None, None, None, false) => {
@@ -231,7 +248,21 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         }
         super::demo::check_export(name)?;
     }
-    Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary, houdini, trace_obligations }))
+    if callee_summary.is_some() {
+        let supported = match &input {
+            Input::Demo { real, mutant, inductive, .. } => real.is_some() && !mutant && !inductive,
+            Input::Files { guest: Guest::Elf { entry, .. }, .. } => matches!(entry, ElfEntry::Symbol(_)),
+            Input::Files { guest: Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
+        };
+        if seen.contains("--mode") || seen.contains("--lift-budget") {
+            return Err("--callee-summary composes the canonical discovery L1 itself; --mode and --lift-budget do not apply".into());
+        }
+        if !supported || !matches!(check, Check::Exact { .. }) || houdini || export_summary.is_some() || aligned {
+            return Err("--callee-summary proves a real ELF function (a non-mutated, non-inductive --demo with --real, \
+                or --elf, --rom and --symbol) with --sat, without --houdini, --export-summary or --assume-aligned-loads".into());
+        }
+    }
+    Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary, houdini, trace_obligations, callee_summary }))
 }
 
 /// `--entry-range rN=LO:HI`: one demo entry register narrowed to an inclusive range.

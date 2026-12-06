@@ -32,9 +32,10 @@ impl Kind {
         }
     }
 
-    pub(super) fn private_bytes(self, real: bool) -> usize {
+    /// The private stack bytes below entry SP: libgcc's helpers or the offline fixture's.
+    pub(super) fn private_bytes(self, libgcc: bool) -> usize {
         match self {
-            Self::SignedDiv | Self::SignedRem if !real => 16,
+            Self::SignedDiv | Self::SignedRem if !libgcc => 16,
             Self::SignedRem => 8,
             Self::Item => 12,
             Self::SignedDiv | Self::UnsignedDiv | Self::Sanitize => 4,
@@ -83,6 +84,45 @@ impl Kind {
         }
         source
     }
+
+    /// The second result register this image's helper leaves exactly defined
+    /// (`--extra-results`), if any.
+    pub(super) fn extra_result(self, real: bool) -> Option<ExtraResult> {
+        Some(match (self, real) {
+            (Self::UnsignedDiv, true) => ExtraResult {
+                register: RegId(2), entry_input: true, spec: include_str!("../data/udivsi3_r2.ir"),
+                meaning: "r2 returns the unsigned quotient, and keeps its entry value for a zero divisor",
+            },
+            (Self::SignedDiv, true) => ExtraResult {
+                register: RegId(2), entry_input: true, spec: include_str!("../data/divsi3_r2.ir"),
+                meaning: "r2 returns the quotient's magnitude |r0| / |r1| (unsigned), and keeps its entry value for a zero divisor",
+            },
+            (Self::UnsignedDiv, false) => ExtraResult {
+                register: R1, entry_input: false, spec: include_str!("../data/fixture_udivsi3_r1.ir"),
+                meaning: "r1 returns the unsigned remainder, and 0 for a zero divisor",
+            },
+            (Self::SignedDiv, false) => ExtraResult {
+                register: R1, entry_input: false, spec: include_str!("../data/fixture_divsi3_r1.ir"),
+                meaning: "r1 returns the remainder's magnitude |r0| % |r1| (unsigned), and 0 for a zero divisor",
+            },
+            (Self::SignedRem, false) => ExtraResult {
+                register: R1, entry_input: false, spec: include_str!("../data/fixture_modsi3_r1.ir"),
+                meaning: "r1 returns the remainder's magnitude |r0| % |r1| (unsigned), and 0 for a zero divisor",
+            },
+            (Self::SignedRem, true) | (Self::Sanitize | Self::Item, _) => return None,
+        })
+    }
+}
+
+/// A second, exactly specified result register of a division helper. Its spec returns
+/// `r0`'s result and then this register's; with `entry_input`, it also takes the
+/// register's entry value as its last parameter.
+#[derive(Clone, Copy)]
+pub(super) struct ExtraResult {
+    pub register: RegId,
+    pub entry_input: bool,
+    pub spec: &'static str,
+    pub meaning: &'static str,
 }
 
 pub(super) struct ItemTable<'a> {

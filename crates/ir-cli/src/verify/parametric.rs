@@ -6,8 +6,10 @@
 //! - entry SP plus a constant (the same on every path) only addresses the receipt's
 //!   private window `[SP - below_sp, SP)`, naturally aligned, or flows back into SP;
 //!   SP never reaches a branch, a non-stack address, an output or a preserved register;
-//! - every other access uses a constant address outside the proof's fixed window, so
-//!   no input aliases the window at the proof's SP (input-dependent addresses refuse);
+//! - every other access uses a constant address outside the proof's fixed window, or an
+//!   input-dependent one that an exact query over the proof's domain shows never touches
+//!   that window, so no input aliases it at the proof's SP; at another SP the receipt's
+//!   ABI-private window is non-aliased by definition;
 //! - the entry link reaches only stack slots, registers that are neither outputs nor
 //!   preserved, the exit transfer in a return form (`bx` interworking, or a same-mode
 //!   `pop {pc}`/`mov pc` mask), the mode bit `bx` sets, and the lifter's continuation
@@ -18,14 +20,14 @@
 //! of calls inside the closure are pruned as the fixed-state proof saw them. The
 //! receipt holds for same-mode BL links from outside the callee body; `check` enforces
 //! that at each substituted call.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use arch_gba::{LR, SP};
 use ir_core::ast::{Binary, BlockId, Bits, Edge, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
 use ir_core::provenance::Address;
 use ir_eval::pure::eval_pure;
-use ir_sat::spec::{Contract, Output, WordInit};
+use ir_sat::spec::{Contract, ExactLimits, Output, WordInit, reachable_access};
 
 /// Block visits before the check gives up (the lattice is finite; this bounds work).
 const MAX_VISITS: usize = 1 << 20;
@@ -146,12 +148,17 @@ struct Checker<'a> {
     mode: u64,
     body: Range<u64>,
     observed: Vec<RegId>,
+    /// Accesses (block, instruction index) at input-dependent addresses.
+    dependent: BTreeSet<(BlockId, usize)>,
 }
 
 /// Checks that `f`, proved under `contract` (fixed entry SP and link), is parametric
 /// in both, for a callee at `entry` with `body_len` bytes and a `below_sp`-byte
-/// private window. Returns the receipt's description of the fixed entry state.
-pub(super) fn check(f: &Function, contract: &Contract, entry: Address, body_len: u64, below_sp: u64) -> Result<String, String> {
+/// private window; `limits` bound the exact query on input-dependent accesses.
+/// Returns the receipt's description of the fixed entry state.
+pub(super) fn check(
+    f: &Function, contract: &Contract, entry: Address, body_len: u64, below_sp: u64, limits: ExactLimits,
+) -> Result<String, String> {
     let fixed = |register: RegId| match contract.registers.get(&register) {
         Some(WordInit::Fixed(bits)) => Ok(bits.low_u64()),
         Some(WordInit::Range { .. }) | None => Err(format!("the proof does not fix r{}", register.0)),
@@ -174,12 +181,27 @@ pub(super) fn check(f: &Function, contract: &Contract, entry: Address, body_len:
     }));
     let mut checker = Checker {
         f, defs, values: HashMap::new(), sp, window, mode: link & 1,
-        body: entry.pc..entry.pc + body_len, observed,
+        body: entry.pc..entry.pc + body_len, observed, dependent: BTreeSet::new(),
     };
     checker.run(contract)?;
+    let dependent = if checker.dependent.is_empty() {
+        String::new()
+    } else {
+        let window = sp.saturating_sub(below_sp)..sp;
+        let sites: Vec<(BlockId, usize)> = checker.dependent.iter().copied().collect();
+        match reachable_access(f, contract, limits, Some(&sites), std::slice::from_ref(&window)) {
+            Ok(false) => {}
+            Ok(true) => return Err("an input-dependent access may touch the private window at the proof's SP".into()),
+            Err(reason) => return Err(format!("input-dependent accesses not shown outside the private window: {reason}")),
+        }
+        format!(
+            "; its {} input-dependent memory accesses are proved (exact, over the proof's domain) to stay outside that window at the proof's SP",
+            sites.len()
+        )
+    };
     Ok(format!(
         "the proof fixed entry SP={sp:#010x} and LR={link:#010x}; the guest is checked parametric in both (SP only addresses \
-         the {below_sp}-byte private window, the entry LR reaches only the return transfer, its mode bit and stack slots), \
+         the {below_sp}-byte private window, the entry LR reaches only the return transfer, its mode bit and stack slots){dependent}, \
          so the receipt holds for same-mode BL links from outside the callee body"
     ))
 }
@@ -240,8 +262,8 @@ impl Checker<'_> {
         for (binding, value) in body.params.iter().zip(&state.params) {
             self.values.insert(binding.id, value.clone());
         }
-        for inst in &body.insts {
-            self.inst(block, inst, &mut state)?;
+        for (index, inst) in body.insts.iter().enumerate() {
+            self.inst(block, index, inst, &mut state)?;
         }
         let edge = |checker: &Self, edge: &Edge, state: &State| {
             let params = edge.args.iter().map(|arg| checker.operand(arg)).collect();
@@ -297,7 +319,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn inst(&mut self, block: BlockId, inst: &Inst, state: &mut State) -> Result<(), String> {
+    fn inst(&mut self, block: BlockId, index: usize, inst: &Inst, state: &mut State) -> Result<(), String> {
         let args: Vec<Abs> = inst.args.iter().map(|arg| self.operand(arg)).collect();
         let results: Vec<Abs> = match &inst.op {
             Op::ReadReg(register, _) => vec![state.register(*register)],
@@ -310,7 +332,7 @@ impl Checker<'_> {
                 vec![match &args[0] {
                     Abs::Stack(offset) => load(&state.slots, self.slot(block, *offset, bytes)?, bytes),
                     Abs::Clean(address) => {
-                        self.outside_window(block, address.as_ref(), bytes)?;
+                        self.outside_window(block, index, address.as_ref(), bytes)?;
                         CLEAN
                     }
                     Abs::Link | Abs::LinkBit | Abs::Tainted | Abs::Mixed => {
@@ -322,7 +344,7 @@ impl Checker<'_> {
                 let bytes = i64::from(access.width.bits() / 8);
                 match &args[0] {
                     Abs::Stack(offset) => store(&mut state.slots, self.slot(block, *offset, bytes)?, bytes, args[1].clone()),
-                    Abs::Clean(address) if args[1].is_clean() => self.outside_window(block, address.as_ref(), bytes)?,
+                    Abs::Clean(address) if args[1].is_clean() => self.outside_window(block, index, address.as_ref(), bytes)?,
                     Abs::Clean(_) | Abs::Link | Abs::LinkBit | Abs::Tainted | Abs::Mixed => {
                         return Err(format!("bb{} stores an SP- or LR-derived value or address outside the private window", block.0));
                     }
@@ -360,15 +382,14 @@ impl Checker<'_> {
         Ok(offset)
     }
 
-    /// Every non-stack access needs a constant address outside the proof's fixed window:
-    /// an input-dependent address could alias the window at the proof's SP only, where the
-    /// proof would cover the aliasing behavior instead of the relocated one.
-    fn outside_window(&self, block: BlockId, address: Option<&Bits>, bytes: i64) -> Result<(), String> {
+    /// A constant non-stack address must lie outside the proof's fixed window: an alias
+    /// would hold at the proof's SP only, where the proof would cover the aliasing
+    /// behavior instead of the relocated one. An input-dependent one is recorded for the
+    /// exact window query.
+    fn outside_window(&mut self, block: BlockId, index: usize, address: Option<&Bits>, bytes: i64) -> Result<(), String> {
         let Some(address) = address else {
-            return Err(format!(
-                "bb{} accesses memory at an input-dependent address, which could alias the private window at the proof's SP",
-                block.0
-            ));
+            self.dependent.insert((block, index));
+            return Ok(());
         };
         let (start, end) = (self.sp.wrapping_sub(self.window as u64), self.sp);
         let at = address.low_u64();
@@ -505,6 +526,7 @@ mod tests {
         let mut contract = Contract::default();
         contract.registers.insert(SP, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0300_7f00)));
         contract.registers.insert(LR, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0800_ff01)));
+        contract.registers.insert(RegId(4), WordInit::Range { width: Width::B32, lo: 0, hi: 0xffff_ffff });
         contract.preserved = vec![SP, LR, RegId(4)];
         contract.outputs.push((Output::Register(RegId(0)), Output::Return(0)));
         contract
@@ -540,7 +562,7 @@ mod tests {
     }
 
     fn verdict(f: &Function) -> Result<String, String> {
-        check(f, &contract(), ENTRY, 0x40, 4)
+        check(f, &contract(), ENTRY, 0x40, 4, ExactLimits::default())
     }
 
     #[test]
@@ -564,8 +586,6 @@ mod tests {
             (guest("write_reg[14, bv32] 0x0800ff01:bv32\n jump tail", "indirect_jump %mode, %to")?, "observed r14"),
             // Loads through the fixed stack address.
             (guest("%fixed: bv32 = read_mem[bv32, le, align=1] 0x03007efc:bv32\n jump tail", "indirect_jump %mode, %to")?, "constant address"),
-            // Loads through an input that could equal a stack address at the proof's SP.
-            (guest("%via: bv32 = read_mem[bv32, le, align=1] %x\n jump tail", "indirect_jump %mode, %to")?, "input-dependent"),
             // A halfword at SP-3 touches SP-4..SP-2 on a bus that rounds it down.
             (guest("%odd: bv32 = add %sp, 0xfffffffd:bv32\n %half: bv16 = trunc[bv16] %lr\n write_mem[bv16, le, align=1] %odd, %half\n jump tail",
                 "indirect_jump %mode, %to")?, "not naturally aligned"),
@@ -573,6 +593,31 @@ mod tests {
         for (f, reason) in cases {
             let error = verdict(&f).expect_err(reason);
             assert!(error.contains(reason), "{error}");
+        }
+        Ok(())
+    }
+
+    /// An input-dependent access is accepted once an exact query over the proof's
+    /// domain shows it never touches the private window at the proof's SP, and refused
+    /// when some input aliases the window there, also partly inside a larger RAM region.
+    #[test]
+    fn input_dependent_accesses_must_avoid_the_window_at_the_proofs_sp() -> Result<(), String> {
+        use ir_sat::spec::{Byte, Region, RegionKind};
+        let f = guest("%via: bv32 = read_mem[bv32, le, align=1] %x\n jump tail", "indirect_jump %mode, %to")?;
+        let with_r0 = |lo: u64, hi: u64| {
+            let mut c = contract();
+            c.registers.insert(RegId(0), WordInit::Range { width: Width::B32, lo, hi });
+            c.regions.push(Region { base: 0x0300_7ec0, bytes: vec![Byte::ANY; 64], kind: RegionKind::Ram });
+            c.regions.push(Region { base: 0x0200_0000, bytes: vec![Byte::ANY; 64], kind: RegionKind::ReadOnly });
+            check(&f, &c, ENTRY, 0x40, 4, ExactLimits::default())
+        };
+        let note = with_r0(0x0200_0000, 0x0200_003c)?;
+        assert!(note.contains("its 1 input-dependent memory accesses are proved"), "{note}");
+        // Below the window in the same RAM region: [r0, r0 + 4) ends at or before SP-4.
+        with_r0(0x0300_7ec0, 0x0300_7ef8)?;
+        for hi in [0x0300_7ef9, 0x0300_7efc] {
+            let error = with_r0(0x0300_7ec0, hi).expect_err("a word read reaches SP-4");
+            assert!(error.contains("may touch the private window"), "{error}");
         }
         Ok(())
     }
