@@ -56,14 +56,18 @@ pub struct HoudiniStats {
     /// Cut point states the concrete runs recorded.
     pub cut_states: usize,
     /// Candidate clauses evaluated, true in every run (up to
-    /// [`HoudiniOptions::max_clauses`]), and true but past that limit (not kept).
+    /// [`HoudiniOptions::max_clauses`]), and eligible but past that limit (not kept),
+    /// in generation or in restoration.
     pub generated: usize,
     pub after_runs: usize,
     pub truncated: usize,
-    /// Cut points whose candidate generation stopped at its work bound.
+    /// Cut points whose candidate generation or clause restoration stopped at its
+    /// work bound (each counted once).
     pub capped_cuts: usize,
-    /// Clauses dropped by checker witnesses, and kept in the result.
+    /// Clauses dropped by checker witnesses, restored as the weaker clauses a dropped
+    /// constant implied, and kept in the result.
     pub dropped: usize,
+    pub restored: usize,
     pub kept: usize,
     /// Inductive checks run, and measures tried.
     pub rounds: usize,
@@ -97,11 +101,21 @@ enum Clause {
     AtLeast(usize, u64),
     /// `a <= b` or `a < b`, signed or unsigned.
     Order { a: usize, b: usize, strict: bool, signed: bool },
+    /// `a - b <=u c` (wrapping difference) for a constant `c` up to [`MAX_DIFFERENCE`].
+    DiffAtMost(usize, usize, u64),
+    /// `a <=u b + c` (wrapping sum) for a constant `c` up to [`MAX_DIFFERENCE`].
+    AtMostPlus(usize, usize, u64),
     /// `a == b << ctz(c)`.
     Shifted(usize, usize, usize),
+    /// `a >> ctz(c) == b` (logical): the shift lost none of `b`'s bits.
+    Unshifted(usize, usize, usize),
     Sum(usize, usize, usize),
     Xor(usize, usize, usize),
 }
+
+/// The largest constant of a difference-bound clause: a small slack between two
+/// values (an unrolled step, a rounded counter), not an arbitrary range.
+const MAX_DIFFERENCE: u64 = 4096;
 
 /// One value at a cut point: where it comes from, its width, and whether it is part
 /// of the state (registers and parameters) or an entry value.
@@ -138,10 +152,16 @@ impl Clause {
                 let (x, y) = (signed(v[a], values[a].width), signed(v[b], values[b].width));
                 if strict { x < y } else { x <= y }
             }
+            Clause::DiffAtMost(a, b, c) => v[a].wrapping_sub(v[b]) & m(a) <= c,
+            Clause::AtMostPlus(a, b, c) => v[a] <= v[b].wrapping_add(c) & m(a),
             Clause::Shifted(a, b, c) => {
                 // `ctz 0` is the width, and a shift by the width or more yields zero.
                 let k = v[c].trailing_zeros();
                 if k < u32::from(values[a].width) { v[a] == (v[b] << k) & m(a) } else { v[a] == 0 }
+            }
+            Clause::Unshifted(a, b, c) => {
+                let k = v[c].trailing_zeros();
+                if k < u32::from(values[a].width) { v[a] >> k == v[b] } else { v[b] == 0 }
             }
             Clause::Sum(a, b, c) => v[a] == v[b].wrapping_add(v[c]) & m(a),
             Clause::Xor(a, b, c) => v[a] == v[b] ^ v[c],
@@ -153,8 +173,9 @@ impl Clause {
             Clause::Const(a, _) | Clause::Nonzero(a) | Clause::Power(a) | Clause::AtMost(a, _) | Clause::AtLeast(a, _) => {
                 vec![a]
             }
-            Clause::Equal(a, b) | Clause::Abs(a, b) | Clause::Offset(a, b, _) | Clause::Order { a, b, .. } => vec![a, b],
-            Clause::Shifted(a, b, c) | Clause::Sum(a, b, c) | Clause::Xor(a, b, c) => vec![a, b, c],
+            Clause::Equal(a, b) | Clause::Abs(a, b) | Clause::Offset(a, b, _) | Clause::Order { a, b, .. }
+            | Clause::DiffAtMost(a, b, _) | Clause::AtMostPlus(a, b, _) => vec![a, b],
+            Clause::Shifted(a, b, c) | Clause::Unshifted(a, b, c) | Clause::Sum(a, b, c) | Clause::Xor(a, b, c) => vec![a, b, c],
         }
     }
 
@@ -183,7 +204,10 @@ impl Clause {
             Clause::Order { a, b, strict, signed } => {
                 format!("{} {}{} {}", name(a), if strict { "<" } else { "<=" }, if signed { "s" } else { "u" }, name(b))
             }
+            Clause::DiffAtMost(a, b, c) => format!("{} - {} <=u {c:#x}", name(a), name(b)),
+            Clause::AtMostPlus(a, b, c) => format!("{} <=u {} + {c:#x}", name(a), name(b)),
             Clause::Shifted(a, b, c) => format!("{} == {} << ctz({})", name(a), name(b), name(c)),
+            Clause::Unshifted(a, b, c) => format!("{} >> ctz({}) == {}", name(a), name(c), name(b)),
             Clause::Sum(a, b, c) => format!("{} == {} + {}", name(a), name(b), name(c)),
             Clause::Xor(a, b, c) => format!("{} == {} ^ {}", name(a), name(b), name(c)),
         }
@@ -221,8 +245,18 @@ impl Clause {
                 };
                 format!("    {out}: bv1 = {op} %v{a}, %v{b}\n")
             }
+            Clause::DiffAtMost(a, b, c) => {
+                format!("    %t{n}a: bv{0} = sub %v{a}, %v{b}\n    {out}: bv1 = ule %t{n}a, {c}:bv{0}\n", w(a))
+            }
+            Clause::AtMostPlus(a, b, c) => {
+                format!("    %t{n}a: bv{0} = add %v{b}, {c}:bv{0}\n    {out}: bv1 = ule %v{a}, %t{n}a\n", w(a))
+            }
             Clause::Shifted(a, b, c) => format!(
                 "    %t{n}a: bv{0} = ctz %v{c}\n    %t{n}b: bv{0} = shl %v{b}, %t{n}a\n    {out}: bv1 = eq %v{a}, %t{n}b\n",
+                w(a)
+            ),
+            Clause::Unshifted(a, b, c) => format!(
+                "    %t{n}a: bv{0} = ctz %v{c}\n    %t{n}b: bv{0} = lshr %v{a}, %t{n}a\n    {out}: bv1 = eq %t{n}b, %v{b}\n",
                 w(a)
             ),
             Clause::Sum(a, b, c) => format!("    %t{n}a: bv{} = add %v{b}, %v{c}\n    {out}: bv1 = eq %v{a}, %t{n}a\n", w(a)),
@@ -253,7 +287,10 @@ fn values_at(binary: &Function, contract: &Contract, plan: &Plan<'_>, header: us
 /// Candidates true in every recorded state at the cut point, simplest kinds first: at
 /// most `max` of them are kept (the rest counted as truncated), and at most
 /// `max * GENERATION_WORK` candidate evaluations and redundancy scans are spent (the
-/// cut point is then counted as capped and generation stops).
+/// cut point is then counted as capped and generation stops). A state value constant
+/// in every run gets only `a == c`: the unary clauses and comparisons with other
+/// constant state values it implies come back only if the checker drops it
+/// ([`weakenings`]).
 fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut HoudiniStats) -> Vec<Clause> {
     let Some(first) = states.first() else { return Vec::new() };
     let mut out = Vec::new();
@@ -288,8 +325,14 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
     }
     let peers = |a: usize| widths[&values[a].width].iter().copied().filter(move |&b| b != a);
     let state: Vec<usize> = (0..n).filter(|&i| values[i].state).collect();
+    let constant: Vec<bool> = (0..n).map(|i| states.iter().all(|v| v[i] == first[i])).collect();
+    // Both state values constant: their `Const` clauses imply every pair clause.
+    let fixed = |a: usize, b: usize| constant[a] && constant[b] && values[a].state && values[b].state;
     for &a in &state {
         keep(Clause::Const(a, first[a]), &mut out);
+        if constant[a] {
+            continue;
+        }
         keep(Clause::Nonzero(a), &mut out);
         keep(Clause::Power(a), &mut out);
         let (lo, hi) = states.iter().fold((u64::MAX, 0), |(lo, hi), v| (lo.min(v[a]), hi.max(v[a])));
@@ -304,6 +347,9 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
         for b in peers(a) {
             // Equal values imply every order and offset clause between them.
             let Some(equal) = agree(a, b) else { break 'pairs };
+            if fixed(a, b) {
+                continue;
+            }
             if equal {
                 keep(Clause::Equal(a, b), &mut out);
                 continue;
@@ -317,6 +363,18 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
                     keep(Clause::Order { a: b, b: a, strict, signed }, &mut out);
                 }
             }
+            // Small difference bounds: the largest wrapping difference `a - b`, and
+            // the largest excess of `a` over `b`, in the recorded states.
+            let m = mask(values[a].width);
+            let Some((spread, excess)) = charge().then(|| states.iter().fold((0, 0), |(spread, excess): (u64, u64), v| {
+                (spread.max(v[a].wrapping_sub(v[b]) & m), excess.max(v[a].saturating_sub(v[b])))
+            })) else { break 'pairs };
+            if spread <= MAX_DIFFERENCE {
+                keep(Clause::DiffAtMost(a, b, spread), &mut out);
+            }
+            if (1..=MAX_DIFFERENCE).contains(&excess) {
+                keep(Clause::AtMostPlus(a, b, excess), &mut out);
+            }
             if exhausted() {
                 break 'pairs;
             }
@@ -329,14 +387,15 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
             powers.entry(values[c].width).or_default().push(c);
         }
         // Sums and xors over a constant or of two distinct equal values restate other clauses.
-        let constant: Vec<bool> = (0..n).map(|i| states.iter().all(|v| v[i] == first[i])).collect();
         'triples: for &a in &state {
             for b in peers(a) {
                 if !charge() {
                     break 'triples;
                 }
                 for &c in powers.get(&values[a].width).into_iter().flatten().filter(|&&c| c != a) {
+                    // Kept even over three constants: restoration does not rebuild shifts.
                     keep(Clause::Shifted(a, b, c), &mut out);
+                    keep(Clause::Unshifted(a, b, c), &mut out);
                     if exhausted() {
                         break 'triples;
                     }
@@ -362,6 +421,49 @@ fn candidates(values: &[Value], states: &[Vec<u64>], max: usize, stats: &mut Hou
     stats.generated += generated.get();
     stats.truncated += truncated.get();
     stats.capped_cuts += usize::from(capped.get() || exhausted());
+    out
+}
+
+/// The unary clauses a dropped `a == first[a]` implied (where `a` had that value in
+/// every run) that the value satisfies.
+fn unary_weakenings(a: usize, first: &[u64], values: &[Value]) -> Vec<Clause> {
+    let c = first[a];
+    let mut out = vec![Clause::Nonzero(a), Clause::Power(a)];
+    if c < mask(values[a].width) {
+        out.push(Clause::AtMost(a, c));
+    }
+    if c > 1 {
+        out.push(Clause::AtLeast(a, c));
+    }
+    out.retain(|clause| clause.holds(first, values));
+    out
+}
+
+/// The pair clauses candidate generation skips for two state values constant in every
+/// run (their `Const` clauses imply them), in both directions, that the recorded values
+/// `first` satisfy.
+fn pair_weakenings(a: usize, b: usize, first: &[u64], values: &[Value]) -> Vec<Clause> {
+    let mut out = Vec::new();
+    for (x, y) in [(a, b), (b, a)] {
+        if first[x] == first[y] {
+            out.push(Clause::Equal(x, y));
+            continue;
+        }
+        let m = mask(values[x].width);
+        out.push(Clause::Abs(x, y));
+        out.push(Clause::Offset(x, y, first[x].wrapping_sub(first[y]) & m));
+        for (strict, signed) in [(false, false), (true, false), (false, true), (true, true)] {
+            out.push(Clause::Order { a: x, b: y, strict, signed });
+        }
+        let (spread, excess) = (first[x].wrapping_sub(first[y]) & m, first[x].saturating_sub(first[y]));
+        if spread <= MAX_DIFFERENCE {
+            out.push(Clause::DiffAtMost(x, y, spread));
+        }
+        if (1..=MAX_DIFFERENCE).contains(&excess) {
+            out.push(Clause::AtMostPlus(x, y, excess));
+        }
+    }
+    out.retain(|clause| clause.holds(first, values));
     out
 }
 
@@ -444,8 +546,14 @@ pub(crate) fn synthesize(
         runs.push(run);
     }
     let mut clauses: BTreeMap<usize, Vec<Clause>> = BTreeMap::new();
+    // Cut points counted in `capped_cuts` once, by generation or by restoration.
+    let mut capped_headers = BTreeSet::new();
     for &header in &headers {
+        let before = stats.capped_cuts;
         let found = candidates(&values[&header], states.get(&header).map_or(&[][..], Vec::as_slice), options.max_clauses, &mut stats);
+        if stats.capped_cuts != before {
+            capped_headers.insert(header);
+        }
         stats.after_runs += found.len();
         clauses.insert(header, found);
     }
@@ -470,6 +578,23 @@ pub(crate) fn synthesize(
     };
     let mut measures: BTreeMap<usize, Measure> = BTreeMap::new();
     let mut measure_queue: BTreeMap<usize, Vec<Measure>> = BTreeMap::new();
+    // Per cut point, the clauses checker witnesses dropped (never restored), and the
+    // work restoration may still spend over the whole synthesis.
+    let mut ever_dropped: BTreeMap<usize, BTreeSet<Clause>> = BTreeMap::new();
+    let mut restore_work = options.max_clauses.saturating_mul(GENERATION_WORK);
+    // Per cut point and width, the state values constant in every recorded state.
+    let constant_values: BTreeMap<usize, BTreeMap<u16, Vec<usize>>> = headers.iter().map(|&h| {
+        let recorded = states.get(&h).map_or(&[][..], Vec::as_slice);
+        let mut by_width: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+        if let Some(first) = recorded.first() {
+            for (i, value) in values[&h].iter().enumerate() {
+                if value.state && recorded.iter().all(|v| v[i] == first[i]) {
+                    by_width.entry(value.width).or_default().push(i);
+                }
+            }
+        }
+        (h, by_width)
+    }).collect();
     loop {
         stats.rounds += 1;
         let checked = annotate(&clauses, &measures)?;
@@ -493,12 +618,59 @@ pub(crate) fn synthesize(
                 let Some(list) = clauses.get_mut(header) else { return Ok(finish(verdict, &mut stats, &clauses)) };
                 let arrived = concrete(&base, *header, &failure.inputs, state, &values[header])?;
                 let before = list.len();
-                list.retain(|c| c.holds(&arrived, &values[header]));
+                let gone = ever_dropped.entry(*header).or_default();
+                let mut lost = Vec::new();
+                list.retain(|clause| {
+                    let holds = clause.holds(&arrived, &values[header]);
+                    if !holds {
+                        gone.insert(*clause);
+                        if let Clause::Const(a, _) = *clause {
+                            lost.push(a);
+                        }
+                    }
+                    holds
+                });
                 if list.len() == before {
                     // Only user clauses fail there.
                     return Ok(finish(verdict, &mut stats, &clauses));
                 }
                 stats.dropped += before - list.len();
+                // Constants were generated alone (only where runs recorded states): the
+                // unary clauses each implied, and the comparisons with other constant
+                // state values, come back where the arrival satisfies them and no
+                // witness dropped them before, within the clause limit and a work bound.
+                if let Some(first) = states.get(header).and_then(|s| s.first()) {
+                    let vals = &values[header];
+                    let constants = &constant_values[header];
+                    let mut present: BTreeSet<Clause> = list.iter().copied().collect();
+                    let mut capped = false;
+                    'restore: for &a in &lost {
+                        // Same-width peers only: every peer visited yields an `Offset` (or
+                        // `Equal`) clause the recorded values satisfy, so each is charged.
+                        let peers = constants.get(&vals[a].width).map_or(&[][..], Vec::as_slice);
+                        let pairs = peers.iter().filter(|&&b| b != a).flat_map(|&b| pair_weakenings(a, b, first, vals));
+                        for clause in unary_weakenings(a, first, vals).into_iter().chain(pairs) {
+                            let Some(left) = restore_work.checked_sub(1) else {
+                                capped = true;
+                                break 'restore;
+                            };
+                            restore_work = left;
+                            if !clause.holds(&arrived, vals) || gone.contains(&clause) || present.contains(&clause) {
+                                continue;
+                            }
+                            if list.len() < options.max_clauses {
+                                list.push(clause);
+                                present.insert(clause);
+                                stats.restored += 1;
+                            } else {
+                                stats.truncated += 1;
+                            }
+                        }
+                    }
+                    if capped && capped_headers.insert(*header) {
+                        stats.capped_cuts += 1;
+                    }
+                }
             }
             Verdict::InvariantFailed(failure) if failure.obligation == Obligation::Termination && !measures.is_empty() => {
                 // Try the next measure at either end of the failing step (a user
@@ -609,7 +781,9 @@ mod tests {
         let mut kinds = vec![
             Clause::Const(0, 0x80), Clause::Nonzero(0), Clause::Power(0), Clause::Equal(0, 1), Clause::Abs(0, 1),
             Clause::Offset(0, 1, 0xff), Clause::AtMost(0, 0x7f), Clause::AtLeast(0, 2), Clause::Shifted(0, 1, 2),
-            Clause::Sum(0, 1, 2), Clause::Xor(0, 1, 2),
+            Clause::Unshifted(0, 1, 2),
+            Clause::Sum(0, 1, 2), Clause::Xor(0, 1, 2), Clause::DiffAtMost(0, 1, 3), Clause::DiffAtMost(0, 1, 0xfe),
+            Clause::AtMostPlus(0, 1, 2), Clause::AtMostPlus(0, 1, 0x80),
         ];
         for (strict, signed) in [(false, false), (true, false), (false, true), (true, true)] {
             kinds.push(Clause::Order { a: 0, b: 1, strict, signed });
@@ -634,5 +808,96 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn registers(n: usize, width: u16) -> Vec<Value> {
+        (0..n).map(|i| Value { source: CutValue::Register(RegId(i as u16)), width, state: true }).collect()
+    }
+
+    /// A value constant in every run gets `a == c` alone: no unary clause and no
+    /// comparison with another constant, which its `Const` clauses imply. Comparisons
+    /// with a varying value stay.
+    #[test]
+    fn a_constant_value_gets_only_its_equality() {
+        let values = registers(3, 8);
+        let states = vec![vec![5, 1, 7], vec![5, 3, 7], vec![5, 6, 7]];
+        let found = candidates(&values, &states, 1024, &mut HoudiniStats::default());
+        for constant in [0, 2] {
+            let implied: Vec<&Clause> = found.iter().filter(|clause| {
+                let ops = clause.operands();
+                ops.contains(&constant) && !matches!(clause, Clause::Const(..)) && ops.iter().all(|&o| o != 1)
+            }).collect();
+            assert!(implied.is_empty(), "clauses implied by r{constant}'s constant: {implied:?}");
+            assert!(found.contains(&Clause::Const(constant, states[0][constant])));
+        }
+        // Comparisons with the varying r1 stay.
+        assert!(found.contains(&Clause::AtMost(1, 6)) && found.contains(&Clause::Order { a: 1, b: 2, strict: true, signed: false }));
+    }
+
+    /// A dropped constant gives back the unary clauses it implied, and the comparisons
+    /// with any other constant state value (dropped or not), exactly those the recorded
+    /// values satisfy.
+    #[test]
+    fn a_dropped_constant_gives_back_what_it_implied() {
+        let values = registers(3, 8);
+        let first = [5, 0, 7];
+        let unary = unary_weakenings(0, &first, &values);
+        assert_eq!(unary, [Clause::Nonzero(0), Clause::AtMost(0, 5), Clause::AtLeast(0, 5)]);
+        let pairs = pair_weakenings(0, 2, &first, &values);
+        for clause in [
+            Clause::Offset(0, 2, 0xfe), Clause::Offset(2, 0, 2), Clause::Order { a: 0, b: 2, strict: true, signed: true },
+            Clause::DiffAtMost(2, 0, 2), Clause::AtMostPlus(2, 0, 2),
+        ] {
+            assert!(pairs.contains(&clause), "missing {clause:?} in {pairs:?}");
+        }
+        assert!(!pairs.contains(&Clause::Order { a: 2, b: 0, strict: false, signed: false }));
+        assert!(pairs.iter().all(|clause| clause.holds(&first, &values) && !clause.operands().contains(&1)));
+    }
+
+    /// Shift triples over constant values stay within the work bound: 1,500 values
+    /// all sampled as 1 (every one a power of two) do not cost a cubic scan.
+    #[test]
+    fn constant_shift_triples_stay_within_the_work_bound() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let values = registers(1500, 32);
+            let states = vec![vec![1; 1500], vec![1; 1500]];
+            let mut stats = HoudiniStats::default();
+            let _ = candidates(&values, &states, 1500, &mut stats);
+            let _ = tx.send(stats);
+        });
+        let stats = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("generation ran past its work bound");
+        assert_eq!(stats.capped_cuts, 1);
+    }
+
+    /// Generation stops at its work bound even when most candidates are skipped as
+    /// restatements (equal values): the skips are charged, so 3,000 equal values do
+    /// not cost a cubic scan.
+    #[test]
+    fn candidate_generation_stays_within_its_work_bound() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let values = registers(3000, 32);
+            let states = vec![vec![3; 3000], vec![6; 3000]];
+            let mut stats = HoudiniStats::default();
+            let found = candidates(&values, &states, 4096, &mut stats);
+            let _ = tx.send((found.len(), stats));
+        });
+        let (kept, stats) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("generation ran past its work bound");
+        assert_eq!(stats.capped_cuts, 1);
+        assert!(stats.generated <= 4096 * GENERATION_WORK && kept <= 4096);
+    }
+
+    /// A counter and its value rounded down to a multiple of four differ by at most
+    /// three: the runs yield `r0 - r1 <=u 3` and `r0 <=u r1 + 3`, and no bound in
+    /// the other direction (the wrapping difference `r1 - r0` is not small).
+    #[test]
+    fn difference_bounds_come_from_the_largest_recorded_slack() {
+        let values = registers(2, 32);
+        let states: Vec<Vec<u64>> = (0..20u64).map(|i| vec![i + 100, (i + 100) & !3]).collect();
+        let found = candidates(&values, &states, 1024, &mut HoudiniStats::default());
+        assert!(found.contains(&Clause::DiffAtMost(0, 1, 3)) && found.contains(&Clause::AtMostPlus(0, 1, 3)), "{found:?}");
+        assert!(!found.iter().any(|c| matches!(c, Clause::DiffAtMost(1, 0, _))), "{found:?}");
+        assert!(found.iter().all(|clause| states.iter().all(|v| clause.holds(v, &values))));
     }
 }

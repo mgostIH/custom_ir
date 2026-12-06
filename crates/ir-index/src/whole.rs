@@ -149,6 +149,9 @@ pub struct RunProfile {
     /// Functions typed without some callee summaries after their region exceeded
     /// a budget (or the node budget) with all of them.
     pub partial_regions: usize,
+    /// Functions whose affine field projection exceeded a budget and was redone
+    /// with shifting cycles widened (some cyclic field offsets omitted).
+    pub widened_regions: usize,
     /// Guarded-solve portion of `kernel_solve_us`.
     pub specialization_kernel_us: u64,
     /// Body analyses for exact planning, including uncached catalog fallbacks.
@@ -975,6 +978,8 @@ fn build_cached(
                     "type summary withheld: callers analyze calls to it without its type constraints"),
                 (&analysis_times.partial_regions, &mut profile.partial_regions,
                     "types analyzed without oversized callee summaries: the full region exceeded a budget"),
+                (&analysis_times.widened_regions, &mut profile.widened_regions,
+                    "types analyzed with shifting cycles widened: affine field projection exceeded a budget; offsets reached only through repeated shifts in a cycle with several affine sources are omitted"),
             ] {
                 for addr in list.iter().collect::<BTreeSet<_>>() {
                     *count += 1;

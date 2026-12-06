@@ -541,7 +541,8 @@ pub fn build(
     let mut installed = Vec::new();
     export.mark_candidate(demand.candidate());
     export.mark_planned(demand.requested());
-    if !demand.requested() {
+    // A withheld summary has no generic constraints for variants to refine.
+    if !demand.requested() || export.withheld() {
         return installed;
     }
     let stack = private_stack_values.then_some(frame);

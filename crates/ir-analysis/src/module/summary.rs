@@ -7,6 +7,7 @@ use crate::{
 use ir_core::ast::Width;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
 pub(super) struct Summary {
     pub graph: Graph,
     pub signature: Signature,

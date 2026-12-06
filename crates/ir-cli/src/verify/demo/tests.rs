@@ -279,8 +279,8 @@ fn predicate_holds(function: &Function, args: &[u64]) -> Result<bool, String> {
 /// break the remainder bound or the identity.
 #[test]
 fn multiplicative_and_quotient_phase_three_invariants_agree() -> Result<(), String> {
-    let quotient = text::parse(&loops::real_invariant(Kind::UnsignedDiv, 3, Style::Quotient))?;
-    let multiplicative = text::parse(&loops::real_invariant(Kind::UnsignedDiv, 3, Style::Multiplicative))?;
+    let quotient = text::parse(&loops::real_relation(Kind::UnsignedDiv, 3, Style::Quotient, true))?;
+    let multiplicative = text::parse(&loops::real_relation(Kind::UnsignedDiv, 3, Style::Multiplicative, true))?;
     let mut seed = 0x1234_5678_9abc_def0_u64;
     let mut next = || {
         seed ^= seed << 13;
@@ -327,7 +327,7 @@ fn the_multiplicative_invariant_needs_a_real_quotient_register() -> Result<(), S
     let fixture = load("__udivsi3", None, false, false, 4096, false)?;
     let error = loop_annotations("__udivsi3", None, &fixture.binary, Style::Multiplicative, false).err().ok_or("fixture accepted")?;
     assert!(error.contains("--real"), "{error}");
-    let error = loops::real_division(Kind::SignedRem, &fixture.binary, [0; 3], Style::Multiplicative).err().ok_or("__modsi3 accepted")?;
+    let error = loops::real_division(Kind::SignedRem, &fixture.binary, [0; 3], Style::Multiplicative, true).err().ok_or("__modsi3 accepted")?;
     assert!(error.contains("quotient register"), "{error}");
     Ok(())
 }

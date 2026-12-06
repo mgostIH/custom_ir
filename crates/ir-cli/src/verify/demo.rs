@@ -177,8 +177,8 @@ pub(super) fn load(
 }
 
 /// Built-in loop annotations of a demo (`verify --demo NAME --inductive`). With `core`
-/// (`--houdini`), only the fixture loop's remainder and quotient relations, for Houdini
-/// to complete.
+/// (`--houdini`), only the loop's remainder and quotient relations (for the real
+/// helpers, phase 3's in `style`), for Houdini to complete.
 pub(super) fn loop_annotations(
     name: &str,
     real: Option<&Path>,
@@ -201,9 +201,6 @@ pub(super) fn loop_annotations(
         let udiv = elf.symbol_by_name("__udivsi3").ok_or("missing __udivsi3 in ELF")?.address() & !1;
         return loops::division(kind, binary, udiv + 8, !core);
     };
-    if core {
-        return Err("--inductive --houdini has a built-in core relation for the offline fixture only; use --houdini alone for automatic invariants".into());
-    }
     // The real helpers' loops carry the ELF's local labels Loop1..Loop3.
     let images = read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;
@@ -217,7 +214,7 @@ pub(super) fn loop_annotations(
         };
         *head = found.address() & !1;
     }
-    loops::real_division(kind, binary, heads, style)
+    loops::real_division(kind, binary, heads, style, !core)
 }
 
 fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[RegId]) {

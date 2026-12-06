@@ -32,7 +32,8 @@ Options:\n\
                                            the processed bits (default) or division-free q*d + r = n\n\
   --houdini                                synthesize loop invariant clauses from concrete runs and keep\n\
                                            the inductive ones: at the contract's annotated cut points\n\
-                                           (with --demo --inductive: the fixture loop's core relation),\n\
+                                           (with --demo --inductive: the built-in loops' core relation,\n\
+                                           for the real helpers phase 3's in --invariant's style),\n\
                                            otherwise at every loop header\n\
   --trace-obligations                      print the 10 slowest inductive obligation queries\n\
   --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..=12) to LO..HI\n\
@@ -150,7 +151,9 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let inductive = seen.contains("--inductive");
     let (houdini, trace_obligations) = (seen.contains("--houdini"), seen.contains("--trace-obligations"));
     if invariant.is_some() && !inductive { return Err("--invariant requires --inductive".into()); }
-    if invariant.is_some() && houdini { return Err("--invariant does not apply to --houdini".into()); }
+    if invariant.is_some() && houdini && !seen.contains("--real") {
+        return Err("--invariant with --houdini states the real helpers' core relation (--real)".into());
+    }
     if houdini && trace_obligations { return Err("--trace-obligations does not apply to --houdini".into()); }
     let invariant = invariant.unwrap_or(Style::Quotient);
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }

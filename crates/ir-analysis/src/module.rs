@@ -133,6 +133,9 @@ pub struct Scheme {
     /// mode from this, not from the variants built or resident, so build success and
     /// eviction or release order cannot change it.
     planned: bool,
+    /// The type summary was withheld (too large even without oversized callee
+    /// instances): callers keep the known interface and instantiate no constraints.
+    withheld: bool,
 }
 
 impl Scheme {
@@ -142,6 +145,10 @@ impl Scheme {
 
     pub fn mark_planned(&mut self, planned: bool) {
         self.planned = planned;
+    }
+
+    pub fn withheld(&self) -> bool {
+        self.withheld
     }
 
     pub fn variant_keys(&self) -> impl Iterator<Item = Key> + '_ {
@@ -212,6 +219,9 @@ pub struct AnalysisTimes {
     /// Functions typed without the type constraints of some callee instances
     /// because their region exceeded a budget with all of them.
     pub partial_regions: Vec<Address>,
+    /// Functions whose affine field projection exceeded a budget and was redone
+    /// with shifting cycles widened ([`solve::saturate_widened_profiled`]).
+    pub widened_regions: Vec<Address>,
 }
 
 /// A callee summary larger than this many nodes is re-derived from its region
@@ -697,7 +707,9 @@ fn analyze_impl(
                             summaries[j] = None;
                         }
                     }
-                } else if let Some((target, import)) = call.target.and_then(|a| Some((a, imports?.get(&a)?))) {
+                } else if let Some((target, import)) = call.target.and_then(|a| Some((a, imports?.get(&a)?)))
+                    .filter(|(_, import)| !import.withheld)
+                {
                     let specialized = import.select(&result.ranges[&addr], block)
                         .filter(|(_, s)| s.graph.count <= remaining - region.count);
                     if specialized.is_none() && let Some(counts) = counts.as_deref_mut() {
@@ -758,29 +770,45 @@ fn analyze_impl(
         if guard.is_some() && let Some(counts) = counts.as_deref_mut() {
             counts.solver_nodes += region.count;
         }
-        let (outer, kernel, phases, mut projection, mut lists) = match times.as_deref_mut() {
+        let (outer, mut kernel, mut phases, mut projection, mut lists) = match times.as_deref_mut() {
             Some(t) => (
                 Some(&mut t.shared.retypd), Some(&mut t.kernel_solve), Some(&mut t.phases), Some(&mut t.scheme_projection),
-                Some((&mut t.reduced_summaries, &mut t.withheld_summaries, &mut t.partial_regions)),
+                Some((&mut t.reduced_summaries, &mut t.withheld_summaries, &mut t.partial_regions, &mut t.widened_regions)),
             ),
             None => (None, None, None, None, None),
         };
         let _type_timer = Timer::new(outer);
         let wanted = |i: usize| wanted.is_some_and(|wanted| wanted.contains(&addresses[i]));
         // A budget error retries without oversized callee instances: the members are
-        // then typed, and summarized, as if those callees had no summary.
+        // then typed, and summarized, as if those callees had no summary. An affine
+        // projection budget first retries with shifting cycles widened, keeping every
+        // instance but no offset reached only through repeated shifts in a cycle with
+        // several affine sources.
         let mut partial = skipped;
+        let mut widened = false;
         let mut reduced_graph = None;
         let mut omitted = Vec::new();
-        let first = { let _kernel = Timer::new(kernel); solve::saturate_profiled(&region, phases) };
+        let first = { let _kernel = Timer::new(kernel.as_deref_mut()); solve::saturate_profiled(&region, phases.as_deref_mut()) };
         let solved = match first {
             Ok(solved) => solved,
             Err(error) if fallbacks && error.contains("budget") => {
-                let (graph, solved, dropped) = reduced_region(&region, &instances, MAX_SUMMARY_NODES).ok_or(error)?;
-                reduced_graph = Some(graph);
-                omitted = dropped;
-                partial = true;
-                solved
+                let retry = error.contains("affine field projection").then(|| {
+                    let _kernel = Timer::new(kernel);
+                    solve::saturate_widened_profiled(&region, phases)
+                });
+                match retry {
+                    Some(Ok(solved)) => {
+                        widened = true;
+                        solved
+                    }
+                    Some(Err(_)) | None => {
+                        let (graph, solved, dropped) = reduced_region(&region, &instances, MAX_SUMMARY_NODES).ok_or(error)?;
+                        reduced_graph = Some(graph);
+                        omitted = dropped;
+                        partial = true;
+                        solved
+                    }
+                }
             }
             Err(error) => return Err(error),
         };
@@ -801,8 +829,12 @@ fn analyze_impl(
             }
         }
         let graph = reduced_graph.as_ref().unwrap_or(&region);
-        if partial && let Some((_, _, list)) = lists.as_mut() {
-            list.extend(members.iter().map(|&i| addresses[i]));
+        if let Some((_, _, partials, widenings)) = lists.as_mut() {
+            for (flag, list) in [(partial, partials), (widened, widenings)] {
+                if flag {
+                    list.extend(members.iter().map(|&i| addresses[i]));
+                }
+            }
         }
         for (&i, (signature, _)) in members.iter().zip(&locals) {
             if uses[i] == 0 && !wanted(i) {
@@ -821,7 +853,7 @@ fn analyze_impl(
                 // Oversized, or over a projection budget: without oversized callee instances.
                 Ok(_) | Err(_) => {
                     let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES);
-                    if let Some((reduced, withheld, _)) = lists.as_mut() {
+                    if let Some((reduced, withheld, _, _)) = lists.as_mut() {
                         if smaller.is_some() { reduced } else { withheld }.push(addresses[i]);
                     }
                     smaller
@@ -836,9 +868,23 @@ fn analyze_impl(
                         candidate: false,
                         guarded: BTreeMap::new(),
                         planned: false,
+                        withheld: false,
                     });
                 },
-                None => withheld[i] = true,
+                None => {
+                    withheld[i] = true;
+                    // Callers in later regions keep the callee's known interface.
+                    if wanted(i) && let Some((_, out)) = &mut exports {
+                        out.insert(addresses[i], Scheme {
+                            interface: known[&addresses[i]].clone(),
+                            constraints: summary::Summary::default(),
+                            candidate: false,
+                            guarded: BTreeMap::new(),
+                            planned: false,
+                            withheld: true,
+                        });
+                    }
+                }
             }
         }
         let mut types = solved.types;

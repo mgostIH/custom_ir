@@ -28,6 +28,10 @@ struct FieldLimits {
     work: usize,
     /// Super targets one closure slot holds before a hub node stands for them.
     hub_threshold: usize,
+    /// Widen walks in shifting cycles with several affine sources after their first
+    /// step inside the cycle, instead of following every simple path (see
+    /// [`saturate_widened_profiled`]).
+    widen_general: bool,
 }
 
 const FIELD_LIMITS: FieldLimits = FieldLimits {
@@ -36,6 +40,7 @@ const FIELD_LIMITS: FieldLimits = FieldLimits {
     shape_slots: 1_000_000,
     work: 16_000_000,
     hub_threshold: 16,
+    widen_general: false,
 };
 
 struct FieldWork {
@@ -103,6 +108,23 @@ pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
 
 pub(crate) fn saturate_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
     solve_with(g, FIELD_LIMITS, phases)
+}
+
+/// The fallback for a region whose affine field projection exceeds its budgets:
+/// in a shifting cycle with several affine sources (where exact projection follows
+/// every simple path, exponentially many in the worst case), a walk is widened
+/// after its first step inside the cycle, so it takes no further displacing step
+/// there. On one constraint graph, every row it projects exact projection projects
+/// too: it only closes walks earlier, and a closed walk allows a subset of the moves.
+/// Across closure rounds the results can diverge both ways: exact rows can derive
+/// copy edges that merge cycles and close walks a widened run leaves open, so the
+/// widened fixpoint can hold a row the exact one lacks. Every row is still an
+/// observed field translated along a walk of the region's constraint graph, and the
+/// offsets reached only through two or more displacing steps inside such a cycle are
+/// omitted. Widened demands are memoized independently of their path, so the work
+/// is polynomial in the graph.
+pub(crate) fn saturate_widened_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
+    solve_with(g, FieldLimits { widen_general: true, ..FIELD_LIMITS }, phases)
 }
 
 #[cfg(test)]
@@ -259,7 +281,7 @@ fn project_fields(
     AddressGraph::new(g, subtypes, work)?.project(
         g,
         g.fields.iter(),
-        limits.projection_rows,
+        limits,
         &mut ProjectionScratch::default(),
         work,
     )
@@ -672,14 +694,14 @@ impl<'a> AddressGraph<'a> {
             .flat_map(|&first| {
                 g.fields.range(first..).take_while(move |observation| observation.0 == first.0)
             });
-        self.project(g, observations, limits.projection_rows, scratch, work)
+        self.project(g, observations, limits, scratch, work)
     }
 
     fn project<'g>(
         &self,
         g: &Graph,
         observations: impl Iterator<Item = &'g Observation>,
-        limit: usize,
+        limits: FieldLimits,
         scratch: &mut ProjectionScratch,
         work: &mut FieldWork,
     ) -> Result<Projected, String> {
@@ -756,7 +778,7 @@ impl<'a> AddressGraph<'a> {
                                 Entry::Occupied(slot) => slot.into_mut(),
                                 Entry::Vacant(slot) => {
                                     rows += 1;
-                                    projection_space(rows, limit)?;
+                                    projection_space(rows, limits.projection_rows)?;
                                     slot.insert(Witnesses::default())
                                 }
                             };
@@ -770,9 +792,12 @@ impl<'a> AddressGraph<'a> {
                     }
                     // Copy-only cycles before the sole affine source need no
                     // path history. After leaving it, another shift would have
-                    // to revisit it first, so zero-step closure suffices.
-                    let mut closed =
-                        same && (d.widened || self.cycles[here] == Cycle::OneSource(d.at));
+                    // to revisit it first, so zero-step closure suffices. The
+                    // widening fallback closes every step inside a general cycle.
+                    let mut closed = same
+                        && (d.widened
+                            || self.cycles[here] == Cycle::OneSource(d.at)
+                            || (limits.widen_general && self.cycles[here] == Cycle::General));
                     if same
                         && !closed
                         && let Some(depth) = on_path[step.to.0]
@@ -1091,6 +1116,30 @@ mod tests {
         )?;
         for base in bases {
             assert_eq!(solved.types[base.0][&load(8)], BTreeSet::from([target]));
+        }
+        Ok(())
+    }
+
+    /// A shifting cycle where every node is an affine source of every other has
+    /// factorially many simple paths: exact projection runs out of work, while the
+    /// widened fallback walks each first step once and keeps the one-step rows.
+    #[test]
+    fn widened_projection_bounds_dense_shifting_cycles() -> Result<(), String> {
+        let mut g = Graph::default();
+        let target = g.fresh();
+        let nodes: [Node; 10] = std::array::from_fn(|_| g.fresh());
+        for &base in &nodes {
+            for &result in nodes.iter().filter(|&&n| n != base) {
+                g.affine(Affine { base, result, delta: 4, width: Width::B32, kind: AffineKind::Exact });
+            }
+        }
+        g.field(nodes[0], load(0), target);
+        let limits = FieldLimits { work: 1_000_000, ..FIELD_LIMITS };
+        check_budget(&g, limits, "affine field projection exceeds");
+        let solved = saturate_with_limits(&g, FieldLimits { widen_general: true, ..limits })?;
+        for &base in &nodes[1..] {
+            assert_eq!(solved.types[base.0][&load(4)], BTreeSet::from([target]));
+            assert!(solved.types[base.0].field(&load(8)).is_none(), "two shifts inside the cycle are widened away");
         }
         Ok(())
     }

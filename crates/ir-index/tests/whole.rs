@@ -747,3 +747,28 @@ fn a_scaled_index_survives_only_calls_proved_to_preserve_its_register() -> Resul
     }
     Ok(())
 }
+
+/// A callee whose type summary is too large to keep (16,001 fields of its r0
+/// argument) is withheld, but its callers still see its known register interface:
+/// the call reads only r0, not every ABI argument.
+#[test]
+fn a_withheld_summary_keeps_the_callee_interface() -> Result<(), String> {
+    let mut wide = String::from("fn @wide() -> () {\nentry:\n    %base: bv32 = read_reg[0, bv32]\n");
+    for k in 0..16_001u32 {
+        wide.push_str(&format!(
+            "    %a{k}: bv32 = add %base, {}:bv32\n    %v{k}: bv32 = read_mem[bv32, le, align=4] %a{k}\n",
+            4 * k
+        ));
+    }
+    wide.push_str("    write_reg[0, bv32] 0:bv32\n    ret\n}");
+    let entries = BTreeMap::from([named(MAIN, "caller")]);
+    let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+        root(entry, &[(MAIN, CALLER), (CALLEE, &wide)])
+    })?;
+    assert_eq!((profile.failed_functions, profile.withheld_summaries), (0, 1));
+    let caller = summary(&index, MAIN);
+    assert_eq!(caller.inputs, [1], "{:?}", caller.inputs);
+    let edge = caller.calls.iter().find(|e| e.kind == "direct").expect("direct call");
+    assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
+    Ok(())
+}

@@ -165,33 +165,42 @@ pub(crate) enum Style {
 /// exceeds 28 only if the divisor before the last shift was below `n`: facts that rule
 /// out unreachable high-bit states and let its proof fit a smaller tick budget.
 /// [`Style::Multiplicative`] needs the quotient register, so only the division helpers
-/// take it.
-pub(super) fn real_invariant(kind: Kind, phase: u8, style: Style) -> String {
+/// take it. With `full` false, only phase 3's quotient-bit relation (the core a
+/// `--houdini` user states; phases 1 and 2 state nothing): Houdini has to find the
+/// divisor, bit, frame, sign and phase-1/2 clauses.
+pub(super) fn real_relation(kind: Kind, phase: u8, style: Style, full: bool) -> String {
     let signed = !matches!(kind, Kind::UnsignedDiv);
     let mut c = Clauses::new(
         "real_division(%e0: bv32, %e1: bv32, %e13: bv32, %r0: bv32, %r1: bv32, %r2: bv32, %r3: bv32, %r4: bv32, \
          %r12: bv32, %sp: bv32)",
     );
     magnitudes(&mut c, signed);
-    c.require("nonzero", "ne %d, 0:bv32");
-    c.line("r3_less", "bv32", "sub %r3, 1:bv32");
-    c.line("r3_low", "bv32", "and %r3, %r3_less");
-    c.line("r3_nonzero", "bv1", "ne %r3, 0:bv32");
-    c.line("r3_single", "bv1", "eq %r3_low, 0:bv32");
-    c.require("power", "and %r3_nonzero, %r3_single");
-    c.line("k", "bv32", "ctz %r3");
-    c.line("shifted", "bv32", "shl %d, %k");
-    c.require("divisor", "eq %r1, %shifted");
-    c.line("back", "bv32", "lshr %r1, %k");
-    c.require("exact", "eq %back, %d");
-    let pushed = if matches!(kind, Kind::SignedRem) { 8 } else { 4 };
-    c.line("frame", "bv32", &format!("sub %e13, {pushed}:bv32"));
-    c.require("stack", "eq %sp, %frame");
-    if matches!(kind, Kind::SignedDiv) {
+    if !full {
+        c.line("k", "bv32", "ctz %r3");
+        if phase < 3 {
+            c.require("stated", "eq 0:bv1, 0:bv1");
+        }
+    } else {
+        c.require("nonzero", "ne %d, 0:bv32");
+        c.line("r3_less", "bv32", "sub %r3, 1:bv32");
+        c.line("r3_low", "bv32", "and %r3, %r3_less");
+        c.line("r3_nonzero", "bv1", "ne %r3, 0:bv32");
+        c.line("r3_single", "bv1", "eq %r3_low, 0:bv32");
+        c.require("power", "and %r3_nonzero, %r3_single");
+        c.line("k", "bv32", "ctz %r3");
+        c.line("shifted", "bv32", "shl %d, %k");
+        c.require("divisor", "eq %r1, %shifted");
+        c.line("back", "bv32", "lshr %r1, %k");
+        c.require("exact", "eq %back, %d");
+        let pushed = if matches!(kind, Kind::SignedRem) { 8 } else { 4 };
+        c.line("frame", "bv32", &format!("sub %e13, {pushed}:bv32"));
+        c.require("stack", "eq %sp, %frame");
+    }
+    if full && matches!(kind, Kind::SignedDiv) {
         c.line("sign", "bv32", "xor %e0, %e1");
         c.require("sign_kept", "eq %r12, %sign");
     }
-    if matches!(kind, Kind::SignedRem) {
+    if full && matches!(kind, Kind::SignedRem) {
         // Phase 1 advances in fours, ending at k <= 28. Any larger alignment bit
         // needed another phase-2 shift, whose old divisor was strictly below n.
         // Phase 3 cannot obtain k > 28 by shifting an existing bit down.
@@ -206,12 +215,14 @@ pub(super) fn real_invariant(kind: Kind, phase: u8, style: Style) -> String {
         }
     }
     if phase < 3 {
-        c.require("dividend", "eq %r0, %n");
-        c.require("at_least", "ule %d, %n");
-        let limit = if phase == 1 { "0x10000000:bv32" } else { "0x80000000:bv32" };
-        c.require("limit", &format!("eq %r4, {limit}"));
-        if !matches!(kind, Kind::SignedRem) {
-            c.require("no_bits", "eq %r2, 0:bv32");
+        if full {
+            c.require("dividend", "eq %r0, %n");
+            c.require("at_least", "ule %d, %n");
+            let limit = if phase == 1 { "0x10000000:bv32" } else { "0x80000000:bv32" };
+            c.require("limit", &format!("eq %r4, {limit}"));
+            if !matches!(kind, Kind::SignedRem) {
+                c.require("no_bits", "eq %r2, 0:bv32");
+            }
         }
     } else if style == Style::Multiplicative {
         c.line("k1", "bv32", "add %k, 1:bv32");
@@ -252,7 +263,7 @@ pub(super) fn real_invariant(kind: Kind, phase: u8, style: Style) -> String {
 /// `heads`: the invariants above, a measure ordering the phases (then `not r3`, which
 /// falls as the bit rises in phases 1 and 2, or `r3`, which falls in phase 3), and one
 /// split case per bit position of `r3`.
-pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3], style: Style) -> Result<Vec<LoopAnnotation>, String> {
+pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3], style: Style, full: bool) -> Result<Vec<LoopAnnotation>, String> {
     if style == Style::Multiplicative && matches!(kind, Kind::SignedRem) {
         return Err("the multiplicative invariant needs a quotient register, which __modsi3 does not keep".into());
     }
@@ -274,7 +285,7 @@ pub(super) fn real_division(kind: Kind, binary: &Function, heads: [u64; 3], styl
         );
         out.push(LoopAnnotation {
             header,
-            invariant: Predicate { function: text::parse(&real_invariant(kind, phase, style))?, args: args.clone() },
+            invariant: Predicate { function: text::parse(&real_relation(kind, phase, style, full))?, args: args.clone() },
             extra: Vec::new(),
             variant: Some(Measure { function: text::parse(&measure)?, args: vec![register(3)], signed: false }),
             split: Some(Split { value: register(3), cases: (0..32).map(|k| 1u64 << k).collect() }),

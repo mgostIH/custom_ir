@@ -8,7 +8,7 @@
 //! returns to a node already on that path; from then on it is *widened* and may
 //! not take another displacing step inside the SCC. Leaving the SCC starts a
 //! fresh path. Every affine step records the translated field on its base.
-use super::{FIELD_LIMITS, FieldWork, Observation, Projected, project_fields};
+use super::{FIELD_LIMITS, FieldLimits, FieldWork, Observation, Projected, project_fields};
 use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Node, Origin, Witnesses};
 use arch_gba::ARM;
 use ir_core::{
@@ -139,8 +139,10 @@ impl<'g> Reference<'g> {
         }
     }
 
-    /// Projected rows, and the SCCs whose internal edges some walk took.
-    fn project(&self) -> (Rows, BTreeSet<Node>) {
+    /// Projected rows, and the SCCs whose internal edges some walk took. With
+    /// `widen`, a walk inside a `General` SCC is widened after its first step there
+    /// (production's fallback, `saturate_widened_profiled`).
+    fn project(&self, widen: bool) -> (Rows, BTreeSet<Node>) {
         let mut rows = Rows::new();
         let mut traversed = BTreeSet::new();
         for observation @ &(at, field, target) in &self.g.fields {
@@ -148,7 +150,7 @@ impl<'g> Reference<'g> {
             let mut widened = BTreeSet::new();
             let mut walk = Walk {
                 reference: self, field, target, origins: &origins, rows: &mut rows,
-                widened: &mut widened, traversed: &mut traversed,
+                widened: &mut widened, traversed: &mut traversed, widen,
             };
             walk.visit(at, field.offset, Kind::Direct, Some(&[at]));
         }
@@ -157,7 +159,7 @@ impl<'g> Reference<'g> {
 
     /// Classes of the cycles the walks traversed, in SCC order.
     fn traversed_classes(&self) -> Vec<Class> {
-        self.project().1.into_iter().map(|rep| self.class(rep)).collect()
+        self.project(false).1.into_iter().map(|rep| self.class(rep)).collect()
     }
 }
 
@@ -177,6 +179,7 @@ struct Walk<'a, 'g> {
     /// Widened states continue independently of their path, so they are visited once.
     widened: &'a mut BTreeSet<(Node, i64, Kind)>,
     traversed: &'a mut BTreeSet<Node>,
+    widen: bool,
 }
 
 impl Walk<'_, '_> {
@@ -197,7 +200,7 @@ impl Walk<'_, '_> {
                 self.rows.entry(row).or_default().merge(self.origins);
             }
             match path {
-                Some(path) if same && !path.contains(&base) => {
+                Some(path) if same && !path.contains(&base) && !(self.widen && r.class(r.representative(at)) == Class::General) => {
                     let longer = [path, &[base]].concat();
                     self.visit(base, next, next_kind, Some(&longer));
                 }
@@ -232,9 +235,9 @@ fn observe(g: &mut Graph, at: Node, offset: i64, target: Node, witness: Option<u
 }
 
 /// Production rows, bucketed the way `Projected` stores them.
-fn production(g: &Graph) -> Result<Projected, String> {
-    let mut work = FieldWork { limit: FIELD_LIMITS.work, remaining: FIELD_LIMITS.work };
-    project_fields(g, &g.subtypes, FIELD_LIMITS, &mut work)
+fn production(g: &Graph, limits: FieldLimits) -> Result<Projected, String> {
+    let mut work = FieldWork { limit: limits.work, remaining: limits.work };
+    project_fields(g, &g.subtypes, limits, &mut work)
 }
 
 fn bucket(rows: &Rows, kinds: &[Kind]) -> BTreeMap<Observation, Witnesses> {
@@ -247,13 +250,17 @@ fn bucket(rows: &Rows, kinds: &[Kind]) -> BTreeMap<Observation, Witnesses> {
     out
 }
 
-fn agree(g: &Graph, case: &str) -> Result<Rows, String> {
-    let (expected, _) = Reference::new(g).project();
-    let actual = production(g)?;
+fn agree_in(g: &Graph, case: &str, widen: bool) -> Result<Rows, String> {
+    let (expected, _) = Reference::new(g).project(widen);
+    let actual = production(g, FieldLimits { widen_general: widen, ..FIELD_LIMITS })?;
     assert_eq!(actual.direct, bucket(&expected, &[Kind::Direct]), "{case}: direct rows");
     assert_eq!(actual.inherited, bucket(&expected, &[Kind::Inherited]), "{case}: inherited rows");
     assert_eq!(actual.sketches, bucket(&expected, &[Kind::Aligned, Kind::Logical]), "{case}: sketch rows");
     Ok(expected)
+}
+
+fn agree(g: &Graph, case: &str) -> Result<Rows, String> {
+    agree_in(g, case, false)
 }
 
 /// Hand-derived rows: (kind, base, offset, witness indices), all for `target`.
@@ -429,6 +436,52 @@ fn seeded_cyclic_graphs_match_the_path_reference() -> Result<(), String> {
     // Walks traverse cycles of every class, as production's rules would classify them.
     assert!([Class::NoShift, Class::OneSource, Class::General].iter().all(|c| classes.get(c).is_some_and(|&n| n >= 20)),
         "traversed cycle classes {classes:?}");
+    Ok(())
+}
+
+/// The widening fallback: production matches the reference walk that widens
+/// inside `General` SCCs after one step, and every row it keeps (with its
+/// witnesses) is a row of the exact projection.
+#[test]
+fn widened_general_cycles_match_the_reference_and_keep_only_exact_rows() -> Result<(), String> {
+    let (mut dropped, mut general) = (0, 0);
+    for seed in 0..600u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut choose = |len: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % len
+        };
+        let mut g = Graph { count: 7, ..Graph::default() };
+        for _ in 0..3 + choose(4) {
+            g.flow(Node(choose(6)), Node(choose(6)));
+        }
+        for _ in 0..2 + choose(5) {
+            let kind = [AffineKind::Exact, AffineKind::Exact, AffineKind::AbiWord, AffineKind::Alignment][choose(4)];
+            let delta = if kind == AffineKind::Alignment { 0 } else { [-8, -4, 0, 4, 8, 124][choose(6)] };
+            g.affine(Affine { base: Node(choose(6)), result: Node(choose(6)), delta, width: Width::B32, kind });
+        }
+        for index in 0..1 + choose(3) {
+            let at = Node(choose(6));
+            let field = load([-4, 0, 4, 124][choose(4)]);
+            g.field(at, field, Node(6));
+            if choose(2) == 0 {
+                g.field_origins.entry((at, field, Node(6))).or_default().insert(origin(index));
+            }
+        }
+        let case = format!("widened seed {seed}");
+        let exact = agree_in(&g, &format!("exact seed {seed}"), false)?;
+        let widened = agree_in(&g, &case, true)?;
+        for (row, witnesses) in &widened {
+            let full = exact.get(row).unwrap_or_else(|| panic!("{case}: {row:?} is not an exact row"));
+            let mut union = full.clone();
+            union.merge(witnesses);
+            assert_eq!(&union, full, "{case}: witnesses of {row:?}");
+        }
+        dropped += usize::from(widened.len() < exact.len());
+        general += usize::from(Reference::new(&g).traversed_classes().contains(&Class::General));
+    }
+    // The fallback is exercised: it drops rows on some graphs with general cycles.
+    assert!(general >= 20 && dropped >= 5, "general {general}, dropped {dropped}");
     Ok(())
 }
 

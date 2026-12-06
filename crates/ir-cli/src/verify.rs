@@ -85,8 +85,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                     let s = &found.stats;
                     writeln!(
                         out,
-                        "Houdini: {} cut states from {} runs; {} candidate clauses, {} true in every run ({} more past the clause limit, {} cut points at the generation bound), {} dropped by checker witnesses, {} kept; {} inductive checks, {} measures tried",
-                        s.cut_states, HoudiniOptions::default().runs, s.generated, s.after_runs, s.truncated, s.capped_cuts, s.dropped, s.kept, s.rounds, s.measures
+                        "Houdini: {} cut states from {} runs; {} candidate clauses, {} true in every run ({} more past the clause limit, {} cut points at a generation or restoration work bound), {} dropped by checker witnesses, {} restored from dropped constants, {} kept; {} inductive checks, {} measures tried",
+                        s.cut_states, HoudiniOptions::default().runs, s.generated, s.after_runs, s.truncated, s.capped_cuts, s.dropped, s.restored, s.kept, s.rounds, s.measures
                     )?;
                     for (header, clauses) in &found.clauses {
                         writeln!(out, "Synthesized at bb{header}:")?;
