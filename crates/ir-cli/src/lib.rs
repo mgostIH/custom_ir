@@ -15,6 +15,7 @@ mod diff;
 mod emit;
 pub mod format;
 pub mod inspect;
+mod learn;
 pub mod n64;
 pub mod output;
 pub mod verify;
@@ -32,6 +33,7 @@ Commands:
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
+  learn    Recover a helper-aware finite state machine under a declared input contract
   help     Print this help, or the options of one command: custom-ir help COMMAND
 
 Real Emerald runs (inspect --real/--hardware, verify --real, check --real) read
@@ -101,6 +103,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Ok(check::Outcome::Unknown) => ExitCode::from(2),
             }
         }
+        Some((Some("learn"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("learn"), _)) => finish("learn", stdout(|out| learn::run(&rest, out))),
         Some((_, other)) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     }
 }
@@ -126,6 +130,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         }
         Some((Some("check"), _)) => check::USAGE,
         Some((Some("n64"), _)) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),
+        Some((Some("learn"), _)) => learn::USAGE,
         Some((_, other)) => return finish("help", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     };
     finish("help", stdout(|out| writeln!(out, "{text}").map_err(|e| e.to_string())))

@@ -20,6 +20,7 @@ use crate::format::Format;
 pub mod dossier;
 pub mod fixture;
 pub mod image;
+pub(crate) mod learning;
 mod report;
 
 pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier] [--emit-ir] \
