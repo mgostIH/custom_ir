@@ -124,6 +124,9 @@ pub struct ValueAnalysis {
     dominance: Vec<Range<usize>>,
     order: Vec<usize>,
     exits: Vec<Option<State>>,
+    /// Full scalar copies only: the store dominates the reload, the bytes are
+    /// private and aligned, and neither representation nor endianness changes.
+    pub(crate) spill_copies: FxHashMap<ValueId, ValueId>,
 }
 
 impl ValueAnalysis {
@@ -931,10 +934,10 @@ pub(crate) fn analyze_guarded_registers(
     let assumptions = Assumptions { image, call_registers, entry_arg, ..Assumptions::default() };
     // Frame addresses can be held in SP or in an ABI-saved register across
     // calls. A proof-only guard cannot assume those frame coordinates survived.
-    if frame.contract() != FrameContract::AbiPrivateLocals
+    if frame.contract() != FrameContract::AbiPrivateLocals || frame.scoped.is_empty()
         || f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) &&
-            abi.callee_saved.iter().copied().chain([abi.stack_pointer])
-                .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg))))
+            (abi.call_return_stack_adjust != 0 || abi.callee_saved.iter().copied().chain([abi.stack_pointer])
+                .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg)))))
     {
         return analyze_verified_with(f, assumptions);
     }
@@ -951,6 +954,7 @@ pub(crate) fn analyze_guarded_registers(
     let assumptions = Assumptions { stack_reads: Some(&stack_reads), ..assumptions };
     let base = analyze_verified_with(f, assumptions)?;
     let mut stack_loads = Env::default();
+    let mut spill_copies = FxHashMap::default();
     for web in webs {
         let Site::Inst(block, idx) = web.writes[0] else { continue };
         let write = &f.blocks[block.0 as usize].insts[idx];
@@ -966,7 +970,7 @@ pub(crate) fn analyze_guarded_registers(
             abi.stack_alignment >= required && web.offset.rem_euclid(i64::from(required)) == 0
         };
         if !aligned(stored.align) { continue; }
-        let Some(value) = base.operand(block, &write.args[1]).filter(|v| singleton(*v).is_some()) else { continue };
+        let value = base.operand(block, &write.args[1]).filter(|v| *v != AbsVal::top(stored.width));
         for &read in &web.reads {
             let Site::Inst(read_block, read_idx) = read else { continue };
             if !base.dominates(block.0 as usize, read_block.0 as usize)
@@ -978,15 +982,24 @@ pub(crate) fn analyze_guarded_registers(
             if let Op::ReadMem(access) = inst.op
                 && access.width == stored.width && access.endian == stored.endian && aligned(access.align)
             {
-                stack_loads.insert(inst.results[0].id, value);
+                let loaded = inst.results[0].id;
+                if let Some(value) = value {
+                    stack_loads.insert(loaded, value);
+                }
+                if let Operand::Value(source) = write.args[1] {
+                    spill_copies.insert(loaded, source);
+                }
             }
         }
     }
-    if stack_loads.is_empty() {
-        return Ok(base);
-    }
-    drop(base);
-    analyze_verified_with(f, Assumptions { stack_loads: Some(&stack_loads), ..assumptions })
+    let mut analyzed = if stack_loads.is_empty() {
+        base
+    } else {
+        drop(base);
+        analyze_verified_with(f, Assumptions { stack_loads: Some(&stack_loads), ..assumptions })?
+    };
+    analyzed.spill_copies = spill_copies;
+    Ok(analyzed)
 }
 
 /// Verified ABI-private input only: unlike entry-only alignment, the affine frame
@@ -1058,6 +1071,7 @@ fn analyze_with_budget(
         dominance,
         order: Vec::new(),
         exits: vec![None; n],
+        spill_copies: FxHashMap::default(),
     };
     let mut entries = vec![None; n];
     entries[0] = Some(assumptions.entry());

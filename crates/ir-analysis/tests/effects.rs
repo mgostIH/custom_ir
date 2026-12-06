@@ -49,6 +49,27 @@ fn reg(reg: u16) -> RegionBase {
 }
 
 #[test]
+fn private_reload_keeps_parameter_relative_effects() -> Result<(), String> {
+    let effects = run([(4096, "fn @spilled_arg() -> bv8 {
+        entry:
+            %arg: bv32 = read_reg[0, bv32]
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv32, le, align=4] %slot, %arg
+            jump body
+        body:
+            %back: bv32 = read_mem[bv32, le, align=4] %slot
+            %field: bv32 = add %back, 8:bv32
+            %byte: bv8 = read_mem[bv8, le, align=1] %field
+            write_reg[13, bv32] %sp
+            ret %byte
+    }")])?;
+    assert!(effects[&at(4096)].memory_reads.contains(&region(reg(0), 8, Width::B8)));
+    Ok(())
+}
+
+#[test]
 fn trap_only_path_does_not_clobber_the_returning_caller() -> Result<(), String> {
     let effects = run([
         (4096, "fn @caller() -> () {

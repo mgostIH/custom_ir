@@ -589,7 +589,7 @@ fn analyze_impl(
                 // This is the primary canonical view, regardless of optional
                 // specialization requests, builds or eviction. A range budget
                 // failure must not make a register-dependent precision loss fatal.
-                crate::value::analyze_registers(f, image, abi, None, Some(&preserves))
+                crate::value::analyze_guarded_registers(f, image, abi, None, frame, Some(&preserves))
                     .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
             };
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);

@@ -698,7 +698,14 @@ fn origins(
                 def.users.push(block);
             }
         };
-        body.insts.iter().flat_map(|i| &i.args).for_each(&mut watch);
+        for inst in &body.insts {
+            inst.args.iter().for_each(&mut watch);
+            if matches!(inst.op, Op::ReadMem(_))
+                && let Some(&source) = ranges.spill_copies.get(&inst.results[0].id)
+            {
+                watch(&Operand::Value(source));
+            }
+        }
         body.term.visit_operands(watch);
     }
 
@@ -733,7 +740,11 @@ fn origins(
         }
         for inst in &body.insts {
             if let Some(p) = inst.results.first() {
-                let loc = result(inst, p.width, &values, &state, &mut scratch);
+                let loc = if matches!(inst.op, Op::ReadMem(_)) {
+                    ranges.spill_copies.get(&p.id).and_then(|source| values.get(source)?.current)
+                } else {
+                    result(inst, p.width, &values, &state, &mut scratch)
+                };
                 define(&mut values, p.id, loc, &mut work);
             }
             state.apply(inst, &values);

@@ -211,6 +211,16 @@ fn collect<'a>(
             Operand::Imm(_) => None,
         };
         let node = |v| analysis.values[&(function, v)];
+        // A stack web describes reaching byte definitions, not scalar copies.
+        // Replace its incoming type edge only at independently proved reloads.
+        for (&load, &source) in &values.spill_copies {
+            let result = node(load);
+            nonidentity.insert(result);
+            additional.push(Affine {
+                base: node(source), result, delta: 0,
+                width: analysis.widths[&result], kind: AffineKind::Exact,
+            });
+        }
         // The flag distinguishes a literal from a derived anchor. Only the
         // latter needs a supplemental exact preimage when extraction omits one.
         let mut anchors = HashMap::<ValueId, (u64, bool)>::new();

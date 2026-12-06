@@ -341,6 +341,35 @@ fn indexed_pointer_fields_keep_both_the_cell_offset_and_local_expression() -> Re
 }
 
 #[test]
+fn only_a_proved_scalar_reload_transports_a_pointer_cell() -> Result<(), String> {
+    let entry = arm(4096);
+    for (order, inherits) in [("le", true), ("be", false)] {
+        let f = parse(&format!("fn @spilled_cell() -> bv8 {{
+        entry:
+            %ptr: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %slot
+            write_mem[bv32, le, align=4] %slot, %ptr
+            jump body
+        body:
+            %loaded: bv32 = read_mem[bv32, {order}, align=4] %slot
+            %field: bv32 = add %loaded, 8:bv32
+            %byte: bv8 = read_mem[bv8, le, align=1] %field
+            write_reg[13, bv32] %sp
+            ret %byte
+        }}"))?;
+        let fs = BTreeMap::from([(entry, f)]);
+        let analysis = analyze(&fs, &AAPCS)?;
+        let globals = aggregate_aapcs(&analysis, &fs)?;
+        let key = CellKey {address: 8192, width: Width::B32};
+        assert_eq!(globals.pointer_cells.get(&key)
+            .is_some_and(|cell| cell.fields.contains_key(&(8, Width::B8))), inherits);
+    }
+    Ok(())
+}
+
+#[test]
 fn scoped_stack_web_is_not_a_proven_pointer_copy() -> Result<(), String> {
     let a = arm(0x1000);
     let f = parse(
