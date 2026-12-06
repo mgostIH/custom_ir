@@ -30,9 +30,9 @@ Commands:
   n64      Inspect the big-endian N64 boot payload (VR4300, O32)
   help     Print this help, or the options of one command: custom-ir help COMMAND
 
-Real Emerald runs (inspect --real/--hardware, verify --real) read pokeemerald.elf
-and pokeemerald.gba from --checkout DIR, else $POKEEMERALD_DIR; a missing image is
-an error, never a skip.";
+Real Emerald runs (inspect --real/--hardware, verify --real, check --real) read
+pokeemerald.elf and pokeemerald.gba from --checkout DIR, else $POKEEMERALD_DIR;
+a missing image is an error, never a skip.";
 
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\

@@ -312,3 +312,49 @@ fn entry_sp_alignment_proves_the_lifted_word_access_always_traps() -> Result<(),
     assert!(recover(&f, &O32)?.slots.is_empty());
     Ok(())
 }
+
+/// Review regression: a `jalr ra` through a bounded read-only table is a computed call
+/// whose statically proved targets are discovered as independent callees (not local
+/// branches), each with exhaustive table evidence at the call.
+#[test]
+fn computed_call_table_targets_are_discovered_as_callees() -> Result<(), String> {
+    use ir_analysis::discover::{DiagnosticKind, EdgeEvidence, Limits, discover};
+
+    let entry = Address { context: MIPS, pc: 0xffff_ffff_8000_0400 };
+    let callees = [0xffff_ffff_8000_0600u64, 0xffff_ffff_8000_0700];
+    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let caller = words(&[
+        0x3084_0001, // andi a0, a0, 1
+        0x0004_2080, // sll a0, a0, 2
+        0x3c09_8000, // lui t1, 0x8000
+        0x0124_4821, // addu t1, t1, a0
+        0x8d39_1028, // lw t9, 0x1028(t1)
+        0x0320_f809, // jalr ra, t9
+        0x2419_0000, // addiu t9, zero, 0 (delay slot)
+        0x03e0_0008, // jr ra
+        0,
+    ]);
+    let leaf = words(&[0x03e0_0008, 0]); // jr ra; nop
+    let table = words(&[0x8000_0600, 0x8000_0700]);
+    let image: Vec<(u64, &[u8])> = vec![(entry.pc, &caller), (callees[0], &leaf), (callees[1], &leaf), (0xffff_ffff_8000_1028, &table)];
+    let decode = |at: Address| -> Result<Option<arch_common::Lifted>, String> {
+        let Some(&(base, bytes)) = image.iter().find(|(base, bytes)| at.pc >= *base && at.pc < base + bytes.len() as u64) else {
+            return Ok(None);
+        };
+        Vr4300.lift(Window { address: at, bytes: &bytes[(at.pc - base) as usize..] }).map(Some)
+    };
+    let found = discover(&[entry], &O32, &image, Limits::default(), decode, None)?;
+    for &callee in &callees {
+        let callee = Address { context: MIPS, pc: callee };
+        assert!(found.functions.contains_key(&callee), "callee {callee:?} discovered");
+        assert!(found.edges().iter().any(|e| e.function == entry && e.target == callee
+            && e.evidence == EdgeEvidence::RomStatic { exhaustive: true }), "{:?}", found.edges());
+    }
+    let caller_body = &found.functions[&entry];
+    assert!(!caller_body.blocks.iter().any(|b| matches!(b.term, ir_core::ast::Term::IndirectJump { target: ir_core::ast::Operand::Imm(ref t), .. } if callees.contains(&t.low_u64()))), "no local branch to a callee");
+    // The call (at +0x14) is closed; the caller's own `jr ra` after it is not a proved
+    // return, since the link overwrote `ra`.
+    let call = Address { pc: entry.pc + 0x14, ..entry };
+    assert!(!found.diagnostics.iter().any(|d| d.source == call && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.diagnostics);
+    Ok(())
+}

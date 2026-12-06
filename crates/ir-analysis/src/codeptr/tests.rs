@@ -68,6 +68,7 @@ fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
         abi: &AAPCS,
         image: Some(&image),
         entry: &known,
+        entry_pc: &|pc| [THUMB, ARM].into_iter().any(|context| known(Address { context, pc })),
         trampolines: &trampolines,
         indexed: &|site: Site| indexed.filter(|_| matches!(site, Site::Inst(..))),
         constant: &|_: Site| None,
@@ -132,7 +133,7 @@ fn a_computed_call_needs_a_proved_context() -> Result<(), String> {
     ret
 }";
     let found = facts(caller, &[])?;
-    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), transfer: None, origin: None }]);
+    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), transfer: None, origin: None, extension: None }]);
     let fixed = caller.replace("call %mode,", "call 1:bv32,").replace("0x08000204", "0x08000300");
     let found = facts(&fixed, &[])?;
     assert_eq!(found.sites.len(), 0, "a constant context and target is a direct call");
@@ -218,6 +219,7 @@ fn a_bounded_read_only_table_is_exhaustive_only_if_every_word_is_an_entry() -> R
         block: BlockId(0),
         transfer: Some(Transfer::Trampoline(veneer())),
         origin: Some(Origin::Table { location: Location { base: TABLE, stride: 4, count: Some(4), bytes: 4, big_endian: false }, targets, exhaustive: true }),
+        extension: None,
     }]);
     let found = facts(&caller, &[0x0800_0201, 0x0800_0301, 0x1234, 0x0800_0501])?;
     assert_eq!(found.sites[0].origin, None);
@@ -432,6 +434,11 @@ fn constants_fields_parameters_stores_and_arguments() -> Result<(), String> {
     // Values that decode to no known entry are not code pointers.
     let unknown = caller.replace("0x08000401:bv32", "0x08000403:bv32");
     assert!(facts(&unknown, &[])?.stores.is_empty());
+    // Review regression: a value whose ABI decoding (Thumb 0x08000204) is no entry is
+    // still kept when an entry starts at that PC in another mode (the ARM alias):
+    // a consumer decodes it with its own transfer.
+    let other_mode = caller.replace("0x08000401:bv32", "0x08000205:bv32");
+    assert_eq!(facts(&other_mode, &[])?.stores, [(Location::cell(0x0300_0020, 4, false), 0x0800_0205)]);
     Ok(())
 }
 
@@ -454,4 +461,102 @@ fn a_load_matches_stores_of_its_size_among_its_cells() {
     assert!(two.may_load(&Location { base: 0xf8, stride: 8, count: Some(2), bytes: 8, big_endian: false }));
     // Review regression: a big-endian load does not read a little-endian store's value.
     assert!(!cell.may_load(&Location::cell(0x100, 8, true)));
+}
+
+/// ADD4: a big-endian MIPS dispatch through a loaded O32 pointer. `jalr ra, t9` is a
+/// computed call whose target is `t9` before its delay slot (which zeroes `t9`); the
+/// loaded word reaches the target sign-extended by `lw` (an entry at `0xffffffff8...`)
+/// or zero-extended by `lwu` (no entry), and the table words decode the same way.
+#[test]
+fn a_mips_jalr_dispatch_decodes_its_pre_delay_slot_loaded_target() -> Result<(), String> {
+    use arch_common::{Lifter, Window};
+    use arch_mips::{MIPS, O32, Vr4300};
+
+    const ENTRY: u64 = 0xffff_ffff_8000_0400;
+    const WORDS: u64 = 0xffff_ffff_8000_1028;
+    let entries = [0xffff_ffff_8000_1000u64, 0xffff_ffff_8000_1100];
+    let lifted = |load: u32| -> Result<Facts, String> {
+        let code = [
+            0x3084_0001, // andi a0, a0, 1
+            0x0004_2080, // sll a0, a0, 2
+            0x3c09_8000, // lui t1, 0x8000
+            0x0124_4821, // addu t1, t1, a0
+            load,        // lw / lwu t9, 0x1028(t1)
+            0x0320_f809, // jalr ra, t9
+            0x2419_0000, // addiu t9, zero, 0 (delay slot)
+            0x03e0_0008, // jr ra
+            0,
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut units = BTreeMap::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let address = Address { context: MIPS, pc: ENTRY + offset as u64 };
+            let unit = Vr4300.lift(Window { address, bytes: &bytes[offset..] })?;
+            offset += unit.len;
+            units.insert(address, unit);
+        }
+        let f = crate::view::link_calls(Address { context: MIPS, pc: ENTRY }, units, &O32)?;
+        let calls = f.blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count();
+        assert_eq!(calls, 1, "jalr ra is a computed call: {f}");
+        let table: Vec<u8> = [0x8000_1000u32, 0x8000_1100].iter().flat_map(|w| w.to_be_bytes()).collect();
+        let ranges_storage = [(WORDS, table.as_slice())];
+        let image = ReadOnlyImage::new(&ranges_storage)?;
+        let ranges = analyze_verified_with_image(&f, Some(&image))?;
+        let trampolines = BTreeMap::new();
+        let trampolines = Evaluations::new(&trampolines, 1 << 10);
+        let known = |a: Address| a.context == MIPS && entries.contains(&a.pc);
+        let cx = Context { abi: &O32, image: Some(&image), entry: &known, entry_pc: &|pc| entries.contains(&pc), trampolines: &trampolines, indexed: &|_| None, constant: &|_| None };
+        Ok(collect(&f, &ranges, &cx))
+    };
+    let word = |signed: bool| Some(Extension { signed, from: Width::B32, to: Width::B64 });
+    let signed = lifted(0x8d39_1028)?;
+    let [site] = signed.sites.as_slice() else { return Err(format!("one site: {signed:?}")) };
+    let Some(Origin::Table { location, targets, exhaustive: true }) = &site.origin else { return Err(format!("{site:?}")) };
+    assert_eq!((location.base, location.count, location.bytes, location.big_endian), (WORDS, Some(2), 4, true));
+    assert_eq!(targets.iter().map(|a| a.pc).collect::<Vec<_>>(), entries);
+    assert_eq!((site.transfer, site.extension), (Some(Transfer::Context(MIPS)), word(true)));
+    let unsigned = lifted(0x9d39_1028)?;
+    let [site] = unsigned.sites.as_slice() else { return Err(format!("one site: {unsigned:?}")) };
+    assert_eq!((site.origin.as_ref(), site.extension), (None, word(false)), "zero-extended words name no entry");
+    Ok(())
+}
+
+#[test]
+fn extensions_sign_or_zero_extend_their_low_bits() {
+    let word = |signed| Extension { signed, from: Width::B32, to: Width::B64 };
+    assert_eq!(word(true).apply(0x8000_1000), Some(0xffff_ffff_8000_1000));
+    assert_eq!(word(true).apply(0x1234_7fff_ffff), Some(0x7fff_ffff));
+    assert_eq!(word(false).apply(0xffff_ffff_8000_1000), Some(0x8000_1000));
+    let byte = Extension { signed: true, from: Width::new(8).expect("byte"), to: Width::B32 };
+    assert_eq!(byte.apply(0x80), Some(0xffff_ff80));
+    assert_eq!(Extension { signed: false, from: Width::B64, to: Width::B32 }.apply(1), None);
+}
+
+/// Review regression: O32 normalizes a stored `0x80001000` to `0xffffffff80001000`, but
+/// an `lwu` consumer zero-extends it; the raw store is kept when only the zero-extended
+/// PC is an entry, for the consumer to validate with its own decoding.
+#[test]
+fn a_raw_store_is_kept_when_its_zero_extended_value_is_an_entry() -> Result<(), String> {
+    use arch_mips::O32;
+    let f = parse("fn @producer() -> () {
+  entry:
+    write_mem[bv32, be, align=4] 0x80200000:bv32, 0x80001000:bv32
+    ret
+}")?;
+    let ranges = analyze_verified_with_image(&f, None)?;
+    let trampolines = BTreeMap::new();
+    let trampolines = Evaluations::new(&trampolines, 1 << 10);
+    let stores = |entry: u64| {
+        let known = |a: Address| a.pc == entry;
+        let cx = Context {
+            abi: &O32, image: None, entry: &known, entry_pc: &|pc| pc == entry,
+            trampolines: &trampolines, indexed: &|_| None, constant: &|_| None,
+        };
+        collect(&f, &ranges, &cx).stores.len()
+    };
+    assert_eq!(stores(0x8000_1000), 1);
+    assert_eq!(stores(0xffff_ffff_8000_1000), 1);
+    assert_eq!(stores(0x8000_2000), 0);
+    Ok(())
 }

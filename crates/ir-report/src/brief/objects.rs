@@ -1,7 +1,7 @@
-use super::{Addr, At, list, provenance};
+use super::{Addr, At, indexed, list, provenance};
 use ir_analysis::{Direction, Node, Origin, Strength, Tag, Witnesses, globals::{Accesses, Fields, Globals, Sites, overlapping_fields}, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use crate::dossier::Input;
-use ir_index::display::HexRange;
+use ir_index::display::{HexRange, Offset};
 use ir_core::{ast::Width, provenance::Address};
 use std::{collections::BTreeMap, fmt, io::{self, Write}, ops::Range};
 
@@ -51,7 +51,7 @@ impl Type {
         }
         if let Some((shape, offset)) = self.view {
             write!(f, "ptr<{shape}")?;
-            if offset != 0 { write!(f, "{offset:+}")?; }
+            if offset != 0 { write!(f, "{}", Offset(i128::from(offset)))?; }
             f.write_str(">")?;
         } else if self.kind != ScalarKind::Conflict {
             f.write_str(match self.kind {
@@ -111,7 +111,7 @@ fn field_group(out: &mut impl Write, group: &FieldGroup,
     match group {
         FieldGroup::Field(layout) => field(out, layout),
         FieldGroup::Overlap { bytes, fields } => {
-            write!(out, "overlap[{},{})(", bytes.start, bytes.end)?;
+            write!(out, "overlap[{},{})(", Offset(bytes.start), Offset(bytes.end))?;
             for (i, layout) in fields.iter().enumerate() {
                 if i != 0 { write!(out, ", ")?; }
                 field(out, layout)?;
@@ -122,7 +122,7 @@ fn field_group(out: &mut impl Write, group: &FieldGroup,
 }
 
 fn field_evidence(out: &mut dyn Write, layout: &Layout<'_>, field: &LayoutField) -> io::Result<()> {
-    write!(out, "{:+}:{}", field.offset, field.width)?;
+    write!(out, "{}:{}", Offset(i128::from(field.offset)), field.width)?;
     for (tag, payloads) in [("R", &field.reads), ("W", &field.writes)] {
         if !payloads.is_empty() {
             write!(out, " {tag}=")?;
@@ -176,7 +176,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
         for (id, region) in layout.regions().iter().enumerate() {
             let key = region.key;
             write!(out, "  #{id} {} base=", Addr(key.function))?;
-            if let Some(base) = key.constant_base { write!(out, "{base:#x}")?; }
+            if let Some(base) = key.constant_base { write!(out, "{}", indexed::address(input, base))?; }
             else { write!(out, "node#{} {}", key.base.0, node(layout, key.base))?; }
             let index = match key.index_kind { IndexKind::Value => "index", IndexKind::Iteration => "iteration via" };
             write!(out, " stride={:+}B {index} %{}", key.stride, key.index.0)?;
@@ -194,19 +194,19 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             for bytes in &cluster.direct_bytes { write!(out, " {}", HexRange(bytes.start, bytes.end))?; }
             writeln!(out)?;
             memory_fields(out, input, &cluster.direct, |out, addr, width| {
-                write!(out, "{addr:#x}:{width}")?;
+                write!(out, "{}:{width}", indexed::address(input, addr))?;
                 hardware_label(out, input, addr, width)
             }, |out, bytes| write!(out, "{}", HexRange(bytes.start as u128, bytes.end as u128)),
                 |_, _| Ok(()))?;
             for (key, fields) in &cluster.strided {
-                writeln!(out, "    table origin={:#x} stride={:+}B (zero-index coordinates)", key.base, key.stride)?;
+                writeln!(out, "    table origin={} stride={:+}B (zero-index coordinates)", indexed::address(input, key.base), key.stride)?;
                 memory_fields(out, input, fields, offset_field, relative_bytes, |out, access| {
-                    indexed_expression(out, &access.observation, access.address_width)
+                    indexed_expression(out, input, &access.observation, access.address_width)
                 })?;
             }
         }
         for (key, cell) in &globals.pointer_cells {
-            write!(out, "  pointer-cell {:#x}:{} (loaded pointer use)", key.address, key.width)?;
+            write!(out, "  pointer-cell {}:{} (loaded pointer use)", indexed::address(input, key.address), key.width)?;
             hardware_label(out, input, key.address, key.width)?;
             accesses(out, input, "R", &cell.loads, |_, _| Ok(()))?;
             writeln!(out)?;
@@ -214,7 +214,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             for (stride, fields) in &cell.strided {
                 writeln!(out, "    referent stride={stride:+}B")?;
                 memory_fields(out, input, fields, offset_field, relative_bytes, |out, access| {
-                    indexed_expression(out, access, key.width)
+                    indexed_expression(out, input, access, key.width)
                 })?;
             }
         }
@@ -222,23 +222,23 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
     Ok(())
 }
 
-fn indexed_expression(out: &mut impl Write, access: &ir_analysis::StridedAccess, address_width: Width) -> io::Result<()> {
+fn indexed_expression(out: &mut impl Write, input: &Input<'_>, access: &ir_analysis::StridedAccess, address_width: Width) -> io::Result<()> {
     write!(out, ", address:{address_width} = ")?;
     if let AddressArithmetic::SignExtended { word, .. } = access.arithmetic {
         write!(out, "sext({word}: ")?;
     }
     if let Some(base) = access.constant_base {
-        write!(out, "{base:#x}")?;
+        write!(out, "{}", indexed::address(input, base))?;
     } else {
         write!(out, "node#{}", access.base.0)?;
     }
-    write!(out, "{:+}{:+}*", access.offset, access.stride)?;
+    write!(out, "{}{:+}*", Offset(i128::from(access.offset)), access.stride)?;
     match access.index_kind {
         IndexKind::Value => write!(out, "%{}", access.index.0)?,
         IndexKind::Iteration => write!(out, "iteration(%{})", access.index.0)?,
     }
     if let AddressArithmetic::SignExtended { outer_offset, .. } = access.arithmetic {
-        write!(out, "){outer_offset:+}")?;
+        write!(out, "){}", Offset(i128::from(outer_offset)))?;
     }
     if let Some((lo, hi)) = access.count_bound {
         write!(out, ", index {lo}..{hi}")?;
@@ -257,11 +257,11 @@ fn hardware_label(out: &mut impl Write, input: &Input<'_>, addr: u64, width: Wid
 }
 
 fn offset_field(out: &mut impl Write, offset: i64, width: Width) -> io::Result<()> {
-    write!(out, "{offset:+}:{width}")
+    write!(out, "{}:{width}", Offset(i128::from(offset)))
 }
 
 fn relative_bytes(out: &mut impl Write, bytes: Range<i128>) -> io::Result<()> {
-    write!(out, "[{}, {})", bytes.start, bytes.end)
+    write!(out, "[{}, {})", Offset(bytes.start), Offset(bytes.end))
 }
 
 fn memory_fields<W: Write, O: Copy + Into<i128>, P>(out: &mut W, input: &Input<'_>, fields: &Fields<O, P>,

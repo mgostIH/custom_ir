@@ -192,6 +192,15 @@ impl Builder {
             self.set_reg(RegId(r as u16), v);
         }
     }
+    /// Whether an instruction lifted from `source` writes register `reg`.
+    pub(crate) fn source_writes(&self, source: &Bundle, reg: RegId) -> bool {
+        self.blocks.iter().enumerate().any(|(b, body)| {
+            body.insts.iter().enumerate().any(|(i, inst)| {
+                matches!(inst.op, Op::WriteReg(id, _) if id == reg)
+                    && self.provenance.get(&Site::Inst(BlockId(b as u32), i)) == Some(source)
+            })
+        })
+    }
     pub(crate) fn finish(self) -> (Function, Provenance) {
         (
             Function {

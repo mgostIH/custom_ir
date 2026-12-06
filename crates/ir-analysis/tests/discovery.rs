@@ -356,3 +356,96 @@ fn observed_targets_share_the_per_site_cap_and_the_decoder_can_reject_either_kin
     }
     Ok(())
 }
+
+const COMPUTED_DISPATCH: &str = "fn @dispatch() -> () {
+  entry:
+    %x: bv32 = read_reg[4, bv32]
+    %c: bv1 = extract[0, bv1] %x
+    %t: bv32 = select %c, 0x2000:bv32, 0x3000:bv32
+    call 0:bv32, %t, after
+  after:
+    ret
+}";
+
+fn text_unit(text: &str) -> Result<Option<Lifted>, String> {
+    Ok(Some(Lifted {
+        function: ir_core::text::parse(text)?, provenance: BTreeMap::new(),
+        direct_call: None, computed_call: None, len: 4,
+    }))
+}
+
+fn computed_decode(address: Address) -> Result<Option<Lifted>, String> {
+    match address.pc {
+        0x1000 => text_unit(COMPUTED_DISPATCH),
+        0x2000 | 0x3000 | 0x4000 => text_unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
+        _ => Ok(None),
+    }
+}
+
+/// Review regression: static recovery, project hints and observations at one computed
+/// call share one deduplicated target budget; an excess new hint (0x1800) is skipped
+/// without dropping the hint for an already counted target (0x2000).
+#[test]
+fn a_computed_calls_static_targets_and_hints_share_one_budget() -> Result<(), String> {
+    use ir_analysis::project::{Project, TargetHint, TargetKind, TargetOrigin};
+    let entry = at(ARM, 0x1000);
+    let mut project = Project::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project"))?;
+    project.manifest.code.clear();
+    project.targets = [0x1800, 0x2000, 0x4000].into_iter().map(|pc| TargetHint {
+        source: entry, target: at(ARM, pc), origin: TargetOrigin::Human, kind: TargetKind::Call, evidence: None,
+    }).collect();
+    let limits = Limits { max_indirect_targets: 2, ..Limits::default() };
+    let result = project.discover(&[entry], &AAPCS, &[], limits, computed_decode, None)?;
+    for pc in [0x2000, 0x3000] {
+        assert!(result.edges().iter().any(|e| e.target == at(ARM, pc) && e.evidence == EdgeEvidence::RomStatic { exhaustive: true }));
+        assert!(result.functions.contains_key(&at(ARM, pc)));
+    }
+    assert!(!result.edges().iter().any(|e| [0x1800, 0x4000].contains(&e.target.pc)), "{:?}", result.edges());
+    assert!(result.edges().iter().any(|e| e.target == at(ARM, 0x2000)
+        && e.evidence == EdgeEvidence::ProjectHint { origin: TargetOrigin::Human, kind: TargetKind::Call }), "{:?}", result.edges());
+    assert!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::IndirectLimit));
+    assert!(!result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::ResidualIndirect));
+    Ok(())
+}
+
+/// Review regression: a witnessed runtime callee of a computed call the static analysis
+/// cannot bound is kept as an observed external entry and explored.
+#[test]
+fn a_computed_calls_observed_callee_is_explored() -> Result<(), String> {
+    let entry = at(ARM, 0x1000);
+    let callee = at(ARM, 0x4000);
+    let mut observed = ObservedTargets::default();
+    observed.insert(entry, callee, ObservedTargetKind::ExternalEntry);
+    let unknown = |address: Address| match address.pc {
+        0x1000 => text_unit(&COMPUTED_DISPATCH.replace("select %c, 0x2000:bv32, 0x3000:bv32", "add %x, 1:bv32")),
+        _ => computed_decode(address),
+    };
+    let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), unknown, None, &observed)?;
+    assert!(result.functions.contains_key(&callee));
+    assert!(result.edges().iter().any(|e| e.source == entry && e.target == callee
+        && e.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)), "{:?}", result.edges());
+    assert!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::ResidualIndirect));
+    Ok(())
+}
+
+/// Review regression: an observation the call cannot represent (above the 32-bit PC
+/// range) is rejected before it spends the computed call's target budget.
+#[test]
+fn an_out_of_width_observation_does_not_spend_the_budget() -> Result<(), String> {
+    let entry = at(ARM, 0x1000);
+    let wide = at(ARM, 0x1_0000_0000);
+    let valid = at(THUMB, 0x4000);
+    let mut observed = ObservedTargets::default();
+    observed.insert(entry, wide, ObservedTargetKind::ExternalEntry);
+    observed.insert(entry, valid, ObservedTargetKind::ExternalEntry);
+    let unknown = |address: Address| match address.pc {
+        0x1000 => text_unit(&COMPUTED_DISPATCH.replace("select %c, 0x2000:bv32, 0x3000:bv32", "add %x, 1:bv32")),
+        _ => computed_decode(address),
+    };
+    let limits = Limits { max_indirect_targets: 1, ..Limits::default() };
+    let result = discover_with_observed(&[entry], &AAPCS, &[], limits, unknown, None, &observed)?;
+    assert!(result.edges().iter().any(|e| e.target == valid), "{:?}", result.edges());
+    assert!(!result.edges().iter().any(|e| e.target == wide));
+    assert!(result.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
+    Ok(())
+}

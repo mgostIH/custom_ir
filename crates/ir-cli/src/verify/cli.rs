@@ -56,7 +56,8 @@ Options:\n\
                                            receipt precondition guard becomes an obligation: a contract input\n\
                                            reaching its fallback call is reported with a witness (exit 2)\n\
   --export-summary DIR                     save a summary receipt to project DIR: an exact proof (--sat)\n\
-                                           of a real --demo helper, or of an --elf/--rom --symbol function\n\
+                                           of a real --demo helper, or --elf GAME.elf --rom GAME.gba\n\
+                                           --symbol NAME (lossless GBA lift; no --proof-dir)\n\
                                            under its contract (each restriction on the entry state becomes a\n\
                                            parameter precondition, is shown irrelevant, or refuses by name;\n\
                                            SP/LR must be fixed and are checked parametric), or a real helper's\n\

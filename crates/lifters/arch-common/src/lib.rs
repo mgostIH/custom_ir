@@ -17,6 +17,8 @@ pub struct Lifted {
     pub provenance: Provenance,
     /// The architecture's statically recognized taken call exit, if any.
     pub direct_call: Option<DirectCall>,
+    /// The architecture's recognized computed (register-target) call exit, if any.
+    pub computed_call: Option<ComputedCall>,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }
@@ -37,6 +39,16 @@ pub trait Lifter {
 pub struct DirectCall {
     pub block: ir_core::ast::BlockId,
     pub target: Address,
+    pub resume: Address,
+}
+
+/// A computed machine call recognized by the architecture (for example MIPS `jalr`
+/// linking `$ra`): the call transfers through `block`'s own `IndirectJump` operands,
+/// which the lifter computed before any delay slot, and returns to `resume`. Like
+/// [`DirectCall`] it describes one taken exit and does not replace the L0 terminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComputedCall {
+    pub block: ir_core::ast::BlockId,
     pub resume: Address,
 }
 

@@ -72,7 +72,7 @@ fn lift() -> Result<Function, String> {
         Lifted {
             function,
             provenance: BTreeMap::new(),
-            direct_call: None,
+            direct_call: None, computed_call: None,
             len: 4,
         },
     );

@@ -15,7 +15,7 @@ use arch_common::{Abi, PointerDisplacement};
 use ir_analysis::view::IrView;
 use ir_index::HardwareLookup;
 use ir_core::{
-    ast::{Function, RegId},
+    ast::{Function, RegId, Term},
     memory::MemoryContract,
     provenance::{Address, Provenance, Site},
 };
@@ -288,8 +288,15 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
 }
 
 fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) -> io::Result<()> {
+    // Static targets of a canonical computed call are independent callees, not local jumps.
+    let computed_call = matches!(edge.analysis_site, Some(Site::Term(block)) if input.discovery.functions
+        .get(&edge.function).and_then(|f| f.blocks.get(block.0 as usize))
+        .is_some_and(|b| matches!(b.term, Term::Call { .. })));
     let (evidence, transfer, certainty, scope, exhaustive) = match edge.evidence {
         EdgeEvidence::Direct => ("direct", "call", "static_target", "original_transfer", None),
+        EdgeEvidence::RomStatic { exhaustive } if computed_call => {
+            ("rom_static", "computed_call", "static_candidate", "computed_call_site", Some(exhaustive))
+        }
         EdgeEvidence::RomStatic { exhaustive } => {
             ("rom_static", "local_indirect_jump", "static_candidate", "resolver_round_residual", Some(exhaustive))
         }

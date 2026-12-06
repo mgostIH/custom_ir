@@ -129,11 +129,11 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     for evidence in ["fact-guided L1", "assume-aligned-loads=true", "preserved at normal exits [r4]",
         "local#0 entry-SP-4:bv32", "0x3000:bv32 W=1", "generic shared bus",
         "backward \"indexed read\"", "bb1.2 @0x800006a/", "SAT %",
-        "table origin=0x1000 stride=+4B (zero-index coordinates)", "address:bv32 = 0x1000+0+4*"] {
+        "table origin=0x1000 stride=+4B (zero-index coordinates)", "address:bv32 = 0x1000+0x0+4*"] {
         assert!(full.contains(evidence), "missing {evidence:?}:\n{full}");
     }
     let region = full.lines().find(|line| line.contains("stride=+4B index")).ok_or("missing strided region")?;
-    assert!(region.contains("+0:bv32 R=") && region.contains(" at "), "{region}");
+    assert!(region.contains("+0x0:bv32 R=") && region.contains(" at "), "{region}");
     let mut ir = Vec::new();
     let mut all = Vec::new();
     write_ir(&mut ir, &input, ENTRY)?;
@@ -164,6 +164,135 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let text = String::from_utf8(text)?;
     assert!(text.contains("L1 blocks omitted (--summary-only)") && !text.contains(" = add "), "{text}");
     assert!(text.lines().any(|line| line.starts_with("  bb1:") && line.contains("SAT %")), "{text}");
+    Ok(())
+}
+
+#[test]
+fn clean_hides_only_proved_dead_pre_call_writes_in_the_rendering() -> TestResult {
+    use ir_passes::saturate::RulePacks;
+
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @caller() -> () {
+        entry:
+            write_reg[16, bv1] 1:bv1
+            write_reg[17, bv1] 1:bv1
+            write_reg[18, bv1] 1:bv1
+            write_reg[15, bv32] 1:bv32
+            call 1:bv32, 0x8000024:bv32, next
+        next:
+            %c: bv1 = read_reg[18, bv1]
+            %carry: bv32 = zext[bv32] %c
+            write_reg[0, bv32] %carry
+            write_reg[16, bv1] 0:bv1
+            write_reg[15, bv32] 2:bv32
+            call 1:bv32, 0x8000030:bv32, done
+        done: ret
+    }")?);
+    discovery.functions.insert(at(0x24), parse("fn @known() -> () {
+        entry:
+            %z: bv1 = read_reg[17, bv1]
+            %result: bv32 = zext[bv32] %z
+            write_reg[0, bv32] %result
+            ret
+    }")?);
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let architecture_names = |reg| Gba.register(reg).map(|desc| desc.name);
+    let mut live = input(&discovery, &analysis);
+    live.supplements.reg_names = Some(&architecture_names);
+    let render = |input: &Input<'_>| -> Result<String, Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        write_with_verbosity(&mut out, input, false)?;
+        Ok(String::from_utf8(out)?)
+    };
+    let canonical = render(&live)?;
+    live.view = IrView::Clean { private_stack: false, packs: RulePacks::for_gba() };
+    let clean = render(&live)?;
+    for (write, present) in [
+        ("write_reg[n, bv1] 1:bv1", false), // Proved not read and overwritten in the continuation.
+        ("write_reg[z, bv1] 1:bv1", true),  // Read by the discovered callee.
+        ("write_reg[c, bv1] 1:bv1", true),  // Read on the continuation.
+        ("write_reg[pc, bv32] 1:bv32", false),
+        ("write_reg[n, bv1] 0:bv1", true),  // Unknown call.
+        ("write_reg[pc, bv32] 2:bv32", true),
+    ] {
+        assert!(canonical.contains(write), "{write}: {canonical}");
+        assert_eq!(clean.contains(write), present, "{write}: {clean}");
+    }
+    let mut dossier_ir = Vec::new();
+    write_all_ir(&mut dossier_ir, &live)?;
+    assert!(std::str::from_utf8(&dossier_ir)?.contains("write_reg[n, bv1] 1:bv1"));
+    assert_eq!(live.functions[&ENTRY].blocks[0].insts.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn clean_preserves_carry_observable_at_a_callers_continuation() -> TestResult {
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @Outer() -> () {
+        entry: call 1:bv32, 0x8000024:bv32, continuation
+        continuation:
+            %carry: bv1 = read_reg[18, bv1]
+            br_if %carry, yes, no
+        yes: write_reg[0, bv32] 1:bv32
+            ret
+        no: ret
+    }")?);
+    discovery.functions.insert(at(0x24), parse("fn @Middle() -> () {
+        entry:
+            write_reg[18, bv1] 1:bv1
+            call 1:bv32, 0x8000030:bv32, done
+        done: ret
+    }")?);
+    discovery.functions.insert(at(0x30), parse("fn @Leaf() -> () { entry: ret }")?);
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let names = |reg| Gba.register(reg).map(|desc| desc.name);
+    let mut live = input(&discovery, &analysis);
+    live.view = IrView::Clean { private_stack: false, packs: ir_passes::saturate::RulePacks::for_gba() };
+    live.supplements.reg_names = Some(&names);
+    let mut out = Vec::new();
+    write_with_verbosity(&mut out, &live, false)?;
+    let out = String::from_utf8(out)?;
+    assert!(out.contains("write_reg[c, bv1] 1:bv1"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
+    use ir_index::{FunctionSummary, Header, Index};
+
+    let target = at(0x24);
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @caller() -> () {
+        entry:
+            write_reg[19, bv1] 1:bv1
+            call 1:bv32, 0x8000024:bv32, done
+        done: ret
+    }")?);
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let digest = "1234567890abcdef1234567890abcdef12345678";
+    let snapshot = Index {
+        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
+            view: "canonical".into(), contracts: vec!["caller-readonly [0x8000100,0x8000104)".into()] },
+        functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), must_write_regs: vec![19],
+            ..Default::default() }],
+        ..Default::default()
+    };
+    let mut wire = Vec::new();
+    snapshot.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), digest, "gba", "aapcs")?;
+    let names = |reg| Gba.register(reg).map(|desc| desc.name);
+    let mut live = input(&discovery, &analysis);
+    live.view = IrView::Clean { private_stack: false, packs: ir_passes::saturate::RulePacks::for_gba() };
+    live.image.digest = Some(digest);
+    live.supplements = Supplements { index: Some(&index), reg_names: Some(&names), ..Default::default() };
+    let mut annotation = Vec::new();
+    indexed::write_target(&mut annotation, &live, target)?;
+    assert!(std::str::from_utf8(&annotation)?.contains("must-write before read=[v]"));
+    let mut out = Vec::new();
+    write_with_verbosity(&mut out, &live, false)?;
+    let out = String::from_utf8(out)?;
+    assert!(out.contains("Indexed evidence: matched image"), "{out}");
+    assert!(out.contains("write_reg[v, bv1] 1:bv1"), "{out}");
     Ok(())
 }
 
@@ -296,7 +425,7 @@ fn shape_witnesses_and_parallel_phi_bindings_are_not_flattened() -> TestResult {
     let mut brief = Vec::new();
     write(&mut brief, &input)?;
     let brief = String::from_utf8(brief)?;
-    for evidence in [" recursive;", "overlap[0,4)", "ptr<Shape#", "+2>", "conflict(signed|ptr)",
+    for evidence in [" recursive;", "overlap[+0x0,+0x4)", "ptr<Shape#", "+0x2>", "conflict(signed|ptr)",
         "needs signed at bb0.4@0x8000104/", "bb0.3@0x8000102/"] {
         assert!(brief.contains(evidence), "missing {evidence:?}:\n{brief}");
     }

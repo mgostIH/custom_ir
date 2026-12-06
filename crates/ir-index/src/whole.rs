@@ -394,6 +394,7 @@ impl CatalogEntry {
             let term = block.and_then(|b| f.blocks.get(b.0 as usize)).map(|b| &b.term);
             let kind = match edge.evidence {
                 EdgeEvidence::Direct if term.and_then(destination) == Some(edge.target) => "direct",
+                EdgeEvidence::RomStatic { .. } if matches!(term, Some(Term::Call { .. })) => "static_call",
                 EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } => "static_local",
                 EdgeEvidence::SatExhaustive => "sat_local",
                 EdgeEvidence::ExternallyResolved { .. } => "resolver_local",
@@ -438,7 +439,7 @@ fn informative(kind: &DiagnosticKind) -> bool {
 
 fn independent_target(kind: &str) -> bool {
     matches!(kind,
-        "human:call" | "human:entry" | "trace:call" | "trace:entry"
+        "static_call" | "human:call" | "human:entry" | "trace:call" | "trace:entry"
         | "trace:project_call" | "trace:project_entry")
 }
 
@@ -725,6 +726,8 @@ fn build_cached(
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
         .filter_map(|(&a, item)| Some((a, item.trampoline.clone()?))).collect();
     let known_entry = |a: Address| indices.contains_key(&a);
+    let entry_pcs: BTreeSet<u64> = indices.keys().map(|a| a.pc).collect();
+    let known_entry_pc = |pc: u64| entry_pcs.contains(&pc);
     let code_value = |value: u64| (abi.code_pointer)(value).is_some_and(known_entry);
     let dead_transfers: BTreeSet<(Address, BlockId)> = addresses.iter().zip(&catalog)
         .flat_map(|(&a, item)| item.dead.iter().map(move |&b| (a, b))).collect();
@@ -841,8 +844,16 @@ fn build_cached(
     }
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
-    for item in catalog.iter().filter(|item| item.wire.failure.is_some()) {
-        for &(_, callee) in &item.direct {
+    for item in &catalog {
+        // Continuation reads at computed-call sites are not aggregated (as at indirect
+        // sites below): caller-dead conclusions for their targets would not cover them.
+        let computed = item.edges.iter()
+            .filter(|e| matches!(e.wire.kind.as_str(), "static_call" | "trace:call" | "trace:project_call" | "human:call"))
+            .map(|e| (e.site, Address::from(e.wire.target)))
+            .filter(|&(site, target)| !site.is_some_and(|block| item.direct.contains(&(block, target))))
+            .map(|(_, target)| target);
+        let failed = item.direct.iter().filter(|_| item.wire.failure.is_some()).map(|&(_, callee)| callee);
+        for callee in failed.chain(computed) {
             caller_use.entry(callee).or_default().incomplete = true;
         }
     }
@@ -906,7 +917,7 @@ fn build_cached(
                         }
                     }
                     for edge in &mut item.edges {
-                        if matches!(edge.wire.kind.as_str(), "direct" | "trace:call" | "trace:project_call" | "human:call")
+                        if matches!(edge.wire.kind.as_str(), "direct" | "static_call" | "trace:call" | "trace:project_call" | "human:call")
                             && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
                             edge.wire.reads = Some(regs.clone());
                         }
@@ -936,7 +947,7 @@ fn build_cached(
                     summary.local_unresolved = item.wire.local_unresolved;
                     summary.diagnostics.append(&mut item.wire.diagnostics);
                     item.wire = summary;
-                    let shared = codeptr::Shared { abi, image, entry: &known_entry, trampolines: &evaluations };
+                    let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &evaluations };
                     item.code = Some(codeptr::collect(a, &fs[&a], &analysis, &sources, &shared));
                     item.times.aggregation += start.elapsed();
                 }

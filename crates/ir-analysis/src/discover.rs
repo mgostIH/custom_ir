@@ -348,6 +348,7 @@ fn discover_inner(
         local.follow(&mut input, exits);
         let linked = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
+        let (mut analysis, mut definitions) = (None, None);
         for (index, block) in linked.function.blocks.iter().enumerate() {
             if let Term::Call { context, target, .. } = &block.term {
                 let location = linked.terminators[index];
@@ -360,24 +361,76 @@ fn discover_inner(
                     if input.observed.is_external(source, target) {
                         local.record(location, source, target, EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry));
                     }
-                } else {
-                    local.report(source, None, DiagnosticKind::ResidualIndirect);
                 }
-                let mut count = 0;
-                let mut last = None;
+                // One deduplicated target budget per computed call, shared by static
+                // recovery and project hints, as for an indirect jump.
+                let mut counted = BTreeSet::new();
+                if direct.is_none() {
+                    // A computed call's statically recovered targets (a constant, or words
+                    // of a read-only table the value analysis bounds) are independent
+                    // callees, discovered as entries, never local branches.
+                    let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
+                    let found = facts.as_ref().ok().map(|facts| {
+                        definitions.get_or_insert_with(|| Definitions::new(&linked.function))
+                            .targets(facts, BlockId(index as u32), &input.image, context, target)
+                    });
+                    let mut complete = false;
+                    if let Some(found) = found {
+                        if found.missing_memory {
+                            local.report(source, None, DiagnosticKind::ReadOnlyBytesUnavailable);
+                        }
+                        if found.truncated {
+                            local.report(source, None, DiagnosticKind::IndirectAnalysisLimit);
+                        }
+                        complete = found.exhaustive && found.targets.len() <= limits.max_indirect_targets
+                            && found.targets.iter().all(|t| view::fits(abi.pointer_width, t.pc));
+                        for target in found.targets {
+                            if counted.len() >= limits.max_indirect_targets {
+                                local.report(source, None, DiagnosticKind::IndirectLimit);
+                                break;
+                            }
+                            if !view::fits(abi.pointer_width, target.pc) {
+                                local.report(source, Some(target), DiagnosticKind::InvalidTarget);
+                                continue;
+                            }
+                            counted.insert(target);
+                            local.record(location, source, target, EdgeEvidence::RomStatic { exhaustive: complete });
+                            pending.push_back(EntryRequest::direct(entry, source, target));
+                        }
+                    }
+                    if !complete {
+                        local.report(source, None, DiagnosticKind::ResidualIndirect);
+                    }
+                    // A witnessed runtime callee is separate evidence, explored as an entry.
+                    // Excess new targets are skipped, so evidence for counted ones survives.
+                    for (target, kind) in input.observed.targets(source) {
+                        if kind != ObservedTargetKind::ExternalEntry { continue; }
+                        if !view::fits(abi.pointer_width, target.pc) {
+                            local.report(source, Some(target), DiagnosticKind::InvalidTarget);
+                            continue;
+                        }
+                        if !counted.contains(&target) {
+                            if counted.len() >= limits.max_indirect_targets {
+                                local.report(source, None, DiagnosticKind::IndirectLimit);
+                                continue;
+                            }
+                            counted.insert(target);
+                        }
+                        local.record(location, source, target, EdgeEvidence::Dynamic(kind));
+                    }
+                }
                 for hint in hints_at(input.hints, source).iter().filter(|hint| hint.kind != TargetKind::Branch) {
                     if direct.is_some_and(|target| target != hint.target) { continue; }
                     if !view::fits(abi.pointer_width, hint.target.pc) {
                         local.report(source, Some(hint.target), DiagnosticKind::InvalidTarget);
                         continue;
                     }
-                    if direct.is_none() && last != Some(hint.target) {
-                        if count >= limits.max_indirect_targets {
+                    if direct.is_none() && !counted.contains(&hint.target) {
+                        if counted.len() >= limits.max_indirect_targets {
                             local.report(source, None, DiagnosticKind::IndirectLimit);
-                            break;
+                            continue;
                         }
-                        count += 1;
-                        last = Some(hint.target);
+                        counted.insert(hint.target);
                     }
                     local.record(location, source, hint.target, EdgeEvidence::ProjectHint { origin: hint.origin, kind: hint.kind });
                 }

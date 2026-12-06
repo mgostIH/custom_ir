@@ -66,7 +66,7 @@ fn decode(a: Address, programs: &[(u64, &str)]) -> Result<Option<Lifted>, String
     Ok(Some(Lifted {
         function: parse(text)?,
         provenance: BTreeMap::new(),
-        direct_call: None,
+        direct_call: None, computed_call: None,
         len: 4,
     }))
 }
@@ -946,5 +946,45 @@ fn a_dead_transfer_does_not_type_its_target_as_code() -> Result<(), String> {
     // Without the proof the unsigned division and the jump conflict.
     assert!(unmarked.to_lowercase().contains("code"), "{unmarked}");
     assert!(!marked.to_lowercase().contains("code") && !marked.contains("conflict"), "{marked}");
+    Ok(())
+}
+
+/// Review regression: the whole-image catalog admits a computed call's statically
+/// recovered callees, and a computed caller keeps its callee from caller-dead claims
+/// (a direct caller ignoring r0 alone would make r0 look dead).
+#[test]
+fn static_computed_callees_are_indexed_without_caller_dead_claims() -> Result<(), String> {
+    const LEAF: u64 = 12288;
+    const DIRECT: u64 = 16384;
+    let dispatch = "fn @dispatch() -> () {
+    entry:
+        %x: bv32 = read_reg[4, bv32]
+        %c: bv1 = extract[0, bv1] %x
+        %t: bv32 = select %c, 8192:bv32, 12288:bv32
+        call 0:bv32, %t, after
+    after:
+        %r: bv32 = read_reg[0, bv32]
+        write_reg[2, bv32] %r
+        write_reg[1, bv32] 0:bv32
+        ret
+    }";
+    let direct = "fn @direct() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, after
+    after:
+        write_reg[0, bv32] 0:bv32
+        write_reg[1, bv32] 0:bv32
+        ret
+    }";
+    let leaf = "fn @leaf() -> () {\n    entry:\n        ret\n    }";
+    let programs = [(MAIN, dispatch), (CALLEE, BODY), (LEAF, leaf), (DIRECT, direct)];
+    let entries = BTreeMap::from([named(MAIN, "dispatch"), named(DIRECT, "direct")]);
+    let (index, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+    assert_eq!(index.len(), 4, "{:?}", index.iter().map(|f| f.entry).collect::<Vec<_>>());
+    let caller = summary(&index, MAIN);
+    for pc in [CALLEE, LEAF] {
+        assert!(caller.calls.iter().any(|e| e.kind == "static_call" && e.target == at(pc).into()), "{:?}", caller.calls);
+    }
+    assert!(summary(&index, CALLEE).caller_dead.is_empty());
     Ok(())
 }

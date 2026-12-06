@@ -1,5 +1,5 @@
-use super::{Addr, At, Fact, Reg, SliceMarks, arithmetic_end, arithmetic_start, list, relation};
-use ir_analysis::{Node, layout::Layout, stride::{IndexKind, Induction}, value::AbsVal};
+use super::{Addr, At, Fact, Reg, SliceMarks, arithmetic_end, arithmetic_start, clean, indexed, list, relation};
+use ir_analysis::{Node, effects::Effects, layout::Layout, stride::{IndexKind, Induction}, value::AbsVal};
 use crate::dossier::Input;
 use ir_analysis::value::{SatSample, SatStatus};
 use ir_core::{
@@ -7,6 +7,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
     text::display_inst,
 };
+use ir_index::display::Offset;
 use std::{collections::{BTreeMap, HashMap}, io::{self, Write}};
 
 pub(super) fn header(out: &mut impl Write, input: &Input<'_>, function: Address, body: &Function) -> io::Result<()> {
@@ -20,9 +21,16 @@ pub(super) fn header(out: &mut impl Write, input: &Input<'_>, function: Address,
     writeln!(out, ") {{")
 }
 
+#[derive(Default)]
+pub(super) struct Listing<'a> {
+    pub marks: Option<&'a SliceMarks<'a>>,
+    pub restricted: bool,
+    pub clean_effects: Option<&'a BTreeMap<Address, Effects>>,
+}
+
 pub(super) fn body(
     out: &mut impl Write, input: &Input<'_>, function: Address, body: &Function, layout: &Layout<'_>,
-    marks: Option<&SliceMarks<'_>>, restricted: bool,
+    Listing { marks, restricted, clean_effects }: Listing<'_>,
 ) -> io::Result<()> {
     let p = input.provenance.get(&function);
     let ranges = input.analysis.ranges.get(&function);
@@ -44,6 +52,7 @@ pub(super) fn body(
     let mut relation_values = Vec::new();
     let mut predecessors = None;
     let mut live_predecessors = Vec::new();
+    let dead = clean_effects.and_then(|effects| clean::dead_at_calls(input, body, effects));
     // Only calculate SSA aliases for bases actually described in an indexed access.
     let mut bases: BTreeMap<Node, Option<ValueId>> = input.analysis.strided.range(
         (function, Site::Inst(BlockId(0), 0))..=(function, Site::Term(BlockId(u32::MAX))),
@@ -75,10 +84,17 @@ pub(super) fn body(
         }
         if ranges.is_some() && !reachable { write!(notes.next()?, "unreachable")?; }
         writeln!(out)?;
+        let dead = dead.as_ref().map_or(0, |dead| dead[index]);
+        let hidden = clean::suffix_start(block, dead);
         for (index, inst) in block.insts.iter().enumerate() {
             let site = Site::Inst(block_id, index);
             let selected = in_slice(site);
             if restricted && !selected { continue; }
+            if !selected && index >= hidden && let Op::WriteReg(reg, _) = inst.op
+                && dead & clean::mask(input, reg) != 0
+            {
+                continue;
+            }
             let location = (function, site);
             let literal = input.analysis.immutable_literals.get(&location);
             write!(out, "    {}", display_inst(inst, input.supplements.reg_names))?;
@@ -87,7 +103,7 @@ pub(super) fn body(
             note_provenance(&mut notes, p, site)?;
             if let Some(literal) = literal {
                 let out = notes.next()?;
-                write!(out, "immutable [{:#x}] => ", literal.address)?;
+                write!(out, "immutable [{}] => ", indexed::address(input, literal.address))?;
                 match literal.value.as_biguint() {
                     Some(value) => write!(out, "{value:#x}")?,
                     None => write!(out, "{:#x}", literal.value.low_u64())?,
@@ -98,14 +114,14 @@ pub(super) fn body(
                 let hw = input.supplements.hardware.and_then(|hw| hw(access.address, access.field.width));
                 let immediate = inst.args.first().is_some_and(|arg| matches!(arg, Operand::Imm(bits) if bits.width().bits() <= 64 && bits.low_u64() == access.address));
                 if let Some(hw) = hw {
-                    write!(notes.next()?, "MMIO {hw:?} [{:#x}]", access.address)?;
-                } else if literal.is_none() && !immediate {
-                    write!(notes.next()?, "addr={:#x}", access.address)?;
+                    write!(notes.next()?, "MMIO {hw:?} [{}]", indexed::address(input, access.address))?;
+                } else if literal.is_none() && (!immediate || indexed::has_label(input, access.address)) {
+                    write!(notes.next()?, "addr={}", indexed::address(input, access.address))?;
                 }
             }
             if let Some(strided) = input.analysis.strided.get(&location) {
                 let width = ranges.and_then(|ranges| ranges.operand(block_id, &inst.args[0])).map(AbsVal::width);
-                strided_note(notes.next()?, strided, bases.get(&strided.base).copied().flatten(), width)?;
+                strided_note(notes.next()?, input, strided, bases.get(&strided.base).copied().flatten(), width)?;
             }
             for result in &inst.results {
                 let show_fact = literal.is_none() && !matches!(inst.op, Op::Const(_));
@@ -125,6 +141,9 @@ pub(super) fn body(
             if let Some(reg) = proof.scratch {
                 write!(notes.out, "; return scratch={}", Reg(input.supplements.reg_names, reg))?;
             }
+        }
+        if matches!(block.term, Term::Call { .. }) {
+            note_indirect(&mut notes, input, function, p, site)?;
         }
         if let Term::Call { context, target, .. } = &block.term
             && let Some(target_addr) = input.analysis.calls.get(&(function, block_id)).and_then(|call| call.target) {
@@ -218,7 +237,7 @@ fn value_id(operand: &Operand) -> Option<ValueId> {
     match operand { Operand::Value(id) => Some(*id), Operand::Imm(_) => None }
 }
 
-fn cfg_predecessors(body: &Function) -> Vec<Vec<(BlockId, usize)>> {
+pub(super) fn cfg_predecessors(body: &Function) -> Vec<Vec<(BlockId, usize)>> {
     let mut predecessors = vec![Vec::new(); body.blocks.len()];
     for (from, block) in body.blocks.iter().enumerate() {
         for (index, edge) in block.term.edges().enumerate() {
@@ -252,6 +271,34 @@ fn note_provenance<W: Write>(notes: &mut Notes<'_, W>, map: Option<&Provenance>,
     Ok(())
 }
 
+fn note_indirect<W: Write>(
+    notes: &mut Notes<'_, W>, input: &Input<'_>, function: Address, provenance: Option<&Provenance>, site: Site,
+) -> io::Result<()> {
+    let Some(index) = input.supplements.index else { return Ok(()); };
+    // The index keys a call by the first source instruction of its terminator,
+    // including the first halfword of a Thumb BL to a register trampoline.
+    let Some(source) = provenance.and_then(|map| map.get(&site)).and_then(|bundle| bundle.first()) else { return Ok(()); };
+    for edge in index.indirect_at(function, source.address) {
+        let confidence = match edge.kind.as_str() {
+            "indirect:table" | "indirect:constant" => "exhaustive",
+            "indirect:table_run" | "indirect:field" | "indirect:param" => "corroborated",
+            _ => continue,
+        };
+        let target = edge.target.into();
+        let out = notes.next()?;
+        write!(out, "indexed {} ({confidence})", edge.kind)?;
+        if let Some(address) = edge.location {
+            write!(out, " from {}", indexed::address(input, address))?;
+        }
+        write!(out, " -> {}", Addr(target))?;
+        let name = input.supplements.project.and_then(|project| project.function_name(target))
+            .or_else(|| input.supplements.names.and_then(|names| names.get(&target)).map(String::as_str))
+            .or_else(|| index.function_name(target));
+        if let Some(name) = name { write!(out, " {name:?}")?; }
+    }
+    Ok(())
+}
+
 fn def_fact(input: &Input<'_>, function: Address, id: ValueId) -> Option<AbsVal> {
     input.analysis.values.get(&(function, id)).and_then(|node| input.analysis.facts.get(node)).copied()
 }
@@ -278,13 +325,13 @@ fn binding<W: Write>(notes: &mut Notes<'_, W>, input: &Input<'_>, layout: &Layou
     Ok(())
 }
 
-fn strided_note(out: &mut impl Write, access: &ir_analysis::StridedAccess, base: Option<ValueId>, width: Option<Width>) -> io::Result<()> {
+fn strided_note(out: &mut impl Write, input: &Input<'_>, access: &ir_analysis::StridedAccess, base: Option<ValueId>, width: Option<Width>) -> io::Result<()> {
     write!(out, "strided ")?;
     arithmetic_start(out, access.arithmetic)?;
-    if let Some(base) = access.constant_base { write!(out, "{base:#x}")?; }
+    if let Some(base) = access.constant_base { write!(out, "{}", indexed::address(input, base))?; }
     else if let Some(base) = base { write!(out, "%{}", base.0)?; }
     else { write!(out, "node#{}", access.base.0)?; }
-    if access.offset != 0 { write!(out, "{:+}", access.offset)?; }
+    if access.offset != 0 { write!(out, "{}", Offset(i128::from(access.offset)))?; }
     match access.index_kind {
         IndexKind::Value => write!(out, "{:+}*%{}", access.stride, access.index.0)?,
         IndexKind::Iteration => write!(out, "{:+}*k (k via phi %{})", access.stride, access.index.0)?,

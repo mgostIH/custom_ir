@@ -152,6 +152,28 @@ done:
 }
 
 #[test]
+fn empty_local_sink_reports_uninlined_direct_calls_once() {
+    let fixture = Fixture::new("sink-call", "fn @dispatch() -> () {
+entry:
+    call 1:bv32, 0x100:bv32, next
+next:
+    call 1:bv32, 0x200:bv32, done
+done:
+    ret
+}");
+    let note = "0 local sites; 2 un-inlined calls — use --inline-depth or inspect callees for transitive effects";
+    for selector in ["trap", "device", "indirect"] {
+        let text = fixture.check(&["--sink", selector], 0);
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+    }
+    let text = fixture.check(&["--sink", "block:bb0"], 0);
+    assert!(!text.contains("un-inlined calls"), "{text}");
+    let empty = Fixture::new("sink-empty", "fn @leaf() -> () { entry: ret }");
+    let text = empty.check(&["--sink", "trap"], 0);
+    assert!(text.contains("sink trap: 0 sites") && !text.contains("un-inlined calls"), "{text}");
+}
+
+#[test]
 fn exhaustion_during_enumeration_is_not_a_complete_set_or_bound() {
     let fixture = Fixture::new("short-enumeration", "fn @dispatch(%pick: bv1) -> () {
 entry:

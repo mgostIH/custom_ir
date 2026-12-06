@@ -108,33 +108,38 @@ pub fn link_calls(
 }
 
 pub(crate) fn attach_call(unit: &mut Lifted, abi: &Abi<'_>) -> Result<(), String> {
-    let Some(call) = unit.direct_call.take() else {
-        return Ok(());
-    };
     let width = abi.pointer_width;
-    if !fits(width, call.target.pc) || !fits(width, call.resume.pc) {
+    let (block, call, resume) = match (unit.direct_call.take(), unit.computed_call.take()) {
+        (None, None) => return Ok(()),
+        (Some(_), Some(_)) => return Err("a window recognizes both a direct and a computed call".into()),
+        (Some(call), None) => {
+            if !fits(width, call.target.pc) {
+                return Err("call address outside ABI pointer width".into());
+            }
+            (call.block, Some(address_operands(width, call.target)), call.resume)
+        }
+        (None, Some(call)) => (call.block, None, call.resume),
+    };
+    if !fits(width, resume.pc) {
         return Err("call address outside ABI pointer width".into());
     }
-    let (context, target) = address_operands(width, call.target);
-    let (resume_ctx, resume_pc) = address_operands(width, call.resume);
+    let (resume_ctx, resume_pc) = address_operands(width, resume);
     let blocks = &mut unit.function.blocks;
-    let resume = BlockId(u32::try_from(blocks.len()).map_err(|_| "too many blocks")?);
-    let b = blocks.get_mut(call.block.0 as usize).ok_or("invalid call site block")?;
-    if !matches!(b.term, Term::IndirectJump { .. }) {
+    let next = BlockId(u32::try_from(blocks.len()).map_err(|_| "too many blocks")?);
+    let b = blocks.get_mut(block.0 as usize).ok_or("invalid call site block")?;
+    let Term::IndirectJump { context: jump_context, target: jump_target } = &b.term else {
         return Err("call site does not end in a machine jump".into());
-    }
-    b.term = Term::Call {
-        context,
-        target,
-        continuation: Edge { block: resume, args: vec![] },
     };
+    // A computed call transfers through the jump's own operands.
+    let (context, target) = call.unwrap_or_else(|| (jump_context.clone(), jump_target.clone()));
+    b.term = Term::Call { context, target, continuation: Edge { block: next, args: vec![] } };
     blocks.push(Block {
         params: vec![],
         insts: vec![],
         term: Term::IndirectJump { context: resume_ctx, target: resume_pc },
     });
-    if let Some(bundle) = unit.provenance.get(&Site::Term(call.block)).cloned() {
-        unit.provenance.insert(Site::Term(resume), bundle);
+    if let Some(bundle) = unit.provenance.get(&Site::Term(block)).cloned() {
+        unit.provenance.insert(Site::Term(next), bundle);
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 //! Compact human-readable analysis and annotated mnemonic L1 for the supplied view.
+mod clean;
 mod discovery;
 mod indexed;
 mod ir;
@@ -12,6 +13,7 @@ use crate::dossier::{Focus, Input, RegNameFn, SliceDirection};
 use ir_analysis::view::IrView;
 use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
 use arch_common::{PointerDisplacement, ReturnAddress};
+use ir_index::display::Offset;
 use ir_core::{
     ast::{BlockId, RegId, Width},
     memory::MemoryContract,
@@ -21,15 +23,20 @@ use std::{borrow::Cow, collections::BTreeSet, fmt, io::{self, Write}};
 
 /// Write the evidence and annotated L1, optionally restricted to the requested slices.
 pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+    write_with_verbosity(out, input, true)
+}
+
+/// Write brief output with either a compact header or the full assumptions.
+pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     indexed::validate(input)?;
     let focus = compute_focus(input, None);
     let effects = effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
         .map_err(io::Error::other)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
-    header(out, input)?;
+    header(out, input, verbose)?;
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
-    indexed::write_contracts(out, input)?;
+    indexed::write_contracts(out, input, verbose)?;
     discovery::write(out, input)?;
     objects::write(out, input, &layout, &globals)?;
     if let Some(project) = input.supplements.project {
@@ -46,7 +53,9 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             ir::summary(out, input, function, body, &layout, reason)?;
             continue;
         }
-        ir::body(out, input, function, body, &layout, marks.as_ref(), mode == SliceOnly::Excerpts)?;
+        ir::body(out, input, function, body, &layout, ir::Listing {
+            marks: marks.as_ref(), restricted: mode == SliceOnly::Excerpts, clean_effects: Some(&effects),
+        })?;
     }
     write_focus_results(out, input, &focus)
 }
@@ -65,7 +74,9 @@ pub fn write_ir(out: &mut impl Write, input: &Input<'_>, function: Address) -> i
     if let Some(reason) = omitted_blocks(input, mode) {
         return ir::summary(out, input, function, body, &layout, reason);
     }
-    ir::body(out, input, function, body, &layout, marks.as_ref(), mode == SliceOnly::Excerpts)
+    ir::body(out, input, function, body, &layout, ir::Listing {
+        marks: marks.as_ref(), restricted: mode == SliceOnly::Excerpts, ..Default::default()
+    })
 }
 
 /// Why block listings are left out, if they are: `--summary-only`, or a
@@ -86,7 +97,7 @@ pub fn write_all_ir(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     for (index, (&function, body)) in input.functions.iter().enumerate() {
         if index != 0 { writeln!(out)?; }
         ir::header(out, input, function, body)?;
-        ir::body(out, input, function, body, &layout, None, false)?;
+        ir::body(out, input, function, body, &layout, ir::Listing::default())?;
     }
     Ok(())
 }
@@ -96,7 +107,7 @@ pub(crate) fn write_ir_with_layout(
 ) -> io::Result<()> {
     let body = ir_function(input, function)?;
     ir::header(out, input, function, body)?;
-    ir::body(out, input, function, body, layout, None, false)
+    ir::body(out, input, function, body, layout, ir::Listing::default())
 }
 
 fn ir_function<'a>(input: &Input<'a>, function: Address) -> io::Result<&'a ir_core::ast::Function> {
@@ -172,7 +183,7 @@ fn frame_name(frame: FrameContract) -> &'static str {
     }
 }
 
-fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let abi = input.abi;
     let view = match input.view {
         IrView::Canonical => "canonical discovery L1",
@@ -181,9 +192,9 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         IrView::Clean { private_stack: false, .. } => "clean L1",
         IrView::Clean { private_stack: true, .. } => "clean private-stack mem2reg L1",
     };
-    let memory = match input.memory {
-        MemoryContract::Normal => "normal (no fault register snapshots)",
-        MemoryContract::PreciseFaults => "precise-faults (fault register snapshots)",
+    let (memory, memory_scope) = match input.memory {
+        MemoryContract::Normal => ("normal", "no fault register snapshots"),
+        MemoryContract::PreciseFaults => ("precise-faults", "fault register snapshots"),
     };
     let frame_scope = match input.frame {
         FrameContract::AbiPrivateLocals => "conforming calls/unrelated stores cannot clobber proved private allocated bytes outside call home; no unmodeled call-accessible stack storage; conforming callees do not clobber prologue return-address/callee-saved spills through an unrelated lower-local pointer",
@@ -192,7 +203,13 @@ fn header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let prefix=if input.supplements.summary.is_some() { "L3 projected from " } else { "" };
     writeln!(out, "Brief {:?} — {prefix}{view}; {} analyzed / {} discovered functions", input.module,
         input.functions.len(), input.discovery.functions.len())?;
-    writeln!(out, "Contracts: memory={memory}; assume-aligned-loads={}; frame={} ({frame_scope})",
+    if !verbose {
+        write!(out, "ABI {:?}; memory={memory}; frame={}; assume-aligned-loads={}",
+            input.abi_name, frame_name(input.frame), input.supplements.assume_aligned_loads)?;
+        if matches!(input.view, IrView::Clean { .. }) { write!(out, "; presentation only")?; }
+        return writeln!(out, " (details: --verbose or --format dossier)");
+    }
+    writeln!(out, "Contracts: memory={memory} ({memory_scope}); assume-aligned-loads={}; frame={} ({frame_scope})",
         input.supplements.assume_aligned_loads, frame_name(input.frame))?;
     if let IrView::Clean { packs, private_stack } = input.view {
         write!(out, "Presentation only: rule-packs=")?;
@@ -354,7 +371,7 @@ fn memory_region(out: &mut impl Write, input: &Input<'_>, region: &MemoryRegion)
         RegionBase::Parameter(index) => write!(out, "arg#{index}")?,
         RegionBase::Stack => write!(out, "entry SP")?,
     }
-    if region.offset != 0 { write!(out, "{:+}", region.offset)?; }
+    if region.offset != 0 { write!(out, "{}", Offset(i128::from(region.offset)))?; }
     if let Some(stride) = region.stride {
         write!(out, "{:+}*i", stride.step)?;
     }
@@ -374,7 +391,7 @@ fn arithmetic_start(out: &mut impl Write, arithmetic: AddressArithmetic) -> io::
 fn arithmetic_end(out: &mut impl Write, arithmetic: AddressArithmetic, width: Option<Width>) -> io::Result<()> {
     if let AddressArithmetic::SignExtended { outer_offset, .. } = arithmetic {
         write!(out, ")")?;
-        if outer_offset != 0 { write!(out, "{outer_offset:+}")?; }
+        if outer_offset != 0 { write!(out, "{}", Offset(i128::from(outer_offset)))?; }
     }
     if let Some(width) = width { write!(out, " mod {width}")?; }
     Ok(())

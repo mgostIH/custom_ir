@@ -61,7 +61,7 @@ fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), 
         .filter(|s| s.starts_with("--")).collect();
     for option in [
         "--help", "--", "--fixture", "--hardware", "--real", "--rom", "--arm", "--thumb",
-        "--format", "--dossier", "--emit-ir", "--view", "--mem2reg", "--use-summaries",
+        "--format", "--dossier", "--verbose", "--emit-ir", "--view", "--mem2reg", "--use-summaries",
         "--symbol", "--entry", "--max-functions", "--assume-aligned-loads", "--slice", "--slice-only",
         "--index", "--project", "--index-all", "--index-out", "--index-private-stack-values",
         "--profile-out", "--query-index", "--who-touches", "--global-struct", "--callers",
@@ -231,6 +231,26 @@ fn mem2reg_promotes_a_real_thumb_stack_spill_without_relabeling_it() -> Result<(
     }
     let ops = |items: &[Value]| row(items, "function")["l1_ops"]["analyzed"].as_u64().expect("L1 count");
     assert!(ops(&promoted) < ops(&clean));
+    Ok(())
+}
+
+#[test]
+fn brief_header_is_compact_unless_verbose_without_narrowing_dossier() -> Result<(), String> {
+    let source = ["--fixture", "thumb", "--max-functions", "1"];
+    let brief = [&source[..], &["--format", "brief"]].concat();
+    let compact = String::from_utf8(run(&brief)?).map_err(|e| e.to_string())?;
+    assert!(compact.starts_with("Brief \"fixture thumb\" — canonical discovery L1"), "{compact}");
+    assert!(compact.contains("details: --verbose or --format dossier"), "{compact}");
+    for detail in ["Contracts:", "caller-readonly", "Limits:", "Notation:"] {
+        assert!(!compact.contains(detail), "{detail}: {compact}");
+    }
+    let verbose = String::from_utf8(run(&[&brief[..], &["--verbose"]].concat())?).map_err(|e| e.to_string())?;
+    for detail in ["Contracts: memory=normal", "caller-readonly", "Limits:", "Notation:", "callee-saved="] {
+        assert!(verbose.contains(detail), "{detail}: {verbose}");
+    }
+    let dossier = rows(&run(&[&source[..], &["--format", "dossier"]].concat())?);
+    assert!(dossier[0]["contracts"]["frame_isolation"].is_string());
+    assert!(!dossier[0]["image"]["readonly_ranges"].as_array().ok_or("missing readonly ranges")?.is_empty());
     Ok(())
 }
 
@@ -447,7 +467,7 @@ use ir_analysis::Pc;
     save(&snapshot)?;
 
     let real = ["--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--format", "brief",
-        "--max-functions", "1", "--view", "clean"];
+        "--max-functions", "1", "--view", "clean", "--verbose"];
     let text = |args: &[&str]| String::from_utf8(run(args)?).map_err(|e| e.to_string());
     let before = text(&real)?;
     let with_index = [&real[..], &["--index", path]].concat();

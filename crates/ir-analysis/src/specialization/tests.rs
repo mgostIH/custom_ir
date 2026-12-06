@@ -78,7 +78,7 @@ entry:
             provenance.insert(Site::Inst(block_id, i), source(i));
         }
     }
-    Ok(Some(Lifted { function, provenance, direct_call: None, len: 4 }))
+    Ok(Some(Lifted { function, provenance, direct_call: None, computed_call: None, len: 4 }))
 }
 
 fn root(entry: Address, readonly: &[(u64, &[u8])]) -> Result<Discovery, String> {

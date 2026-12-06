@@ -10,6 +10,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --help                        Print this help; -- ends option parsing after a source selector
   --checkout DIR                pokeemerald checkout for --real/--hardware (default: $POKEEMERALD_DIR)
   --format text|brief|dossier    Output format (default: text; --dossier is an alias)
+  --verbose                     Include the full ABI, contracts and image details in brief
   --symbol NAME                 ELF function or code label (--real; repeatable)
   --entry HEX                   Absolute GBA guest entry, not a file offset (repeatable)
   --arm | --thumb               Require an ISA mode; ELF entries otherwise infer it from mappings
@@ -20,7 +21,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --view canonical|guided|clean L1 for analysis; canonical by default
   --mem2reg                     Promote proved private stack locals in report views; implies clean
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
-  --index FILE                  Enrich brief with image/ISA/ABI-matched GBA index facts (report only)
+  --index FILE                  Enrich brief with image/ISA/ABI-matched index evidence (report only)
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Include annotated L1 (always included by brief)
@@ -45,6 +46,7 @@ pub(super) enum View {
 #[derive(Default)]
 pub(super) struct Options {
     pub format: Format,
+    pub verbose: bool,
     pub view: View,
     pub symbols: Vec<String>,
     pub entries: Vec<u64>,
@@ -110,6 +112,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 }
                 options.format = selected;
             }
+            "--verbose" => options.verbose = true,
             "--view" => {
                 let selected = match value()?.as_str() {
                     "canonical" => View::Canonical,
@@ -177,6 +180,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.summary_only && options.format != Format::Brief {
         return Err("--summary-only requires --format brief".into());
+    }
+    if options.verbose && options.format != Format::Brief && source.as_deref() != Some("--help") {
+        return Err("--verbose requires --format brief".into());
     }
     if options.index_file.is_some() {
         if options.index.index_out.is_some() {

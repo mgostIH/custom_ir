@@ -195,6 +195,7 @@ impl Lifter for CanonicalAssumptions {
             function,
             provenance,
             direct_call,
+            computed_call: None,
             len,
         })
     }

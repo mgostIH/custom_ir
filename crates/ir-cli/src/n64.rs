@@ -600,7 +600,9 @@ mod tests {
         rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
         rom[8..12].copy_from_slice(&(root as u32).to_be_bytes());
         let words = [
-            0x3c09_8000, 0x8d39_1028, 0x0320_f809, 0, // load t9 from root+40, jalr ra,t9; nop
+            // A `jr` keeps both hint kinds at one indirect jump (a `jalr ra` is a call,
+            // where branch hints do not apply).
+            0x3c09_8000, 0x8d39_1028, 0x0320_0008, 0, // load t9 from root+40, jr t9; nop
             0x0000_000d, 0, // +16: human local-target hint
             0x03e0_0008, 0, // +24: reported callback hint
             0x03e0_0008, 0, // +32: independent project entry

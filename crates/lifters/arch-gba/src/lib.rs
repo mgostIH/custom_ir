@@ -361,6 +361,7 @@ impl Lifter for GbaLifter {
             function,
             provenance,
             direct_call,
+            computed_call: None,
             len: len as usize,
         })
     }

@@ -106,7 +106,7 @@ custom-ir query emerald.index --callees SetBoxMonData
 custom-ir query emerald.index --find Encrypt          # function and object names
 custom-ir query emerald.index --function Random       # one record: signature, accesses, transfers
 custom-ir query emerald.index --failures             # failed records grouped by reason
-custom-ir query emerald.index --indirect-tables      # code-pointer tables and fields indirect calls load from
+custom-ir query emerald.index --indirect-tables gMain   # code-pointer tables/fields indirect calls load from, with callers
 custom-ir inspect --real --symbol CalculateMonStats --max-functions 1 --format brief \
   --summary-only --index emerald.index               # evidence without L1 blocks
 custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
@@ -118,11 +118,16 @@ custom-ir verify --demo __udivsi3 --real --inductive --houdini --max-ticks 40000
 custom-ir verify --demo __udivsi3 --real --inductive --max-ticks 4000000000 --export-summary project
 custom-ir verify --demo SanitizeItemId --real --export-summary items
 custom-ir verify --demo GetItemHoldEffect --real --callee-summary items   # proof of the caller over the receipt
+custom-ir verify --demo GetItemHoldEffect --real --callee-summary items --proof-dir drat/   # every refutation DRAT-checked
+custom-ir verify --elf $POKEEMERALD_DIR/pokeemerald.elf --rom $POKEEMERALD_DIR/pokeemerald.gba \
+  --symbol SanitizeItemId --spec sanitize.ir --contract sanitize.json --sat --export-summary items   # non-demo receipt
 custom-ir check --real --symbol SetSelectedMon --private-stack --callee-summary project --reach bb0
 custom-ir check --real --symbol Div --sink trap                         # can each trap be reached?
+custom-ir check --real --symbol CallCallbacks --private-stack --sink indirect   # incl. `bl _call_via_r0`
 custom-ir check --real --symbol SanitizeItemId --private-stack --depends-on 'bb2:%136:reg0[16+16]'
+custom-ir check --real --symbol Random --ram --depends-on 'bb0:r0:mem:0x020249c0:4'   # INDEPENDENT
 custom-ir inspect --real --index-all --index-sat-indirect --index-out emerald.index   # SAT-closed switch tables
-custom-ir check --real --symbol SanitizeItemId --emit-ir     # bbN / %N numbering for queries
+custom-ir check --real --symbol SanitizeItemId --emit-ir     # bbN / %N numbering, ABI register names
 custom-ir check --real --symbol SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'   # exit 0
 custom-ir check --real --symbol GetMenuCursorDimensionByFont --bounds bb0:%37   # ROM-table bounds
 ```
@@ -132,13 +137,18 @@ bbN:%V`) and assertions (`--assert 'bbN:%V OP C'` or `'bbN:%V OP %W'`; OP
 unsigned `== != < <= > >=` or signed `s< s<= s> s>=`, C a decimal or hex
 integer, negative for signed or equality comparisons) at a block terminator over
 every normal execution from entry, using the bounded SAT/SMT path projection
-with the image's immutable bytes as ROM tables. Exit status: 0 when every query
-is reachable, bounded or proved; 1 when one is unreachable or has a
-counterexample (printed with both compared values and its entry registers); 2
-when one is unknown or on an error. An unknown names its reason: the budget that
-ran out (`tick limit`, `gate limit`, …), unsupported semantics, or an imprecise
-path (only a call or another unmodeled operation satisfies it). Witnesses come
-only from the exact part of a projection.
+with the image's immutable bytes as ROM tables. A value may also be a register
+(`regN`, or `r0`…`r12`, `sp`, `lr`, `pc`, flags with `--real`): the value it holds
+at the terminator, from the block's last write (or unoverwritten read) or its
+single non-call predecessors; otherwise the query fails naming the register.
+Exit status: 0 when every query is reachable, bounded or proved; 1 when one is
+unreachable or has a counterexample (printed with both compared values and its
+entry registers); 2 when one is unknown or on an error. An unknown names its
+reason: the budget that ran out (`tick limit`, `gate limit`, …), unsupported
+semantics, a loop on an entry-to-site path, or an imprecise path (only a call or
+another unmodeled operation satisfies it; the first such site is named). Witnesses
+come only from the exact part of a projection. `--inline-depth N` stops at 512
+blocks / 8192 instructions (`call retained: expansion budget`).
 
 Loops can be proved from invariants at cut-point blocks instead of unrolling:
 `verify --demo … --inductive` uses built-in annotations of the division helpers,
@@ -157,7 +167,11 @@ alone it annotates the loop headers itself. `--trace-obligations` prints the ten
 slowest obligation queries with their ticks, gates and refinements.
 
 An exact proof with termination can be exported as a summary receipt
-(`--export-summary DIR`; a narrowed `--entry-range` becomes its precondition).
+(`--export-summary DIR`; a narrowed `--entry-range` becomes its precondition), for a
+real `--demo` or for `--elf/--rom/--symbol` with a spec and contract: each
+restriction of the contract becomes a caller precondition, is shown unread, or
+refuses export by name. A contract's `read_only` region may copy `"from_rom": N`
+bytes of the image's immutable sections instead of listing them.
 Export first checks that the proved guest does not depend on the entry SP and
 return address the contract fixed, and refuses otherwise.
 `check --callee-summary DIR` substitutes such receipts at direct same-mode calls,
@@ -169,16 +183,22 @@ substituted. Two SAT queries come first: no contract input reaches a guarded
 fallback call (else `SUMMARY PRECONDITION MAY FAIL` with a replayed witness,
 exit 2), and no access touches an erased callee stack window. Contracts that
 observe what the receipts do not preserve are refused; the proof covers the ABI
-projection only.
+projection only. With `--proof-dir DIR` every obligation and miter refutation is
+written as CNF/DRAT, checked by the in-repo checker, and bound by
+`proof-manifest.json`, which is written last.
 
 `check --sink trap|device|indirect|block:bbN` decides, for each such site,
 whether it is reachable (replayed witness) or not, and reports its operands'
-complete value sets (up to 8) or unsigned extrema. `check --depends-on
-BLOCK:%V:INPUT` compares two runs that differ only in `INPUT` (`regN`, a bit
-range `regN[LO+COUNT]`, a parameter or `mem:ADDR:BYTES`): `INDEPENDENT` is a
-proof, `DEPENDENT` comes with both runs replayed. Fixed-address bytes are shared
-between the runs only under `--ram` (ordinary byte RAM, implied by
-`--private-stack`).
+complete value sets (up to 8) or unsigned extrema; with `--real`, `indirect` also
+covers direct calls to pure register trampolines (`bl _call_via_r0`). `check --depends-on
+BLOCK:%V:INPUT` compares two runs that differ only in `INPUT` (a register, a bit
+range `regN[LO+COUNT]`, a parameter or `mem:ADDR:BYTES`): `INDEPENDENT (proved:
+value independent on jointly reaching runs)` is a proof, `UNREACHABLE` means no run
+reaches the block, `DEPENDENT` comes with both runs replayed. Fixed-address bytes are
+shared between the runs only under `--ram` (ordinary byte RAM, implied by
+`--private-stack`); each run then tracks its own stores, and a call, device event,
+input callback or store to an unencoded address makes later fixed-address loads
+unknown.
 
 `custom-ir help COMMAND` lists every option.
 

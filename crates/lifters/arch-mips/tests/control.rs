@@ -192,6 +192,30 @@ fn real_pc_bytes_and_typed_call_metadata_survive_a_bundle() -> Result<(), String
     }
     Ok(())
 }
+/// `jalr ra, rs` is a computed call resuming after its delay slot; a link to another
+/// register or none (`jr`) is not an ABI call; the L0 exit stays the register jump.
+#[test]
+fn jalr_linking_ra_carries_computed_call_metadata() -> Result<(), String> {
+    let base = 0xffff_ffff_8000_0400u64;
+    let jalr = |rd: u32| 25 << 21 | rd << 11 | 9; // jalr rd, t9
+    let slot = i(9, 25, 0, 0); // addiu t9, zero, 0
+    let u = lift(base, &[jalr(31), slot])?;
+    let call = u.computed_call.expect("jalr ra is a computed call");
+    assert_eq!((call.resume, u.direct_call), (at(base + 8), None));
+    assert!(matches!(u.function.blocks[call.block.0 as usize].term, Term::IndirectJump { .. }));
+    for other in [jalr(2), 25 << 21 | 8] {
+        let u = lift(base, &[other, slot])?;
+        assert!(u.computed_call.is_none() && u.direct_call.is_none(), "{other:#x}");
+    }
+    // Review regression: a delay slot that rewrites `$ra` (`addiu ra, ra, 4`) passes
+    // another return address, so neither `jalr` nor `jal` is modeled as a call.
+    let bump = i(9, 31, 31, 4);
+    for call in [jalr(31), 3 << 26 | 0x80] {
+        let u = lift(base, &[call, bump])?;
+        assert!(u.computed_call.is_none() && u.direct_call.is_none(), "{call:#x}");
+    }
+    Ok(())
+}
 
 fn miter() -> Result<(Function, Function, Function), String> {
     let f = lift(0x1000, &[i(20, 4, 0, 7), i(9, 31, 2, 3)])?.function;

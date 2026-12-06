@@ -1,5 +1,5 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
-use super::{FnName, Names, Offset, Reads, edge_label, is_call};
+use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
 use crate::{Access, FunctionSummary, Index};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
@@ -44,18 +44,22 @@ fn tags(f: &FunctionSummary) -> String {
     tags.join(", ")
 }
 
-fn regs(list: &[u16]) -> String {
-    format!("{list:?}")
-}
-
-fn write_access(out: &mut impl Write, access: &Access) -> io::Result<()> {
-    let kind = if access.cell { "pointer-cell" } else { "global" };
-    write!(out, "    {} {kind} {:#x}", if access.write { "W" } else { "R" }, access.base)?;
+fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io::Result<()> {
+    let direction = if access.write { "W" } else { "R" };
+    let labels = names.object_labels();
+    let direct = !access.cell && access.stride == 0 && access.arithmetic == "native";
+    if direct {
+        let address = access.base.wrapping_add_signed(access.offset) & (u64::MAX >> (64 - access.address_bits));
+        write!(out, "    {direction} global {}", labels.address(address))?;
+    } else {
+        let kind = if access.cell { "pointer-cell" } else { "global" };
+        write!(out, "    {direction} {kind} {}", labels.address(access.base))?;
+    }
     if let Some(width) = access.cell_width {
         write!(out, ":bv{width}")?;
     }
     let field = access.field_offset.unwrap_or(access.offset);
-    write!(out, " {}", Offset(i128::from(field)))?;
+    if !direct { write!(out, " {}", Offset(i128::from(field)))?; }
     if field != access.offset {
         // The field coordinate and the displacement the address actually adds differ.
         write!(out, " (address displacement {})", Offset(i128::from(access.offset)))?;
@@ -144,13 +148,13 @@ impl Index {
             writeln!(out, "  failure: {failure}")?;
         }
         let ports = |types: &BTreeMap<u16, String>| {
-            types.iter().map(|(r, ty)| format!("r{r}: {ty}")).collect::<Vec<_>>().join("; ")
+            types.iter().map(|(&r, ty)| format!("{}: {ty}", names.register(r))).collect::<Vec<_>>().join("; ")
         };
-        writeln!(out, "  inputs {} {{{}}}", regs(&f.inputs), ports(&f.input_types))?;
-        writeln!(out, "  outputs {} {{{}}}", regs(&f.outputs), ports(&f.output_types))?;
-        writeln!(out, "  preserved {}; must-write {}", regs(&f.preserved), regs(&f.must_write_regs))?;
+        writeln!(out, "  inputs {} {{{}}}", RegisterList(names, &f.inputs), ports(&f.input_types))?;
+        writeln!(out, "  outputs {} {{{}}}", RegisterList(names, &f.outputs), ports(&f.output_types))?;
+        writeln!(out, "  preserved {}; must-write {}", RegisterList(names, &f.preserved), RegisterList(names, &f.must_write_regs))?;
         let scope = if f.unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
-        writeln!(out, "  caller-dead outputs ({scope}): {}", regs(&f.caller_dead))?;
+        writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.caller_dead))?;
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
         if !f.shapes.is_empty() {
@@ -161,7 +165,7 @@ impl Index {
         }
         writeln!(out, "  local accesses ({}):", f.accesses.len())?;
         for access in &f.accesses {
-            write_access(out, access)?;
+            write_access(out, names, access)?;
         }
         writeln!(out, "  delegated accesses (via_call; callee sites, not local operations) ({}){}:",
             f.delegated_accesses.len(), if f.via_call_truncated() { " [truncated subset]" } else { "" })?;
@@ -186,7 +190,7 @@ impl Index {
         for edge in calls {
             write!(out, "    {} -> {} at {}", edge_label(edge), FnName(names, functions.get(&edge.target).copied(), edge.target), edge.source)?;
             if is_call(edge) {
-                write!(out, " continuation-reads={}", Reads(&edge.reads))?;
+                write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
             }
             writeln!(out)?;
         }

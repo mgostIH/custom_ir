@@ -128,6 +128,9 @@ fn help_and_unknown_commands() {
     for command in ["inspect", "query", "verify", "check", "n64"] {
         assert!(text(&help.stdout).contains(command), "{command}");
     }
+    let body = text(&help.stdout);
+    let emerald = body.split_once("Real Emerald runs").expect("Emerald help note").1;
+    assert!(emerald.contains("check --real") && emerald.contains("$POKEEMERALD_DIR"), "{body}");
     let unknown = custom_ir(&["frobnicate"]);
     assert!(!unknown.status.success() && text(&unknown.stderr).contains("unknown command"));
     let no_source = custom_ir(&["n64"]);
@@ -139,10 +142,12 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
     let expected: [(&str, &[&str], &[&str]); 5] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
-            "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures"],
+            "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]"],
             &["--fixture", "--index-all", "--project DIR"]),
-        ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE"], &["--who-touches"]),
-        ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]"], &["--demo"]),
+        ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
+            "--export-summary DIR", "an exact proof (--sat)", "--symbol NAME (lossless GBA lift; no --proof-dir)"], &["--who-touches"]),
+        ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",
+            "inspect callees for transitive effects"], &["--demo"]),
         ("n64", &["custom-ir n64", "--rom PATH", "--index-all --index-out FILE", "--query-index FILE",
             "--who-touches SELECTOR"], &[]),
     ];

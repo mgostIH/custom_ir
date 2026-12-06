@@ -137,7 +137,7 @@ fn thumb_jump_table_keeps_the_bounded_biased_selector_and_true_origin() -> Resul
     }).map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(&text).map_err(|e| e.to_string())?;
     assert!(text.contains("table origin=0x806a538 stride=+4B"));
-    assert!(text.contains("address:bv32 = 0x30050e9+0+1*"));
-    assert!(!text.contains("0x0+"));
+    assert!(text.contains("address:bv32 = 0x30050e9+0x0+1*"));
+    assert!(!text.contains("address:bv32 = 0x0+"));
     Ok(())
 }

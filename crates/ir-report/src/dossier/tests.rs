@@ -375,3 +375,38 @@ fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() 
     assert_eq!(records[0]["contracts"]["aligned_dynamic_loads_assumed"], false);
     Ok(())
 }
+
+/// Review regression: statically recovered targets of a computed call are reported as
+/// computed-call edges to independent callees, not as local indirect jumps.
+#[test]
+fn static_computed_call_targets_are_call_edges() -> TestResult {
+    let entry = Address { context: arch_gba::ARM, pc: 0x1000 };
+    let unit = |text: &str| -> Result<Option<arch_common::Lifted>, String> {
+        Ok(Some(arch_common::Lifted {
+            function: parse(text)?, provenance: BTreeMap::new(), direct_call: None, computed_call: None, len: 4,
+        }))
+    };
+    let discovery = ir_analysis::discover::discover(&[entry], &AAPCS, &[], Limits::default(), |address| match address.pc {
+        0x1000 => unit("fn @dispatch() -> () {
+  entry:
+    %x: bv32 = read_reg[4, bv32]
+    %c: bv1 = extract[0, bv1] %x
+    %t: bv32 = select %c, 0x2000:bv32, 0x3000:bv32
+    call 0:bv32, %t, after
+  after:
+    ret
+}"),
+        0x2000 | 0x3000 => unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
+        _ => Ok(None),
+    }, None)?;
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let all = emit(&make_input(&discovery, &analysis, &AAPCS))?;
+    for pc in [0x2000, 0x3000] {
+        let row = rows(&all, "edge").find(|row| row["target"] == address(Address { pc, ..entry })).ok_or("missing edge")?;
+        assert_eq!(row["transfer"], "computed_call");
+        assert_eq!(row["evidence"], "rom_static");
+        assert_eq!(row["scope"], "computed_call_site");
+        assert_eq!(row["target_is_discovered_function_entry"], true);
+    }
+    Ok(())
+}

@@ -1,8 +1,9 @@
 use ir_analysis::Pc;
-use super::{CallEdge, FunctionSummary, Index, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
-use crate::display::HexRange;
+use super::{CallEdge, FunctionSummary, Header, Index, ObjectName, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
+use crate::display::{HexRange, ObjectLabels, Offset};
+use arch_common::Lifter;
 use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
-use ir_core::ast::Width;
+use ir_core::ast::{RegId, Width};
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
 mod lookup;
@@ -81,6 +82,9 @@ impl Index {
             project,
             hardware,
             functions: &self.functions,
+            lifter: register_lifter(&self.header),
+            objects: &self.objects,
+            labels: OnceCell::new(),
             indexed: OnceCell::new(),
         };
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
@@ -106,10 +110,8 @@ impl Index {
                 self.stats(&globals::synthesize(self)?, &mut out)
             }
             "--indirect-tables" => {
-                if arg.is_some() {
-                    return Err("--indirect-tables takes no argument".into());
-                }
-                self.indirect_tables(&names, &mut out)
+                let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
+                self.indirect_tables(&names, selector, options.witnesses, &mut out)
             }
             "--find" => self.find(&names, required()?, &mut out),
             "--function" => self.describe_function(&names, required()?, &mut out),
@@ -175,7 +177,7 @@ impl Index {
                 edges.sort_unstable();
                 for edge in edges {
                     found = true;
-                    writeln!(out, "  {} via {} at {} continuation-reads={}", label(function.entry), edge_label(edge), edge.source, Reads(&edge.reads))?;
+                    writeln!(out, "  {} via {} at {} continuation-reads={}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads))?;
                 }
             }
             let mut indirect: Vec<_> = functions.values()
@@ -186,8 +188,11 @@ impl Index {
             }
             indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller, edge.source));
             for (caller, edge) in indirect {
-                let via = edge.location.map(|base| format!(" from {base:#x}")).unwrap_or_default();
-                writeln!(out, "  {} via {}{via} at {}", label(caller), edge_label(edge), edge.source)?;
+                write!(out, "  {} via {}", label(caller), edge_label(edge))?;
+                if let Some(base) = edge.location {
+                    write!(out, " from {}", names.object_labels().address(base))?;
+                }
+                writeln!(out, " at {}", edge.source)?;
             }
             if let Some(focus) = focus {
                 if focus.unknown_callers {
@@ -195,7 +200,7 @@ impl Index {
                 }
                 if !focus.caller_dead.is_empty() {
                     let scope = if focus.unknown_callers { "among known callers only" } else { "among recorded callers" };
-                    writeln!(out, "  caller-dead outputs ({scope}): {:?}", focus.caller_dead)?;
+                    writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &focus.caller_dead))?;
                 }
             } else {
                 writeln!(out, "  no indexed body; caller information incomplete")?;
@@ -225,7 +230,7 @@ impl Index {
                 let category = if call { "" } else { " (not a call)" };
                 write!(out, "  {}{category} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
                 if call {
-                    write!(out, " continuation-reads={}", Reads(&edge.reads))?;
+                    write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
                 }
                 writeln!(out)?;
             }
@@ -382,14 +387,18 @@ impl Index {
 
     /// Read-only code-pointer tables and writable code-pointer locations that indirect
     /// calls load from: their call sites and the targets recorded for them.
-    fn indirect_tables(&self, names: &Names<'_>, out: &mut impl Write) -> io::Result<()> {
+    fn indirect_tables(&self, names: &Names<'_>, selector: Option<Selector>, witnesses: WitnessOptions, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
+        let bytes = selector.map(Selector::bytes);
+        let limit = witnesses.limit();
         // Per (location, kind): the (caller, source) call sites, and the targets.
         type Group = (BTreeSet<(Pc, Pc)>, BTreeSet<Pc>);
         let mut groups: BTreeMap<(u64, &str), Group> = BTreeMap::new();
         for function in &self.functions {
             for edge in function.calls.iter().filter(|e| is_indirect(e)) {
-                if let Some(base) = edge.location {
+                if let Some(base) = edge.location
+                    && bytes.as_ref().is_none_or(|bytes| bytes.contains(&u128::from(base)))
+                {
                     let group = groups.entry((base, edge.kind.as_str())).or_default();
                     group.0.insert((function.entry, edge.source));
                     group.1.insert(edge.target);
@@ -398,26 +407,67 @@ impl Index {
         }
         writeln!(out, "Indirect-call locations: {} (targets of `table` rows are complete for their sites; others corroborate)", groups.len())?;
         for ((base, kind), (sites, targets)) in &groups {
-            write!(out, "  {base:#x} {}: {} call sites, {} targets:", kind.trim_start_matches("indirect:"), sites.len(), targets.len())?;
-            for &target in targets.iter().take(8) {
-                write!(out, " {}", FnName(names, functions.get(&target).copied(), target))?;
+            let plural = |count| if count == 1 { "" } else { "s" };
+            writeln!(out, "  {} {}: {} call site{}, {} target{}",
+                names.object_labels().address(*base), kind.trim_start_matches("indirect:"), sites.len(), plural(sites.len()),
+                targets.len(), plural(targets.len()))?;
+            for &(caller, source) in sites.iter().take(limit) {
+                writeln!(out, "    caller {} at {source}", FnName(names, functions.get(&caller).copied(), caller))?;
             }
-            writeln!(out, "{}", if targets.len() > 8 { " ..." } else { "" })?;
+            for &target in targets.iter().take(limit) {
+                writeln!(out, "    target {}", FnName(names, functions.get(&target).copied(), target))?;
+            }
+            if limit != 0 {
+                let sites = sites.len().saturating_sub(limit);
+                let targets = targets.len().saturating_sub(limit);
+                match (sites, targets) {
+                    (0, 0) => {}
+                    (sites, 0) => writeln!(out, "    … {sites} call site{} omitted (use --all-witnesses)", plural(sites))?,
+                    (0, targets) => writeln!(out, "    … {targets} target{} omitted (use --all-witnesses)", plural(targets))?,
+                    (sites, targets) => writeln!(out, "    … {sites} call site{} and {targets} target{} omitted (use --all-witnesses)",
+                        plural(sites), plural(targets))?,
+                }
+            }
         }
         Ok(())
     }
 }
 
-struct Reads<'a>(&'a Option<Vec<u16>>);
+fn register_lifter(header: &Header) -> Option<&'static dyn Lifter> {
+    match (header.isa.as_str(), header.abi.as_str()) {
+        ("gba", "aapcs") => Some(&arch_gba::Gba),
+        ("mips", "o32") => Some(&arch_mips::Vr4300),
+        ("x86", "sysv") => Some(&arch_x86::X86),
+        _ => None,
+    }
+}
 
-impl fmt::Display for Reads<'_> {
+struct RegisterList<'a, 'b>(&'a Names<'b>, &'a [u16]);
+
+impl fmt::Display for RegisterList<'_, '_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("[")?;
+        for (i, &id) in self.1.iter().enumerate() {
+            if i != 0 { out.write_str(", ")?; }
+            write!(out, "{}", self.0.register(id))?;
+        }
+        out.write_str("]")
+    }
+}
+
+struct Reads<'a, 'b>(&'a Names<'b>, &'a Option<Vec<u16>>);
+
+impl fmt::Display for Reads<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 { Some(reads) => write!(f, "{reads:?}"), None => f.write_str("unknown") }
+        match self.1 {
+            Some(reads) => write!(f, "{}", RegisterList(self.0, reads)),
+            None => f.write_str("unknown"),
+        }
     }
 }
 
 fn is_call(edge: &CallEdge) -> bool {
-    matches!(edge.kind.as_str(), "direct" | "direct_external" | "human:call" | "trace:call" | "trace:project_call")
+    matches!(edge.kind.as_str(), "direct" | "direct_external" | "static_call" | "human:call" | "trace:call" | "trace:project_call")
 }
 
 /// Code-pointer evidence for an indirect call (`whole::codeptr`), never a proved direct call.
@@ -435,6 +485,7 @@ fn edge_label(edge: &CallEdge) -> &str {
         "direct" => "direct (proved)",
         "direct_external" => "direct external (proved target, unavailable body)",
         "static_local" => "static local transfer",
+        "static_call" => "static computed call candidate (value analysis or read-only table; may overapproximate)",
         "sat_local" => "SAT local transfer",
         "resolver_local" => "resolver local transfer",
         "human:call" => "human:call (hint, not proved)",
@@ -462,10 +513,25 @@ struct Names<'a> {
     project: Option<&'a Project>,
     hardware: Option<HardwareNames<'a>>,
     functions: &'a [FunctionSummary],
+    lifter: Option<&'static dyn Lifter>,
+    objects: &'a [ObjectName],
+    labels: OnceCell<ObjectLabels<&'a [ObjectName]>>,
     indexed: OnceCell<BTreeMap<Pc, &'a FunctionSummary>>,
 }
 
 impl<'a> Names<'a> {
+    fn object_labels(&self) -> &ObjectLabels<&'a [ObjectName]> {
+        self.labels.get_or_init(|| ObjectLabels::new(self.objects))
+    }
+
+    fn register(&self, id: u16) -> impl fmt::Display + use<> {
+        let name = self.lifter.and_then(|lifter| lifter.register(RegId(id))).map(|reg| reg.name);
+        fmt::from_fn(move |out| match name {
+            Some(name) => out.write_str(name),
+            None => write!(out, "r{id}"),
+        })
+    }
+
     fn indexed_functions(&self) -> &BTreeMap<Pc, &'a FunctionSummary> {
         self.indexed.get_or_init(|| self.functions.iter().map(|f| (f.entry, f)).collect())
     }
@@ -572,14 +638,6 @@ impl Selector {
 
 fn bytes(range: Range<u128>) -> HexRange {
     HexRange(range.start, range.end)
-}
-
-struct Offset(i128);
-
-impl fmt::Display for Offset {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}{:#x}", if self.0 < 0 { "-" } else { "+" }, self.0.unsigned_abs())
-    }
 }
 
 fn layout_kind(layout: &Layout<'_>) -> ObjectKind {

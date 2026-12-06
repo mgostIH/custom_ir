@@ -8,8 +8,9 @@
 //! callees. A site turns a candidate value into a machine address by its own transfer:
 //! a trampoline's exit is evaluated with its register bound to the value, and a computed
 //! call pairs the value with its proved constant execution context. Stored and passed
-//! code pointers are raw values (those the ABI decodes to a known entry); the index
-//! decodes them again with each consuming site's transfer.
+//! code pointers are raw values (those whose value or ABI decoding names a PC where a
+//! known entry starts, in any execution context); the index decodes them again with each
+//! consuming site's transfer.
 //!
 //! Only two origins are exhaustive: a target the value analysis proves constant, and a
 //! read-only table whose every word the proved address bounds can select decodes to a
@@ -134,6 +135,31 @@ pub struct IndirectSite {
     pub transfer: Option<Transfer>,
     /// `None`: the target's source is not one of the recognized forms.
     pub origin: Option<Origin>,
+    /// How the target extends the value `origin` describes (a MIPS `lw` sign-extends the
+    /// loaded word, `lwu` zero-extends it); raw stored or passed values decode through it.
+    pub extension: Option<Extension>,
+}
+
+/// A sign or zero extension from `from` to `to` bits, as `sext`/`zext` compute it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Extension {
+    pub signed: bool,
+    pub from: Width,
+    pub to: Width,
+}
+
+impl Extension {
+    /// The extended value of the low `from` bits of `raw`; `None` past 64 bits.
+    pub fn apply(self, raw: u64) -> Option<u64> {
+        let (from, to) = (u32::from(self.from.bits()), u32::from(self.to.bits()));
+        if from > to || to > 64 {
+            return None;
+        }
+        let mask = |bits: u32| u64::MAX >> (64 - bits);
+        let low = raw & mask(from);
+        let negative = self.signed && (low >> (from - 1)) & 1 == 1;
+        Some(if negative { low | !mask(from) } else { low } & mask(to))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -163,6 +189,10 @@ pub struct Context<'a, 'i> {
     pub image: Option<&'a ReadOnlyImage<'i>>,
     /// Known function entries: only these count as code pointers.
     pub entry: &'a dyn Fn(Address) -> bool,
+    /// Whether a known entry starts at this PC in any execution context: a stored or
+    /// passed value is kept for its consumers (which decode it with their own transfer
+    /// and context) when its ABI decoding names such a PC.
+    pub entry_pc: &'a dyn Fn(u64) -> bool,
     pub trampolines: &'a Evaluations<'a>,
     /// Indexed accesses by site, and constant effective addresses by site.
     pub indexed: &'a dyn Fn(Site) -> Option<Indexed>,
@@ -296,7 +326,10 @@ impl Trampoline {
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
     let defs = definitions(f);
     let predecessors = predecessors(f);
-    let code = |value: u64| (cx.abi.code_pointer)(value).is_some_and(|a| (cx.entry)(a));
+    // Raw candidates: the value itself (as a zero-extending consumer sees it) or its ABI
+    // decoding names an entry PC in some context; each consumer validates its own decoding.
+    let code = |value: u64| (cx.entry_pc)(value)
+        || (cx.abi.code_pointer)(value).is_some_and(|a| (cx.entry)(a) || (cx.entry_pc)(a.pc));
     let mut facts = Facts::default();
     for (n, block) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
@@ -317,12 +350,12 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
             Some(callee) => match cx.trampolines.get(&callee) {
                 Some(trampoline) => {
                     let decode = |value: u64| cx.trampolines.target(callee, value).filter(|&a| (cx.entry)(a));
-                    let origin = match reaching(f, &predecessors, id, trampoline.register) {
-                        Reaching::Value(value, at) => origin(f, &defs, ranges, at, value, cx, &decode),
-                        Reaching::Entry => Some(Origin::Parameter(trampoline.register)),
-                        Reaching::Unknown => None,
+                    let (origin, extension) = match reaching(f, &predecessors, id, trampoline.register) {
+                        Reaching::Value(value, at) => traced(f, &defs, ranges, at, value, cx, &decode),
+                        Reaching::Entry => (Some(Origin::Parameter(trampoline.register)), None),
+                        Reaching::Unknown => (None, None),
                     };
-                    facts.sites.push(IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)), origin });
+                    facts.sites.push(IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)), origin, extension });
                 }
                 None => {
                     for &reg in cx.abi.args {
@@ -338,8 +371,11 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
                 // The IR names the execution context separately from the target PC.
                 let context = constant(f, &defs, ranges, id, context).and_then(|c| u32::try_from(c).ok()).map(ContextId);
                 let decode = |pc: u64| context.map(|context| Address { context, pc }).filter(|&a| (cx.entry)(a));
-                let origin = context.and_then(|_| origin(f, &defs, ranges, id, target, cx, &decode));
-                facts.sites.push(IndirectSite { block: id, transfer: context.map(Transfer::Context), origin });
+                let (origin, extension) = match context {
+                    Some(_) => traced(f, &defs, ranges, id, target, cx, &decode),
+                    None => (None, None),
+                };
+                facts.sites.push(IndirectSite { block: id, transfer: context.map(Transfer::Context), origin, extension });
             }
         }
     }
@@ -513,6 +549,38 @@ fn reaching<'f>(f: &'f Function, predecessors: &[Vec<BlockId>], block: BlockId, 
             }
             [] | [_] | [_, _, ..] => return Reaching::Unknown,
         }
+    }
+}
+
+/// [`origin`], looking through one sign or zero extension of a non-constant target:
+/// the origin of the extended value, whose candidates decode after the extension.
+fn traced(
+    f: &Function, defs: &Definitions, ranges: &ValueAnalysis, block: BlockId, target: &Operand, cx: &Context<'_, '_>,
+    decode: &dyn Fn(u64) -> Option<Address>,
+) -> (Option<Origin>, Option<Extension>) {
+    let extended = match target {
+        Operand::Value(id) if constant(f, defs, ranges, block, target).is_none() => defs.get(id).and_then(|&(at, index)| {
+            let inst = &f.blocks[at.0 as usize].insts[index];
+            let (signed, to) = if let Op::SExt(to) = inst.op {
+                (true, to)
+            } else if let Op::ZExt(to) = inst.op {
+                (false, to)
+            } else {
+                return None;
+            };
+            let [inner @ Operand::Value(inner_id)] = inst.args.as_slice() else { return None };
+            let &(def_block, def_index) = defs.get(inner_id)?;
+            let from = f.blocks[def_block.0 as usize].insts[def_index].results.iter().find(|r| r.id == *inner_id)?.width;
+            Some((at, inner, Extension { signed, from, to }))
+        }),
+        Operand::Value(_) | Operand::Imm(_) => None,
+    };
+    match extended {
+        Some((at, inner, extension)) => {
+            let decode = |raw: u64| extension.apply(raw).and_then(decode);
+            (origin(f, defs, ranges, at, inner, cx, &decode), Some(extension))
+        }
+        None => (origin(f, defs, ranges, block, target, cx, decode), None),
     }
 }
 

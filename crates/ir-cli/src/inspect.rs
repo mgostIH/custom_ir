@@ -168,7 +168,7 @@ fn emit(
         }
         Format::Brief | Format::Text => {
             if options.format == Format::Brief {
-                ir_report::brief::write(out, &input).map_err(|error| error.to_string())?;
+                ir_report::brief::write_with_verbosity(out, &input, options.verbose).map_err(|error| error.to_string())?;
             } else {
                 report::show_text(out, &input, target)?;
                 if options.emit_ir {

@@ -62,6 +62,7 @@ Queries (repeatable):
                            Report reachability, an entry witness, and operand sets or bounds.
                            The indirect selector excludes explicit and proved machine returns.
                            With --real it includes direct calls to recognized pure register trampolines.
+                           Only local sites are counted; use --inline-depth or inspect callees for transitive effects.
   --depends-on bbN:%V:INPUT
                            does %V differ between two executions that both reach bbN and agree
                            on all entry inputs except INPUT? INDEPENDENT (exit 0) proves the value
@@ -767,6 +768,12 @@ fn report_sinks(
     // contract hides it as an indirect sink.
     let reports = sink::analyze(scope, selector, trampolines, |at| scope.frame.is_some_and(|frame| frame.machine_returns.contains_key(&at)))?;
     writeln!(out, "sink {text}: {} sites; per site, the backward slice of the site and its reported operands / all ops", reports.len()).map_err(w)?;
+    if reports.is_empty() && matches!(selector, sink::Selector::Trap | sink::Selector::Device | sink::Selector::Indirect) {
+        let calls = scope.function.blocks.iter().filter(|block| destination(&block.term).is_some()).count();
+        if calls != 0 {
+            writeln!(out, "  0 local sites; {calls} un-inlined calls — use --inline-depth or inspect callees for transitive effects").map_err(w)?;
+        }
+    }
     if selector == sink::Selector::Trap {
         writeln!(out, "  sites are explicit trap and trap_exit operations; floating-point exception traps are not enumerated").map_err(w)?;
     }

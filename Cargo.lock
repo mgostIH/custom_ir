@@ -1089,6 +1089,7 @@ dependencies = [
  "arch-common",
  "arch-gba",
  "arch-mips",
+ "arch-x86",
  "flate2",
  "ir-analysis",
  "ir-core",

@@ -282,7 +282,7 @@ fn guarded_rom_window_closes_a_switch_after_static_analysis_gives_up() -> Result
             } else {
                 return Ok(None);
             };
-            Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, len: 2 }))
+            Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, computed_call: None, len: 2 }))
         }, solver.then_some(&mut resolver as &mut dyn IndirectResolver))?;
         let sat_targets: Vec<_> = found.edges().iter().filter(|edge| edge.evidence == EdgeEvidence::SatExhaustive)
             .map(|edge| edge.target).collect();
@@ -350,7 +350,7 @@ fn sat_closure_rechecks_targets_the_static_pass_admitted() -> Result<(), String>
             } else {
                 return Ok(None);
             };
-            Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, len: 2 }))
+            Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, computed_call: None, len: 2 }))
         }, Some(&mut resolver as &mut dyn IndirectResolver))?;
         let static_first = found.edges().iter()
             .any(|e| e.target == SWITCH_CASES[0] && e.evidence == EdgeEvidence::RomStatic { exhaustive: false });
@@ -409,7 +409,7 @@ fn a_transfer_on_an_infeasible_path_counts_as_resolved() -> Result<(), String> {
                 ret
             }",
         )?;
-        Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, len: 2 }))
+        Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, computed_call: None, len: 2 }))
     }, Some(&mut resolver as &mut dyn IndirectResolver))?;
     assert!(!found.diagnostics.iter().any(|d| matches!(d.kind,
         DiagnosticKind::ResidualIndirect | DiagnosticKind::ReadOnlyBytesUnavailable | DiagnosticKind::IndirectAnalysisLimit)),

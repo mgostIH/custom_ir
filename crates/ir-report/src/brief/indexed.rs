@@ -7,14 +7,14 @@ use ir_core::{ast::{RegId, Width}, provenance::Address};
 
 use super::{Addr, list, regs};
 use crate::dossier::Input;
-use ir_index::{Access, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED};
+use ir_index::{Access, CallEdge, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED, display::{ObjectLabels, Offset, object_address}};
 use ir_analysis::{Pc, project::ObjectKind};
 
 /// The report-only portion of a snapshot, matched to a live image and target identity.
 pub struct CalleeIndex {
     header: Header,
     functions: Vec<FunctionSummary>,
-    objects: ObjectLabels,
+    objects: ObjectLabels<Vec<ObjectName>>,
 }
 
 impl CalleeIndex {
@@ -23,61 +23,35 @@ impl CalleeIndex {
         let Index { header, mut functions, objects, .. } = Index::read(input)?;
         check_identity(&header, sha1, isa, abi)?;
         functions.sort_unstable_by_key(|function| function.entry);
+        for function in &mut functions {
+            function.calls.retain(|edge| edge.kind.starts_with("indirect:"));
+            function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
+        }
         Ok(Self { header, functions, objects: ObjectLabels::new(objects) })
     }
+
+    fn summary(&self, target: Address) -> Option<&FunctionSummary> {
+        self.functions.binary_search_by_key(&target.into(), |f| f.entry).ok().map(|n| &self.functions[n])
+    }
+
+    pub(super) fn indirect_at(&self, owner: Address, source: Address) -> impl Iterator<Item = &CallEdge> {
+        let calls = self.summary(owner).map_or(&[][..], |f| f.calls.as_slice());
+        let source = Pc::from(source);
+        let start = calls.partition_point(|edge| edge.source < source);
+        calls[start..].iter().take_while(move |edge| edge.source == source)
+    }
+
+    pub(super) fn function_name(&self, target: Address) -> Option<&str> {
+        self.summary(target).map(|f| f.name.as_str()).filter(|name| !name.trim().is_empty())
+    }
 }
 
-/// Keep every name at an overlapping coordinate, without scanning unrelated objects for each hit.
-struct ObjectLabels {
-    objects: Vec<ObjectName>,
-    last: Vec<u64>,
+pub(super) fn has_label(input: &Input<'_>, address: u64) -> bool {
+    input.supplements.index.is_some_and(|index| index.objects.visit(address, |_| Err(())).is_err())
 }
 
-impl ObjectLabels {
-    fn new(mut objects: Vec<ObjectName>) -> Self {
-        objects.sort_unstable_by(|a, b| {
-            a.base.cmp(&b.base).then_with(|| a.name.cmp(&b.name)).then_with(|| b.size.cmp(&a.size))
-        });
-        // The largest extent already covers every coordinate of a smaller extent
-        // with exactly the same base and name.
-        objects.dedup_by(|a, b| a.base == b.base && a.name == b.name);
-        let mut last = vec![0; objects.len()];
-        Self::index(&objects, &mut last);
-        Self { objects, last }
-    }
-
-    fn last_byte(object: &ObjectName) -> u64 {
-        // Index::read has validated the end. A zero-byte symbol labels only its base.
-        object.base + object.size.saturating_sub(1)
-    }
-
-    // Implicit balanced tree in address order: each midpoint stores the last
-    // byte of any symbol in its subtree.
-    fn index(objects: &[ObjectName], last: &mut [u64]) -> u64 {
-        if objects.is_empty() { return 0; }
-        let mid = objects.len() / 2;
-        let (left, tail) = last.split_at_mut(mid);
-        let (last, right) = tail.split_first_mut().expect("nonempty subtree");
-        *last = Self::last_byte(&objects[mid])
-            .max(Self::index(&objects[..mid], left))
-            .max(Self::index(&objects[mid + 1..], right));
-        *last
-    }
-
-    fn visit(&self, address: u64, mut found: impl FnMut(&ObjectName) -> io::Result<()>) -> io::Result<()> {
-        fn matching(objects: &[ObjectName], last: &[u64], address: u64, found: &mut impl FnMut(&ObjectName) -> io::Result<()>) -> io::Result<()> {
-            let mid = objects.len() / 2;
-            if objects.is_empty() || address > last[mid] || address < objects[0].base { return Ok(()); }
-            matching(&objects[..mid], &last[..mid], address, found)?;
-            let object = &objects[mid];
-            if address >= object.base {
-                if address <= ObjectLabels::last_byte(object) { found(object)?; }
-                matching(&objects[mid + 1..], &last[mid + 1..], address, found)?;
-            }
-            Ok(())
-        }
-        matching(&self.objects, &self.last, address, &mut found)
-    }
+pub(super) fn address<'a>(input: &Input<'a>, address: u64) -> impl std::fmt::Display + 'a {
+    object_address(input.supplements.index.map(|index| &index.objects), address)
 }
 
 fn check_identity(header: &Header, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
@@ -98,8 +72,11 @@ pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
     check_identity(&index.header, digest, input.isa, input.abi_name).map_err(io::Error::other)
 }
 
-pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
+pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
+    if !verbose {
+        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only)", index.header.view);
+    }
     writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.header.view)?;
     for contract in &index.header.contracts {
         writeln!(out, "  Index assumption: {contract:?}")?;
@@ -109,8 +86,7 @@ pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>) -> io::Re
 
 pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Address) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
-    let summary = index.functions.binary_search_by_key(&target.into(), |f| f.entry)
-        .ok().map(|n| &index.functions[n]);
+    let summary = index.summary(target);
     // The target row already carries live image/project labels. Never guess a
     // snapshot name from another context (or treat a project overlay as one).
     write!(out, "    indexed callee {}", Addr(target))?;
@@ -155,7 +131,7 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
 
 /// Pointer-cell fields accessed in callees on behalf of this function: never
 /// merged into its local accesses, and shown only when recorded or truncated.
-fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels, summary: &FunctionSummary) -> io::Result<()> {
+fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, summary: &FunctionSummary) -> io::Result<()> {
     let notes = || summary.diagnostics.iter().filter(|d| d.starts_with(VIA_CALL_TRUNCATED));
     if summary.delegated_accesses.is_empty() && !summary.via_call_truncated() {
         return Ok(());
@@ -174,8 +150,7 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
     writeln!(out, "      delegated indexed accesses (via_call): callee sites, not local operations; through pointer cells R={} W={}",
         totals[0], totals[1])?;
     for ((cell, cell_width, offset, width), ([read, write], callees)) in fields {
-        let sign = if offset < 0 { '-' } else { '+' };
-        write!(out, "        pointer-cell {cell:#x}:bv{cell_width} field {sign}{:#x} access=bv{width}", offset.unsigned_abs())?;
+        write!(out, "        pointer-cell {cell:#x}:bv{cell_width} field {} access=bv{width}", Offset(i128::from(offset)))?;
         write_labels(out, input, objects, cell, ObjectKind::Cell, Width::new(cell_width))?;
         writeln!(out, " R={read} W={write} (witnesses {}; immediate callees {})", read + write, callees.len())?;
     }
@@ -195,7 +170,7 @@ enum Location<'a> {
     PointerCell(u64, u16),
 }
 
-fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels, accesses: &[Access]) -> io::Result<()> {
+fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, accesses: &[Access]) -> io::Result<()> {
     let mut counts = BTreeMap::<_, [usize; 2]>::new();
     let mut globals = [0; 2];
     let mut pointers = [0; 2];
@@ -225,7 +200,7 @@ fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabel
                 write_labels(out, input, objects, address, ObjectKind::Global, Width::new(width))?;
             }
             Location::Formula { base, offset, stride, width, address_bits, arithmetic, bounds } => {
-                write!(out, "        global formula {arithmetic}({base:#x}{offset:+}{stride:+}*index):bv{address_bits} access=bv{width}")?;
+                write!(out, "        global formula {arithmetic}({base:#x}{}{stride:+}*index):bv{address_bits} access=bv{width}", Offset(i128::from(offset)))?;
                 if let Some((lo, hi)) = bounds { write!(out, " index={lo}..={hi}")?; }
                 write!(out, " (formula base)")?;
                 write_labels(out, input, objects, base, ObjectKind::Global, None)?;
@@ -241,7 +216,7 @@ fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabel
 }
 
 fn write_labels(
-    out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels, address: u64,
+    out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, address: u64,
     kind: ObjectKind, hardware_width: Option<Width>,
 ) -> io::Result<()> {
     let project = input.supplements.project.map(|project| &project.annotations);
@@ -257,7 +232,7 @@ fn write_labels(
     };
     project_labels(out, address)?;
     let mut last_base = address;
-    objects.visit(address, |object| {
+    objects.visit(address, |object| -> io::Result<()> {
         write_label(out, &object.name, address - object.base, "ELF")?;
         if last_base != object.base && object.base != address {
             project_labels(out, object.base)?;

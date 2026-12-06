@@ -134,7 +134,7 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     assert!(query(&index, "--callers", Some("0x100")).expect_err("invalid or ambiguous request").contains("ambiguous function"));
     assert!(query(&index, "--global-struct", Some("shared")).expect_err("invalid or ambiguous request").contains("ambiguous global"));
     let callers = query(&index, "--callers", Some("same@0x100/ctx0"))?;
-    assert!(callers.contains("direct (proved) at 0x108/ctx1 continuation-reads=[1]"), "{callers}");
+    assert!(callers.contains("direct (proved) at 0x108/ctx1 continuation-reads=[r1]"), "{callers}");
     assert!(callers.contains("human:call (hint, not proved)"), "{callers}");
     assert!(callers.contains("project-reported observation, not proved"), "{callers}");
     assert!(!callers.contains("0x10a"), "{callers}");
@@ -325,7 +325,7 @@ fn groups_keep_exact_counts_and_sample_each_field() -> Result<(), String> {
     }
     // `--function` shows both the field coordinate and the displacement the address adds.
     let owner = query(&index, "--function", Some("Owner"))?;
-    assert!(owner.contains("W pointer-cell 0x500 +0x2 (address displacement +0x12) bv16 stride 8 @0x128/ctx0"), "{owner}");
+    assert!(owner.contains("W pointer-cell 0x500 (Pointer+0x0) +0x2 (address displacement +0x12) bv16 stride 8 @0x128/ctx0"), "{owner}");
     Ok(())
 }
 
@@ -496,6 +496,86 @@ fn driver_applies_witness_options_to_relevant_queries_only() {
         assert!(peel(&args).is_err(), "{args:?}");
     }
     assert!(peel(&["--query-index", "file", "--stats", "--who-touches", "Name", "--offset", "-0x4", "--witness-limit", "0"]).is_ok());
+}
+
+#[test]
+fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() -> Result<(), String> {
+    let mut index = make_index();
+    index.objects = vec![object(0x300_2200, 0x100, "gMain"), object(0x300_5d90, 0, "gSaveBlock2Ptr")];
+    for i in 0..4 {
+        let entry = Pc(1, 0x100 + i * 0x10);
+        let mut caller = function(entry, &format!("Dispatcher{i}"), vec![]);
+        caller.calls = (0..10).map(|target| CallEdge {
+            target: Pc(1, 0x200 + target * 2), kind: "indirect:table".into(), source: Pc(1, entry.1 + 4),
+            location: Some(0x300_22c0), reads: None,
+        }).collect();
+        caller.calls.push(CallEdge {
+            kind: "indirect:field".into(), location: Some(0x300_5d90), source: Pc(1, entry.1 + 6),
+            ..caller.calls[0].clone()
+        });
+        index.functions.push(caller);
+    }
+    let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    index.write(file.as_file())?;
+    let path = file.path().to_str().ok_or("non-UTF8 index path")?;
+    let run = |args: &[&str]| -> Result<String, String> {
+        let (opts, _) = IndexOptions::peel(["--query-index", path].into_iter().chain(args.iter().copied()).map(str::to_owned))?;
+        let mut buf = Vec::new();
+        assert!(opts.run_query(&mut buf)?);
+        String::from_utf8(buf).map_err(|e| e.to_string())
+    };
+    let label = "0x30022c0 (gMain+0xc0) table: 4 call sites, 10 targets";
+    let default = run(&["--indirect-tables", "gMain"])?;
+    assert!(default.contains(label) && !default.contains("gSaveBlock2Ptr"), "{default}");
+    assert_eq!(default.matches("\n    caller ").count(), 3, "{default}");
+    assert_eq!(default.matches("\n    target ").count(), 3, "{default}");
+    assert!(default.contains("caller Dispatcher0@0x100/ctx1 at 0x104/ctx1"), "{default}");
+    let limited = run(&["--indirect-tables", "0x30022c0", "--witness-limit", "1"])?;
+    assert!(limited.contains(label) && limited.contains("3 call sites and 9 targets omitted"), "{limited}");
+    assert_eq!(limited.matches("\n    caller ").count(), 1, "{limited}");
+    assert_eq!(limited.matches("\n    target ").count(), 1, "{limited}");
+    let only_targets = run(&["--indirect-tables", "gMain", "--witness-limit", "9"])?;
+    assert!(only_targets.contains("… 1 target omitted") && !only_targets.contains("… 0 call sites"), "{only_targets}");
+    let only_sites = run(&["--indirect-tables", "gSaveBlock2Ptr", "--witness-limit", "2"])?;
+    assert!(only_sites.contains("… 2 call sites omitted") && !only_sites.contains("0 targets omitted"), "{only_sites}");
+    let count = run(&["--indirect-tables", "0x30022c0", "--witness-limit", "0"])?;
+    assert!(count.contains(label) && !count.contains("\n    caller ") && !count.contains("\n    target "), "{count}");
+    let all = run(&["--indirect-tables", "--all-witnesses"])?;
+    assert!(all.contains("caller Dispatcher3@0x130/ctx1 at 0x134/ctx1"), "{all}");
+    assert_eq!(all.matches("\n    caller ").count(), 8, "{all}");
+    assert_eq!(all.matches("\n    target ").count(), 11, "{all}");
+    assert!(all.contains("0x3005d90 (gSaveBlock2Ptr) field: 4 call sites, 1 target"), "{all}");
+    let callers = run(&["--callers", "0x200/ctx1"])?;
+    assert!(callers.contains("from 0x30022c0 (gMain+0xc0)") && callers.contains("from 0x3005d90 (gSaveBlock2Ptr)"), "{callers}");
+    assert!(run(&["--indirect-tables", "gMain", "--writes-only"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
+    let entry = Pc(0, 0x100);
+    let mut index = make_index();
+    index.functions.push(FunctionSummary {
+        entry, name: "RegisterNames".into(), inputs: vec![4, 5, 6, 13],
+        outputs: vec![2, 15, 16, 17, 18, 19, 20], preserved: vec![13],
+        must_write_regs: vec![15, 17], input_types: BTreeMap::from([(13, "ptr".into())]),
+        calls: vec![CallEdge { target: entry, kind: "direct".into(), source: entry, reads: Some(vec![2, 15]), location: None }],
+        ..FunctionSummary::default()
+    });
+    let gba = query(&index, "--function", Some("RegisterNames"))?;
+    for line in ["inputs [r4, r5, r6, sp] {sp: ptr}", "outputs [r2, pc, n, z, c, v, t]",
+        "preserved [sp]; must-write [pc, z]", "continuation-reads=[r2, pc]"] {
+        assert!(gba.contains(line), "missing {line}: {gba}");
+    }
+    index.header.isa = "mips".into();
+    index.header.abi = "o32".into();
+    let mips = query(&index, "--function", Some("RegisterNames"))?;
+    assert!(mips.contains("inputs [$a0, $a1, $a2, $t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
+    index.header.isa = "x86".into();
+    index.header.abi = "sysv".into();
+    let x86 = query(&index, "--function", Some("RegisterNames"))?;
+    assert!(x86.contains("inputs [rsp, rbp, rsi, r13]") && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
+    Ok(())
 }
 
 #[test]
@@ -713,6 +793,7 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     index.functions[0].preserved = vec![4];
     index.functions[0].effects.unknown_write = true;
     index.functions[0].calls = vec![CallEdge { target: Pc(0, 0x200), kind: "direct".into(), source: Pc(0, 0x10c), reads: Some(vec![0]), location: None }];
+    index.functions[0].accesses.push(access(0x900, 2, 16, false, None));
     index.objects.push(object(0x900, 8, "sRelayState"));
     let cold = Index::read(Cursor::new(&wire(&index)))?;
 
@@ -727,11 +808,12 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     let caller = query(&cold, "--function", Some("Caller"))?;
     for line in [
         "Function Caller@0x100/ctx0 [analyzed, calls 1, unknown-write]",
-        "inputs [0] {r0: ptr(Shape#0)}", "preserved [4]; must-write []", "effects: unknown-write",
-        "local accesses (1):", "R pointer-cell 0x500:bv32 +0x2 bv16 @0x104/ctx0",
+        "inputs [r0] {r0: ptr(Shape#0)}", "preserved [r4]; must-write []", "effects: unknown-write",
+        "local accesses (2):", "R pointer-cell 0x500 (Pointer+0x0):bv32 +0x2 bv16 @0x104/ctx0",
+        "R global 0x902 (sRelayState+0x2) bv16",
         "delegated accesses (via_call; callee sites, not local operations) (5):",
         "via Relay@0x200/ctx0 leaf Leaf@0x300/ctx1 @0x304/ctx1 (call @0x110/ctx0)",
-        "direct (proved) -> Relay@0x200/ctx0 at 0x10c/ctx0 continuation-reads=[0]",
+        "direct (proved) -> Relay@0x200/ctx0 at 0x10c/ctx0 continuation-reads=[r0]",
     ] {
         assert!(caller.contains(line), "missing {line:?}:\n{caller}");
     }

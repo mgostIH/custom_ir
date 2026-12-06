@@ -20,7 +20,7 @@ use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 use ir_analysis::{
     Analysis, Pc,
-    codeptr::{self, Context, Evaluations, Facts, Indexed, Location, Origin, Transfer},
+    codeptr::{self, Context, Evaluations, Extension, Facts, IndirectSite, Indexed, Location, Origin, Transfer},
     stride::AddressArithmetic,
 };
 use ir_core::{
@@ -51,6 +51,8 @@ pub(super) struct Shared<'a, 'i> {
     pub abi: &'a arch_common::Abi<'a>,
     pub image: Option<&'a ir_passes::ReadOnlyImage<'i>>,
     pub entry: &'a dyn Fn(Address) -> bool,
+    /// Whether a known entry starts at a PC in any execution context.
+    pub entry_pc: &'a dyn Fn(u64) -> bool,
     pub trampolines: &'a Evaluations<'a>,
 }
 
@@ -76,6 +78,7 @@ pub(super) fn collect(
         abi: shared.abi,
         image: shared.image,
         entry: shared.entry,
+        entry_pc: shared.entry_pc,
         trampolines: shared.trampolines,
         indexed: &indexed,
         constant: &constant,
@@ -194,8 +197,12 @@ pub(super) fn join(
         }
         Some(values)
     };
-    let decode = |transfer: Option<Transfer>, value: u64| -> Option<Address> {
-        let target = match transfer? {
+    let decode = |site: &IndirectSite, value: u64| -> Option<Address> {
+        let value = match site.extension {
+            Some(extension) => extension.apply(value)?,
+            None => value,
+        };
+        let target = match site.transfer? {
             Transfer::Trampoline(at) => trampolines.target(at, value)?,
             Transfer::Context(context) => Address { context, pc: value },
         };
@@ -204,9 +211,10 @@ pub(super) fn join(
     let mut profile = IndirectProfile::default();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
     let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
-    // Decoded parameter targets per (callee, register, transfer): sites sharing them
-    // decode once, and the decoded values count against one join-wide budget.
-    let mut decoded: BTreeMap<(Address, RegId, Option<Transfer>), Rc<BTreeSet<Address>>> = BTreeMap::new();
+    // Decoded parameter targets per (callee, register, transfer, extension): sites
+    // sharing them decode once, and the decoded values count against one join-wide budget.
+    type Decoding = (Address, RegId, Option<Transfer>, Option<Extension>);
+    let mut decoded: BTreeMap<Decoding, Rc<BTreeSet<Address>>> = BTreeMap::new();
     let mut parameter_values = 0usize;
     for (&function, item) in collected {
         let mut written = 0;
@@ -231,14 +239,14 @@ pub(super) fn join(
                         profile.join_limited += 1;
                         continue;
                     };
-                    let targets: BTreeSet<_> = values.into_iter().filter_map(|value| decode(site.transfer, value)).collect();
+                    let targets: BTreeSet<_> = values.into_iter().filter_map(|value| decode(site, value)).collect();
                     profile.uncorroborated += usize::from(targets.is_empty());
                     targets_seen.extend(targets.iter().copied());
                     ("indirect:field", Some(*location), Rc::new(targets))
                 }
                 Some(Origin::Parameter(reg)) => {
                     profile.parameter += 1;
-                    let key = (function, *reg, site.transfer);
+                    let key = (function, *reg, site.transfer, site.extension);
                     let targets = if let Some(targets) = decoded.get(&key) {
                         Rc::clone(targets)
                     } else {
@@ -248,7 +256,7 @@ pub(super) fn join(
                             profile.join_limited += 1;
                             continue;
                         }
-                        let targets: BTreeSet<_> = values.into_iter().flatten().filter_map(|&value| decode(site.transfer, value)).collect();
+                        let targets: BTreeSet<_> = values.into_iter().flatten().filter_map(|&value| decode(site, value)).collect();
                         targets_seen.extend(targets.iter().copied());
                         Rc::clone(decoded.entry(key).or_insert(Rc::new(targets)))
                     };
@@ -299,7 +307,6 @@ pub(super) struct Joined {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_analysis::codeptr::IndirectSite;
     use ir_core::ast::ContextId;
 
     /// Review regression: a function's indirect edges are bounded, and a complete
@@ -314,9 +321,10 @@ mod tests {
             block: BlockId(n),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Table { location, targets: targets.clone(), exhaustive: true }),
+            extension: None,
         }).collect();
         let late = at(0x9000);
-        sites.push(IndirectSite { block: BlockId(5), transfer: Some(Transfer::Context(ContextId(0))), origin: Some(Origin::Constant(late)) });
+        sites.push(IndirectSite { block: BlockId(5), transfer: Some(Transfer::Context(ContextId(0))), origin: Some(Origin::Constant(late)), extension: None });
         let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources })]);
         let Joined { edges, targets: seen, profile } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
@@ -337,9 +345,39 @@ mod tests {
             block: BlockId(n),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Field(Location::cell(0x0300_0000 + 4 * u64::from(n), 4, false))),
+            extension: None,
         }).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new() })]);
         let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
         assert!(profile.join_limited > 0 && profile.join_limited < 3000, "{profile:?}");
+    }
+
+    /// ADD4: a stored O32 word (`0x80001000`) loaded by `lw` decodes sign-extended to
+    /// the entry at `0xffffffff80001000`, and the edge names the cell it was loaded
+    /// from; through `lwu` (zero extension) the same word names no entry.
+    #[test]
+    fn field_values_decode_through_the_sites_extension() {
+        use ir_core::ast::Width;
+        let mips = |pc: u64| Address { context: ContextId(0), pc };
+        let entry = mips(0xffff_ffff_8000_1000);
+        let cell = Location::cell(0xffff_ffff_8030_0010, 4, true);
+        let site = |signed| IndirectSite {
+            block: BlockId(0),
+            transfer: Some(Transfer::Context(ContextId(0))),
+            origin: Some(Origin::Field(cell)),
+            extension: Some(Extension { signed, from: Width::B32, to: Width::B64 }),
+        };
+        let caller = mips(0xffff_ffff_8000_0400);
+        let join_with = |signed| {
+            let facts = Facts { sites: vec![site(signed)], stores: vec![(cell, 0x8000_1000)], ..Facts::default() };
+            let sources = BTreeMap::from([(BlockId(0), Pc::from(mips(0xffff_ffff_8000_0414)))]);
+            let collected = BTreeMap::from([(caller, Collected { facts, sources })]);
+            join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == entry)
+        };
+        let signed = join_with(true);
+        let [edge] = signed.edges[&caller].as_slice() else { panic!("one edge: {:?}", signed.edges) };
+        assert_eq!((Address::from(edge.target), edge.kind.as_str(), edge.location), (entry, "indirect:field", Some(cell.base)));
+        let unsigned = join_with(false);
+        assert!(unsigned.edges.get(&caller).is_none_or(Vec::is_empty) && unsigned.profile.uncorroborated == 1);
     }
 }

@@ -207,7 +207,7 @@ fn window(blocks: Vec<Block>, returns: Vec<Width>) -> Lifted {
             blocks,
         },
         provenance: BTreeMap::new(),
-        direct_call: None,
+        direct_call: None, computed_call: None,
         len: 1,
     }
 }

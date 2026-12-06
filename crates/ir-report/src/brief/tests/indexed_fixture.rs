@@ -106,6 +106,88 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
 }
 
 #[test]
+fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResult {
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @CallCallbacks() -> () {
+        entry:
+            %ptr: bv32 = read_mem[bv32, le, align=4] 0x3005d90:bv32
+            %field: bv32 = add %ptr, 0xac:bv32
+            %payload: bv32 = read_mem[bv32, le, align=4] %field
+            write_mem[bv32, le, align=4] 0x30022c4:bv32, %payload
+            call 1:bv32, 0x8000024:bv32, computed
+        computed:
+            call 1:bv32, %ptr, done
+        done: ret
+    }")?);
+    discovery.provenance.insert(ENTRY, [
+        (Site::Term(BlockId(0)), vec![
+            SourceInst { address: at(0x10), bytes: Box::new([0x00, 0xf0]) },
+            SourceInst { address: at(0x12), bytes: Box::new([0x08, 0xf8]) },
+        ].into()),
+        (Site::Term(BlockId(1)), vec![source(0x14)].into()),
+    ].into());
+    discovery.functions.insert(at(0x24), parse("fn @_call_via_r0() -> () {
+        entry:
+            %target: bv32 = read_reg[0, bv32]
+            indirect_jump 1:bv32, %target
+    }")?);
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let digest = "1234567890abcdef1234567890abcdef12345678";
+    let calls = [
+        (0x10, "indirect:field", Some(0x300_22c4)),
+        (0x10, "indirect:param", None),
+        (0x12, "indirect:constant", None), // Not a call source: the second halfword of BL.
+        (0x14, "indirect:table_run", Some(0x300_22c4)),
+        (0x14, "indirect:table", Some(0x300_22c4)),
+        (0x14, "indirect:constant", None),
+        (0x16, "indirect:constant", None), // Not the current listing's site.
+    ].into_iter().map(|(pc, kind, location)| ir_index::CallEdge {
+        target: at(0x40).into(), kind: kind.into(), source: at(pc).into(), location, reads: None,
+    }).collect();
+    let snapshot = Index {
+        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
+            view: "canonical".into(), ..Header::default() },
+        functions: vec![
+            FunctionSummary { entry: ENTRY.into(), name: "CallCallbacks".into(), calls, ..Default::default() },
+            FunctionSummary { entry: at(0x40).into(), name: "Callback".into(), ..Default::default() },
+        ],
+        objects: vec![
+            ObjectName { base: 0x300_22c0, size: 8, name: "gMain".into() },
+            ObjectName { base: 0x300_5d90, size: 0, name: "gSaveBlock2Ptr".into() },
+        ],
+        ..Default::default()
+    };
+    let mut wire = Vec::new();
+    snapshot.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), digest, "gba", "aapcs")?;
+    let names = BTreeMap::from([(at(0x24), "_call_via_r0".into())]);
+    let mut live = input(&discovery, &analysis);
+    live.image.digest = Some(digest);
+    live.supplements = Supplements { index: Some(&index), names: Some(&names), ..Default::default() };
+    let mut out = Vec::new();
+    write(&mut out, &live)?;
+    let out = String::from_utf8(out)?;
+    let (_, summary) = out.split_once("Global accesses").ok_or("missing global accesses")?;
+    let (globals, l1) = summary.split_once("\nL1 @").ok_or("missing L1")?;
+    for label in ["0x30022c4 (gMain+0x4):bv32", "pointer-cell 0x3005d90 (gSaveBlock2Ptr):bv32", "+0xac:bv32"] {
+        assert!(globals.contains(label), "missing {label}: {globals}");
+    }
+    for annotation in ["addr=0x30022c4 (gMain+0x4)", "addr=0x3005d90 (gSaveBlock2Ptr)"] {
+        assert!(l1.lines().any(|line| line.contains("_mem[") && line.contains(annotation)), "{l1}");
+    }
+    let direct = l1.lines().find(|line| line.contains("call 1:bv32, 0x08000024")).ok_or("missing trampoline call")?;
+    assert!(direct.contains("@0x8000010/1+0x8000012/1") && direct.contains("_call_via_r0")
+        && direct.contains("indirect:field (corroborated) from 0x30022c4 (gMain+0x4)")
+        && direct.contains("indirect:param (corroborated)") && direct.contains("\"Callback\""), "{direct}");
+    let computed = l1.lines().find(|line| line.contains("call 1:bv32, %")).ok_or("missing computed call")?;
+    for evidence in ["indirect:table_run (corroborated)", "indirect:table (exhaustive)", "indirect:constant (exhaustive)"] {
+        assert!(computed.contains(evidence), "{computed}");
+    }
+    assert_eq!(l1.matches("indexed indirect:constant").count(), 1, "{l1}");
+    Ok(())
+}
+
+#[test]
 fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     const CELL: u64 = 0x0300_5d8c;
     let (target, relay, leaf) = (at(0x24), at(0x100), at(0x200));

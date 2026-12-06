@@ -77,7 +77,7 @@ entry:
             provenance.insert(Site::Inst(block_id, i), source(i));
         }
     }
-    Ok(Some(Lifted { function, provenance, direct_call: None, len: 4 }))
+    Ok(Some(Lifted { function, provenance, direct_call: None, computed_call: None, len: 4 }))
 }
 
 fn root(entry: Address, readonly: &[(u64, &[u8])]) -> Result<Discovery, String> {
@@ -187,7 +187,7 @@ two:
         let limits = Limits { max_functions: 1, ..Limits::default() };
         discover(&[addr], &AAPCS, &[], limits, |target| {
             if target == GETTER {
-                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, len: 4 }))
+                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, computed_call: None, len: 4 }))
             } else {
                 lift(target)
             }
@@ -234,7 +234,7 @@ done:
         let limits = Limits { max_functions: 1, ..Limits::default() };
         discover(&[addr], &AAPCS, &[], limits, |target| {
             if target == GETTER {
-                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, len: 4 }))
+                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, computed_call: None, len: 4 }))
             } else {
                 lift(target)
             }

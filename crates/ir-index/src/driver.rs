@@ -27,10 +27,11 @@ macro_rules! query_usage {
         --include-local            Show non-call transfers (only with --callees)\n    \
         --find PATTERN             Case-insensitive substring over function and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
-        --indirect-tables          Code-pointer tables and fields indirect calls load from, with targets\n    \
-        Witness filters (only for --who-touches / --global-struct):\n      \
-        --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      \
-        --all-witnesses            Show every matching witness instead of limiting samples\n      \
+        --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
+        --witness-limit N          Show up to N witnesses per field, or N sites and targets per location\n                                   \
+        (default 3; 0 counts only)\n      \
+        --all-witnesses            Show every witness (also with --indirect-tables)\n    \
+        Further witness filters (only for --who-touches / --global-struct):\n      \
         --include-possible         Show possible strided overlaps and anchored unknown addresses\n      \
         --reads-only | --writes-only\n      \
         --offset +0xN              Match exact field starts: from the selector base for direct\n                                \
@@ -125,7 +126,7 @@ impl IndexOptions {
         let mut result = Self::default();
         let mut rest = Vec::new();
         let mut build = false;
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             let flag = arg.to_str().unwrap_or("");
             let mut value = || {
@@ -160,7 +161,13 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
-                "--stats" | "--failures" | "--indirect-tables" => result.queries.push((flag.into(), None)),
+                "--stats" | "--failures" => result.queries.push((flag.into(), None)),
+                "--indirect-tables" => {
+                    let selector = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {
+                        Some(args.next().expect("peeked selector").into_string().map_err(|_| format!("{flag} requires UTF-8"))?)
+                    } else { None };
+                    result.queries.push((flag.into(), selector));
+                }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
                 | "--top-globals" | "--find" | "--function" => {
                     let query = value()?
@@ -231,10 +238,14 @@ impl IndexOptions {
         if result.include_local && !result.queries.iter().any(|(flag, _)| flag == "--callees") {
             return Err("--include-local requires --callees".into());
         }
-        if result.witnesses != WitnessOptions::default()
-            && !result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"))
-        {
+        let globals = result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"));
+        let tables = result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
+        if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
+            || result.witnesses.offset.is_some()) {
             return Err("witness filters require --who-touches or --global-struct".into());
+        }
+        if !globals && !tables && (result.witnesses.all || result.witnesses.limit.is_some()) {
+            return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct or --indirect-tables".into());
         }
         if result.witnesses.all && result.witnesses.limit.is_some() {
             return Err("--all-witnesses and --witness-limit are mutually exclusive".into());

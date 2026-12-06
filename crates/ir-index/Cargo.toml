@@ -5,6 +5,9 @@ edition.workspace = true
 
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
+arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
+arch-x86 = { path = "../lifters/arch-x86" }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
@@ -14,8 +17,6 @@ serde_json = "1.0"
 tempfile = "=3.27.0"
 
 [dev-dependencies]
-arch-gba = { path = "../lifters/arch-gba" }
-arch-mips = { path = "../lifters/arch-mips" }
 ir-eval = { path = "../ir-eval" }
 
 [lints]

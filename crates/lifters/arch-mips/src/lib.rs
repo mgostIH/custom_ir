@@ -4,7 +4,7 @@
 //! boundaries, not a simulation of the CP0 exception vector, EPC/BD, caches or TLB.
 //! COP1 contexts assume CU1 is enabled. `MIPS` selects Status.FR=0 (O32 pairs);
 //! `MIPS_FR1` selects FR=1. A privileged status transition requires a new context.
-use arch_common::{Abi, DirectCall, Lifted, Lifter, RegDesc, Window};
+use arch_common::{Abi, ComputedCall, DirectCall, Lifted, Lifter, RegDesc, Window};
 use build::{Builder, Val, lit};
 use ir_core::{
     ast::*,
@@ -190,13 +190,16 @@ fn word(bytes: &[u8]) -> Result<u32, String> {
             .ok_or("truncated MIPS instruction or delay slot")?,
     ))
 }
+/// The calls the control transfer makes: a direct call (`jal`, `bal`, ... linking `$ra`)
+/// or a computed call (`jalr` linking `$ra`, through the target register's value read
+/// before the delay slot).
 fn lift_control(
     b: &mut Builder,
     w: u32,
     ctrl: Control,
     slot: u32,
     slot_source: Bundle,
-) -> Option<DirectCall> {
+) -> (Option<DirectCall>, Option<ComputedCall>) {
     let branch = b.source.clone();
     let address = branch[0].address;
     let pc = address.pc;
@@ -223,6 +226,7 @@ fn lift_control(
     }
     // Normal branches can share the entire slot and still split to statically linkable exits:
     // the predicate is an immutable SSA snapshot, not a post-slot register read.
+    let slot_bundle = slot_source.clone();
     b.source = slot_source;
     b.set_reg(PC, lit(Width::B64, pc.wrapping_add(4)));
     // scalar() also rejects unimplemented control encodings (including coprocessor branches).
@@ -232,7 +236,7 @@ fn lift_control(
         scalar(b, slot)
     }
     if !b.live() {
-        return None;
+        return (None, None);
     }
     b.source = branch;
     if let Some(c) = cond
@@ -245,13 +249,15 @@ fn lift_control(
     }
     let block = b.current();
     b.exit(target);
-    direct
-        .filter(|_| ctrl.link == Some(31))
-        .map(|target| DirectCall {
-            block,
-            target,
-            resume,
-        })
+    // A call returns to the link it passes; a delay slot that rewrites `$ra` passes
+    // another return address, so the transfer stays a plain machine jump.
+    if ctrl.link != Some(31) || b.source_writes(&slot_bundle, RegId(31)) {
+        return (None, None);
+    }
+    match direct {
+        Some(target) => (Some(DirectCall { block, target, resume }), None),
+        None => (None, Some(ComputedCall { block, resume })),
+    }
 }
 impl Lifter for Vr4300 {
     fn register(&self, id: RegId) -> Option<RegDesc> {
@@ -268,9 +274,9 @@ impl Lifter for Vr4300 {
         let raw = word(w.bytes)?;
         let pc = w.address.pc;
         let mut b = Builder::new(bundle(w.address, &w.bytes[..4]));
-        let (len, direct_call) = if pc & 3 != 0 {
+        let (len, (direct_call, computed_call)) = if pc & 3 != 0 {
             b.trap(TrapReason::Arch(4));
-            (4, None)
+            (4, (None, None))
         } else if let Some(ctrl) = Control::decode(pc, raw) {
             let slot = word(&w.bytes[4..])?;
             let source = bundle(
@@ -286,7 +292,7 @@ impl Lifter for Vr4300 {
             if b.live() {
                 b.exit(lit(Width::B64, pc.wrapping_add(4)));
             }
-            (4, None)
+            (4, (None, None))
         };
         let (function, provenance) = b.finish();
         Ok(Lifted {
@@ -294,6 +300,7 @@ impl Lifter for Vr4300 {
             provenance,
             len,
             direct_call,
+            computed_call,
         })
     }
 }
