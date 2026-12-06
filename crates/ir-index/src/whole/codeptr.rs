@@ -10,8 +10,8 @@
 //! - `indirect:field`: code pointers stored (as constants, or by a callee storing a
 //!   parameter its callers pass code pointers in) to a writable cell the target may be
 //!   loaded from, at the same access size: corroborated, not complete.
-//! - `indirect:param`: code pointers the function's known callers pass in the register
-//!   the target comes from: corroborated, not complete (callers may be unknown).
+//! - `indirect:param`: pointers passed by known callers, or immutable words at a
+//!   table base passed by a known caller: corroborated, never a closed caller set.
 //! - `indirect:abi_candidate`: evidence that relies on open-call preservation or a
 //!   stack-frame contract. It never proves completeness or preservation.
 //!
@@ -43,8 +43,66 @@ pub const MAX_TRAMPOLINE_EVALUATIONS: usize = 1 << 17;
 /// get no corroboration (counted as `join_limited`).
 pub const MAX_FIELD_COMPARISONS: usize = 1 << 22;
 
+/// One extra discovery wave; separate bounds on scanned words and new roots.
+const MAX_PARAMETER_SEED_WORDS: usize = 1 << 16;
+const MAX_PARAMETER_SEED_ROOTS: usize = 1024;
+
 const MAX_WRITERS_PER_SITE: usize = 32;
 const MAX_WRITERS_PER_FUNCTION: usize = 4096;
+
+type TableBases = BTreeMap<(Address, RegId), BTreeMap<u64, Address>>;
+
+#[derive(Default)]
+pub(super) struct ParameterSeeds {
+    bases: TableBases,
+    consumers: Vec<(Address, IndirectSite)>,
+}
+
+pub(super) struct SeedWitness {
+    pub caller: Address,
+    pub consumer: Address,
+    pub base: u64,
+    pub word: u64,
+}
+
+impl ParameterSeeds {
+    pub(super) fn record(&mut self, caller: Address, facts: Facts) {
+        for (callee, reg, base) in facts.table_arguments {
+            // Catalog callers are visited by entry; retain one witness per base.
+            self.bases.entry((callee, reg)).or_default().entry(base).or_insert(caller);
+        }
+        self.consumers.extend(facts.sites.into_iter().map(|site| (caller, site)));
+    }
+
+    pub(super) fn targets(
+        self, image: &ir_passes::ReadOnlyImage<'_>, trampolines: &Evaluations<'_>,
+        in_code: &dyn Fn(Address) -> bool, admitted: &BTreeSet<Address>, free: usize,
+    ) -> BTreeMap<Address, SeedWitness> {
+        let mut seeds = BTreeMap::new();
+        let root_limit = free.min(MAX_PARAMETER_SEED_ROOTS);
+        let mut budget = MAX_PARAMETER_SEED_WORDS;
+        'sites: for (consumer, site) in self.consumers {
+            let Some(Origin::ParameterTable(table)) = &site.origin else { continue };
+            let Some(bases) = self.bases.get(&(consumer, table.register)) else { continue };
+            for (&base, &caller) in bases {
+                if budget == 0 || seeds.len() == root_limit { break 'sites; }
+                budget -= 1; // Even a base outside immutable memory costs one attempt.
+                for (word, raw) in table.words(base, image).take(budget) {
+                    budget -= 1;
+                    let Some(target) = site.decode(raw, trampolines).filter(|&a| in_code(a)) else {
+                        if table.bounds.is_none() { break; }
+                        continue;
+                    };
+                    if !admitted.contains(&target) {
+                        seeds.entry(target).or_insert(SeedWitness { caller, consumer, base, word });
+                        if seeds.len() == root_limit { break 'sites; }
+                    }
+                }
+            }
+        }
+        seeds
+    }
+}
 
 /// One function's facts and the source PC of each indirect site.
 pub(super) struct Collected {
@@ -195,6 +253,9 @@ pub struct IndirectProfile {
     pub unclassified: usize,
     /// Parameter-derived table bases (included in `parameter`).
     pub parameter_tables: usize,
+    /// Successfully lifted independent roots added by opt-in parameter-table evidence.
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    pub parameter_seeded: usize,
     /// Rows carrying ABI-conditional (never exhaustive by itself) evidence.
     pub abi_conditional: usize,
     /// Store-side witnesses retained, and sites for which some did not fit.
@@ -222,11 +283,27 @@ pub(super) fn join(
     collected: &BTreeMap<Address, Collected>,
     trampolines: &Evaluations<'_>,
     entry: &dyn Fn(Address) -> bool,
+    image: Option<&ir_passes::ReadOnlyImage<'_>>,
 ) -> Joined {
     // Keep writer sites, not just the union of raw values per location. Share
     // the set of imported arguments across all stores of the same entry register.
     let mut params: BTreeMap<(Address, RegId), BTreeSet<u64>> = BTreeMap::new();
+    let mut table_bases: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    if image.is_some() {
+        for (&consumer, item) in collected {
+            for site in &item.facts.sites {
+                if let Some(Origin::ParameterTable(table)) = &site.origin {
+                    table_bases.entry((consumer, table.register)).or_default();
+                }
+            }
+        }
+    }
     for item in collected.values() {
+        for &(callee, reg, base) in &item.facts.table_arguments {
+            if let Some(bases) = table_bases.get_mut(&(callee, reg)) {
+                bases.insert(base);
+            }
+        }
         for &(callee, reg, value) in &item.facts.arguments {
             params.entry((callee, reg)).or_default().insert(value);
         }
@@ -321,17 +398,7 @@ pub(super) fn join(
         }
         Some((targets, witnesses, truncated, conditions))
     };
-    let decode = |site: &IndirectSite, value: u64| -> Option<Address> {
-        let value = match site.extension {
-            Some(extension) => extension.apply(value)?,
-            None => value,
-        };
-        let target = match site.transfer? {
-            Transfer::Trampoline(at) => trampolines.target(at, value)?,
-            Transfer::Context(context) => Address { context, pc: value },
-        };
-        entry(target).then_some(target)
-    };
+    let decode = |site: &IndirectSite, value: u64| site.decode(value, trampolines).filter(|&target| entry(target));
     let mut profile = IndirectProfile::default();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
     let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
@@ -462,7 +529,6 @@ pub(super) fn join(
                 Some(Origin::ParameterTable(table)) => {
                     profile.parameter += 1;
                     profile.parameter_tables += 1;
-                    profile.uncorroborated += 1;
                     row.evidence.parameter_table = Some(ParameterTable {
                         register: table.register.0, offset: table.offset, stride: table.stride,
                         base_conversion: table.base_extension.map(|ext| (ext.from.bits(), ext.to.bits(), ext.signed)),
@@ -471,8 +537,26 @@ pub(super) fn join(
                             AddressArithmetic::SignExtended { word, outer_offset } => Some((word.bits(), outer_offset)),
                         },
                     });
-                    row.reason = Some("parameter_table_contents_unknown".into());
-                    (None, None)
+                    let mut targets = BTreeSet::new();
+                    if let Some(image) = image && let Some(bases) = table_bases.get(&(function, table.register)) {
+                        for &base in bases {
+                            if parameter_values >= MAX_FIELD_COMPARISONS { break; }
+                            parameter_values += 1;
+                            for (_, raw) in table.words(base, image).take(MAX_FIELD_COMPARISONS - parameter_values) {
+                                parameter_values += 1;
+                                let Some(target) = decode(site, raw) else {
+                                    if table.bounds.is_none() { break; }
+                                    continue;
+                                };
+                                targets.insert(target);
+                            }
+                        }
+                    }
+                    profile.uncorroborated += usize::from(targets.is_empty());
+                    targets_seen.extend(targets.iter().copied());
+                    row.reason = Some(if targets.is_empty() { "parameter_table_contents_unknown" }
+                        else { "immutable_table_from_known_callers_only" }.into());
+                    (Some(EdgeKind::IndirectParam), Some(Rc::new(targets)))
                 }
                 None => {
                     profile.unclassified += 1;
@@ -591,7 +675,7 @@ mod tests {
         let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources,
             writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
-        let Joined { edges, targets: seen, profile, records } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        let Joined { edges, targets: seen, profile, records } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None);
         assert_eq!(records[&at(0x100)][4].reason.as_deref(), Some("target_budget_capped"));
         assert_eq!((profile.closed, profile.partial, profile.open), (4,0,2));
         assert_eq!((profile.edges, profile.truncated), (4 * 1024, 2));
@@ -613,7 +697,7 @@ mod tests {
             facts, sources: BTreeMap::new(), discovery: Discovered::default(),
             writer_sources: BTreeMap::new(),
         })]);
-        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None);
         assert!(joined.edges.is_empty());
         assert_eq!((joined.profile.closed, joined.profile.open, joined.profile.truncated), (MAX_FUNCTION_EDGES, 1, 1));
         let rows = &joined.records[&at(0x100)];
@@ -637,7 +721,7 @@ mod tests {
         }).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
             writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
-        let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None);
         assert!(profile.join_limited > 0 && profile.join_limited < 3000, "{profile:?}");
     }
 
@@ -663,7 +747,7 @@ mod tests {
             let sources = BTreeMap::from([(BlockId(0), Pc::from(mips(0xffff_ffff_8000_0414)))]);
             let writer_sources = BTreeMap::from([(Site::Inst(BlockId(0), 2), Pc::from(mips(0xffff_ffff_8000_0408)))]);
             let collected = BTreeMap::from([(caller, Collected { facts, sources, writer_sources, discovery: Discovered::default() })]);
-            join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == entry)
+            join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == entry, None)
         };
         let signed = join_with(true);
         let [edge] = signed.edges[&caller].as_slice() else { panic!("one edge: {:?}", signed.edges) };
@@ -700,6 +784,8 @@ mod tests {
                     IndirectSite { block: BlockId(2), transfer, extension: None, conditions: Default::default(),
                         origin: Some(Origin::ParameterTable(codeptr::ParameterTable {
                             register: RegId(4), base_extension: None, offset: 0, stride: 4, arithmetic: AddressArithmetic::Native,
+                            access: ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Big, align: 4 },
+                            address_width: ir_core::ast::Width::B64, bounds: None,
                         })) },
                 ],
                 arguments: vec![(writer, RegId(4), 0xab00_0000_0000_0300), (writer, RegId(4), callback.pc), (use_fn, RegId(4), callback.pc)],
@@ -710,7 +796,7 @@ mod tests {
                 conditions: codeptr::Conditions { stack_frame: true, open_call_preservation: false },
             }], ..Facts::default() }, BTreeMap::new(), BTreeMap::new())),
         ]);
-        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None);
         let rows = &joined.records[&use_fn];
         assert_eq!((rows[0].completeness, rows[1].completeness, rows[2].completeness),
             (Completeness::Corroborated, Completeness::Corroborated, Completeness::Open));
@@ -737,7 +823,7 @@ mod tests {
             facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
             writer_sources: BTreeMap::new(), discovery: Discovered::default(),
         })]);
-        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None);
         let row = &joined.records[&owner][0];
         assert_eq!(row.completeness, Completeness::Corroborated);
         assert_eq!(row.targets.len(), MAX_WRITERS_PER_SITE + 1);

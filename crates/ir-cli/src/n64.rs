@@ -32,6 +32,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      --index FILE: annotate brief from a matched index (report only).\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
+                     --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --rom and a project with code and immutable-boot-ranges.\n\
                      --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
@@ -273,6 +274,7 @@ pub fn run(
     let mut emit_ir = false;
     let (mut symbol, mut index_file, mut export_ir) = (None, None, None);
     let (mut verbose, mut immutable) = (false, false);
+    let mut seed_parameter_tables = false;
     let mut aligned = false;
     let mut slices = Vec::new();
     let mut slice_only = false;
@@ -298,6 +300,7 @@ pub fn run(
             Some("--index") if index_file.is_none() => index_file = Some(PathBuf::from(args.next().ok_or("--index requires a path")?)),
             Some("--verbose") if !verbose => verbose = true,
             Some("--immutable-boot-payload") if !immutable => immutable = true,
+            Some("--index-seed-parameter-tables") if !seed_parameter_tables => seed_parameter_tables = true,
             Some("--assume-aligned-loads") if !aligned => aligned = true,
             Some("--symbol") if symbol.is_none() => symbol = Some(args.next().and_then(|s| s.into_string().ok()).ok_or("--symbol needs a name")?),
             Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
@@ -369,6 +372,9 @@ pub fn run(
         summary_only,
     };
     if immutable && fixture { return Err("--immutable-boot-payload requires --rom (fixture image already immutable)".into()); }
+    if seed_parameter_tables && (index.index_out.is_none() || rom.is_none() || index.project.is_none() || immutable) {
+        return Err("--index-seed-parameter-tables requires --index-all, --rom and a project with code and immutable-boot-ranges".into());
+    }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
     if (verbose || index_file.is_some()) && output.format != Format::Brief { return Err("--verbose and --index require --format brief".into()); }
     if output.export_ir.is_some() && output.view != IrView::Canonical {
@@ -481,6 +487,9 @@ pub fn run(
     let readonly = project.filter(|p| !base_readonly.is_empty() && !p.manifest.memory.is_empty())
         .map(|p| p.readonly(base_readonly));
     let subranges = boot_subranges(project, rom)?;
+    if seed_parameter_tables && (declared_code.is_none() || subranges.is_none()) {
+        return Err("--index-seed-parameter-tables requires explicit project code and immutable-boot-ranges".into());
+    }
     if subranges.is_some() && output.export_ir.is_some() {
         return Err("standalone IR export cannot encode project boot-range assumptions".into());
     }
@@ -571,6 +580,9 @@ pub fn run(
         if let Some(project) = project {
             contracts.extend(project.manifest.contracts.iter().map(|name| format!("project:{name}")));
         }
+        if seed_parameter_tables {
+            contracts.push("parameter_table_candidate_roots".to_owned());
+        }
         let micros = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
         let mut timing = DriverTiming {
             load_us: load_started.map_or(0, |started| micros(started.elapsed())),
@@ -578,7 +590,7 @@ pub fn run(
         };
         let single = Limits { max_functions: 1, ..limits };
         let build = index.build_options(frame, &mut contracts)?;
-        let (functions, profile) = whole::build_with_options(&entries, &O32, image.readonly, limits, build, |root| {
+        let load = |root| {
             let d = scan.discover(&[root], single, |addr| {
                 let started = load_started.map(|_| Instant::now());
                 let result = decode(addr);
@@ -587,7 +599,13 @@ pub fn run(
             })?;
             timing.canonical_us = timing.canonical_us.saturating_add(micros(d.canonical_time));
             Ok(d)
-        })?;
+        };
+        let (functions, profile) = if seed_parameter_tables {
+            whole::build_with_parameter_table_seeds(&entries, &O32, image.readonly, limits, build,
+                &|target| code_end(code, target).is_some(), load)?
+        } else {
+            whole::build_with_options(&entries, &O32, image.readonly, limits, build, load)?
+        };
         let snapshot = Index {
             header: Header {
                 sha1: digest.ok_or("missing index image digest")?,
@@ -667,6 +685,7 @@ mod tests {
         for token in ["--rom", "--entry", "--fixture", "--format", "--dossier", "--emit-ir",
             "--view", "--mem2reg", "--use-summaries", "--slice", "--slice-only", "--max-functions",
             "--index-private-stack-values", "--query-index", "--who-touches", "--global-struct",
+            "--index-seed-parameter-tables",
             "--callers", "--callees", "--reads-only", "--writes-only", "--offset", "--include-possible",
             "--all-witnesses", "--witness-limit", "--project", "--index-out", "--index-all",
             "--top-globals", "--stats", "--profile-out", "START..END", "NAME", "+0x",
@@ -827,6 +846,100 @@ mod tests {
         cli(&[paths.as_slice(), &["--index-all", "--index-out", index_path.to_str().ok_or("index path")?]].concat())?;
         let selected_index = Index::read(fs::read(&index_path)?.as_slice())?;
         assert!(selected_index.header.contracts.iter().any(|c| c.contains(&format!("[{:#x},{:#x})", root+40, root+44))));
+        Ok(())
+    }
+
+    #[test]
+    fn caller_parameter_tables_only_seed_consumed_immutable_code_candidates() -> Result<(), Box<dyn Error>> {
+        let scratch = Scratch::new()?;
+        let root = fixture::ENTRY.pc;
+        let dispatcher = root + 0x40;
+        let (first, second, unrelated, denied) = (root + 0x80, root + 0x88, root + 0x90, root + 0x98);
+        let (table_a, table_b, unused) = (root + 0xc0, root + 0xd0, root + 0xd8);
+        let mut words = [0; 0xe0 / 4];
+        let jal = 0x0c00_0000 | ((dispatcher as u32 >> 2) & 0x03ff_ffff);
+        for (at, table) in [(0, table_a), (0x20, table_b)] {
+            words[at / 4..][..6].copy_from_slice(&[
+                0x3c04_8000, // lui a0, 0x8000
+                0x3c06_8000, 0x24c6_10d8, // a2 = unused, not the table operand
+                jal, 0x2484_0000 | (table as u32 & 0xffff), // a0 set in the JAL delay slot
+                0x0000_000d, // break
+            ]);
+        }
+        words[0x40 / 4..][..12].copy_from_slice(&[
+            0x27bd_ffe0, 0xafbf_001c, // save ra above the O32 outgoing argument area
+            0x0005_4080, 0x0104_4021, 0x8d19_0000, // t9 = lw(a0 + a1 * 4)
+            0xafb9_0018, 0x8fb9_0018, // private spill and reload
+            0x0320_f809, 0, // jalr t9; nop
+            0x8fbf_001c, 0x03e0_0008, 0x27bd_0020, // restore, return
+        ]);
+        for entry in [first, second, unrelated, denied] {
+            words[((entry - root) / 4) as usize] = 0x03e0_0008; // jr ra
+        }
+        words[0xc0 / 4..][..2].copy_from_slice(&[first as u32, denied as u32]);
+        words[0xd0 / 4..][..3].copy_from_slice(&[second as u32, unrelated as u32, unrelated as u32]);
+        let mut rom = vec![0; image::BOOT_START];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&(root as u32).to_be_bytes());
+        rom.extend(words.into_iter().flat_map(u32::to_be_bytes));
+
+        let rom_path = scratch.0.join("parameter.z64");
+        let index_path = scratch.0.join("parameter.index");
+        let manifest = scratch.0.join("manifest.json");
+        let facts = scratch.0.join("facts");
+        fs::create_dir(&facts)?;
+        fs::write(&rom_path, &rom)?;
+        let mut project = serde_json::json!({
+            "version": 1, "sha1": dossier::sha1_hex(arch_common::image_sha1(&rom)), "isa": "mips", "abi": "o32",
+            "code": [{"context": MIPS.0, "start": root, "end": denied}],
+            "contracts": ["immutable-boot-ranges"],
+            "memory": [
+                {"kind":"immutable","start":table_a,"end":table_a + 8},
+                {"kind":"immutable","start":table_b,"end":table_b + 4},
+                {"kind":"immutable","start":unused,"end":unused + 4},
+            ],
+        });
+        fs::write(&manifest, serde_json::to_vec(&project)?)?;
+        let entries = facts.join("entries.jsonl");
+        let caller = format!("{{\"address\":[0,{}],\"name\":\"other\"}}\n", root + 0x20);
+        fs::write(&entries, &caller)?;
+        let args = ["--rom", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?,
+            "--index-all", "--index-out", index_path.to_str().ok_or("index path")?];
+        let build = |extra: &[&str]| -> Result<Index, Box<dyn Error>> {
+            cli(&[args.as_slice(), extra].concat())?;
+            Ok(Index::read(fs::read(&index_path)?.as_slice())?)
+        };
+        let check = |index: &Index, completeness, expected: &[u64]| {
+            let f = index.functions.iter().find(|f| f.entry.1 == dispatcher).expect("dispatcher");
+            let site = f.indirect_sites.as_ref().unwrap().iter().find(|s| s.evidence.parameter_table.is_some())
+                .unwrap_or_else(|| panic!("missing parameter site: {f:?}"));
+            assert!(f.local_unresolved, "candidate roots cannot close its computed call");
+            assert!(site.evidence.conditions.stack_frame, "reloaded target relies on the frame contract");
+            assert_eq!(site.completeness, completeness, "{site:?}");
+            assert_eq!(site.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), expected, "{site:?}");
+        };
+        let has = |index: &Index, entry| index.functions.iter().any(|f| f.entry.1 == entry && f.failure.is_none());
+        let baseline = build(&[])?;
+        check(&baseline, ir_index::Completeness::Open, &[]);
+        assert!(!has(&baseline, first) && !has(&baseline, second));
+        let flag = "--index-seed-parameter-tables";
+        let seeded = build(&[flag])?;
+        check(&seeded, ir_index::Completeness::Corroborated, &[first, second]);
+        assert!(seeded.header.contracts.iter().any(|c| c == "parameter_table_candidate_roots"));
+        assert!(has(&seeded, first) && has(&seeded, second));
+        assert!(!seeded.functions.iter().any(|f| [unrelated, denied].contains(&f.entry.1)));
+        assert!(seeded.functions.iter().filter(|f| [first, second].contains(&f.entry.1)).all(|f|
+            f.diagnostics.iter().any(|note| note.contains("parameter-table candidate: caller") && note.contains("immutable word"))));
+        check(&build(&[flag, "--max-functions", "3"])?, ir_index::Completeness::Open, &[]);
+
+        // Pre-admission by project facts gives the same corroboration without seeding.
+        fs::write(&entries, format!("{caller}{{\"address\":[0,{first}],\"name\":\"one\"}}\n\
+            {{\"address\":[0,{second}],\"name\":\"two\"}}\n"))?;
+        check(&build(&[])?, ir_index::Completeness::Corroborated, &[first, second]);
+        project["contracts"] = serde_json::json!([]);
+        fs::write(&manifest, serde_json::to_vec(&project)?)?;
+        check(&build(&[])?, ir_index::Completeness::Open, &[]);
+        assert!(build(&[flag]).expect_err("seeding without an immutable contract").to_string().contains("immutable-boot-ranges"));
         Ok(())
     }
 

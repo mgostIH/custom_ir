@@ -16,7 +16,8 @@
 //! analysis proves constant, and a read-only table whose every word the proved
 //! address bounds can select decodes to a known entry. Writable fields and entry
 //! parameters only corroborate targets seen elsewhere. A parameter-derived
-//! table base identifies where to look, not any of its contents.
+//! table base identifies where to look. Words admitted as immutable at bases passed
+//! by known callers still only corroborate code-pointer candidates.
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -32,7 +33,7 @@ use ir_passes::ReadOnlyImage;
 
 use crate::{
     extract::destination,
-    frame::{Frame, Slot, SlotKind},
+    frame::{self, Frame, FrameContract, Slot, SlotKind},
     stride::{self, AddressArithmetic, IndexedObservation},
     value::{self, ValueAnalysis},
 };
@@ -135,6 +136,28 @@ pub struct ParameterTable {
     pub offset: i64,
     pub stride: i64,
     pub arithmetic: AddressArithmetic,
+    pub access: Access,
+    pub address_width: Width,
+    pub bounds: Option<(u64, u64)>,
+}
+
+impl ParameterTable {
+    /// A bounded run of admitted immutable words, never a proof of table size.
+    pub fn words<'a>(&'a self, raw_base: u64, image: &'a ReadOnlyImage<'_>) -> impl Iterator<Item = (u64, u64)> + 'a {
+        let base = self.base_extension.map_or(Some(raw_base), |ext| ext.apply(raw_base));
+        let (lo, hi) = self.bounds.unwrap_or((0, u64::MAX));
+        (lo..=hi).take(MAX_TABLE_WORDS as usize).map_while(move |index| {
+            if self.address_width.bits() > 64 || self.access.width.bits() > 64 { return None; }
+            let sum = base?.wrapping_add_signed(self.offset).wrapping_add(index.wrapping_mul(self.stride as u64));
+            let pc = match self.arithmetic {
+                AddressArithmetic::Native => sum,
+                AddressArithmetic::SignExtended { word, outer_offset } => {
+                    Extension { from: word, to: self.address_width, signed: true }.apply(sum)?.wrapping_add_signed(outer_offset)
+                }
+            } & mask(self.address_width);
+            Some((pc, image.read(pc, self.access)?.low_u64()))
+        })
+    }
 }
 
 /// Assumptions of a trace, independent of whether the origin was classified or
@@ -177,6 +200,17 @@ pub struct IndirectSite {
     pub conditions: Conditions,
 }
 
+impl IndirectSite {
+    /// Decode exactly as the consuming site does, before checking code admission.
+    pub fn decode(&self, raw: u64, trampolines: &Evaluations<'_>) -> Option<Address> {
+        let target = self.extension.map_or(Some(raw), |ext| ext.apply(raw))?;
+        match self.transfer? {
+            Transfer::Trampoline(at) => trampolines.target(at, target),
+            Transfer::Context(context) => Some(Address { context, pc: target }),
+        }
+    }
+}
+
 /// Project the low `from` bits, then sign or zero extend to `to` bits.
 /// When the widths are equal this also represents a low-bit truncation.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -210,6 +244,9 @@ pub struct Facts {
     /// Raw code-pointer values passed as constants in argument registers:
     /// (callee, register, value).
     pub arguments: Vec<(Address, RegId, u64)>,
+    /// Constant caller arguments for deferred table lookup. Do not treat
+    /// these data addresses themselves as executable entries.
+    pub table_arguments: Vec<(Address, RegId, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -375,6 +412,32 @@ impl Trampoline {
 
 /// Collects the code-pointer facts of `f` (see the module docs).
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
+    collect_impl::<false>(f, ranges, cx)
+}
+
+/// Local pre-catalog analysis for opt-in parameter-table entry seeding. It sees
+/// no callee proofs and its results must never change executable IR. As with
+/// `collect`, `f` has already been verified during discovery.
+pub fn catalog_parameter_facts(
+    f: &Function, entry: Address, abi: &Abi<'_>, image: &ReadOnlyImage<'_>,
+    contract: FrameContract, trampolines: &Evaluations<'_>,
+) -> Result<Facts, String> {
+    let mut calls = f.blocks.iter().map(|b| &b.term).filter(|term| matches!(term, Term::Call { .. })).peekable();
+    if calls.peek().is_none() {
+        return Ok(Facts::default());
+    }
+    let frame = calls.any(|term| destination(term).is_none_or(|a| trampolines.get(&a).is_some()))
+        .then(|| frame::recover_verified(f, abi, contract, Some(entry.context))).transpose()?;
+    let image = Some(image);
+    let ranges = value::analyze_registers(f, image, None, None)?;
+    let cx = Context {
+        abi, image, trampolines, frame: frame.as_ref(), closed_writes: &BTreeMap::new(),
+        entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
+    };
+    Ok(collect_impl::<true>(f, &ranges, &cx))
+}
+
+fn collect_impl<const TABLES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
     let defs = definitions(f);
     let pred = predecessors(f);
     let trace = Trace::new(f, ranges, cx, &defs, &pred);
@@ -394,20 +457,22 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
         if !ranges.reachable(id) {
             continue;
         }
-        for (index, inst) in block.insts.iter().enumerate() {
-            let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) else { continue };
-            let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
-            if let Some(raw) = trace.constant(id, value).filter(|&raw| {
-                code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
-                    .apply(raw).is_some_and(|extended| extended != raw && code(extended))
-            }) {
-                facts.stores.push((Site::Inst(id, index), location, raw));
-            } else {
-                let (root, extension, conditions) = trace.root(id, value);
-                if let Root::Register(register) = root {
-                    facts.parameter_stores.push(ParameterStore {
-                        site: Site::Inst(id, index), location, register, extension, conditions,
-                    });
+        if !TABLES_ONLY {
+            for (index, inst) in block.insts.iter().enumerate() {
+                let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) else { continue };
+                let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
+                if let Some(raw) = trace.constant(id, value).filter(|&raw| {
+                    code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
+                        .apply(raw).is_some_and(|extended| extended != raw && code(extended))
+                }) {
+                    facts.stores.push((Site::Inst(id, index), location, raw));
+                } else {
+                    let (root, extension, conditions) = trace.root(id, value);
+                    if let Root::Register(register) = root {
+                        facts.parameter_stores.push(ParameterStore {
+                            site: Site::Inst(id, index), location, register, extension, conditions,
+                        });
+                    }
                 }
             }
         }
@@ -431,7 +496,10 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
                                 Root::Value(value, at) => trace.constant(at, value),
                                 Root::Register(_) | Root::Load(_) | Root::Unknown => None,
                             });
-                        if let Some(raw) = raw.filter(|&raw| code(raw)) {
+                        if let Some(raw) = raw && cx.image.is_some_and(|image| !image.is_empty()) {
+                            facts.table_arguments.push((callee, reg, raw));
+                        }
+                        if let Some(raw) = raw.filter(|&raw| !TABLES_ONLY && code(raw)) {
                             facts.arguments.push((callee, reg, raw));
                         }
                     }
@@ -452,6 +520,9 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
                 facts.sites.push(site);
             }
         }
+    }
+    if TABLES_ONLY {
+        facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
     }
     facts
 }
@@ -830,6 +901,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                         bounds: obs.access.count_bound,
                     })
                 });
+                let access = read.access;
+                let width = self.ranges.operand(block, read.address).map(|v| v.width());
                 loaded(read, self.ranges, self.cx, indexed, &decode).or_else(|| {
                     let obs = self.indexed(at)?;
                     let (root, base_extension, base_conditions) = self.root(block, &obs.access.base);
@@ -837,6 +910,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                     conditions.stack_frame |= base_conditions.stack_frame;
                     Some(Origin::ParameterTable(ParameterTable {
                         register, base_extension, offset: obs.access.offset, stride: obs.access.stride,
+                        access, address_width: width?, bounds: obs.access.count_bound,
                         arithmetic: obs.access.arithmetic,
                     }))
                 })

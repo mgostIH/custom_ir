@@ -667,9 +667,20 @@ fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), St
     let [site] = found.sites.as_slice() else { return Err(format!("one site: {found:?}")) };
     assert_eq!(site.origin, Some(Origin::ParameterTable(ParameterTable {
         register: RegId(4), offset: 0, stride: 4, arithmetic: AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 0 },
+        access: Access { width: Width::B32, endian: Endian::Big, align: 4 }, address_width: Width::B64, bounds: None,
         base_extension: Some(Extension { from: Width::B32, to: Width::B32, signed: false }),
     })));
     assert_eq!(site.conditions, Conditions { open_call_preservation: false, stack_frame: true });
+
+    let Some(Origin::ParameterTable(table)) = site.origin else { unreachable!() };
+    let base = 0xffff_ffff_8000_3000;
+    let bytes = [0x8010_0100u32, 0x8010_0200].map(u32::to_be_bytes).concat();
+    let spans = [(base, bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    assert_eq!(table.words(0x8000_3000, &image).collect::<Vec<_>>(),
+        [(base, 0x8010_0100), (base + 4, 0x8010_0200)]);
+    let bounded = ParameterTable { bounds: Some((1, 1)), ..table };
+    assert_eq!(bounded.words(0x8000_3000, &image).collect::<Vec<_>>(), [(base + 4, 0x8010_0200)]);
 
     let wrong_order = text.replace("%again: bv32 = read_mem[bv32, be", "%again: bv32 = read_mem[bv32, le");
     assert_eq!(analyze(&wrong_order)?.sites[0].origin, None);

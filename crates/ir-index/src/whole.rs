@@ -448,11 +448,45 @@ fn collect_catalog(
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
     planning: &mut Planning,
-) -> BTreeMap<Address, CatalogEntry> {
+    seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
+) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
     let mut catalog = BTreeMap::new();
-    while let Some(entry) = pending.pop_front() {
+    let mut seed_code = seed_code;
+    let mut seeds = BTreeMap::new();
+    let mut rejected_seeds = BTreeSet::new();
+    let mut seeded = 0;
+    loop {
+        let Some(entry) = pending.pop_front() else {
+            let Some((frame, in_code)) = seed_code.take() else { break };
+            let free = limits.max_functions.saturating_sub(admitted.len());
+            if free == 0 { break; }
+            if let Some(image) = guarded.image {
+                let trampolines = catalog.iter().filter_map(|(&a, row): (&Address, &CatalogEntry)| {
+                    Some((a, row.trampoline.clone()?))
+                }).collect();
+                let evaluations = ir_analysis::codeptr::Evaluations::new(&trampolines, codeptr::MAX_TRAMPOLINE_EVALUATIONS);
+                let mut facts = codeptr::ParameterSeeds::default();
+                for (&a, item) in &mut catalog {
+                    if item.wire.failure.is_some() || (item.direct.is_empty() && !item.wire.local_unresolved) { continue; }
+                    let start = Instant::now();
+                    let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
+                        .or_else(|| load(a).ok()?.functions.remove(&a));
+                    item.times.lift += start.elapsed();
+                    let Some(body) = body else { continue };
+                    let start = Instant::now();
+                    if let Ok(local) = ir_analysis::codeptr::catalog_parameter_facts(&body, a, guarded.abi, image, frame, &evaluations) {
+                        facts.record(a, local);
+                    }
+                    item.times.abstract_analysis += start.elapsed();
+                }
+                seeds = facts.targets(image, &evaluations, in_code, &admitted, free);
+                admitted.extend(seeds.keys().copied());
+                pending.extend(seeds.keys().copied());
+            }
+            continue;
+        };
         let name = entries.get(&entry).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", entry.context.0, entry.pc));
         let mut item = CatalogEntry::new(entry, name);
         let start = Instant::now();
@@ -476,6 +510,17 @@ fn collect_catalog(
             Err(err) => item.failed(format!("discovery: {err}")),
         }
         item.times.lift += start.elapsed().saturating_sub(item.times.abstract_analysis);
+        if let Some(witness) = seeds.remove(&entry) {
+            if item.wire.failure.is_some() {
+                rejected_seeds.insert(entry);
+            } else {
+                seeded += 1;
+            }
+            item.wire.diagnostics.push(format!(
+                "parameter-table candidate: caller {}, consumer {}, base {:#x}, immutable word {:#x}",
+                address(witness.caller), address(witness.consumer), witness.base, witness.word,
+            ));
+        }
         peaks.sample("catalog",Some(entry),1);
         // Hints and witnessed external entries can add independent roots. They
         // never contribute a call graph edge or strengthen a caller's semantics.
@@ -506,7 +551,7 @@ fn collect_catalog(
             item.wire.diagnostics.push(diagnostic_message(d));
         }
     }
-    catalog
+    (catalog, rejected_seeds, seeded)
 }
 
 #[derive(Default)]
@@ -694,7 +739,26 @@ pub fn build_with_options(
     options: BuildOptions,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), load)
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, load)
+}
+
+/// Opt in to one bounded wave of independent roots from immutable table words
+/// consumed by parameter-table sites and passed by known callers. `in_code`
+/// must only admit explicitly executable addresses. This does not edit the CFG
+/// or use these candidates as semantic callees.
+pub fn build_with_parameter_table_seeds(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions,
+    in_code: &dyn Fn(Address) -> bool,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    if readonly.is_empty() {
+        return Err("parameter-table seeding requires admitted immutable data".into());
+    }
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), load)
 }
 
 fn build_cached(
@@ -704,6 +768,7 @@ fn build_cached(
     limits: Limits,
     options: BuildOptions,
     mut cache: cache::Cache,
+    seed_code: Option<&dyn Fn(Address) -> bool>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, cache: _ } = options;
@@ -716,14 +781,16 @@ fn build_cached(
     peaks.sample("image_loaded",None,0);
     let guarded = specialization::RegisterContext { abi, image };
     let mut planning = Planning::default();
-    let catalog = collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded, &mut planning);
+    let seed_code = seed_code.map(|in_code| (frame_contract, in_code));
+    let (catalog, rejected_seeds, seeded) =
+        collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded, &mut planning, seed_code);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
         .filter_map(|(&a, item)| Some((a, item.trampoline.clone()?))).collect();
-    let known_entry = |a: Address| indices.contains_key(&a);
-    let entry_pcs: BTreeSet<u64> = indices.keys().map(|a| a.pc).collect();
+    let known_entry = |a: Address| indices.contains_key(&a) && !rejected_seeds.contains(&a);
+    let entry_pcs: BTreeSet<u64> = indices.keys().filter(|a| !rejected_seeds.contains(*a)).map(|a| a.pc).collect();
     let known_entry_pc = |pc: u64| entry_pcs.contains(&pc);
     let code_value = |value: u64| (abi.code_pointer)(value).is_some_and(known_entry);
     let dead_transfers: BTreeSet<(Address, BlockId)> = addresses.iter().zip(&catalog)
@@ -1088,7 +1155,7 @@ fn build_cached(
     profile.canonical_cache = cache.finish();
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
-    let joined = codeptr::join(&collected, &evaluations, &known_entry);
+    let joined = codeptr::join(&collected, &evaluations, &known_entry, image);
     // Continuation reads are not analyzed at indirect call sites: caller-dead
     // conclusions for their targets would not cover these callers, written or not.
     for &target in &joined.targets {
@@ -1099,6 +1166,7 @@ fn build_cached(
     }
     for (a, sites) in joined.records { catalog[indices[&a]].wire.indirect_sites = Some(sites); }
     profile.indirect = joined.profile;
+    profile.indirect.parameter_seeded = seeded;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
     Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
 }
