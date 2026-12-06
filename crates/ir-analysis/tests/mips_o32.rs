@@ -95,6 +95,74 @@ fn cop1_word_transfers_only_demand_retained_bits_when_consumed() -> Result<(), S
 }
 
 #[test]
+fn cop1_word_transfer_flushed_after_alignment_branch_is_not_an_input() -> Result<(), String> {
+    let f = lift(&[
+        0xc4a4_0000, // lwc1 f4, 0(a1)
+        0xe484_0000, // swc1 f4, 0(a0)
+        0x03e0_0008, // jr ra
+        0,
+    ])?;
+    let fs = BTreeMap::from([(ENTRY, f)]);
+    let analysis = analyze(&fs, &O32)?;
+    let f4 = RegId(arch_mips::FPR0.0 + 4);
+    assert!(!analysis.signatures[&ENTRY].inputs.contains_key(&f4), "{}", fs[&ENTRY]);
+    assert!(analysis.closed_writes[&ENTRY].contains(&f4));
+    let effects = summarize(&fs, &analysis, &O32)?;
+    assert!(effects[&ENTRY].raw_register_inputs.contains(&f4));
+    assert!(effects[&ENTRY].trap);
+    Ok(())
+}
+
+#[test]
+fn cross_block_splice_requires_an_unchanged_snapshot_on_every_path() -> Result<(), String> {
+    for (intervening, expected) in [
+        ("", false),
+        ("write_reg[39, bv64] %cell", false),
+        ("write_reg[39, bv64] 0:bv64", true),
+        ("barrier[fence]", true),
+    ] {
+        let f = parse(&format!("fn @snapshot(%cond: bv1) -> () {{
+            entry:
+                %old: bv64 = read_reg[39, bv64]
+                %hi: bv32 = extract[32, bv32] %old
+                %cell: bv64 = concat %hi, 1:bv32
+                br_if %cond, bypass, other
+            bypass:
+                jump commit
+            other:
+                {intervening}
+                jump commit
+            commit:
+                write_reg[39, bv64] %cell
+                ret
+        }}"))?;
+        let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+        assert_eq!(a.signatures[&ENTRY].inputs.contains_key(&RegId(39)), expected, "{intervening}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cop1_join_demands_only_the_bits_consumed_after_the_join() -> Result<(), String> {
+    for (lo, expected) in [(0, false), (32, true)] {
+        let f = parse(&format!("fn @snapshot(%cond: bv1) -> (bv32) {{
+            entry:
+                %old: bv64 = read_reg[39, bv64]
+                %hi: bv32 = extract[32, bv32] %old
+                %cell: bv64 = concat %hi, 1:bv32
+                write_reg[39, bv64] %cell
+                br_if %cond, join(%cell), join(0:bv64)
+            join(%arg: bv64):
+                %word: bv32 = extract[{lo}, bv32] %arg
+                ret %word
+        }}"))?;
+        let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+        assert_eq!(a.signatures[&ENTRY].inputs.contains_key(&RegId(39)), expected, "extract at {lo}");
+    }
+    Ok(())
+}
+
+#[test]
 fn cop1_splice_does_not_hide_a_reused_snapshot() -> Result<(), String> {
     for (between, observe) in [
         ("write_reg[39, bv64] 0:bv64", ""),

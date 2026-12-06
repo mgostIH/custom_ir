@@ -1,9 +1,11 @@
 //! Bit-level entry demand for register self-splices, such as a COP1 word
-//! transfer which writes one half of a physical FPR cell. This changes only
-//! signature liveness; it does not change the IR or prove call preservation.
+//! transfer which writes one half of a physical FPR cell. This changes
+//! signature liveness and full-definition kills, not raw effects or executable IR.
 use super::opaque;
 use ir_core::{ast::*, provenance::Site};
 use std::collections::{BTreeMap, HashMap};
+
+const MAX_SNAPSHOT_EDGES: usize = 250_000;
 
 #[derive(Default)]
 pub(super) struct RegUses {
@@ -16,10 +18,37 @@ fn low_mask(bits: u16) -> u64 {
 }
 
 #[derive(Clone, Copy)]
+enum Source<'a> {
+    Inst(Site, &'a Inst),
+    Param(usize, usize),
+}
+
+#[derive(Clone, Copy)]
 struct Definition<'a> {
     width: Width,
-    source: Option<(Site, &'a Inst)>,
+    source: Option<Source<'a>>,
     demanded: u64,
+}
+
+impl<'a> Definition<'a> {
+    fn inst(self) -> Option<(Site, &'a Inst)> {
+        let Some(Source::Inst(site, inst)) = self.source else { return None };
+        Some((site, inst))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    site: Site,
+    reg: RegId,
+    width: Width,
+    lo: u16,
+}
+
+impl Snapshot {
+    fn matches(self, operand: &Operand, bits: u16, defs: &HashMap<ValueId, Definition<'_>>) -> bool {
+        slice_read(defs, operand, self.lo, bits) == Some(self)
+    }
 }
 
 fn narrow_plumbing(inst: &Inst) -> bool {
@@ -40,11 +69,110 @@ fn demand(defs: &mut HashMap<ValueId, Definition<'_>>, work: &mut Vec<(ValueId, 
     }
 }
 
+#[derive(Default)]
+struct Predecessors<'a> {
+    incoming: Vec<Vec<(usize, &'a Edge)>>,
+    // Position just after the last write/opaque operation in a block.
+    written: HashMap<(usize, RegId), usize>,
+    opaque: Vec<usize>,
+    seen: Vec<usize>,
+    stack: Vec<usize>,
+    next_stamp: usize,
+    remaining: usize,
+}
+
+impl<'a> Predecessors<'a> {
+    fn new(f: &'a Function) -> Self {
+        let len = f.blocks.len();
+        let mut cfg = Self {
+            incoming: vec![Vec::new(); len],
+            opaque: vec![0; len],
+            seen: vec![0; len],
+            remaining: MAX_SNAPSHOT_EDGES,
+            ..Self::default()
+        };
+        for (n, b) in f.blocks.iter().enumerate() {
+            for (j, i) in b.insts.iter().enumerate() {
+                if let Op::WriteReg(reg, _) = i.op { cfg.written.insert((n, reg), j + 1); }
+                if opaque(&i.op) { cfg.opaque[n] = j + 1; }
+            }
+            if matches!(b.term, Term::Call { .. }) { cfg.opaque[n] = usize::MAX; }
+            for edge in b.term.edges() { cfg.incoming[edge.block.0 as usize].push((n, edge)); }
+        }
+        cfg
+    }
+
+    fn freshness(&mut self, snapshot: Snapshot, bits: u16, to: usize, f: &Function, defs: &HashMap<ValueId, Definition<'_>>) -> bool {
+        let Site::Inst(from, read) = snapshot.site else { unreachable!("register read") };
+        let from = from.0 as usize;
+        if self.remaining == 0 { return false; }
+        // SSA dominance proves the read executes on reaching the write. A
+        // reverse walk checks every path since the *last* execution of the
+        // read, including possible loop backedges after the write itself.
+        self.next_stamp += 1;
+        self.stack.clear();
+        self.stack.push(to);
+        while let Some(block) = self.stack.pop() {
+            for &(p, _) in &self.incoming[block] {
+                let Some(remaining) = self.remaining.checked_sub(1) else { return false };
+                self.remaining = remaining;
+                if self.seen[p] == self.next_stamp { continue; }
+                let write = self.written.get(&(p, snapshot.reg)).copied().unwrap_or(0);
+                let host = self.opaque[p];
+                if p == from && read >= write.max(host) { continue; }
+                if write > host && snapshot.matches(&f.blocks[p].insts[write - 1].args[0], bits, defs) {
+                    // A previously committed copy of these exact SSA bits is
+                    // also an authoritative snapshot, even after other writes.
+                    continue;
+                }
+                if p == from || p == 0 || write.max(host) != 0 { return false; }
+                self.seen[p] = self.next_stamp;
+                self.stack.push(p);
+            }
+        }
+        true
+    }
+}
+
 fn operand_width(defs: &HashMap<ValueId, Definition<'_>>, operand: &Operand) -> Width {
     match operand {
         Operand::Imm(bits) => bits.width(),
         Operand::Value(id) => defs[id].width,
     }
+}
+
+// Follow a whole fragment to a register read without changing its bit order.
+// A slice that crosses a concat boundary is not a single fragment.
+fn slice_read<'a>(
+    defs: &HashMap<ValueId, Definition<'a>>, mut operand: &'a Operand, mut lo: u16, bits: u16,
+) -> Option<Snapshot> {
+    for _ in 0..32 {
+        let Operand::Value(id) = operand else { return None };
+        let (site, inst) = defs[id].inst()?;
+        match inst.op {
+            Op::ReadReg(reg, width) => return Some(Snapshot { site, reg, width, lo }),
+            Op::Extract { lo: at, .. } => lo += at,
+            Op::Trunc(_) => (),
+            Op::ZExt(_) | Op::SExt(_) => {
+                if lo + bits > operand_width(defs, &inst.args[0]).bits() { return None; }
+            }
+            Op::Concat => {
+                let low = operand_width(defs, &inst.args[1]).bits();
+                if lo + bits <= low {
+                    operand = &inst.args[1];
+                    continue;
+                }
+                if lo < low { return None; }
+                lo -= low;
+            }
+            Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+            | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..)
+            | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_)
+            | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => return None,
+        }
+        operand = &inst.args[0];
+    }
+    None
 }
 
 impl RegUses {
@@ -55,21 +183,24 @@ impl RegUses {
         let entry = |width| Definition { width, source: None, demanded: 0 };
         let mut defs: HashMap<_, _> = f.params.iter().map(|p| (p.id, entry(p.width))).collect();
         for (n, b) in f.blocks.iter().enumerate() {
-            defs.extend(b.params.iter().map(|p| (p.id, entry(p.width))));
+            defs.extend(b.params.iter().enumerate().map(|(i, p)| (p.id, Definition {
+                source: Some(Source::Param(n, i)),
+                ..entry(p.width)
+            })));
             for (j, i) in b.insts.iter().enumerate() {
-                let source = narrow_plumbing(i).then_some((Site::Inst(BlockId(n as u32), j), i));
+                let source = narrow_plumbing(i).then_some(Source::Inst(Site::Inst(BlockId(n as u32), j), i));
                 for result in &i.results {
                     defs.insert(result.id, Definition { source, ..entry(result.width) });
                 }
             }
         }
         let producer = |operand: &Operand| match operand {
-            Operand::Value(id) => defs[id].source,
+            Operand::Value(id) => defs[id].inst(),
             Operand::Imm(_) => None,
         };
         let mut info = Self::default();
+        let mut predecessors = None;
         for (n, b) in f.blocks.iter().enumerate() {
-            if !b.insts.iter().any(|i| i.op == Op::Concat) { continue; }
             let block = BlockId(n as u32);
             let mut last_write = HashMap::new();
             let mut after_host = 0;
@@ -80,21 +211,20 @@ impl RegUses {
                 let Some((_, concat)) = producer(&i.args[0]).filter(|(_, i)| i.op == Op::Concat) else { continue };
                 let mut retained = 0;
                 for (part, operand) in concat.args.iter().enumerate() {
-                    let Some((_, extract)) = producer(operand) else { continue };
-                    let (lo, part_width) = if let Op::Extract { lo, width } = extract.op {
-                        (lo, width)
-                    } else if let Op::Trunc(width) = extract.op {
-                        (0, width)
-                    } else {
-                        continue;
-                    };
-                    let at = if part == 0 { width.bits() - part_width.bits() } else { 0 };
-                    if lo == at
-                        && let Some((Site::Inst(from, read), source)) = producer(&extract.args[0])
-                        && source.op == Op::ReadReg(reg, width)
-                        && from == block && read >= after_host.max(after_write)
+                    let bits = operand_width(&defs, operand).bits();
+                    let Some(snapshot) = slice_read(&defs, operand, 0, bits) else { continue };
+                    let Site::Inst(from, read) = snapshot.site else { unreachable!("register read") };
+                    let at = if part == 0 { width.bits() - bits } else { 0 };
+                    let after = after_host.max(after_write);
+                    if snapshot.lo == at && snapshot.reg == reg && snapshot.width == width
+                        && (from == block && read >= after
+                            || after_write > after_host
+                                && snapshot.matches(&b.insts[after_write - 1].args[0], bits, &defs)
+                            || from != block && after == 0
+                                && predecessors.get_or_insert_with(|| Predecessors::new(f))
+                                    .freshness(snapshot, bits, n, f, &defs))
                     {
-                        retained |= low_mask(part_width.bits()) << lo;
+                        retained |= low_mask(bits) << at;
                     }
                 }
                 if retained != 0 { info.writes.insert(Site::Inst(block, j), !retained); }
@@ -114,10 +244,29 @@ impl RegUses {
                 };
                 for arg in &i.args { demand(&mut defs, &mut work, arg, bits); }
             }
-            b.term.visit_operands(|arg| demand(&mut defs, &mut work, arg, u64::MAX));
+            // Edge operands carry only the demand on their target block
+            // parameter, not all the bits of every forwarded SSA value.
+            let mut used = |arg: &Operand| demand(&mut defs, &mut work, arg, u64::MAX);
+            match &b.term {
+                Term::Return(args) => args.iter().for_each(used),
+                Term::BranchIf { cond, .. } => used(cond),
+                Term::IndirectJump { context, target } | Term::Call { context, target, .. } => {
+                    used(context);
+                    used(target);
+                }
+                Term::Jump(_) | Term::TrapExit(_) => (),
+            }
         }
         while let Some((id, bits)) = work.pop() {
-            let (_, inst) = defs[&id].source.expect("tracked producer");
+            let inst = match defs[&id].source.expect("tracked producer") {
+                Source::Inst(_, inst) => inst,
+                Source::Param(block, param) => {
+                    for &(_, edge) in &predecessors.get_or_insert_with(|| Predecessors::new(f)).incoming[block] {
+                        demand(&mut defs, &mut work, &edge.args[param], bits);
+                    }
+                    continue;
+                }
+            };
             let demands = match inst.op {
                 Op::ReadReg(..) => continue,
                 Op::Concat => {
@@ -142,7 +291,7 @@ impl RegUses {
             for (arg, bits) in inst.args.iter().zip(demands) { demand(&mut defs, &mut work, arg, bits); }
         }
         for def in defs.into_values() {
-            if let Some((site, inst)) = def.source && matches!(inst.op, Op::ReadReg(..)) {
+            if let Some((site, inst)) = def.inst() && matches!(inst.op, Op::ReadReg(..)) {
                 info.reads.insert(site, def.demanded);
             }
         }
