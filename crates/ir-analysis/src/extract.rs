@@ -41,6 +41,17 @@ pub(crate) struct ExtractContext<'a> {
     pub immutable_literals: &'a BTreeMap<Site, ImmutableLiteral>,
     pub stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
     pub canonical_blocks: Option<&'a [BlockId]>,
+    /// Code-pointer facts of an index's catalog; `None` marks no constant as code.
+    pub code: Option<&'a CodeFacts<'a>>,
+}
+
+/// Code-pointer facts of an index's catalog for type extraction.
+pub struct CodeFacts<'a> {
+    /// Values that are code pointers to known entries: their immutable literals are code.
+    pub value: &'a dyn Fn(u64) -> bool,
+    /// Indirect terminators `(function, canonical block)` proved to have no feasible
+    /// target: never taken, so they require nothing of their target.
+    pub dead: &'a dyn Fn(Address, BlockId) -> bool,
 }
 
 type Regs = BTreeSet<RegId>;
@@ -62,6 +73,37 @@ pub fn destination(term: &Term) -> Option<Address> {
         })
     } else {
         None
+    }
+}
+
+/// The value an indirect transfer target is derived from by clearing mode or alignment
+/// bits (an `and` with an alignment mask, or a mode-selected choice of them); otherwise
+/// the target value itself. Other arithmetic does not preserve a pointer.
+fn transfer_root(defs: &BTreeMap<ValueId, &Inst>, target: &Operand) -> Option<ValueId> {
+    // Clears some of the three lowest bits, from bit 0 up, and nothing else.
+    let alignment = |operand: &Operand| match operand {
+        Operand::Imm(bits) => {
+            let width = u32::from(bits.width().bits());
+            let all = u64::MAX >> (64 - width.min(64));
+            let cleared = !bits.low_u64() & all;
+            width <= 64 && (1..8).contains(&cleared) && (cleared + 1).is_power_of_two()
+        }
+        Operand::Value(_) => false,
+    };
+    let constant = |operand: &Operand| match operand {
+        Operand::Imm(_) => alignment(operand),
+        Operand::Value(id) => defs.get(id).is_some_and(|inst| {
+            inst.op == Op::Select && matches!(inst.args.as_slice(), [_, yes, no] if alignment(yes) && alignment(no))
+        }),
+    };
+    let &Operand::Value(mut id) = target else { return None };
+    loop {
+        let Some(inst) = defs.get(&id).filter(|inst| inst.op == Op::Binary(Binary::And)) else { return Some(id) };
+        let next = match inst.args.as_slice() {
+            [Operand::Value(value), mask] | [mask, Operand::Value(value)] if constant(mask) => *value,
+            [_, _] | [] | [_] | [_, _, _, ..] => return Some(id),
+        };
+        id = next;
     }
 }
 fn ordinary_exit(t: &Term) -> bool {
@@ -732,7 +774,7 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    ExtractContext { indexed, ranges, immutable_literals, stateful, canonical_blocks }: ExtractContext<'_>,
+    ExtractContext { indexed, ranges, immutable_literals, stateful, canonical_blocks, code }: ExtractContext<'_>,
     provenance: Option<&Provenance>,
 ) -> Local {
     let mut x = Extract {
@@ -834,7 +876,13 @@ pub(crate) fn extract(
                     x.require(val, Tag::Pointer, Weak, &origins);
                 }
                 regs.insert(r, val);
-            } else if !immutable_literals.contains_key(&site) {
+            } else if let Some(literal) = immutable_literals.get(&site) {
+                // An immutable word holding a known entry: a code pointer value.
+                if code.is_some_and(|code| literal.value.width() == abi.pointer_width && (code.value)(literal.value.low_u64())) {
+                    let (result, origins) = (x.ids[&i.results[0].id], x.sources.at(site));
+                    x.produce(result, Tag::CodePointer, Weak, &origins);
+                }
+            } else {
                 x.ordinary(i, site);
                 if opaque(&i.op) {
                     regs.clear();
@@ -842,7 +890,17 @@ pub(crate) fn extract(
             }
         }
         match &bb.term {
-            Term::Call { .. } => {
+            Term::Call { target, .. } => {
+                if destination(&bb.term).is_none() {
+                    // A computed call target is a code pointer, and so is the value
+                    // it is derived from by clearing mode or alignment bits.
+                    let node = match transfer_root(&x.defs, target) {
+                        Some(id) => x.ids[&id],
+                        None => x.arg(target),
+                    };
+                    let origins = x.sources.at(Site::Term(block));
+                    x.require(node, Tag::CodePointer, Strong, &origins);
+                }
                 let footprint = call_interfaces.interface(block, &bb.term);
                 let mut sig = Signature::default();
                 for &r in &footprint.inputs {
@@ -886,6 +944,17 @@ pub(crate) fn extract(
                 let v = x.arg(cond);
                 let origins = x.sources.at(Site::Term(block));
                 x.require(v, Tag::Boolean, Strong, &origins);
+            }
+            Term::IndirectJump { .. } if code.is_some_and(|code| {
+                (code.dead)(key, canonical_blocks.map_or(block, |blocks| blocks[block.0 as usize]))
+            }) => {}
+            Term::IndirectJump { target, .. } if !frame.machine_returns.contains_key(&block) => {
+                let node = match transfer_root(&x.defs, target) {
+                        Some(id) => x.ids[&id],
+                        None => x.arg(target),
+                    };
+                let origins = x.sources.at(Site::Term(block));
+                x.require(node, Tag::CodePointer, Strong, &origins);
             }
             Term::IndirectJump { .. } | Term::Jump(_) | Term::TrapExit(_) => {}
         }
@@ -1061,6 +1130,7 @@ mod tests {
                 immutable_literals: &BTreeMap::new(),
                 stateful: None,
                 canonical_blocks: Some(&sliced.canonical_blocks),
+                code: None,
             },
             Some(&sliced.provenance),
         );

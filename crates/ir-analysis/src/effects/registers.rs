@@ -91,6 +91,15 @@ fn mask(set: &BTreeSet<RegId>, slab: &[RegId]) -> u64 {
     })
 }
 
+/// What discovery established about one function's transfers.
+#[derive(Clone, Copy)]
+pub(crate) struct Exits<'d> {
+    /// The function has unresolved local transfers.
+    pub incomplete: bool,
+    /// Indirect terminators proved to have no feasible target (unreachable).
+    pub dead: &'d dyn Fn(BlockId) -> bool,
+}
+
 impl<'a> Graph<'a> {
     pub(crate) fn track(&mut self, regs: &[RegId]) {
         self.bank.extend(regs);
@@ -98,7 +107,7 @@ impl<'a> Graph<'a> {
 
     pub(crate) fn add(
         &mut self, f: &Function, ranges: Option<&ValueAnalysis>, frame: Option<&Frame>,
-        memory: MemoryContract, incomplete: bool, mut target: impl FnMut(BlockId) -> Target<'a>,
+        memory: MemoryContract, exits: Exits<'_>, mut target: impl FnMut(BlockId) -> Target<'a>,
     ) {
         self.scanned = f.blocks.iter().fold(self.scanned, |n, b| n.saturating_add(1 + b.insts.len()));
         if self.scanned > MAX_WORK { return; }
@@ -107,7 +116,7 @@ impl<'a> Graph<'a> {
         for (i, block) in f.blocks.iter().enumerate() {
             let id = BlockId(i as u32);
             let start = self.accesses.len();
-            if i == 0 && incomplete { self.accesses.push(Access::Observe); }
+            if i == 0 && exits.incomplete { self.accesses.push(Access::Observe); }
             for (j, inst) in block.insts.iter().enumerate() {
                 let access = match inst.op {
                     Op::ReadReg(r, _) => Access::Read(r, frame.is_some_and(|frame| {
@@ -129,6 +138,8 @@ impl<'a> Graph<'a> {
             let end = match &block.term {
                 Term::Return(_) => End::NormalExit,
                 Term::IndirectJump { .. } if frame.is_some_and(|frame| frame.machine_returns.contains_key(&id)) => End::NormalExit,
+                // A transfer proved to have no feasible target is never taken: no exit.
+                Term::IndirectJump { .. } if (exits.dead)(id) => End::Edges,
                 Term::IndirectJump { .. } | Term::TrapExit(_) => End::OpaqueExit,
                 Term::Call { .. } => {
                     let callee = target(id);

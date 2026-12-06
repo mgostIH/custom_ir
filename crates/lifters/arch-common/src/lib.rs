@@ -82,6 +82,12 @@ pub enum ReturnAddress<'a> {
 /// immutable reads for display; not a promise that the addressed bytes are immutable.
 pub type LiteralPoolAddress = fn(&ir_core::provenance::SourceInst, ir_core::ast::Access) -> Option<u64>;
 
+/// Decodes a code-pointer value, as stored in memory or passed in a register, into
+/// the entry a call through it reaches (a GBA Thumb pointer's low bit selects the
+/// Thumb context), or `None` if no call through this ABI can use the value as is
+/// (misaligned for every mode). Says nothing about whether code exists there.
+pub type CodePointer = fn(u64) -> Option<Address>;
+
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
@@ -98,6 +104,7 @@ pub struct Abi<'a> {
     pub pointer_displacement: PointerDisplacement,
     pub return_address: ReturnAddress<'a>,
     pub literal_pool_address: Option<LiteralPoolAddress>,
+    pub code_pointer: CodePointer,
     pub args: &'a [RegId],
     pub results: &'a [RegId],
     pub callee_saved: &'a [RegId],

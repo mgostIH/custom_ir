@@ -202,6 +202,7 @@ impl Schemas<'_, '_> {
             ScalarKind::Signed => bits("s", "signed"),
             ScalarKind::Unsigned => bits("u", "unsigned"),
             ScalarKind::Pointer => "ptr".into(),
+            ScalarKind::CodePointer => "code".into(),
             ScalarKind::Float32 => "f32".into(),
             ScalarKind::Float64 => "f64".into(),
             ScalarKind::Boolean => "bool".into(),

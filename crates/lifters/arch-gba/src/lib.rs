@@ -74,6 +74,7 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     pointer_displacement: arch_common::PointerDisplacement::Native,
     return_address: arch_common::ReturnAddress::Interwork { reg: LR },
     literal_pool_address: Some(literal_pool_address),
+    code_pointer: interwork_code_pointer,
     args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
     results: &[RegId(0), RegId(1)],
     callee_saved: &[
@@ -88,6 +89,22 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
         SP,
     ],
 };
+
+/// An interworking branch target: bit 0 selects Thumb (halfword-aligned code), a
+/// clear bit 0 needs a word-aligned ARM entry. Values beyond the 32-bit address space
+/// are not pointers.
+fn interwork_code_pointer(value: u64) -> Option<ir_core::provenance::Address> {
+    use ir_core::provenance::Address;
+    if value > u64::from(u32::MAX) {
+        None
+    } else if value & 1 == 1 {
+        Some(Address { context: THUMB, pc: value & !1 })
+    } else if value & 3 == 0 {
+        Some(Address { context: ARM, pc: value })
+    } else {
+        None
+    }
+}
 
 /// Identify the actual PC-relative word load, not a nearby ROM address that
 /// happens to look like a literal pool. PC-relative Thumb loads align PC+4.

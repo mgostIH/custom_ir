@@ -46,6 +46,7 @@ fn tag(tag: Tag) -> &'static str {
         Tag::Float32 => "float32",
         Tag::Float64 => "float64",
         Tag::Boolean => "boolean",
+        Tag::CodePointer => "code_pointer",
     }
 }
 
@@ -71,6 +72,7 @@ pub(super) fn scalar(scalar: &Scalar<'_>) -> Value {
         ScalarKind::Signed => "signed",
         ScalarKind::Unsigned => "unsigned",
         ScalarKind::Pointer => "pointer",
+        ScalarKind::CodePointer => "code_pointer",
         ScalarKind::Float32 => "float32",
         ScalarKind::Float64 => "float64",
         ScalarKind::Boolean => "boolean",

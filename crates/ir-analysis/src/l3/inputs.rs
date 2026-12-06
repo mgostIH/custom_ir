@@ -54,7 +54,8 @@ impl CalleeInputs {
             let recovered = if f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })) {
                 Some(frame::recover_verified(f, abi, FrameContract::AbiPrivateLocals, Some(address.context))?)
             } else { None };
-            graph.add(f, None, recovered.as_ref(), MemoryContract::Normal, false, |block| {
+            let exits = crate::effects::registers::Exits { incomplete: false, dead: &|_| false };
+            graph.add(f, None, recovered.as_ref(), MemoryContract::Normal, exits, |block| {
                 destination(&f.blocks[block.0 as usize].term)
                     .and_then(|a| indices.get(&a).copied()).map_or(Target::Unknown, Target::Resident)
             });

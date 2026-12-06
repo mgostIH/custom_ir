@@ -202,6 +202,10 @@ pub struct Discovery {
     /// Exact surviving analysis sites only, never raw window block/instruction indices.
     pub provenance: BTreeMap<Address, Provenance>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Residual indirect transfers `(function, canonical terminator block)` that a
+    /// SAT projection proved have no feasible target: under the projection's
+    /// contract the terminator is unreachable, so it is resolved, not residual.
+    pub dead_transfers: BTreeSet<(Address, BlockId)>,
     edges: BTreeSet<DiscoveredEdge>,
 }
 
@@ -401,6 +405,10 @@ fn discover_inner(
             }
         }
         diagnostics.extend(local.diagnostics);
+        result.dead_transfers.extend(local.dead.iter().filter_map(|location| match sites.get(location)? {
+            &Site::Term(block) => Some((entry, block)),
+            Site::Inst(..) => None,
+        }));
         result.functions.insert(entry, linked.function);
         result.provenance.insert(entry, linked.provenance);
         if observed.is_some() {
@@ -462,6 +470,8 @@ struct Local {
     blocks: usize,
     canonical_time: std::time::Duration,
     diagnostics: BTreeSet<Diagnostic>,
+    /// Final-round residual transfers with an exhaustive, empty SAT target set.
+    dead: BTreeSet<Location>,
     edges: BTreeMap<(Location, Address, Address), BTreeSet<EdgeEvidence>>,
 }
 
@@ -472,6 +482,7 @@ impl Local {
             canonical_time: std::time::Duration::ZERO,
             units: BTreeMap::new(), refuted: BTreeMap::new(), blocked_static: BTreeMap::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
+            dead: BTreeSet::new(),
             edges: BTreeMap::new(),
         }
     }
@@ -672,6 +683,9 @@ impl Local {
                 if exhaustive {
                     if let Some(last) = exit.dispatch.last_guard {
                         round.close.push(((site.0, last), exit.dispatch.sat_proved.then_some(source)));
+                    } else if exit.dispatch.sat_proved {
+                        // Nothing is guarded, so the exhaustive SAT target set was empty.
+                        round.dead.push((site, source));
                     }
                 } else {
                     round.issues.push((source, None, DiagnosticKind::ResidualIndirect));
@@ -681,6 +695,14 @@ impl Local {
                 }
             }
             if round.grew { continue; }
+            // Only the stabilized graph's proofs hold: growth can add new paths.
+            for &(_, source) in &round.dead {
+                // As for a SAT-backed closure: the failed fast query is not an incomplete edge.
+                for kind in [DiagnosticKind::ReadOnlyBytesUnavailable, DiagnosticKind::IndirectAnalysisLimit] {
+                    self.diagnostics.remove(&Diagnostic { function: self.entry, source, target: None, kind });
+                }
+            }
+            self.dead = round.dead.into_iter().map(|(site, _)| site).collect();
             for (site, source) in round.returns {
                 for target in input.observed.return_witnesses(source) {
                     self.record(site, source, target, EdgeEvidence::ObservedReturn);
@@ -910,6 +932,8 @@ struct Exit {
 struct Round {
     grew: bool,
     close: Vec<(Location, Option<Address>)>,
+    /// Residual transfers whose exhaustive SAT target set was empty.
+    dead: Vec<(Location, Address)>,
     returns: Vec<(Location, Address)>,
     issues: Vec<(Address, Option<Address>, DiagnosticKind)>,
 }

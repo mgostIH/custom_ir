@@ -1,5 +1,7 @@
 //! Image-wide analysis: retain the call catalog, but only one SCC's bodies and solver state.
 mod cache;
+mod codeptr;
+pub use codeptr::IndirectProfile;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -120,6 +122,8 @@ impl VariantCache {
 
 #[derive(Default, Serialize)]
 pub struct RunProfile {
+    /// Indirect call sites and their code-pointer evidence (see `whole::codeptr`).
+    pub indirect: codeptr::IndirectProfile,
     pub discovery_lift_us: u64,
     pub abstract_analysis_us: u64,
     pub retypd_us: u64,
@@ -152,6 +156,9 @@ pub struct RunProfile {
     /// Functions whose affine field projection exceeded a budget and was redone
     /// with shifting cycles widened (some cyclic field offsets omitted).
     pub widened_regions: usize,
+    /// Residual indirect transfers a SAT projection proved have no feasible
+    /// target (`--index-sat-indirect`); counted resolved, not unresolved.
+    pub sat_dead_transfers: usize,
     /// Guarded-solve portion of `kernel_solve_us`.
     pub specialization_kernel_us: u64,
     /// Body analyses for exact planning, including uncached catalog fallbacks.
@@ -322,6 +329,12 @@ struct CatalogEntry {
     times: Times,
     scc_members: usize,
     materialized_nodes: Option<usize>,
+    /// The pure register trampoline this function is, if it is one.
+    trampoline: Option<ir_analysis::codeptr::Trampoline>,
+    /// Code-pointer facts from the function's region analysis.
+    code: Option<codeptr::Collected>,
+    /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
+    dead: BTreeSet<BlockId>,
 }
 
 impl CatalogEntry {
@@ -337,6 +350,9 @@ impl CatalogEntry {
             times: Times::default(),
             scc_members: 0,
             materialized_nodes: None,
+            trampoline: None,
+            code: None,
+            dead: BTreeSet::new(),
         }
     }
 
@@ -350,6 +366,7 @@ impl CatalogEntry {
 
     fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, abi: &Abi<'_>) {
         self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
+        self.dead = found.dead_transfers.range((entry, BlockId(0))..=(entry, BlockId(u32::MAX))).map(|&(_, b)| b).collect();
         let Some(f) = found.functions.get(&entry) else {
             self.failed("no canonical function body".into());
             return;
@@ -364,6 +381,7 @@ impl CatalogEntry {
         if self.wire.failure.is_none() {
             let start = Instant::now();
             self.guarded = specialization::Catalog::inspect(f, abi);
+            self.trampoline = ir_analysis::codeptr::Trampoline::recognize(f, abi);
             self.times.abstract_analysis += start.elapsed();
         }
         self.direct.extend(direct_calls(f));
@@ -394,7 +412,7 @@ impl CatalogEntry {
             };
             self.edges.push(LocatedEdge {
                 site: block,
-                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind: kind.into(), reads: None },
+                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind: kind.into(), reads: None, location: None },
             });
         }
         // A canonical discovery provides a witnessed source for every direct call.
@@ -704,6 +722,15 @@ fn build_cached(
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
+    let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
+        .filter_map(|(&a, item)| Some((a, item.trampoline.clone()?))).collect();
+    let known_entry = |a: Address| indices.contains_key(&a);
+    let code_value = |value: u64| (abi.code_pointer)(value).is_some_and(known_entry);
+    let dead_transfers: BTreeSet<(Address, BlockId)> = addresses.iter().zip(&catalog)
+        .flat_map(|(&a, item)| item.dead.iter().map(move |&b| (a, b))).collect();
+    let dead = |a: Address, b: BlockId| dead_transfers.contains(&(a, b));
+    let code_facts = ir_analysis::extract::CodeFacts { value: &code_value, dead: &dead };
+    let evaluations = ir_analysis::codeptr::Evaluations::new(&trampolines, codeptr::MAX_TRAMPOLINE_EVALUATIONS);
     let edges: Vec<Vec<usize>> = catalog.iter().map(|item| {
         let mut targets: Vec<_> = item.direct.iter().filter_map(|(_, a)| indices.get(a).copied()).collect();
         targets.sort_unstable();
@@ -838,7 +865,7 @@ fn build_cached(
             let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
                 module::Region {
                     imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times,
-                    frame_contract, guard: None, counts: &mut specialization, preserved: Some(&preserved),
+                    frame_contract, guard: None, counts: &mut specialization, preserved: Some(&preserved), code: Some(&code_facts),
                 });
             for (callee, key) in specialization.uses.drain(..) {
                 variants.touch(callee, key);
@@ -848,9 +875,14 @@ fn build_cached(
             profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
             region_nodes=Some(analysis.constraints.count);
             let start = Instant::now();
-            let incomplete = members.iter().filter(|&&i| catalog[i].wire.local_unresolved)
-                .map(|&i| addresses[i]).collect();
-            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &incomplete, &sources, delegation)
+            let transfers = effects::Transfers {
+                incomplete: members.iter().filter(|&&i| catalog[i].wire.local_unresolved).map(|&i| addresses[i]).collect(),
+                dead: members.iter().flat_map(|&i| {
+                    let a = addresses[i];
+                    catalog[i].dead.iter().map(move |&b| (a, b))
+                }).collect(),
+            };
+            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &transfers, &sources, delegation)
                 .and_then(|mut region| {
                 let mut records = record::summarize(&fs, &sources, &analysis, &region)?;
                 let effects = &mut region.effects;
@@ -904,6 +936,8 @@ fn build_cached(
                     summary.local_unresolved = item.wire.local_unresolved;
                     summary.diagnostics.append(&mut item.wire.diagnostics);
                     item.wire = summary;
+                    let shared = codeptr::Shared { abi, image, entry: &known_entry, trampolines: &evaluations };
+                    item.code = Some(codeptr::collect(a, &fs[&a], &analysis, &sources, &shared));
                     item.times.aggregation += start.elapsed();
                 }
                 for a in &wanted {
@@ -926,7 +960,7 @@ fn build_cached(
                     let installed = specialization::build(specialization::Build {
                         addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
                         context: guarded, frame: &frames[&addr], private_stack_values,
-                        demand: &demands[i], imports: &schemes, preserved: Some(&preserved),
+                        demand: &demands[i], imports: &schemes, preserved: Some(&preserved), code: Some(&code_facts),
                     }, export, &mut analysis_times, &mut specialization);
                     for (callee, key) in specialization.uses.drain(..) {
                         variants.touch(callee, key);
@@ -1045,5 +1079,18 @@ fn build_cached(
     profile.rss_sampling_us=us(peaks.overhead);
     profile.high_water=peaks.samples;
     profile.canonical_cache = cache.finish();
+    let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
+        .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
+    let (indirect, counts) = codeptr::join(&collected, &evaluations, &known_entry);
+    for (a, edges) in indirect {
+        // Continuation reads are not analyzed at indirect call sites: caller-dead
+        // conclusions for their targets would not cover these known callers.
+        for edge in &edges {
+            caller_use.entry(edge.target.into()).or_default().incomplete = true;
+        }
+        catalog[indices[&a]].wire.calls.extend(edges);
+    }
+    profile.indirect = counts;
+    profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
     Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
 }

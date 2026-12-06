@@ -1,6 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use arch_common::Lifted;
 use arch_gba::AAPCS;
 use ir_analysis::discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectResolver, discover};
+use ir_analysis::effects;
 use ir_core::{
     ast::{BlockId, ContextId, Function, Term},
     provenance::Address,
@@ -381,5 +384,53 @@ fn a_reachable_address_outside_the_sampled_rom_window_stays_unresolved() -> Resu
     let unresolved = switch_resolver(32).resolve(request(&f, 0, &table, 3)?)?;
     assert!(!unresolved.exhaustive);
     assert!(unresolved.targets.is_empty());
+    Ok(())
+}
+
+/// A residual transfer whose path condition is unsatisfiable has an exhaustive, empty
+/// SAT target set: the transfer is resolved (unreachable), not an unresolved exit.
+#[test]
+fn a_transfer_on_an_infeasible_path_counts_as_resolved() -> Result<(), String> {
+    let mut resolver = switch_resolver(32);
+    let found = discover(&[ENTRY], &AAPCS, &[], Default::default(), |address| {
+        if address != ENTRY {
+            return Ok(None);
+        }
+        let function = parse(
+            "fn @dead() -> () { entry:
+                %raw: bv32 = read_mem[bv32, le, align=4] 0x03000000:bv32
+                %five: bv1 = eq %raw, 5:bv32
+                %six: bv1 = eq %raw, 6:bv32
+                %both: bv1 = and %five, %six
+                br_if %both, jump, done
+            jump:
+                indirect_jump 1:bv32, %raw
+            done:
+                ret
+            }",
+        )?;
+        Ok(Some(Lifted { function, provenance: Default::default(), direct_call: None, len: 2 }))
+    }, Some(&mut resolver as &mut dyn IndirectResolver))?;
+    assert!(!found.diagnostics.iter().any(|d| matches!(d.kind,
+        DiagnosticKind::ResidualIndirect | DiagnosticKind::ReadOnlyBytesUnavailable | DiagnosticKind::IndirectAnalysisLimit)),
+        "the fast query's failure is not an incomplete edge once SAT proves the transfer dead: {:?}", found.diagnostics);
+    let dead: Vec<_> = found.dead_transfers.iter().copied().collect();
+    let [(function, block)] = dead[..] else {
+        return Err(format!("expected one dead transfer, got {dead:?}"));
+    };
+    assert_eq!(function, ENTRY);
+    assert!(matches!(found.functions[&ENTRY].blocks[block.0 as usize].term, Term::IndirectJump { .. }));
+
+    let analysis = ir_analysis::analyze(&found.functions, &AAPCS)?;
+    let unresolved = |dead| -> Result<(bool, bool), String> {
+        let transfers = effects::Transfers { incomplete: BTreeSet::new(), dead };
+        let region = effects::summarize_region(
+            &found.functions, &analysis, &AAPCS, &BTreeMap::new(), &transfers, &found.provenance, Default::default(),
+        )?;
+        let effects = &region.effects[&ENTRY];
+        Ok((effects.unresolved_indirect, effects.register_observer))
+    };
+    assert_eq!(unresolved(found.dead_transfers.clone())?, (false, false));
+    assert_eq!(unresolved(BTreeSet::new())?, (true, true), "without the proof the exit stays unresolved and opaque");
     Ok(())
 }

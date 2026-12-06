@@ -121,7 +121,7 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     index.objects = vec![object(0x200, 8, "shared"), object(0x204, 2, "nested"), object(0x300, 8, "shared")];
     let mut caller = function(Pc(1, 0x100), "same", vec![access(0x204, 0, 16, false, None)]);
     caller.calls = ["direct", "static_local", "human:call", "trace:project_call"].into_iter().enumerate().map(|(i, kind)| CallEdge {
-        target: Pc(0, 0x100), kind: kind.into(), source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]),
+        target: Pc(0, 0x100), kind: kind.into(), source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]), location: None,
     }).collect();
     let mut target = function(Pc(0, 0x100), "same", vec![]);
     target.unknown_callers = true;
@@ -229,7 +229,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":3", "\"version\":1", "version"),
+        ("\"version\":4", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
@@ -418,8 +418,8 @@ fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String
     legacy.functions[0].delegated_accesses.clear();
     let current = wire(&legacy);
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
-    assert!(text.contains("\"version\":3") && !text.contains("delegated_accesses"), "{text}");
-    let bytes = text.replacen("\"version\":3", "\"version\":2", 1);
+    assert!(text.contains("\"version\":4") && !text.contains("delegated_accesses"), "{text}");
+    let bytes = text.replacen("\"version\":4", "\"version\":2", 1);
     let cold = Index::read(Cursor::new(&bytes))?;
     assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
     assert_eq!(wire(&cold), current);
@@ -428,6 +428,29 @@ fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String
     assert!(Index::read(Cursor::new(&marked)).expect_err("typed marker in V2").contains("version 2"));
     let output = query(&cold, "--who-touches", Some("Pointer"))?;
     assert!(output.contains("field +0x2 bv16 R1 W0") && !output.contains("via_call"), "{output}");
+    Ok(())
+}
+
+/// Review regression: V3 readers deny unknown edge fields, so a snapshot carrying
+/// indirect-call locations is V4; a V3 snapshot without them still reads.
+#[test]
+fn indirect_call_locations_need_version_4() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    index.functions[0].delegated_accesses.clear();
+    let plain = wire(&index);
+    let text = std::str::from_utf8(&plain).expect("UTF-8 index records");
+    let v3 = text.replacen("\"version\":4", "\"version\":3", 1);
+    assert_eq!(wire(&Index::read(Cursor::new(&v3))?), plain);
+    let source = index.functions[0].entry;
+    index.functions[0].calls.push(CallEdge {
+        target: source, kind: "indirect:table".into(), source, reads: None, location: Some(0x0800_0100),
+    });
+    let located = wire(&index);
+    let text = std::str::from_utf8(&located).expect("UTF-8 index records");
+    assert!(text.contains("\"version\":4") && text.contains("\"location\":134217984"), "{text}");
+    assert_eq!(Index::read(Cursor::new(&located))?.functions[0].calls, index.functions[0].calls);
+    let old = text.replacen("\"version\":4", "\"version\":3", 1);
+    assert!(Index::read(Cursor::new(&old)).expect_err("a location in V3").contains("indirect-call locations"));
     Ok(())
 }
 
@@ -496,7 +519,7 @@ fn driver_only_expands_non_call_transfers_for_callees() -> Result<(), String> {
     let calls = ["direct", "direct_external", "human:call", "trace:call", "trace:project_call"];
     let mut index = make_index();
     let target = Pc(0, 0x300);
-    let edge = |source, kind: &str| CallEdge { target, source: Pc(0, source), kind: kind.into(), reads: None };
+    let edge = |source, kind: &str| CallEdge { target, source: Pc(0, source), kind: kind.into(), reads: None, location: None };
     let mut root = function(Pc(0, 0x100), "Root", vec![]);
     root.calls.extend(calls.into_iter().zip(0x100..).map(|(kind, source)| edge(source, kind)));
     root.calls.extend(non_calls.into_iter().zip(0x180..).map(|(kind, source)| edge(source, kind)));
@@ -689,7 +712,7 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     index.functions[0].input_types = BTreeMap::from([(0, "ptr(Shape#0)".into())]);
     index.functions[0].preserved = vec![4];
     index.functions[0].effects.unknown_write = true;
-    index.functions[0].calls = vec![CallEdge { target: Pc(0, 0x200), kind: "direct".into(), source: Pc(0, 0x10c), reads: Some(vec![0]) }];
+    index.functions[0].calls = vec![CallEdge { target: Pc(0, 0x200), kind: "direct".into(), source: Pc(0, 0x10c), reads: Some(vec![0]), location: None }];
     index.objects.push(object(0x900, 8, "sRelayState"));
     let cold = Index::read(Cursor::new(&wire(&index)))?;
 

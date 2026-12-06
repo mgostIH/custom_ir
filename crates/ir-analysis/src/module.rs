@@ -331,6 +331,8 @@ struct Context<'a> {
     guard: Option<Guard<'a>>,
     counts: Option<&'a mut Counts>,
     preserved: Option<&'a dyn Fn(Address, RegId) -> bool>,
+    /// Values that are code pointers to known entries (tags their literals).
+    code: Option<&'a crate::extract::CodeFacts<'a>>,
     /// Generic index regions degrade instead of failing on oversized callee
     /// summaries (see [`MAX_SUMMARY_NODES`]) and record it in [`AnalysisTimes`].
     /// Elsewhere, and in guarded variants, a budget error stays an error.
@@ -377,6 +379,7 @@ fn stateful_scheme(
         immutable_literals: &BTreeMap::new(),
         stateful: None,
         canonical_blocks: None,
+        code: None,
     };
     let known = BTreeMap::from([(target, Interface::default())]);
     let mut local = extract(target, spec, abi, &known, &frame::Frame::default(), context, None);
@@ -410,6 +413,9 @@ pub struct Region<'a> {
     /// stride evidence can trace that register across a call. `None` proves
     /// nothing: register reads after any call stay opaque.
     pub preserved: Option<&'a dyn Fn(Address, RegId) -> bool>,
+    /// Values that are code pointers to known entries: their immutable literals get
+    /// the `CodePointer` tag. `None` tags no literal.
+    pub code: Option<&'a crate::extract::CodeFacts<'a>>,
 }
 
 pub fn analyze_region(
@@ -428,6 +434,7 @@ pub fn analyze_region(
         guard: region.guard,
         counts: Some(region.counts),
         preserved: region.preserved,
+        code: region.code,
         fallbacks: region.guard.is_none(),
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
@@ -440,7 +447,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts, preserved, fallbacks }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts, preserved, code, fallbacks }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -607,6 +614,7 @@ fn analyze_impl(
                 immutable_literals: &literals,
                 stateful: stateful.get(&addr),
                 canonical_blocks: guard.map(|g| g.canonical_blocks),
+                code,
             };
             drop(value_timer);
             let _type_timer = Timer::new(times.as_mut().map(|t| {

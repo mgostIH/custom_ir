@@ -772,3 +772,179 @@ fn a_withheld_summary_keeps_the_callee_interface() -> Result<(), String> {
     assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
     Ok(())
 }
+
+/// Indirect calls get `indirect:*` edges from code-pointer evidence: a constant
+/// passed to a register trampoline, a read-only table, and a writable field another
+/// function stores a code pointer to. None counts as a proved direct call.
+#[test]
+fn code_pointer_evidence_becomes_indirect_edges_and_queries() -> Result<(), String> {
+    const TRAMP: u64 = 0x5000;
+    const A: u64 = 0x6000;
+    const B: u64 = 0x7000;
+    const DISPATCH: u64 = 0x4000;
+    const INSTALL: u64 = 0x4100;
+    const RUN: u64 = 0x4200;
+    const TABLE: u64 = 0x0800_0100;
+    let main = "fn @main() -> () { entry:
+        write_reg[1, bv32] 24576:bv32
+        call 0:bv32, 20480:bv32, done
+    done: ret }";
+    let tramp = "fn @via_r1() -> () { entry:
+        %t: bv32 = read_reg[1, bv32]
+        indirect_jump 0:bv32, %t }";
+    let dispatch = "fn @dispatch() -> () { entry:
+        %raw: bv32 = read_reg[0, bv32]
+        %idx: bv32 = and %raw, 1:bv32
+        %off: bv32 = shl %idx, 2:bv32
+        %addr: bv32 = add 0x08000100:bv32, %off
+        %t: bv32 = read_mem[bv32, le, align=4] %addr
+        call 0:bv32, %t, done
+    done: ret }";
+    let install = "fn @install() -> () { entry:
+        write_mem[bv32, le, align=4] 0x03000010:bv32, 28672:bv32
+        ret }";
+    let run = "fn @run() -> () { entry:
+        %f: bv32 = read_mem[bv32, le, align=4] 0x03000010:bv32
+        call 0:bv32, %f, done
+    done: ret }";
+    let leaf = "fn @leaf() -> () { entry: ret }";
+    // `a` returns a value its only direct caller overwrites; its trampoline caller is
+    // not analyzed for continuation reads.
+    let returns = "fn @a() -> () { entry:
+        write_reg[0, bv32] 1:bv32
+        ret }";
+    let direct = "fn @direct() -> () { entry:
+        call 0:bv32, 24576:bv32, done
+    done:
+        write_reg[0, bv32] 0:bv32
+        ret }";
+    const DIRECT: u64 = 0x4300;
+    let programs = [(MAIN, main), (TRAMP, tramp), (DISPATCH, dispatch), (INSTALL, install), (RUN, run), (A, returns), (B, leaf),
+        (DIRECT, direct)];
+    let entries: BTreeMap<_, _> = [(MAIN, "main"), (TRAMP, "via_r1"), (DISPATCH, "dispatch"), (INSTALL, "install"),
+        (RUN, "run"), (A, "a"), (B, "b"), (DIRECT, "direct")].into_iter().map(|(pc, name)| named(pc, name)).collect();
+    let table: Vec<u8> = [A as u32, B as u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let readonly = [(TABLE, table.as_slice())];
+    let (functions, profile) = whole::build(&entries, &AAPCS, &readonly, Limits::default(), |entry| {
+        discover(&[entry], &AAPCS, &readonly, Limits { max_functions: 1, ..Limits::default() }, |a| {
+            let mut lifted = decode(a, &programs)?;
+            if let Some(unit) = &mut lifted {
+                // Every call terminator here is the function's first block's.
+                unit.provenance.insert(Site::Term(BlockId(0)), vec![SourceInst {
+                    address: at(a.pc + 4), bytes: [0, 0, 0, 0].into(),
+                }].into());
+            }
+            Ok(lifted)
+        }, None)
+    })?;
+    let edges = |pc: u64| -> Vec<(String, Pc, Option<u64>)> {
+        let mut edges: Vec<_> = summary(&functions, pc).calls.iter().filter(|e| e.kind.starts_with("indirect:"))
+            .map(|e| (e.kind.clone(), e.target, e.location)).collect();
+        edges.sort();
+        edges
+    };
+    assert_eq!(edges(MAIN), [("indirect:constant".into(), at(A).into(), None)]);
+    assert_eq!(edges(RUN), [("indirect:field".into(), at(B).into(), Some(0x0300_0010))]);
+    // The mask bounds the index to the table's two words: the complete target set.
+    assert_eq!(edges(DISPATCH), [("indirect:table".into(), at(A).into(), Some(TABLE)), ("indirect:table".into(), at(B).into(), Some(TABLE))]);
+    assert_eq!((profile.indirect.sites, profile.indirect.edges, profile.indirect.unsourced), (3, 4, 0));
+    assert!(summary(&functions, MAIN).calls.iter().all(|e| e.kind != "direct" || e.target == at(TRAMP).into()));
+    // Review regression: no caller-dead claim covers the unanalyzed indirect caller.
+    assert!(summary(&functions, A).caller_dead.is_empty(), "{:?}", summary(&functions, A).caller_dead);
+
+    let (index, _) = snapshot(functions)?;
+    let query = |option: &str, arg: Option<&str>| -> Result<String, String> {
+        let mut out = Vec::new();
+        index.query(option, arg, &mut out)?;
+        String::from_utf8(out).map_err(|e| e.to_string())
+    };
+    let callers = query("--callers", Some("b"))?;
+    assert!(callers.contains("dispatch") && callers.contains("run"), "{callers}");
+    assert!(!callers.contains("main") && !callers.contains("no recorded callers"), "{callers}");
+    let tables = query("--indirect-tables", None)?;
+    assert!(tables.contains("0x8000100") && tables.contains("0x3000010"), "{tables}");
+    Ok(())
+}
+
+/// Review regressions: only alignment masks carry a call target's code-pointer type back;
+/// a selected target's condition, or a packed word a field is masked out of, is no
+/// code pointer. A mode-selected alignment mask keeps the register typed as code.
+#[test]
+fn a_selected_call_target_does_not_type_its_condition_as_code() -> Result<(), String> {
+    const CHOOSE: u64 = 0x4000;
+    const PACKED: u64 = 0x4100;
+    const ALIGNED: u64 = 0x4200;
+    const A: u64 = 0x6000;
+    const B: u64 = 0x7000;
+    let choose = "fn @choose() -> () { entry:
+        %r: bv32 = read_reg[0, bv32]
+        %flag: bv1 = trunc[bv1] %r
+        %t: bv32 = select %flag, 24576:bv32, 28672:bv32
+        call 0:bv32, %t, done
+    done: ret }";
+    let packed = "fn @packed() -> () { entry:
+        %r: bv32 = read_reg[0, bv32]
+        %t: bv32 = and %r, 0xffff:bv32
+        call 0:bv32, %t, done
+    done: ret }";
+    let aligned = "fn @aligned() -> () { entry:
+        %r: bv32 = read_reg[0, bv32]
+        %bit: bv1 = extract[0, bv1] %r
+        %mask: bv32 = select %bit, 0xfffffffe:bv32, 0xfffffffc:bv32
+        %t: bv32 = and %r, %mask
+        %mode: bv32 = zext[bv32] %bit
+        call %mode, %t, done
+    done: ret }";
+    let leaf = "fn @leaf() -> () { entry: ret }";
+    let programs = [(CHOOSE, choose), (PACKED, packed), (ALIGNED, aligned), (A, leaf), (B, leaf)];
+    let entries: BTreeMap<_, _> = [(CHOOSE, "choose"), (PACKED, "packed"), (ALIGNED, "aligned"), (A, "a"), (B, "b")]
+        .into_iter().map(|(pc, name)| named(pc, name)).collect();
+    let (functions, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+    for pc in [CHOOSE, PACKED] {
+        let types = &summary(&functions, pc).input_types;
+        assert!(types.values().all(|t| !t.contains("code")), "{types:?}");
+    }
+    let types = &summary(&functions, ALIGNED).input_types;
+    assert!(types.get(&0).is_some_and(|t| t.contains("code")), "{types:?}");
+    Ok(())
+}
+
+/// Review regression: a transfer proved to have no feasible target requires nothing of
+/// its target, so a value used only there is typed by its other uses.
+#[test]
+fn a_dead_transfer_does_not_type_its_target_as_code() -> Result<(), String> {
+    const DEAD: u64 = 0x4000;
+    let dead = "fn @dead() -> () {
+    entry:
+        %raw: bv32 = read_reg[0, bv32]
+        %q: bv32 = udiv %raw, 3:bv32
+        write_reg[1, bv32] %q
+        %c: bv1 = eq %raw, 5:bv32
+        br_if %c, jump, done
+    jump:
+        indirect_jump 0:bv32, %raw
+    done:
+        ret
+    }";
+    let programs = [(DEAD, dead)];
+    let entries = BTreeMap::from([named(DEAD, "dead")]);
+    let input = |marked: bool| -> Result<String, String> {
+        let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+            let mut found = root(entry, &programs)?;
+            if marked {
+                let f = &found.functions[&entry];
+                let jump = f.blocks.iter().position(|b| matches!(b.term, ir_core::ast::Term::IndirectJump { .. })).ok_or("no jump")?;
+                found.dead_transfers.insert((entry, BlockId(jump as u32)));
+            }
+            Ok(found)
+        })?;
+        assert_eq!(profile.sat_dead_transfers, usize::from(marked));
+        Ok(summary(&functions, DEAD).input_types.get(&0).cloned().unwrap_or_default())
+    };
+    let unmarked = input(false)?;
+    let marked = input(true)?;
+    // Without the proof the unsigned division and the jump conflict.
+    assert!(unmarked.to_lowercase().contains("code"), "{unmarked}");
+    assert!(!marked.to_lowercase().contains("code") && !marked.contains("conflict"), "{marked}");
+    Ok(())
+}

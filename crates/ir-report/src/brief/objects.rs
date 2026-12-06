@@ -13,9 +13,10 @@ struct Type {
     conflicts: u8,
 }
 
-const TAGS: [(Tag, &str); 7] = [
+const TAGS: [(Tag, &str); 8] = [
     (Tag::Integer, "int"), (Tag::Signed, "signed"), (Tag::Unsigned, "unsigned"),
     (Tag::Pointer, "ptr"), (Tag::Float32, "f32"), (Tag::Float64, "f64"), (Tag::Boolean, "bool"),
+    (Tag::CodePointer, "code"),
 ];
 
 fn tag_name(tag: Tag) -> &'static str {
@@ -55,7 +56,7 @@ impl Type {
         } else if self.kind != ScalarKind::Conflict {
             f.write_str(match self.kind {
                 ScalarKind::Unknown => "?", ScalarKind::Integer => "int", ScalarKind::Signed => "signed",
-                ScalarKind::Unsigned => "unsigned", ScalarKind::Pointer => "ptr", ScalarKind::Float32 => "f32",
+                ScalarKind::Unsigned => "unsigned", ScalarKind::Pointer => "ptr", ScalarKind::CodePointer => "code", ScalarKind::Float32 => "f32",
                 ScalarKind::Float64 => "f64", ScalarKind::Boolean => "bool", ScalarKind::Conflict => unreachable!(),
             })?;
         }

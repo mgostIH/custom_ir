@@ -104,6 +104,16 @@ pub struct GroundedAccess {
     pub leaf: LeafAccess,
 }
 
+/// What discovery established about a region's local transfers.
+#[derive(Default)]
+pub struct Transfers {
+    /// Functions with unresolved local transfers: no delegated walk starts there.
+    pub incomplete: BTreeSet<Address>,
+    /// Residual indirect terminators proved to have no feasible target
+    /// ([`crate::discover::Discovery::dead_transfers`]); they are not unresolved.
+    pub dead: BTreeSet<(Address, BlockId)>,
+}
+
 pub struct RegionEffects {
     pub effects: BTreeMap<Address, Effects>,
     pub globals: Globals,
@@ -808,6 +818,7 @@ impl Call<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn local<'a>(
     (key, f): (Address, &Function),
     analysis: &'a Analysis,
@@ -816,6 +827,7 @@ fn local<'a>(
     imports: Option<&BTreeMap<Address, Effects>>,
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
+    dead: &BTreeSet<(Address, BlockId)>,
 ) -> Result<(Effects, Vec<Call<'a>>), String> {
     let ranges = analysis
         .ranges
@@ -1029,6 +1041,7 @@ fn local<'a>(
             }
             Term::IndirectJump { context, target } => {
                 let unresolved = !frame.machine_returns.contains_key(&block)
+                    && !dead.contains(&(key, block))
                     && (imports.is_some() || destination(context, target).is_none());
                 effects.unresolved_indirect |= unresolved;
                 if imports.is_some() && unresolved {
@@ -1237,7 +1250,7 @@ pub fn summarize_with_memory(
     abi: &Abi<'_>,
     memory: MemoryContract,
 ) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_impl(functions, analysis, abi, None, &BTreeSet::new(), None, memory)
+    summarize_impl(functions, analysis, abi, None, &Transfers::default(), None, memory)
         .map(|run| run.effects)
 }
 
@@ -1246,12 +1259,12 @@ pub fn summarize_region(
     analysis: &Analysis,
     abi: &Abi<'_>,
     imports: &BTreeMap<Address, Effects>,
-    incomplete: &BTreeSet<Address>,
+    transfers: &Transfers,
     sources: &BTreeMap<Address, Provenance>,
     limits: DelegationLimits,
 ) -> Result<RegionEffects, String> {
     let Run { mut effects, calls, components, component } =
-        summarize_impl(functions, analysis, abi, Some(imports), incomplete, Some(sources), MemoryContract::Normal)?;
+        summarize_impl(functions, analysis, abi, Some(imports), transfers, Some(sources), MemoryContract::Normal)?;
     let imported = |predicate: fn(&Effects) -> bool| calls.iter().flatten()
         .any(|call| matches!(call.callee, Callee::Imported(addr) if predicate(&imports[&addr])));
     let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())
@@ -1277,7 +1290,7 @@ pub fn summarize_region(
     if walk_calls {
         let eligible: Vec<_> = addresses.iter().map(|a| {
             let e = &effects[a];
-            !incomplete.contains(a) && !e.unknown_call && !e.unresolved_indirect
+            !transfers.incomplete.contains(a) && !e.unknown_call && !e.unresolved_indirect
         }).collect();
         let mut seen = vec![false; effects.len()];
         for members in components {
@@ -1547,7 +1560,7 @@ fn summarize_impl<'a>(
     analysis: &'a Analysis,
     abi: &Abi<'_>,
     imports: Option<&BTreeMap<Address, Effects>>,
-    incomplete: &BTreeSet<Address>,
+    transfers: &Transfers,
     sources: Option<&BTreeMap<Address, Provenance>>,
     memory: MemoryContract,
 ) -> Result<Run<'a>, String> {
@@ -1561,15 +1574,16 @@ fn summarize_impl<'a>(
     let mut calls = Vec::with_capacity(functions.len());
     for (&key, f) in functions {
         ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
-        let (summary, sites) = local((key, f), analysis, abi, &indices, imports, sources, &mut budget)?;
+        let (summary, sites) = local((key, f), analysis, abi, &indices, imports, sources, &mut budget, &transfers.dead)?;
         effects.push(summary);
         calls.push(sites);
     }
     let mut register_graph = registers::Graph::default();
     for ((&key, f), sites) in functions.iter().zip(&calls) {
         let mut sites = sites.iter().peekable();
-        register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory,
-            incomplete.contains(&key), |block| {
+        let dead = |block: BlockId| transfers.dead.contains(&(key, block));
+        let exits = registers::Exits { incomplete: transfers.incomplete.contains(&key), dead: &dead };
+        register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory, exits, |block| {
                 match sites.next_if(|call| call.block == block).map(|call| &call.callee) {
                     Some(Callee::Resident(i)) => registers::Target::Resident(*i),
                     Some(Callee::Imported(a)) => registers::Target::Imported(&imports.expect("imported call")[a]),
@@ -1786,7 +1800,7 @@ mod delegation_tests {
 
     fn region(fs: &BTreeMap<Address, Function>, limits: DelegationLimits) -> Result<RegionEffects, String> {
         let analysis = crate::analyze(fs, &AAPCS)?;
-        summarize_region(fs, &analysis, &AAPCS, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), limits)
+        summarize_region(fs, &analysis, &AAPCS, &BTreeMap::new(), &Transfers::default(), &BTreeMap::new(), limits)
     }
 
     fn fields(accesses: &BTreeMap<ParameterAccess, u8>) -> BTreeMap<i64, u8> {
@@ -1936,7 +1950,7 @@ mod delegation_tests {
         }}", wrapper.pc))?)]);
         let analysis = crate::analyze(&outer, &AAPCS)?;
         let imports = BTreeMap::from([(wrapper, export)]);
-        let region = summarize_region(&outer, &analysis, &AAPCS, &imports, &BTreeSet::new(), &BTreeMap::new(),
+        let region = summarize_region(&outer, &analysis, &AAPCS, &imports, &Transfers::default(), &BTreeMap::new(),
             DelegationLimits::default())?;
         assert_eq!(region.delegation_truncated.get(&CALLER), Some(&Truncation::Inherited));
         assert!(region.effects[&CALLER].parameter_accesses_truncated);

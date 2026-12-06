@@ -36,6 +36,7 @@ pub const O32: Abi<'static> = Abi {
     call_stack_home: 16,
     return_address: arch_common::ReturnAddress::Link { reg: RegId(31), contexts: &[MIPS, MIPS_FR1] },
     literal_pool_address: None,
+    code_pointer: o32_code_pointer,
     args: &[RegId(4), RegId(5), RegId(6), RegId(7)],
     results: &[RegId(2), RegId(3)],
     callee_saved: &[
@@ -51,6 +52,15 @@ pub const O32: Abi<'static> = Abi {
         RegId(30),
     ],
 };
+
+/// An O32 code pointer: a word-aligned 32-bit address, sign-extended into the 64-bit
+/// register view (a stored word reads back zero-extended, so both forms are accepted).
+/// Calls through it stay in the caller's mode, taken as the default `MIPS` context.
+fn o32_code_pointer(value: u64) -> Option<ir_core::provenance::Address> {
+    let pc = if value <= u64::from(u32::MAX) { i64::from(value as u32 as i32) as u64 } else { value };
+    let sign_extended = i64::from(pc as u32 as i32) as u64 == pc;
+    (sign_extended && pc & 3 == 0).then_some(ir_core::provenance::Address { context: MIPS, pc })
+}
 
 const NAMES: [&str; 68] = [
     "$zero", "$at", "$v0", "$v1", "$a0", "$a1", "$a2", "$a3", "$t0", "$t1", "$t2", "$t3", "$t4",

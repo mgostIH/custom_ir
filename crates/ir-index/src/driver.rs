@@ -27,6 +27,7 @@ macro_rules! query_usage {
         --include-local            Show non-call transfers (only with --callees)\n    \
         --find PATTERN             Case-insensitive substring over function and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
+        --indirect-tables          Code-pointer tables and fields indirect calls load from, with targets\n    \
         Witness filters (only for --who-touches / --global-struct):\n      \
         --witness-limit N          Show up to N witnesses per field (default 3; 0 counts only)\n      \
         --all-witnesses            Show every matching witness instead of limiting samples\n      \
@@ -159,7 +160,7 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
-                "--stats" | "--failures" => result.queries.push((flag.into(), None)),
+                "--stats" | "--failures" | "--indirect-tables" => result.queries.push((flag.into(), None)),
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
                 | "--top-globals" | "--find" | "--function" => {
                     let query = value()?

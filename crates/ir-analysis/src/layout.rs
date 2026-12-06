@@ -42,6 +42,7 @@ pub enum ScalarKind {
     Signed,
     Unsigned,
     Pointer,
+    CodePointer,
     Float32,
     Float64,
     Boolean,
@@ -166,8 +167,9 @@ pub struct Layout<'a> {
     locals: BTreeMap<Address, Vec<Local<'a>>>,
 }
 
-const TAGS: [Tag; 7] = [
+const TAGS: [Tag; 8] = [
     Tag::Pointer,
+    Tag::CodePointer,
     Tag::Signed,
     Tag::Unsigned,
     Tag::Float32,
@@ -189,6 +191,7 @@ impl Tags {
             Tag::Float64 => 1 << 4,
             Tag::Boolean => 1 << 5,
             Tag::Integer => 1 << 6,
+            Tag::CodePointer => 1 << 7,
         }
     }
 
@@ -223,6 +226,7 @@ impl Tags {
             Some(Tag::Signed) => ScalarKind::Signed,
             Some(Tag::Unsigned) => ScalarKind::Unsigned,
             Some(Tag::Pointer) => ScalarKind::Pointer,
+            Some(Tag::CodePointer) => ScalarKind::CodePointer,
             Some(Tag::Float32) => ScalarKind::Float32,
             Some(Tag::Float64) => ScalarKind::Float64,
             Some(Tag::Boolean) => ScalarKind::Boolean,
@@ -541,6 +545,7 @@ impl<'a> Layout<'a> {
             ScalarKind::Signed => bits("s", "signed", scalar.width),
             ScalarKind::Unsigned => bits("u", "unsigned", scalar.width),
             ScalarKind::Pointer => "ptr".into(),
+            ScalarKind::CodePointer => "code".into(),
             ScalarKind::Float32 => "f32".into(),
             ScalarKind::Float64 => "f64".into(),
             ScalarKind::Boolean => "bool".into(),
@@ -854,6 +859,7 @@ fn tag_name(tag: Tag) -> &'static str {
         Tag::Float32 => "Float32",
         Tag::Float64 => "Float64",
         Tag::Boolean => "Boolean",
+        Tag::CodePointer => "CodePointer",
     }
 }
 

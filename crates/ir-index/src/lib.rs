@@ -185,6 +185,10 @@ pub struct CallEdge {
     /// Absent if continuation analysis is unavailable; an empty known set is meaningful.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<u16>>,
+    /// For `indirect:*` edges, the base of the table or field the target was loaded
+    /// from, when it was a memory load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -255,8 +259,10 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // V1 omitted both unknown and proved-empty continuation reads. Do not silently upgrade.
 // V3 adds the typed `delegation_truncated` marker, on the row or in the trailer;
 // a V2 snapshot has neither and still reads (its notes are the only marker).
-const VERSION: u32 = 3;
+// V4 adds `CallEdge::location` (indirect-call evidence); older snapshots have none.
+const VERSION: u32 = 4;
 const OLDEST_READABLE: u32 = 2;
+const TYPED_DELEGATION_MARKER: u32 = 3;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -472,10 +478,13 @@ impl Index {
                     if objects != index.objects.len() || functions != index.functions.len() {
                         return Err("index trailer counts do not match records".into());
                     }
-                    if version < VERSION
+                    if version < TYPED_DELEGATION_MARKER
                         && (!delegation_truncated.is_empty() || index.functions.iter().any(|f| f.delegation_truncated))
                     {
                         return Err(format!("index version {version} cannot carry a typed delegation marker"));
+                    }
+                    if version < VERSION && index.functions.iter().flat_map(|f| &f.calls).any(|edge| edge.location.is_some()) {
+                        return Err(format!("index version {version} cannot carry indirect-call locations"));
                     }
                     if !delegation_truncated.is_empty() {
                         let rows: BTreeMap<Pc, usize> =

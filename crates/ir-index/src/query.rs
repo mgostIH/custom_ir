@@ -105,6 +105,12 @@ impl Index {
                 }
                 self.stats(&globals::synthesize(self)?, &mut out)
             }
+            "--indirect-tables" => {
+                if arg.is_some() {
+                    return Err("--indirect-tables takes no argument".into());
+                }
+                self.indirect_tables(&names, &mut out)
+            }
             "--find" => self.find(&names, required()?, &mut out),
             "--function" => self.describe_function(&names, required()?, &mut out),
             "--failures" => {
@@ -130,7 +136,7 @@ impl Index {
 
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let mut available: BTreeSet<_> = functions.keys().copied().collect();
-        available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge)).map(|edge| edge.target)));
+        available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)));
         available.extend(names.function_entries());
         let named = |pc: Pc, name: &str| {
             functions.get(&pc).is_some_and(|f| f.name == name) || names.function(pc) == Some(name)
@@ -172,8 +178,16 @@ impl Index {
                     writeln!(out, "  {} via {} at {} continuation-reads={}", label(function.entry), edge_label(edge), edge.source, Reads(&edge.reads))?;
                 }
             }
-            if !found {
+            let mut indirect: Vec<_> = functions.values()
+                .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (function.entry, e)))
+                .collect();
+            if !found && indirect.is_empty() {
                 writeln!(out, "  no recorded callers")?;
+            }
+            indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller, edge.source));
+            for (caller, edge) in indirect {
+                let via = edge.location.map(|base| format!(" from {base:#x}")).unwrap_or_default();
+                writeln!(out, "  {} via {}{via} at {}", label(caller), edge_label(edge), edge.source)?;
             }
             if let Some(focus) = focus {
                 if focus.unknown_callers {
@@ -195,7 +209,7 @@ impl Index {
             let Some(focus) = focus else {
                 return writeln!(out, "  no indexed body; outgoing transfers unknown");
             };
-            let mut edges: Vec<_> = focus.calls.iter().filter(|edge| include_local || is_call(edge)).collect();
+            let mut edges: Vec<_> = focus.calls.iter().filter(|edge| include_local || is_call(edge) || is_indirect(edge)).collect();
             if edges.is_empty() {
                 let kind = if include_local { "transfers" } else { "calls" };
                 writeln!(out, "  no recorded {kind}")?;
@@ -207,7 +221,7 @@ impl Index {
             }
             edges.sort_unstable();
             for edge in edges {
-                let call = is_call(edge);
+                let call = is_call(edge) || is_indirect(edge);
                 let category = if call { "" } else { " (not a call)" };
                 write!(out, "  {}{category} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
                 if call {
@@ -308,6 +322,8 @@ impl Index {
         let mut unknown_reads = 0;
         let mut unknown_writes = 0;
         let mut truncated = 0;
+        let mut indirect: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut indirect_sites = BTreeSet::new();
         for function in &self.functions {
             truncated += usize::from(function.via_call_truncated());
             blocks += u64::from(function.blocks);
@@ -327,6 +343,10 @@ impl Index {
             for edge in &function.calls {
                 direct += usize::from(edge.kind == "direct" || edge.kind == "direct_external");
                 external += usize::from(edge.kind == "direct_external");
+                if is_indirect(edge) {
+                    *indirect.entry(edge.kind.as_str()).or_default() += 1;
+                    indirect_sites.insert((edge.kind.as_str(), function.entry, edge.source));
+                }
             }
             for access in &function.accesses {
                 pointer_sites += usize::from(access.cell);
@@ -343,6 +363,12 @@ impl Index {
             writeln!(out, "contracts: {}", self.header.contracts.join(", "))?;
         }
         writeln!(out, "proved direct calls: {direct} (external {external}); machine returns: {returns}")?;
+        let edges = |kind: &str| indirect.get(kind).copied().unwrap_or(0);
+        let sites = |kind: &str| indirect_sites.iter().filter(|(k, ..)| *k == kind).count();
+        writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({})",
+            edges("indirect:constant"), sites("indirect:constant"), edges("indirect:table"), sites("indirect:table"),
+            edges("indirect:table_run"), sites("indirect:table_run"), edges("indirect:field"), sites("indirect:field"),
+            edges("indirect:param"), sites("indirect:param"))?;
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
         let census=globals::counts(layouts);
@@ -352,6 +378,33 @@ impl Index {
         writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {}); delegation-truncated functions: {truncated}",
             delegated.reads, delegated.writes, census.delegated_pointer_cells)?;
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
+    }
+
+    /// Read-only code-pointer tables and writable code-pointer locations that indirect
+    /// calls load from: their call sites and the targets recorded for them.
+    fn indirect_tables(&self, names: &Names<'_>, out: &mut impl Write) -> io::Result<()> {
+        let functions = names.indexed_functions();
+        // Per (location, kind): the (caller, source) call sites, and the targets.
+        type Group = (BTreeSet<(Pc, Pc)>, BTreeSet<Pc>);
+        let mut groups: BTreeMap<(u64, &str), Group> = BTreeMap::new();
+        for function in &self.functions {
+            for edge in function.calls.iter().filter(|e| is_indirect(e)) {
+                if let Some(base) = edge.location {
+                    let group = groups.entry((base, edge.kind.as_str())).or_default();
+                    group.0.insert((function.entry, edge.source));
+                    group.1.insert(edge.target);
+                }
+            }
+        }
+        writeln!(out, "Indirect-call locations: {} (targets of `table` rows are complete for their sites; others corroborate)", groups.len())?;
+        for ((base, kind), (sites, targets)) in &groups {
+            write!(out, "  {base:#x} {}: {} call sites, {} targets:", kind.trim_start_matches("indirect:"), sites.len(), targets.len())?;
+            for &target in targets.iter().take(8) {
+                write!(out, " {}", FnName(names, functions.get(&target).copied(), target))?;
+            }
+            writeln!(out, "{}", if targets.len() > 8 { " ..." } else { "" })?;
+        }
+        Ok(())
     }
 }
 
@@ -365,6 +418,16 @@ impl fmt::Display for Reads<'_> {
 
 fn is_call(edge: &CallEdge) -> bool {
     matches!(edge.kind.as_str(), "direct" | "direct_external" | "human:call" | "trace:call" | "trace:project_call")
+}
+
+/// Code-pointer evidence for an indirect call (`whole::codeptr`), never a proved direct call.
+fn is_indirect(edge: &CallEdge) -> bool {
+    edge.kind.starts_with("indirect:")
+}
+
+/// Whether an indirect edge belongs to a complete target set (sorted first).
+fn proved_indirect(edge: &CallEdge) -> std::cmp::Reverse<bool> {
+    std::cmp::Reverse(matches!(edge.kind.as_str(), "indirect:constant" | "indirect:table"))
 }
 
 fn edge_label(edge: &CallEdge) -> &str {
@@ -384,6 +447,11 @@ fn edge_label(edge: &CallEdge) -> &str {
         "trace:project_call" => "trace:project_call (project-reported observation, not proved)",
         "trace:project_entry" => "trace:project_entry (project-reported observation, not proved)",
         "trace:project_branch" => "trace:project_branch (project-reported observation, not proved)",
+        "indirect:constant" => "indirect:constant (proved: constant code pointer)",
+        "indirect:table" => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
+        "indirect:table_run" => "indirect:table_run (corroborated: read-only table entries, bounds unproved)",
+        "indirect:field" => "indirect:field (corroborated: code pointers stored to the loaded location)",
+        "indirect:param" => "indirect:param (corroborated: code pointers known callers pass)",
         kind => kind,
     }
 }

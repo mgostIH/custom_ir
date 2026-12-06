@@ -20,6 +20,9 @@ pub enum Tag {
     Float32,
     Float64,
     Boolean,
+    /// An address code is called or jumped through (or a known function entry used
+    /// as a value): a code pointer, not a data pointer.
+    CodePointer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]

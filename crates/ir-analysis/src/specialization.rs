@@ -526,6 +526,8 @@ pub struct Build<'a, 'image> {
     pub imports: &'a BTreeMap<Address, Scheme>,
     /// The same callee preservation proofs the generic region used.
     pub preserved: Option<&'a dyn Fn(Address, ir_core::ast::RegId) -> bool>,
+    /// The same code-pointer predicate the generic region used.
+    pub code: Option<&'a crate::extract::CodeFacts<'a>>,
 }
 
 /// Build only against already retained child schemes. Variants are attached to
@@ -533,7 +535,7 @@ pub struct Build<'a, 'image> {
 /// Returns the installed keys and their node counts, at most
 /// [`MAX_HELD_NODES`] nodes in total; the caller accounts for them as resident.
 pub fn build(
-    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, preserved }: Build<'_, '_>,
+    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, preserved, code }: Build<'_, '_>,
     export: &mut Scheme,
     times: &mut AnalysisTimes,
     counts: &mut Counts,
@@ -590,7 +592,7 @@ pub fn build(
             module::Region {
                 imports, wanted: &wanted, exports: &mut variants, times, frame_contract: frame.contract(),
                 guard: Some(export.guard(key, &slice.canonical_blocks, private_stack_values)), counts,
-                preserved,
+                preserved, code,
             });
         counts.kernel_solve += times.kernel_solve - kernel_before;
         if result.is_ok() && let Some(scheme) = variants.remove(&addr) {

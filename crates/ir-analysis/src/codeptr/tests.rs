@@ -1,0 +1,453 @@
+use std::collections::BTreeMap;
+
+use arch_gba::{AAPCS, ARM, THUMB};
+use ir_core::{ast::{BlockId, RegId}, provenance::{Address, Site}, text::parse};
+use ir_passes::ReadOnlyImage;
+
+use super::*;
+use crate::value::analyze_verified_with_image;
+
+const TRAMPOLINE: &str = "fn @call_via_r1() -> () {
+  entry:
+    %0: bv32 = read_reg[1, bv32]
+    %1: bv1 = extract[0, bv1] %0
+    %2: bv32 = select %1, 0xfffffffe:bv32, 0xfffffffc:bv32
+    %3: bv32 = and %0, %2
+    %4: bv32 = zext[bv32] %1
+    write_reg[15, bv32] %3
+    indirect_jump %4, %3
+}";
+
+const TABLE: u64 = 0x0800_1000;
+const VENEER: u64 = 0x0800_0100;
+
+fn thumb(pc: u64) -> Address {
+    Address { context: THUMB, pc }
+}
+
+fn veneer() -> Address {
+    Address { context: ARM, pc: VENEER }
+}
+
+/// Four Thumb entries, their ARM aliases four bytes on, and the trampoline.
+fn known(a: Address) -> bool {
+    let entry = |o: u64| [0x200, 0x300, 0x400, 0x500].contains(&o);
+    a == veneer()
+        || (a.context == THUMB && a.pc.checked_sub(0x0800_0000).is_some_and(entry))
+        || (a.context == ARM && a.pc.checked_sub(0x0800_0004).is_some_and(entry))
+}
+
+fn table_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+struct Setup<'a> {
+    trampoline: &'a str,
+    words: &'a [u32],
+    table: u64,
+    indexed: Option<Indexed>,
+}
+
+impl Default for Setup<'_> {
+    fn default() -> Self {
+        Self { trampoline: TRAMPOLINE, words: &[], table: TABLE, indexed: None }
+    }
+}
+
+fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
+    let f = parse(text)?;
+    let bytes = table_bytes(setup.words);
+    let ranges_storage = [(setup.table, bytes.as_slice())];
+    let image = ReadOnlyImage::new(if bytes.is_empty() { &[] } else { &ranges_storage })?;
+    let ranges = analyze_verified_with_image(&f, Some(&image))?;
+    let trampoline = Trampoline::recognize(&parse(setup.trampoline)?, &AAPCS).ok_or("not a trampoline")?;
+    let trampolines = BTreeMap::from([(veneer(), trampoline)]);
+    let trampolines = Evaluations::new(&trampolines, 1 << 10);
+    let indexed = setup.indexed;
+    let cx = Context {
+        abi: &AAPCS,
+        image: Some(&image),
+        entry: &known,
+        trampolines: &trampolines,
+        indexed: &|site: Site| indexed.filter(|_| matches!(site, Site::Inst(..))),
+        constant: &|_: Site| None,
+    };
+    Ok(collect(&f, &ranges, &cx))
+}
+
+fn facts(text: &str, words: &[u32]) -> Result<Facts, String> {
+    facts_with(text, Setup { words, ..Setup::default() })
+}
+
+fn origin(text: &str, setup: Setup<'_>) -> Result<Option<Origin>, String> {
+    let found = facts_with(text, setup)?;
+    let [site] = found.sites.as_slice() else { return Err(format!("expected one site: {found:?}")) };
+    Ok(site.origin.clone())
+}
+
+#[test]
+fn a_pure_register_veneer_is_a_trampoline_and_a_return_is_not() -> Result<(), String> {
+    let found = Trampoline::recognize(&parse(TRAMPOLINE)?, &AAPCS).ok_or("not a trampoline")?;
+    assert_eq!(found.register, RegId(1));
+    assert_eq!(found.target(0x0800_0201), Some(thumb(0x0800_0200)));
+    assert_eq!(found.target(0x0800_0204), Some(Address { context: ARM, pc: 0x0800_0204 }));
+    // `bx lr` returns: the link register is not a trampoline target.
+    assert!(Trampoline::recognize(&parse(&TRAMPOLINE.replace("read_reg[1,", "read_reg[14,"))?, &AAPCS).is_none());
+    // A veneer that also stores is not pure.
+    let storing = TRAMPOLINE.replace("write_reg[15, bv32] %3", "write_reg[15, bv32] %3\n    write_mem[bv32, le, align=4] 0x03000000:bv32, %0");
+    assert!(Trampoline::recognize(&parse(&storing)?, &AAPCS).is_none());
+    Ok(())
+}
+
+/// Review regression: a veneer such as `add pc, r1, #4` transfers four bytes past the
+/// register's value; its target is that of its exit, not of the ABI decoding.
+#[test]
+fn a_trampoline_target_is_its_evaluated_exit_not_the_decoded_register() -> Result<(), String> {
+    let offset = "fn @add_pc() -> () {
+  entry:
+    %0: bv32 = read_reg[1, bv32]
+    %1: bv32 = add %0, 4:bv32
+    indirect_jump 0:bv32, %1
+}";
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    write_reg[1, bv32] 0x08000200:bv32
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    let setup = Setup { trampoline: offset, ..Setup::default() };
+    assert_eq!(origin(&caller, setup)?, Some(Origin::Constant(Address { context: ARM, pc: 0x0800_0204 })));
+    Ok(())
+}
+
+/// Review regression: a computed call names its execution context; a target PC is
+/// paired with it, never decoded as a stored code pointer.
+#[test]
+fn a_computed_call_needs_a_proved_context() -> Result<(), String> {
+    let caller = "fn @caller(%mode: bv32) -> () {
+  entry:
+    call %mode, 0x08000204:bv32, after
+  after:
+    ret
+}";
+    let found = facts(caller, &[])?;
+    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), transfer: None, origin: None }]);
+    let fixed = caller.replace("call %mode,", "call 1:bv32,").replace("0x08000204", "0x08000300");
+    let found = facts(&fixed, &[])?;
+    assert_eq!(found.sites.len(), 0, "a constant context and target is a direct call");
+    Ok(())
+}
+
+/// Review regression: a host operation between the register write and the trampoline
+/// call may replace the register.
+#[test]
+fn a_host_operation_hides_an_earlier_register_write() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    write_reg[1, bv32] 0x08000201:bv32
+    device_write[3, bv32] 1:bv32
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    assert_eq!(origin(&caller, Setup::default())?, None);
+    assert_eq!(origin(&caller.replace("    device_write[3, bv32] 1:bv32\n", ""), Setup::default())?,
+        Some(Origin::Constant(thumb(0x0800_0200))));
+    Ok(())
+}
+
+/// Review regression: a register's value reaches the call along single-predecessor
+/// chains only; a call in between ends the entry value, a predecessor's load is found.
+#[test]
+fn register_origins_follow_reaching_writes() -> Result<(), String> {
+    let through_call = format!("fn @caller() -> () {{
+  entry:
+    call 0:bv32, 0x08000600:bv32, next
+  next:
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    write_reg[1, bv32] 0:bv32
+    ret
+}}");
+    let found = facts(&through_call, &[])?;
+    assert_eq!(found.sites.iter().map(|s| s.origin.clone()).collect::<Vec<_>>(), [None]);
+    let entry = format!("fn @caller() -> () {{
+  entry:
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    write_reg[1, bv32] 0:bv32
+    ret
+}}");
+    assert_eq!(origin(&entry, Setup::default())?, Some(Origin::Parameter(RegId(1))));
+    let loaded = format!("fn @caller() -> () {{
+  entry:
+    %f: bv32 = read_mem[bv32, le, align=4] 0x03000010:bv32
+    write_reg[1, bv32] %f
+    jump next
+  next:
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    assert_eq!(origin(&loaded, Setup::default())?, Some(Origin::Field(Location::cell(0x0300_0010, 4, false))));
+    Ok(())
+}
+
+/// The register passed to a trampoline is loaded from a read-only table under a
+/// proved index bound: every selected word is a known Thumb entry, so the four
+/// targets are exhaustive. One unknown word makes the bounded table not exhaustive.
+#[test]
+fn a_bounded_read_only_table_is_exhaustive_only_if_every_word_is_an_entry() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    %i: bv32 = read_reg[0, bv32]
+    %idx: bv32 = and %i, 3:bv32
+    %off: bv32 = shl %idx, 2:bv32
+    %addr: bv32 = add %off, {TABLE}:bv32
+    %t: bv32 = read_mem[bv32, le, align=4] %addr
+    write_reg[1, bv32] %t
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    let words = [0x0800_0201, 0x0800_0301, 0x0800_0401, 0x0800_0501];
+    let found = facts(&caller, &words)?;
+    let targets: Vec<Address> = [0x200, 0x300, 0x400, 0x500].map(|o| thumb(0x0800_0000 + o)).to_vec();
+    assert_eq!(found.sites, [IndirectSite {
+        block: BlockId(0),
+        transfer: Some(Transfer::Trampoline(veneer())),
+        origin: Some(Origin::Table { location: Location { base: TABLE, stride: 4, count: Some(4), bytes: 4, big_endian: false }, targets, exhaustive: true }),
+    }]);
+    let found = facts(&caller, &[0x0800_0201, 0x0800_0301, 0x1234, 0x0800_0501])?;
+    assert_eq!(found.sites[0].origin, None);
+    Ok(())
+}
+
+/// Review regression: a possibly unaligned load is read at every address it may use,
+/// not only at the word-aligned ones.
+#[test]
+fn a_table_proof_reads_every_possible_unaligned_address() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    %i: bv32 = read_reg[0, bv32]
+    %bit: bv32 = and %i, 1:bv32
+    %addr: bv32 = add %bit, {TABLE}:bv32
+    %t: bv32 = read_mem[bv32, le, align=1] %addr
+    write_reg[1, bv32] %t
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    // The word at TABLE + 1 is 0x01080002: no known entry.
+    assert_eq!(origin(&caller, Setup { words: &[0x0800_0201, 0x0000_0008], ..Setup::default() })?, None);
+    Ok(())
+}
+
+/// ARMv4 word loads rotate the loaded word by the address's low bits; an aligned
+/// table address makes the rotation the identity, so the table is still found.
+#[test]
+fn an_aligned_rotating_word_load_is_still_a_table_load() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    %i: bv32 = read_reg[0, bv32]
+    %idx: bv32 = and %i, 3:bv32
+    %off: bv32 = shl %idx, 2:bv32
+    %addr: bv32 = add %off, {TABLE}:bv32
+    %aligned: bv32 = and %addr, 0xfffffffc:bv32
+    %w: bv32 = read_mem[bv32, le, align=4] %aligned
+    %low: bv32 = and %addr, 3:bv32
+    %amount: bv32 = shl %low, 3:bv32
+    %t: bv32 = ror %w, %amount
+    write_reg[1, bv32] %t
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    let words = [0x0800_0201, 0x0800_0301, 0x0800_0401, 0x0800_0501];
+    let targets: Vec<Address> = [0x200, 0x300, 0x400, 0x500].map(|o| thumb(0x0800_0000 + o)).to_vec();
+    let location = Location { base: TABLE, stride: 4, count: Some(4), bytes: 4, big_endian: false };
+    assert_eq!(facts(&caller, &words)?.sites[0].origin, Some(Origin::Table { location, targets, exhaustive: true }));
+    // A rotation by an unknown amount is not the loaded word.
+    let unknown = caller.replace("%low: bv32 = and %addr, 3:bv32", "%low: bv32 = and %i, 3:bv32");
+    assert_eq!(facts(&unknown, &words)?.sites[0].origin, None);
+    Ok(())
+}
+
+const INDEXED_CALLER: &str = "fn @caller() -> () {
+  entry:
+    %i: bv32 = read_reg[0, bv32]
+    %t: bv32 = read_mem[bv32, le, align=4] %i
+    write_reg[1, bv32] %t
+    call 0:bv32, 0x08000100:bv32, after
+  after:
+    ret
+}";
+
+/// Review regressions: indexed table proofs use only the proved slots (also when there
+/// are too many to prove), and refuse selected addresses that wrap the address width.
+#[test]
+fn indexed_tables_stay_inside_the_proved_slots_and_the_address_width() -> Result<(), String> {
+    let words = [0x0800_0201, 0x0800_0301, 0x1234];
+    // Slots 1..=2: slot 2 is no entry, so only slot 1 corroborates; slot 0 is never read.
+    let indexed = Some(Indexed { base: TABLE, stride: 4, bounds: Some((1, 2)) });
+    let location = Location { base: TABLE + 4, stride: 4, count: Some(2), bytes: 4, big_endian: false };
+    assert_eq!(origin(INDEXED_CALLER, Setup { words: &words, indexed, ..Setup::default() })?,
+        Some(Origin::Table { location, targets: vec![thumb(0x0800_0300)], exhaustive: false }));
+    // Only slots 1 and 2 are immutable: both selected words are entries.
+    let tail = [0x0800_0301, 0x0800_0401];
+    assert_eq!(origin(INDEXED_CALLER, Setup { words: &tail, table: TABLE + 4, indexed, ..Setup::default() })?,
+        Some(Origin::Table { location, targets: vec![thumb(0x0800_0300), thumb(0x0800_0400)], exhaustive: true }));
+    // 0xfffffffc + 4 wraps a 32-bit address to 0.
+    let wrapping = Some(Indexed { base: 0xffff_fffc, stride: 4, bounds: Some((0, 1)) });
+    assert_eq!(origin(INDEXED_CALLER, Setup { words: &[0x0800_0201], table: 0xffff_fffc, indexed: wrapping, ..Setup::default() })?, None);
+    // Slots 2..=1999 are too many to prove: slots 0 and 1 are not selectable.
+    let wide = Some(Indexed { base: TABLE, stride: 4, bounds: Some((2, 1999)) });
+    let words = [0x0800_0201, 0x0800_0301, 0x0800_0401, 0];
+    let location = Location { base: TABLE + 8, stride: 4, count: Some(1998), bytes: 4, big_endian: false };
+    assert_eq!(origin(INDEXED_CALLER, Setup { words: &words, indexed: wide, ..Setup::default() })?,
+        Some(Origin::Table { location, targets: vec![thumb(0x0800_0400)], exhaustive: false }));
+    Ok(())
+}
+
+/// Review regression: an unconstrained 64-bit address over an image mapped at zero
+/// spans too many cells to enumerate (the count must not overflow).
+#[test]
+fn an_unconstrained_wide_address_is_no_table() -> Result<(), String> {
+    let caller = format!("fn @caller(%a: bv64) -> () {{
+  entry:
+    %t: bv32 = read_mem[bv32, le, align=1] %a
+    write_reg[1, bv32] %t
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    assert_eq!(origin(&caller, Setup { words: &[0x0800_0201], table: 0, ..Setup::default() })?, None);
+    // Review regression: a sole proved index at the top of the 64-bit space is enumerated
+    // without overflowing its scan.
+    let top = Some(Indexed { base: 0, stride: 1, bounds: Some((u64::MAX, u64::MAX)) });
+    assert_eq!(origin(&caller, Setup { indexed: top, ..Setup::default() })?,
+        Some(Origin::Field(Location { base: u64::MAX, stride: 1, count: Some(1), bytes: 4, big_endian: false })));
+    Ok(())
+}
+
+/// Review regressions: control flow back into the entry block ends entry values, both
+/// in a caller (its entry block's register state on a later run) and in a veneer.
+#[test]
+fn re_entered_entry_blocks_hold_no_entry_values() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    %x: bv32 = read_reg[0, bv32]
+    %c: bv1 = trunc[bv1] %x
+    br_if %c, again, go
+  again:
+    write_reg[1, bv32] 0x08000201:bv32
+    jump entry
+  go:
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    ret
+}}");
+    assert_eq!(origin(&caller, Setup::default())?, None);
+    let looping = "fn @veneer() -> () {
+  entry:
+    %0: bv32 = read_reg[1, bv32]
+    %1: bv1 = trunc[bv1] %0
+    br_if %1, out, again
+  again:
+    write_reg[1, bv32] 0x08000201:bv32
+    jump entry
+  out:
+    indirect_jump 0:bv32, %0
+}";
+    assert!(Trampoline::recognize(&parse(looping)?, &AAPCS).is_none());
+    Ok(())
+}
+
+/// Review regression: a host operation before an entry-block read replaces the entry
+/// value, so the read is no parameter.
+#[test]
+fn a_host_operation_ends_entry_register_values() -> Result<(), String> {
+    let caller = "fn @caller() -> () {
+  entry:
+    device_write[3, bv32] 1:bv32
+    %v: bv32 = read_reg[1, bv32]
+    write_mem[bv32, le, align=4] 0x03000024:bv32, %v
+    ret
+}";
+    assert!(facts(caller, &[])?.parameter_stores.is_empty());
+    let plain = caller.replace("    device_write[3, bv32] 1:bv32\n", "");
+    assert_eq!(facts(&plain, &[])?.parameter_stores, [(Location::cell(0x0300_0024, 4, false), RegId(1))]);
+    Ok(())
+}
+
+/// Review regression: trampoline evaluations are memoized and stop at their budget.
+#[test]
+fn trampoline_evaluations_are_memoized_and_metered() -> Result<(), String> {
+    let trampolines = BTreeMap::from([(veneer(), Trampoline::recognize(&parse(TRAMPOLINE)?, &AAPCS).ok_or("no trampoline")?)]);
+    let evaluations = Evaluations::new(&trampolines, 2);
+    for _ in 0..1000 {
+        assert_eq!(evaluations.target(veneer(), 0x0800_0201), Some(thumb(0x0800_0200)));
+    }
+    assert_eq!(evaluations.target(veneer(), 0x0800_0301), Some(thumb(0x0800_0300)));
+    assert_eq!(evaluations.target(veneer(), 0x0800_0401), None, "past the budget nothing decodes");
+    assert_eq!(evaluations.counts(), (2, 1));
+    Ok(())
+}
+
+/// A constant target, a writable field, and a forwarded parameter; code pointers
+/// stored to memory and passed to a direct callee.
+#[test]
+fn constants_fields_parameters_stores_and_arguments() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    %cb: bv32 = read_reg[2, bv32]
+    write_reg[1, bv32] 0x08000301:bv32
+    call 0:bv32, {VENEER}:bv32, field
+  field:
+    %f: bv32 = read_mem[bv32, le, align=4] 0x03000010:bv32
+    write_reg[1, bv32] %f
+    call 0:bv32, {VENEER}:bv32, store
+  store:
+    write_mem[bv32, le, align=4] 0x03000020:bv32, 0x08000401:bv32
+    write_mem[bv32, le, align=4] 0x03000024:bv32, %cb
+    write_reg[0, bv32] 0x08000501:bv32
+    call 0:bv32, 0x08000600:bv32, done
+  done:
+    ret
+}}");
+    let found = facts(&caller, &[])?;
+    let origins: Vec<_> = found.sites.iter().map(|s| s.origin.clone()).collect();
+    assert_eq!(origins, [
+        Some(Origin::Constant(thumb(0x0800_0300))),
+        Some(Origin::Field(Location::cell(0x0300_0010, 4, false))),
+    ]);
+    assert_eq!(found.stores, [(Location::cell(0x0300_0020, 4, false), 0x0800_0401)]);
+    assert_eq!(found.parameter_stores, [(Location::cell(0x0300_0024, 4, false), RegId(2))]);
+    assert_eq!(found.arguments, [(Address { context: ARM, pc: 0x0800_0600 }, RegId(0), 0x0800_0501)]);
+    // Values that decode to no known entry are not code pointers.
+    let unknown = caller.replace("0x08000401:bv32", "0x08000403:bv32");
+    assert!(facts(&unknown, &[])?.stores.is_empty());
+    Ok(())
+}
+
+/// Field matching respects the access size and the cells both sides may select.
+#[test]
+fn a_load_matches_stores_of_its_size_among_its_cells() {
+    let load = Location { base: 0x100, stride: 8, count: None, bytes: 8, big_endian: false };
+    assert!(load.may_load(&Location::cell(0x110, 8, false)));
+    assert!(!load.may_load(&Location::cell(0x110, 4, false)), "a narrower store leaves bytes unseen");
+    assert!(!load.may_load(&Location::cell(0x114, 8, false)));
+    assert!(load.may_load(&Location { base: 0x108, stride: 8, count: Some(1), bytes: 8, big_endian: false }));
+    // Review regressions: `slots[i]` with i in {0, 1} never reads `slots[2]`, and a
+    // load of `slots[0]` reads what an indexed store may write there.
+    let two = Location { base: 0x100, stride: 8, count: Some(2), bytes: 8, big_endian: false };
+    assert!(!two.may_load(&Location::cell(0x110, 8, false)) && two.may_load(&Location::cell(0x108, 8, false)));
+    let cell = Location::cell(0x100, 8, false);
+    assert!(cell.may_load(&cell) && cell.may_load(&two));
+    assert!(!cell.may_load(&Location { base: 0x108, stride: 8, count: None, bytes: 8, big_endian: false }));
+    assert!(!two.may_load(&Location { base: 0x110, stride: 8, count: Some(3), bytes: 8, big_endian: false }));
+    assert!(two.may_load(&Location { base: 0xf8, stride: 8, count: Some(2), bytes: 8, big_endian: false }));
+    // Review regression: a big-endian load does not read a little-endian store's value.
+    assert!(!cell.may_load(&Location::cell(0x100, 8, true)));
+}

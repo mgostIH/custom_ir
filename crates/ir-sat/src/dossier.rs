@@ -79,7 +79,7 @@ mod tests {
         let abi = Abi { stack_pointer: RegId(13), stack_alignment: 4, call_return_stack_adjust: 0,
             call_stack_home: 0, pointer_width: Width::B32, pointer_displacement: PointerDisplacement::Native,
             return_address: arch_common::ReturnAddress::None,
-            literal_pool_address: None,
+            literal_pool_address: None, code_pointer: |_| None,
             args: &[], results: &[], callee_saved: &[] };
         let a = ir_analysis::analyze(&functions, &abi)?;
         let s = sample_facts(pc, &functions[&pc], &a, &ReadOnlyImage::new(&[])?)?;
