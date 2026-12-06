@@ -408,41 +408,21 @@ fn share_witnesses(g: &Graph, roots: &[Node], widths: &[Option<Width>]) -> Vec<N
     for (&(node, claim), origins) in &g.tag_origins {
         evidence[node.0].push((claim, origins));
     }
-    let mut initial = BTreeMap::new();
-    let mut colors: Vec<_> = pins
-        .into_iter()
-        .zip(evidence)
-        .zip(widths)
-        .map(|key| {
-            let next = Node(initial.len());
-            *initial.entry(key).or_insert(next)
-        })
-        .collect();
-    let mut count = initial.len();
-    while count < g.count {
-        let mut refined = BTreeMap::new();
-        let next_colors: Vec<_> = relations
-            .iter()
-            .enumerate()
-            .map(|(node, links)| {
-                let links: BTreeSet<_> = links
-                    .iter()
-                    .map(|&(edge, to)| (edge, colors[to.0]))
-                    .collect();
-                let next = Node(refined.len());
-                *refined.entry((colors[node], links)).or_insert(next)
-            })
-            .collect();
-        colors = next_colors;
-        if count == refined.len() {
-            break;
-        }
-        count = refined.len();
-    }
-    colors
+    let keys = pins.into_iter().zip(evidence).zip(widths).enumerate()
+        .map(|(i, key)| (key, relations[i].is_empty()));
+    let colors = crate::partition::refine(keys, |i| relations[i].iter().copied());
+    // Number by first original node, independently of worklist order.
+    let mut ids = vec![None; g.count];
+    let mut next = 0;
+    colors.into_iter().map(|color| *ids[color].get_or_insert_with(|| {
+        let id = Node(next);
+        next += 1;
+        id
+    })).collect()
 }
 
 fn remap(g: Graph, v: &[Node]) -> Graph {
+    if v.iter().enumerate().all(|(i, n)| i == n.0) { return g; }
     let mut out = Graph {
         count: v.iter().map(|n| n.0 + 1).max().unwrap_or(0),
         ..Graph::default()

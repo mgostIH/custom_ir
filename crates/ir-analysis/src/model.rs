@@ -56,7 +56,7 @@ pub struct Origin {
 /// Keep the four lexicographically smallest distinct origins. Union is deterministic,
 /// associative and idempotent, including when a call-graph cycle reaches the cap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Witnesses(Vec<Origin>);
+pub struct Witnesses(Arc<[Origin]>);
 
 impl Witnesses {
     pub const LIMIT: usize = 4;
@@ -101,16 +101,22 @@ impl Witnesses {
         if index == Self::LIMIT {
             return false;
         }
-        if self.0.len() == Self::LIMIT {
-            self.0.pop();
-        }
-        self.0.insert(index, origin);
+        let len = (self.0.len() + 1).min(Self::LIMIT);
+        let mut merged = [origin; Self::LIMIT];
+        merged[..index].copy_from_slice(&self.0[..index]);
+        merged[index + 1..len].copy_from_slice(&self.0[index..len - 1]);
+        self.0 = Arc::from(&merged[..len]);
         true
     }
 
     pub fn merge(&mut self, other: &Self) -> bool {
+        if other.is_empty() || Arc::ptr_eq(&self.0, &other.0) { return false; }
+        if self.is_empty() {
+            self.0 = other.0.clone();
+            return true;
+        }
         let mut changed = false;
-        for &origin in &other.0 {
+        for &origin in other.iter() {
             changed |= self.insert(origin);
         }
         changed
