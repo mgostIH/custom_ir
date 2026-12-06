@@ -548,7 +548,12 @@ pub(super) fn continuation_reads<'a>(
             }
         }
         for &(block, continuation, _) in &calls {
-            let live = flow[continuation.0 as usize].live;
+            // The worklist shares lane bits across the function. At this
+            // site, exclude lanes introduced only by an unrelated call.
+            let own = analysis.calls.get(&(key, block));
+            let produced = own.map_or(exit, |call| call.signature.outputs.keys()
+                .fold(exit, |bits, &reg| bits | mask(reg)));
+            let live = flow[continuation.0 as usize].live & produced;
             reads.get_mut(&block).expect("continuation entry")
                 .extend(results.iter().enumerate().filter(|(i, _)| live & (1 << i) != 0).map(|(_, r)| r.0));
         }

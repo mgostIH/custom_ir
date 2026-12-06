@@ -386,7 +386,7 @@ fn collect<'a>(
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Ground {
     Pending,
-    Cell(CellKey, Width, i64, Option<Endian>),
+    Cell(CellKey, Width, i64, Endian),
     Unknown,
 }
 
@@ -471,14 +471,12 @@ fn ground_cells(
         }
         let from_width = analysis.widths.get(&from).copied();
         let to_width = analysis.widths.get(&to).copied();
-        // Untyped register versions can transport a value or add an unknown
-        // alternative. Ignoring either edge is wrong for delegated call proof.
-        if !calls && (from_width.is_none() || to_width != from_width) {
-            return;
-        }
+        // Synthetic register versions need not have widths. They transport
+        // the originating width, but never silently remove a competing input.
+        // Local and delegated observations require the same value identity.
         let width = affine_width.or(from_width).or(to_width);
-        let mismatched = calls && [from_width, to_width].into_iter().flatten().any(|w| Some(w) != width);
-        outgoing[from.0].push((to, delta, if calls { width } else { None }, mismatched));
+        let mismatch = [from_width, to_width].into_iter().flatten().any(|w| Some(w) != width);
+        outgoing[from.0].push((to, delta, width, mismatch));
         incoming[to.0] = true;
     };
     for &(from, to) in &graph.subtypes {
@@ -488,13 +486,13 @@ fn ground_cells(
     }
     for &relation in graph.affines.iter().chain(additional) {
         if relation.kind == AffineKind::Exact {
-            edge(relation.base, relation.result, relation.delta, calls.then_some(relation.width));
+            edge(relation.base, relation.result, relation.delta, Some(relation.width));
         }
     }
     let mut ground = vec![Ground::Pending; graph.count];
     let mut work = Vec::new();
     for seed in seeds.iter().filter(|s| !calls || !analysis.immutable_literals.contains_key(&s.site)) {
-        propagate(Ground::Cell(seed.cell, seed.pointer_width, 0, calls.then_some(seed.endian)), seed.value, &mut ground, &mut work);
+        propagate(Ground::Cell(seed.cell, seed.pointer_width, 0, seed.endian), seed.value, &mut ground, &mut work);
     }
     for (i, &has_source) in incoming.iter().enumerate() {
         if !has_source && ground[i] == Ground::Pending {

@@ -358,3 +358,36 @@ fn result_use_does_not_treat_returned_or_trapped_scratch_as_data_consumption() -
     assert_eq!(used, BTreeMap::from([(BlockId(0), vec![2, 3, 10])]));
     Ok(())
 }
+
+#[test]
+fn result_use_does_not_import_other_producers_lanes() -> Result<(), String> {
+    let (entry, first, second) = (at(4096), at(8192), at(12288));
+    let fs = BTreeMap::from([
+        (entry, parse("fn @caller() -> () {
+            entry:
+                call 0:bv32, 8192:bv32, next
+            next:
+                barrier[fence]
+                call 0:bv32, 12288:bv32, done
+            done:
+                %x: bv32 = read_reg[3, bv32]
+                write_mem[bv32, le, align=4] 16384:bv32, %x
+                ret
+        }")?),
+        (first, parse("fn @first() -> () {
+            entry:
+                write_reg[0, bv32] 1:bv32
+                ret
+        }")?),
+        (second, parse("fn @second() -> () {
+            entry:
+                write_reg[3, bv32] 2:bv32
+                ret
+        }")?),
+    ]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let used = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |_| None);
+    assert!(!used[&BlockId(0)].contains(&3));
+    assert!(used[&BlockId(1)].contains(&3));
+    Ok(())
+}
