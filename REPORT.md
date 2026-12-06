@@ -9,6 +9,78 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 9: witnesses, call boundaries and whole-image evidence
+
+Code freeze `48ed2eb4237a968c7bd455caa7e27d62a198788a`. See the
+[whole-image measurements](PROFILE.md#11-round-9-frozen-whole-image-measurements)
+for the release digest, image identities, budgets and open-site counts.
+
+**Verification.** `cargo clippy --locked --workspace --all-targets -- -D warnings`
+passed. `cargo test --locked --workspace` ran without a test-name or package
+filter: **1,230 passed, 0 failed, 28 ignored**. The separately invoked
+external gates are not included in that pass count. Cargo also printed
+manifest-lint inheritance warnings from four crates in the sibling solver.
+
+Lean ran its external suite. Z3 checked all 140 registered rules and 17
+translation cases, including counterexample controls. Native x86 had zero
+mismatches among 87,147 compared cases out of 118,560 generated; 8,389 were
+guarded and 23,024 unsupported. QEMU agreed on 706 MIPS cases. Both real-image
+`emerald-save` checks, `rewrite_corpus`, and the 43-case release CLI smoke
+passed.
+
+Both fuzz gates ran 256 cases with seed `0xdee95eed`. The differential had
+768 concrete runs, 428 eligible exact-SAT returns, 69 FP-completion checks
+(25 trapping), and 630 eligible Lean runs. All eligible results agreed. The
+separate verdict/effects oracle checked all five query kinds against concrete
+execution, including 90 faulting runs; it distinguished covered effects from
+explicitly unknown calls. Mutant controls for duplicated input requests,
+FP completion, verdicts and effect coverage passed, as did both deep solver
+controls. Ineligible and unknown cases are not counted as proofs.
+
+`check` observes completion **at the requested point**. A discarded load can
+fault before the terminator; an indirect return after that observation cannot
+invalidate a value already computed there. Reachability, assertions, bounds,
+dependence and sinks share the completion check. Published witnesses must
+replay, including the two concrete executions for a dependence witness.
+On the paired Emerald images, `SanitizeItemId` proves `return:r0 <= 376`;
+the strict inequality is refuted at bb2 by `r0=0x178`, `sp=0xfffffff8`.
+
+RAM equivalence observes **live** RAM and registers at host events and models
+register clobbers. Binding a receipt requires compatible bus semantics for
+erased private accesses as well as visible reads. Standalone IR export refuses
+views whose assumptions it cannot serialize. Exact memory witnesses and Lean
+agree that the top byte is addressable but a multi-byte access cannot wrap.
+The corpus recognizes machine returns by normalized address **and** mode.
+
+`GetItemHoldEffect` now exports an exact receipt. The real caller regression
+substitutes it at **both** direct sites in `Cmd_get_hold_effect` and proves
+exact-total agreement for the stored result and command pointer. Its contract
+fixes pointers and immutable bytes, varies a selector and item data, and
+isolates the private stack. This is not a proof over arbitrary game RAM.
+
+The regression evidence includes runs against pre-R9 `fef65ed452`: the
+discarded faulting load yielded a reachable block, a counterexample and
+spurious independence; host-event equivalence accepted differing state; a
+Flat/GBA private-stack receipt crossed buses; noncanonical exports succeeded;
+top-edge and return-identity controls failed. These are **retrospective
+comparisons** against the old code, not a claim that every control was run red
+before its fix was authored.
+
+Returning-path register proofs are separate from may-effects. A terminal
+alignment trap remains observable but does not clobber a caller that resumes;
+a Thumb return scratch can be killed without being advertised as a result.
+Neither exact pointer origins nor guarded pruning assume a register survived
+an open call. FR=0 signature analysis distinguishes retained high bits from
+consumed data without changing raw FP register semantics. An O32 `sw`/`lw`
+pair does not by itself prove preservation of arbitrary upper 32 bits.
+
+The owned `-Os` `choose` fixture now closes **8 targets** using the lifted
+leaf's link-relative transfer, without compiler names; `-O2` still closes
+eight and `-O0` has no such indirect site. Real callback writer PCs and SM64
+parameter-table origins are useful independently of target-set completeness.
+Construction budgets can withhold type imports or optional evidence; reported
+partial analyses are not promoted to complete results.
+
 ## Round 8: what crosses a call
 
 Code freeze `638365fc80e6ad9f7e3832c30b75b9eae79a59cb`; release SHA-256
@@ -182,10 +254,10 @@ need it, and slice/summary-only requests never fall back to dumping all bodies.
 The aligned N64 check refuses a body if it cannot establish every remaining
 reachable load's alignment. A proof about a canonical function is not a
 certificate for DMA, overlays, an entire console, or the absence of other
-callers. The index deliberately does not join open transfers to exact
-store-side writer PCs. Future work with the highest payoff is a stable,
-independently consumable contract digest (today it uses Rust debug rendering)
-and structured receipt-application events instead of mining presentation text.
+callers. In Round 7, open transfers lacked store-side writer PCs, contract
+digests used Rust debug rendering, and receipt applications had to be mined
+from text. Round 8 introduced canonical JSON digests and structured events;
+Round 9 records bounded writer witnesses without treating candidates as a closed set.
 
 ## Round 6: regression closure, RE ergonomics, MIPS `jalr` (from `2603975`)
 

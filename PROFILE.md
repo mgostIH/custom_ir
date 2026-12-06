@@ -708,3 +708,135 @@ rewriting unrelated scale-8 observations as scale 40. On `ModifyStatByNature`,
 the benchmark's structured-event consumer counted **one** `__udivsi3` receipt
 application, unguarded, with no refusal. This smoke exercises the accounting,
 not a 452-caller comparison. No C sources from either game were used.
+
+## 11. Round 9: frozen whole-image measurements
+
+Release SHA-256 `04bf600567337f8635c5d7d776d79a441fa8a39c99a9f108d877e6fa162605f8`.
+The Emerald ELF and ROM were paired (`f3ae088181bf583e55daf962a92bb46f4f1d07b7`
+ROM SHA-1); SM64 used the normalized image from §10. Inputs were binaries, ELF
+metadata and entry manifests, not game sources. Counts below are observations
+from the full indexes, not extrapolations from individual functions.
+
+### Emerald
+
+| Observable | R7 | R8 full-image audit | R9 | R9 target |
+|---|---:|---:|---:|---:|
+| Failed functions | 0 | 1 | 0 | 0 |
+| Local pointer-cell layouts | 160 | 146 | 161 | ≥160 |
+| Strided observations | 23,510 | 23,248 | 27,614 | ≥24,413 |
+| Delegated read observations | 2,204 | 1,885 | 4,488 | ≥2,204 |
+| Delegated write observations | 1,337 | 1,101 | 1,682 | ≥1,337 |
+| Direct / through-cell observations | 40,500 / 18,041 | — | 38,588 / 17,822 | — |
+| Indirect sites: closed / partial / open | 677 / 234 / 959 | — | 700 / 323 / 847 | — |
+
+R7 figures are from its archived full-index stats; **24,413** is the earlier
+strided-observation threshold, not R7's recorded value. A dash means not
+measured here. R9 analyzed all **15,913** functions in 101.99 s, peak RSS
+930,392 KiB. `GetRibbonCount` retains 17 direct `GetMonData2` calls; its
+diagnostic explicitly says some callee type constraints were withheld or
+reduced. Zero failed functions does not mean every type or transfer is known.
+
+The local layout count excludes delegated-only cells. A fixed-address word
+load plus a bounded byte index can identify a strided pointee without knowing
+the pointer value or array length. The 156 layouts with `via_call` evidence
+are reported separately; no delegated witness budget was exhausted.
+For example, `GetTrainerHillOpponentClass` loads the word at `0x0203cf58` and
+reads a byte at `loaded_word + 0x16 + index` (`0x081d5544`, index 0–255).
+It also indexes a separate absolute table. Neither table was assumed to have
+256 valid elements.
+
+`CallCallbacks` bb1 has four corroborated candidates. At bb4, the cell
+`0x030022c4` (`gMain+4`) has 196 candidates conditional on open-call ABI
+preservation. One writer PC is `0x08000542` in `SetMainCallback2`, storing
+its caller-supplied `r0`. `RunTasks` bb4 has 542 conditional candidates;
+some retained writers are to other possible addresses in the inferred range.
+Neither list is exhaustive, and the 32-writer cap is not a target-set bound.
+
+### SM64
+
+Both R9 runs use 2,301 roots (boot entry plus 2,300 `jal` targets). The
+explicit immutable range is **only** `[0xffffffff80337974,0xffffffff80337988)`,
+the five switch words audited in §10. It does not declare all `.rodata` or
+the entire boot payload immutable.
+
+| Observable | R7 default | R9 default | R9 explicit 20 bytes |
+|---|---:|---:|---:|
+| Records / failed | 2,356 / 55 | 2,356 / 55 | 2,356 / 55 |
+| Local pointer-cell layouts | 53 | 52 | 52 |
+| Through-cell observations | 5,730 | 5,729 | 5,729 |
+| Closed / partial / open sites | 0 / 0 / 305 | 0 / 0 / 305 | 1 / 0 / 304 |
+| Computed calls / jumps | 17 / 288 | 17 / 288 | 17 / 288 |
+| Index bytes (gzip) | 265,113 | 347,934 | 348,081 |
+| Wall time (s) | 9.87 | 52.06 | 44.29 |
+| Peak RSS (KiB) | 100,320 | 794,104 | 795,432 |
+
+These are whole-index elapsed times and process peaks, not isolated
+microbenchmarks. R9 used substantially more memory than R7. R7's much
+stronger whole-boot immutability experiment (13 layouts, 5,055 through-cell
+observations) is **not** the comparator for the R9 20-byte contract. All 55
+failed records report `no canonical function body` and have no site inventory.
+
+In both R9 indexes, **235** functions report any of `$f4,$f6,$f8,$f10,$f18`
+as inputs, down from 1,185 in the R8 full-image audit. The individual counts
+are 75, 129, 37, 40 and 101 respectively; a function may appear in several.
+These are possible machine inputs, not 235 proven false positives. O32 tests
+distinguish a full `sd`/`ld` restore from `sw`/`lw`, which sign-extends the
+loaded word and cannot preserve arbitrary high bits.
+
+At `0x802a3e30`, the indirect call at `0x802a3e60` is **Parameter / Open**:
+`$a0`, stride 4, signed-bv32 sum, zero inner and outer displacements. The
+spill/reload is ABI-private evidence; the target table contents are unknown.
+Seven direct callers are witnessed. At `0x802a7ffc` in `0x802a7fbc`, as at
+the other six sites, continuation demand is only `$v0,$v1`. These are possible
+result lanes, not evidence that the game-level function returns two values.
+
+`0x8024b798` is a setter, **not** an indirect-call site. PC `0x8024b7ac`
+stores the low 32 bits of `$a1` at `0xffffffff8033b240`. The two consumers at
+`0x8024b814` and `0x8024b8a8` remain **Field / Open**: no stored target was
+admitted as code by this project. A store witness alone does not add a call edge.
+
+### Emerald receipt sweep
+
+`tools/bench_emerald.py` selected all 452 indexed direct callers, without
+`--limit-callers`, once for each receipt contract. Counts are application
+events from `custom-ir-check-v2`, **not** unique callers or proofs that a
+guard was always true. Helper order is `__udivsi3 / __divsi3 / __modsi3`.
+
+| Contract | Applied | Of those, guarded | Inconclusive callers | Refused runs |
+|---|---:|---:|---:|---:|
+| r0 only | 124 / 303 / 80 | 0 / 0 / 45 | 39 | 0 |
+| Extra results | 125 / 315 / 79 | 0 / 0 / 44 | 37 | 0 |
+| Extra results, nonzero divisor | 118 / 272 / 82 | 14 / 95 / 47 | 128 | 0 |
+
+The five real exact-total demos and nine division receipt exports all passed.
+`__modsi3` uses its own dividend bound in all three variants. The complete run
+took 269.85 s in an 8 GiB cgroup. The SHA-256 recorded by the sweep matched
+the release executable that produced the indexes.
+
+### Reproduction
+
+`B` is the frozen release binary, `C` is the paired Emerald checkout, `ROM`
+is the normalized-compatible SM64 image, and `D` is a fresh output directory.
+The `sm64-default` and `sm64-range` project directories contain the root lists
+and memory contracts, not game code.
+The local evidence bundle is `~/.cache/custom_ir-round9-48ed2eb423-evidence.tar.gz`
+(SHA-256 `392ee5b5e22eba61cc6ec470a33616a6f91cc4b0e239338329719e24c437f355`).
+It includes both manifests, gate commands, logs, inventories, the sweep
+summary and owned compiler-fixture evidence; it does not redistribute either
+commercial game image.
+
+```sh
+"$B" inspect --real --checkout "$C" --index-private-stack-values --index-all \
+  --index-out "$D/emerald.index" --profile-out "$D/emerald.profile.json"
+"$B" query "$D/emerald.index" --stats
+for p in sm64-default sm64-range; do
+  "$B" n64 --rom "$ROM" --project "$D/$p" --max-functions 4096 --index-all \
+    --index-out "$D/$p.index" --profile-out "$D/$p.profile.json"
+  "$B" query "$D/$p.index" --stats
+done
+systemd-run --user --scope -p MemoryMax=8G python3 tools/bench_emerald.py \
+  --bin "$B" --checkout "$C" --index "$D/emerald.index" --out "$D/sweep"
+POKEEMERALD_DIR="$C" cargo test --locked -p ir-cli --test emerald_receipt -- --ignored
+"$B" check --real --checkout "$C" --symbol SanitizeItemId --private-stack \
+  --assert 'return:r0 < 376'   # exit 1, concrete counterexample
+```
