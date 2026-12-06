@@ -9,6 +9,309 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## SAT/SMT round 5 (from `8d7ca89`)
+
+Five milestones across `custom_ir` and `sat_solver`:
+- **M1:** division continuation in `sat-smt`, the last four Emerald index failures, and Houdini clause work.
+- **M2:** code-pointer evidence for indirect calls.
+- **M3:** multi-register receipts, `verify --callee-summary`, and receipts for guests with input-dependent addresses.
+- **M4:** `check --sink` and `--depends-on` (Probe B), a read-only region tree, and Probe C (reverted).
+- **M5:** Tier-L lifter differentials, an expanded SM64 profile, a cross-milestone review, release benchmarks and this report.
+
+Scoped `reviewer` subagents followed each milestone, and three more reviewed all
+of them together at the end, each for at most three fix rounds.
+
+| Repository | Commits | Milestone |
+|---|---|---|
+| `sat_solver` | `4d80593` | M1: fixed-bit exposure, ite base factoring, product distribution, division continuation lemmas |
+| `custom_ir` | `bfc8419` | M1: 15,913 / 15,913 Emerald index, Houdini constant dedup and difference bounds, real hybrid Houdini |
+| `custom_ir` | `238755d` | M2: code-pointer evidence, `Tag::CodePointer`, SAT-dead transfers |
+| `custom_ir` | `6cbab6c` | M3: multi-register receipts, `verify --callee-summary` obligations, disjoint-access export |
+| `custom_ir` | `5cbd8c9` | M4: `check --sink` and `--depends-on`, `RegionTree` |
+| `custom_ir` | `1036b26` | M5: Tier-L native x86-64 and QEMU MIPS differentials, SM64 jal-target profile roots |
+| `sat_solver` | `ebdb93d` | M5 review fix: contradictory domains answer `unsat` before interning constants |
+| `custom_ir` | `d013fcd` | M5 review fixes: fail-closed composition, bounded joins and region trees, `--ram` scoped to dependence |
+
+Offline gates on the frozen code (`custom_ir` `d013fcd`, `sat_solver` `ebdb93d`):
+`custom_ir` `cargo test --locked --workspace` 1,091 passed, 27 ignored;
+`sat_solver` `cargo test --workspace` 395 passed, 7 ignored. Release binaries:
+`custom-ir` SHA-256 `ad854fa53e3f97f23d7078b8dd7bdea6c4cea08db14b8eb81c5802934a4278c5`,
+`sat-solver` SHA-256 `28e7dcfcdab2b480633ed37744f2955de5435399f110667caa0fc110e1e7439e`.
+
+**Interface changes.**
+- `arch_common::CodePointer` and `Abi.code_pointer` (GBA interworking, MIPS O32,
+  x86-64); `ir_analysis::codeptr` (indirect sites and target origins) and
+  `ir_analysis::region::RegionTree` (`build` returns `Result`);
+  `SliceGraph::backward_all`; `Tag::CodePointer`; receipts and L3 accept ABI
+  argument registers as results.
+- `ir_index`: format V4 (`CallEdge.location`; V2 and V3 still read), call-edge
+  kinds `indirect:constant|table|table_run|field|param`, `IndirectProfile` in the
+  run profile; `query --indirect-tables`, indirect callers and callees.
+- `ir_sat`: `spec::reachable_call`, `spec::reachable_access` (both refuse DRAT
+  mode), `Contract::validate_binary`, `sink::analyze`, `dep::analyze`,
+  `check::Scope::ordinary_ram`.
+- CLI: `verify --extra-results`, `verify --callee-summary DIR` (with `--sat` or
+  `--replay`), `check --sink trap|device|indirect|block:bbN`, `check --depends-on
+  BLOCK:%V:INPUT`, `check --ram` (dependence queries only).
+
+### M1: division continuation, the full Emerald index, Houdini
+
+`sat-smt` now exposes fixed leading and trailing bits of bounded variables,
+factors a common base out of bounded ite trees, distributes products through
+disjoint ORs, carry-free extensions and constant-leaf ites, and adds bounded
+division continuation and residual-range lemmas (the [round 5 experiment
+note](../sat_solver/docs/experiments/2026-12-06-sat-smt-round5.md) has the
+solver tables). With these, round 4's multiplicative invariant proves the real
+helpers:
+
+| Real helper, `--inductive --invariant multiplicative`, 4 G ticks | Round 4 | Round 5 |
+|---|---|---|
+| `__udivsi3` | inconclusive (tick limit), 13.5 s | **proved, 0.20 s** |
+| `__divsi3` | inconclusive (tick limit), 13.1 s | **proved, 0.41 s** |
+
+The last four index failures (`RenderText`, `FontFunc_Braille`, `ScrCmd_givemon`,
+`MEScrCmd_checkcompat`) were affine-projection budgets. A region whose exact
+projection exceeds its budget now retries with widened shifting cycles before
+the reduced-region fallback (12 widened regions on Emerald). Its rows are only
+claimed derivable from translated steps, not equal to the exact fixpoint.
+Withheld type summaries keep their known register interface.
+
+| Emerald index (serial, release) | Round 4 binary | Round 5 | Round 5, `--index-sat-indirect` |
+|---|---:|---:|---:|
+| Analyzed / failed | 15,909 / 4 | **15,913 / 0** | 15,913 / 0 |
+| Wall | 61.5 s | 64.5 s | 65.7 s |
+| Peak RSS | 755,564 KiB | 762,832 KiB | 764,640 KiB |
+
+Houdini gives a constant value only its `Const` clause, restores implied clauses
+of dropped constants under a meter, and adds difference-bound (`DiffAtMost`,
+`AtMostPlus`) and `Unshifted` clauses. Hybrid mode (`--inductive --houdini`,
+only phase 3's core relation given) now runs on the real helper: `__udivsi3`
+proves in 118.3 s (113 cut states, 36,914 candidates, 983 true in every run, 339
+dropped by checker witnesses). Round 4 refused hybrid mode outside the fixture.
+Automatic mode (`--houdini` alone) still does not prove it (1.5 s, exit 2).
+
+### M2: code-pointer evidence for indirect calls
+
+`ir_analysis::codeptr` finds indirect call sites (computed calls with a proved
+context, and direct calls of pure register trampolines) and the origin of each
+target: a constant, a read-only table, a writable field or an entry parameter. A
+trampoline's target is its exit evaluated on the candidate value. The index
+publishes them as call edges by kind, never as proved direct calls:
+
+| Emerald, 563 indirect sites | Sites | Edges | Evidence |
+|---|---:|---:|---|
+| `indirect:constant` | 58 | 58 | proved constant code pointer |
+| `indirect:table` | 6 | 65 | every entry the proved index bounds select decodes |
+| `indirect:table_run` | 180 | 4,990 | read-only entries; target set incomplete |
+| `indirect:field` | 65 (53 with targets) | 6,440 | code pointers stored to the loaded location |
+| `indirect:param` | 1 | 11 | code pointers known callers pass |
+| unclassified | 253 | — | — |
+
+A table is exhaustive only when every selectable word decodes to a known entry.
+Each function gets at most 4,096 edges, and an exhaustive set is published whole
+or not at all. Every evidenced target counts as having an indirect caller, so
+its caller-dead claims are withheld (2,701 → 2,639 among known callers). The
+index grows from 1,880,602 to 1,947,175 bytes. `Tag::CodePointer` is required
+on computed call and indirect jump targets and produced weakly on
+pointer-width literals that decode to known entries. Residual transfers with an
+exhaustive empty SAT target set count as resolved (none on Emerald).
+
+### M3: multi-register receipts and `verify --callee-summary`
+
+Receipts and L3 accept results in ABI argument registers. `verify --demo
+HELPER --extra-results` exports a second result: libgcc's `r2` (the quotient's
+magnitude) and the fixture's `r1` (remainder). Helper layouts are recognized
+positively (the `Loop1` label or the fixture's bytes).
+
+| Export (release, serial) | Time | Receipt |
+|---|---:|---|
+| `__udivsi3 --inductive --extra-results` (40 G ticks) | 36.4 s | inductive, results `r0`, `r2` |
+| `__divsi3 --inductive --extra-results` (40 G ticks) | 52.0 s | inductive, results `r0`, `r2` |
+| `CalculateChecksum --entry-range r1=0:4` | 0.06 s | `sat-smt` UNSAT (round 4: refused) |
+| `CalculateChecksum`, full domain (`--max-blocks 100000`, 40 G ticks) | 17.2 s | `sat-smt` UNSAT |
+
+`CalculateChecksum` exports because an exact query now proves that every
+input-dependent access stays outside the receipt's private window
+(`reachable_access`). Without the 40 G tick limit the `__udivsi3` export hit the
+default limit on one of two runs (solver work depends on hash-map order).
+
+The extra result did not pay off in the caller sweep. `check --callee-summary`
+over all 452 direct callers of the three helpers (6 caller names select no
+single ELF symbol) applies 488 calls with `r0`-only receipts and 483 with the
+`r2` receipts: `__udivsi3` +1, `__divsi3` +4, `__modsi3` −9. A zero divisor
+leaves `r2` at its entry value, so the `r2` receipts read `r2` as a parameter;
+`r2` then becomes live before later division calls, and an earlier `__modsi3`
+whose `r2` is unmodeled is kept. The rest are blocked by `r3` (libgcc's
+`curbit`) and by conservative `r0`–`r3` liveness at later calls of unknown
+arity. The final binary reproduces the M3 sweep exactly.
+
+`verify --callee-summary DIR` proves the composed canonical L1 of a real ELF
+function with the receipts substituted. It refuses contracts that observe what
+the projection changes: free or writable folded image bytes, register outputs
+outside the ABI results, callee-saved registers and SP, supplied preservation
+of other registers, and erased windows outside unobserved RAM. A demo contract
+is narrowed to the ABI projection and says so. Two SAT obligations come first:
+no contract input reaches a guarded fallback call (`reachable_call`, with a
+concretely replayed witness), and no access touches an erased callee window
+(`reachable_access`).
+
+| `verify --callee-summary` (release) | Result | Time |
+|---|---|---:|
+| `GetItemHoldEffect` over the exact `SanitizeItemId` receipt | proved | 0.19 s |
+| `GetItemHoldEffect` over an `r0 ≤ 0x100` receipt | SUMMARY PRECONDITION MAY FAIL, witness `r0 = 0x101` (exit 2) | 0.09 s |
+| `ConvertScaleParam` (`--elf`, full `r0`) over `__divsi3` | proved | 0.06 s |
+| `GetTruckBoxYMovement`, full `r0`, over `__modsi3` (`r0 ≤ 0x1fffffff`) | MAY FAIL, witness `r0 = 0x1fffff88` (exit 2) | 0.06 s |
+| … with `r0 ≤ 0x1fffff00` | obligations discharged, proved | 0.06 s |
+
+### M4: sinks, dependence, regions, and Probe C
+
+`check --sink trap|device|indirect|block:bbN` asks, per site, whether a SAT
+witness reaches it (replayed in `ir-eval`) or UNSAT proves it unreachable, and
+reports each operand's complete set (up to 8 values) or its unsigned extrema,
+every value replayed. Machine returns count as returns only under
+`--private-stack`. `check --depends-on BLOCK:%V:INPUT` (Probe B) runs two copies
+of the function in one solver: UNSAT proves the value independent of the input
+(a register, a bit range, a parameter or memory bytes), and a SAT witness
+replays on both runs. Fixed-address bytes are shared between the runs only
+under `--ram` (implied by `--private-stack`) and never past writes, input
+callbacks or device effects.
+
+| Emerald (`--real`, release) | Result | Time |
+|---|---|---:|
+| `Div --sink trap` | 2 sites reachable (lifter `trap[unimplemented]`) | 0.03 s |
+| `SanitizeItemId --depends-on 'bb2:%136:reg0[16+16]'` | INDEPENDENT (proved) | 0.03 s |
+| `SanitizeItemId --depends-on 'bb1:%9:reg0[0+16]'` | DEPENDENT, replayed | 0.03 s |
+| `GetItemHoldEffect --depends-on 'bb0:%11:reg0[0+16]'` | DEPENDENT, replayed | 0.03 s |
+| `CalculateChecksum --depends-on 'bb0:%21:reg1[2+14]'` | DEPENDENT, replayed | 0.03 s |
+
+Probe B is kept: it proves non-interference where taint cannot (cancelled
+values, masked bits) and gives concrete influence witnesses. It does not replace
+may-dependence slicing: coupling doubles the encoded paths, and imprecise
+stack-dependent paths, broad ROM windows, calls and loops leave final outputs
+unknown (`CalculateChecksum`'s final checksum, `GetItemHoldEffect`'s table byte).
+
+`RegionTree::build` gives dominators, loop nests (headers, latches, exits,
+irreducibility), single-entry acyclic regions, shared exits and cross-jumped
+tails, read-only over L0 or L1. It is checked against vertex-removal dominance
+and mutual-reachability SCCs on 384 random CFGs, and bounded (2^22 retained
+loop memberships, 2^26 dominator steps).
+
+**Probe C (negative, reverted).** A prototype recorded a witness (rule, bindings,
+replacement) for each extracted alias of 11 fact-free saturation rules, and a
+144-line Lean checker validated them (warm check 119–235 ms per function, cold
+about 0.8 s). On five Emerald functions it covered 4 of 45 rewritten definitions
+(8.9%; 4 of 22 extraction roots), all `narrow-shift-mask`. Full pass-witness
+validation would need the e-class derivations (congruence, guards, multi-step
+chains) and their link to extracted SSA, not more local rule checks, so it is
+not practical for round 6 in this form. The code was not committed.
+
+### M5: lifter differentials and the SM64 profile
+
+- **x86-64** (ignored test, native host execution of assembled stubs): 118,560
+  seeded cases, 87,147 architectural snapshots compared, 0 mismatches, 2.9 s;
+  23,024 cases check a write-free `Unimplemented` exit instead; only
+  architecturally undefined flags are masked. No lifter bug found.
+- **MIPS III** (ignored test, `qemu-mips64 -cpu R4000`, FR=1): 706 integer and
+  COP1 cases, 0 residual mismatches. 88 FPR upper words and 12 stale FCSR cause
+  bits are masked where QEMU's R4000 differs from the VR4300. Eight new default
+  VR4300 tests cover COP1 branch snapshots, delay-slot exceptions, FPR cell
+  halves, NaN classes, long conversion bounds, flush mode and cause bits.
+- **SM64** ([`PROFILE.md` §7](PROFILE.md)): 2,300 linear `jal` targets in the
+  mapped boot payload as project entries index 2,356 functions (2,301 analyzed,
+  55 outside the payload) in 8.8 s and 100,640 KiB. 22 unsupported sites are
+  `MFC0`, `MTC0` and `CACHE`; no COP1 instruction is unsupported.
+
+### Emerald `verify`, round 4 against round 5
+
+Release binaries, serial, one run each (`--max-ticks 4000000000` for the
+inductive runs).
+
+| Run | Round 4 | Round 5 |
+|---|---|---|
+| `__udivsi3 --inductive` | proved, 28.5 s | proved, 31.6 s |
+| `__divsi3 --inductive` | proved, 39.8 s | proved, 49.7 s |
+| `__modsi3 --inductive`, `r0 ≤ 0x1fffffff` | proved, 32.8 s | proved, 32.9 s |
+| `__modsi3 --inductive`, `r0 ≥ 0xe0000001` | proved, 34.0 s | proved, 28.4 s |
+| `__udivsi3 --inductive --invariant multiplicative` | inconclusive, 13.5 s | **proved, 0.20 s** |
+| `__divsi3 --inductive --invariant multiplicative` | inconclusive, 13.1 s | **proved, 0.41 s** |
+| `__udivsi3 --inductive --houdini` (hybrid) | refused (fixture only) | **proved, 118.3 s** |
+| `__udivsi3 --houdini` (automatic) | not proved, 0.40 s | not proved, 1.53 s |
+| `__udivsi3 --mutant` (1 G ticks) | inconclusive, 5.3 s | inconclusive, 5.2 s |
+| `__udivsi3 --mutant`, 2 G ticks | counterexample, 5.9 s | **inconclusive, 10.4 s** |
+| `__udivsi3 --mutant`, 4 G / 16 G ticks | — | inconclusive, 21.5 s / counterexample, 40.2 s |
+| `__udivsi3 --inductive --mutant` | counterexample, 0.06 s | counterexample, 0.06 s |
+| `GetItemHoldEffect` | proved, 0.25 s | proved, 0.25 s |
+| `GetItemHoldEffect --proof-dir` (DRAT) | proved, 0.31 s | proved, 0.29 s |
+| `CalculateChecksum` (4,096 bytes) | proved, 17.2 s | proved, 17.1 s |
+| `CalculateChecksum --mutant` | counterexample, 1.06 s | counterexample, 1.06 s |
+| Exports: `SanitizeItemId` / `__udivsi3` / `__divsi3` / `__modsi3` | 0.06 / 28.3 / 39.6 / 32.8 s | 0.06 / 31.4 / 49.8 / 32.9 s |
+
+The `check --callee-summary` and `--inline-depth` rows of round 4 give the same
+answers in both rounds (0.03–0.06 s). Two regressions are not resolved: the
+`__udivsi3` mutant needs 16 G ticks instead of 2 G, and the quotient-invariant
+`__divsi3` proof takes 25% longer. Neither changes an answer; neither was
+bisected (`sat-smt`'s M1 rewrites change the blasted formulas, and M3 changed
+the exact engine's path bookkeeping).
+
+### Review findings, round 5
+
+Each milestone review used scoped, neutral `reviewer` subagents on the diff.
+Every fix landed with a regression test that failed before it, except where
+noted.
+
+- **M1** (3 rounds each). `sat-smt` fixed: sum cancellation rewrote inside an
+  asserted anchor equality (P1; `unknown` instead of `unsat`); residual-bound
+  lookups interned candidate terms and visited anchor-only comparisons; lookups
+  for shared divisors are capped at 64 probes per identity. `custom_ir` fixed:
+  skipped constant shift triples were unmetered (P1); restoration visited
+  other-width peers; capped cut points were counted twice. Documented: widened
+  projection rows are derivable, not exact; generation and restoration work
+  bounds share one count.
+- **M2** (3 rounds). Fixed: trampolines admitted on register dependence alone,
+  a pc decoded as a stored pointer, register origins traced through host
+  clobbers or a backedge into the entry block, entry registers substituted past
+  the first iteration, unaligned table reads skipped in exhaustiveness proofs
+  (all P1); unbounded table spans and field joins, joins blind to access size and
+  byte order, wide literals classified by their low bits, unversioned edge
+  fields, and a `CodePointer` requirement on SAT-dead jumps.
+- **M3** (3 rounds). Fixed: erased callee windows the contract observes, folded
+  image bytes that were not immutable, supplied non-ABI preservation silently
+  dropped, misaligned or wrapping windows, receipts applied on a non-GBA bus
+  (all P1); barriers and lowering failures that closed paths, witnesses without
+  their memory, and fixture detection by elimination.
+- **M4** (3 rounds). Fixed: fixed-address bytes coupled without a RAM contract
+  and across input callbacks (P1, a false INDEPENDENT); return filtering that
+  hid indirect sinks without `--private-stack` (P1); a per-run ROM byte budget;
+  quadratic slice deduplication. Documented: `--sink trap` enumerates explicit
+  trap operations only, not floating-point exception traps.
+- **M5, cross-milestone** (3 reviewers, 3 rounds each). Fixed: `verify
+  --callee-summary --proof-dir` claimed DRAT certification its obligations did
+  not have (the reachability APIs now refuse DRAT mode); a contradiction could
+  turn into `unknown` at the term limit; unwatched sites built overlap terms;
+  caller-dead claims survived for indirect targets past the edge allowance;
+  parameter-store values were copied unmetered (10,000 × 10,000 entries
+  possible) and decoded per site; `RegionTree` was quadratic in memory and
+  dominator steps; a full 64-bit index interval overflowed; `--ram` was shown
+  as a memory contract for queries that ignore it (now refused there); composed
+  counterexamples could not be replayed, and composed demos lifted the linked
+  L0. The watch, join and slice metering fixes and the skipped L0 lift have no
+  failing-before test (they change work, not answers). Documented: guarded
+  specialization does not consult SAT-dead transfers before rejecting a
+  surviving indirect jump (precision only; it falls back).
+
+### Limitations
+
+- The `r2` extra result loses 5 applications net; `r3` and conservative
+  liveness at later calls block most kept helper calls.
+- `__udivsi3 --mutant` needs 16 G ticks (round 4: 2 G); `__divsi3 --inductive`
+  is 25% slower.
+- Automatic Houdini still does not find the division helpers' Euclidean relation.
+- Probe B leaves outputs behind loops, calls and broad ROM windows unknown.
+- `verify --callee-summary` cannot certify with DRAT, and only composes
+  `--sat` proofs and replays; receipts preserve only the ABI projection.
+- SM64: no code-pointer sites were found (0), so its 1,044 unknown calls stay
+  unresolved; 55 `jal` targets lie outside the mapped payload.
+
 ## SAT/SMT round 4 (from `cf69484`)
 
 Five milestones across `custom_ir` and `sat_solver`:
@@ -1084,33 +1387,36 @@ rather than widening `gba-image`'s dependencies.
 
 ## Verification on the final tree
 
-Every command ran once on the frozen tree: `custom_ir` `eeed62f` with
-`sat_solver` `67aed53`, release binaries built from those commits (SHA-256:
-`custom-ir` `defe92f4d47eb37d9fc4cb7fed251469bc43dc9da5ba7c66768288dd27513252`,
-`sat-solver` `f8c2a58759959f70cb396fe6bd6f526237da293210e865f7d8be2997db99f08d`).
+Every command ran once on the frozen tree: `custom_ir` `d013fcd` with
+`sat_solver` `ebdb93d`, release binaries built from those commits (SHA-256:
+`custom-ir` `ad854fa53e3f97f23d7078b8dd7bdea6c4cea08db14b8eb81c5802934a4278c5`,
+`sat-solver` `28e7dcfcdab2b480633ed37744f2955de5435399f110667caa0fc110e1e7439e`).
 Settings: `CARGO_NET_OFFLINE=true` where offline, the pinned Rust 1.100.0, Lean
 4.35.0 (elan), Z3 4.15.3 and `POKEEMERALD_DIR=../Github/pokeemerald` for ROM
 runs. Wall times are one serial run each, including any incremental build; every
 heavy run was capped by a systemd memory scope. The `z3` CLI on this host is the
 one shipped in the `z3-solver==4.15.3.0` wheel that `verify_rules.py` pins, put
-on `PATH` for the Z3 tests.
+on `PATH` for the Z3 tests. The Tier-L tests need `as`/`objcopy` for the host
+(x86-64) and GNU MIPS64 binutils 2.47 with QEMU 11.1.3 user mode.
 
 | Check | Result | Time |
 |---|---|---:|
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | exit 0 | — |
-| `cargo test --locked --workspace --no-fail-fast` | 1,018 passed, 0 failed, 24 ignored | 104.5 s |
-| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 23.1 s |
-| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 2.1 s |
-| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 506/506 (68 with floating point), `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls 2/2 killed | 137.4 s |
+| `cargo test --locked --workspace --no-fail-fast` | 1,091 passed, 0 failed, 27 ignored | 126.6 s |
+| `cargo test --locked -p ir-lean -- --ignored` | 16 passed | 20.6 s |
+| Ignored Z3 CLI tests (`ir-core --test smt`, `arch-mips --test control`) | 3 + 1 passed | 0.6 s |
+| `IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture` | 2 passed; Lean 687/687 runs, SAT 506/506 (68 with floating point), `sat-smt` and Z3 186/186 concrete and 111/111 translation validation, Cranelift 768/768 (both paths); deep controls killed | 135.2 s |
 | `cargo test --locked -p emerald-save -- --ignored` (real ROM) | 2 passed | 9.6 s |
-| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 3.0 s |
-| `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.2 s |
-| `sat_solver`: `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; exit 0; 377 passed, 5 ignored | 38.0 s |
-| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 3 passed: `QF_AUFBV` 3,000/3,000 agree; offset products and Euclidean identities 2,371/3,000 agree (89 `sat-smt` unknowns); wide arithmetic with scopes 10,667/12,000 agree (44 `sat-smt` unknowns) | 748.4 s |
-| `sat_solver`: `cargo test --release -p sat-smt --test fp_z3 -- --ignored` | 2 passed: folded FP 2,651/2,651; random `QF_FP` 600/600, 279/279 models accepted by Z3 | 30.1 s |
-| Release `custom-ir` smoke checks (below) | 43/43 expected exit codes (42/43 with round 3's expectation for the `--max-ticks 1` check) | 1.9 s |
-| `rewrite_corpus --elf $POKEEMERALD_DIR/pokeemerald.elf` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 0.2 s (cached build) |
-| Full Emerald index, release `custom-ir` | 15,909 analyzed / 4 failed, 1,880,602 bytes; 63.2 s wall, 753,256 KiB peak RSS ([PROFILE §6](PROFILE.md)) | 63.2 s |
+| `cargo test --locked -p arch-x86 --test native_differential -- --ignored` | 1 passed: 118,560 cases, 87,147 snapshots compared, 0 mismatches | 2.8 s |
+| `cargo test --locked -p arch-mips --test qemu_differential -- --ignored` | 1 passed: 706 cases (75 integer, 631 COP1), 0 mismatches | 0.3 s |
+| `uv run tools/verify_rules.py` | 140 rules proved, negative controls detected; 5 packs match `RULES`, `RulePacks::names` and `rules/*.egg` | 2.9 s |
+| `uv run tools/verify_equiv.py` | all 17 translation cases as expected | 0.4 s |
+| `sat_solver`: `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` | exit 0; exit 0; 395 passed, 7 ignored | 39.4 s |
+| `sat_solver`: `SAT_SMT_Z3_CASES=3000 cargo test --release -p sat-smt --test differential -- --ignored` | 5 passed: `QF_AUFBV`, nested `ite` products and sum anchors 3,000/3,000 each; offset products and Euclidean identities 2,367/3,000 agree (89 `sat-smt` unknowns); wide arithmetic with scopes 10,668/12,000 agree (40 `sat-smt` unknowns) | 735.6 s |
+| `sat_solver`: `cargo test --release -p sat-smt --test fp_z3 -- --ignored` | 2 passed: folded FP 2,651/2,651; random `QF_FP` scripts agree (a 3,000-script rerun: 2,994 decided by both, 1,410/1,410 models accepted by Z3) | 30.1 s |
+| Release `custom-ir` smoke checks (below) | 43/43 expected exit codes | 2.0 s |
+| `rewrite_corpus --elf $POKEEMERALD_DIR/pokeemerald.elf` (fixtures and Emerald) | 4 fixtures and 5 Emerald functions link as complete functions | 2.4 s |
+| Full Emerald index, release `custom-ir` | 15,913 analyzed / 0 failed, 1,947,175 bytes; 64.5 s wall, 762,832 KiB peak RSS ([PROFILE §7](PROFILE.md)) | 64.5 s |
 | `cargo metadata` | no crate depends on `emerald-save` | 0.1 s |
 
 ### `custom-ir` smoke checks
@@ -1153,7 +1459,7 @@ $ custom-ir query emerald.index --function Random       # exit 0
 Function Random@0x806f5cc/ctx1 [analyzed, returns 1]
 $ custom-ir query emerald.index --function NoSuchFunctionXyz   # exit 1
 $ custom-ir query emerald.index --failures             # exit 0
-Failed functions: 4 of 15913 in 2 reasons
+Failed functions: 0 of 15913 in 0 reasons
 $ custom-ir inspect --real --symbol VBlankIntr --max-functions 1 --format brief --summary-only --slice-only   # exit 1
 custom-ir inspect: --slice-only requires --format brief and an explicit --slice
 

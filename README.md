@@ -106,15 +106,21 @@ custom-ir query emerald.index --callees SetBoxMonData
 custom-ir query emerald.index --find Encrypt          # function and object names
 custom-ir query emerald.index --function Random       # one record: signature, accesses, transfers
 custom-ir query emerald.index --failures             # failed records grouped by reason
+custom-ir query emerald.index --indirect-tables      # code-pointer tables and fields indirect calls load from
 custom-ir inspect --real --symbol CalculateMonStats --max-functions 1 --format brief \
   --summary-only --index emerald.index               # evidence without L1 blocks
 custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
 custom-ir verify --demo CalculateChecksum --real --fuzz --cases 10000
 custom-ir verify --demo __divsi3 --real --inductive --max-ticks 4000000000   # loop invariants, all 2^64 inputs
 custom-ir verify --demo __modsi3 --real --inductive --max-ticks 4000000000 --entry-range r0=0:0x1fffffff
-custom-ir verify --demo __udivsi3 --inductive --houdini   # fixture: Houdini completes the core relation
+custom-ir verify --demo __udivsi3 --real --inductive --invariant multiplicative --max-ticks 4000000000
+custom-ir verify --demo __udivsi3 --real --inductive --houdini --max-ticks 4000000000   # Houdini completes the core relation
 custom-ir verify --demo __udivsi3 --real --inductive --max-ticks 4000000000 --export-summary project
+custom-ir verify --demo SanitizeItemId --real --export-summary items
+custom-ir verify --demo GetItemHoldEffect --real --callee-summary items   # proof of the caller over the receipt
 custom-ir check --real --symbol SetSelectedMon --private-stack --callee-summary project --reach bb0
+custom-ir check --real --symbol Div --sink trap                         # can each trap be reached?
+custom-ir check --real --symbol SanitizeItemId --private-stack --depends-on 'bb2:%136:reg0[16+16]'
 custom-ir inspect --real --index-all --index-sat-indirect --index-out emerald.index   # SAT-closed switch tables
 custom-ir check --real --symbol SanitizeItemId --emit-ir     # bbN / %N numbering for queries
 custom-ir check --real --symbol SanitizeItemId --reach bb1 --assert 'bb2:%136 <= 0x178'   # exit 0
@@ -158,6 +164,21 @@ return address the contract fixed, and refuses otherwise.
 refuses fuzz receipts, keeps a call whose continuation reads an unmodeled
 output, and reports a precondition it cannot prove statically as holding, may
 fail (with a witness) or unknown at the guarded original call.
+`verify --callee-summary DIR` proves a real function with the receipts
+substituted. Two SAT queries come first: no contract input reaches a guarded
+fallback call (else `SUMMARY PRECONDITION MAY FAIL` with a replayed witness,
+exit 2), and no access touches an erased callee stack window. Contracts that
+observe what the receipts do not preserve are refused; the proof covers the ABI
+projection only.
+
+`check --sink trap|device|indirect|block:bbN` decides, for each such site,
+whether it is reachable (replayed witness) or not, and reports its operands'
+complete value sets (up to 8) or unsigned extrema. `check --depends-on
+BLOCK:%V:INPUT` compares two runs that differ only in `INPUT` (`regN`, a bit
+range `regN[LO+COUNT]`, a parameter or `mem:ADDR:BYTES`): `INDEPENDENT` is a
+proof, `DEPENDENT` comes with both runs replayed. Fixed-address bytes are shared
+between the runs only under `--ram` (ordinary byte RAM, implied by
+`--private-stack`).
 
 `custom-ir help COMMAND` lists every option.
 
@@ -171,6 +192,8 @@ independent cross-check here.
 cargo test --locked -p ir-lean -- --ignored          # Lean 4 kernel suite
 cargo test --locked -p ir-core --test smt -- --ignored               # Z3 cross-check of the offline queries (3)
 cargo test --locked -p arch-mips --test control -- --ignored         # Z3 delay-slot controls (1)
+cargo test --locked -p arch-x86 --test native_differential -- --ignored   # lifter vs host x86-64 (needs as/objcopy)
+cargo test --locked -p arch-mips --test qemu_differential -- --ignored    # lifter vs qemu-mips64 R4000 (MIPS binutils)
 uv run tools/verify_rules.py                         # Z3 over all rewrite rules + pack registry check
 uv run tools/verify_equiv.py                         # Z3 translation-validation cases (offline: ir-sat --test equiv_suite)
 IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles -- --ignored --nocapture

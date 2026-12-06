@@ -490,3 +490,69 @@ I=target/release/custom-ir; CK=../Github/pokeemerald
   --index-out /tmp/r4.index --profile-out /tmp/r4.profile.json [--index-sat-indirect]
 "$I" query /tmp/r4.index --stats; "$I" query /tmp/r4.index --failures
 ```
+
+## 7. Round 5: the full Emerald index, indirect-call evidence and SM64 jal roots
+
+Same Emerald image and ELF and the same method as §6: release builds, `custom-ir inspect --real --index-private-stack-values --index-all --profile-out`, one serial fresh-process run per column under an 8 GiB memory cap (not a median). Round 4 is its frozen binary (`eeed62f`) re-measured in this round; round 5 is the frozen `d013fcd` (`custom-ir` SHA-256 `ad854fa53e3f97f23d7078b8dd7bdea6c4cea08db14b8eb81c5802934a4278c5`). `tools/profile_index.py --private-stack-values` on the same binary measured the full sweep at 64.3 s and 762,444 KiB.
+
+| Emerald, full sweep | Round 4 | **Round 5** | Round 5, `--index-sat-indirect` |
+|---|---:|---:|---:|
+| Analyzed / failed | 15,909 / 4 | **15,913 / 0** | 15,913 / 0 |
+| Wall, s | 61.5 | 64.5 | 65.7 |
+| Peak RSS, KiB | 755,564 | 762,832 | 764,640 |
+| Gzipped index, bytes | 1,880,602 | 1,947,175 | 1,951,319 |
+| Discovery and lift, s | 9.18 | 9.11 | 10.28 |
+| Value / frame / stride / planning, s | 11.49 | 11.52 | 11.51 |
+| Retypd, s | 32.69 | 35.56 | 35.57 |
+| … variance closure | 3.18 | 3.21 | 3.19 |
+| … affine projection | 4.74 | 7.23 | 7.22 |
+| … scheme projection | 8.56 | 8.87 | 8.91 |
+| SCC aggregation, s | 4.82 | 4.97 | 4.99 |
+| Widened regions | — | 12 | 12 |
+
+The four round 4 failures (`RenderText`, `FontFunc_Braille`, `ScrCmd_givemon`, `MEScrCmd_checkcompat`) hit affine-projection budgets. A region whose exact projection exceeds its budget now retries once with shifting cycles that have several affine sources widened after one internal step, before the reduced-region fallback; 12 regions take that path. The retries cost 2.5 s of affine projection. The widened rows are derivable from translated steps but need not be in the exact fixpoint, which the region's diagnostic records. Reduced (21), withheld (1) and partial (7) summaries are unchanged; the withheld summary now keeps its known register interface.
+
+| Coverage and precision (index and `--stats`) | Round 4 | Round 5 | Round 5, `--index-sat-indirect` |
+|---|---:|---:|---:|
+| Functions with unresolved local transfers | 734 | 730 | **718** |
+| Residual indirect-transfer diagnostics | 720 | 720 | **708** |
+| Proved direct calls (external) | 53,126 (8) | 53,126 (0) | **53,360** (0) |
+| Proved machine returns (sites) | 15,199 | 15,203 | 15,203 |
+| Indirect call edges (sites with edges) | — | 11,564 (298) | 11,588 (298) |
+| Caller-dead outputs among known callers | 2,701 | 2,639 | 2,639 |
+| Variant selections used / generic fallbacks | 15,833 / 27,895 | 15,839 / 27,929 | 15,951 / 28,071 |
+| Direct / pointer-cell / strided observations | 40,476 / 18,035 / 23,496 | 40,500 / 18,041 / 23,510 | 40,583 / 18,090 / 23,579 |
+| `via_call` R / W (pointer-cell layouts) | 2,204 / 1,337 (156) | 2,204 / 1,337 (156) | 2,249 / 1,357 (161) |
+
+**Indirect-call evidence** (M2) is published as `indirect:*` call edges, never as proved direct calls: of 563 indirect sites, 58 have a proved constant target (58 edges), 6 a bounded read-only table whose every selectable word decodes (65 edges), 180 a read-only table run without proved bounds (4,990), 65 a writable field (53 corroborated by stored code pointers, 6,440), 1 an entry parameter (11), and 253 no classified origin. The sites read 176 distinct table locations and 39 distinct field locations; no site hit the 4,096-edge function allowance or the join budget, and 12,884 trampoline evaluations ran (none refused). Every evidenced target withholds its caller-dead claims: those among known callers fall from 2,701 to 2,639. The index grows by 66,573 bytes (3.5%: the edges and the four recovered functions). The opt-in SAT closure resolves the same 12 tables as in round 4.
+
+### SM64: `jal`-target roots
+
+Round 4 indexed only the 25-function boot closure. `tools/profile_index.py` now also writes a project whose entries are the targets of `jal` words in a linear decode of the mapped 1 MiB boot payload (`0x1000..0x101000` of the normalized ROM, mapped at `0x80246000`): 2,300 distinct targets inside the payload. These are call targets found by a linear sweep, not proof that any of them runs, and no RAM, overlay or RSP code is assumed beyond the payload.
+
+| `custom-ir n64 --project sm64-jal-roots.project --index-all --max-functions 4096` | Round 5 |
+|---|---:|
+| Records / analyzed / failed | 2,356 / 2,301 / 55 |
+| Wall / peak RSS | 8.76 s / 100,640 KiB |
+| Gzipped index | 210,898 bytes |
+| Blocks / operations | 147,381 / 1,054,009 |
+| Proved direct calls (external) / machine returns | 6,885 (718) / 2,154 |
+| Unknown calls | 1,044 |
+| Observed global layouts / strided tables / widened regions | 671 / 284 / 5 |
+
+- The 55 failures are `no canonical function body`: direct-call targets at or above `0x80378800`, outside the mapped payload.
+- Diagnostics: 2,154 machine returns, 305 residual indirect transfers, 156 `BlockLimit` sites in 62 functions (512 lifted blocks per function), 39 `ReadOnlyBytesUnavailable` (ROM file bytes are not declared immutable RDRAM), and 22 `UnsupportedInstruction` sites in 17 functions: 10 `MFC0`, 9 `CACHE`, 3 `MTC0`. No COP1 instruction is unsupported.
+- **Code-pointer evidence finds no site on SM64** (0 sites, 0 edges): the 1,044 unknown calls stay unknown. The cause was not investigated; the MIPS lifter emits `jalr` as a link write and a register-target transfer.
+- **COP1.** The linear sweep (data look-alikes included) contains 9,123 `lwc1`, 7,411 single-format, 5,435 `swc1`, 5,230 `mtc1`, 1,530 `bc1`, 888 word-format, 820 `mfc1`, 727 double-format, 334 `ldc1`, 161 `sdc1`, 107 `cfc1`, 93 `ctc1`, 42 `dmtc1` and 7 long-format words, and 556 COP1 words with an invalid format (data). COP1 arithmetic lifts to `Op::Fp`; the index treats its results as unknown values (no floating-point folding), so FP code costs coverage but no failure. `ir-sat` lowers `Op::Fp` to `QF_FP` only in `check` and `verify`, which this sweep does not run.
+- The boot-closure run is unchanged: 25 / 0 in 0.04 s; 21,408 KiB (round 4) and 21,624 KiB (round 5) peak RSS when run directly (the profile driver's own run reports 34,156 KiB).
+- At this scale `inspect`, `brief` and `--emit-ir` over the whole closure stop at the whole-module type-inference budget ("type constraints exceed analysis node budget", measured on the M3 build); the index path succeeds.
+
+```sh
+CARGO_NET_OFFLINE=true cargo build --locked --release -p ir-cli
+python3 tools/profile_index.py --out target/round5-profile --bin-dir target/release --private-stack-values \
+  --emerald ../Github/pokeemerald --sm64 '/home/dennis/Desktop/Super Mario 64 (USA).n64'
+I=target/release/custom-ir; CK=../Github/pokeemerald
+/usr/bin/time -v "$I" inspect --real --checkout $CK --index-private-stack-values --index-all \
+  --index-out /tmp/r5.index --profile-out /tmp/r5.profile.json [--index-sat-indirect]
+"$I" query /tmp/r5.index --stats; "$I" query target/round5-profile/sm64-jal-roots.index --stats
+```
