@@ -1,12 +1,13 @@
 use crate::{
     Analysis,
-    discover::{Discovery, Limits},
-    frame::FrameContract,
+    discover::{Discovery, IndirectResolver, Limits, discover},
+    frame::{self, Frame, FrameContract},
     l3::{self, Application, RetainedCall, StatefulDisposition},
     project::BoundSummaries,
+    value::{self, ValueAnalysis},
     view::IrView,
 };
-use arch_common::Abi;
+use arch_common::{Abi, Lifted};
 use ir_core::{
     ast::Function,
     provenance::{Address, Provenance},
@@ -103,6 +104,79 @@ pub fn support_inputs(
     })
 }
 
+/// An immutable proof subject. Its facts and optional frame can only be derived
+/// from the body stored here, under the memory assumptions stored alongside it.
+pub struct PreparedFunction<'a, 'i> {
+    function: Cow<'a, Function>,
+    facts: ValueAnalysis,
+    frame: Option<Frame>,
+    readonly: &'a ReadOnlyImage<'i>,
+    ordinary_ram: bool,
+}
+
+impl<'a, 'i> PreparedFunction<'a, 'i> {
+    /// Prepare a single body without module-derived facts. Supplying an ABI
+    /// asserts a private stack and recovers its frame from this same body.
+    pub fn new(
+        function: Cow<'a, Function>,
+        readonly: &'a ReadOnlyImage<'i>,
+        private_stack: Option<&Abi<'_>>,
+        ordinary_ram: bool,
+    ) -> Result<Self, String> {
+        let facts = value::analyze(&function)?;
+        let frame = private_stack.map(|abi| frame::recover(&function, abi)).transpose()?;
+        Ok(Self { function, facts, frame, readonly, ordinary_ram })
+    }
+
+    pub fn function(&self) -> &Function { &self.function }
+    pub fn facts(&self) -> &ValueAnalysis { &self.facts }
+    pub fn frame(&self) -> Option<&Frame> { self.frame.as_ref() }
+    pub fn readonly(&self) -> &'a ReadOnlyImage<'i> { self.readonly }
+    pub fn ordinary_ram(&self) -> bool { self.ordinary_ram }
+
+    /// Consume the preparation before changing the body.
+    pub fn into_function(self) -> Function { self.function.into_owned() }
+}
+
+/// Canonical IR for proof use, retaining the very ranges passed to discovery.
+/// A report-only PreparedModule cannot be converted into a proof using a
+/// replacement image, even if the replacement has the same address layout.
+pub struct CheckDiscovery<'a, 'i> {
+    body: Discovery,
+    image: &'a ReadOnlyImage<'i>,
+    bytes: &'i [u8],
+    abi: &'a Abi<'a>,
+}
+
+type PrivateProof<'m,'a,'i> = (PreparedFunction<'a,'i>, Provenance, Option<SummaryLog<'m>>);
+
+impl<'a, 'i> CheckDiscovery<'a, 'i> {
+    pub fn new(entry: Address, abi: &'a Abi<'a>, image: &'a ReadOnlyImage<'i>, bytes: &'i [u8], limits: Limits,
+        decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>) -> Result<Self, String> {
+        if !image.ranges().iter().all(|(_,span)|crate::project::is_backed_by(bytes,span)) {
+            return Err("discovery immutable ranges must be slices of the proof image".into());
+        }
+        let body = discover(&[entry], abi, image.ranges(), limits, decode, resolver)?;
+        Ok(Self { body, image, bytes, abi })
+    }
+
+    pub fn discovery(&self) -> &Discovery { &self.body }
+
+    pub fn private_function<'m>(&'m self, entry: Address, limit: usize,
+        bound: Option<&'m BoundSummaries>, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>)
+        -> Result<PrivateProof<'m,'a,'i>, String> {
+        let abi = self.abi;
+        if let Some(set) = bound { set.check_proof_image(self.bytes, self.image)?; }
+        let frame = FrameContract::AbiPrivateLocals;
+        let support = support_inputs(&self.body, abi, frame, bound, |roots, limits|
+            discover(roots, abi, self.image.ranges(), limits, &mut decode, None));
+        let module = prepare_module(&self.body, abi, frame, IrView::Canonical, bound, support)?;
+        let source = module.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
+        let (proof, log) = module.into_check_function(entry, abi, limit, self.image)?;
+        Ok((proof, source, log))
+    }
+}
+
 pub struct PreparedModule<'a> {
     pub functions: Cow<'a, BTreeMap<Address, Function>>,
     pub provenance: Cow<'a, BTreeMap<Address, Provenance>>,
@@ -173,7 +247,7 @@ pub fn prepare_module<'a>(
     })
 }
 
-impl PreparedModule<'_> {
+impl<'m> PreparedModule<'m> {
     pub fn analyze(
         &self,
         abi: &Abi<'_>,
@@ -181,27 +255,55 @@ impl PreparedModule<'_> {
         frame: FrameContract,
         readonly: &[(u64, &[u8])],
     ) -> Result<Analysis, String> {
+        self.analyze_with_image(abi, limit, frame, &ReadOnlyImage::new(readonly)?)
+    }
+
+    fn analyze_with_image(
+        &self,
+        abi: &Abi<'_>,
+        limit: usize,
+        frame: FrameContract,
+        image: &ReadOnlyImage<'_>,
+    ) -> Result<Analysis, String> {
         if let Some(log) = &self.summary {
-            let image = ReadOnlyImage::new(readonly)?;
             l3::analyze(
                 &self.functions,
                 abi,
                 limit,
                 &self.provenance,
                 frame,
-                Some(&image),
+                Some(image),
                 log.bound,
             )
         } else {
-            crate::analyze_with_readonly(
+            crate::module::analyze(
                 &self.functions,
                 abi,
                 limit,
                 &self.provenance,
                 frame,
-                readonly,
+                (!image.is_empty()).then_some(image),
             )
         }
+    }
+
+    /// Analyze the exact selected body in its prepared module, with the
+    /// ABI-private frame and immutable image used for subsequent checks.
+    fn into_check_function<'a, 'i>(
+        self,
+        entry: Address,
+        abi: &Abi<'_>,
+        limit: usize,
+        readonly: &'a ReadOnlyImage<'i>,
+    ) -> Result<(PreparedFunction<'a, 'i>, Option<SummaryLog<'m>>), String> {
+        let mut analysis = self.analyze_with_image(abi, limit, FrameContract::AbiPrivateLocals, readonly)?;
+        let frame = analysis.frames.remove(&entry).ok_or("no private stack frame was proved for the function")?;
+        let facts = analysis.ranges.remove(&entry).ok_or("missing value analysis")?;
+        let function = match self.functions {
+            Cow::Borrowed(functions) => functions.get(&entry).cloned(),
+            Cow::Owned(mut functions) => functions.remove(&entry),
+        }.ok_or("prepared module lost the function")?;
+        Ok((PreparedFunction { function: Cow::Owned(function), facts, frame: Some(frame), readonly, ordinary_ram: true }, self.summary))
     }
 }
 

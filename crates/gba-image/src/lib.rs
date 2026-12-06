@@ -172,7 +172,7 @@ struct Code<'a> {
 /// Static queries over independently mapped instructions in a ROM matched to its linked ELF.
 pub struct ExecutableRom<'elf, 'rom> {
     elf: &'elf Elf<'elf>,
-    len: u64,
+    rom: &'rom [u8],
     code: Vec<Code<'rom>>,
     readonly: Readonly<'rom>,
 }
@@ -225,13 +225,14 @@ impl<'elf, 'rom> ExecutableRom<'elf, 'rom> {
             }
         }
         code.sort_unstable_by_key(|range| range.start.pc);
-        Ok(Self { elf, len: rom.len() as u64, code, readonly })
+        Ok(Self { elf, rom, code, readonly })
     }
 
     pub fn readonly(&self) -> &[(u64, &'rom [u8])] { &self.readonly }
 
     /// Byte length of the cartridge file, mapped one-to-one at [`ROM`].
-    pub fn rom_len(&self) -> u64 { self.len }
+    pub fn rom_len(&self) -> u64 { self.rom.len() as u64 }
+    pub fn image_bytes(&self) -> &'rom [u8] { self.rom }
 
     /// Execution modes the ELF admits somewhere in the cartridge. Neither the
     /// file mapping nor the readonly ranges admit execution by themselves.

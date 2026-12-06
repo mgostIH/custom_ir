@@ -1,0 +1,4 @@
+fn @helper(%x: bv32) -> (bv32) { entry:
+  %v: bv32 = xor %x, 0x12345678:bv32
+  ret %v
+}

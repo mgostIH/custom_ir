@@ -270,6 +270,15 @@ impl Target<'_> {
     }
 }
 
+/// Private encoder inputs, also used by discovery before a proof subject exists.
+struct Inputs<'a, 'i> {
+    function: &'a Function,
+    facts: &'a ValueAnalysis,
+    readonly: &'a ReadOnlyImage<'i>,
+    frame: Option<&'a Frame>,
+    ordinary_ram: bool,
+}
+
 /// Use the same path encoder at a concrete instruction (before its effect), or
 /// resume it for the second half of a dependence query in the same SMT solver.
 pub(crate) fn encode_site(
@@ -283,11 +292,15 @@ pub(crate) fn encode_site(
         Site::Inst(block, index) => (block, Some(index)),
         Site::Term(block) => (block, None),
     };
-    if scope.function.blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
+    if scope.function().blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
         return Err(format!("invalid projection site {site:?}"));
     }
-    let options = EncodeOptions { coupled_ram, ..scope.limits.into() };
-    encode_target(scope, Target { block, before, outputs }, options, resume)
+    let options = EncodeOptions { coupled_ram, ..scope.limits().into() };
+    let inputs = Inputs {
+        function: scope.function(), facts: scope.facts(), readonly: scope.readonly(),
+        frame: scope.frame(), ordinary_ram: scope.ordinary_ram(),
+    };
+    encode_target(inputs, Target { block, before, outputs }, options, resume)
 }
 
 /// `f` must be verified, and `facts` and `frame` must describe this exact IR.
@@ -303,17 +316,17 @@ pub(crate) fn encode(
     options: impl Into<EncodeOptions>,
 ) -> Result<Encode, String> {
     let options = options.into();
-    let scope = Scope { function: f, facts, readonly, frame, ordinary_ram: false, limits: options.limits };
-    encode_target(&scope, Target { block: at, before: None, outputs }, options, None)
+    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false };
+    encode_target(inputs, Target { block: at, before: None, outputs }, options, None)
 }
 
 fn encode_target(
-    scope: &Scope<'_, '_>,
+    inputs: Inputs<'_, '_>,
     target: Target<'_>,
     options: EncodeOptions,
     resume: Option<(Solver, QueryBudget)>,
 ) -> Result<Encode, String> {
-    match build(scope, &target, options, resume) {
+    match build(inputs, &target, options, resume) {
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
         Err(Stop::Loop) => Ok(Encode::Loop),
@@ -333,12 +346,12 @@ impl Work {
 }
 
 fn build(
-    scope: &Scope<'_, '_>,
+    inputs: Inputs<'_, '_>,
     target: &Target<'_>,
     options: EncodeOptions,
     resume: Option<(Solver, QueryBudget)>,
 ) -> ResultOf<Projection> {
-    let &Scope { function: f, facts, readonly, frame, ordinary_ram, .. } = scope;
+    let Inputs { function: f, facts, readonly, frame, ordinary_ram } = inputs;
     let EncodeOptions { limits, discovery, coupled_ram } = options;
     let mut memory = memory::Memory::new(readonly, frame, limits);
     let at = target.block;

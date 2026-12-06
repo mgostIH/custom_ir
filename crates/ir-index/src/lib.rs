@@ -3,6 +3,8 @@
 //! [`whole`] builds summaries one strongly connected region at a time; this
 //! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
 pub mod display;
+mod edge;
+pub use edge::EdgeKind;
 pub mod driver;
 mod globals;
 mod query;
@@ -88,6 +90,9 @@ pub struct FunctionSummary {
     pub machine_return_sites: Vec<Pc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<CallEdge>,
+    /// None means the site inventory was not collected (old snapshot or failed analysis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect_sites: Option<Vec<IndirectRecord>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_unresolved: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -111,6 +116,36 @@ pub struct FunctionSummary {
     pub caller_dead: Vec<u16>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unknown_callers: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind { ComputedCall, TrampolineCall, IndirectJump }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteOrigin { Constant, Table, TableRun, Field, Param, Unclassified }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completeness { Exhaustive, Corroborated, Open }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndirectRecord {
+    /// Canonical origin or residual block, absent if discovery folded it away.
+    pub block: Option<u32>,
+    pub source: Option<Pc>,
+    pub kind: SiteKind,
+    pub origin: SiteOrigin,
+    pub completeness: Completeness,
+    /// Base of the memory location from which a field or table target was loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<Pc>,
 }
 
 // Keep register IDs numeric in JSON, including inside the tagged record envelope.
@@ -176,11 +211,11 @@ impl EffectFlags {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallEdge {
     pub target: Pc,
-    pub kind: String,
+    pub kind: EdgeKind,
     pub source: Pc,
     /// Absent if continuation analysis is unavailable; an empty known set is meaningful.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +235,7 @@ pub struct Access {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stride: i64,
     pub width: u16,
+    /// Width of the address arithmetic, independent of a pointer cell's storage width.
     pub address_bits: u16,
     /// `native` or `sext_word:<bits>:<outer-offset>`; the latter's numbers are decimal.
     pub arithmetic: String,
@@ -216,6 +252,7 @@ pub struct Access {
     /// Optional logical field offset, distinct from the bias of the physical address formula.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_offset: Option<i64>,
+    /// Width of the stored pointer word, if recorded explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,7 +297,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // V3 adds the typed `delegation_truncated` marker, on the row or in the trailer;
 // a V2 snapshot has neither and still reads (its notes are the only marker).
 // V4 adds `CallEdge::location` (indirect-call evidence); older snapshots have none.
-const VERSION: u32 = 4;
+// V5 adds the per-function indirect-transfer inventory.
+const VERSION: u32 = 5;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -483,7 +521,10 @@ impl Index {
                     {
                         return Err(format!("index version {version} cannot carry a typed delegation marker"));
                     }
-                    if version < VERSION && index.functions.iter().flat_map(|f| &f.calls).any(|edge| edge.location.is_some()) {
+                    if version < 5 && index.functions.iter().any(|f| f.indirect_sites.is_some()) {
+                        return Err(format!("index version {version} cannot carry indirect sites"));
+                    }
+                    if version < 4 && index.functions.iter().flat_map(|f| &f.calls).any(|edge| edge.location.is_some()) {
                         return Err(format!("index version {version} cannot carry indirect-call locations"));
                     }
                     if !delegation_truncated.is_empty() {
@@ -529,9 +570,6 @@ impl Index {
             }
             for access in &function.accesses {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
-            }
-            if function.calls.iter().any(|call| call.kind.trim().is_empty()) {
-                return Err(format!("empty call kind in {}", function.entry));
             }
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {

@@ -4,6 +4,69 @@ use ir_core::{ast::{Op, RegId}, verify::verify};
 
 use super::*;
 
+/// Only the physical byte-RAM windows are modeled; their mirrors would need
+/// aliasing across independently declared regions. Cartridge windows are
+/// read-only. Other parts of the bus have behaviors this model does not cover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GbaWindow {
+    Ewram,
+    Iwram,
+    Io,
+    CartridgeRom,
+    SaveBus,
+    Unsupported,
+}
+
+impl GbaWindow {
+    fn at(address: u64) -> Self {
+        match address {
+            0x0200_0000..=0x0203_ffff => Self::Ewram,
+            0x0300_0000..=0x0300_7fff => Self::Iwram,
+            0x0400_0000..=0x0400_03ff => Self::Io,
+            0x0800_0000..=0x0dff_ffff => Self::CartridgeRom,
+            0x0e00_0000..=0x0fff_ffff => Self::SaveBus,
+            _ => Self::Unsupported,
+        }
+    }
+
+    fn allows(self, kind: RegionKind) -> bool {
+        match self {
+            Self::Ewram | Self::Iwram => matches!(kind, RegionKind::Ram | RegionKind::ObservedRam | RegionKind::ReadOnly),
+            Self::CartridgeRom => kind == RegionKind::ReadOnly,
+            Self::Io => kind == RegionKind::MmioWrite,
+            Self::SaveBus | Self::Unsupported => false,
+        }
+    }
+
+    fn validate(base: u64, last: u64, kind: RegionKind) -> Result<(), String> {
+        let window = Self::at(base);
+        let last_window = Self::at(last);
+        // Cartridge GPIO repeats in each wait-state bank. EEPROM can occupy
+        // the final bank; without a cartridge-device contract it is not ROM.
+        if window == Self::CartridgeRom && ([0x0800_00c4,0x0a00_00c4,0x0c00_00c4].iter()
+            .any(|&gpio| base < gpio + 6 && last >= gpio) || last >= 0x0d00_0000 && base < 0x0e00_0000) {
+            return Err("GBA region intersects unsupported cartridge GPIO or EEPROM".into());
+        }
+        if window == last_window && window.allows(kind) {
+            return Ok(());
+        }
+        let reason = if last > u64::from(u32::MAX) {
+            "exceeds the 32-bit GBA address space"
+        } else if window != last_window {
+            "straddles GBA bus windows"
+        } else {
+            match window {
+                Self::Ewram | Self::Iwram => "is over ordinary GBA RAM (not I/O MMIO)",
+                Self::Io => "is over GBA I/O MMIO (only write monitoring is modeled)",
+                Self::CartridgeRom => "is over read-only cartridge ROM",
+                Self::SaveBus => "is on the cartridge save bus (its 8-bit lanes are not modeled)",
+                Self::Unsupported => "is outside the modeled GBA bus windows (RAM mirrors are not supported)",
+            }
+        };
+        Err(format!("invalid {kind:?} region {base:#010x}..={last:#010x}: {reason}"))
+    }
+}
+
 impl Bus {
     /// Address of the first physical byte in this explicitly supplied memory model.
     /// `align` constrains the original CPU address; a checked aligned-analysis
@@ -130,6 +193,11 @@ impl Contract {
         for r in &self.regions {
             let end = r.bytes.len().checked_sub(1).and_then(|n| u64::try_from(n).ok())
                 .and_then(|last| r.base.checked_add(last)).ok_or("empty or wrapping interface region")?;
+            // Both sides use this shared memory domain. A flat side may coexist
+            // with a GBA side but cannot widen the latter's supported map.
+            if self.binary_bus == Bus::Gba || self.spec_bus == Bus::Gba {
+                GbaWindow::validate(r.base, end, r.kind)?;
+            }
             if r.bytes.iter().any(|b| b.value & b.free != 0) {
                 return Err(format!("fixed and symbolic bits overlap in region {:#x}", r.base));
             }
@@ -194,6 +262,44 @@ mod tests {
         c.registers.insert(RegId(0), WordInit::Range { width: Width::B8, lo: 2, hi: 1 });
         assert!(c.validate(&f, &f).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn gba_map_accepts_only_the_supported_kinds_and_physical_windows() {
+        use RegionKind::{MmioWrite, ObservedRam, Ram, ReadOnly};
+        for (base, count, kind, accepted) in [
+            (0x0200_0000, 1, Ram, true),
+            (0x0203_ffff, 1, ReadOnly, true),
+            (0x0203_ffff, 2, Ram, false),
+            (0x0204_0000, 1, Ram, false), // EWRAM mirror
+            (0x0300_7fff, 1, ObservedRam, true),
+            (0x0300_8000, 1, ReadOnly, false), // IWRAM mirror
+            (0x0400_03ff, 1, MmioWrite, true),
+            (0x0400_03ff, 2, MmioWrite, false),
+            (0x0400_0000, 1, ReadOnly, false),
+            (0x0300_0000, 1, MmioWrite, false),
+            (0x0800_0000, 1, ReadOnly, true),
+            (0x0dff_ffff, 1, ReadOnly, false),
+            (0x0800_00c3, 8, ReadOnly, false),
+            (0x0a00_00c4, 1, ReadOnly, false),
+            (0x0cff_ffff, 1, ReadOnly, true),
+            (0x0dff_ffff, 2, ReadOnly, false),
+            (0x0800_0000, 1, ObservedRam, false),
+            (0x0000_0000, 1, ReadOnly, false), // BIOS
+            (0x0500_0000, 1, Ram, false),      // palette
+            (0x0600_0000, 1, Ram, false),      // VRAM
+            (0x0700_0000, 1, ReadOnly, false), // OAM
+            (0x1000_0000, 1, Ram, false),      // unmapped
+            (0xffff_ffff, 2, ReadOnly, false), // extends beyond 32 bits
+        ] {
+            let byte = if kind == MmioWrite { Byte::fixed(0) } else { Byte::ANY };
+            let mut contract = Contract { regions: vec![Region { base, bytes: vec![byte; count], kind }], ..Default::default() };
+            assert!(contract.validate_domain().is_ok(), "flat {kind:?} at {base:#x}");
+            for (binary_bus, spec_bus) in [(Bus::Gba, Bus::Flat), (Bus::Flat, Bus::Gba), (Bus::Gba, Bus::Gba)] {
+                (contract.binary_bus, contract.spec_bus) = (binary_bus, spec_bus);
+                assert_eq!(contract.validate_domain().is_ok(), accepted, "{kind:?} at {base:#x}, {count} bytes");
+            }
+        }
     }
 
     #[test]

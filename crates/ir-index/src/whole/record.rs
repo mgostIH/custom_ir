@@ -144,18 +144,18 @@ fn record_globals(
         }
     }
     for (key, cell) in &globals.pointer_cells {
-        let bits = key.width.bits();
+        let cell_width = Some(key.width.bits());
         for (&(offset, width), field) in &cell.fields {
             for (at, write, _) in sites(field) {
                 add(at, Access {
                     base: key.address,
                     offset,
                     width: width.bits(),
-                    address_bits: bits,
+                    address_bits: width_at(fs, analysis, at),
                     arithmetic: arithmetic(AddressArithmetic::Native),
                     write,
                     cell: true,
-                    cell_width: Some(bits),
+                    cell_width,
                     ..Access::default()
                 });
             }
@@ -163,12 +163,13 @@ fn record_globals(
         for fields in cell.strided.values() {
             for (&(offset, _), field) in fields {
                 for (at, _, obs) in sites(field) {
+                    let bits = width_at(fs, analysis, at);
                     // The aggregate has translated the arithmetic bias from the
                     // local SSA base to the cell root. Translate the logical field
                     // by the same displacement (it can have a different bias).
                     let field_offset = signed_offset(bits, (offset as u64)
                         .wrapping_sub(obs.offset as u64).wrapping_add(obs.field.offset as u64));
-                    add(at, indexed_access(key.address, offset, field_offset, bits, Some(bits), obs));
+                    add(at, indexed_access(key.address, offset, field_offset, bits, cell_width, obs));
                 }
             }
         }
@@ -355,17 +356,16 @@ pub(super) fn summarize(
             delegation_truncated: !diagnostics.is_empty(),
             diagnostics,
             delegated_accesses: kept.into_iter().map(|witness| {
-                let bits = witness.cell.width.bits();
                 DelegatedAccess {
                     access: Access {
                         base: witness.cell.address,
                         offset: witness.offset,
                         width: witness.leaf.width.bits(),
-                        address_bits: bits,
+                        address_bits: witness.address_width.bits(),
                         arithmetic: arithmetic(AddressArithmetic::Native),
                         write: witness.leaf.write,
                         cell: true,
-                        cell_width: Some(bits),
+                        cell_width: Some(witness.cell.width.bits()),
                         source: source(sources, entry, Site::Term(witness.block)),
                         ..Access::default()
                     },

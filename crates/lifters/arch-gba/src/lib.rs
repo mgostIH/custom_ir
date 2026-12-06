@@ -357,12 +357,6 @@ impl Lifter for GbaLifter {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        Ok(Lifted {
-            function,
-            provenance,
-            direct_call,
-            computed_call: None,
-            len: len as usize,
-        })
+        Ok(Lifted::new(function, provenance, len as usize).with_direct_call(direct_call))
     }
 }

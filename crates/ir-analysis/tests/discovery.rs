@@ -368,10 +368,7 @@ const COMPUTED_DISPATCH: &str = "fn @dispatch() -> () {
 }";
 
 fn text_unit(text: &str) -> Result<Option<Lifted>, String> {
-    Ok(Some(Lifted {
-        function: ir_core::text::parse(text)?, provenance: BTreeMap::new(),
-        direct_call: None, computed_call: None, len: 4,
-    }))
+    Ok(Some(Lifted::new(ir_core::text::parse(text)?, BTreeMap::new(), 4)))
 }
 
 fn computed_decode(address: Address) -> Result<Option<Lifted>, String> {
@@ -488,17 +485,13 @@ fn lifted_continuations_keep_observations_and_hints_fit_the_operand() -> Result<
     let bundle = |pc: u64| -> ir_core::provenance::Bundle { vec![SourceInst { address: at(ARM, pc), bytes: [0; 4].into() }].into() };
     let lifted = |address: Address| -> Result<Option<Lifted>, String> {
         match address.pc {
-            0x1000 => Ok(Some(Lifted {
-                function: ir_core::text::parse("fn @f() -> () {
+            0x1000 => Ok(Some(Lifted::new(ir_core::text::parse("fn @f() -> () {
   entry:
     %x: bv32 = read_reg[4, bv32]
     call 0:bv32, %x, after
   after:
     indirect_jump 0:bv32, 0x3000:bv32
-}")?,
-                provenance: BTreeMap::from([(Site::Term(BlockId(0)), bundle(0x1000)), (Site::Term(BlockId(1)), bundle(0x1004))]),
-                direct_call: None, computed_call: None, len: 8,
-            })),
+}")?, BTreeMap::from([(Site::Term(BlockId(0)), bundle(0x1000)), (Site::Term(BlockId(1)), bundle(0x1004))]), 8))),
             0x3000 => text_unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
             _ => Ok(None),
         }

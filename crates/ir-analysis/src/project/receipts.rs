@@ -132,6 +132,14 @@ pub struct RelativeRange {
 pub struct BoundSummary {
     pub record: VerifiedSummary,
     pub spec: Function,
+    pub(crate) immutable_reads: Option<Vec<usize>>,
+}
+
+impl BoundSummary {
+    /// Inspect a receipt without granting any immutable memory assumption.
+    pub fn without_image(record: VerifiedSummary, spec: Function) -> Self {
+        Self { record, spec, immutable_reads: None }
+    }
 }
 
 /// Owned and read-only; a nonempty collection can only come from checked
@@ -144,6 +152,32 @@ impl BoundSummaries {
     pub fn iter(&self) -> impl Iterator<Item = (&Address, &BoundSummary)> { self.0.iter() }
     pub fn len(&self) -> usize { self.0.len() }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    /// Proof preparation may use this set only with the same physical image
+    /// and the same mapping for every read discharged by substitution.
+    pub fn check_proof_image(&self, image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>) -> Result<(), String> {
+        if self.is_empty() { return Ok(()); }
+        let digest = sha1(image);
+        for (_, s) in self.iter() {
+            if digest != s.record.image_sha1 { return Err("proof and receipt image SHA-1 mismatch".into()); }
+            if let Some(offsets) = &s.immutable_reads {
+                for (range, &offset) in s.record.footprint.memory_reads.iter().zip(offsets) {
+                    if mapped_offset(image, readonly, range) != Some(offset) {
+                        return Err("proof and receipt immutable read mappings differ".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn mapped_offset(image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>, range: &ByteRange) -> Option<usize> {
+    let spans = readonly.ranges();
+    let n = spans.partition_point(|(start, _)| *start <= range.start).checked_sub(1)?;
+    let (base, span) = spans[n];
+    if range.end - base > span.len() as u64 || !is_backed_by(image, span) { return None; }
+    (span.as_ptr() as usize - image.as_ptr() as usize).checked_add((range.start - base) as usize)
 }
 
 impl VerifiedSummary {
@@ -402,7 +436,7 @@ fn check_digest(digest: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_backed_by(image: &[u8], body: &[u8]) -> bool {
+pub(crate) fn is_backed_by(image: &[u8], body: &[u8]) -> bool {
     let image = image.as_ptr_range();
     let body = body.as_ptr_range();
     !body.is_empty() && image.start.addr() <= body.start.addr() && body.end.addr() <= image.end.addr()

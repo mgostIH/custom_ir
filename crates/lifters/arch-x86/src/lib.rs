@@ -191,12 +191,6 @@ impl Lifter for CanonicalAssumptions {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        Ok(Lifted {
-            function,
-            provenance,
-            direct_call,
-            computed_call: None,
-            len,
-        })
+        Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call))
     }
 }

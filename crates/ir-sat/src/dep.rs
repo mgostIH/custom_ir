@@ -70,7 +70,7 @@ impl Run {
 /// under the same initial state except for the given input. Paths through an
 /// unmodeled loop, device, memory effect, or call do not supply witnesses.
 pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Input) -> Result<Verdict, String> {
-    let f = scope.function;
+    let f = scope.function();
     if ir_core::verify::width_at_terminator(f, output, at)?.is_none() {
         return Err(format!("output is not in scope at the terminator of bb{}", at.0));
     }
@@ -92,7 +92,7 @@ pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Inpu
             Selected::Memory(address..=end)
         }
     };
-    if !scope.facts.reachable(at) { return Ok(Verdict::Unreachable); }
+    if !scope.facts().reachable(at) { return Ok(Verdict::Unreachable); }
     let site = Site::Term(at);
     let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<_> = params.iter().chain(std::iter::once(output)).collect();

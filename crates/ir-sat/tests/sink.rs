@@ -1,6 +1,7 @@
 //! Reachability and target values at direct calls to register trampolines.
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
+use ir_analysis::view::PreparedFunction;
 use ir_core::{
     ast::{Bits, BlockId, RegId, Width},
     provenance::Site,
@@ -15,9 +16,9 @@ use ir_sat::{
 
 fn analyze_call(text: &str) -> Result<Report, String> {
     let function = parse(text)?;
-    let facts = ir_analysis::value::analyze(&function)?;
     let readonly = ReadOnlyImage::new(&[])?;
-    let scope = Scope { function: &function, facts: &facts, readonly: &readonly, frame: None, ordinary_ram: false, limits: Limits::default() };
+    let prepared = PreparedFunction::new(Cow::Owned(function), &readonly, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
     let trampolines = BTreeMap::from([(BlockId(0), (RegId(0), "veneer".to_owned()))]);
     let [report] = analyze(&scope, Selector::Indirect, &trampolines, |_| false)?
         .try_into().map_err(|reports: Vec<_>| format!("expected one sink, got {reports:?}"))?;

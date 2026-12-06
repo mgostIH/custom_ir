@@ -115,7 +115,18 @@ fn report_discovery(
         },None)
     });
     let prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
-    let analysis = prepared.analyze(abi,100_000,frame,image.readonly)?;
+    if let Some(path) = &options.export_ir {
+        let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
+        return crate::emit::export(path, *root, &prepared);
+    }
+    if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
+        writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
+        return crate::emit::functions(out, &prepared, discovered,Some(names));
+    }
+    let analysis = match prepared.analyze(abi,100_000,frame,image.readonly) {
+        Err(reason) if options.emit_ir && !options.summary_only && options.slices.is_empty() => return crate::emit::without_analysis(out,&prepared,discovered,options.format,&reason),
+        result => result?,
+    };
     emit(out, options, target, roots, Input {
         module: label,
         isa: target.identity().0,

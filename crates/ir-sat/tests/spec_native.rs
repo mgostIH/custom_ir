@@ -139,21 +139,21 @@ fn ordered_stores_keep_logical_address_and_never_hit_a_window() -> Result<(), St
     let source = "
 fn @touch() -> (bv32, bv16) {
   entry:
-    write_mem[bv32, le, align=1] 0x100:bv32, 0x44332211:bv32
-    %unaligned: bv32 = read_mem[bv32, le, align=1] 0x101:bv32
-    write_mem[bv16, le, align=1] 0x201:bv32, 0x1234:bv16
-    write_mem[bv8, le, align=1] 0x300:bv32, 7:bv8
-    write_mem[bv16, le, align=1] 0x200:bv32, 0x5678:bv16
-    %observed: bv16 = read_mem[bv16, le, align=1] 0x201:bv32
+    write_mem[bv32, le, align=1] 0x02000100:bv32, 0x44332211:bv32
+    %unaligned: bv32 = read_mem[bv32, le, align=1] 0x02000101:bv32
+    write_mem[bv16, le, align=1] 0x02000201:bv32, 0x1234:bv16
+    write_mem[bv8, le, align=1] 0x04000300:bv32, 7:bv8
+    write_mem[bv16, le, align=1] 0x02000200:bv32, 0x5678:bv16
+    %observed: bv16 = read_mem[bv16, le, align=1] 0x02000201:bv32
     ret %unaligned, %observed
 }";
     let binary = parse(source)?;
-    let spec = parse(&source.replace("0x300:bv32, 7:bv8", "0x300:bv32, 8:bv8"))?;
+    let spec = parse(&source.replace("0x04000300:bv32, 7:bv8", "0x04000300:bv32, 8:bv8"))?;
     let c = Contract {
         regions: vec![
-            region(0x100, vec![Byte::fixed(0); 4], RegionKind::Ram),
-            region(0x200, vec![Byte::fixed(0); 2], RegionKind::ObservedRam),
-            region(0x300, vec![Byte::fixed(0)], RegionKind::MmioWrite),
+            region(0x0200_0100, vec![Byte::fixed(0); 4], RegionKind::Ram),
+            region(0x0200_0200, vec![Byte::fixed(0); 2], RegionKind::ObservedRam),
+            region(0x0400_0300, vec![Byte::fixed(0)], RegionKind::MmioWrite),
         ],
         binary_bus: Bus::Gba,
         spec_bus: Bus::Gba,
@@ -167,9 +167,9 @@ fn @touch() -> (bv32, bv16) {
     let half = Access { width: Width::B16, endian: Endian::Little, align: 1 };
     let byte = Access { width: Width::B8, ..half };
     assert_eq!(obs.stores, [
-        Store { address: 0x201, access: half, value: bits(Width::B16, 0x1234) },
-        Store { address: 0x300, access: byte, value: bits(Width::B8, 7) },
-        Store { address: 0x200, access: half, value: bits(Width::B16, 0x5678) },
+        Store { address: 0x0200_0201, access: half, value: bits(Width::B16, 0x1234) },
+        Store { address: 0x0400_0300, access: byte, value: bits(Width::B8, 7) },
+        Store { address: 0x0200_0200, access: half, value: bits(Width::B16, 0x5678) },
     ]);
     assert_eq!(replay(&binary, &spec, &c, &witness.inputs, 1)?, (witness.binary_outputs, witness.spec_outputs));
     Ok(())
@@ -214,7 +214,7 @@ fn @raw(%input: bv16) -> (bv64, bv16, bv16) {
 #[test]
 fn rejects_unsupported_gba_access_before_inline_and_faults_never_pass() -> Result<(), String> {
     let c = Contract {
-        regions: vec![region(0x100, vec![Byte::fixed(0); 8], RegionKind::Ram)],
+        regions: vec![region(0x0200_0100, vec![Byte::fixed(0); 8], RegionKind::Ram)],
         binary_bus: Bus::Gba,
         spec_bus: Bus::Gba,
         outputs: vec![returned()],
@@ -222,21 +222,21 @@ fn rejects_unsupported_gba_access_before_inline_and_faults_never_pass() -> Resul
     };
     let case = Case { registers: BTreeMap::new(), memory: vec![vec![0; 8]] };
     for (width, endian, align, addr, message) in [
-        (32, "be", 1, 0x100, "unsupported GBA"),
-        (64, "le", 1, 0x100, "unsupported GBA"),
-        (32, "le", 8, 0x100, "unsupported GBA"),
-        (32, "le", 4, 0x101, "alignment precondition"),
-        (32, "le", 1, 0x108, "unmapped access"),
+        (32, "be", 1, 0x0200_0100, "unsupported GBA"),
+        (64, "le", 1, 0x0200_0100, "unsupported GBA"),
+        (32, "le", 8, 0x0200_0100, "unsupported GBA"),
+        (32, "le", 4, 0x0200_0101, "alignment precondition"),
+        (32, "le", 1, 0x0200_0108, "unmapped access"),
     ] {
         let f = parse(&format!("fn @bad() -> bv{width} {{ entry:\n %v: bv{width} = read_mem[bv{width}, {endian}, align={align}] {addr}:bv32\n ret %v\n}}"))?;
         assert!(differential(&f, &f, &c, options(8)).is_err_and(|e| e.contains(message)));
         assert!(replay(&f, &f, &c, &case, 1).is_err_and(|e| e.contains(message)));
     }
-    let readonly = Contract { regions: vec![region(0x100, vec![Byte::fixed(0); 8], RegionKind::ReadOnly)], ..c.clone() };
-    let write = parse("fn @write() -> bv8 { entry:\n write_mem[bv8, le, align=1] 0x100:bv32, 1:bv8\n ret 0:bv8\n}")?;
+    let readonly = Contract { regions: vec![region(0x0200_0100, vec![Byte::fixed(0); 8], RegionKind::ReadOnly)], ..c.clone() };
+    let write = parse("fn @write() -> bv8 { entry:\n write_mem[bv8, le, align=1] 0x02000100:bv32, 1:bv8\n ret 0:bv8\n}")?;
     assert!(differential(&write, &write, &readonly, options(2)).is_err_and(|e| e.contains("read-only")));
-    let mmio = Contract { regions: vec![region(0x100, vec![Byte::fixed(0); 8], RegionKind::MmioWrite)], ..c.clone() };
-    let read = parse("fn @read() -> bv8 { entry:\n %v: bv8 = read_mem[bv8, le, align=1] 0x100:bv32\n ret %v\n}")?;
+    let mmio = Contract { regions: vec![region(0x0400_0100, vec![Byte::fixed(0); 8], RegionKind::MmioWrite)], ..c.clone() };
+    let read = parse("fn @read() -> bv8 { entry:\n %v: bv8 = read_mem[bv8, le, align=1] 0x04000100:bv32\n ret %v\n}")?;
     assert!(differential(&read, &read, &mmio, options(2)).is_err_and(|e| e.contains("write-only MMIO")));
 
     let register = parse("fn @register() -> bv8 { entry:\n %v: bv8 = read_reg[9, bv8]\n ret %v\n}")?;
@@ -262,17 +262,17 @@ fn @guarded() -> bv32 {
     %wide: bv1 = eq %mode, 1:bv8
     br_if %wide, bad, good
   bad:
-    %v: bv64 = read_mem[bv64, be, align=1] 0x100:bv32
+    %v: bv64 = read_mem[bv64, be, align=1] 0x02000100:bv32
     %t: bv32 = trunc[bv32] %v
     ret %t
   good:
-    %w: bv32 = read_mem[bv32, le, align=1] 0x104:bv32
+    %w: bv32 = read_mem[bv32, le, align=1] 0x02000104:bv32
     ret %w
 }";
     let f = parse(source)?;
     let c = Contract {
         registers: BTreeMap::from([(RegId(9), WordInit::Fixed(bits(Width::B8, 0)))]),
-        regions: vec![region(0x100, vec![Byte::ANY; 8], RegionKind::Ram)],
+        regions: vec![region(0x0200_0100, vec![Byte::ANY; 8], RegionKind::Ram)],
         binary_bus: Bus::Gba,
         spec_bus: Bus::Gba,
         outputs: vec![returned()],

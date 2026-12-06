@@ -199,17 +199,12 @@ fn dynamic_arm_bx_keeps_both_runtime_contexts_as_exits() -> Result<(), String> {
 }
 
 fn window(blocks: Vec<Block>, returns: Vec<Width>) -> Lifted {
-    Lifted {
-        function: Function {
+    Lifted::new(Function {
             name: "test_window".into(),
             params: Vec::new(),
             returns,
             blocks,
-        },
-        provenance: BTreeMap::new(),
-        direct_call: None, computed_call: None,
-        len: 1,
-    }
+        }, BTreeMap::new(), 1)
 }
 
 fn block(insts: Vec<Inst>, term: Term) -> Block {

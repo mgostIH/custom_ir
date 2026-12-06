@@ -1,9 +1,11 @@
 //! Optional SAT evidence for the neutral, read-only analysis dossier. Rendering a
 //! saved dossier does not run this sampler. No ABI-private memory is assumed here.
-use ir_analysis::{Analysis, value::SatSample, value::SatStatus, stride::IndexKind};
+use std::borrow::Cow;
+
+use ir_analysis::{Analysis, value::SatSample, value::SatStatus, stride::IndexKind, view::PreparedFunction};
 use ir_core::{ast::{BlockId, Function, Operand, Term}, provenance::{Address, Site}};
 use ir_passes::ReadOnlyImage;
-use crate::{path::Limits, symabs::{self, Status}};
+use crate::{check::Scope, path::Limits, symabs::{self, Status}};
 
 /// Up to three non-singleton scalar observations per function: value indices at
 /// strided accesses first, then branch/return/indirect operands in block order.
@@ -17,15 +19,23 @@ pub fn sample_facts(
         max_ticks: 2_000_000, max_table_cells: 1 << 12 };
     let facts = analysis.ranges.get(&function).ok_or("missing function value analysis")?;
     let mut samples = Vec::new();
+    let mut prepared = None;
     let mut consider = |at, arg: &Operand| -> Result<bool, String> {
         if samples.len() == SAMPLE { return Ok(false); }
-        if matches!(arg, Operand::Value(_)) && let Some(base) = facts.operand(at, arg)
-            && base.unsigned().is_some_and(|(lo, hi)| lo != hi)
+        if matches!(arg, Operand::Value(_)) && facts.operand(at, arg)
+            .and_then(|base| base.unsigned()).is_some_and(|(lo, hi)| lo != hi)
             && !samples.iter().any(|s: &SatSample| s.block == at && s.operand == *arg)
         {
-            let report = symabs::tighten(body, facts, at, arg, image, None, limits)?;
+            // Module observations choose candidates, not proof assumptions. The
+            // sampling projection explicitly has no ABI-private frame contract.
+            if prepared.is_none() {
+                prepared = Some(PreparedFunction::new(Cow::Borrowed(body), image, None, false)?);
+            }
+            let scope = Scope::new(prepared.as_ref().expect("prepared for SAT sampling"), limits);
+            let base = scope.facts().operand(at, arg);
+            let report = symabs::tighten(&scope, at, arg)?;
             samples.push(SatSample {
-                function, block: at, operand: arg.clone(), baseline: Some(base), outer: report.outer,
+                function, block: at, operand: arg.clone(), baseline: base, outer: report.outer,
                 status: match report.status {
                     Status::Unreachable => SatStatus::Unreachable,
                     Status::NotProjected => SatStatus::NotProjected,

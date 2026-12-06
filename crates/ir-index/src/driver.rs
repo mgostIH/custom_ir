@@ -28,6 +28,7 @@ macro_rules! query_usage {
         --find PATTERN             Case-insensitive substring over function and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
+        --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
         --witness-limit N          Show up to N witnesses per field, or N sites and targets per location\n                                   \
         (default 3; 0 counts only)\n      \
         --all-witnesses            Show every witness (also with --indirect-tables)\n    \
@@ -162,7 +163,8 @@ impl IndexOptions {
                     }
                 }
                 "--stats" | "--failures" => result.queries.push((flag.into(), None)),
-                "--indirect-tables" => {
+                "--open-only" => result.witnesses.open_only = true,
+                "--indirect-tables" | "--indirect-sites" => {
                     let selector = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {
                         Some(args.next().expect("peeked selector").into_string().map_err(|_| format!("{flag} requires UTF-8"))?)
                     } else { None };
@@ -239,7 +241,9 @@ impl IndexOptions {
             return Err("--include-local requires --callees".into());
         }
         let globals = result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"));
-        let tables = result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
+        let sites = result.queries.iter().any(|(flag, _)| flag == "--indirect-sites");
+        if result.witnesses.open_only && !sites { return Err("--open-only requires --indirect-sites".into()); }
+        let tables = sites || result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
         if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
             || result.witnesses.offset.is_some()) {
             return Err("witness filters require --who-touches or --global-struct".into());

@@ -53,7 +53,9 @@ pub enum Bus {
     /// little-endian 8/16/32-bit CPU events. `align=1` permits the hardware
     /// round-down; `align=natural` first checks the specialized lift's input
     /// precondition. Instruction rotations are IR, not host byte swaps.
-    /// Supply only the actual modeled windows (no implicit Game Pak peripherals/mirrors).
+    /// Validated contracts allow writable RAM only in physical EWRAM and IWRAM
+    /// (not their mirrors), read-only bytes there or in cartridge ROM, and
+    /// write-only monitoring in the I/O window. Other GBA windows are unsupported.
     Gba,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -7,6 +7,8 @@ use crate::view::address_operands;
 
 pub(super) struct Dispatch {
     pub origin: BlockId,
+    /// The original terminator had a computed operand before guards rewrote it.
+    pub computed: bool,
     pub attempted: BTreeSet<Address>,
     pub project_entries: BTreeSet<Address>,
     pub accepted: BTreeSet<Address>,
@@ -15,8 +17,8 @@ pub(super) struct Dispatch {
 }
 
 impl Dispatch {
-    pub(super) fn new(origin: BlockId) -> Self {
-        Self { origin, attempted: BTreeSet::new(), project_entries: BTreeSet::new(),
+    pub(super) fn new(origin: BlockId, computed: bool) -> Self {
+        Self { origin, computed, attempted: BTreeSet::new(), project_entries: BTreeSet::new(),
             accepted: BTreeSet::new(), sat_proved: false, last_guard: None }
     }
 

@@ -14,6 +14,7 @@ pub(super) fn header(out: &mut impl Write, input: &Input<'_>, function: Address,
     let name = input.supplements.project.and_then(|project| project.function_name(function))
         .or_else(|| input.supplements.names.and_then(|m| m.get(&function)).map(String::as_str))
         .unwrap_or(body.name.as_str());
+    indexed::write_sites(out, input, function)?;
     write!(out, "L1 @{} {name:?}(", Addr(function))?;
     list(out, &body.params, ", ", |out, param| write!(out, "{param}"))?;
     write!(out, ") -> (")?;
@@ -279,11 +280,7 @@ fn note_indirect<W: Write>(
     // including the first halfword of a Thumb BL to a register trampoline.
     let Some(source) = provenance.and_then(|map| map.get(&site)).and_then(|bundle| bundle.first()) else { return Ok(()); };
     for edge in index.indirect_at(function, source.address) {
-        let confidence = match edge.kind.as_str() {
-            "indirect:table" | "indirect:constant" => "exhaustive",
-            "indirect:table_run" | "indirect:field" | "indirect:param" => "corroborated",
-            _ => continue,
-        };
+        let Some(confidence) = edge.kind.indirect_confidence() else { continue; };
         let target = edge.target.into();
         let out = notes.next()?;
         write!(out, "indexed {} ({confidence})", edge.kind)?;

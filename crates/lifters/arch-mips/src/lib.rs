@@ -268,12 +268,20 @@ impl Lifter for Vr4300 {
         })
     }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
+        self.lift_with_load_contract(w, false)
+    }
+}
+
+impl Vr4300 {
+    /// Omit the dynamic Address Error (load) branch only under an explicit
+    /// naturally-aligned-load precondition. Stores and fetches keep their traps.
+    pub fn lift_with_load_contract(&self, w: Window<'_>, aligned_loads: bool) -> Result<Lifted, String> {
         if !matches!(w.address.context, MIPS | MIPS_FR1) {
             return Err("unknown VR4300 execution context".into());
         }
         let raw = word(w.bytes)?;
         let pc = w.address.pc;
-        let mut b = Builder::new(bundle(w.address, &w.bytes[..4]));
+        let mut b = Builder::new(bundle(w.address, &w.bytes[..4]), aligned_loads);
         let (len, (direct_call, computed_call)) = if pc & 3 != 0 {
             b.trap(TrapReason::Arch(4));
             (4, (None, None))
@@ -295,12 +303,6 @@ impl Lifter for Vr4300 {
             (4, (None, None))
         };
         let (function, provenance) = b.finish();
-        Ok(Lifted {
-            function,
-            provenance,
-            len,
-            direct_call,
-            computed_call,
-        })
+        Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call).with_computed_call(computed_call))
     }
 }

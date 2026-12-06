@@ -193,6 +193,22 @@ pub struct DiscoveredEdge {
     pub evidence: EdgeEvidence,
 }
 
+/// One original computed jump, independent of how many CFG guards discovery installed.
+pub struct DiscoveredJump {
+    pub window: Address,
+    pub site: Site,
+    pub source: Option<Address>,
+    /// Canonical origin block, if it survived (otherwise the residual block, if any).
+    pub block: Option<BlockId>,
+    /// Canonical fallback for a jump discovery did not close.
+    pub residual: Option<BlockId>,
+    /// All guarded destinations when discovery completely resolved the transfer.
+    /// An empty set can prove the transfer unreachable under discovery's contract.
+    pub exhaustive_targets: Option<BTreeSet<Address>>,
+    /// The original computed transfer was constant before dispatch recovery.
+    pub constant: bool,
+}
+
 #[derive(Default)]
 pub struct Discovery {
     pub functions: BTreeMap<Address, Function>,
@@ -206,6 +222,8 @@ pub struct Discovery {
     /// SAT projection proved have no feasible target: under the projection's
     /// contract the terminator is unreachable, so it is resolved, not residual.
     pub dead_transfers: BTreeSet<(Address, BlockId)>,
+    indirect_jumps: BTreeMap<Address, Vec<DiscoveredJump>>,
+    folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
     edges: BTreeSet<DiscoveredEdge>,
 }
 
@@ -213,6 +231,15 @@ impl Discovery {
     /// Machine edges can have multiple, independent evidence kinds.
     pub fn edges(&self) -> &BTreeSet<DiscoveredEdge> {
         &self.edges
+    }
+
+    pub fn indirect_jumps(&self, function: Address) -> &[DiscoveredJump] {
+        self.indirect_jumps.get(&function).map_or(&[], Vec::as_slice)
+    }
+
+    /// Canonical call blocks whose original transfer used a computed operand.
+    pub fn folded_computed_calls(&self, function: Address) -> &[(BlockId, Address)] {
+        self.folded_calls.get(&function).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -356,6 +383,12 @@ fn discover_inner(
                 let source = view::source_address(&linked.provenance, site, location.0);
                 let direct = immediate_address(context, target);
                 if let Some(target) = direct {
+                    let original = &local.units[&location.0].function.blocks[location.1.0 as usize].term;
+                    if matches!(original, Term::Call { context: Operand::Value(_), .. }
+                        | Term::Call { target: Operand::Value(_), .. })
+                    {
+                        result.folded_calls.entry(entry).or_default().push((BlockId(index as u32), target));
+                    }
                     local.record(location, source, target, EdgeEvidence::Direct);
                     pending.push_back(EntryRequest::direct(entry, source, target));
                     if input.observed.is_external(source, target) {
@@ -443,6 +476,10 @@ fn discover_inner(
         let sites = linked.terminators.iter().enumerate()
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
             .collect::<BTreeMap<_, _>>();
+        let jumps = local.take_jumps(&sites);
+        if !jumps.is_empty() {
+            result.indirect_jumps.insert(entry, jumps);
+        }
         for ((location, source, target), evidence) in local.edges {
             if !evidence.contains(&EdgeEvidence::Direct) && evidence.iter().any(|evidence| {
                 matches!(evidence, EdgeEvidence::ProjectHint { kind: TargetKind::Call | TargetKind::Entry, .. })
@@ -532,6 +569,10 @@ struct Local {
     /// Final-round residual transfers with an exhaustive, empty SAT target set.
     dead: BTreeSet<Location>,
     edges: BTreeMap<(Location, Address, Address), BTreeSet<EdgeEvidence>>,
+    /// Proven local dispatch closures, including computed constants linked before recovery.
+    closed_jumps: BTreeMap<Location, (bool, BTreeSet<Address>)>,
+    /// (original location, remaining transfer) in the stabilized linked function.
+    residual_jumps: Vec<(Location, Location)>,
     /// Synthesized call resumes: they share the call's source PC, so an observation
     /// there names the callee and never the resume.
     resumes: BTreeSet<Location>,
@@ -546,7 +587,35 @@ impl Local {
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
             dead: BTreeSet::new(),
             edges: BTreeMap::new(), resumes: BTreeSet::new(),
+            closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(),
         }
+    }
+
+    fn computed_jump(&self, (window, block): Location) -> bool {
+        matches!(&self.units[&window].function.blocks[block.0 as usize].term,
+            Term::IndirectJump { context: Operand::Value(_), .. }
+            | Term::IndirectJump { target: Operand::Value(_), .. })
+    }
+
+    fn take_jumps(&mut self, blocks: &BTreeMap<Location, Site>) -> Vec<DiscoveredJump> {
+        let canonical = |at| match blocks.get(&at)? {
+            Site::Term(block) => Some(*block),
+            Site::Inst(..) => None,
+        };
+        let make = |(window, block), residual, exhaustive_targets, constant| {
+            let site = Site::Term(block);
+            let source = self.units[&window].provenance.get(&site)
+                .and_then(|bundle| bundle.first()).map(|inst| inst.address);
+            DiscoveredJump {
+                window, site, source, residual, exhaustive_targets, constant,
+                block: canonical((window, block)).or(residual),
+            }
+        };
+        std::mem::take(&mut self.closed_jumps).into_iter()
+            .map(|(origin, (constant, targets))| make(origin, None, Some(targets), constant))
+            .chain(std::mem::take(&mut self.residual_jumps).into_iter()
+                .map(|(origin, at)| make(origin, canonical(at), None, false)))
+            .collect()
     }
 
     fn report(&mut self, source: Address, target: Option<Address>, kind: DiagnosticKind) {
@@ -619,7 +688,12 @@ impl Local {
                 continue;
             }
             match self.admit(input, target, 0) {
-                Ok(exits) => pending.extend(exits),
+                Ok(exits) => {
+                    if self.computed_jump(site) {
+                        self.closed_jumps.insert(site, (true, BTreeSet::from([target])));
+                    }
+                    pending.extend(exits);
+                }
                 Err(kind) => { self.blocked_static.insert(site, (target, kind)); }
             }
         }
@@ -659,8 +733,13 @@ impl Local {
                         TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::Arch(_),
                     ) => continue,
                 };
+                let (origin, computed) = self.dispatch.get(&site).map_or_else(
+                    || (site, self.computed_jump(site)),
+                    |dispatch| ((site.0, dispatch.origin), dispatch.computed),
+                );
                 if let Some((target, kind)) = self.blocked_static.get(&site) {
                     round.issues.push((source, Some(*target), kind.clone()));
+                    if computed { round.residual_jumps.push((origin, site)); }
                     continue;
                 }
                 if input.abi.return_address != arch_common::ReturnAddress::None
@@ -678,7 +757,7 @@ impl Local {
                     location: site,
                     source,
                     width: defs.width(target),
-                    dispatch: self.dispatch.remove(&site).unwrap_or_else(|| Dispatch::new(site.1)),
+                    dispatch: self.dispatch.remove(&site).unwrap_or_else(|| Dispatch::new(site.1, computed)),
                 };
                 let mut exhaustive = false;
                 match facts {
@@ -745,6 +824,14 @@ impl Local {
                     let evidence = EdgeEvidence::ProjectHint { origin: hint.origin, kind: hint.kind };
                     self.candidate(input, &mut round, &mut exit, hint.target, evidence)?;
                 }
+                let closed = exhaustive && (exit.dispatch.last_guard.is_some() || exit.dispatch.sat_proved);
+                if computed {
+                    if closed {
+                        round.closed_jumps.push((origin, site));
+                    } else {
+                        round.residual_jumps.push((origin, site));
+                    }
+                }
                 if exhaustive {
                     if let Some(last) = exit.dispatch.last_guard {
                         round.close.push(((site.0, last), exit.dispatch.sat_proved.then_some(source)));
@@ -760,6 +847,10 @@ impl Local {
                 }
             }
             if round.grew { continue; }
+            for (origin, site) in round.closed_jumps {
+                let targets = self.dispatch.get(&site).map(|d| d.accepted.clone()).unwrap_or_default();
+                self.closed_jumps.insert(origin, (false, targets));
+            }
             // Only the stabilized graph's proofs hold: growth can add new paths.
             for &(_, source) in &round.dead {
                 // As for a SAT-backed closure: the failed fast query is not an incomplete edge.
@@ -774,7 +865,10 @@ impl Local {
                 }
             }
             for (source, target, kind) in round.issues { self.report(source, target, kind); }
-            if round.close.is_empty() { return Ok(linked); }
+            if round.close.is_empty() {
+                self.residual_jumps = round.residual_jumps;
+                return Ok(linked);
+            }
             for ((window, guard), sat_source) in round.close {
                 dispatch::close(self.units.get_mut(&window).ok_or("missing dispatch window")?, guard)?;
                 // A failed fast value/table query is not an incomplete edge
@@ -998,6 +1092,8 @@ struct Exit {
 struct Round {
     grew: bool,
     close: Vec<(Location, Option<Address>)>,
+    closed_jumps: Vec<(Location, Location)>,
+    residual_jumps: Vec<(Location, Location)>,
     /// Residual transfers whose exhaustive SAT target set was empty.
     dead: Vec<(Location, Address)>,
     returns: Vec<(Location, Address)>,

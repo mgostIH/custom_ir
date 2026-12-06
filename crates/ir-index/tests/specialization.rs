@@ -77,7 +77,7 @@ entry:
             provenance.insert(Site::Inst(block_id, i), source(i));
         }
     }
-    Ok(Some(Lifted { function, provenance, direct_call: None, computed_call: None, len: 4 }))
+    Ok(Some(Lifted::new(function, provenance, 4)))
 }
 
 fn root(entry: Address, readonly: &[(u64, &[u8])]) -> Result<Discovery, String> {
@@ -148,8 +148,8 @@ fn guarded_table_residual_and_forwarding_preserve_generic_effects() -> Result<()
     for (addr, selector, wanted, absent) in [(SELECTED, 0, 4, 8), (REFINED, 1, 8, 4)] {
         let summary = get(addr);
         assert!(field(summary, wanted) && !field(summary, absent), "{summary:#?}");
-        let edge = summary.calls.iter().find(|e| e.kind == "direct").expect("direct edge");
-        assert_eq!(summary.calls.iter().filter(|e| e.kind == "direct").count(), 1);
+        let edge = summary.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct edge");
+        assert_eq!(summary.calls.iter().filter(|e| e.kind == ir_index::EdgeKind::Direct).count(), 1);
         assert!(profile.specialization_witnesses.iter().any(|w| {
             w.caller == addr.into() && w.callee == edge.target && w.source == edge.source
                 && w.arg == SELECTOR.0 && w.width == 32 && w.value == selector
@@ -187,7 +187,7 @@ two:
         let limits = Limits { max_functions: 1, ..Limits::default() };
         discover(&[addr], &AAPCS, &[], limits, |target| {
             if target == GETTER {
-                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, computed_call: None, len: 4 }))
+                Ok(Some(Lifted::new(parse(body)?, Provenance::new(), 4)))
             } else {
                 lift(target)
             }
@@ -234,7 +234,7 @@ done:
         let limits = Limits { max_functions: 1, ..Limits::default() };
         discover(&[addr], &AAPCS, &[], limits, |target| {
             if target == GETTER {
-                Ok(Some(Lifted { function: parse(body)?, provenance: Provenance::new(), direct_call: None, computed_call: None, len: 4 }))
+                Ok(Some(Lifted::new(parse(body)?, Provenance::new(), 4)))
             } else {
                 lift(target)
             }

@@ -95,7 +95,7 @@ pub fn analyze(
     trampolines: &BTreeMap<BlockId, (RegId, String)>,
     is_machine_return: impl Fn(BlockId) -> bool,
 ) -> Result<Vec<Report>, String> {
-    let f = scope.function;
+    let f = scope.function();
     if let Selector::Block(at) = selector && f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
@@ -136,15 +136,16 @@ pub fn analyze(
         }
     }
     if sinks.is_empty() { return Ok(Vec::new()); }
-    let policy = scope.frame.map_or(MemoryPolicy::Generic, |frame| MemoryPolicy::PlainRam { frame: Some(frame) });
-    let graph_work = scope.limits.max_ops.saturating_mul(128).saturating_add(scope.limits.max_blocks.saturating_mul(64));
+    let policy = scope.frame().map_or(MemoryPolicy::Generic, |frame| MemoryPolicy::PlainRam { frame: Some(frame) });
+    let limits = scope.limits();
+    let graph_work = limits.max_ops.saturating_mul(128).saturating_add(limits.max_blocks.saturating_mul(64));
     let graph = SliceGraph::build_bounded(f, policy, graph_work).ok();
     let executable = Executable::new(f)?;
     sinks.into_iter().map(|sink| {
         // Reported edge arguments flow to the destination's parameters, not to the site:
         // seed the operands too, in one walk, within the op budget.
         let seeds = std::iter::once(Seed::Site(sink.site)).chain(sink.operands.iter().map(|(_, operand)| Seed::Operand(operand)));
-        let slice_ops = graph.as_ref().filter(|_| sink.operands.len() <= scope.limits.max_ops).map(|graph| {
+        let slice_ops = graph.as_ref().filter(|_| sink.operands.len() <= limits.max_ops).map(|graph| {
             let sites = graph.backward_all(seeds)?.sites;
             Ok::<_, String>(sites.iter().filter(|&&site| site != sink.site && matches!(site, Site::Inst(..))).count())
         }).transpose()?;
@@ -194,10 +195,10 @@ impl Observation<'_, '_, '_> {
 }
 
 fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -> Result<Verdict, String> {
-    if let Site::Term(at) = sink.site && !scope.facts.reachable(at) {
+    if let Site::Term(at) = sink.site && !scope.facts().reachable(at) {
         return Ok(Verdict::Unreachable);
     }
-    let params: Vec<_> = scope.function.params.iter().map(|p| Operand::Value(p.id)).collect();
+    let params: Vec<_> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<_> = params.iter().chain(sink.operands.iter().map(|(_, operand)| operand.as_ref())).collect();
     let encoded = path::encode_site(scope, sink.site, &outputs, false, None)?;
     let Encode::Projected(p) = encoded else {

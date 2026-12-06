@@ -74,7 +74,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;
     if query {
         let cartridge = cartridge.as_ref().expect("queried matched image");
-        let project_entries = options.project.as_ref().map(|p| &p.entries);
+        let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()).map(|p| &p.entries);
         let mut queried = options.entries.clone();
         if let Some(extra) = project_entries {
             for at in extra.keys() {

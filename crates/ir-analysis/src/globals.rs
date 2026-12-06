@@ -120,13 +120,22 @@ struct Memory<'a> {
     site: (Address, Site),
     width: Width,
     address_width: Width,
-    endian: Endian,
     address_node: Option<Node>,
     address: Option<u64>,
     anchor: Option<u64>,
     kind: AccessKind,
     payload: Result<Node, &'a Bits>,
     indexed: Option<&'a StridedAccess>,
+}
+
+#[derive(Clone, Copy)]
+struct CellSeed {
+    site: (Address, Site),
+    cell: CellKey,
+    load: Node,
+    value: Node,
+    pointer_width: Width,
+    endian: Endian,
 }
 
 impl Memory<'_> {
@@ -137,18 +146,6 @@ impl Memory<'_> {
         }
     }
 
-    fn cell(self) -> Option<(CellKey, Node)> {
-        if self.kind != AccessKind::Load || self.width != self.address_width {
-            return None;
-        }
-        Some((
-            CellKey {
-                address: self.address?,
-                width: self.width,
-            },
-            self.payload.ok()?,
-        ))
-    }
 
     fn direct_bytes(self, address: u64) -> Range<u128> {
         let span = bytes(address, self.width);
@@ -206,6 +203,7 @@ fn collect<'a>(
     analysis: &'a Analysis,
     functions: &'a BTreeMap<Address, Function>,
     effects: &BTreeMap<Address, Effects>,
+    seeds: &mut Vec<CellSeed>,
 ) -> (Vec<Memory<'a>>, BTreeSet<Node>, Vec<Affine>) {
     let mut memory = Vec::new();
     let mut nonidentity = BTreeSet::new();
@@ -221,6 +219,9 @@ fn collect<'a>(
         // The flag distinguishes a literal from a derived anchor. Only the
         // latter needs a supplemental exact preimage when extraction omits one.
         let mut anchors = HashMap::<ValueId, (u64, bool)>::new();
+        // Only a direct load of an ABI word followed by its specified extension is
+        // a narrow pointer seed. Arithmetic before widening need not commute with it.
+        let mut narrow_loads = HashMap::new();
         let anchor = |anchors: &HashMap<ValueId, (u64, bool)>, arg: &Operand| match arg {
             Operand::Value(id) => anchors.get(id).map(|&(base, _)| base),
             Operand::Imm(_) => None,
@@ -257,11 +258,20 @@ fn collect<'a>(
                         },
                     };
                     let address = constant(fact);
+                    if kind == AccessKind::Load && let Some(base) = address {
+                        let load = inst.results[0].id;
+                        let seed = CellSeed { site, cell: CellKey { address: base, width: access.width },
+                            load: node(load), value: node(load), pointer_width: fact.width(), endian: access.endian };
+                        if access.width == fact.width() {
+                            seeds.push(seed);
+                        } else if analysis.signed_pointer_word == Some((access.width, fact.width())) {
+                            narrow_loads.insert(load, seed);
+                        }
+                    }
                     memory.push(Memory {
                         site,
                         width: access.width,
                         address_width: fact.width(),
-                        endian: access.endian,
                         address_node: match arg {
                             Operand::Value(id) => Some(node(*id)),
                             Operand::Imm(_) => None,
@@ -352,6 +362,11 @@ fn collect<'a>(
                             nonidentity.insert(to);
                         }
                     }
+                    Op::SExt(to) if let [Operand::Value(id)] = inst.args.as_slice()
+                        && let Some(seed) = narrow_loads.get(id)
+                        && *to == seed.pointer_width => {
+                        seeds.push(CellSeed { value: node(inst.results[0].id), ..*seed });
+                    }
                     Op::Unary(_) | Op::Binary(_) | Op::Select | Op::Extract { .. } | Op::Concat
                     | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
                     | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadInput(..)
@@ -366,15 +381,15 @@ fn collect<'a>(
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Ground {
     Pending,
-    Cell(CellKey, i64, Option<Endian>),
+    Cell(CellKey, Width, i64, Option<Endian>),
     Unknown,
 }
 
 impl Ground {
     fn shift(self, delta: i64, width: Option<Width>) -> Self {
         match self {
-            Self::Cell(cell, offset, endian) if width.is_none_or(|width| width == cell.width) => {
-                Self::Cell(cell, offset_add(cell.width, offset, delta), endian)
+            Self::Cell(cell, pointer, offset, endian) if width.is_none_or(|w| w == pointer) => {
+                Self::Cell(cell, pointer, offset_add(pointer, offset, delta), endian)
             }
             Self::Cell(..) => Self::Unknown,
             Self::Pending | Self::Unknown => self,
@@ -404,22 +419,20 @@ pub(crate) struct CellGround(Vec<Ground>);
 
 impl CellGround {
     pub(crate) fn at(&self, node: Node, width: Width) -> Option<(CellKey, i64)> {
-        let &Ground::Cell(cell, offset, _) = self.0.get(node.0)? else { return None };
-        (cell.width == width).then_some((cell, offset))
+        let &Ground::Cell(cell, pointer, offset, _) = self.0.get(node.0)? else { return None };
+        (pointer == width).then_some((cell, offset))
     }
 }
 
 fn ground_cells(
     analysis: &Analysis,
-    memory: &[Memory<'_>],
+    seeds: &[CellSeed],
     nonidentity: &BTreeSet<Node>,
     additional: &[Affine],
     call_budget: Option<&mut Budget>,
 ) -> Result<CellGround, String> {
     let calls = call_budget.is_some();
-    let seeds = || memory.iter().filter(|m| !calls || !analysis.immutable_literals.contains_key(&m.site))
-        .filter_map(|m| m.cell().map(|(cell, load)| (cell, load, m.endian)));
-    if seeds().next().is_none() {
+    if !seeds.iter().any(|s| !calls || !analysis.immutable_literals.contains_key(&s.site)) {
         return Ok(CellGround::default());
     }
     // Use generating flows, not solved subtype/shape classes: those classes include
@@ -430,7 +443,7 @@ fn ground_cells(
     if let Some(budget) = call_budget {
         // Each vertex can be queued at most twice (Cell, then Unknown).
         budget.spend(4 * graph.count + 3 * (graph.subtypes.len() + graph.affines.len() + additional.len())
-            + memory.len())?;
+            + seeds.len())?;
     }
     let opaque = analysis
         .calls
@@ -474,8 +487,8 @@ fn ground_cells(
     }
     let mut ground = vec![Ground::Pending; graph.count];
     let mut work = Vec::new();
-    for (cell, load, endian) in seeds() {
-        propagate(Ground::Cell(cell, 0, calls.then_some(endian)), load, &mut ground, &mut work);
+    for seed in seeds.iter().filter(|s| !calls || !analysis.immutable_literals.contains_key(&s.site)) {
+        propagate(Ground::Cell(seed.cell, seed.pointer_width, 0, calls.then_some(seed.endian)), seed.value, &mut ground, &mut work);
     }
     for (i, &has_source) in incoming.iter().enumerate() {
         if !has_source && ground[i] == Ground::Pending {
@@ -504,10 +517,11 @@ fn ground_cells(
 fn pointer_cells(
     analysis: &Analysis,
     memory: &[Memory<'_>],
+    seeds: &[CellSeed],
     nonidentity: &BTreeSet<Node>,
     additional: &[Affine],
 ) -> BTreeMap<CellKey, PointerCell> {
-    let ground = ground_cells(analysis, memory, nonidentity, additional, None)
+    let ground = ground_cells(analysis, seeds, nonidentity, additional, None)
         .expect("local ground has no work-budget check");
     let mut cells = BTreeMap::<CellKey, PointerCell>::new();
     for &m in memory {
@@ -528,7 +542,7 @@ fn pointer_cells(
             && observation.arithmetic == AddressArithmetic::Native
             && let Some((cell, offset)) = ground.at(observation.base, m.address_width)
         {
-            let offset = offset_add(cell.width, offset, observation.offset);
+            let offset = offset_add(m.address_width, offset, observation.offset);
             cells
                 .entry(cell)
                 .or_default()
@@ -540,11 +554,9 @@ fn pointer_cells(
                 .record(m.kind, m.site, observation);
         }
     }
-    for &m in memory {
-        if let Some((cell, load)) = m.cell()
-            && let Some(entry) = cells.get_mut(&cell)
-        {
-            entry.loads.insert(m.site, load);
+    for seed in seeds {
+        if let Some(entry) = cells.get_mut(&seed.cell) {
+            entry.loads.insert(seed.site, seed.load);
         }
     }
     cells
@@ -723,13 +735,14 @@ pub(crate) fn aggregate_with_call_cells(
     effects: &BTreeMap<Address, Effects>,
     call_budget: Option<&mut Budget>,
 ) -> (Globals, Option<CellGround>) {
-    let (memory, nonidentity, additional) = collect(analysis, functions, effects);
+    let mut seeds = Vec::new();
+    let (memory, nonidentity, additional) = collect(analysis, functions, effects, &mut seeds);
     let ground = match call_budget {
-        Some(budget) => ground_cells(analysis, &memory, &nonidentity, &additional, Some(budget)).ok(),
+        Some(budget) => ground_cells(analysis, &seeds, &nonidentity, &additional, Some(budget)).ok(),
         None => Some(CellGround::default()),
     };
     (Globals {
         clusters: clusters(&memory),
-        pointer_cells: pointer_cells(analysis, &memory, &nonidentity, &additional),
+        pointer_cells: pointer_cells(analysis, &memory, &seeds, &nonidentity, &additional),
     }, ground)
 }

@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
-use ir_analysis::value::{AbsVal, ValueAnalysis, analyze};
+use ir_analysis::{value::AbsVal, view::PreparedFunction};
 use ir_core::{
     ast::{Bits, BlockId, Function, Operand, Term, ValueId, Width},
     provenance::Site,
@@ -9,6 +9,7 @@ use ir_core::{
 use ir_eval::{Event, Executable, MachineEnv, Step};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
+    check::Scope,
     path::Limits,
     symabs::{Report, Status, tighten},
 };
@@ -145,13 +146,12 @@ fn outcomes(
 }
 
 fn solve(
-    f: &Function,
-    facts: &ValueAnalysis,
+    prepared: &PreparedFunction<'_, '_>,
     at: BlockId,
     target: &Operand,
     limits: Limits,
 ) -> Result<Report, String> {
-    tighten(f, facts, at, target, &ReadOnlyImage::new(&[])?, None, limits)
+    tighten(&Scope::new(prepared, limits), at, target)
 }
 
 fn hull(width: Width, values: impl IntoIterator<Item = u64>) -> Option<AbsVal> {
@@ -192,15 +192,16 @@ fn exact_bounds_and_witnesses_match_exhaustive_execution() -> Result<(), String>
     ] {
         let f = ir(source);
         let target = returned(&f, at);
-        let facts = analyze(&f)?;
-        let baseline = facts.operand(at, target).expect("in-scope return value");
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let baseline = prepared.facts().operand(at, target).expect("in-scope return value");
         let values = outcomes(&f, at, target, &mut Host(0))?;
         let exact = hull(baseline.width(), values.iter().copied());
         let limits = Limits {
             max_calls: 128,
             ..Limits::default()
         };
-        let report = solve(&f, &facts, at, target, limits)?;
+        let report = solve(&prepared, at, target, limits)?;
         assert_sound(&report, baseline, &values, limits.max_calls);
         assert_eq!(report.status, Status::Complete, "{name}: {report:?}");
         assert!(report.projection_exact, "{name}: {report:?}");
@@ -216,8 +217,9 @@ fn partial_query_budget_preserves_proofs_and_concrete_inner_values() -> Result<(
     let at = BlockId(0);
     let f = ir(INTERVALS);
     let target = returned(&f, at);
-    let facts = analyze(&f)?;
-    let baseline = facts.operand(at, target).expect("in-scope return value");
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let baseline = prepared.facts().operand(at, target).expect("in-scope return value");
     let values = outcomes(&f, at, target, &mut Host(0))?;
     let mut previous = baseline;
     let mut saw_partial_improvement = false;
@@ -226,7 +228,7 @@ fn partial_query_budget_preserves_proofs_and_concrete_inner_values() -> Result<(
             max_calls,
             ..Limits::default()
         };
-        let report = solve(&f, &facts, at, target, limits)?;
+        let report = solve(&prepared, at, target, limits)?;
         assert_sound(&report, baseline, &values, max_calls);
         let outer = report.outer.expect("concrete outcomes");
         assert_eq!(
@@ -249,10 +251,9 @@ fn partial_query_budget_preserves_proofs_and_concrete_inner_values() -> Result<(
     // A structural bit proof does not depend on getting a SAT model first.
     let f = ir(STRUCTURAL);
     let target = returned(&f, at);
-    let facts = analyze(&f)?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
     let structural = solve(
-        &f,
-        &facts,
+        &prepared,
         at,
         target,
         Limits {
@@ -276,15 +277,16 @@ fn exhausted_gates_or_ticks_never_fabricate_proofs() -> Result<(), String> {
     for source in [XOR_SWAP, PARITY] {
         let f = ir(source);
         let target = returned(&f, at);
-        let facts = analyze(&f)?;
-        let baseline = facts.operand(at, target).expect("in-scope return value");
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let baseline = prepared.facts().operand(at, target).expect("in-scope return value");
         let values = outcomes(&f, at, target, &mut Host(0))?;
         let exact = hull(baseline.width(), values.iter().copied());
         let budgets = [0, 1, 8, 24].map(|max_gates| Limits { max_gates, ..Limits::default() })
             .into_iter()
             .chain([0, 1, 2, 4].map(|max_ticks| Limits { max_ticks, ..Limits::default() }));
         for limits in budgets {
-            let report = solve(&f, &facts, at, target, limits)?;
+            let report = solve(&prepared, at, target, limits)?;
             assert_sound(&report, baseline, &values, limits.max_calls);
             // Only a finished search may claim optimal bounds.
             if report.status == Status::Complete {
@@ -293,7 +295,7 @@ fn exhausted_gates_or_ticks_never_fabricate_proofs() -> Result<(), String> {
         }
         // The parity fact needs bit-level search, which four ticks cannot finish.
         if source == PARITY {
-            let report = solve(&f, &facts, at, target, Limits { max_ticks: 4, ..Limits::default() })?;
+            let report = solve(&prepared, at, target, Limits { max_ticks: 4, ..Limits::default() })?;
             assert_eq!(report.status, Status::Partial, "{report:?}");
         }
     }
@@ -313,9 +315,10 @@ fn @opaque() -> bv8 {
 }");
     let at = BlockId(0);
     let target = returned(&f, at);
-    let facts = analyze(&f)?;
-    let baseline = facts.operand(at, target).expect("in-scope return value");
-    let report = solve(&f, &facts, at, target, Limits::default())?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let baseline = prepared.facts().operand(at, target).expect("in-scope return value");
+    let report = solve(&prepared, at, target, Limits::default())?;
     assert_eq!(report.status, Status::Complete);
     assert!(!report.projection_exact);
     assert!(report.witnesses.is_empty());
@@ -349,26 +352,28 @@ fn @empty(%x: bv4) -> bv4 {
 }");
     let at = BlockId(1);
     let target = returned(&f, at);
-    let facts = analyze(&f)?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let facts = prepared.facts();
     assert!(facts.reachable(at));
     assert!(outcomes(&f, at, target, &mut Host(0))?.is_empty());
     let no_calls = Limits { max_calls: 0, ..Limits::default() };
-    let budget = solve(&f, &facts, at, target, no_calls)?;
+    let budget = solve(&prepared, at, target, no_calls)?;
     assert_eq!(budget.status, Status::Partial);
     assert_eq!(budget.outer, facts.operand(at, target));
     assert!(budget.witnesses.is_empty());
-    let proved = solve(&f, &facts, at, target, Limits::default())?;
+    let proved = solve(&prepared, at, target, Limits::default())?;
     assert_eq!(proved.status, Status::Unreachable);
     assert_eq!(proved.outer, None);
     assert!(proved.witnesses.is_empty());
     assert_eq!(proved.calls, 1);
 
     let dead_by_facts = BlockId(3);
-    let by_facts = solve(&f, &facts, dead_by_facts, returned(&f, dead_by_facts), no_calls)?;
+    let by_facts = solve(&prepared, dead_by_facts, returned(&f, dead_by_facts), no_calls)?;
     assert_eq!(by_facts.status, Status::Unreachable);
     assert_eq!(by_facts.calls, 0);
-    assert!(solve(&f, &facts, BlockId(100), target, no_calls).is_err());
-    assert!(solve(&f, &facts, at, &Operand::Value(ValueId(u32::MAX)), no_calls).is_err());
+    assert!(solve(&prepared, BlockId(100), target, no_calls).is_err());
+    assert!(solve(&prepared, at, &Operand::Value(ValueId(u32::MAX)), no_calls).is_err());
     Ok(())
 }
 
@@ -384,8 +389,9 @@ fn @sign(%take: bv1) -> bv64 {
 }");
     let at = BlockId(0);
     let target = returned(&f, at);
-    let facts = analyze(&f)?;
-    let report = solve(&f, &facts, at, target, Limits::default())?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let report = solve(&prepared, at, target, Limits::default())?;
     let values = outcomes(&f, at, target, &mut Host(0))?;
     let outer = report.outer.expect("concrete outcomes");
     assert_eq!(report.status, Status::Complete);
@@ -395,10 +401,10 @@ fn @sign(%take: bv1) -> bv64 {
 
     let f = ir("fn @wide(%out: bv65) -> bv65 { entry: ret %out }");
     let target = returned(&f, at);
-    let facts = analyze(&f)?;
-    let report = solve(&f, &facts, at, target, Limits::default())?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let report = solve(&prepared, at, target, Limits::default())?;
     assert_eq!(report.status, Status::NotProjected);
-    assert_eq!(report.outer, facts.operand(at, target));
+    assert_eq!(report.outer, prepared.facts().operand(at, target));
     assert_eq!(report.calls, 0);
     assert!(report.witnesses.is_empty());
     Ok(())

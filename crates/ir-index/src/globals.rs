@@ -22,7 +22,7 @@ impl Form {
         if access.index_kind.as_deref().is_some_and(|kind| !matches!(kind, "value" | "iteration") || access.stride == 0) {
             return Err("invalid index kind");
         }
-        if access.cell_width.is_some_and(|width| !access.cell || width != access.address_bits) {
+        if access.cell_width.is_some_and(|width| !access.cell || width == 0) {
             return Err("invalid pointer-cell width");
         }
         if access.arithmetic == "native" {

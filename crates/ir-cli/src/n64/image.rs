@@ -1,4 +1,4 @@
-use arch_common::{Lifted, Lifter, Window};
+use arch_common::{Lifted, Window};
 use arch_mips::{MIPS, Vr4300};
 use ir_core::provenance::Address;
 use std::{fmt, ops::Range};
@@ -122,6 +122,10 @@ impl Image {
     }
 
     pub fn decode(&self, address: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
+        self.decode_with_contract(address, ceiling, false)
+    }
+
+    pub(super) fn decode_with_contract(&self, address: Address, ceiling: Option<u64>, aligned: bool) -> Result<Option<Lifted>, String> {
         if address.context != MIPS || !self.kernel.contains(&address.pc) {
             return Ok(None);
         }
@@ -141,7 +145,7 @@ impl Image {
         }
         let bytes = &self.normalized[start..start + remaining.min(8)];
         Vr4300
-            .lift(Window { address, bytes })
+            .lift_with_load_contract(Window { address, bytes }, aligned)
             .map(Some)
             .map_err(|error| format!("{:#018x}: {error}", address.pc))
     }

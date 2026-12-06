@@ -197,6 +197,12 @@ fn verify_exit_status_is_the_verdict_even_when_stdout_closes() {
     assert_eq!(mismatch.status.code(), Some(1), "{}", text(&mismatch.stderr));
     // The check ran to completion: the requested counterexample file exists.
     assert!(std::fs::read_to_string(&witness).expect("counterexample file").contains("inputs"));
+    for (flags, kind) in [(vec!["--replay",witness_arg],"replay"),(vec!["--fuzz","--cases","4"],"differential")] {
+        let run = custom_ir(&[&["verify","--demo","GetCameraCoords","--require","exact-total","--format","json"][..], &flags].concat());
+        assert_eq!(run.status.code(),Some(2),"{}",text(&run.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&run.stdout).expect("verify JSON");
+        assert_eq!(json["evidence_kind"], kind); assert_ne!(json["termination"], "proved");
+    }
     let error = custom_ir_into(closed_pipe(),
         &["verify", "--demo", "GetCameraCoords", "--replay", dir.join("missing.json").to_str().expect("UTF-8")]);
     assert_eq!(error.status.code(), Some(2), "{}", text(&error.stderr));
@@ -246,6 +252,11 @@ fn check_exit_status_is_proved_refuted_or_unknown() {
         "assert bb4: %2 <= 0x1: PROVED", "assert bb3: %0 > 0xc8: PROVED"] {
         assert!(body.contains(line), "lacks {line:?}:\n{body}");
     }
+    let structured = run(&["--format","json","--bounds","bb4:%2","--assert","bb4:%2==0"]);
+    assert_eq!(structured.status.code(),Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&structured.stdout).expect("check JSON");
+    assert_eq!(report["observations"][0]["outer"]["unsigned"],serde_json::json!([0,1]));
+    assert_eq!(report["observations"][1]["witness"]["values"][0],"0x1");
     let refuted = run(&["--reach", "bb3", "--reach", "bb1", "--assert", "bb4:%2==0"]);
     assert_eq!(refuted.status.code(), Some(1), "{}", text(&refuted.stderr));
     let body = text(&refuted.stdout);

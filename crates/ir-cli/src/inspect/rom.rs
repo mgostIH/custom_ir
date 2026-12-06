@@ -69,7 +69,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();
-    if let Some(project)=&options.project {
+    if let Some(project)=options.project.as_ref().filter(|_| options.export_ir.is_none()) {
         for (&address,name) in &project.entries {
             if decoder.window(address).is_none() || (!project.manifest.code.is_empty() && !project.admits_code(address,1)) {
                 return Err(format!("project entry outside admitted raw ROM code: {address:?}"));

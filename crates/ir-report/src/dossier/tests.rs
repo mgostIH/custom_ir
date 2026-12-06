@@ -382,9 +382,7 @@ fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() 
 fn static_computed_call_targets_are_call_edges() -> TestResult {
     let entry = Address { context: arch_gba::ARM, pc: 0x1000 };
     let unit = |text: &str| -> Result<Option<arch_common::Lifted>, String> {
-        Ok(Some(arch_common::Lifted {
-            function: parse(text)?, provenance: BTreeMap::new(), direct_call: None, computed_call: None, len: 4,
-        }))
+        Ok(Some(arch_common::Lifted::new(parse(text)?, BTreeMap::new(), 4)))
     };
     let discovery = ir_analysis::discover::discover(&[entry], &AAPCS, &[], Limits::default(), |address| match address.pc {
         0x1000 => unit("fn @dispatch() -> () {

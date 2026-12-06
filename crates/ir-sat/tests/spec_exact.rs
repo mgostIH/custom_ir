@@ -180,21 +180,21 @@ fn gba_stores_record_cpu_address_and_require_declared_alignment() -> Result<(), 
     }";
     let binary = parse(binary_text)?;
     let spec = parse("fn @spec() -> () { entry:
-        write_mem[bv16, le, align=1] 0x4000:bv32, 7:bv16
+        write_mem[bv16, le, align=1] 0x02004000:bv32, 7:bv16
         ret
     }")?;
     let contract = Contract {
-        registers: [(RegId(0), range(Width::B32, 0x4000, 0x4001))].into(),
+        registers: [(RegId(0), range(Width::B32, 0x0200_4000, 0x0200_4001))].into(),
         regions: vec![Region {
-            base: 0x4000, bytes: vec![Byte::ANY; 2], kind: RegionKind::ObservedRam,
+            base: 0x0200_4000, bytes: vec![Byte::ANY; 2], kind: RegionKind::ObservedRam,
         }],
         binary_args: vec![Source::Register(RegId(0))],
         binary_bus: Bus::Gba,
         ..Contract::default()
     };
     let witness = mismatch(&binary, &spec, &contract)?;
-    assert_eq!(witness.binary_outputs.stores[0].address, 0x4001);
-    assert_eq!(witness.spec_outputs.stores[0].address, 0x4000);
+    assert_eq!(witness.binary_outputs.stores[0].address, 0x0200_4001);
+    assert_eq!(witness.spec_outputs.stores[0].address, 0x0200_4000);
     let aligned = parse(&binary_text.replace("align=1", "align=2"))?;
     let aligned_contract = Contract {
         spec_args: contract.binary_args.clone(),

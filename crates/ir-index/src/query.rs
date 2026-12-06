@@ -1,5 +1,5 @@
 use ir_analysis::Pc;
-use super::{CallEdge, FunctionSummary, Header, Index, ObjectName, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
+use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
 use crate::display::{HexRange, ObjectLabels, Offset};
 use arch_common::Lifter;
 use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
@@ -41,6 +41,7 @@ pub(super) struct WitnessOptions {
     pub(super) limit: Option<usize>,
     pub(super) direction: Direction,
     pub(super) offset: Option<i128>,
+    pub(super) open_only: bool,
 }
 
 impl WitnessOptions {
@@ -109,6 +110,10 @@ impl Index {
                 }
                 self.stats(&globals::synthesize(self)?, &mut out)
             }
+            "--indirect-sites" => {
+                let focus = arg.map(|s| self.select_function(&names, s, names.indexed_functions())).transpose()?;
+                self.indirect_sites(&names, focus, options.witnesses, &mut out)
+            }
             "--indirect-tables" => {
                 let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
                 self.indirect_tables(&names, selector, options.witnesses, &mut out)
@@ -162,6 +167,25 @@ impl Index {
             many => Err(format!("ambiguous function {value:?}: {} (use a name@PC/context or PC/context)",
                 many.iter().map(|&pc| format!("{}", FnName(names, functions.get(&pc).copied(), pc))).collect::<Vec<_>>().join(", "))),
         }
+    }
+
+    fn indirect_sites(&self, names: &Names<'_>, focus: Option<Pc>, opts: WitnessOptions, out: &mut impl Write) -> io::Result<()> {
+        let mut missing = 0;
+        for f in self.functions.iter().filter(|f| focus.is_none_or(|pc| f.entry == pc)) {
+            let Some(sites) = &f.indirect_sites else { missing += 1; continue; };
+            for site in sites.iter().filter(|s| !opts.open_only || s.completeness == crate::Completeness::Open) {
+                write!(out, "{} ", FnName(names, Some(f), f.entry))?;
+                if let Some(block) = site.block { write!(out, "bb{block} ")?; }
+                write!(out, "{} {:?} {:?} {:?} targets={}",
+                    site.source.map_or_else(|| "no_pc".to_owned(), |pc|pc.to_string()), site.kind, site.origin, site.completeness, site.targets.len())?;
+                if let Some(base) = site.location { write!(out, " from {}", names.object_labels().address(base))?; }
+                if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
+                for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
+                writeln!(out)?;
+            }
+        }
+        if missing != 0 { writeln!(out, "site inventory unavailable for {missing} functions (failed analysis or older snapshot)")?; }
+        Ok(())
     }
 
     fn query_calls(&self, names: &Names<'_>, option: &str, value: &str, include_local: bool, out: &mut impl Write) -> io::Result<()> {
@@ -327,8 +351,12 @@ impl Index {
         let mut unknown_reads = 0;
         let mut unknown_writes = 0;
         let mut truncated = 0;
-        let mut indirect: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut indirect_sites = BTreeSet::new();
+        let mut indirect = BTreeMap::<EdgeKind, usize>::new();
+        let mut legacy_sites = BTreeSet::new();
+        let mut inventoried = 0;
+        let (mut closed, mut partial, mut open) = (0, 0, 0);
+        let (mut computed, mut trampolines, mut jumps) = (0, 0, 0);
+        let mut without_pc = 0;
         for function in &self.functions {
             truncated += usize::from(function.via_call_truncated());
             blocks += u64::from(function.blocks);
@@ -345,12 +373,30 @@ impl Index {
             } else {
                 dead += function.caller_dead.len();
             }
+            if let Some(sites) = &function.indirect_sites {
+                inventoried += 1;
+                for site in sites {
+                    without_pc += usize::from(site.source.is_none());
+                    match site.completeness {
+                        Completeness::Exhaustive => closed += 1,
+                        Completeness::Corroborated => partial += 1,
+                        Completeness::Open => open += 1,
+                    }
+                    match site.kind {
+                        SiteKind::ComputedCall => computed += 1,
+                        SiteKind::TrampolineCall => trampolines += 1,
+                        SiteKind::IndirectJump => jumps += 1,
+                    }
+                }
+            }
             for edge in &function.calls {
-                direct += usize::from(edge.kind == "direct" || edge.kind == "direct_external");
-                external += usize::from(edge.kind == "direct_external");
+                direct += usize::from(edge.kind == EdgeKind::Direct || edge.kind == EdgeKind::DirectExternal);
+                external += usize::from(edge.kind == EdgeKind::DirectExternal);
                 if is_indirect(edge) {
-                    *indirect.entry(edge.kind.as_str()).or_default() += 1;
-                    indirect_sites.insert((edge.kind.as_str(), function.entry, edge.source));
+                    *indirect.entry(edge.kind).or_default() += 1;
+                    if function.indirect_sites.is_none() {
+                        legacy_sites.insert((function.entry, edge.source, edge.kind));
+                    }
                 }
             }
             for access in &function.accesses {
@@ -368,12 +414,29 @@ impl Index {
             writeln!(out, "contracts: {}", self.header.contracts.join(", "))?;
         }
         writeln!(out, "proved direct calls: {direct} (external {external}); machine returns: {returns}")?;
-        let edges = |kind: &str| indirect.get(kind).copied().unwrap_or(0);
-        let sites = |kind: &str| indirect_sites.iter().filter(|(k, ..)| *k == kind).count();
-        writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({})",
-            edges("indirect:constant"), sites("indirect:constant"), edges("indirect:table"), sites("indirect:table"),
-            edges("indirect:table_run"), sites("indirect:table_run"), edges("indirect:field"), sites("indirect:field"),
-            edges("indirect:param"), sites("indirect:param"))?;
+        let edges = |kind| indirect.get(&kind).copied().unwrap_or(0);
+        if inventoried == 0 {
+            let sites = |kind| legacy_sites.iter().filter(|(.., k)| *k == kind).count();
+            writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({})",
+                edges(EdgeKind::IndirectConstant), sites(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), sites(EdgeKind::IndirectTable),
+                edges(EdgeKind::IndirectTableRun), sites(EdgeKind::IndirectTableRun), edges(EdgeKind::IndirectField), sites(EdgeKind::IndirectField),
+                edges(EdgeKind::IndirectParam), sites(EdgeKind::IndirectParam))?;
+        } else {
+            writeln!(out, "indirect sites: {} (closed {closed}, partially evidenced {partial}, open {open}); \
+                computed calls {computed}, trampoline calls {trampolines}, jumps {jumps}; source PC unavailable {without_pc}",
+                closed + partial + open)?;
+            let missing = self.functions.len() - inventoried;
+            if missing != 0 {
+                let mut previous = None;
+                let sites = legacy_sites.iter().filter(|&&(owner, source, _)| {
+                    previous.replace((owner, source)) != Some((owner, source))
+                }).count();
+                writeln!(out, "site inventory unavailable for {missing} functions; {sites} additional sites have legacy edge evidence")?;
+            }
+            writeln!(out, "indirect call edges (code-pointer evidence): proved constant {}, proved table {}; corroborated table run {}, field {}, parameter {}",
+                edges(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), edges(EdgeKind::IndirectTableRun),
+                edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam))?;
+        }
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
         let census=globals::counts(layouts);
@@ -467,43 +530,42 @@ impl fmt::Display for Reads<'_, '_> {
 }
 
 fn is_call(edge: &CallEdge) -> bool {
-    matches!(edge.kind.as_str(), "direct" | "direct_external" | "static_call" | "human:call" | "trace:call" | "trace:project_call")
+    edge.kind.is_call()
 }
 
 /// Code-pointer evidence for an indirect call (`whole::codeptr`), never a proved direct call.
 fn is_indirect(edge: &CallEdge) -> bool {
-    edge.kind.starts_with("indirect:")
+    edge.kind.indirect_confidence().is_some()
 }
 
 /// Whether an indirect edge belongs to a complete target set (sorted first).
 fn proved_indirect(edge: &CallEdge) -> std::cmp::Reverse<bool> {
-    std::cmp::Reverse(matches!(edge.kind.as_str(), "indirect:constant" | "indirect:table"))
+    std::cmp::Reverse(edge.kind.exhaustive())
 }
 
 fn edge_label(edge: &CallEdge) -> &str {
-    match edge.kind.as_str() {
-        "direct" => "direct (proved)",
-        "direct_external" => "direct external (proved target, unavailable body)",
-        "static_local" => "static local transfer",
-        "static_call" => "static computed call candidate (value analysis or read-only table; may overapproximate)",
-        "sat_local" => "SAT local transfer",
-        "resolver_local" => "resolver local transfer",
-        "human:call" => "human:call (hint, not proved)",
-        "human:branch" => "human:branch (hint, not proved)",
-        "human:entry" => "human:entry (hint, not proved)",
-        "trace:call" => "trace:call (observed, not exhaustive)",
-        "trace:branch" => "trace:branch (observed, not exhaustive)",
-        "trace:entry" => "trace:entry (observed, not exhaustive)",
-        "trace:return" => "trace:return (observed return witness)",
-        "trace:project_call" => "trace:project_call (project-reported observation, not proved)",
-        "trace:project_entry" => "trace:project_entry (project-reported observation, not proved)",
-        "trace:project_branch" => "trace:project_branch (project-reported observation, not proved)",
-        "indirect:constant" => "indirect:constant (proved: constant code pointer)",
-        "indirect:table" => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
-        "indirect:table_run" => "indirect:table_run (corroborated: read-only table entries, target set incomplete)",
-        "indirect:field" => "indirect:field (corroborated: code pointers stored to the loaded location)",
-        "indirect:param" => "indirect:param (corroborated: code pointers known callers pass)",
-        kind => kind,
+    match edge.kind {
+        EdgeKind::Direct => "direct (proved)",
+        EdgeKind::DirectExternal => "direct external (proved target, unavailable body)",
+        EdgeKind::StaticLocal => "static local transfer",
+        EdgeKind::StaticCall => "static computed call candidate (value analysis or read-only table; may overapproximate)",
+        EdgeKind::SatLocal => "SAT local transfer",
+        EdgeKind::ResolverLocal => "resolver local transfer",
+        EdgeKind::HumanCall => "human:call (hint, not proved)",
+        EdgeKind::HumanBranch => "human:branch (hint, not proved)",
+        EdgeKind::HumanEntry => "human:entry (hint, not proved)",
+        EdgeKind::TraceCall => "trace:call (observed, not exhaustive)",
+        EdgeKind::TraceBranch => "trace:branch (observed, not exhaustive)",
+        EdgeKind::TraceEntry => "trace:entry (observed, not exhaustive)",
+        EdgeKind::TraceReturn => "trace:return (observed return witness)",
+        EdgeKind::TraceProjectCall => "trace:project_call (project-reported observation, not proved)",
+        EdgeKind::TraceProjectEntry => "trace:project_entry (project-reported observation, not proved)",
+        EdgeKind::TraceProjectBranch => "trace:project_branch (project-reported observation, not proved)",
+        EdgeKind::IndirectConstant => "indirect:constant (proved: constant code pointer)",
+        EdgeKind::IndirectTable => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
+        EdgeKind::IndirectTableRun => "indirect:table_run (corroborated: read-only table entries, target set incomplete)",
+        EdgeKind::IndirectField => "indirect:field (corroborated: code pointers stored to the loaded location)",
+        EdgeKind::IndirectParam => "indirect:param (corroborated: code pointers known callers pass)",
     }
 }
 
@@ -654,7 +716,9 @@ fn layout_title(
     out: &mut impl Write,
 ) -> io::Result<()> {
     if let Some(cell) = layout.cell {
-        write!(out, "pointer-cell {:#x} bv{}; storage {:#} (pointee address unknown)", cell.0, cell.1, bytes(cell.storage()))?;
+        write!(out, "pointer-cell {:#x} bv{}; storage {:#} (pointee address unknown", cell.0, cell.1, bytes(cell.storage()))?;
+        if cell.1 != cell.2 { write!(out, "; address arithmetic bv{}", cell.2)?; }
+        write!(out, ")")?;
         write_hardware(names, cell.0, cell.1, out)?;
     } else {
         write!(out, "global {:#x}", layout.base)?;

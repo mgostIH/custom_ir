@@ -1,0 +1,40 @@
+//! IR-only output consumes the selected view, not whole-module type inference.
+use ir_analysis::view::PreparedModule;
+use ir_core::provenance::Address;
+use std::{io::Write, path::Path};
+
+pub(crate) fn functions(out: &mut impl Write, prepared: &PreparedModule<'_>, discovery: &ir_analysis::discover::Discovery,
+    names: Option<&std::collections::BTreeMap<Address,String>>) -> Result<(), String> {
+    for d in &discovery.diagnostics {
+        writeln!(out, "// {:?} at {:#x}/ctx{} (owner {:#x})", d.kind, d.source.pc, d.source.context.0, d.function.pc).map_err(|e| e.to_string())?;
+    }
+    for (address, body) in prepared.functions.iter() {
+        write!(out, "// entry {:#x}/ctx{}", address.pc, address.context.0).map_err(|e|e.to_string())?;
+        if let Some(name) = names.and_then(|m| m.get(address)) { write!(out, " {name:?}").map_err(|e|e.to_string())?; }
+        writeln!(out,"\n{body}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// An IR request remains useful when the accompanying type report is
+/// unavailable. Never emit a complete-looking dossier in its place.
+pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'_>, discovery: &ir_analysis::discover::Discovery,
+    format: crate::format::Format, reason: &str) -> Result<(), String> {
+    if format == crate::format::Format::Dossier {
+        let mut row = |v| ir_report::dossier::write_row(out,&v).map_err(|e|e.to_string());
+        row(serde_json::json!({"kind":"analysis_unavailable","reason":reason}))?;
+        for (at,f) in prepared.functions.iter() {
+            row(serde_json::json!({"kind":"raw_ir","entry":format!("{:#x}",at.pc),"context":at.context.0,"ir":f.to_string()}))?;
+        }
+        Ok(())
+    } else {
+        writeln!(out,"// analysis unavailable: {reason}").map_err(|e|e.to_string())?;
+        functions(out,prepared,discovery,None)
+    }
+}
+
+pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
+    let body = prepared.functions.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    write!(out, "{body}").and_then(|()| out.flush()).map_err(|e| format!("{}: {e}", path.display()))
+}

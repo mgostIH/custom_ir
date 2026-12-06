@@ -5,6 +5,7 @@
 //! validate the project, check the exact image identity, then clip independent
 //! image admission before using the facts.
 mod receipts;
+pub(crate) use receipts::is_backed_by;
 
 pub use receipts::{
     BoundSummaries, BoundSummary, ByteRange, RegisterBinding, RelativeRange, SummaryBus,
@@ -329,8 +330,20 @@ impl Project {
     /// This does not admit new code, apply a summary, or replay verification.
     pub fn bind_summaries<'a>(
         &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
-        mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+        fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
     ) -> Result<BoundSummaries, String> {
+        self.bind_summaries_with_readonly(image, isa, abi_name, abi, &[], fetch)
+    }
+
+    /// Additionally admit absolute reads only if their full ranges are mapped
+    /// as immutable in the caller's view of this exact image. Address mapping
+    /// is supplied by the same trusted loader as `fetch`; no mutable RAM,
+    /// relative reads, writes or other effects are discharged here.
+    pub fn bind_summaries_with_readonly<'a>(&self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
+        readonly: &[(u64, &[u8])], mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+    ) -> Result<BoundSummaries, String> {
+        if readonly.iter().any(|(_, span)| !receipts::is_backed_by(image, span)) { return Err("immutable range is not backed by the bound image".into()); }
+        let readonly = ir_passes::ReadOnlyImage::new(readonly)?;
         self.check_image(&receipts::sha1(image), isa, abi_name)?;
         let mut bound = BoundSummaries::default();
         for summary in &self.summaries {
@@ -348,7 +361,12 @@ impl Project {
                 let spec = summary.parse_spec(text)?;
                 let bytes = fetch(address, summary.body_len)?;
                 summary.check_body(image, bytes)?;
-                let entry = BoundSummary { spec, record: summary.clone() };
+                // A flat-memory proof does not discharge GBA bus accesses:
+                // their rounding can select different bytes on the same ROM.
+                let immutable_reads = if isa == "gba" && summary.contract.bus != SummaryBus::Gba { None } else {
+                    summary.footprint.memory_reads.iter().map(|r| receipts::mapped_offset(image,&readonly,r)).collect()
+                };
+                let entry = BoundSummary { spec, record: summary.clone(), immutable_reads };
                 if bound.0.insert(address, entry).is_some() { return Err("duplicate summary entry".into()); }
                 Ok(())
             })();

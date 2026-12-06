@@ -81,6 +81,8 @@ pub struct CallInfo {
     pub stateful: Option<l3::StatefulCall>,
 }
 pub struct Analysis {
+    /// Word and machine address widths when this ABI encodes pointers by sign extension.
+    pub signed_pointer_word: Option<(Width, Width)>,
     pub types: Vec<Inferred>,
     pub values: BTreeMap<(Address, ValueId), Node>,
     pub signatures: BTreeMap<Address, Signature>,

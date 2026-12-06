@@ -24,7 +24,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --index FILE                  Enrich brief with image/ISA/ABI-matched index evidence (report only)
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
-  --emit-ir                     Include annotated L1 (always included by brief)
+  --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR
+  --export-ir FILE              Write the selected root alone as parseable ir-core text, without type inference
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
   --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
                                 (no matching site: summary only, no L1 body)
@@ -54,6 +55,7 @@ pub(super) struct Options {
     pub limits: Limits,
     pub assume_aligned_loads: bool,
     pub emit_ir: bool,
+    pub export_ir: Option<PathBuf>,
     pub slices: Vec<String>,
     pub slice_only: bool,
     pub summary_only: bool,
@@ -157,6 +159,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 }
             }
             "--emit-ir" => options.emit_ir = true,
+            "--export-ir" if options.export_ir.is_none() => options.export_ir = Some(value()?.into()),
             "--slice" => options.slices.push(value()?),
             "--slice-only" => options.slice_only = true,
             "--summary-only" => options.summary_only = true,
@@ -256,6 +259,14 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     };
     if let Some(extra) = values.next() {
         return Err(format!("unexpected argument {extra:?}\n{USAGE}"));
+    }
+    if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
+        || options.index.index_out.is_some() || match &source {
+            Source::Real | Source::Rom(_) => options.entries.len() + options.symbols.len() != 1,
+            Source::Fixture(mode) => mode.is_none(),
+            Source::Hardware { .. } | Source::Help => true,
+        }) {
+        return Err("--export-ir requires one selected root or one fixture architecture and no other report".into());
     }
     if options.checkout.is_some() && !matches!(source, Source::Real | Source::Hardware { .. }) {
         return Err("--checkout selects the pokeemerald checkout for --real or --hardware".into());

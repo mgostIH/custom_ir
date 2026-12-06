@@ -277,7 +277,7 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
         return Err("callee needs the ABI-private stack projection".into());
     }
-    if !footprint.memory_reads.is_empty() || !footprint.memory_writes.is_empty()
+    if (!footprint.memory_reads.is_empty() && summary.immutable_reads.is_none()) || !footprint.memory_writes.is_empty()
         || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
         || footprint.unknown_memory_read || footprint.unknown_memory_write || footprint.may_trap
     {

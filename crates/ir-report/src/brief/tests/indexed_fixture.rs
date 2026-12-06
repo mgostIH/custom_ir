@@ -134,15 +134,15 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
     let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
     let digest = "1234567890abcdef1234567890abcdef12345678";
     let calls = [
-        (0x10, "indirect:field", Some(0x300_22c4)),
-        (0x10, "indirect:param", None),
-        (0x12, "indirect:constant", None), // Not a call source: the second halfword of BL.
-        (0x14, "indirect:table_run", Some(0x300_22c4)),
-        (0x14, "indirect:table", Some(0x300_22c4)),
-        (0x14, "indirect:constant", None),
-        (0x16, "indirect:constant", None), // Not the current listing's site.
+        (0x10, ir_index::EdgeKind::IndirectField, Some(0x300_22c4)),
+        (0x10, ir_index::EdgeKind::IndirectParam, None),
+        (0x12, ir_index::EdgeKind::IndirectConstant, None), // Not a call source: the second halfword of BL.
+        (0x14, ir_index::EdgeKind::IndirectTableRun, Some(0x300_22c4)),
+        (0x14, ir_index::EdgeKind::IndirectTable, Some(0x300_22c4)),
+        (0x14, ir_index::EdgeKind::IndirectConstant, None),
+        (0x16, ir_index::EdgeKind::IndirectConstant, None), // Not the current listing's site.
     ].into_iter().map(|(pc, kind, location)| ir_index::CallEdge {
-        target: at(0x40).into(), kind: kind.into(), source: at(pc).into(), location, reads: None,
+        target: at(0x40).into(), kind, source: at(pc).into(), location, reads: None,
     }).collect();
     let snapshot = Index {
         header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: digest.into(),
@@ -159,7 +159,8 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
     };
     let mut wire = Vec::new();
     snapshot.write(&mut wire)?;
-    let index = CalleeIndex::read(wire.as_slice(), digest, "gba", "aapcs")?;
+    let v4 = String::from_utf8(wire)?.replacen("\"version\":5", "\"version\":4", 1);
+    let index = CalleeIndex::read(v4.as_bytes(), digest, "gba", "aapcs")?;
     let names = BTreeMap::from([(at(0x24), "_call_via_r0".into())]);
     let mut live = input(&discovery, &analysis);
     live.image.digest = Some(digest);
@@ -270,5 +271,48 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     let via_call = lines.iter().position(|l| l.starts_with("delegated indexed accesses (via_call):")).ok_or(out.clone())?;
     assert!(lines[via_call].ends_with("through pointer cells R=0 W=0"), "{out}");
     assert_eq!(lines[via_call + 1], VIA_CALL_TRUNCATED, "{out}");
+    Ok(())
+}
+
+#[test]
+fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult {
+    use ir_index::{Completeness, EdgeKind, IndirectRecord, SiteKind, SiteOrigin};
+
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse("fn @fixture() -> () { entry: ret }")?);
+    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let sha1 = "34".repeat(20);
+    let index = Index {
+        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.clone(),
+            view: "canonical".into(), contracts: vec!["bounded test bytes".into()] },
+        functions: vec![FunctionSummary {
+            entry: ENTRY.into(), blocks: 2,
+            indirect_sites: Some(vec![
+                IndirectRecord { block: Some(0), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
+                    origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
+                    reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new() },
+                IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
+                    origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive, location: None,
+                    reason: None, targets: vec![at(0x40).into()] },
+            ]),
+            calls: vec![ir_index::CallEdge { kind: EdgeKind::IndirectField, target: at(0x44).into(),
+                source: at(0x10).into(), reads: None, location: Some(0x3020) }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut wire = Vec::new();
+    index.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
+    let mut live = input(&discovery, &analysis);
+    live.image.digest = Some(&sha1);
+    live.supplements.index = Some(&index);
+    let mut out = Vec::new();
+    write_with_verbosity(&mut out, &live, false)?;
+    let out = String::from_utf8(out)?;
+    assert!(out.contains("index assumptions: \"bounded test bytes\""), "{out}");
+    assert!(out.contains("bb0 0x8000010/1 ComputedCall Field Open targets=0 from 0x3020"), "{out}");
+    assert!(out.contains("bb1 no_pc IndirectJump Unclassified Exhaustive targets=1 0x8000040/1"), "{out}");
+    assert!(!out.contains("0x8000044/1"), "{out}");
     Ok(())
 }

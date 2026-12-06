@@ -176,3 +176,21 @@ fn ranges_near_address_limits_stay_exact() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn check_cannot_project_away_the_alignment_precondition() -> Result<(), Box<dyn std::error::Error>> {
+    let mut image = rom(HEADER_PC, BOOT + 16);
+    word(&mut image, BOOT, 0x8c03_0001); // lw $v1,1($zero), result unused
+    word(&mut image, BOOT+4, ADDIU);
+    word(&mut image, BOOT+8, 0x03e0_0008); // jr $ra; nop
+    let path = std::env::temp_dir().join(format!("n64-unused-load-{}.z64",std::process::id()));
+    std::fs::write(&path,&image)?;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check","--n64","--rom",path.to_str().ok_or("non-UTF8 ROM path")?,
+        "--entry","80004200","--assume-aligned-loads","--bounds","bb0:$v0","--format","json"]).output()?;
+    std::fs::remove_file(path)?;
+    assert_eq!(result.status.code(),Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("load alignment"),"{:?}",result);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(report["verdict"],"error"); assert_eq!(report["format"],"custom-ir-check-v1");
+    Ok(())
+}

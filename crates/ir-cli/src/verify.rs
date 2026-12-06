@@ -16,6 +16,8 @@ mod export;
 mod load;
 mod parametric;
 mod proofs;
+mod evidence;
+mod scaffold;
 
 use cli::{Check, Guest, Input};
 
@@ -27,10 +29,42 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 /// Run `custom-ir verify` with its arguments (after the subcommand name).
 pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
+    if args.iter().any(|arg| arg.as_ref() == "--scaffold-contract") {
+        scaffold::run(args, out)?;
+        return Ok(Outcome::Success);
+    }
     let Some(options) = cli::parse(args)? else {
         writeln!(out, "{}\n\n{}", cli::USAGE, contract::HELP)?;
         return Ok(Outcome::Success);
     };
+    let mut record = options.json.then(|| evidence::header(&options));
+    let mut decision = evidence::Decision::default();
+    let required = options.exact_total;
+    let result = if record.is_some() {
+        execute(options, &mut std::io::sink(), &mut record, &mut decision)
+    } else {
+        execute(options, out, &mut record, &mut decision)
+    };
+    if let Some(mut record) = record {
+        if let Err(error) = &result {
+            decision = evidence::Decision::Inconclusive;
+            record["error"] = serde_json::json!(error.to_string());
+        }
+        let (verdict, termination, kind) = decision.fields();
+        record["verdict"] = verdict.into();
+        record["termination"] = termination.into();
+        record["evidence_kind"] = kind.into();
+        serde_json::to_writer(&mut *out, &record)?;
+        writeln!(out)?;
+    }
+    let status = result?;
+    Ok(if required && status == Outcome::Success && !matches!(decision, evidence::Decision::Total(_)) {
+        Outcome::NotProved
+    } else { status })
+}
+
+fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<serde_json::Value>,
+    decision: &mut evidence::Decision) -> Result<Outcome> {
     let view = if options.aligned {
         "assume-aligned-loads (dynamic specialized word/halfword CPU addresses must be naturally aligned)"
     } else {
@@ -150,6 +184,13 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         (Some(binary), None) => binary,
         (None, None) => return Err("no guest to verify".into()),
     };
+    if let Some(record) = record {
+        record["contract"] = evidence::contract(&contract);
+        record["contract_sha1"] = crate::n64::dossier::sha1_hex(arch_common::image_sha1(format!("{contract:?}").as_bytes())).into();
+        record["guest_ir_sha1"] = crate::n64::dossier::sha1_hex(arch_common::image_sha1(binary.to_string().as_bytes())).into();
+        record["spec_ir_sha1"] = crate::n64::dossier::sha1_hex(arch_common::image_sha1(spec.to_string().as_bytes())).into();
+        record["imported_receipts"] = serde_json::json!(receipts);
+    }
     writeln!(out, "Data buses: binary={:?}, spec={:?}", contract.binary_bus, contract.spec_bus)?;
     if !fallbacks.is_empty() {
         // Each guarded receipt's precondition is an obligation: no contract input may
@@ -160,6 +201,10 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 writeln!(out, "Summary preconditions: no contract input reaches the {} guarded fallback call(s)", fallbacks.len())?;
             }
             Ok(Reach::Reached((block, case))) => {
+                if let Some(record) = record {
+                    record["reason"] = "reachable_summary_fallback".into();
+                    record["fallback"] = serde_json::json!({"block":block.0,"registers":case.registers.iter().map(|(r,b)| (r.0,b.to_string())).collect::<Vec<_>>(),"memory":case.memory});
+                }
                 let callee = fallbacks.get(&block).map_or("a callee", String::as_str);
                 writeln!(out, "SUMMARY PRECONDITION MAY FAIL (not a proof): a contract input reaches the fallback call of {callee} at bb{}", block.0)?;
                 let registers: Vec<String> = case.registers.iter().map(|(reg, value)| format!("r{}={:#x}", reg.0, value.low_u64())).collect();
@@ -211,6 +256,11 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         Check::Exact { limits, proof_dir } if trace_obligations => {
             let mut trace = Vec::new();
             let result = exact_traced(&binary, &spec, &contract, limits, &mut trace);
+            if let Some(record) = record {
+                record["obligation_trace"] = serde_json::json!(trace.iter().map(|t| serde_json::json!({
+                    "obligation":format!("{:?}",t.obligation),"from":t.from,"case":t.case,"micros":t.micros,"counted":t.counted,
+                    "ticks":t.ticks,"gates":t.gates,"div_refinements":t.div_refinements,"mul_refinements":t.mul_refinements})).collect::<Vec<_>>());
+            }
             print_trace(&trace, out)?;
             (result, proof_dir, None)
         }
@@ -223,20 +273,26 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         }
         Check::Replay { file, block_budget, .. } => {
             let inputs = contract::replay_case(file, &contract, aligned)?;
+            if let Some(record) = record { record["artifacts"]["replay"] = serde_json::json!(file); }
             let (binary_outputs, spec_outputs) = replay(&binary, &spec, &contract, &inputs, block_budget)
                 .map_err(|error| format!("INCONCLUSIVE: {error}"))?;
             if binary_outputs == spec_outputs {
                 writeln!(out, "REPLAY MATCH: this concrete case agrees (not a proof)")?;
+                *decision = evidence::Decision::Replay;
                 return Ok(Outcome::Success);
             }
             let mismatch = Counterexample { inputs, binary_outputs, spec_outputs, case: None };
             writeln!(out, "REPLAY COUNTEREXAMPLE: concrete observations differ")?;
-            out.write_all(&contract::encode_witness(&mismatch, &contract, aligned, None)?)?;
+            let witness = contract::encode_witness(&mismatch, &contract, aligned, None)?;
+            if let Some(record) = record { record["witness"] = serde_json::from_slice(&witness)?; }
+            out.write_all(&witness)?;
+            *decision = evidence::Decision::Counterexample;
             return Ok(Outcome::Counterexample);
         }
     };
     match result.map_err(|error| format!("INCONCLUSIVE: {error}"))? {
         Verdict::ProvedEquivalent { certificate } => {
+            let cert_kind = evidence::certificate(&certificate);
             // Total correctness only: the receipt names the sat-smt certificate kind.
             let evidence = match &certificate {
                 Certificate::SmtUnsat => Some(Verification::ExactSmtUnsat),
@@ -246,11 +302,12 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 Certificate::Inductive(proof) => Some(Verification::ExactInductive { queries: proof.queries.len() }),
                 Certificate::Drat(_) => None,
             };
-            let kind = describe(certificate, proof_dir, "", out, &mut proofs)?;
+            let kind = describe(certificate, proof_dir, "", out, &mut proofs, record)?;
             writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view\nCertificate: {kind}")?;
             if let Some(proofs) = proofs.take() {
                 // Last: every obligation and miter refutation is written and checked.
                 let manifest = proofs.finish(&binary, &spec, &contract, &receipts)?;
+                if let Some(record) = record { record["artifacts"]["proof_manifest"] = serde_json::json!(manifest); }
                 writeln!(out, "Proof manifest: {} (every refutation DRAT-checked)", manifest.display())?;
             }
             if let Some((source, dir)) = summary.zip(options.export_summary) {
@@ -258,20 +315,27 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 let fixed = match source.parametric(&binary, &contract, exact_limits) {
                     Ok(fixed) => fixed,
                     Err(reason) => {
+                        *decision = evidence::Decision::Total(cert_kind);
+                        if let Some(record) = record { record["export_refused"] = reason.clone().into(); }
                         writeln!(out, "Summary receipt: none (exact export refused: {reason})")?;
                         return Ok(Outcome::NotProved);
                     }
                 };
                 let receipt = source.exact(narrowed, &kind, &fixed)?.write(dir, evidence)?;
+                if let Some(record) = record {
+                    record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
+                }
                 writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={} (exact: {kind})\nSpec artifact: {}/facts/{} sha1={}",
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}", receipt.contract.domain)?;
                 writeln!(out, "{}", export::substitution(&receipt, &spec))?;
             }
+            *decision = evidence::Decision::Total(cert_kind);
             Ok(Outcome::Success)
         }
         Verdict::ProvedPartial { certificate } => {
-            let kind = describe(certificate, proof_dir, "", out, &mut proofs)?;
+            *decision = evidence::Decision::Partial(evidence::certificate(&certificate));
+            let kind = describe(certificate, proof_dir, "", out, &mut proofs, record)?;
             writeln!(out, "PROVED PARTIAL: every input on which the guest completes matches the spec; termination is not proved (no measure at every cut point)\nCertificate: {kind}")?;
             if proofs.is_some() {
                 writeln!(out, "Proof manifest: none (a certified composition publishes only proofs with termination)")?;
@@ -284,24 +348,35 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             Ok(Outcome::Success)
         }
         Verdict::InvariantFailed(failure) => {
+            if let Some(record) = record { record["reason"] = contract::describe_failure(&failure).into(); }
             writeln!(out, "INVARIANT FAILED (not a proof, not a counterexample of the contract):")?;
             out.write_all(contract::describe_failure(&failure).as_bytes())?;
             Ok(Outcome::NotProved)
         }
         Verdict::DifferentialPassed { cases, elapsed_ms } => {
+            if let Some(record) = record { record["test"] = serde_json::json!({"cases":cases,"seed":seed,"elapsed_ms":elapsed_ms}); }
             writeln!(out, "DIFFERENTIAL PASSED: {cases} cases in {elapsed_ms} ms (not a proof)")?;
             if let Some((source, dir)) = summary.zip(options.export_summary) {
                 let evidence = Verification::CraneliftDifferential { cases, seed: seed.expect("differential test seed") };
                 let receipt = source.write(dir, evidence)?;
+                if let Some(record) = record {
+                    record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "sha1":receipt.receipt_sha1, "entry":receipt.entry});
+                }
                 writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={}\nSpec artifact: {}/facts/{} sha1={}",
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}\nTest domain: {}", receipt.contract.domain, receipt.contract.test_domain)?;
             }
+            *decision = evidence::Decision::Differential;
             Ok(Outcome::Success)
         }
         Verdict::Counterexample(item) => {
             let witness = contract::encode_witness(&item, &contract, aligned, seed)?;
             if let Some(path) = options.counterexample { write_file(path, &witness)?; }
+            if let Some(record) = record {
+                record["witness"] = serde_json::from_slice(&witness)?;
+                record["artifacts"]["counterexample"] = serde_json::json!(options.counterexample);
+            }
+            *decision = evidence::Decision::Counterexample;
             writeln!(out, "COUNTEREXAMPLE: concrete observations differ; replay with --replay FILE and the same guest, spec, contract and view")?;
             out.write_all(&witness)?;
             Ok(Outcome::Counterexample)
@@ -342,22 +417,36 @@ fn compose(
     let elf = gba_image::parse_elf(elf)?;
     let cartridge = gba_image::ExecutableRom::new(&elf, rom)?;
     let bound = crate::check::exact_summaries(dir, &cartridge, rom)?;
-    let subject = crate::check::lift(&cartridge, symbol, true, 0, Some(&bound), false)?;
+    let image = ir_passes::ReadOnlyImage::new(cartridge.readonly())?;
+    let memory = crate::check::Memory { readonly: &image, private_stack: true, ordinary_ram: true };
+    let subject = crate::check::lift(&cartridge, crate::check::ElfRoot::Symbol(symbol), memory, 0, Some(&bound), false)?;
     writeln!(out, "Composed: {}", subject.label)?;
     for call in &subject.summarized {
         writeln!(out, "  {}", call.line)?;
     }
     let fallbacks: BTreeMap<BlockId, String> = subject.summarized.iter()
         .flat_map(|call| call.fallbacks.iter().map(|&block| (block, call.callee.clone()))).collect();
-    let unmodeled = subject.function.blocks.iter().enumerate()
+    let function = subject.prepared.function();
+    let unmodeled = function.blocks.iter().enumerate()
         .any(|(n, block)| matches!(block.term, Term::Call { .. }) && !fallbacks.contains_key(&BlockId(n as u32)));
     if unmodeled {
         return Err(format!("INCONCLUSIVE: --callee-summary needs every call substituted: {}", subject.retained.join("; ")).into());
     }
     // Validation also refuses wrapping regions, so inclusive region ends below do not overflow.
-    contract.validate(&subject.function, spec)?;
+    contract.validate(function, spec)?;
     if !subject.summarized.is_empty() && contract.binary_bus != Bus::Gba {
         return Err("--callee-summary substitutes receipts proved on the GBA bus; the contract's binary bus must be gba".into());
+    }
+    // The scalar projection may remove reads from the paired immutable image.
+    // The caller must actually admit those bytes, not just agree on overlaps.
+    for call in &subject.summarized {
+        let receipt = bound.get(&call.entry).ok_or("applied receipt missing at composition")?;
+        for r in &receipt.record.footprint.memory_reads {
+            let len = usize::try_from(r.end-r.start)?;
+            if !contract.locate(r.start,len).is_some_and(|(n,_)| contract.regions[n].kind == RegionKind::ReadOnly) {
+                return Err(format!("composed caller must map immutable receipt reads [{:#x},{:#x}) as read_only", r.start,r.end).into());
+            }
+        }
     }
     let last = |base: u64, len: usize| base + (len as u64 - 1);
     for &(base, bytes) in cartridge.readonly().iter().filter(|(_, bytes)| !bytes.is_empty()) {
@@ -423,7 +512,7 @@ fn compose(
         }
     }
     let receipts = bound.iter().map(|(entry, summary)| (format!("{entry:?}"), summary.record.receipt_sha1.clone())).collect();
-    Ok(Composition { binary: subject.function, fallbacks, windows, receipts })
+    Ok(Composition { binary: subject.prepared.into_function(), fallbacks, windows, receipts })
 }
 
 /// The absolute windows of entry-SP offset `ranges` at the fixed entry `sp`. The callee's
@@ -446,6 +535,7 @@ fn call_windows(sp: u64, ranges: &[Range<i64>], word: u64) -> Result<Vec<Range<u
 /// certificate kind without one refuses.
 fn describe(
     certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, out: &mut impl Write, proofs: &mut Option<proofs::Proofs<'_>>,
+    record: &mut Option<serde_json::Value>,
 ) -> Result<String> {
     Ok(match certificate {
         Certificate::Drat(proof) if proofs.is_some() => {
@@ -461,6 +551,10 @@ fn describe(
             // Fresh regular files: a link left in the directory cannot redirect the write.
             proofs::publish(&cnf, &proof.dimacs)?;
             proofs::publish(&drat, &proof.drat)?;
+            if let Some(record) = record {
+                if record["artifacts"]["refutations"].is_null() { record["artifacts"]["refutations"] = serde_json::json!([]); }
+                record["artifacts"]["refutations"].as_array_mut().expect("initialized").push(serde_json::json!({"cnf":cnf,"drat":drat,"name":format!("{prefix}miter")}));
+            }
             writeln!(out, "Proof artifacts: {} and {}", cnf.display(), drat.display())?;
             "DRAT refutation".to_string()
         }
@@ -474,7 +568,7 @@ fn describe(
             let mut kinds = std::collections::BTreeMap::<String, usize>::new();
             let count = proof.queries.len();
             for (i, query) in proof.queries.into_iter().enumerate() {
-                let kind = describe(query.certificate, proof_dir, &format!("{prefix}obligation{i}-"), out, proofs)?;
+                let kind = describe(query.certificate, proof_dir, &format!("{prefix}obligation{i}-"), out, proofs, record)?;
                 *kinds.entry(kind).or_default() += 1;
             }
             let kinds: Vec<String> = kinds.into_iter().map(|(kind, n)| format!("{n} {kind}")).collect();
@@ -657,6 +751,33 @@ entry:
         assert_eq!(status, Outcome::Success);
         assert!(out.contains("8 cases") && out.contains("seed 0x2a") && out.contains("not a proof"));
         assert!(!out.contains("PROVED EQUIVALENT"));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_rejects_regions_outside_the_typed_gba_bus_map() -> Result<()> {
+        let tmp = Temp::new()?;
+        let guest = tmp.file("guest.ir", "fn @guest() -> bv8 { entry: ret 0:bv8 }")?;
+        for (base, kind, reason) in [
+            ("0x0e000000", "ram", "save bus"),
+            ("0x0e000000", "read_only", "save bus"),
+            ("0x08000000", "ram", "read-only cartridge ROM"),
+            ("0x04000000", "ram", "I/O MMIO"),
+            ("0x100000000", "read_only", "32-bit GBA address space"),
+        ] {
+            let contract = tmp.file("contract.json", format!(r#"{{
+                "registers": [],
+                "regions": [{{"base": "{base}", "kind": "{kind}", "bytes": [{{"fill": {{"count": 1, "value": 0, "free": "0xff"}}}}]}}],
+                "binary_args": [], "spec_args": [],
+                "outputs": [{{"binary": {{"return": 0}}, "spec": {{"return": 0}}}}],
+                "binary_exit": "return", "binary_bus": "gba", "spec_bus": "flat"
+            }}"#))?;
+            for mode in ["--sat", "--fuzz"] {
+                let error = run(&["--guest-ir", &guest, "--spec", &guest, "--contract", &contract, mode])
+                    .expect_err("an invalid GBA domain cannot verify").to_string();
+                assert!(error.contains(reason), "{base} {kind} {mode}: {error}");
+            }
+        }
         Ok(())
     }
 
@@ -1067,7 +1188,7 @@ entry:
         assert!(error.contains("does not fix 0x08000200"), "{error}");
         let writable = r#", {"base": "0x08000200", "kind": "ram", "bytes": [{"fill": {"count": 4, "value": 0, "free": "0xff"}}]}"#;
         let error = refused("writable.json", contract("ram", "", writable, ""), &[])?;
-        assert!(error.contains("over them is writable"), "{error}");
+        assert!(error.contains("over read-only cartridge ROM"), "{error}");
         let error = refused("mode.json", contract("ram", "", "", ""), &["--mode", "arm"])?;
         assert!(error.contains("do not apply"), "{error}");
         let flat = contract("ram", "", "", "").replace(r#""binary_bus": "gba""#, r#""binary_bus": "flat""#);
@@ -1205,6 +1326,11 @@ entry:
         let (status, out) = run_with(&contract(INVARIANT, false, None)?)?;
         assert_eq!(status, Outcome::Success, "{out}");
         assert!(out.contains("PROVED PARTIAL"), "{out}");
+        let (status,out) = run(&["--guest-ir",&guest,"--spec",&spec,"--contract",&contract(INVARIANT,false,None)?,
+            "--format","json","--require","exact-total"])?;
+        let record: serde_json::Value = serde_json::from_str(&out)?;
+        assert_eq!(status, Outcome::NotProved);
+        assert_eq!(record["termination"],"not_proved"); assert_eq!(record["verdict"],"proved_partial");
         let (status, out) = run_with(&contract("fn @t(%a: bv32, %b: bv32, %n: bv32, %acc: bv32) -> bv1 { entry: ret 1:bv1 }", true, None)?)?;
         assert_eq!(status, Outcome::NotProved, "{out}");
         assert!(out.contains("INVARIANT FAILED"), "{out}");

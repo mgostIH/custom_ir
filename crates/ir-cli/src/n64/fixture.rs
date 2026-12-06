@@ -11,7 +11,7 @@
 //! jump table [0x200, 0x20c), with non-executable zero fill between them.
 //! The table holds absolute 32-bit addresses; LW sign-extends their KSEG0
 //! representations just as the loads that restore S0 and RA do.
-use arch_common::{Lifted, Lifter, Window};
+use arch_common::{Lifted, Window};
 use arch_mips::{MIPS, Vr4300};
 use ir_core::provenance::Address;
 
@@ -115,6 +115,10 @@ pub fn image() -> Vec<u8> {
 
 /// Bound every fetch (including a delay slot) to its executable range.
 pub fn decode(bytes: &[u8], addr: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
+    decode_with_contract(bytes, addr, ceiling, false)
+}
+
+pub(super) fn decode_with_contract(bytes: &[u8], addr: Address, ceiling: Option<u64>, aligned: bool) -> Result<Option<Lifted>, String> {
     if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
         return Ok(None);
     }
@@ -131,9 +135,6 @@ pub fn decode(bytes: &[u8], addr: Address, ceiling: Option<u64>) -> Result<Optio
         .get(start..end)
         .ok_or_else(|| format!("truncated fixture instruction window at {:#x}", addr.pc))?;
     Vr4300
-        .lift(Window {
-            address: addr,
-            bytes,
-        })
+        .lift_with_load_contract(Window { address: addr, bytes }, aligned)
         .map(Some)
 }

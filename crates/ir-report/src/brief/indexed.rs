@@ -24,11 +24,17 @@ impl CalleeIndex {
         check_identity(&header, sha1, isa, abi)?;
         functions.sort_unstable_by_key(|function| function.entry);
         for function in &mut functions {
-            function.calls.retain(|edge| edge.kind.starts_with("indirect:"));
-            function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
+            if function.indirect_sites.is_some() {
+                function.calls = Vec::new();
+            } else {
+                function.calls.retain(|edge| edge.kind.indirect_confidence().is_some());
+                function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
+            }
         }
         Ok(Self { header, functions, objects: ObjectLabels::new(objects) })
     }
+
+    pub fn has_contract(&self, name: &str) -> bool { self.header.contracts.iter().any(|c| c == name) }
 
     fn summary(&self, target: Address) -> Option<&FunctionSummary> {
         self.functions.binary_search_by_key(&target.into(), |f| f.entry).ok().map(|n| &self.functions[n])
@@ -75,11 +81,37 @@ pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
 pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     if !verbose {
-        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only)", index.header.view);
+        write!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only)", index.header.view)?;
+        if !index.header.contracts.is_empty() {
+            write!(out, "; index assumptions: ")?;
+            list(out, &index.header.contracts, ", ", |out, contract| write!(out, "{contract:?}"))?;
+        }
+        return writeln!(out);
     }
     writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.header.view)?;
     for contract in &index.header.contracts {
         writeln!(out, "  Index assumption: {contract:?}")?;
+    }
+    Ok(())
+}
+
+/// Site blocks belong to the snapshot, not to the live listing (whose view may
+/// fold or duplicate a terminator). Keep even unlocated sites as function notes.
+pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
+    let Some(sites) = input.supplements.index.and_then(|index| index.summary(owner))
+        .and_then(|summary| summary.indirect_sites.as_deref()).filter(|sites| !sites.is_empty()) else { return Ok(()); };
+    writeln!(out, "  Indexed indirect sites (snapshot blocks and resolution evidence):")?;
+    for site in sites {
+        write!(out, "    ")?;
+        if let Some(block) = site.block { write!(out, "bb{block} ")?; }
+        if let Some(source) = site.source { write!(out, "{} ", Addr(source.into()))?; }
+        else { write!(out, "no_pc ")?; }
+        write!(out, "{:?} {:?} {:?} targets={}", site.kind, site.origin, site.completeness, site.targets.len())?;
+        if let Some(base) = site.location { write!(out, " from {}", address(input, base))?; }
+        if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
+        for &target in site.targets.iter().take(4) { write!(out, " {}", Addr(target.into()))?; }
+        if site.targets.len() > 4 { write!(out, " …")?; }
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -142,15 +174,16 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
         let a = &delegated.access;
         let direction = usize::from(a.write);
         totals[direction] += 1;
-        let (counts, callees) = fields.entry((a.base, a.cell_width.unwrap_or(a.address_bits), a.offset, a.width))
+        let (counts, callees) = fields.entry((a.base, a.cell_width.unwrap_or(a.address_bits), a.address_bits, a.offset, a.width))
             .or_default();
         counts[direction] += 1;
         callees.insert(delegated.callee);
     }
     writeln!(out, "      delegated indexed accesses (via_call): callee sites, not local operations; through pointer cells R={} W={}",
         totals[0], totals[1])?;
-    for ((cell, cell_width, offset, width), ([read, write], callees)) in fields {
+    for ((cell, cell_width, address_bits, offset, width), ([read, write], callees)) in fields {
         write!(out, "        pointer-cell {cell:#x}:bv{cell_width} field {} access=bv{width}", Offset(i128::from(offset)))?;
+        if cell_width != address_bits { write!(out, " (address arithmetic bv{address_bits})")?; }
         write_labels(out, input, objects, cell, ObjectKind::Cell, Width::new(cell_width))?;
         writeln!(out, " R={read} W={write} (witnesses {}; immediate callees {})", read + write, callees.len())?;
     }
@@ -167,7 +200,7 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
 enum Location<'a> {
     Global(u64, u16),
     Formula { base: u64, offset: i64, stride: i64, width: u16, address_bits: u16, arithmetic: &'a str, bounds: Option<(u64, u64)> },
-    PointerCell(u64, u16),
+    PointerCell(u64, u16, u16),
 }
 
 fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, accesses: &[Access]) -> io::Result<()> {
@@ -178,7 +211,7 @@ fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabel
         let direction = usize::from(a.write);
         let location = if a.cell {
             pointers[direction] += 1;
-            Location::PointerCell(a.base, a.cell_width.unwrap_or(a.address_bits))
+            Location::PointerCell(a.base, a.cell_width.unwrap_or(a.address_bits), a.address_bits)
         } else {
             globals[direction] += 1;
             if a.stride == 0 && a.arithmetic == "native" {
@@ -205,8 +238,10 @@ fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabel
                 write!(out, " (formula base)")?;
                 write_labels(out, input, objects, base, ObjectKind::Global, None)?;
             }
-            Location::PointerCell(address, width) => {
-                write!(out, "        pointer-cell {address:#x}:bv{width} (referent accesses)")?;
+            Location::PointerCell(address, width, address_bits) => {
+                write!(out, "        pointer-cell {address:#x}:bv{width} (referent accesses")?;
+                if width != address_bits { write!(out, "; address arithmetic bv{address_bits}")?; }
+                write!(out, ")")?;
                 write_labels(out, input, objects, address, ObjectKind::Cell, Width::new(width))?;
             }
         }

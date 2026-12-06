@@ -23,6 +23,9 @@ Choose one source:\n\
                                            __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect\n\
 \n\
 Options:\n\
+  --format text|json                       versioned machine-readable evidence; text is the default\n\
+  --require exact-total                    exit 2 unless exact equivalence with termination was proved\n\
+  --scaffold-contract                      print editable AAPCS starter JSON for an ELF entry or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
@@ -100,6 +103,8 @@ pub(super) enum Check<'a> {
 pub(super) struct Options<'a> {
     pub input: Input<'a>,
     pub check: Check<'a>,
+    pub json: bool,
+    pub exact_total: bool,
     pub aligned: bool,
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
@@ -127,6 +132,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
+    let mut json = false;
     while let Some(arg) = args.next() {
         let flag = match arg {
             "--guest" => "--guest-ir",
@@ -141,6 +147,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty())
             .ok_or_else(|| format!("{flag} requires a value"));
         match flag {
+            "--format" => json = match value()? { "json" => true, "text" => false, _ => return Err("--format expects text or json".into()) },
+            "--require" => if value()? != "exact-total" { return Err("--require expects exact-total".into()); },
             "--guest-ir" => guest_ir = Some(Path::new(value()?)),
             "--spec" => spec = Some(Path::new(value()?)),
             "--contract" => contract = Some(Path::new(value()?)),
@@ -291,6 +299,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     Ok(Some(Options {
         input, check, aligned, lift_budget, counterexample, export_summary, max_bytes: exact.max_bytes, houdini, trace_obligations,
         callee_summary,
+        json, exact_total: seen.contains("--require"),
     }))
 }
 

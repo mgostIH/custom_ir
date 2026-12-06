@@ -419,7 +419,7 @@ use ir_analysis::Pc;
     let mut snapshot = Index::read(first.as_slice())?;
     let root = snapshot.functions.iter_mut().find(|f| f.name == "arbitrary_root").ok_or("missing index root")?;
     let branch = Pc(root.entry.0, root.entry.1 + 8);
-    root.calls.push(CallEdge { target: branch, source: root.entry, kind: "static_local".into(), reads: None, location: None });
+    root.calls.push(CallEdge { target: branch, source: root.entry, kind: ir_index::EdgeKind::StaticLocal, reads: None, location: None });
     snapshot.write(fs::File::create(&index).map_err(|e| e.to_string())?)?;
     fs::remove_file(dir.0.join("pokeemerald.gba")).map_err(|e|e.to_string())?;
     fs::remove_file(dir.0.join("pokeemerald.elf")).map_err(|e|e.to_string())?;

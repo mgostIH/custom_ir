@@ -25,7 +25,7 @@ pub(crate) fn at(
         return Err("duplicate modeled input reply site".into());
     }
     let mut host = Host {
-        readonly: scope.readonly,
+        readonly: scope.readonly(),
         witness,
         inputs,
         registers: HashMap::new(),
@@ -45,19 +45,19 @@ pub(crate) fn at(
         let entry = match current {
             Site::Inst(block, 0) => Some(block),
             Site::Inst(..) => None,
-            Site::Term(block) => scope.function.blocks[block.0 as usize].insts.is_empty().then_some(block),
+            Site::Term(block) => scope.function().blocks[block.0 as usize].insts.is_empty().then_some(block),
         };
         if let Some(block) = entry {
             // A successful acyclic projection visits each block at most once. Limit
             // block entries, not instructions: replay also runs ops outside the slice.
-            if visited.len() == scope.limits.max_blocks || !visited.insert(block) {
+            if visited.len() == scope.limits().max_blocks || !visited.insert(block) {
                 return Err(format!("replay exceeded the acyclic block bound before {site:?} at {current:?}"));
             }
         }
         host.site = current;
         let reached = current == site;
         host.accept_sink = matches!((current, site), (Site::Inst(block, i), Site::Term(end))
-            if block == end && crate::path::terminal_trap(&scope.function.blocks[block.0 as usize], i));
+            if block == end && crate::path::terminal_trap(&scope.function().blocks[block.0 as usize], i));
         host.observed_sink = false;
         let mut expected = None;
         if reached {
@@ -76,7 +76,7 @@ pub(crate) fn at(
                             pc: value(&machine, target)?.low_u64(),
                         })
                     };
-                    expected = match &scope.function.blocks[block.0 as usize].term {
+                    expected = match &scope.function().blocks[block.0 as usize].term {
                         Term::IndirectJump { context, target } => Some(Exit::IndirectJump(address(context, target)?)),
                         Term::Call { context, target, .. } => Some(Exit::Call(address(context, target)?)),
                         Term::TrapExit(reason) => Some(Exit::Trap(*reason)),

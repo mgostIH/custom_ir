@@ -5,9 +5,8 @@ name: ci
 # Manual sweeps (Unicorn, mGBA, native toolchains, the real ROM) stay local; see
 # the README.
 #
-# ir-sat depends on the sibling repository by path (../sat_solver). Until it is
-# hosted, these jobs need it checked out next to this workspace; replace the
-# placeholder repository below once it exists (or vendor it as a submodule).
+# ir-sat uses the sibling checkout at ../sat_solver. For a solver mirror in a
+# different organization set the repository variable SAT_SOLVER_REPOSITORY.
 
 on:
   push:
@@ -32,11 +31,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: custom_ir
-      # The sibling SAT solver plugs in here, at ../sat_solver relative to the workspace.
+      - id: solver
+        run: |
+          rev=$(sh custom_ir/tools/check_solver_pin.sh --print)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          repository: OWNER/sat_solver # placeholder until sat_solver is published
+          repository: ${{ vars.SAT_SOLVER_REPOSITORY || format('{0}/sat_solver', github.repository_owner) }}
+          ref: ${{ steps.solver.outputs.rev }}
           path: sat_solver
+      - run: sh custom_ir/tools/check_solver_pin.sh
       - name: Install the pinned toolchain (rust-toolchain.toml, with clippy)
         working-directory: custom_ir
         run: rustup toolchain install
@@ -66,10 +70,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: custom_ir
+      - id: solver
+        run: |
+          rev=$(sh custom_ir/tools/check_solver_pin.sh --print)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          repository: OWNER/sat_solver # placeholder: same sibling checkout as tier 1
+          repository: ${{ vars.SAT_SOLVER_REPOSITORY || format('{0}/sat_solver', github.repository_owner) }}
+          ref: ${{ steps.solver.outputs.rev }}
           path: sat_solver
+      - run: sh custom_ir/tools/check_solver_pin.sh
       - name: Install the pinned toolchain (rust-toolchain.toml)
         working-directory: custom_ir
         run: rustup toolchain install

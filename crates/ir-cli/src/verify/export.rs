@@ -105,6 +105,9 @@ impl Source {
 pub(super) fn from_contract(
     elf: &[u8], rom: Vec<u8>, symbol: &str, binary: &Function, spec: &Function, spec_text: String, contract: &Contract,
 ) -> Result<Source, String> {
+    if contract.binary_bus != Bus::Gba {
+        return Err("the contract's binary bus is flat; receipts are applied on the GBA bus".into());
+    }
     // Widths, regions and the interface first: what follows assumes them valid.
     contract.validate(binary, spec)?;
     let (entry, body_len, catalog) = {
@@ -117,9 +120,6 @@ pub(super) fn from_contract(
         contract_rom_bytes(contract, cartridge.readonly())?;
         (entry, body_len, catalog)
     };
-    if contract.binary_bus != Bus::Gba {
-        return Err("the contract's binary bus is flat; receipts are applied on the GBA bus".into());
-    }
     if !matches!(contract.binary_exit, BinaryExit::Indirect(_)) {
         return Err("receipts need the machine return: declare an indirect binary exit to the fixed LR".into());
     }
@@ -212,13 +212,8 @@ pub(super) fn from_contract(
     // Memory: a private window ending at SP, read-only bytes, and arbitrary RAM.
     let (mut below_sp, mut memory_reads, mut memory_writes) = (0u64, Vec::new(), Vec::new());
     for region in &contract.regions {
-        let end = region.base.checked_add(region.bytes.len() as u64)
-            .ok_or_else(|| format!("the region at {:#x} reaches the end of the address space", region.base))?;
-        let (start, end) = (region.base, end);
-        // A GBA receipt's footprint must load in a GBA project (32-bit addresses).
-        if end > start && u32::try_from(end - 1).is_err() {
-            return Err(format!("the region at {start:#x} exceeds the GBA address space"));
-        }
+        // The shared GBA validator places every byte well below u64::MAX.
+        let (start, end) = (region.base, region.base + region.bytes.len() as u64);
         let fixed_byte = region.bytes.iter().position(|byte| byte.free != 0xff).map(|at| start + at as u64);
         match region.kind {
             RegionKind::MmioWrite => {
@@ -358,33 +353,10 @@ fn spec_reads_within(spec: &Function, envelope: &[ByteRange]) -> Result<(), Stri
     Ok(())
 }
 
-/// Every cartridge ROM window (wait states 0–2; SRAM starts at its end) is read-only.
-const CARTRIDGE_ROM: (u64, u64) = (gba_image::ROM, 0x0e00_0000);
-/// The cartridge save bus: 8-bit lanes (a word load replicates one byte), which the
-/// proof's ordinary byte memory does not model.
-const SAVE_BUS: (u64, u64) = (0x0e00_0000, 0x1000_0000);
-
 /// Fixed bits of every read-only contract byte inside the image's immutable spans must
 /// equal the image's: elsewhere fixed read-only bytes are a restriction on the caller's
-/// memory, refused. Writable regions anywhere in the cartridge ROM windows (matched
-/// sections or not) are refused too: a proof that stores there describes bytes the
-/// sealed cartridge never holds.
+/// memory, refused. The shared validator has already checked the target bus map.
 fn contract_rom_bytes(contract: &Contract, spans: &[(u64, &[u8])]) -> Result<(), String> {
-    for region in contract.regions.iter().filter(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ObservedRam)) {
-        let end = region.base.saturating_add(region.bytes.len() as u64);
-        if CARTRIDGE_ROM.0 < end && region.base < CARTRIDGE_ROM.1 {
-            return Err(format!(
-                "the contract declares writable memory at {:#010x}..{end:#010x} over read-only cartridge ROM; a receipt cannot describe stores to the sealed image",
-                region.base
-            ));
-        }
-        if SAVE_BUS.0 < end && region.base < SAVE_BUS.1 {
-            return Err(format!(
-                "the contract declares ordinary memory at {:#010x}..{end:#010x} on the cartridge save bus, whose 8-bit lanes the proof does not model",
-                region.base
-            ));
-        }
-    }
     for region in contract.regions.iter().filter(|r| r.kind == RegionKind::ReadOnly) {
         for (offset, byte) in region.bytes.iter().enumerate() {
             // Validated regions end at or below the top of the address space.
@@ -404,10 +376,12 @@ fn contract_rom_bytes(contract: &Contract, spans: &[(u64, &[u8])]) -> Result<(),
 /// Whether `check`/`verify --callee-summary` (the L3 ABI-private projection) can
 /// substitute the written receipt at direct calls: exportable is not substitutable.
 pub(super) fn substitution(receipt: &VerifiedSummary, spec: &Function) -> String {
-    let bound = BoundSummary { record: receipt.clone(), spec: spec.clone() };
+    let bound = BoundSummary::without_image(receipt.clone(), spec.clone());
     match ir_analysis::l3::substitutable(&bound, &AAPCS) {
         Ok(()) if receipt.contract.preconditions.is_empty() => "Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls".into(),
         Ok(()) => "Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls, behind its precondition guard".into(),
+        Err(_) if !receipt.footprint.memory_reads.is_empty() && receipt.footprint.memory_writes.is_empty() =>
+            "Substitution: requires matched immutable coverage of all absolute reads, pure spec and ABI checks at the call".into(),
         Err(reason) => format!("Substitution: exported, but L3 substitution keeps calls to it ({reason})"),
     }
 }
@@ -672,7 +646,7 @@ mod tests {
         let mut c = contract();
         c.regions.push(Region { base: u64::MAX, bytes: vec![Byte::ANY], kind: RegionKind::Ram });
         let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("a region at the top of the address space");
-        assert!(error.contains("end of the address space"), "{error}");
+        assert!(error.contains("GBA address space"), "{error}");
         // M5 review regressions: a region beyond the GBA address space would make the
         // project unloadable, and writable memory in the cartridge ROM windows (matched
         // sections, unmatched padding past them, or a mirror) describes stores the sealed

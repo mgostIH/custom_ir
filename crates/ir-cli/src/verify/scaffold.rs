@@ -1,0 +1,67 @@
+//! A starter is output only: `verify` never consumes an implicit interface.
+use std::{collections::BTreeSet, io::Write, path::Path};
+use serde_json::json;
+use arch_gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
+use super::{cli, demo, load};
+
+pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Result<()> {
+    let (mut elf, mut rom, mut symbol, mut address, mut mode, mut demo, mut checkout) = (None, None, None, None, None, None, None);
+    let mut args = args.iter().map(AsRef::as_ref);
+    let mut seen = BTreeSet::new();
+    while let Some(flag) = args.next() {
+        if !seen.insert(flag) { return Err(format!("repeated option {flag}").into()); }
+        let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty()).ok_or_else(|| format!("{flag} needs a value"));
+        match flag {
+            "--scaffold-contract" | "--real" => (),
+            "--elf" => elf = Some(Path::new(value()?)), "--rom" => rom = Some(Path::new(value()?)),
+            "--symbol" => symbol = Some(value()?), "--entry" => address = Some(cli::integer(value()?, flag)?),
+            "--mode" => mode = Some(cli::gba_mode(value()?)?), "--demo" => demo = Some(value()?),
+            "--checkout" => checkout = Some(Path::new(value()?).to_owned()),
+            _ => return Err(format!("{flag} does not apply to a scaffold (no proof is run)").into()),
+        }
+    }
+    let paired;
+    let fixture_rom;
+    let raw_elf;
+    let raw_rom;
+    let real = seen.contains("--real");
+    let (elf_bytes, rom_bytes) = match (demo, elf, rom, symbol, address) {
+        (Some(name), None, None, None, None) if mode.is_none() && (real || checkout.is_none()) => {
+            demo::domain(name, false)?;
+            symbol = Some(name);
+            if real {
+                let dir = gba_image::checkout(checkout)?;
+                paired = gba_image::read_images(&dir)?.ok_or("missing paired ELF/ROM for demo scaffold")?;
+                (&*paired.elf, &*paired.rom)
+            } else {
+                fixture_rom = demo::fixture_rom(&gba_image::parse_elf(demo::FIXTURE_ELF)?)?;
+                (demo::FIXTURE_ELF, fixture_rom.as_slice())
+            }
+        }
+        (None, Some(e), Some(r), Some(_), None) | (None, Some(e), Some(r), None, Some(_)) if !real && checkout.is_none() => {
+            raw_elf = load::read(e)?; raw_rom = load::read(r)?;
+            (raw_elf.as_slice(), raw_rom.as_slice())
+        }
+        _ => return Err("--scaffold-contract requires --demo NAME [--real], or paired --elf/--rom with one --symbol/--entry".into()),
+    };
+    let elf = gba_image::parse_elf(elf_bytes)?;
+    let cart = gba_image::ExecutableRom::new(&elf, rom_bytes)?;
+    let selected = match (symbol, address) {
+        (Some(name), None) => cart.select(&[name.to_owned()], &[], mode)?,
+        (None, Some(pc)) => cart.select(&[], &[pc], mode)?,
+        _ => return Err("select a single scaffold entry".into()),
+    };
+    let [entry] = selected.roots.as_slice() else { return Err("ambiguous scaffold entry".into()); };
+    let mut registers: Vec<_> = (0..13).map(|id| json!({"id":id,"init":{"range":{"width":32,"lo":0,"hi":"0xffffffff"}}})).collect();
+    let thumb = entry.context == THUMB;
+    for (r, value, width) in [(SP, 0x0300_7f00, 32), (LR, 0x0300_7e00 | u64::from(thumb), 32), (PC, entry.pc, 32), (T, u64::from(thumb), 1)] {
+        registers.push(json!({"id":r.0,"init":{"fixed":format!("{value:#x}:bv{width}")}}));
+    }
+    for r in [N, Z, C, V] { registers.push(json!({"id":r.0,"init":{"range":{"width":1,"lo":0,"hi":1}}})); }
+    let contract = json!({"registers":registers,"regions":[],"binary_args":[],"spec_args":[{"register":0}],
+        "outputs":[{"binary":{"register":0},"spec":{"return":0}}],"preserved":[4,5,6,7,8,9,10,11,13],
+        "binary_exit":{"indirect":{"address":"0x03007e00","mode":if thumb {"thumb"} else {"arm"}}},"binary_bus":"gba","spec_bus":"flat"});
+    serde_json::to_writer_pretty(&mut *out, &contract)?;
+    writeln!(out)?;
+    Ok(())
+}

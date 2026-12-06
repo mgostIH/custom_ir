@@ -74,6 +74,9 @@ fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io:
     if access.arithmetic != "native" {
         write!(out, " {}", access.arithmetic)?;
     }
+    if access.cell_width.is_some_and(|width| width != access.address_bits) {
+        write!(out, " (address arithmetic bv{})", access.address_bits)?;
+    }
     match access.source {
         Some(pc) => writeln!(out, " @{pc}"),
         None => writeln!(out),
@@ -176,6 +179,9 @@ impl Index {
                 Offset(i128::from(a.offset)), a.width,
                 FnName(names, functions.get(&d.callee).copied(), d.callee),
                 FnName(names, functions.get(&d.leaf).copied(), d.leaf))?;
+            if a.cell_width.is_some_and(|width| width != a.address_bits) {
+                write!(out, " (address arithmetic bv{})", a.address_bits)?;
+            }
             if let Some(pc) = d.leaf_source {
                 write!(out, " @{pc}")?;
             }

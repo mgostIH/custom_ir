@@ -69,12 +69,7 @@ fn lift() -> Result<Function, String> {
     ))?;
     units.insert(
         POSTLUDE,
-        Lifted {
-            function,
-            provenance: BTreeMap::new(),
-            direct_call: None, computed_call: None,
-            len: 4,
-        },
+        Lifted::new(function, BTreeMap::new(), 4),
     );
     ir_passes::cfg::link(ENTRY, &units)
 }

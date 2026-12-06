@@ -1,0 +1,5 @@
+fn @caller(%x: bv32) -> (bv32) { entry:
+  %v: bv32 = xor %x, 0x12345678:bv32
+  %next: bv32 = add %v, 1:bv32
+  ret %next
+}

@@ -339,7 +339,10 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
         for (index, inst) in block.insts.iter().enumerate() {
             let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) else { continue };
             let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
-            if let Some(raw) = constant(f, &defs, ranges, id, value).filter(|&raw| code(raw)) {
+            if let Some(raw) = constant(f, &defs, ranges, id, value).filter(|&raw| {
+                code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
+                    .apply(raw).is_some_and(|extended| extended != raw && code(extended))
+            }) {
                 facts.stores.push((location, raw));
             } else if let Some(reg) = entry_register(f, &defs, value) {
                 facts.parameter_stores.push((location, reg));

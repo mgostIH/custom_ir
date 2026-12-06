@@ -60,7 +60,7 @@ fn lift(address: Address) -> Result<Option<Lifted>, String> {
             provenance.insert(Site::Inst(id, i), source(i));
         }
     }
-    Ok(Some(Lifted { function, provenance, direct_call: None, computed_call: None, len: 4 }))
+    Ok(Some(Lifted::new(function, provenance, 4)))
 }
 
 fn root(entry: Address) -> Result<Discovery, String> {

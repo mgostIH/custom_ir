@@ -98,6 +98,7 @@ pub struct ParameterAccess {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct GroundedAccess {
     pub cell: CellKey,
+    pub address_width: Width,
     pub offset: i64,
     pub block: BlockId,
     pub callee: Address,
@@ -1538,7 +1539,8 @@ impl Delegation<'_, '_> {
             .and_then(|call| call.signature.inputs.get(&access.reg));
         if let Some((cell, offset)) = node.and_then(|&node| self.ground.at(node, self.width)) {
             self.concrete.insert(GroundedAccess {
-                cell, offset: signed(self.width, offset.wrapping_add(access.offset) as u64),
+                cell, address_width: self.width,
+                offset: signed(self.width, offset.wrapping_add(access.offset) as u64),
                 block: first.block, callee: first.target, leaf: access.leaf,
             });
         }

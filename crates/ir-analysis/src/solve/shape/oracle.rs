@@ -140,6 +140,7 @@ fn closure(g: &Graph) -> Result<(Cow<'_, Subtypes>, Projected), String> {
 
 fn layout_input(constraints: Graph, types: Vec<Inferred>) -> Analysis {
     Analysis {
+        signed_pointer_word: None,
         widths: (0..types.len()).map(|n| (Node(n), Width::B32)).collect(),
         types,
         constraints,

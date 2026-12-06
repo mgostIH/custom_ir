@@ -12,6 +12,7 @@ pub struct Window<'a> {
     pub bytes: &'a [u8],
 }
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Lifted {
     pub function: Function,
     pub provenance: Provenance,
@@ -22,6 +23,23 @@ pub struct Lifted {
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }
+
+impl Lifted {
+    pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
+        Self { function, provenance, len, direct_call: None, computed_call: None }
+    }
+
+    pub fn with_direct_call(mut self, call: Option<DirectCall>) -> Self {
+        self.direct_call = call;
+        self
+    }
+
+    pub fn with_computed_call(mut self, call: Option<ComputedCall>) -> Self {
+        self.computed_call = call;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegDesc {
     pub id: RegId,

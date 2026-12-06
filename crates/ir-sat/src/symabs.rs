@@ -1,16 +1,12 @@
 //! Bounded symbolic abstraction of a scalar at a block terminator.
-use ir_analysis::{
-    frame::Frame,
-    value::{AbsVal, ValueAnalysis},
-};
-use ir_core::ast::{BlockId, Function, Operand};
-use ir_passes::ReadOnlyImage;
+use ir_analysis::value::AbsVal;
+use ir_core::{ast::{BlockId, Operand}, provenance::Site};
 
 use sat_smt::{Model, Term};
 
-use crate::path::{
-    self, Encode, Limits, Projection, Unknown,
-    query::{Answer, Queries},
+use crate::{
+    check::Scope,
+    path::{self, Encode, Projection, Unknown, query::{Answer, Queries}},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,8 +39,7 @@ pub struct Report {
 }
 
 /// Prove known bits and inclusive unsigned and signed bounds for `target` at
-/// the terminator of `at`. `facts` and any `frame` must describe the same verified
-/// function `f`; `readonly` and `frame` are caller-provided memory contracts.
+/// the terminator of `at` under the prepared subject's memory contracts.
 /// `target` must be in scope at the terminator. Widths above 64 retain their
 /// input facts without building a projection.
 ///
@@ -52,14 +47,11 @@ pub struct Report {
 /// inexact projection can still prove outer bounds and unreachability, but its
 /// models need not describe concrete executions. Limits never imply UNSAT.
 pub fn tighten(
-    f: &Function,
-    facts: &ValueAnalysis,
+    scope: &Scope<'_, '_>,
     at: BlockId,
     target: &Operand,
-    readonly: &ReadOnlyImage<'_>,
-    frame: Option<&Frame>,
-    limits: Limits,
 ) -> Result<Report, String> {
+    let (f, facts, limits) = (scope.function(), scope.facts(), scope.limits());
     if f.blocks.get(at.0 as usize).is_none() {
         return Err("symbolic abstraction block does not exist".into());
     }
@@ -84,7 +76,7 @@ pub fn tighten(
         report.stopped = Some(Unknown::Unsupported);
         return Ok(report);
     }
-    let encoded = path::encode(f, facts, at, &[target], readonly, frame, limits)?;
+    let encoded = path::encode_site(scope, Site::Term(at), &[target], false, None)?;
     report.stopped = encoded.unknown();
     let Encode::Projected(projection) = encoded else {
         return Ok(report);

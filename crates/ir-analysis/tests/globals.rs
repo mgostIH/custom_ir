@@ -26,6 +26,29 @@ fn aggregate_aapcs(
 }
 
 #[test]
+fn narrow_cell_requires_the_abi_pointer_encoding() -> Result<(), String> {
+    let entry = Address { context: arch_mips::MIPS, pc: 0x1000 };
+    for (op, width, expected) in [("sext", 32, true), ("zext", 32, false), ("sext", 16, false)] {
+        let body = parse(&format!("fn @fields() -> bv8 {{
+entry:
+    %word: bv{width} = read_mem[bv{width}, be, align=2] 4096:bv64
+    %ptr: bv64 = {op}[bv64] %word
+    %addr: bv64 = add %ptr, 8:bv64
+    %field: bv8 = read_mem[bv8, be, align=1] %addr
+    ret %field
+}}"))?;
+        let functions = BTreeMap::from([(entry, body)]);
+        let analysis = analyze(&functions, &arch_mips::O32)?;
+        let effects = summarize(&functions, &analysis, &arch_mips::O32)?;
+        let globals = aggregate(&analysis, &functions, &effects);
+        let cell = globals.pointer_cells.get(&CellKey {address: 4096, width: Width::B32});
+        assert_eq!(cell.is_some_and(|p| p.fields.contains_key(&(8, Width::B8))), expected);
+        if !expected { assert!(globals.pointer_cells.is_empty()); }
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_accesses_cluster_across_functions_without_claiming_gap_bytes() -> Result<(), String> {
     let (a, b, c) = (arm(0x1000), arm(0x1100), arm(0x1200));
     let functions = BTreeMap::from([

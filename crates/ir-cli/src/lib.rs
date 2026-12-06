@@ -10,6 +10,7 @@ use std::{
 };
 
 pub mod check;
+mod emit;
 pub mod format;
 pub mod inspect;
 pub mod n64;

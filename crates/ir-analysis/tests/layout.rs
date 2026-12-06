@@ -55,6 +55,7 @@ fn from_graph(graph: Graph) -> Result<Analysis, String> {
     let types = solve(&graph)?;
     let widths = (0..graph.count).map(|i| (Node(i), Width::B32)).collect();
     Ok(Analysis {
+        signed_pointer_word: None,
         types,
         widths,
         facts: BTreeMap::new(),

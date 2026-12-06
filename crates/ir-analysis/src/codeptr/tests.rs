@@ -560,3 +560,20 @@ fn a_raw_store_is_kept_when_its_zero_extended_value_is_an_entry() -> Result<(), 
     assert_eq!(stores(0x8000_2000), 0);
     Ok(())
 }
+
+#[test]
+fn narrow_store_survives_until_the_consumers_extension() -> Result<(), String> {
+    let f = parse("fn @producer() -> () {
+entry:
+    write_mem[bv16, be, align=2] 4096:bv64, 0x8000:bv16
+    ret
+}")?;
+    let ranges = analyze_verified_with_image(&f, None)?;
+    let known_pc = |pc| pc == 0xffff_ffff_ffff_8000;
+    let trampolines = BTreeMap::new();
+    let eval = Evaluations::new(&trampolines, 8);
+    let cx = Context { abi: &arch_mips::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
+        trampolines: &eval, indexed: &|_| None, constant: &|_| None };
+    assert_eq!(collect(&f, &ranges, &cx).stores, [(Location::cell(4096, 2, true), 0x8000)]);
+    Ok(())
+}

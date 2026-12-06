@@ -23,7 +23,7 @@ pub(super) use loops::Style;
 use helpers::{ExtraResult, ItemTable, Kind, R0, R1};
 pub(super) use helpers::SamplePlan;
 
-const FIXTURE_ELF: &[u8] = include_bytes!("data/thumb.elf");
+pub(super) const FIXTURE_ELF: &[u8] = include_bytes!("data/thumb.elf");
 const SAVE: u64 = 0x0200_0000;
 const OUT_X: u64 = 0x0200_0100;
 const OUT_Y: u64 = 0x0200_0104;

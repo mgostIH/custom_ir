@@ -7,7 +7,7 @@ mod record;
 mod tests;
 
 use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization::{self, Key, MAX_HELD_NODES}};
-use crate::{CallEdge, FunctionSummary};
+use crate::{CallEdge, EdgeKind, FunctionSummary};
 use ir_analysis::Pc;
 use arch_common::Abi;
 use ir_core::{ast::{BlockId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
@@ -333,6 +333,7 @@ struct CatalogEntry {
     trampoline: Option<ir_analysis::codeptr::Trampoline>,
     /// Code-pointer facts from the function's region analysis.
     code: Option<codeptr::Collected>,
+    code_discovery: codeptr::Discovered,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
 }
@@ -352,6 +353,7 @@ impl CatalogEntry {
             materialized_nodes: None,
             trampoline: None,
             code: None,
+            code_discovery: codeptr::Discovered::default(),
             dead: BTreeSet::new(),
         }
     }
@@ -382,6 +384,7 @@ impl CatalogEntry {
             let start = Instant::now();
             self.guarded = specialization::Catalog::inspect(f, abi);
             self.trampoline = ir_analysis::codeptr::Trampoline::recognize(f, abi);
+            self.code_discovery = codeptr::Discovered::new(entry, found, f);
             self.times.abstract_analysis += start.elapsed();
         }
         self.direct.extend(direct_calls(f));
@@ -393,32 +396,32 @@ impl CatalogEntry {
             });
             let term = block.and_then(|b| f.blocks.get(b.0 as usize)).map(|b| &b.term);
             let kind = match edge.evidence {
-                EdgeEvidence::Direct if term.and_then(destination) == Some(edge.target) => "direct",
-                EdgeEvidence::RomStatic { .. } if matches!(term, Some(Term::Call { .. })) => "static_call",
-                EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } => "static_local",
-                EdgeEvidence::SatExhaustive => "sat_local",
-                EdgeEvidence::ExternallyResolved { .. } => "resolver_local",
-                EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => "trace:branch",
-                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) if matches!(term, Some(Term::Call { .. })) => "trace:call",
-                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => "trace:entry",
-                EdgeEvidence::ObservedReturn => "trace:return",
+                EdgeEvidence::Direct if term.and_then(destination) == Some(edge.target) => EdgeKind::Direct,
+                EdgeEvidence::RomStatic { .. } if matches!(term, Some(Term::Call { .. })) => EdgeKind::StaticCall,
+                EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } => EdgeKind::StaticLocal,
+                EdgeEvidence::SatExhaustive => EdgeKind::SatLocal,
+                EdgeEvidence::ExternallyResolved { .. } => EdgeKind::ResolverLocal,
+                EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => EdgeKind::TraceBranch,
+                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) if matches!(term, Some(Term::Call { .. })) => EdgeKind::TraceCall,
+                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => EdgeKind::TraceEntry,
+                EdgeEvidence::ObservedReturn => EdgeKind::TraceReturn,
                 EdgeEvidence::ProjectHint { origin, kind } => match (origin, kind) {
-                    (TargetOrigin::Human, TargetKind::Call) => "human:call",
-                    (TargetOrigin::Human, TargetKind::Branch) => "human:branch",
-                    (TargetOrigin::Human, TargetKind::Entry) => "human:entry",
-                    (TargetOrigin::Observed, TargetKind::Call) => "trace:project_call",
-                    (TargetOrigin::Observed, TargetKind::Branch) => "trace:project_branch",
-                    (TargetOrigin::Observed, TargetKind::Entry) => "trace:project_entry",
+                    (TargetOrigin::Human, TargetKind::Call) => EdgeKind::HumanCall,
+                    (TargetOrigin::Human, TargetKind::Branch) => EdgeKind::HumanBranch,
+                    (TargetOrigin::Human, TargetKind::Entry) => EdgeKind::HumanEntry,
+                    (TargetOrigin::Observed, TargetKind::Call) => EdgeKind::TraceProjectCall,
+                    (TargetOrigin::Observed, TargetKind::Branch) => EdgeKind::TraceProjectBranch,
+                    (TargetOrigin::Observed, TargetKind::Entry) => EdgeKind::TraceProjectEntry,
                 },
             };
             self.edges.push(LocatedEdge {
                 site: block,
-                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind: kind.into(), reads: None, location: None },
+                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind, reads: None, location: None },
             });
         }
         // A canonical discovery provides a witnessed source for every direct call.
         let witnessed: BTreeSet<_> = self.edges.iter()
-            .filter(|e| e.wire.kind == "direct").filter_map(|e| e.site).collect();
+            .filter(|e| e.wire.kind == EdgeKind::Direct).filter_map(|e| e.site).collect();
         for &(block, target) in &self.direct {
             if !witnessed.contains(&block) {
                 self.wire.diagnostics.push(format!("direct call to {} lacks source provenance", address(target)));
@@ -437,11 +440,6 @@ fn informative(kind: &DiagnosticKind) -> bool {
     matches!(kind, DiagnosticKind::MachineReturn | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
 }
 
-fn independent_target(kind: &str) -> bool {
-    matches!(kind,
-        "static_call" | "human:call" | "human:entry" | "trace:call" | "trace:entry"
-        | "trace:project_call" | "trace:project_entry")
-}
 
 fn collect_catalog(
     entries: &BTreeMap<Address, String>,
@@ -482,7 +480,7 @@ fn collect_catalog(
         peaks.sample("catalog",Some(entry),1);
         // Hints and witnessed external entries can add independent roots. They
         // never contribute a call graph edge or strengthen a caller's semantics.
-        let additional = item.edges.iter().filter(|e| independent_target(&e.wire.kind))
+        let additional = item.edges.iter().filter(|e| e.wire.kind.independent_target())
             .map(|e| Address::from(e.wire.target));
         for callee in item.direct.iter().map(|&(_, target)| target).chain(additional) {
             if admitted.len() < limits.max_functions && admitted.insert(callee) {
@@ -595,8 +593,8 @@ fn finalize(
         }
         for edge in std::mem::take(&mut item.edges) {
             let mut wire = edge.wire;
-            if wire.kind == "direct" && !indices.get(&wire.target.into()).is_some_and(|&i| available[i]) {
-                wire.kind = "direct_external".into();
+            if wire.kind == EdgeKind::Direct && !indices.get(&wire.target.into()).is_some_and(|&i| available[i]) {
+                wire.kind = EdgeKind::DirectExternal;
             }
             item.wire.calls.push(wire);
         }
@@ -849,7 +847,7 @@ fn build_cached(
         // only witnessed or hinted as an entry, are not aggregated (as at indirect sites
         // below): caller-dead conclusions for their targets would not cover them.
         let computed = item.edges.iter()
-            .filter(|e| independent_target(&e.wire.kind))
+            .filter(|e| e.wire.kind.independent_target())
             .map(|e| (e.site, Address::from(e.wire.target)))
             .filter(|&(site, target)| !site.is_some_and(|block| item.direct.contains(&(block, target))))
             .map(|(_, target)| target);
@@ -918,7 +916,7 @@ fn build_cached(
                         }
                     }
                     for edge in &mut item.edges {
-                        if matches!(edge.wire.kind.as_str(), "direct" | "static_call" | "trace:call" | "trace:project_call" | "human:call")
+                        if edge.wire.kind.is_call()
                             && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
                             edge.wire.reads = Some(regs.clone());
                         }
@@ -929,7 +927,7 @@ fn build_cached(
                     if summary.delegated_accesses.iter().any(|d| d.access.source.is_none()) {
                         let mut sites = BTreeMap::new();
                         for edge in &item.edges {
-                            if edge.wire.kind == "direct" && let Some(block) = edge.site {
+                            if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
                                 sites.entry((block.0, edge.wire.target))
                                     .and_modify(|pc| {
                                         if *pc != Some(edge.wire.source) { *pc = None; }
@@ -949,7 +947,7 @@ fn build_cached(
                     summary.diagnostics.append(&mut item.wire.diagnostics);
                     item.wire = summary;
                     let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &evaluations };
-                    item.code = Some(codeptr::collect(a, &fs[&a], &analysis, &sources, &shared));
+                    item.code = Some(codeptr::collect(a, &fs[&a], &analysis, &sources, &shared, std::mem::take(&mut item.code_discovery)));
                     item.times.aggregation += start.elapsed();
                 }
                 for a in &wanted {
@@ -1102,6 +1100,7 @@ fn build_cached(
     for (a, edges) in joined.edges {
         catalog[indices[&a]].wire.calls.extend(edges);
     }
+    for (a, sites) in joined.records { catalog[indices[&a]].wire.indirect_sites = Some(sites); }
     profile.indirect = joined.profile;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
     Ok(finalize(catalog, &indices, &caller_use, &shared, profile))

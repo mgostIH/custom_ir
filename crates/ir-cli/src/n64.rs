@@ -27,6 +27,11 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      [--rom PATH | --fixture] [--entry HEX] [--max-functions N]\n\
                      --help, -h: print usage.\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
+                     --export-ir FILE: write the selected root as parseable ir-core text before type inference.\n\
+                     --symbol NAME: select a named project entry. --verbose: detailed brief header.\n\
+                     --index FILE: annotate brief from a matched index (report only).\n\
+                     --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
+                     --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
                      --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
@@ -48,6 +53,7 @@ struct Scan<'a> {
     rom: Option<&'a image::Image>,
     frame: FrameContract,
     bound: Option<&'a ir_analysis::project::BoundSummaries>,
+    index: Option<&'a brief::CalleeIndex>,
 }
 
 impl Scan<'_> {
@@ -79,6 +85,9 @@ struct Output {
     format: Format,
     view: IrView,
     emit_ir: bool,
+    export_ir: Option<PathBuf>,
+    verbose: bool,
+    aligned: bool,
     slices: Vec<String>,
     slice_only: bool,
     summary_only: bool,
@@ -99,6 +108,56 @@ fn address(s: &str) -> Result<Address, String> {
     Ok(Address { context: MIPS, pc })
 }
 
+/// Prepare the same canonical root as inspection, without admitting mutable
+/// boot payload as a constant table or following calls into other functions.
+pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool)
+    -> Result<(ir_core::ast::Function, Address, String), String> {
+    let root = address(at)?;
+    let image = image::Image::parse(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)?;
+    let digest = dossier::sha1_hex(image.sha1);
+    let project = project.map(Project::load).transpose()?;
+    let span = image.kernel_range();
+    let ranges = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
+    let clipped = if let Some(p) = &project {
+        p.check_image(&digest, "mips", "o32")?;
+        if p.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
+            return Err("unsupported precise-faults project contract".into());
+        }
+        Some(p.intersect_code(&ranges))
+    } else { None };
+    let code = clipped.as_deref().unwrap_or(&ranges);
+    if code_end(code, root).is_none() { return Err("entry outside admitted boot code".into()); }
+    let decode = |addr| match code_end(code, addr) {
+        Some(end) => image.decode_with_contract(addr, Some(end), aligned), None => Ok(None),
+    };
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let mut discovery = match project {
+        Some(p) => p.discover(&[root], &O32, &[], limits, decode, None)?,
+        None => discover(&[root], &O32, &[], limits, decode, None)?,
+    };
+    let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
+    if aligned {
+        // A path query may project away an unused memory operation. Do not
+        // offer witnesses under an omitted alignment guard unless all those
+        // guards already hold. Otherwise the lossless CFG is the checkable view.
+        use ir_core::ast::{BlockId,Op};
+        let facts = ir_analysis::value::analyze(&function)?;
+        for (n,block) in function.blocks.iter().enumerate() {
+            let at = BlockId(n as u32);
+            if !facts.reachable(at) { continue; }
+            for inst in &block.insts {
+                if let Op::ReadMem(access) = inst.op && access.align > 1 {
+                    let mask = u64::from(access.align - 1);
+                    if !facts.operand(at, &inst.args[0]).and_then(|v| v.known_bits()).is_some_and(|(z,_)| z & mask == mask) {
+                        return Err(format!("load alignment at bb{n} is not proved; check the lossless body without --assume-aligned-loads"));
+                    }
+                }
+            }
+        }
+    }
+    Ok((function, root, digest))
+}
+
 fn inspect(
     out: &mut impl Write,
     roots: &[Address],
@@ -114,7 +173,7 @@ fn inspect(
             "Root {:#018x}; limits: {} functions, {} lifted blocks/function, {} indirect targets/site",
             entry.pc, limits.max_functions, limits.max_blocks_per_function, limits.max_indirect_targets
         )?;
-    } else if output.format == Format::Brief {
+    } else if output.format == Format::Brief && output.verbose {
         writeln!(out, "Root {:#018x}", entry.pc)?;
     }
     let d = scan.discover(roots, limits, &mut decode)?;
@@ -123,11 +182,28 @@ fn inspect(
     let support=ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
         |entries,limits|discover(entries,&O32,scan.image.readonly,limits,&mut decode,None));
     let prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
-    let analysis=prepared.analyze(&O32,100_000,frame,scan.image.readonly)?;
+    if let Some(path) = &output.export_ir {
+        return Ok(crate::emit::export(path, entry, &prepared)?);
+    }
+    if output.emit_ir && output.format == Format::Text {
+        writeln!(out, "// view={view:?}; {}; aligned_loads={}", scan.image.origin, output.aligned)?;
+        return Ok(crate::emit::functions(out, &prepared, &d, scan.project.map(|p|&p.entries))?);
+    }
+    let analysis = match prepared.analyze(&O32,100_000,frame,scan.image.readonly) {
+        Err(reason) if output.emit_ir && !output.summary_only && output.slices.is_empty() => return Ok(crate::emit::without_analysis(out,&prepared,&d,output.format,&reason)?),
+        result => result?,
+    };
     let mut input = Input {
         functions:&prepared.functions, provenance:&prepared.provenance, view, frame, ..dossier::input(&d, &analysis, limits, scan.image)
     };
+    let compact;
+    if output.format == Format::Brief && !output.verbose {
+        compact = format!("{} root={:#018x} image={} contract={}", input.module, entry.pc, scan.image.digest.unwrap_or("none"), scan.image.origin);
+        input.module = &compact;
+    }
     input.supplements.emit_ir = output.emit_ir;
+    input.supplements.index = scan.index;
+    input.supplements.assume_aligned_loads = output.aligned;
     input.supplements.project = scan.project;
     input.supplements.summary = prepared.summary.as_ref();
     input.supplements.names = scan.project.map(|project| &project.entries);
@@ -141,19 +217,15 @@ fn inspect(
         Format::Brief => {
             let mut focus = Vec::new();
             let mut unmatched = Vec::new();
-            if output.slices.is_empty() {
-                focus.extend(dossier::root_focus(&input, entry));
-            } else {
                 for seed in &output.slices {
                     let requests = query_focus(&input, &[entry], seed)?;
                     if requests.is_empty() { unmatched.push(seed); }
                     focus.extend(requests);
                 }
-            }
             input.supplements.focus = &focus;
             input.supplements.slice_only = output.slice_only;
             input.supplements.summary_only = output.summary_only;
-            brief::write(out, &input)?;
+            brief::write_with_verbosity(out, &input, output.verbose)?;
             for seed in unmatched {
                 writeln!(out, "Focus {seed}: no matching site in the reported L1")?;
             }
@@ -193,6 +265,9 @@ pub fn run(
     let mut fixture = false;
     let mut format = None;
     let mut emit_ir = false;
+    let (mut symbol, mut index_file, mut export_ir) = (None, None, None);
+    let (mut verbose, mut immutable) = (false, false);
+    let mut aligned = false;
     let mut slices = Vec::new();
     let mut slice_only = false;
     let mut summary_only = false;
@@ -213,6 +288,12 @@ pub fn run(
                     .ok_or("--format needs text, brief or dossier")?);
             }
             Some("--emit-ir") if !emit_ir => emit_ir = true,
+            Some("--export-ir") if export_ir.is_none() => export_ir = Some(PathBuf::from(args.next().ok_or("--export-ir requires a path")?)),
+            Some("--index") if index_file.is_none() => index_file = Some(PathBuf::from(args.next().ok_or("--index requires a path")?)),
+            Some("--verbose") if !verbose => verbose = true,
+            Some("--immutable-boot-payload") if !immutable => immutable = true,
+            Some("--assume-aligned-loads") if !aligned => aligned = true,
+            Some("--symbol") if symbol.is_none() => symbol = Some(args.next().and_then(|s| s.into_string().ok()).ok_or("--symbol needs a name")?),
             Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
                 .filter(|seed| !seed.starts_with("--")).ok_or("--slice requires a selector")?),
             Some("--slice-only") => slice_only = true,
@@ -276,11 +357,19 @@ pub fn run(
             (selected, false) => selected.unwrap_or(IrView::Canonical),
         },
         emit_ir,
+        export_ir, verbose, aligned,
         slices,
         slice_only,
         summary_only,
     };
-    if index.index_out.is_some() && (format.is_some() || emit_ir || output.view != IrView::Canonical
+    if immutable && fixture { return Err("--immutable-boot-payload requires --rom (fixture image already immutable)".into()); }
+    if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
+    if (verbose || index_file.is_some()) && output.format != Format::Brief { return Err("--verbose and --index require --format brief".into()); }
+    if (aligned || immutable || use_summaries) && output.export_ir.is_some() { return Err("standalone IR export cannot encode conditional load, summary or immutable-payload assumptions".into()); }
+    if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
+        return Err("--export-ir requires a separate text inspection".into());
+    }
+    if index.index_out.is_some() && (format.is_some() || emit_ir || aligned || output.view != IrView::Canonical
         || !output.slices.is_empty() || output.slice_only || output.summary_only) {
         return Err("--index-all uses the canonical L1 view and cannot emit inspection formats, IR or slices".into());
     }
@@ -326,11 +415,13 @@ pub fn run(
         }
         Boot::Rom(rom) => {
             let span = rom.kernel_range();
+            let len = (span.end - span.start) as usize;
+            fixture_readonly = [(span.start, &rom.normalized[image::BOOT_START..image::BOOT_START + len])];
             rom_code = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
             (Some(rom), ImageMapping {
                 guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start,
-            }, rom_code.as_slice(), &[][..], "n64_rom_normalized_z64_boot_decode_only",
-             Some(dossier::sha1_hex(rom.sha1)))
+            }, rom_code.as_slice(), if immutable { fixture_readonly.as_slice() } else { &[][..] },
+             if immutable { "immutable_boot_payload" } else { "n64_rom_normalized_z64_boot_decode_only" }, Some(dossier::sha1_hex(rom.sha1)))
         }
     };
     let mut project = index.project.as_deref().map(Project::load).transpose()?;
@@ -339,6 +430,12 @@ pub fn run(
         if project.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
             return Err("custom-ir n64 discovery does not support the precise-faults project contract".into());
         }
+    }
+    if let Some(name) = symbol {
+        let p = project.as_ref().ok_or("--symbol requires --project")?;
+        let mut matches = p.entries.keys().copied().filter(|&at| p.function_name(at) == Some(&name));
+        entry = Some(matches.next().ok_or_else(|| format!("unknown project entry {name:?}"))?);
+        if matches.next().is_some() { return Err(format!("ambiguous project entry {name:?}").into()); }
     }
     let root = entry.unwrap_or(mapping.guest);
     if code_end(code, root).is_none() {
@@ -392,9 +489,16 @@ pub fn run(
             bytes.get(offset..).and_then(|b|b.get(..usize::try_from(len).ok()?)).ok_or_else(||"N64 summary bytes unavailable".into())
         })?)
     } else {None};
-    let scan = Scan { image, project, rom, frame, bound:bound.as_ref() };
+    let matched = index_file.map(|path| -> Result<_, Box<dyn Error>> {
+        Ok(brief::CalleeIndex::read(std::io::BufReader::new(fs::File::open(path)?),
+            image.digest.ok_or("index requires image digest")?, "mips", "o32")?)
+    }).transpose()?;
+    if matched.as_ref().is_some_and(|s| s.has_contract("immutable_boot_payload") != immutable) {
+        return Err("snapshot immutable boot payload contract differs from the live view".into());
+    }
+    let scan = Scan { image, project, rom, frame, bound:bound.as_ref(), index: matched.as_ref() };
     let mut roots = vec![root];
-    if let Some(project) = project {
+    if let Some(project) = project && (entry.is_none() || index.index_out.is_some()) {
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));
     }
     let decode = |addr| {
@@ -405,8 +509,8 @@ pub fn run(
             None
         };
         match &boot {
-            Boot::Fixture(bytes) => fixture::decode(bytes, addr, ceiling),
-            Boot::Rom(rom) => rom.decode(addr, ceiling),
+            Boot::Fixture(bytes) => fixture::decode_with_contract(bytes, addr, ceiling, aligned),
+            Boot::Rom(rom) => rom.decode_with_contract(addr, ceiling, aligned),
         }
     };
     if index.index_out.is_some() {
@@ -470,7 +574,7 @@ pub fn run(
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());
     }
-    if output.format != Format::Dossier {
+    if (output.format != Format::Brief || verbose) && output.format != Format::Dossier && output.export_ir.is_none() {
         if let Some(rom) = rom {
             let digest = image.digest.ok_or("missing ROM digest")?;
             writeln!(out, "ROM order: {}; normalized .z64 SHA-1: {digest}", rom.order)?;
@@ -484,7 +588,9 @@ pub fn run(
                 "Header entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
                 rom.entry.pc, mapping.file_offset + mapping.len, rom.entry.pc, rom.entry.pc + mapping.len
             )?;
-            if matches!(output.view, IrView::Clean { .. }) && frame == FrameContract::AbiPrivateLocals {
+            if immutable {
+                writeln!(out, "Contract: immutable mapped boot payload (explicit); no DMA overlays or TLB aliases.")?;
+            } else if matches!(output.view, IrView::Clean { .. }) && frame == FrameContract::AbiPrivateLocals {
                 writeln!(
                     out,
                     "Analyzing startup bytes; ABI entry SP alignment is an analysis precondition, not boot evidence. No immutable RDRAM, initial register values, DMA overlays or TLB aliases."
@@ -644,7 +750,7 @@ mod tests {
         assert!(snapshot.header.contracts.iter().any(|c| c == "reachable_mapped_boot_only_no_rom_scan"));
         let boot = snapshot.functions.iter().find(|f| f.entry.1 == root).ok_or("missing boot root")?;
         assert!(boot.local_unresolved, "project evidence cannot prove the unresolved transfer");
-        for (target, kind) in [(root + 16, "human:branch"), (root + 24, "trace:project_call")] {
+        for (target, kind) in [(root + 16, ir_index::EdgeKind::HumanBranch), (root + 24, ir_index::EdgeKind::TraceProjectCall)] {
             assert!(boot.calls.iter().any(|edge| edge.source.1 == root + 8
                 && edge.target.1 == target && edge.kind == kind));
         }
@@ -666,7 +772,6 @@ mod tests {
         let (brief, err) = cli(&args)?;
         assert!(err.is_empty());
         assert_eq!(brief, cli(&args)?.0);
-        assert!(brief.starts_with("Offline VR4300 O32 fixture"));
         assert!(brief.contains("read_reg[$sp"));
         assert!(brief.contains("$ra"));
         assert!(brief.contains("@0xffffffff80001014")); // Actual JAL.
@@ -724,9 +829,8 @@ mod tests {
         assert!(text.contains("$ra") && !text.contains("$$ra"));
         assert!(!text.contains("read_reg[$sp"));
         let (with_ir, _) = cli(&["--fixture", "--emit-ir"])?;
-        assert!(with_ir.starts_with(&text));
-        assert!(with_ir.contains("read_reg[$sp"));
-        assert!(with_ir.contains("@0xffffffff80001014"));
+        assert!(with_ir.contains("read_reg[29,") && !with_ir.contains("read_reg[$sp"));
+        assert!(!with_ir.contains("Call graph:"), "IR-only output does not request type inference");
         Ok(())
     }
 

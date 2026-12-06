@@ -4,8 +4,9 @@
 //! witness only where the projection is exact. Limits never imply either answer.
 use std::collections::BTreeMap;
 
-use ir_analysis::{frame::Frame, value::ValueAnalysis};
+use ir_analysis::{frame::Frame, value::ValueAnalysis, view::PreparedFunction};
 use ir_core::ast::{BlockId, Bits, Function, Op, Operand, RegId, Width};
+use ir_core::provenance::Site;
 use ir_passes::ReadOnlyImage;
 pub use num_bigint::BigInt;
 use sat_smt::{Model, Term};
@@ -122,19 +123,35 @@ pub struct InputReply {
     pub value: Bits,
 }
 
-/// The function, its analysis, and the memory contracts a check runs under. `facts`
-/// and `frame` must describe `function`; `readonly` must be genuinely immutable.
+/// A prepared function and a separate per-query budget. No independently
+/// supplied analysis or memory contract can certify another function.
+///
+/// ```compile_fail
+/// # fn mismatch(live: &ir_core::ast::Function, dead: &ir_analysis::value::ValueAnalysis,
+/// #             image: &ir_passes::ReadOnlyImage<'_>) {
+/// # use ir_sat::{check::Scope, path::Limits};
+/// let _ = Scope { function: live, facts: dead, readonly: image, frame: None,
+///                 ordinary_ram: false, limits: Limits::default() };
+/// # }
+/// ```
 #[derive(Clone, Copy)]
 pub struct Scope<'a, 'i> {
-    pub function: &'a Function,
-    pub facts: &'a ValueAnalysis,
-    pub readonly: &'a ReadOnlyImage<'i>,
-    pub frame: Option<&'a Frame>,
-    /// Memory is ordinary byte RAM: a read sees the initial or last written bytes, not
-    /// a device's reply. A private `frame` asserts this too. Only the dependence query
-    /// uses it (both runs share fixed-address entry bytes).
-    pub ordinary_ram: bool,
-    pub limits: Limits,
+    prepared: &'a PreparedFunction<'a, 'i>,
+    limits: Limits,
+}
+
+impl<'a, 'i> Scope<'a, 'i> {
+    pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
+        Self { prepared, limits }
+    }
+
+    pub fn function(&self) -> &'a Function { self.prepared.function() }
+    pub fn facts(&self) -> &'a ValueAnalysis { self.prepared.facts() }
+    pub fn readonly(&self) -> &'a ReadOnlyImage<'i> { self.prepared.readonly() }
+    pub fn frame(&self) -> Option<&'a Frame> { self.prepared.frame() }
+    pub fn limits(&self) -> Limits { self.limits }
+    /// Only dependence queries couple ordinary initial RAM between two runs.
+    pub(crate) fn ordinary_ram(&self) -> bool { self.prepared.ordinary_ram() }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,13 +166,13 @@ pub enum Verdict {
 
 /// Whether the terminator of `at` is reachable from entry.
 pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
-    if scope.function.blocks.get(at.0 as usize).is_none() {
+    if scope.function().blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
-    if !scope.facts.reachable(at) {
+    if !scope.facts().reachable(at) {
         return Ok(Verdict::Proved);
     }
-    let params: Vec<Operand> = scope.function.params.iter().map(|p| Operand::Value(p.id)).collect();
+    let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
     search(scope, at, &outputs, 0, |_, _| None)
 }
@@ -164,7 +181,7 @@ pub fn reach(scope: &Scope<'_, '_>, at: BlockId) -> Result<Verdict, String> {
 /// reaching it. `Witnessed` is a counterexample with both compared values. The
 /// comparison is checked against the declared widths even where `at` is unreachable.
 pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, rhs: Rhs<'_>) -> Result<Verdict, String> {
-    let f = scope.function;
+    let f = scope.function();
     if f.blocks.get(at.0 as usize).is_none() {
         return Err(format!("block {} does not exist", at.0));
     }
@@ -183,7 +200,7 @@ pub fn assert(scope: &Scope<'_, '_>, at: BlockId, operand: &Operand, cmp: Cmp, r
             }
         }
     }
-    if !scope.facts.reachable(at) {
+    if !scope.facts().reachable(at) {
         return Ok(Verdict::Proved);
     }
     let params: Vec<Operand> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
@@ -280,8 +297,8 @@ fn search(
     checked: usize,
     bad: impl FnOnce(&mut Queries, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
-    let &Scope { function: f, facts, readonly, frame, limits, .. } = scope;
-    let encoded = path::encode(f, facts, at, outputs, readonly, frame, limits)?;
+    let limits = scope.limits();
+    let encoded = path::encode_site(scope, Site::Term(at), outputs, false, None)?;
     if let Some(why) = encoded.unknown() {
         return Ok(Verdict::Unknown(why));
     }
