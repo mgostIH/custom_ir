@@ -50,7 +50,7 @@ pub(super) fn project(
     }
 
     // Solved subtypes may name closure hubs: they only relay (weak) reachability.
-    let mut connected = vec![Vec::new(); solved.nodes];
+    let mut connected = Disjoint::new(solved.nodes);
     let mut reverse = vec![Vec::new(); solved.nodes];
     for (a, b) in solved
         .subtypes
@@ -58,15 +58,16 @@ pub(super) fn project(
         .copied()
         .chain(g.affines.iter().map(|a| (a.base, a.result)))
     {
-        connected[a.0].push(b.0);
-        connected[b.0].push(a.0);
+        connected.join(a.0, b.0);
         reverse[b.0].push(a.0);
     }
     for &(base, _, target) in &g.fields {
-        connected[base.0].push(target.0);
-        connected[target.0].push(base.0);
+        connected.join(base.0, target.0);
     }
-    let reachable = reachable(&connected, roots.iter().map(|n| n.0));
+    let mut reachable = vec![false; solved.nodes];
+    for root in &roots { reachable[connected.find(root.0)] = true; }
+    let reachable: Vec<_> = (0..g.count).map(|i| reachable[connected.find(i)]).collect();
+    drop(connected);
     let mut live = vec![false; g.count];
     for &root in &roots {
         live[root.0] = true;
@@ -83,6 +84,7 @@ pub(super) fn project(
             .enumerate()
             .filter_map(|(n, &yes)| yes.then_some(n)),
     );
+    drop(reverse);
     let affines: Vec<_> = g
         .affines
         .iter()

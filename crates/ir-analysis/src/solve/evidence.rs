@@ -8,7 +8,7 @@ pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) 
         if origins.is_empty() {
             seeds.push((None, node, claim));
         } else {
-            seeds.extend(origins.iter().map(|&origin| (Some(origin), node, claim)));
+            seeds.extend(origins.iter().map(|origin| (Some(origin), node, claim)));
         }
     }
     // Raw programmatic inputs may provide directional tags without explicit claims.
@@ -41,14 +41,11 @@ pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) 
     // cannot survive at any successor through that node. Each retained origin
     // visits a node and its edges at most once, even in a recursive region.
     seeds.sort_unstable();
-    let mut required = BTreeMap::<Node, Vec<Node>>::new();
-    if seeds
-        .iter()
-        .any(|&(_, _, claim)| claim.direction == Direction::Requires)
-    {
-        for &(sub, sup) in subtypes {
-            required.entry(sup).or_default().push(sub);
-        }
+    let mut required = vec![Vec::new(); types.len()];
+    let mut produced = vec![Vec::new(); types.len()];
+    for &(sub, sup) in subtypes {
+        required[sup.0].push(sub);
+        produced[sub.0].push(sup);
     }
     let mut filtered = BTreeMap::<(Node, Tag), Vec<Node>>::new();
     for a in &g.affines {
@@ -70,18 +67,10 @@ pub(super) fn propagate(g: &Graph, subtypes: &Subtypes, types: &mut [Inferred]) 
                     && matches!(claim.tag, Tag::Signed | Tag::Unsigned)));
         pending.push(seed);
         while let Some(node) = pending.pop() {
-            if record(&mut types[node.0], claim, origin) {
+            if record(&mut types[node.0], claim, origin.copied()) {
                 match claim.direction {
-                    Direction::Requires => {
-                        if let Some(next) = required.get(&node) {
-                            pending.extend(next);
-                        }
-                    }
-                    Direction::Produces => pending.extend(
-                        subtypes
-                            .range((node, Node(0))..=(node, Node(usize::MAX)))
-                            .map(|&(_, sup)| sup),
-                    ),
+                    Direction::Requires => pending.extend(&required[node.0]),
+                    Direction::Produces => pending.extend(&produced[node.0]),
                 }
                 if use_filtered && let Some(next) = filtered.get(&(node, claim.tag)) {
                     pending.extend(next);
