@@ -680,3 +680,31 @@ boot payload changes which loads and branches survive folding; it is a
 different assumption and population, not a strictly more precise analysis of
 the default population. Text `--emit-ir` produced 2,301 functions (41,844,634
 bytes) from the default whole closure without type inference.
+
+## 10. Round 8: bounded comparisons
+
+These are paired single-root observations, **not** a rerun of §9's 2,300-root
+SM64 profile. R7 is the handoff source at `28d4308284`, rebuilt separately.
+R8 is the release identified in [REPORT](REPORT.md#round-8-what-crosses-a-call).
+Both use the same normalized ROM (`9bef1128717f958171a4afac3ed78ee2bb4e86ce`).
+
+| Boot memory contract | FP leaf `0x802a3634`: inputs → possible outputs | Switch `0x802abc04`: ROM-static local jump edges |
+|---|---|---:|
+| R7 default | none → none | Unresolved; immutable bytes unavailable |
+| R8 default | `$f4,$f12,$fcsr` → `$f0,$f4,$fcsr` | 0 |
+| R8 explicit 20 bytes | same as R8 default | 5 |
+| R8 whole boot payload | same as R8 default | 5 |
+
+The explicit contract selected `[0xffffffff80337974, 0xffffffff80337988)`,
+the five indexed words read by the switch. All five edges had the resolver's
+`residual_exhaustive` flag. This is a result **under the stated assumption**,
+not section discovery or proof that RDRAM never changes. The selected-range
+dossier had no extra immutable literal; the whole-payload dossier had one.
+This does not measure image-wide pointer-cell counts or computed-call coverage.
+
+In Emerald, all 13 strided access annotations in `DestroyTask` already used
+scale 40 on R7; all 13 still do on R8. That observation does not justify
+rewriting unrelated scale-8 observations as scale 40. On `ModifyStatByNature`,
+the benchmark's structured-event consumer counted **one** `__udivsi3` receipt
+application, unguarded, with no refusal. This smoke exercises the accounting,
+not a 452-caller comparison. No C sources from either game were used.

@@ -96,24 +96,32 @@ equivalence **and termination under the stated contract**. A partial inductive
 proof, a fuzz pass and a concrete replay match do not pass that gate. An exported
 receipt belongs to one image and function extent; the `.ir` specification can be
 re-proved on another build. `verify --scaffold-contract --elf ELF --rom ROM
---symbol NAME` prints an editable starting point, not verified preconditions.
+--symbol NAME` can suggest literal-pool `from_rom` entries and a private stack
+window. These are editable starting values, not verified preconditions.
 GBA contracts admit only physical EWRAM/IWRAM as byte-writable RAM. I/O writes
 require an MMIO declaration; RAM mirrors, saves, cartridge GPIO and the EEPROM
 window are not ordinary bytes. `from_rom` requires matched backing bytes.
 
 `inspect --emit-ir` and `n64 --emit-ir` in text mode do not run type inference.
 Use `--export-ir FILE` for a single parseable function. `check --format json`
-reports path observations, not whole-function equivalence. For O32 use
-`check --n64 --rom ROM --entry ADDR`; quote register operands such as
-`'bb0:$v0'` in the shell. Load checks keep their trap branches by default.
-`n64 --immutable-boot-payload` is an explicit assumption about **mapped RDRAM**,
-not a property established by hashing the ROM file.
+reports path observations, not whole-function equivalence. Its `receipt_applications`,
+`guards` and `retained_calls` distinguish replacing a call from proving its guard.
+`--bounds return:r0` selects a unique explicit or frame-proved exit; choose `bbN`
+when exits are ambiguous. For O32 use `check --n64 --rom ROM --entry ADDR`;
+quote operands such as `'return:$v0'` in the shell. Load checks keep their trap branches.
+
+N64 boot memory is mutable by default. To assume only selected bytes immutable,
+use `--project DIR` with `"immutable-boot-ranges"` in the manifest's `contracts`
+and `"memory": [{"start": …, "end": …, "kind": "immutable"}]`. Supply integer
+guest addresses in the sign-extended boot mapping; `end` is exclusive. This
+assumption is about mapped RDRAM, not about the ROM file. The broader
+`--immutable-boot-payload` also freezes boot-time copies of writable data.
 
 `query INDEX --indirect-sites` includes sites with no recovered destination.
 `--open-only`, `--origin`, and `--witness-limit` restrict the listing. Snapshot
-evidence in a brief is an annotation, not an extra live proof premise. See
-[PROFILE §9](PROFILE.md#9-round-7-site-coverage-and-o32-pointer-cells) for
-coverage and the cost of each contract.
+evidence in a brief annotates live machine sites; it is not a proof premise.
+`--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
+for a measured example of choosing a narrower contract.
 
 ### Real Emerald ROM
 
@@ -207,6 +215,10 @@ return address the contract fixed, and refuses otherwise.
 refuses fuzz receipts, keeps a call whose continuation reads an unmodeled
 output, and reports a precondition it cannot prove statically as holding, may
 fail (with a witness) or unknown at the guarded original call.
+Exact receipts may discharge non-private reads only for sealed immutable bytes
+of the same image at the same guest addresses. A caller proof must also declare
+those bytes fixed and read-only. Unknown reads, non-private writes, RAM reads
+and potentially trapping spec loads do not qualify.
 `verify --callee-summary DIR` proves a real function with the receipts
 substituted. Two SAT queries come first: no contract input reaches a guarded
 fallback call (else `SUMMARY PRECONDITION MAY FAIL` with a replayed witness,
@@ -215,6 +227,11 @@ observe what the receipts do not preserve are refused; the proof covers the ABI
 projection only. With `--proof-dir DIR` every obligation and miter refutation is
 written as CNF/DRAT, checked by the in-repo checker, and bound by
 `proof-manifest.json`, which is written last.
+In v2, `contract_sha1` hashes the UTF-8 compact JSON `contract` object with
+sorted object keys, no ASCII escaping and array order preserved. Hash the
+effective contract in the verdict, not the input template: `from_rom` has been
+expanded and checked loop annotations are included. Receipt entries pair a
+`[context, pc]` address with a digest.
 
 `check --sink trap|device|indirect|block:bbN` decides, for each such site,
 whether it is reachable (replayed witness) or not, and reports its operands'
