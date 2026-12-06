@@ -500,6 +500,7 @@ impl Manifest {
             match contract.as_str() {
                 "abi-private-locals" | "strict-flat-memory" | "normal" | "precise-faults" | "private-stack-mem2reg" => {}
                 "assume-aligned-loads" if self.isa == "gba" => {}
+                "immutable-boot-ranges" if self.isa == "mips" => {}
                 _ => return Err(format!("unknown or incompatible contract {contract:?}")),
             }
         }

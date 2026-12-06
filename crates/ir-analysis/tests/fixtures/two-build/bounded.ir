@@ -1,0 +1,7 @@
+fn @bounded(%count: bv32) -> bv32 { entry:
+  %n: bv32 = and %count, 7:bv32
+  %next: bv32 = add %n, 1:bv32
+  %twice: bv32 = mul %n, %next
+  %sum: bv32 = lshr %twice, 1:bv32
+  ret %sum
+}

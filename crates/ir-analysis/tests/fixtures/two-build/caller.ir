@@ -1,5 +1,12 @@
 fn @caller(%x: bv32) -> (bv32) { entry:
-  %v: bv32 = xor %x, 0x12345678:bv32
+  %index: bv32 = and %x, 3:bv32
+  %is0: bv1 = eq %index, 0:bv32
+  %is1: bv1 = eq %index, 1:bv32
+  %is2: bv1 = eq %index, 2:bv32
+  %high: bv32 = select %is2, 0x89abcdef:bv32, 0x10203040:bv32
+  %rest: bv32 = select %is1, 0x87654321:bv32, %high
+  %key: bv32 = select %is0, 0x12345678:bv32, %rest
+  %v: bv32 = xor %x, %key
   %next: bv32 = add %v, 1:bv32
   ret %next
 }

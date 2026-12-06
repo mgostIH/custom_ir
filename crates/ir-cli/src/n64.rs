@@ -31,6 +31,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      --symbol NAME: select a named project entry. --verbose: detailed brief header.\n\
                      --index FILE: annotate brief from a matched index (report only).\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
+                     --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
                      --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
@@ -108,6 +109,27 @@ fn address(s: &str) -> Result<Address, String> {
     Ok(Address { context: MIPS, pc })
 }
 
+// Manifest memory entries normally only *restrict* independently admitted bytes.
+// Grant immutability to boot RAM only under the separate, image-bound opt-in.
+type BootSpans<'a> = Vec<(u64, &'a [u8])>;
+fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) -> Result<Option<BootSpans<'a>>, String> {
+    let Some(project) = project.filter(|p| p.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges")) else {
+        return Ok(None);
+    };
+    let rom = rom.ok_or("immutable-boot-ranges requires a boot ROM")?;
+    let span = rom.kernel_range();
+    let mut admitted = Vec::new();
+    for r in project.manifest.memory.iter().filter(|r| r.kind == ir_analysis::project::MemoryKind::Immutable) {
+        if r.start < span.start || r.end > span.end {
+            return Err(format!("immutable range [{:#x}, {:#x}) outside mapped boot payload", r.start, r.end));
+        }
+        let start = image::BOOT_START + (r.start - span.start) as usize;
+        admitted.push((r.start, &rom.normalized[start..start + (r.end - r.start) as usize]));
+    }
+    if admitted.is_empty() { return Err("immutable-boot-ranges needs at least one immutable memory range".into()); }
+    Ok(Some(admitted))
+}
+
 /// Prepare the same canonical root as inspection, without admitting mutable
 /// boot payload as a constant table or following calls into other functions.
 pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool)
@@ -122,6 +144,9 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
         p.check_image(&digest, "mips", "o32")?;
         if p.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
             return Err("unsupported precise-faults project contract".into());
+        }
+        if boot_subranges(Some(p), Some(&image))?.is_some() {
+            return Err("check --n64 does not model an immutable boot-RAM contract".into());
         }
         Some(p.intersect_code(&ranges))
     } else { None };
@@ -472,11 +497,27 @@ pub fn run(
     }
     let readonly = project.filter(|p| !base_readonly.is_empty() && !p.manifest.memory.is_empty())
         .map(|p| p.readonly(base_readonly));
+    let subranges = boot_subranges(project, rom)?;
+    if subranges.is_some() && output.export_ir.is_some() {
+        return Err("standalone IR export cannot encode project boot-range assumptions".into());
+    }
+    if immutable && subranges.is_some() {
+        return Err("--immutable-boot-payload conflicts with the project's immutable-boot-ranges contract".into());
+    }
+    let range_key = subranges.as_ref().map(|spans| {
+        use std::fmt::Write as _;
+        let mut key = String::from("immutable_boot_ranges:");
+        for &(start, bytes) in spans {
+            write!(key, "[{start:#x},{:#x})", start + bytes.len() as u64).expect("String write");
+        }
+        key
+    });
+    let origin = range_key.as_deref().unwrap_or(origin);
     let image = Image {
         origin,
         digest: digest.as_deref(),
         mappings: std::slice::from_ref(&mapping),
-        readonly: readonly.as_deref().unwrap_or(base_readonly),
+        readonly: subranges.as_deref().or(readonly.as_deref()).unwrap_or(base_readonly),
     };
     let bound = if use_summaries {
         let project=project.ok_or("summary projection requires a project")?;
@@ -495,6 +536,11 @@ pub fn run(
     }).transpose()?;
     if matched.as_ref().is_some_and(|s| s.has_contract("immutable_boot_payload") != immutable) {
         return Err("snapshot immutable boot payload contract differs from the live view".into());
+    }
+    if let Some(snapshot) = &matched
+        && (snapshot.has_contract("project:immutable-boot-ranges") != subranges.is_some()
+            || range_key.as_deref().is_some_and(|key| !snapshot.has_contract(key))) {
+        return Err("snapshot immutable boot ranges differ from the live view".into());
     }
     let scan = Scan { image, project, rom, frame, bound:bound.as_ref(), index: matched.as_ref() };
     let mut roots = vec![root];
@@ -590,6 +636,8 @@ pub fn run(
             )?;
             if immutable {
                 writeln!(out, "Contract: immutable mapped boot payload (explicit); no DMA overlays or TLB aliases.")?;
+            } else if let Some(key) = &range_key {
+                writeln!(out, "Contract: {key}; all other boot RAM remains mutable.")?;
             } else if matches!(output.view, IrView::Clean { .. }) && frame == FrameContract::AbiPrivateLocals {
                 writeln!(
                     out,
@@ -761,6 +809,28 @@ mod tests {
         let (query, _) = cli(&["--query-index", index_path.to_str().ok_or("non-UTF8 index path")?,
             "--callees", "ExtraNamed"])?;
         assert!(query.contains(&format!("ExtraNamed@{:#x}/ctx0 [human]", root + 32)), "{query}");
+        let manifest = scratch.0.join("manifest.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        settings["contracts"] = serde_json::json!(["immutable-boot-ranges"]);
+        let mapped = image::Image::parse(fs::read(&rom_path)?)?;
+        let load = |settings: &Value| -> Result<Project, Box<dyn Error>> {
+            fs::write(&manifest, serde_json::to_vec(settings)?)?;
+            Ok(Project::load(&scratch.0)?)
+        };
+        assert!(boot_subranges(Some(&load(&settings)?), Some(&mapped)).is_err(), "whole interval extends beyond the mapping");
+        settings["memory"] = serde_json::json!([{"kind":"immutable","start":root+40,"end":root+44}]);
+        let selected = boot_subranges(Some(&load(&settings)?), Some(&mapped))?.ok_or("missing range")?;
+        assert_eq!(selected, [(root+40, &((root+48) as u32).to_be_bytes()[..])]);
+        let paths = ["--rom", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?];
+        let standalone = scratch.0.join("root.ir");
+        assert!(cli(&[paths.as_slice(), &["--export-ir", standalone.to_str().ok_or("IR path")?]].concat()).is_err());
+        assert!(!standalone.exists());
+        let (dossier, _) = cli(&[paths.as_slice(), &["--dossier"]].concat())?;
+        assert!(dossier.lines().filter_map(|s| serde_json::from_str::<Value>(s).ok()).any(|row|
+            row["kind"] == "n64_boot" && row["readonly_contract"].as_str().is_some_and(|s| s.starts_with("immutable_boot_ranges:"))));
+        cli(&[paths.as_slice(), &["--index-all", "--index-out", index_path.to_str().ok_or("index path")?]].concat())?;
+        let selected_index = Index::read(fs::read(&index_path)?.as_slice())?;
+        assert!(selected_index.header.contracts.iter().any(|c| c.contains(&format!("[{:#x},{:#x})", root+40, root+44))));
         Ok(())
     }
 
