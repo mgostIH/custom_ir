@@ -9,6 +9,98 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 11: blind loop bounds and symbolic handler equivalence
+
+Rust freeze `1137c89e0728a75047771e55678b7b65ae79625a`. Full workspace
+Clippy (`--locked --workspace --all-targets -- -D warnings`) passed.
+Unfiltered `cargo test --locked --workspace`: **1,246 passed, 0 failed,
+28 ignored**. Lean and Z3 gates (including the rewrite rules and 17
+translation cases), native x86 (87,147 compared cases), MIPS QEMU (706),
+the two external `emerald-save` tests, the real receipt and `rewrite_corpus`
+passed separately. No new unsafe site or Lean proof escape.
+
+Both external fuzzers ran 256 cases at seed `0xdee95eed`, with the mutant
+controls also passing. The verdict fuzzer obtained inductive outer bounds
+at four selected exits and two additional loop cuts; 22 other cut queries
+were not projected. The differential fuzzer matched on 768 concrete runs,
+38 eligible RAM equivalence queries and 630 eligible Lean runs. These are
+coverage counts, not a proof of the implementation.
+The release CLI smoke gate passed **43/43**. Both full indexes matched the
+R10 files byte for byte, including all 15,913 Emerald functions with zero
+failures. [PROFILE.md §13](PROFILE.md#13-round-11-frozen-whole-image-measurements)
+gives the exact gate and proof commands, measured wall/RSS, input contract
+files and checksum-verified evidence archive.
+
+
+**Loop bounds are outer bounds, not samples.** All four Emerald functions below
+used `--private-stack --ram --bounds return:r0` without a guessed assertion.
+Their JSON grade is `inductive_projection`, with `projection_exact: false` and
+an empty `values` array. The learned relations hold at every visit to the
+cutpoint. The projected interval and known bits cover normal executions; they
+do not establish termination, tight endpoints, or that any model from the cut
+is reachable.
+
+| Function | Proved unsigned return interval |
+|---|---|
+| `GetTaskCount` | `[0,16]` |
+| `CalculateChecksum` | `[0,65535]` |
+| `FindTaskIdByFunc` | `[0,255]` |
+| `FuncIsActiveTask` | `[0,1]` |
+
+`GetTaskCount` needs `count <=u i`: strict order fails when both are zero.
+`return:r0 <= 16` proves; `return:r0 <= 15` does not. At 65 blocks the RAM
+replay reaches the return with 16; the default 64-block budget is inconclusive
+on the false assertion.
+
+**Two different equivalence claims.** `learn` retains the v1 finite evaluator
+oracle for contracts using only `values`. An input with `"domain":"full"` or
+an inclusive `"range":[lo,hi]` selects the v2 oracle: an UNSAT comparison
+against the lifted handler's next state **and ordered calls** for every letter
+in the declared domain. Each distinguishing word is replayed from `initial`
+in `ir-eval` before training or publishing it. Because only the state field
+persists, one proved transition relation per reachable state suffices for
+arbitrary words. This is not equivalence to firmware with persistent RAM.
+An open transfer, feasible trap, incomplete loop or exhausted budget is an
+error, not a row, an assumption, or a switch to finite sampling.
+
+Reset registers, reset cells, admitted immutable bytes and byte order are
+part of the claim. In text and JSON the helper inventory distinguishes:
+
+* **Proved state-disjoint leaf:** its modeled stores cannot overlap the state.
+* **Contract-proved state-disjoint:** requires the declared ABI/private-frame
+  contract; the state lies outside the helper's private locals.
+* **Execute body:** a possible writer; model its actual operations and nested
+  calls on feasible paths. A pointer read from a stack slot is not proved to
+  point back into the stack.
+* **Assumed state-disjoint:** the contract names the target. No non-overlap
+  proof was obtained.
+
+Even a proof of disjoint *stores* is not a return or purity proof. Abstracting
+a helper stipulates normal return, ordered call emission, other memory/register
+preservation, and a per-target Boolean result shared within the tick.
+
+**SM64, no timer samples.** The four-entry `0x803303e8` contract starts in
+state 3 with a full-width `bv32` timer. A call to `0x8029f514` occurs in
+state 3 exactly when `timer == 1`; the Boolean result of `0x8029ff04` selects
+the next state (1 if set, otherwise 3). State 1 advances to 2 at **signed**
+`timer >= 118`. State 2 goes back to 1 at **signed** `timer >= 303`, a
+transition outside the old finite alphabet. The 12 named abstractions are
+assumptions, not disjointness discoveries. The result is three reachable
+states under reset, not a claim about all four handlers on a running console.
+
+The same learner and broad boot code envelope on `0x80330408`, starting in
+state 0, find a different signed boundary: `timer >= 1` adds the call to
+`0x80383cb4`, with next state 0 on both sides. Seven external helpers are
+explicitly assumed; removing the list reports all seven together. Two lifted
+leaves qualify under the private-frame contract. Inventorying the rest as
+possible writers does not imply they ran from state 0.
+
+The owned full-width needle fixture reaches its second state only at `0x1337`
+and replays a longer word through a state-writing helper. Controls distinguish
+call order even when the next state is identical, and reject open jumps and
+nonreturning loops. The verdict fuzzer checks concrete values at loop exits
+and repeated cut visits against both the outer interval and the known bits.
+
 ## Round 10: proving loop exits and recovering a dispatch machine
 
 Rust freeze `e50b6ecc64eb74052c90604aaca05e059f3b25ed`. Full workspace
@@ -2190,13 +2282,13 @@ with round 3's expectation the script reports 42 of 43.
   - Its UNSAT answers carry a DRAT proof only in `verify --proof-dir` mode.
     There, an Ackermann pair search beyond its work allowance answers
     inconclusive.
-- **`custom-ir check` and SAT samples are bounded projections** of acyclic
-  slices from entry; a loop on the way gives unknown. Only immutable image bytes
-  are modeled as memory, plus the proved private frame with `--private-stack`.
-  Calls, device accesses and values loaded from other memory make the paths
-  through them inexact, so witnesses never come from them and reachability that
-  needs them is unknown. Floating-point operations are exact, and a path ends
-  where one traps. `--inline-depth N` first replaces
+- **`custom-ir check`:** acyclic path projection can model immutable bytes,
+  private frames and (under `--ram`) byte-addressed RAM. Loop reach, assertions
+  and scalar bounds also support cutpoint induction. A proof about all states
+  at a cut is not an entry witness; SAT witnesses require concrete replay.
+  Unsupported slices and budgets can still be inconclusive. The acyclic
+  projection models floating-point operations and stops a path where one traps.
+  `--inline-depth N` first replaces
   direct calls to acyclic callees of at most 64 blocks by their bodies. Under
   `--private-stack`, every ordinary RAM access, used or not, narrows a path to
   where the access completes (aligned and not wrapping).

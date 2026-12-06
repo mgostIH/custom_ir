@@ -916,3 +916,85 @@ SAT equivalence queries produced 16 replayed counterexamples and 17 guarded
 rows over three reachable states. In the owned build diffs, seven named
 functions matched in each pair: all seven changed structurally from `-O0`
 to either optimized build; two changed from `-O2` to `-Os`.
+
+## 13. Round 11: frozen whole-image measurements
+
+Rust freeze `1137c89e0728a75047771e55678b7b65ae79625a`. The index workloads
+are the **default** 2,301-root SM64 boot project and the full Emerald ELF/GBA
+pair with `--index-private-stack-values`. Neither command runs a learner or
+narrows the index to the functions used for the proof demonstrations.
+
+One process per image, serial, measured with `/usr/bin/time` after the other
+gates. Both compressed indexes compared byte-for-byte equal to the R10
+artifacts, so all stored precision counts match, not only the totals:
+
+| Default index | R10 wall s | R11 wall s | R10 peak KiB | R11 peak KiB | Records / failed |
+|---|---:|---:|---:|---:|---:|
+| SM64 | 31.58 | 30.69 | 337,608 | 332,836 | 2,356 / 55 |
+| Emerald | 79.39 | 78.36 | 493,388 | 496,908 | 15,913 / 0 |
+
+These are individual measurements, not medians. Emerald used 3,520 KiB
+more peak memory than the §12 measurement (+0.71%); neither run indicates
+a material change to the whole-ROM envelope. The blind learners were timed
+separately, on the full declared timer domains:
+
+| Table | Reachable states | Guarded rows | Membership queries | IR equivalence queries | Replayed counterexamples |
+|---|---:|---:|---:|---:|---:|
+| `0x803303e8` | 3 | 8 | 34 | 21 | 18 |
+| `0x80330408` | 1 | 2 | 2 | 3 | 2 |
+
+Evidence archive: `~/.cache/custom_ir-round11-1137c89e07-evidence.tar.gz`,
+SHA-256 `0589c5aaf47818303546088017cb130f418b137077aef22b92b0017bbd1004ee`.
+After extraction, all 161 manifest entries passed `sha256sum -c`. Input
+digests and the separately built release executable digest are recorded in
+`inputs.sha256` and `outputs.sha256`. The archive contains both indexes,
+release profiles, complete gate logs, machine contracts, guard trees and
+counterexample words, but no commercial binaries.
+
+### Reproduction
+
+From the repository root at the freeze, extract the evidence archive into
+`D`. Set `POKEEMERALD_DIR` to a directory containing just the paired
+`pokeemerald.elf` and `pokeemerald.gba`, and `ROM` to the `.n64` image.
+The manifests, root list and machine contracts are bundled; the input images
+and executable are not. Use a fresh directory for generated outputs.
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round11-1137c89e07-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d)
+cp -r "$E"/{sm64-default,sm64-machine,first.json,second.json,second-open.json,frozen.sh,smoke.sh} "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64'
+for gate in clippy workspace external release live indexes; do bash "$D/frozen.sh" "$gate" || exit; done
+cmp "$E/sm64-default.index" "$D/sm64-default.index"
+cmp "$E/emerald.index" "$D/emerald.index"
+```
+
+In particular, the `workspace` gate is `cargo test --locked --workspace`
+without a test-name or target filter. The two measured release commands are:
+
+```sh
+"$D/custom-ir" n64 --rom "$ROM" --project "$D/sm64-default" --max-functions 4096 \
+  --index-all --index-out "$D/sm64-default.index" --profile-out "$D/sm64-default.profile.json"
+"$D/custom-ir" inspect --real --checkout "$POKEEMERALD_DIR" --index-private-stack-values \
+  --index-all --index-out "$D/emerald.index" --profile-out "$D/emerald.profile.json"
+```
+
+For the blind proofs alone, with the frozen executable `B=$D/custom-ir`:
+
+```sh
+for f in GetTaskCount CalculateChecksum FindTaskIdByFunc FuncIsActiveTask; do
+  "$B" check --real --symbol "$f" --private-stack --ram --bounds return:r0 --format json
+done
+"$B" check --real --symbol GetTaskCount --private-stack --ram --assert 'return:r0 <= 16'
+"$B" check --real --symbol GetTaskCount --private-stack --ram --max-blocks 65 --assert 'return:r0 <= 15'
+for c in first second; do
+  "$B" learn "$D/$c.json" --rom "$ROM" --project "$D/sm64-machine" --format json
+done
+```
+
+The false assertion is expected to exit 1 with a replay. Both learners use
+`"domain":"full"` for the 32-bit timer. The broad boot code envelope admits
+decoding, not immutable RAM; the immutable table/sentinel bytes are separate
+manifest entries. Neither machine has an assumption about *timer values*.
