@@ -1,13 +1,13 @@
 mod common;
 use arch_common::{Lifted, Lifter, Window};
-use arch_mips::{MIPS, PC, Vr4300};
-use common::run;
+use arch_mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC, Vr4300};
+use common::{run, run_observed_in_context};
 use ir_core::{
     MemoryContract,
     ast::*,
     provenance::{Address, Site},
 };
-use ir_eval::Exit;
+use ir_eval::{Event, Exit};
 
 fn i(op: u32, rs: u32, rt: u32, k: i16) -> u32 {
     op << 26 | rs << 21 | rt << 16 | u32::from(k as u16)
@@ -50,6 +50,70 @@ fn predicates_snapshot_before_normal_or_annulled_slot() -> Result<(), String> {
             ram.regs[&RegId(4)].low_u64(),
             if likely && !taken { a } else { 0 }
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn cop1_branch_snapshots_condition_before_the_delay_slot() -> Result<(), String> {
+    const CONDITION: u64 = 1 << 23;
+    let ctc1 = (0x11 << 26) | (6 << 21) | (2 << 16) | (31 << 11);
+    for context in [MIPS, MIPS_FR1] {
+        for variant in 0..4 {
+            for condition in [false, true] {
+                let old = if condition { CONDITION } else { 0 };
+                let new = (old ^ CONDITION) | 4;
+                let branch = i(0x11, 8, variant, 7);
+                let taken = condition == (variant & 1 != 0);
+                let executes = taken || variant & 2 == 0;
+                let mut slot_read = false;
+                let (exit, ram) = run_observed_in_context(
+                    context,
+                    &[branch, ctc1],
+                    &[(FCSR.0, old), (2, new)],
+                    &[],
+                    |event| slot_read |= matches!(event, Event::ReadReg(RegId(2), _)),
+                )?;
+                let pc = if taken { 0x1020 } else { 0x1008 };
+                assert_eq!(exit, Exit::IndirectJump(Address { context, pc }));
+                assert_eq!(ram.regs[&PC].low_u64(), pc);
+                assert_eq!(ram.regs[&FCSR].low_u64(), if executes { new } else { old });
+                assert_eq!(slot_read, executes);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cop1_exception_in_delay_slot_preempts_transfer_unless_annulled() -> Result<(), String> {
+    const CONDITION: u64 = 1 << 23;
+    const ENABLE_INVALID: u64 = 1 << 11;
+    const CAUSE_INVALID: u64 = 1 << 16;
+    let src = FPR0.0 + 4;
+    let dst = FPR0.0 + 6;
+    let sqrt_s = (0x11 << 26) | (16 << 21) | (4 << 11) | (6 << 6) | 4;
+    for (variant, condition, executes) in [
+        (1, 0, true),         // Not taken, ordinary BC1T.
+        (3, CONDITION, true), // Taken BC1TL.
+        (3, 0, false),        // Not taken BC1TL: no floating-point work.
+    ] {
+        let status = condition | ENABLE_INVALID | 4;
+        let (exit, ram) = run(
+            &[i(0x11, 8, variant, 7), sqrt_s],
+            &[(FCSR.0, status), (src, 0xbf80_0000), (dst, 0xdead_beef)],
+            &[],
+        )?;
+        assert_eq!(ram.regs[&RegId(dst)].low_u64(), 0xdead_beef);
+        if executes {
+            assert_eq!(exit, Exit::Trap(TrapReason::Arch(15)));
+            assert_eq!(ram.regs[&PC].low_u64(), 0x1004);
+            assert_eq!(ram.regs[&FCSR].low_u64(), status | CAUSE_INVALID);
+        } else {
+            assert_eq!(exit, Exit::IndirectJump(at(0x1008)));
+            assert_eq!(ram.regs[&PC].low_u64(), 0x1008);
+            assert_eq!(ram.regs[&FCSR].low_u64(), status);
+        }
     }
     Ok(())
 }

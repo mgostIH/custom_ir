@@ -2,6 +2,7 @@
 """Measure the prebuilt release `custom-ir` index and query commands on Linux (no build step)."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,38 @@ def query_run(out, binary, source, args):
         "warm_inputs": [str(binary), str(index)],
         "source": source,
     }
+
+
+def write_jal_roots(rom, project):
+    """A project whose entries are the targets of `jal` words in a linear decode of the
+    1 MiB boot payload (`.n64`/`.v64`/`.z64`): call targets inside the mapped payload,
+    not proof that any of them runs. N64 ROMs carry no symbols."""
+    raw = rom.read_bytes()
+    order = {b"\x80\x37\x12\x40": (0, 1, 2, 3), b"\x37\x80\x40\x12": (1, 0, 3, 2),
+             b"\x40\x12\x37\x80": (3, 2, 1, 0)}.get(raw[:4])
+    if order is None or len(raw) % 4:
+        raise ValueError(f"{rom}: not a .z64, .v64 or .n64 image")
+    image = bytes(raw[i - i % 4 + order[i % 4]] for i in range(len(raw)))
+    entry = int.from_bytes(image[8:12], "big")
+    start, end = 0x1000, min(0x101000, len(image))
+    targets = set()
+    for offset in range(start, end, 4):
+        word = int.from_bytes(image[offset:offset + 4], "big")
+        if word >> 26 == 3:
+            pc = entry + offset - start
+            target = (pc & 0xF000_0000) | ((word & 0x03FF_FFFF) << 2)
+            if entry <= target < entry + end - start:
+                targets.add(target)
+    (project / "facts").mkdir(parents=True)
+    manifest = {"version": 1, "sha1": hashlib.sha1(image).hexdigest(), "isa": "mips", "abi": "o32",
+                "contracts": [], "rule_packs": [], "code": [], "memory": []}
+    (project / "manifest.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    with (project / "facts" / "entries.jsonl").open("w", encoding="utf-8") as stream:
+        for target in sorted(targets):
+            # KSEG0 addresses are sign-extended to the 64-bit MIPS pointer width.
+            stream.write(json.dumps({"address": [0, target | 0xFFFF_FFFF_0000_0000],
+                                     "name": f"jal_{target:08x}"}) + "\n")
+    return len(targets)
 
 
 def matrix(args, out, binary):
@@ -68,6 +101,12 @@ def matrix(args, out, binary):
                                [*real, "--symbol", symbol, "--max-functions", cap], inputs)
     runs["sm64-boot"] = index_run(out, "sm64-boot", n64_cli,
                                 ["--rom", str(rom), "--max-functions", "32"], (rom,))
+    # Entries from a linear `jal`-target sweep, written before timing (see `write_jal_roots`).
+    project = out / "sm64-jal-roots.project"
+    runs["sm64-jal-roots"] = index_run(out, "sm64-jal-roots", n64_cli,
+                                     ["--rom", str(rom), "--project", str(project), "--max-functions", "4096"],
+                                     (rom,))
+    runs["sm64-jal-roots"]["jal_roots"] = {"rom": str(rom), "project": str(project)}
 
     queries = {
         "query-who-touches-03005d90": ["--who-touches", "0x03005d90"],
@@ -142,6 +181,10 @@ def execute(args):
     # Exclusive initial creation also prevents two runners from using this directory concurrently.
     with result.open("x") as stream:
         stream.write(json.dumps(report, indent=2) + "\n")
+    for run in runs.values():
+        if "jal_roots" in run:
+            roots = run["jal_roots"]
+            roots["entries"] = write_jal_roots(Path(roots["rom"]), Path(roots["project"]))
 
     def save():
         temporary = out / "timings.json.tmp"
