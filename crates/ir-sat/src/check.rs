@@ -16,6 +16,8 @@ use crate::path::{
     query::{Answer, Queries},
 };
 
+pub(crate) mod replay;
+
 /// A comparison of two words of one width: equality, unsigned, or signed (two's
 /// complement at that width).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +110,8 @@ pub struct Witness {
     /// The replies of the input reads the projection models, by instruction site (a
     /// site runs at most once on the witness path; unlisted reads may reply anything).
     pub inputs: Vec<InputReply>,
+    /// Initial mutable RAM bytes explicitly selected by the projection.
+    pub memory: BTreeMap<u64, u8>,
 }
 
 /// The reply an input read (`read_input[source, width]` at `site`) gets in a witness.
@@ -126,6 +130,9 @@ pub struct Scope<'a, 'i> {
     pub facts: &'a ValueAnalysis,
     pub readonly: &'a ReadOnlyImage<'i>,
     pub frame: Option<&'a Frame>,
+    /// Memory is ordinary byte RAM: a read sees the initial or last written bytes, not
+    /// a device's reply. A private `frame` asserts this too.
+    pub ordinary_ram: bool,
     pub limits: Limits,
 }
 
@@ -225,7 +232,7 @@ fn search(
     checked: usize,
     bad: impl FnOnce(&mut Queries, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
-    let &Scope { function: f, facts, readonly, frame, limits } = scope;
+    let &Scope { function: f, facts, readonly, frame, limits, .. } = scope;
     let encoded = path::encode(f, facts, at, outputs, readonly, frame, limits)?;
     if let Some(why) = encoded.unknown() {
         return Ok(Verdict::Unknown(why));
@@ -239,21 +246,11 @@ fn search(
     }
     // Outside the imprecise part, models describe real executions.
     let precise = if exact { None } else { Some(q.terms().not(imprecise)) };
-    let witness = |q: &Queries, model: &Model| -> Result<Witness, String> {
-        Ok(Witness {
-            params: words.iter().take(f.params.len()).map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
-            registers: entry.iter().map(|&(reg, w)| Ok((reg, q.bits(model, w)?))).collect::<Result<_, String>>()?,
-            values: words[words.len() - checked..].iter().map(|&w| q.bits(model, w)).collect::<Result<_, _>>()?,
-            inputs: inputs
-                .iter()
-                .map(|&(site, source, w)| Ok(InputReply { site, source, value: q.bits(model, w)? }))
-                .collect::<Result<_, String>>()?,
-        })
-    };
+    let (params, values) = words.split_at(words.len() - checked);
     let mut tried = goal.clone();
     tried.extend(precise);
     match q.solve(&tried)? {
-        Answer::Sat(model) => return Ok(Verdict::Witnessed(witness(&q, &model)?)),
+        Answer::Sat(model) => return Ok(Verdict::Witnessed(entry_witness(&q, &model, &entry, &inputs, &BTreeMap::new(), params, values)?)),
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
         Answer::Unsat if precise.is_none() => return Ok(Verdict::Proved),
         Answer::Unsat => {}
@@ -269,6 +266,27 @@ fn search(
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
         Imprecision::Unknown(why) => why,
     }))
+}
+
+pub(crate) fn entry_witness(
+    q: &Queries,
+    model: &Model,
+    entry: &[(RegId, Term)],
+    inputs: &[((BlockId, usize), u32, Term)],
+    memory: &BTreeMap<u64, Term>,
+    params: &[Term],
+    values: &[Term],
+) -> Result<Witness, String> {
+    Ok(Witness {
+        params: params.iter().map(|&word| q.bits(model, word)).collect::<Result<_, _>>()?,
+        registers: entry.iter().map(|&(reg, word)| Ok((reg, q.bits(model, word)?))).collect::<Result<_, String>>()?,
+        values: values.iter().map(|&word| q.bits(model, word)).collect::<Result<_, _>>()?,
+        inputs: inputs
+            .iter()
+            .map(|&(site, source, word)| Ok(InputReply { site, source, value: q.bits(model, word)? }))
+            .collect::<Result<_, String>>()?,
+        memory: memory.iter().map(|(&address, &word)| (address, q.value(model, word) as u8)).collect(),
+    })
 }
 
 /// Why the imprecise part satisfies `goal` (`model` satisfies it there).

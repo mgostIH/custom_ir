@@ -1,6 +1,4 @@
-//! `custom-ir check`: reachability, bounds and assertions at block terminators of
-//! one function, decided over the bounded SAT/SMT path projection
-//! ([`ir_sat::check`], [`ir_sat::symabs`]).
+//! `custom-ir check`: bounded SAT/SMT queries at block terminators and sinks.
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
@@ -18,7 +16,7 @@ use ir_analysis::{
     view::{IrView, SupportInputs, prepare_module, support_inputs},
 };
 use ir_core::{
-    ast::{Binary, BlockId, Bits, ContextId, Function, Op, Operand, Term, ValueId},
+    ast::{Binary, BlockId, Bits, ContextId, Function, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},
     text::{Names, parse_with_names},
 };
@@ -26,18 +24,20 @@ use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     check::{self, BigInt, Cmp, Rhs, Scope, Verdict, Witness},
+    dep,
     path::Limits,
     resolve::PathSatResolver,
+    sink,
     symabs::{self, Status},
 };
 
 pub const USAGE: &str = "\
 Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR]) QUERY... [OPTIONS]
 
-Decide properties of one function at the terminator of block bbN, over every normal
-execution from entry, with the bounded SAT/SMT path projection. Blocks and values use
-the printed IR numbering (bbN, %N); with --ir they may also use the file's block labels
-and %names. --emit-ir prints the checked function.
+Decide properties of one function at block terminators and sink sites, using the
+bounded SAT/SMT path projection from entry. Blocks and values use the printed IR
+numbering (bbN, %N); with --ir they may also use the file's block labels and %names.
+--emit-ir prints the checked function.
 
 Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
@@ -49,12 +49,28 @@ Queries (repeatable):
                            -1, -0x80000000) in the operand's range for OP, or another value %W of the
                            same width in scope at bbN; without OP: %V != 0. A name runs to the first
                            non-name character, so write `%v s< 0` (`%vs<0` compares %vs).
+  --sink SELECTOR          analyze each trap, device operation, indirect control transfer,
+                           or a block terminator (SELECTOR: trap, device, indirect, or block:bbN).
+                           Report reachability, an entry witness, and operand sets or bounds.
+                           The indirect selector excludes explicit and proved machine returns.
+  --depends-on bbN:%V:INPUT
+                           does %V differ between two executions that both reach bbN and agree
+                           on all entry inputs except INPUT? INDEPENDENT (exit 0) proves there
+                           is no differing output among such pairs. DEPENDENT (exit 1) gives both
+                           witnesses. INPUT: regN, %entry_parameter, or mem:ADDR:BYTES (decimal or
+                           0x hex). Register and parameter inputs may end in [LO+COUNT] to vary
+                           just those bits, numbered from the least significant bit.
+                           Fixed-address RAM loads use byte-addressed entry memory; other
+                           mutable reads may not be modeled.
 
 Inputs:
   --ir FILE                a text IR function; no immutable image bytes
   --real --symbol NAME     the canonical discovery L1 of an Emerald ELF function, with the image's
                            immutable bytes as ROM tables; --checkout DIR, else $POKEEMERALD_DIR
   --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
+                           (which includes --ram)
+  --ram                    assume ordinary byte RAM: a read sees the initial or last written bytes,
+                           not a device's reply; --depends-on then equates fixed-address entry bytes
   --inline-depth N         (--real) inline direct calls to acyclic callees of at most 64 blocks, and
                            their calls, N levels deep (default 0: calls stay calls)
   --callee-summary DIR     (--real) substitute the exact callee summaries (L3 refinement receipts) of
@@ -68,7 +84,7 @@ Options:
                            budgets per query (defaults 64, 512, 100000, 512, 200000000, 65536)
   --emit-ir                print the checked function first
 
-Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable or refuted,
+Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable, refuted or dependent,
 else 0. An unknown names its reason: a budget (block, op, gate, table byte, call, tick or
 refinement limit), unsupported semantics in the slice, an imprecise path (only an inexact part of
 the projection satisfies the query), or solver incompleteness. Witnesses and counterexamples come
@@ -89,6 +105,8 @@ enum Query<'a> {
     Reach(&'a str),
     Bounds(&'a str, &'a str),
     Assert(&'a str, &'a str, Option<(Cmp, Operand2<'a>)>),
+    Sink(&'a str),
+    DependsOn(&'a str, &'a str, &'a str),
 }
 
 /// The right-hand side of an assertion as written.
@@ -109,6 +127,7 @@ struct Options<'a> {
     limits: Limits,
     emit_ir: bool,
     private_stack: bool,
+    ordinary_ram: bool,
     inline_depth: usize,
     summaries: Option<&'a Path>,
 }
@@ -508,8 +527,8 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
-    let image = if readonly.is_empty() { "none (every load unmodeled)" } else { "immutable bytes as ROM tables" };
-    let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "none (stack memory unmodeled)" };
+    let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
+    let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
     let calls = if options.summaries.is_some() {
         format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len())
     } else if inlined.is_empty() {
@@ -517,14 +536,16 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     } else {
         format!("inlined callees: {}", inlined.join(", "))
     };
-    writeln!(out, "Contracts: image: {image}; private stack: {stack}; {calls}").map_err(w)?;
+    let ram = if options.ordinary_ram || options.private_stack { "ordinary byte RAM" } else { "reads may be device replies" };
+    writeln!(out, "Contracts: image: {image}; private stack: {stack}; memory: {ram}; {calls}").map_err(w)?;
     for line in summarized.iter().map(|call| &call.line).chain(retained) {
         writeln!(out, "  {line}").map_err(w)?;
     }
     if options.emit_ir {
         write!(out, "{function}").map_err(w)?;
     }
-    let scope = Scope { function, facts, readonly, frame: frame.as_ref(), limits: options.limits };
+    let ordinary_ram = options.ordinary_ram || options.private_stack;
+    let scope = Scope { function, facts, readonly, frame: frame.as_ref(), ordinary_ram, limits: options.limits };
     let blocks = function.blocks.len();
     let mut outcome = Outcome::Holds;
     // A guarded summary's false edge keeps the original call: reaching it means the
@@ -616,6 +637,36 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
                 };
                 (format!("assert {}: {shown}: {text}", shown_block(at, at_text)), result)
             }
+            Query::Sink(text) => {
+                let selector = match *text {
+                    "trap" => sink::Selector::Trap,
+                    "device" => sink::Selector::Device,
+                    "indirect" => sink::Selector::Indirect,
+                    selector => {
+                        let block = selector.strip_prefix("block:").ok_or("expected a sink selector: trap, device, indirect or block:bbN")?;
+                        sink::Selector::Block(resolve_block(names, blocks, block)?)
+                    }
+                };
+                outcome = outcome.max(report_sinks(out, &scope, selector, text)?);
+                continue;
+            }
+            Query::DependsOn(at_text, value_text, input_text) => {
+                let at = resolve_block(names, blocks, at_text)?;
+                let value = resolve_value(names, value_text)?;
+                let input = dependence_input(names, input_text)?;
+                let (status, result) = match dep::analyze(&scope, at, &Operand::Value(value), input)? {
+                    dep::Verdict::Independent => ("INDEPENDENT (proved)".to_owned(), Outcome::Holds),
+                    dep::Verdict::Dependent { first, second } => {
+                        let show = |w: &Witness| {
+                            let values = w.values.iter().map(hex).collect::<Vec<_>>().join(", ");
+                            format!("output [{values}]; {}", entry(w))
+                        };
+                        (format!("DEPENDENT\n  witness 1: {}\n  witness 2: {}", show(&first), show(&second)), Outcome::Refuted)
+                    }
+                    dep::Verdict::Unknown(why) => (format!("UNKNOWN ({why})"), Outcome::Unknown),
+                };
+                (format!("depends-on {}:{}:{input_text}: {status}", shown_block(at, at_text), shown_value(value, value_text)), result)
+            }
         };
         writeln!(out, "{line}").map_err(w)?;
         outcome = outcome.max(result);
@@ -623,15 +674,72 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     Ok(outcome)
 }
 
+fn report_sinks(out: &mut impl Write, scope: &Scope<'_, '_>, selector: sink::Selector, text: &str) -> Result<Outcome, String> {
+    let w = |e: std::io::Error| e.to_string();
+    // Real L1 expresses even a return as `indirect_jump`. Its classification as a
+    // machine return rests on the private-stack contract (a saved link is read back
+    // unchanged and callees preserve callee-saved registers), so only that requested
+    // contract hides it as an indirect sink.
+    let reports = sink::analyze(scope, selector, |at| scope.frame.is_some_and(|frame| frame.machine_returns.contains_key(&at)))?;
+    writeln!(out, "sink {text}: {} sites; per site, the backward slice of the site and its reported operands / all ops", reports.len()).map_err(w)?;
+    if selector == sink::Selector::Trap {
+        writeln!(out, "  sites are explicit trap and trap_exit operations; floating-point exception traps are not enumerated").map_err(w)?;
+    }
+    let mut outcome = Outcome::Holds;
+    for report in reports {
+        let site = match report.site {
+            Site::Inst(block, index) => format!("bb{}[{index}]", block.0),
+            Site::Term(block) => format!("bb{} terminator", block.0),
+        };
+        let size = report.slice_ops.map_or_else(
+            || format!("slice size unavailable / {} ops", report.total_ops),
+            |count| format!("{count} / {} ops", report.total_ops),
+        );
+        write!(out, "  {site} {} ({size}): ", report.kind).map_err(w)?;
+        match report.result {
+            sink::Verdict::Reachable { witness, operands } => {
+                writeln!(out, "REACHABLE; witness {}", entry(&witness)).map_err(w)?;
+                for (label, values) in operands {
+                    let values = match values {
+                        sink::Values::Constants(values) => format!("{{{}}}", values.iter().map(hex).collect::<Vec<_>>().join(", ")),
+                        sink::Values::Unsigned { min, max } => format!("unsigned [{} .. {}]", hex(&min), hex(&max)),
+                        sink::Values::Unknown(why) => {
+                            outcome = Outcome::Unknown;
+                            format!("UNKNOWN ({why})")
+                        }
+                    };
+                    writeln!(out, "    {label}: {values}").map_err(w)?;
+                }
+            }
+            sink::Verdict::Unreachable => {
+                writeln!(out, "UNREACHABLE (proved)").map_err(w)?;
+                outcome = outcome.max(Outcome::Refuted);
+            }
+            sink::Verdict::Unknown(why) => {
+                writeln!(out, "UNKNOWN ({why})").map_err(w)?;
+                outcome = Outcome::Unknown;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
 fn entry(witness: &Witness) -> String {
     let params: Vec<String> = witness.params.iter().map(hex).collect();
     let registers: Vec<String> = witness.registers.iter().map(|(reg, v)| format!("reg{}={}", reg.0, hex(v))).collect();
-    let state = match (params.is_empty(), registers.is_empty()) {
-        (true, true) => "(any entry state)".to_owned(),
-        (false, true) => format!("params [{}]", params.join(", ")),
-        (true, false) => format!("entry registers {}", registers.join(" ")),
-        (false, false) => format!("params [{}], entry registers {}", params.join(", "), registers.join(" ")),
-    };
+    let mut parts = Vec::new();
+    if !params.is_empty() {
+        parts.push(format!("params [{}]", params.join(", ")));
+    }
+    if !registers.is_empty() {
+        parts.push(format!("entry registers {}", registers.join(" ")));
+    }
+    if !witness.memory.is_empty() {
+        let bytes = witness.memory.iter().map(|(address, byte)| format!("{address:#x}={byte:#04x}")).collect::<Vec<_>>();
+        parts.push(format!("entry memory {}", bytes.join(" ")));
+    }
+    // Replay completes the projection's free entry values with zeros.
+    let state = if parts.is_empty() { "(entry state the projection leaves free, replayed as zero)".to_owned() } else { parts.join(", ") };
     if witness.inputs.is_empty() {
         return state;
     }
@@ -672,6 +780,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     let mut args = args.iter().map(AsRef::as_ref);
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
+    let mut ordinary_ram = false;
     let mut queries = Vec::new();
     let mut limits = Limits::default();
     while let Some(flag) = args.next() {
@@ -682,6 +791,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--symbol" => symbol = Some(value()?),
             "--checkout" => dir = Some(PathBuf::from(value()?)),
             "--private-stack" => private_stack = true,
+            "--ram" => ordinary_ram = true,
             "--inline-depth" => {
                 inline_depth = usize::try_from(number(value()?, flag)?).map_err(|_| format!("{flag} does not fit the host size"))?;
             }
@@ -695,6 +805,12 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--assert" => {
                 let (at, rest) = site(value()?)?;
                 queries.push(assertion(at, rest)?);
+            }
+            "--sink" => queries.push(Query::Sink(value()?)),
+            "--depends-on" => {
+                let (at, rest) = site(value()?)?;
+                let (output, input) = rest.split_once(':').ok_or("expected BLOCK:%VALUE:INPUT")?;
+                queries.push(Query::DependsOn(at, output, input));
             }
             "--max-blocks" => limits.max_blocks = size(value()?, flag)?,
             "--max-ops" => limits.max_ops = size(value()?, flag)?,
@@ -723,9 +839,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
         return Err("choose --callee-summary or --inline-depth, not both".into());
     }
     if queries.is_empty() && !emit_ir {
-        return Err("no query: use --reach, --bounds or --assert (or --emit-ir)".into());
+        return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
     }
-    Ok(Some(Options { source, queries, limits, emit_ir, private_stack, inline_depth, summaries }))
+    Ok(Some(Options { source, queries, limits, emit_ir, private_stack, ordinary_ram, inline_depth, summaries }))
 }
 
 /// `bbN` or, with source names, a block label. A label spelled like the printed number
@@ -773,6 +889,31 @@ fn shown_value(value: ValueId, text: &str) -> String {
 /// `BLOCK:REST` → (`BLOCK`, `REST`).
 fn site(text: &str) -> Result<(&str, &str), String> {
     text.split_once(':').ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
+}
+
+fn dependence_input(names: Option<&Names>, text: &str) -> Result<dep::Input, String> {
+    if let Some(memory) = text.strip_prefix("mem:") {
+        let (address, bytes) = memory.split_once(':').ok_or("expected mem:ADDR:BYTES")?;
+        let address = number(address, "memory address")?;
+        let bytes = u8::try_from(positive(bytes, "memory byte count")?).map_err(|_| "memory byte count is out of range")?;
+        return Ok(dep::Input::Memory { address, bytes });
+    }
+    let (name, bits) = if let Some((name, range)) = text.split_once('[') {
+        let (lo, count) = range.strip_suffix(']').and_then(|range| range.split_once('+')).ok_or("expected a bit range [LO+COUNT]")?;
+        let lo = u16::try_from(number(lo, "low bit")?).map_err(|_| "low bit is out of range")?;
+        let count = u16::try_from(positive(count, "bit count")?).map_err(|_| "bit count is out of range")?;
+        (name, Some((lo, count)))
+    } else {
+        (text, None)
+    };
+    if let Some(register) = name.strip_prefix("reg") {
+        let register = number(register, "register number")?.try_into().map_err(|_| "register number is out of range")?;
+        Ok(dep::Input::Register(RegId(register), bits))
+    } else if name.starts_with('%') {
+        Ok(dep::Input::Parameter(resolve_value(names, name)?, bits))
+    } else {
+        Err(format!("expected regN, %parameter or mem:ADDR:BYTES, got {text:?}"))
+    }
 }
 
 /// `%V`, `%V OP C` or `%V OP %W`. A value is `%` and a maximal run of name characters,

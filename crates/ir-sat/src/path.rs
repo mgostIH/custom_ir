@@ -9,13 +9,14 @@ use ir_analysis::{
     value::{AbsVal, ValueAnalysis},
 };
 use ir_core::{
-    ast::{Access, Binary, Block, BlockId, Edge, FpInst, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
+    ast::{Access, Binary, Block, BlockId, Edge, Endian, FpInst, Function, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
     provenance::Site,
 };
 use ir_passes::ReadOnlyImage;
 use sat_smt::{Config, Solver, Term as Expr, Terms};
 
 use crate::word;
+use crate::check::Scope;
 use query::QueryBudget;
 
 mod cfg;
@@ -77,6 +78,8 @@ pub(crate) struct Projection {
     pub entry: Vec<(RegId, Expr)>,
     /// The selected `ReadInput` replies: instruction site, source and reply.
     pub inputs: Vec<((BlockId, usize), u32, Expr)>,
+    /// Symbolic entry bytes for read-only ordinary RAM in dependence queries.
+    pub entry_memory: BTreeMap<u64, Expr>,
     /// `imprecise` splits into `capped`, where a ROM-table read of mapped bytes stayed
     /// unmodeled only because its table needed more than `max_table_cells` bytes, and
     /// `uncapped`, where something else is unmodeled (they may overlap).
@@ -131,6 +134,8 @@ pub enum Unknown {
     Imprecise,
     /// `sat-smt` cannot decide the query (the message says why).
     Incomplete(String),
+    /// A model did not survive concrete replay of the checked observation.
+    Replay(String),
 }
 
 impl std::fmt::Display for Unknown {
@@ -140,6 +145,7 @@ impl std::fmt::Display for Unknown {
             Self::Unsupported => f.write_str("unsupported semantics in the slice"),
             Self::Imprecise => f.write_str("imprecise path: only an inexact part of the projection satisfies the query"),
             Self::Incomplete(why) => write!(f, "solver incomplete: {why}"),
+            Self::Replay(why) => write!(f, "witness replay: {why}"),
         }
     }
 }
@@ -172,18 +178,52 @@ type ResultOf<T> = Result<T, Stop>;
 pub(crate) struct EncodeOptions {
     limits: Limits,
     discovery: bool,
+    coupled_ram: bool,
 }
 
 impl EncodeOptions {
     pub(crate) fn discovery(limits: Limits) -> Self {
-        Self { limits, discovery: true }
+        Self { limits, discovery: true, coupled_ram: false }
     }
 }
 
 impl From<Limits> for EncodeOptions {
     fn from(limits: Limits) -> Self {
-        Self { limits, discovery: false }
+        Self { limits, discovery: false, coupled_ram: false }
     }
+}
+
+struct Target<'a> {
+    block: BlockId,
+    before: Option<usize>,
+    outputs: &'a [&'a Operand],
+}
+
+impl Target<'_> {
+    fn prefix<'a>(&self, block: BlockId, body: &'a Block) -> &'a [Inst] {
+        let count = self.before.filter(|_| block == self.block).unwrap_or(body.insts.len());
+        &body.insts[..count]
+    }
+}
+
+/// Use the same path encoder at a concrete instruction (before its effect), or
+/// resume it for the second half of a dependence query in the same SMT solver.
+pub(crate) fn encode_site(
+    scope: &Scope<'_, '_>,
+    site: Site,
+    outputs: &[&Operand],
+    coupled_ram: bool,
+    resume: Option<(Solver, QueryBudget)>,
+) -> Result<Encode, String> {
+    let (block, before) = match site {
+        Site::Inst(block, index) => (block, Some(index)),
+        Site::Term(block) => (block, None),
+    };
+    if scope.function.blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
+        return Err(format!("invalid projection site {site:?}"));
+    }
+    let options = EncodeOptions { coupled_ram, ..scope.limits.into() };
+    encode_target(scope, Target { block, before, outputs }, options, resume)
 }
 
 /// `f` must be verified, and `facts` and `frame` must describe this exact IR.
@@ -199,8 +239,17 @@ pub(crate) fn encode(
     options: impl Into<EncodeOptions>,
 ) -> Result<Encode, String> {
     let options = options.into();
-    let memory = memory::Memory::new(readonly, frame, options.limits);
-    match build(f, facts, at, outputs, memory, frame, options) {
+    let scope = Scope { function: f, facts, readonly, frame, ordinary_ram: false, limits: options.limits };
+    encode_target(&scope, Target { block: at, before: None, outputs }, options, None)
+}
+
+fn encode_target(
+    scope: &Scope<'_, '_>,
+    target: Target<'_>,
+    options: EncodeOptions,
+    resume: Option<(Solver, QueryBudget)>,
+) -> Result<Encode, String> {
+    match build(scope, &target, options, resume) {
         Ok(projection) => Ok(Encode::Projected(Box::new(projection))),
         Err(Stop::Unsupported) => Ok(Encode::Unsupported),
         Err(Stop::Limit(budget)) => Ok(Encode::Limit(budget)),
@@ -219,15 +268,15 @@ impl Work {
 }
 
 fn build(
-    f: &Function,
-    facts: &ValueAnalysis,
-    at: BlockId,
-    outputs: &[&Operand],
-    memory: memory::Memory<'_, '_>,
-    frame: Option<&Frame>,
+    scope: &Scope<'_, '_>,
+    target: &Target<'_>,
     options: EncodeOptions,
+    resume: Option<(Solver, QueryBudget)>,
 ) -> ResultOf<Projection> {
-    let EncodeOptions { limits, discovery } = options;
+    let &Scope { function: f, facts, readonly, frame, ordinary_ram, .. } = scope;
+    let EncodeOptions { limits, discovery, coupled_ram } = options;
+    let mut memory = memory::Memory::new(readonly, frame, limits);
+    let at = target.block;
     if let Some(budget) = memory.exhausted() {
         return Err(Stop::Limit(budget));
     }
@@ -235,29 +284,49 @@ fn build(
     // from the number of instructions actually encoded and from the terms.
     let graph_work = limits.max_ops.saturating_mul(128)
         .saturating_add(limits.max_blocks.saturating_mul(64));
-    if f.blocks.len() > graph_work || outputs.len() > limits.max_ops {
+    if f.blocks.len() > graph_work || target.outputs.len() > limits.max_ops {
         // This cap is checked before allocating CFG and slice-graph storage.
         return Err(Stop::Limit(Budget::Ops));
     }
     // A literal rounding mode above 3 traps before the block's terminator: such a
     // block is never left, so nothing past it needs its operands.
-    let traps: Vec<bool> = f.blocks.iter().map(|body| body.insts.iter().any(traps_by_literal_mode)).collect();
+    let traps: Vec<bool> = f.blocks.iter().enumerate().map(|(index, body)| {
+        target.prefix(BlockId(index as u32), body).iter().any(traps_by_literal_mode)
+    }).collect();
     let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps)?;
-    if !facts.reachable(at) || outputs.iter().any(|arg| facts.operand(at, arg).is_none()) {
+    if target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
         return Err(Stop::Unsupported);
     }
     let frame = frame.filter(|f| f.contract() == FrameContract::AbiPrivateLocals);
     let needed = if plan.vacuous {
         Slice::default()
     } else {
-        dependencies(f, at, outputs, &plan, frame.map(|frame| (frame, &memory)), graph_work)?
+        dependencies(f, target, &plan, frame.map(|frame| (frame, &memory)), graph_work)?
     };
-    let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
-    let mut s = Solver::with_config(config);
+    let (mut s, query_budget) = resume.unwrap_or_else(|| {
+        let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
+        (Solver::with_config(config), QueryBudget::new(limits.max_calls, limits.max_ticks))
+    });
+    // A resumed encoding (the second run of a dependence query) shares the first
+    // one's ROM table budget: the solver keeps both runs' tables.
+    if let Some(left) = query_budget.table_bytes_left() {
+        memory.limit_table_bytes(left);
+    }
+    // Sharing fixed-address entry bytes assumes ordinary RAM, which the scope or its
+    // private frame contract must assert (a generic bus may answer each read
+    // differently), and is valid only where no operation may overwrite them (an
+    // input callback may write RAM). Other reads keep the existing model.
+    let readonly_ram = coupled_ram && (ordinary_ram || frame.is_some()) && plan.order.iter().all(|&block| {
+        let id = BlockId(block as u32);
+        let body = &f.blocks[block];
+        (id == at || !matches!(body.term, Term::Call { .. }))
+            && target.prefix(id, body).iter().all(|inst| !matches!(inst.op,
+                Op::WriteMem(_) | Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Trap(_) | Op::Barrier(_)))
+    });
     let lost = s.ff();
     let mut enc = Encoder {
         s,
-        query_budget: QueryBudget::new(limits.max_calls, limits.max_ticks),
+        query_budget,
         discovery,
         // Bound time and total word bits even when folding/hash-consing means the
         // term graph grows slowly (e.g. const-wide multiply or repeated copies).
@@ -275,6 +344,9 @@ fn build(
         fresh: 0,
         entry: Vec::new(),
         inputs: Vec::new(),
+        readonly_ram: readonly_ram.then_some(readonly),
+        entry_memory: BTreeMap::new(),
+        prefix_of: target.before.map(|_| at),
     };
     for &param in &f.params {
         if needed.params.contains(&param.id) {
@@ -286,7 +358,7 @@ fn build(
     for &block in &plan.order {
         let id = BlockId(block as u32);
         let body = &f.blocks[block];
-        for (i, inst) in body.insts.iter().enumerate() {
+        for (i, inst) in target.prefix(id, body).iter().enumerate() {
             if let Op::ReadReg(reg, width) = inst.op
                 && needed.sites.contains(&Site::Inst(id, i))
                 && !enc.regs.contains_key(&reg)
@@ -298,19 +370,19 @@ fn build(
     }
     if plan.vacuous {
         let never = enc.s.ff();
-        return enc.finish(facts, at, outputs, never);
+        return enc.finish(f, facts, target, never);
     }
-    enc.lower(f, facts, at, outputs, &plan, &needed)
+    enc.lower(f, facts, target, &plan, &needed)
 }
 
 fn dependencies(
     f: &Function,
-    at: BlockId,
-    outputs: &[&Operand],
+    target: &Target<'_>,
     plan: &cfg::Plan<'_>,
     frame: Option<(&Frame, &memory::Memory<'_, '_>)>,
     graph_work: usize,
 ) -> ResultOf<Slice> {
+    let at = target.block;
     let policy = match frame {
         Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
         None => MemoryPolicy::Generic,
@@ -345,7 +417,7 @@ fn dependencies(
         Ok(())
     };
     let mut seen = BTreeSet::new();
-    for &arg in outputs {
+    for &arg in target.outputs {
         if let Operand::Value(id) = arg && seen.insert(*id) {
             extend(&mut needed, Seed::Operand(arg))?;
         }
@@ -366,7 +438,7 @@ fn dependencies(
     // when no output reads its results (the rounding mode, and the data operands when
     // they can trap; see `word::fp_data_traps`).
     for &block in &plan.order {
-        for inst in &f.blocks[block].insts {
+        for inst in target.prefix(BlockId(block as u32), &f.blocks[block]) {
             let Op::Fp(fp) = inst.op else { continue };
             let first = if word::fp_data_traps(fp) { 0 } else { inst.args.len().saturating_sub(1) };
             let deciding = &inst.args[first..];
@@ -382,7 +454,7 @@ fn dependencies(
     if let Some((_, memory)) = frame {
         for &block in &plan.order {
             let block_id = BlockId(block as u32);
-            for (i, inst) in f.blocks[block].insts.iter().enumerate() {
+            for (i, inst) in target.prefix(block_id, &f.blocks[block]).iter().enumerate() {
                 if let (Op::WriteMem(_), Some(address @ Operand::Value(id))) = (&inst.op, inst.args.first())
                     && memory.stack_offset((block_id, i)).is_some()
                     && seen.insert(*id)
@@ -450,6 +522,15 @@ fn traps_by_literal_mode(inst: &Inst) -> bool {
     matches!(inst.op, Op::Fp(_)) && matches!(inst.args.last(), Some(Operand::Imm(mode)) if mode.low_u64() >= 4)
 }
 
+/// A final notification immediately followed by the same trap exit can complete
+/// under an accepting host. No instruction or terminator operand observes any
+/// changes the host may make while accepting it.
+pub(crate) fn terminal_trap(body: &Block, index: usize) -> bool {
+    index + 1 == body.insts.len()
+        && matches!((&body.insts[index].op, &body.term),
+            (Op::Trap(event), Term::TrapExit(exit)) if event == exit)
+}
+
 struct Encoder<'a, 'i> {
     s: Solver,
     query_budget: QueryBudget,
@@ -471,6 +552,9 @@ struct Encoder<'a, 'i> {
     fresh: usize,
     entry: Vec<(RegId, Expr)>,
     inputs: Vec<((BlockId, usize), u32, Expr)>,
+    readonly_ram: Option<&'a ReadOnlyImage<'i>>,
+    entry_memory: BTreeMap<u64, Expr>,
+    prefix_of: Option<BlockId>,
 }
 
 impl Encoder<'_, '_> {
@@ -488,11 +572,11 @@ impl Encoder<'_, '_> {
         mut self,
         f: &Function,
         facts: &ValueAnalysis,
-        at: BlockId,
-        outputs: &[&Operand],
+        target: &Target<'_>,
         plan: &cfg::Plan<'_>,
         needed: &Slice,
     ) -> ResultOf<Projection> {
+        let at = target.block;
         let mut exits: Vec<Option<Exit>> = (0..f.blocks.len()).map(|_| None).collect();
         for &block in &plan.order {
             let id = BlockId(block as u32);
@@ -511,7 +595,7 @@ impl Encoder<'_, '_> {
                 self.clobber_regs(&mut state, true)?;
                 self.entry = self.regs.iter().map(|(&reg, &(index, _))| (reg, state.regs[index])).collect();
                 (self.s.tt(), state)
-            } else if live.is_empty() || !facts.reachable(id) {
+            } else if live.is_empty() || ((id != at || target.before.is_none()) && !facts.reachable(id)) {
                 (self.s.ff(), State::default())
             } else {
                 let guards: Vec<Expr> = live.iter().map(|(guard, _, _)| *guard).collect();
@@ -527,17 +611,21 @@ impl Encoder<'_, '_> {
             };
 
             if !is_false(&self.s, reach) {
-                for (i, inst) in body.insts.iter().enumerate() {
+                for (i, inst) in target.prefix(id, body).iter().enumerate() {
+                    if id == at && target.before.is_none() && terminal_trap(body, i) {
+                        continue;
+                    }
                     let selected = needed.sites.contains(&Site::Inst(id, i));
                     self.inst(facts, (id, i), inst, selected, &mut reach, &mut state)?;
                     if is_false(&self.s, reach) { break; }
                 }
-                // Facts describe the terminator, not the block before successful
-                // execution. Conjoin them into this reach only, never globally.
-                reach = self.facts(facts, id, reach)?;
+                // Facts describe the terminator, not an instruction before it.
+                if id != at || target.before.is_none() {
+                    reach = self.facts(facts, id, reach)?;
+                }
             }
             if id == at {
-                return self.finish(facts, at, outputs, reach);
+                return self.finish(f, facts, target, reach);
             }
             if is_false(&self.s, reach) {
                 continue;
@@ -723,7 +811,7 @@ impl Encoder<'_, '_> {
     ) {
         let valid = match address {
             Some(address) => memory::valid_ram_access(&mut self.s, address, access),
-            None => facts.operand(site.0, arg).filter(|&fact| memory::never_faults(fact, access)).map(|_| self.s.tt()),
+            None => self.operand_fact(facts, site.0, arg).filter(|&fact| memory::never_faults(fact, access)).map(|_| self.s.tt()),
         };
         match valid {
             Some(valid) => *reach = self.s.and2(*reach, valid),
@@ -928,13 +1016,20 @@ impl Encoder<'_, '_> {
         } else if self.uses_stack(addr) {
             self.lose(*reach);
         }
-        let addr_fact = facts.operand(site.0, addr);
+        let addr_fact = self.operand_fact(facts, site.0, addr);
         let addr = match address {
             Some(address) => address,
             None => self.operand(addr)?,
         };
         let result = &inst.results[0];
         self.work.charge(usize::from(result.width.bits()))?;
+        if self.memory.stack_offset(site).is_none()
+            && let Some((word, valid)) = self.fixed_ram(addr, access)?
+        {
+            *reach = self.s.and2(*reach, valid);
+            self.values.insert(result.id, word);
+            return Ok(());
+        }
         let load = self.memory.load(&mut self.s, &state.memory, site, access, addr, addr_fact);
         self.check()?;
         // A wide abstract address need not imply a wide table on paths that reach
@@ -986,6 +1081,42 @@ impl Encoder<'_, '_> {
         Ok(())
     }
 
+    /// Concrete-address ordinary RAM reads share byte cells, including across
+    /// differently sized or ordered accesses. ROM reads keep the usual table
+    /// model and budget; a partially mapped read is not modeled as RAM.
+    fn fixed_ram(&mut self, addr: Expr, access: Access) -> ResultOf<Option<(Expr, Expr)>> {
+        let Some(image) = self.readonly_ram else { return Ok(None) };
+        let Some(base) = self.s.bv_value(addr).filter(|v| v.width() <= 64).map(sat_smt::BvVal::low_u64) else {
+            return Ok(None);
+        };
+        let width = access.width.bits();
+        if !width.is_multiple_of(8) { return Ok(None); }
+        let bytes = u64::from(width / 8);
+        let Some(last) = base.checked_add(bytes - 1) else { return Ok(None) };
+        if image.ranges().iter().any(|(start, data)| *start <= last && *start + (data.len() as u64 - 1) >= base) {
+            return Ok(None);
+        }
+        let Some(valid) = memory::valid_ram_access(&mut self.s, addr, access) else { return Ok(None) };
+        let byte = |enc: &mut Self, slot: u64| -> ResultOf<Expr> {
+            if let Some(&v) = enc.entry_memory.get(&slot) { return Ok(v); }
+            let v = enc.fresh(Width::new(8).expect("byte width"))?;
+            enc.entry_memory.insert(slot, v);
+            Ok(v)
+        };
+        let address = |i| if access.endian == Endian::Little { last - i } else { base + i };
+        let mut word = byte(self, address(0))?;
+        for i in 1..bytes {
+            let lo = byte(self, address(i))?;
+            word = self.s.concat(word, lo);
+        }
+        Ok(Some((word, valid)))
+    }
+
+    fn operand_fact(&self, facts: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<AbsVal> {
+        if self.prefix_of == Some(block) { return None; }
+        facts.operand(block, arg)
+    }
+
     fn facts(&mut self, facts: &ValueAnalysis, block: BlockId, mut reach: Expr) -> ResultOf<Expr> {
         self.work.charge(self.values.len())?;
         let values: Vec<(ValueId, Expr)> = self.values.iter().map(|(&id, &t)| (id, t)).collect();
@@ -1014,22 +1145,27 @@ impl Encoder<'_, '_> {
 
     fn finish(
         mut self,
+        f: &Function,
         facts: &ValueAnalysis,
-        at: BlockId,
-        outputs: &[&Operand],
+        target: &Target<'_>,
         guard: Expr,
     ) -> ResultOf<Projection> {
         // Frame metadata doesn't encode the caller's concrete ABI-valid stack
         // pointer domain. Independence from that pointer permits an ABI-valid
         // realization of the modeled private storage, not a witness for an
         // arbitrary observable or tested stack address.
-        if outputs.iter().any(|arg| self.uses_stack(arg)) {
+        if target.outputs.iter().any(|arg| self.uses_stack(arg)) {
             self.lose(guard);
         }
-        let outputs = outputs.iter().map(|arg| {
+        let outputs = target.outputs.iter().map(|arg| {
             if is_false(&self.s, guard) {
                 // No value is observed; preserve the output arity and widths.
-                let width = facts.operand(at, arg).ok_or(Stop::Unsupported)?.width();
+                let at = target.block;
+                let width = if let Some(fact) = facts.operand(at, arg) {
+                    fact.width()
+                } else {
+                    ir_core::verify::width_at_terminator(f, arg, at).map_err(Stop::Solver)?.ok_or(Stop::Unsupported)?
+                };
                 self.work.charge(usize::from(width.bits()))?;
                 Ok(self.s.bv_zero(u32::from(width.bits())))
             } else {
@@ -1042,8 +1178,10 @@ impl Encoder<'_, '_> {
         self.check()?;
         let exact = is_false(&self.s, imprecise);
         let inputs = self.inputs;
-        Ok(Projection { solver: self.s, query_budget: self.query_budget,
-            guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs })
+        let mut query_budget = self.query_budget;
+        query_budget.set_table_bytes_left(self.memory.table_bytes_left());
+        Ok(Projection { solver: self.s, query_budget,
+            guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs, entry_memory: self.entry_memory })
     }
 }
 

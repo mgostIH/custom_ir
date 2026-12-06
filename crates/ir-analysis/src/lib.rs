@@ -28,6 +28,7 @@ pub mod mem2reg;
 pub mod model;
 pub mod module;
 pub mod project;
+pub mod region;
 pub mod slice;
 pub mod solve;
 pub mod stride;

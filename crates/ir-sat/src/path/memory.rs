@@ -89,6 +89,16 @@ impl<'a, 'i> Memory<'a, 'i> {
         self.exhausted
     }
 
+    /// ROM table bytes still available to this encoding.
+    pub(super) fn table_bytes_left(&self) -> usize {
+        self.table_bytes_left
+    }
+
+    /// Continue the table budget of an earlier encoding in the same solver.
+    pub(super) fn limit_table_bytes(&mut self, left: usize) {
+        self.table_bytes_left = self.table_bytes_left.min(left);
+    }
+
 
     /// Entry-SP displacement for an instruction accessing a tracked private cell.
     pub(super) fn stack_offset(&self, site: (BlockId, usize)) -> Option<i64> {
@@ -376,7 +386,7 @@ impl<'a, 'i> Memory<'a, 'i> {
 fn query_stop(why: Unknown) -> Stop {
     match why {
         Unknown::Budget(budget) => Stop::Limit(budget),
-        Unknown::Unsupported | Unknown::Imprecise | Unknown::Incomplete(_) => Stop::Unsupported,
+        Unknown::Unsupported | Unknown::Imprecise | Unknown::Incomplete(_) | Unknown::Replay(_) => Stop::Unsupported,
     }
 }
 

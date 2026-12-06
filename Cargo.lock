@@ -999,6 +999,7 @@ dependencies = [
  "arch-gba",
  "arch-mips",
  "arch-x86",
+ "gba-image",
  "ir-core",
  "ir-eval",
  "ir-passes",

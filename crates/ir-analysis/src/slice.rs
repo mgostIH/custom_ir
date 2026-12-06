@@ -157,6 +157,12 @@ impl SliceGraph {
         self.walk(seed, false)
     }
 
+    /// The union of the backward slices of `seeds`, in one walk over the graph.
+    pub fn backward_all<'s>(&self, seeds: impl IntoIterator<Item = Seed<'s>>) -> Result<Slice, String> {
+        let roots = seeds.into_iter().map(|seed| self.root(seed)).collect::<Result<Vec<_>, _>>()?;
+        Ok(self.walk_roots(roots.into_iter().flatten().collect(), false))
+    }
+
     pub fn forward(&self, seed: Seed<'_>) -> Result<Slice, String> {
         self.walk(seed, true)
     }
@@ -183,12 +189,13 @@ impl SliceGraph {
     }
 
     fn walk(&self, seed: Seed<'_>, forward: bool) -> Result<Slice, String> {
+        Ok(self.walk_roots(self.root(seed)?.into_iter().collect(), forward))
+    }
+
+    fn walk_roots(&self, roots: Vec<NodeId>, forward: bool) -> Slice {
         let mut slice = Slice::default();
-        let Some(root) = self.root(seed)? else {
-            return Ok(slice);
-        };
-        let mut seen = HashSet::from([root]);
-        let mut todo = vec![root];
+        let mut seen: HashSet<NodeId> = roots.iter().copied().collect();
+        let mut todo = roots;
         while let Some(id) = todo.pop() {
             let node = &self.nodes[id];
             match node.label {
@@ -246,7 +253,7 @@ impl SliceGraph {
                 cursor = rest;
             }
         }
-        Ok(slice)
+        slice
     }
 }
 

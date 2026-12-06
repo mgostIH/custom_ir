@@ -12,7 +12,7 @@ use ir_sat::{
 
 fn verdicts(f: &Function, image: &ReadOnlyImage<'_>, run: impl FnOnce(&Scope<'_, '_>) -> Result<Vec<Verdict>, String>) -> Result<Vec<Verdict>, String> {
     let facts = analyze(f)?;
-    run(&Scope { function: f, facts: &facts, readonly: image, frame: None, limits: Limits::default() })
+    run(&Scope { function: f, facts: &facts, readonly: image, frame: None, ordinary_ram: false, limits: Limits::default() })
 }
 
 fn value(id: u32) -> Operand {
@@ -154,7 +154,7 @@ fn frame_verdicts(f: &Function, private: bool, run: impl FnOnce(&Scope<'_, '_>) 
     let facts = analyze(f)?;
     let image = ReadOnlyImage::new(&[])?;
     let frame = ir_analysis::frame::recover(f, &arch_gba::AAPCS)?;
-    run(&Scope { function: f, facts: &facts, readonly: &image, frame: private.then_some(&frame), limits: Limits::default() })
+    run(&Scope { function: f, facts: &facts, readonly: &image, frame: private.then_some(&frame), ordinary_ram: false, limits: Limits::default() })
 }
 
 #[test]
@@ -377,7 +377,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let facts = analyze(&squares)?;
     let low = value(2);
     let run = |f: &Function, facts, at, operand: &Operand, limits| {
-        assert(&Scope { function: f, facts, readonly: &image, frame: None, limits }, at, operand, Cmp::Ule, Rhs::constant(1))
+        assert(&Scope { function: f, facts, readonly: &image, frame: None, ordinary_ram: false, limits }, at, operand, Cmp::Ule, Rhs::constant(1))
     };
     for (limits, budget) in [
         (Limits { max_ticks: 1, ..Limits::default() }, Budget::Ticks),
@@ -404,7 +404,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     }")?;
     let lookup_facts = analyze(&lookup)?;
     let limits = Limits { max_table_cells: 24, ..Limits::default() };
-    let scope = Scope { function: &lookup, facts: &lookup_facts, readonly: &rom, frame: None, limits };
+    let scope = Scope { function: &lookup, facts: &lookup_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
     let verdict = assert(&scope, BlockId(0), &value(7), Cmp::Ule, Rhs::constant(0x40))?;
     assert_eq!(verdict, Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
     // One load whose table alone needs more bytes than the budget.
@@ -420,7 +420,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     // Two calls suffice to see that only the table budget stands in the way.
     for (cells, expected) in [(3, Verdict::Unknown(Unknown::Budget(Budget::TableBytes))), (4, Verdict::Proved)] {
         let limits = Limits { max_table_cells: cells, max_calls: 2, ..Limits::default() };
-        let scope = Scope { function: &load, facts: &load_facts, readonly: &rom, frame: None, limits };
+        let scope = Scope { function: &load, facts: &load_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
         assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(1))?, expected, "{cells} table bytes");
     }
     // An unconstrained 64-bit address: the span of possible reads is the whole space.
@@ -434,7 +434,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let pair_ranges = [(0x1000, pair.as_slice())];
     let pair_rom = ReadOnlyImage::new(&pair_ranges)?;
     let limits = Limits { max_table_cells: 1, ..Limits::default() };
-    let scope = Scope { function: &anywhere, facts: &anywhere_facts, readonly: &pair_rom, frame: None, limits };
+    let scope = Scope { function: &anywhere, facts: &anywhere_facts, readonly: &pair_rom, frame: None, ordinary_ram: false, limits };
     assert_eq!(assert(&scope, BlockId(0), &value(1), Cmp::Eq, Rhs::constant(7))?, Verdict::Unknown(Unknown::Imprecise));
     // An unrelated device read leaves every model imprecise, but each one reads the
     // capped table: no third query is needed.
@@ -446,7 +446,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     }")?;
     let noisy_facts = analyze(&noisy)?;
     let limits = Limits { max_table_cells: 3, max_calls: 2, ..Limits::default() };
-    let scope = Scope { function: &noisy, facts: &noisy_facts, readonly: &rom, frame: None, limits };
+    let scope = Scope { function: &noisy, facts: &noisy_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
     assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(1))?, Verdict::Unknown(Unknown::Budget(Budget::TableBytes)));
     // The violating model the second query finds already reads an unmapped address.
     let unmapped = parse("fn @unmapped(%pick: bv1) -> bv32 {
@@ -458,7 +458,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     }")?;
     let unmapped_facts = analyze(&unmapped)?;
     let limits = Limits { max_table_cells: 3, max_calls: 2, ..Limits::default() };
-    let scope = Scope { function: &unmapped, facts: &unmapped_facts, readonly: &rom, frame: None, limits };
+    let scope = Scope { function: &unmapped, facts: &unmapped_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
     assert_eq!(assert(&scope, BlockId(0), &value(3), Cmp::Eq, Rhs::constant(1))?, Verdict::Unknown(Unknown::Imprecise));
     // A device read reachable only through the capped read's unknown value.
     let through = parse("fn @through() -> bv32 {
@@ -477,7 +477,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let through_facts = analyze(&through)?;
     for (cells, expected) in [(3, Verdict::Unknown(Unknown::Budget(Budget::TableBytes))), (4, Verdict::Proved)] {
         let limits = Limits { max_table_cells: cells, ..Limits::default() };
-        let scope = Scope { function: &through, facts: &through_facts, readonly: &rom, frame: None, limits };
+        let scope = Scope { function: &through, facts: &through_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
         assert_eq!(assert(&scope, BlockId(3), &value(3), Cmp::Eq, Rhs::constant(1))?, expected, "{cells} table bytes");
     }
     // Only the device arm can violate the assertion, whatever the table budget.
@@ -497,7 +497,7 @@ fn unknown_verdicts_name_the_budget_or_reason() -> Result<(), String> {
     let mixed_facts = analyze(&mixed)?;
     for cells in [3, 4] {
         let limits = Limits { max_table_cells: cells, ..Limits::default() };
-        let scope = Scope { function: &mixed, facts: &mixed_facts, readonly: &rom, frame: None, limits };
+        let scope = Scope { function: &mixed, facts: &mixed_facts, readonly: &rom, frame: None, ordinary_ram: false, limits };
         let verdict = assert(&scope, BlockId(3), &value(4), Cmp::Ne, Rhs::constant(0))?;
         assert_eq!(verdict, Verdict::Unknown(Unknown::Imprecise), "{cells} table bytes");
     }
@@ -667,7 +667,7 @@ fn completion_only_floating_point_counts_as_operations() -> Result<(), String> {
     let facts = analyze(&f)?;
     let image = ReadOnlyImage::new(&[])?;
     let limits = Limits { max_ops: 1, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, ordinary_ram: false, limits };
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Unknown(Unknown::Budget(Budget::Ops)));
     Ok(())
 }
@@ -723,7 +723,7 @@ fn unused_integer_conversions_ignore_their_operand() -> Result<(), String> {
     let ranges = [(0x1000u64, &bytes[..])];
     let image = ReadOnlyImage::new(&ranges)?;
     let limits = Limits { max_table_cells: 3, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, ordinary_ram: false, limits };
     let verdict = reach(&scope, BlockId(0))?;
     assert!(matches!(verdict, Verdict::Witnessed(_)), "{verdict:?}");
     Ok(())
@@ -746,7 +746,7 @@ fn faulting_loads_cost_no_table_bytes() -> Result<(), String> {
     let image = ReadOnlyImage::new(&ranges)?;
     let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
     let limits = Limits { max_table_cells: 4, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), ordinary_ram: false, limits };
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
 }
@@ -764,7 +764,7 @@ fn faulting_loads_allocate_no_result() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
     let limits = Limits { max_ops: 1, max_gates: 8, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), ordinary_ram: false, limits };
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
 }
@@ -785,7 +785,7 @@ fn literal_trapping_rounding_modes_need_no_operands() -> Result<(), String> {
     let ranges = [(0x1000u64, &bytes[..])];
     let image = ReadOnlyImage::new(&ranges)?;
     let limits = Limits { max_table_cells: 4, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, ordinary_ram: false, limits };
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
 }
@@ -814,7 +814,7 @@ fn guaranteed_traps_cut_the_slice() -> Result<(), String> {
     let ranges = [(0x1000u64, &bytes[..])];
     let image = ReadOnlyImage::new(&ranges)?;
     let limits = Limits { max_table_cells: 4, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, ordinary_ram: false, limits };
     let (fl, v) = (value(4), value(5));
     let verdicts = [
         assert(&scope, BlockId(1), &fl, Cmp::Slt, Rhs::constant(0))?,
@@ -866,7 +866,7 @@ fn edges_past_guaranteed_traps_are_never_taken() -> Result<(), String> {
         let ranges = [(0x1000u64, &bytes[..])];
         let image = ReadOnlyImage::new(&ranges)?;
         let limits = Limits { max_table_cells: 4, ..Limits::default() };
-        let scope = Scope { function: &joined, facts: &facts, readonly: &image, frame: None, limits };
+        let scope = Scope { function: &joined, facts: &facts, readonly: &image, frame: None, ordinary_ram: false, limits };
         assert_eq!(assert(&scope, BlockId(join), &value(6), Cmp::Eq, Rhs::constant(0))?, Verdict::Proved, "{arm}");
     }
     Ok(())
@@ -891,7 +891,7 @@ fn blocks_past_guaranteed_traps_cost_no_slice_work() -> Result<(), String> {
     let facts = analyze(&f)?;
     let image = ReadOnlyImage::new(&[])?;
     let limits = Limits { max_ops: 1, max_blocks: 2, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: None, ordinary_ram: false, limits };
     let done = reach(&scope, BlockId(3))?;
     let Verdict::Witnessed(Witness { params, .. }) = &done else { return Err(format!("{done:?}")) };
     assert_eq!(params[0].low_u64(), 0);
@@ -913,7 +913,7 @@ fn selected_ram_loads_lower_their_address_once() -> Result<(), String> {
     let image = ReadOnlyImage::new(&ranges)?;
     let frame = ir_analysis::frame::recover(&f, &arch_gba::AAPCS)?;
     let limits = Limits { max_ops: 1, max_gates: 5, ..Limits::default() };
-    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), limits };
+    let scope = Scope { function: &f, facts: &facts, readonly: &image, frame: Some(&frame), ordinary_ram: false, limits };
     assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(7))?, Verdict::Proved);
     Ok(())
 }

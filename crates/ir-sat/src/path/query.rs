@@ -27,6 +27,8 @@ pub(crate) struct QueryBudget {
     max_calls: usize,
     /// Work for the whole family: CDCL ticks plus four per bit-blasted gate.
     max_ticks: u64,
+    /// ROM table bytes the family's encodings left (`None` before the first).
+    table_bytes_left: Option<usize>,
 }
 
 impl Queries {
@@ -74,7 +76,15 @@ impl Queries {
 
 impl QueryBudget {
     pub(crate) fn new(max_calls: usize, max_ticks: u64) -> Self {
-        Self { calls: 0, max_calls, max_ticks }
+        Self { calls: 0, max_calls, max_ticks, table_bytes_left: None }
+    }
+
+    pub(crate) fn table_bytes_left(&self) -> Option<usize> {
+        self.table_bytes_left
+    }
+
+    pub(crate) fn set_table_bytes_left(&mut self, left: usize) {
+        self.table_bytes_left = Some(left);
     }
 
     /// Work so far: CDCL ticks, four per gate, and one per exhaustively evaluated point.
