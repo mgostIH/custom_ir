@@ -763,6 +763,7 @@ fn a_withheld_summary_keeps_the_callee_interface() -> Result<(), String> {
     assert_eq!((profile.failed_functions, profile.withheld_summaries), (0, 1));
     let caller = summary(&index, MAIN);
     assert_eq!(caller.inputs, [1], "{:?}", caller.inputs);
+    assert!(caller.diagnostics.iter().any(|d| d.contains("type analysis is partial")), "{caller:?}");
     let edge = caller.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call");
     assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
     Ok(())

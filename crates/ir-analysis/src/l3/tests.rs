@@ -283,7 +283,7 @@ fn lifted_thumb_call_rebinds_parallel_results_and_refuses_other_mode() -> Result
     assert_eq!(report.retained[0].callee.map(|a| a.context), Some(arch_gba::ARM));
     let report = substitute(&mut lifted.function, &lifted.provenance, abi, &bound)?;
     assert_eq!(report.applied[0].callee, GBA_HELPER);
-    assert_eq!(report.applied[0].pc.map(|a| a.pc), Some(GBA_CALLER.pc + 2));
+    assert_eq!(report.applied[0].pc.map(|a| a.pc), Some(GBA_CALLER.pc));
     let mut env = Probe::default();
     for (r, value) in [(0, 7), (1, 23)] { env.regs.insert(RegId(r), Bits::from_u64(Width::B32, value)); }
     assert_eq!(run(&lifted.function, &mut env)?, Exit::Return(vec![]));

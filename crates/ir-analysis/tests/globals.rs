@@ -647,12 +647,12 @@ fn callee_saved_cell_address_survives_a_call_and_loop() -> Result<(), String> {
     let analysis = analyze(&functions, &AAPCS)?;
     let resume = BlockId(2);
     let address_arg = &functions[&caller].blocks[2].insts[1].args[0];
-    assert_ne!(
+    assert_eq!(
         analysis.ranges[&caller]
             .operand(resume, address_arg)
             .and_then(|fact| fact.unsigned()),
         Some((8192, 8192)),
-        "the cell address requires an ABI-backed register proof"
+        "value propagation and globals use the same closed call proof"
     );
     let globals = aggregate_aapcs(&analysis, &functions)?;
     assert_eq!(globals.pointer_cells.len(), 1);
@@ -683,5 +683,34 @@ fn callee_saved_cell_address_survives_a_call_and_loop() -> Result<(), String> {
         .find_map(|cluster| cluster.direct.get(&(8193, Width::B32)))
         .expect("the unaligned raw load is still an exact absolute access");
     assert_eq!(direct.reads.keys().copied().collect::<Vec<_>>(), [at(10)]);
+    Ok(())
+}
+
+#[test]
+fn only_closed_calls_carry_pointer_cell_provenance() -> Result<(), String> {
+    let caller = arm(0x1000);
+    let callee = arm(0x2000);
+    let body = parse("fn @outer() -> () {
+entry:
+    %pointer: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+    write_reg[4, bv32] %pointer
+    call 0:bv32, 8192:bv32, next
+next:
+    %r4: bv32 = read_reg[4, bv32]
+    %field: bv32 = add %r4, 8:bv32
+    %byte: bv8 = read_mem[bv8, le, align=1] %field
+    ret
+}")?;
+    for (helper, grounded) in [
+        ("fn @closed() -> () { entry: ret }", true),
+        ("fn @opaque() -> () { entry: indirect_jump 0:bv32, 16384:bv32 }", false),
+    ] {
+        let functions = BTreeMap::from([(caller, body.clone()), (callee, parse(helper)?)]);
+        let analysis = analyze(&functions, &AAPCS)?;
+        let globals = aggregate_aapcs(&analysis, &functions)?;
+        let cell = CellKey { address: 8192, width: Width::B32 };
+        assert_eq!(globals.pointer_cells.get(&cell)
+            .is_some_and(|cell| cell.fields.contains_key(&(8, Width::B8))), grounded);
+    }
     Ok(())
 }

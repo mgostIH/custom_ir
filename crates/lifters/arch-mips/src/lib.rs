@@ -27,6 +27,8 @@ pub const FCSR: RegId = RegId(67);
 /// O32 argument registers and stack layout, viewed through the CPU's 64-bit registers.
 /// Pointers in this ABI are sign-extended words, not arbitrary 64-bit C pointers. `$gp`
 /// is caller-saved under O32 PIC. `$ra` is written by link instructions, before the slot.
+/// An O32 `sw`/`lw` spill round trip preserves the low word of a GPR and
+/// sign-extends it; it does not preserve arbitrary 64-bit entry data.
 pub const O32: Abi<'static> = Abi {
     stack_pointer: RegId(29),
     program_counter: Some(PC),

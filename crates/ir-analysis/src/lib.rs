@@ -86,8 +86,8 @@ pub struct Analysis {
     pub types: Vec<Inferred>,
     pub values: BTreeMap<(Address, ValueId), Node>,
     pub signatures: BTreeMap<Address, Signature>,
-    /// Raw (including bookkeeping) possible register writes across closed
-    /// bodies. Missing entries have unknown clobbers.
+    /// Closed net may-writes on returning paths, including bookkeeping.
+    /// Missing entries have unknown clobbers.
     pub closed_writes: BTreeMap<Address, std::collections::BTreeSet<RegId>>,
     pub frames: BTreeMap<Address, frame::Frame>,
     /// Content type of each non-escaping def-use web, indexed by `ScopedSlot::web_id`.

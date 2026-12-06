@@ -109,7 +109,7 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
     let f = &getter.functions[&GETTER];
     let image = ReadOnlyImage::new(&readonly)?;
     let context = RegisterContext { abi: &AAPCS, image: Some(&image) };
-    let base = value::analyze_registers(f, context.image, context.abi, None)?;
+    let base = context.analyze(f, None, None)?;
     let unsliced = Executable::new(f)?;
     for (selector, expected) in [(0, 17), (1, 29), (2, OBJECT), (3, 99)] {
         let key = Key(SELECTOR, Width::B32, selector);
@@ -196,7 +196,8 @@ last:
 done:
     ret
 }")?;
-    let ranges = value::analyze_registers(&f, None, &AAPCS, None)?;
+    let keeps_4 = |_: &Term, reg| reg == RegId(4);
+    let ranges = value::analyze_registers(&f, None, &AAPCS, None, Some(&keeps_4))?;
     assert_eq!(Key::at(&ranges, BlockId(0), SELECTOR), Some(Key(SELECTOR, Width::B32, 1)));
     assert_eq!(Key::at(&ranges, BlockId(1), SELECTOR), None);
     assert_eq!(Key::at(&ranges, BlockId(1), RegId(4)), Some(Key(RegId(4), Width::B32, 3)));
@@ -204,27 +205,30 @@ done:
     Ok(())
 }
 
-/// Callers analyzed for generic effects carry a callee-saved register across a call
-/// only where that callee is proved to preserve it, not by the ABI alone.
+/// An ABI-saved selector is not a guard fact after an opaque call.
 #[test]
-fn generic_register_facts_cross_calls_only_with_a_preservation_proof() -> Result<(), String> {
+fn guarded_register_facts_cross_calls_only_with_a_preservation_proof() -> Result<(), String> {
     let f = parse("fn @caller() -> () {
 entry:
-    write_reg[4, bv32] 0:bv32
     call 0:bv32, 4096:bv32, next
 next:
+    %x: bv32 = read_reg[4, bv32]
+    %zero: bv1 = eq %x, 0:bv32
+    br_if %zero, taken, not_taken
+taken:
+    ret
+not_taken:
     ret
 }")?;
     let r4 = RegId(4);
-    let abi_only = value::analyze_registers(&f, None, &AAPCS, None)?;
-    assert_eq!(Key::at(&abi_only, BlockId(1), r4), Some(Key(r4, Width::B32, 0)));
-    let mut proved = crate::fx::FxHashMap::default();
-    proved.insert(0, Vec::new());
-    let unproved = value::analyze_registers_proven(&f, None, &AAPCS, &proved)?;
-    assert_eq!(Key::at(&unproved, BlockId(1), r4), None);
-    proved.insert(0, vec![r4]);
-    let kept = value::analyze_registers_proven(&f, None, &AAPCS, &proved)?;
-    assert_eq!(Key::at(&kept, BlockId(1), r4), Some(Key(r4, Width::B32, 0)));
+    let context = RegisterContext { abi: &AAPCS, image: None };
+    let key = Some(Key(r4, Width::B32, 0));
+    let unproved = context.analyze(&f, key, None)?;
+    assert!(unproved.reachable(BlockId(3)));
+    let keeps_4 = |_: &Term, reg| reg == r4;
+    let kept = context.analyze_proven(&f, key, None, Some(&keeps_4))?;
+    assert!(kept.reachable(BlockId(2)));
+    assert!(!kept.reachable(BlockId(3)));
     Ok(())
 }
 
@@ -266,6 +270,7 @@ done:
             item.resolve(&caller, RegisterContext { abi: &AAPCS, image: None }, masks);
         });
     assert_eq!(analyzed, [2]);
+    assert!(!catalog[2].planned(), "proved callees may add post-call keys in the region pass");
     assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key(SELECTOR, Width::B32, 1)]);
     assert!(!demands[1].candidate());
     assert_eq!(catalog[2].calls[3].forwarded[1], 0);

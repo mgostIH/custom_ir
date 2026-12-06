@@ -36,11 +36,17 @@ pub struct RegisterContext<'a, 'image> {
 
 impl RegisterContext<'_, '_> {
     pub fn analyze(self, f: &Function, key: Option<Key>, frame: Option<&Frame>) -> Result<ValueAnalysis, String> {
+        self.analyze_proven(f, key, frame, None)
+    }
+
+    fn analyze_proven(
+        self, f: &Function, key: Option<Key>, frame: Option<&Frame>, preserves: Option<&value::Preserves<'_>>,
+    ) -> Result<ValueAnalysis, String> {
         let entry = key.map(|Key(reg, width, value)| (reg, width, value));
         if let Some(frame) = frame {
-            value::analyze_guarded_registers(f, self.image, self.abi, entry, frame)
+            value::analyze_guarded_registers(f, self.image, self.abi, entry, frame, preserves)
         } else {
-            value::analyze_registers(f, self.image, self.abi, entry)
+            value::analyze_registers(f, self.image, self.abi, entry, preserves)
         }
     }
 }
@@ -119,6 +125,7 @@ struct RegisterFlow {
     reads: Mask,
     writes: Mask,
     incoming: Mask,
+    after_call: bool,
     seen: bool,
     queued: bool,
 }
@@ -127,10 +134,8 @@ struct RegisterFlow {
 // values. A fresh read can only produce Top; keep its alias for a subsequent
 // block, where a branch test might refine it. Writes can bind values even
 // after a call or host register clobber.
-fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) {
-    if calls.is_empty() { return; }
-    let preserved = abi.callee_saved.iter()
-        .filter(|&&reg| reg != abi.stack_pointer).fold(0, |mask, &reg| mask | lane(abi, reg));
+fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) -> bool {
+    if calls.is_empty() { return false; }
     let mut flows: Vec<_> = f.blocks.iter().map(|block| {
         let mut flow = RegisterFlow { carried: Mask::MAX, ..RegisterFlow::default() };
         for inst in &block.insts {
@@ -153,16 +158,20 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) {
     let mut queue = VecDeque::from([0]);
     flows[0].seen = true;
     flows[0].queued = true;
-    // At most one initial visit plus one enqueue per newly incoming lane.
+    // At most one initial visit, one per newly incoming lane and one from a call.
     while let Some(i) = queue.pop_front() {
         let flow = &mut flows[i];
         flow.queued = false;
-        let mut outgoing = (flow.incoming & flow.carried) | flow.writes | flow.reads;
-        if matches!(f.blocks[i].term, Term::Call { .. }) { outgoing &= preserved; }
+        // The pre-scan has no callee proofs. Keep its known-key candidates
+        // separate from sites that may discover a new key in the region pass.
+        let is_call = matches!(f.blocks[i].term, Term::Call { .. });
+        let after_call = flow.after_call || is_call;
+        let outgoing = if is_call { 0 } else { (flow.incoming & flow.carried) | flow.writes | flow.reads };
         for edge in f.blocks[i].term.edges() {
             let next = &mut flows[edge.block.0 as usize];
-            let changed = !next.seen || outgoing & !next.incoming != 0;
+            let changed = !next.seen || outgoing & !next.incoming != 0 || after_call && !next.after_call;
             next.incoming |= outgoing;
+            next.after_call |= after_call;
             next.seen = true;
             if changed && !next.queued {
                 next.queued = true;
@@ -170,12 +179,15 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) {
             }
         }
     }
+    let mut may_prove_later = false;
     for call in calls {
         let flow = &flows[call.block.0 as usize];
         if flow.seen {
             call.possible_constants = (flow.incoming & flow.carried) | flow.writes;
+            may_prove_later |= flow.after_call;
         }
     }
+    may_prove_later
 }
 
 #[derive(Default)]
@@ -186,6 +198,7 @@ pub struct Catalog {
     captured: bool,
     /// See [`Catalog::planned`].
     planned: bool,
+    may_prove_later: bool,
 }
 
 impl Catalog {
@@ -263,7 +276,7 @@ impl Catalog {
                 out.calls.push(Call { block: BlockId(i as u32), target, possible_constants: 0, forwarded });
             }
         }
-        mark_possible_constants(f, abi, &mut out.calls);
+        out.may_prove_later = mark_possible_constants(f, abi, &mut out.calls);
         out.planned = true;
         out
     }
@@ -292,11 +305,10 @@ impl Catalog {
         self.planned = Self::scan(f, context, sites, &mut self.seeds);
     }
 
-    /// Every call site whose arguments could select a callee variant was scanned,
-    /// and the keys found there are this caller's requests. False for bodies the
-    /// planner skips (size, verification) or could not read or analyze: those may
-    /// select any variant of a callee they call directly.
-    pub fn planned(&self) -> bool { self.planned }
+    /// False if the caller may still discover a key in the region pass, either
+    /// because it wasn't scanned or distinct call sites may be linked by a
+    /// callee preservation proof. Don't release its variants based on pre-scan keys.
+    pub fn planned(&self) -> bool { self.planned && !self.may_prove_later }
 
     /// There is no body to borrow later when the canonical cache is disabled
     /// or rejects this artifact. Capture seeds while the verified body is live.
@@ -524,8 +536,6 @@ pub struct Build<'a, 'image> {
     pub private_stack_values: bool,
     pub demand: &'a Demand,
     pub imports: &'a BTreeMap<Address, Scheme>,
-    /// The same callee preservation proofs the generic region used.
-    pub preserved: Option<&'a dyn Fn(Address, ir_core::ast::RegId) -> bool>,
     /// The same code-pointer predicate the generic region used.
     pub code: Option<&'a crate::extract::CodeFacts<'a>>,
 }
@@ -535,23 +545,24 @@ pub struct Build<'a, 'image> {
 /// Returns the installed keys and their node counts, at most
 /// [`MAX_HELD_NODES`] nodes in total; the caller accounts for them as resident.
 pub fn build(
-    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, preserved, code }: Build<'_, '_>,
+    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, code }: Build<'_, '_>,
     export: &mut Scheme,
     times: &mut AnalysisTimes,
     counts: &mut Counts,
 ) -> Vec<(Key, usize)> {
     let mut installed = Vec::new();
     export.mark_candidate(demand.candidate());
-    export.mark_planned(demand.requested());
     // A withheld summary has no generic constraints for variants to refine.
     if !demand.requested() || export.withheld() {
         return installed;
     }
     let stack = private_stack_values.then_some(frame);
+    let keeps = |term: &Term, reg| destination(term)
+        .and_then(|callee| imports.get(&callee)).is_some_and(|callee| callee.preserves(reg));
     let wanted = BTreeSet::from([addr]);
     let base = {
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
-        context.analyze(f, None, stack)
+        context.analyze_proven(f, None, stack, Some(&keeps))
     };
     let Ok(base) = base else { return installed };
     let mut built = 0;
@@ -565,7 +576,7 @@ pub fn build(
             {
                 continue;
             }
-            let Ok(values) = context.analyze(f, Some(key), stack) else { continue };
+            let Ok(values) = context.analyze_proven(f, Some(key), stack, Some(&keeps)) else { continue };
             if !discriminates(f, &base, &values) && !f.blocks.iter().enumerate().any(|(i, b)| {
                 let id = BlockId(i as u32);
                 destination(&b.term).and_then(|a| imports.get(&a))
@@ -592,7 +603,7 @@ pub fn build(
             module::Region {
                 imports, wanted: &wanted, exports: &mut variants, times, frame_contract: frame.contract(),
                 guard: Some(export.guard(key, &slice.canonical_blocks, private_stack_values)), counts,
-                preserved, code,
+                code,
             });
         counts.kernel_solve += times.kernel_solve - kernel_before;
         if result.is_ok() && let Some(scheme) = variants.remove(&addr) {

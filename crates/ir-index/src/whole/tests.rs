@@ -3,7 +3,7 @@ use super::*;
 use arch_common::Lifted;
 use arch_gba::{AAPCS, ARM};
 use ir_analysis::discover::discover;
-use ir_core::{provenance::SourceInst, text::parse};
+use ir_core::{ast::RegId, provenance::SourceInst, text::parse};
 use std::sync::Arc;
 
 const GETTER: Address = Address { context: ARM, pc: 0x1000 };

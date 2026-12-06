@@ -16,6 +16,8 @@ pub(super) struct Summary {
     /// Derived from the region without some oversized callee instances
     /// (see `module::MAX_SUMMARY_NODES`), not from the full region.
     pub reduced: bool,
+    /// Analysis or an import widened shifting affine walks.
+    pub widened: bool,
 }
 
 /// Eliminate body-local transit nodes. Field witnesses and affine edges are kept as
@@ -43,6 +45,7 @@ pub(super) fn project(
             signature: Signature::default(),
             widths: BTreeMap::new(),
             reduced: false,
+            widened: false,
         });
     }
 
@@ -159,7 +162,7 @@ pub(super) fn project(
     let widths = colors.into_iter().zip(port_widths)
         .filter_map(|(node, width)| Some((node, width?)))
         .collect();
-    Ok(Summary { graph, signature, widths, reduced: false })
+    Ok(Summary { graph, signature, widths, reduced: false, widened: false })
 }
 
 fn reachable(edges: &[Vec<usize>], seeds: impl IntoIterator<Item = usize>) -> Vec<bool> {

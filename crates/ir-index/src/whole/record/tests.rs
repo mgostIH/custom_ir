@@ -286,6 +286,7 @@ fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(
         (observer, parse("fn @observer() -> () {
             entry:
                 %v: bv32 = read_reg[0, bv32]
+                write_reg[0, bv32] %v
                 write_reg[2, bv32] %v
                 ret
         }")?),
@@ -294,7 +295,7 @@ fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(
     assert!(analysis.calls[&(entry, BlockId(1))].signature.inputs.contains_key(&RegId(0)));
     let effects = effects::summarize(&fs, &analysis, &abi)?;
     let used = continuation_reads(&fs[&entry], entry, &analysis, &abi, |a| effects.get(&a));
-    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1]), (BlockId(1), vec![1, 2])]));
+    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1]), (BlockId(1), vec![1])]));
     Ok(())
 }
 
@@ -320,5 +321,40 @@ fn result_use_joins_real_reads_and_host_observation() -> Result<(), String> {
     let analysis = analyze(&fs, &AAPCS)?;
     let used = continuation_reads(&fs[&entry], entry, &analysis, &AAPCS, |_| None);
     assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1])]));
+    Ok(())
+}
+
+#[test]
+fn result_use_does_not_treat_returned_or_trapped_scratch_as_data_consumption() -> Result<(), String> {
+    let entry = Address { context: MIPS, pc: 0x1000 };
+    let callee = Address { pc: 0x2000, ..entry };
+    let fs = BTreeMap::from([
+        (entry, parse("fn @caller(%fail: bv1) -> () {
+            entry:
+                call 0:bv32, 8192:bv64, next
+            next:
+                br_if %fail, fail, done
+            fail:
+                trap[4]
+                trap_exit[4]
+            done:
+                %used: bv64 = read_reg[10, bv64]
+                write_mem[bv64, be, align=8] 0:bv64, %used
+                ret
+        }")?),
+        (callee, parse("fn @producer() -> () {
+            entry:
+                write_reg[2, bv64] 0:bv64
+                write_reg[3, bv64] 0:bv64
+                write_reg[8, bv64] 0:bv64
+                write_reg[9, bv64] 0:bv64
+                write_reg[10, bv64] 0:bv64
+                ret
+        }")?),
+    ]);
+    let analysis = analyze(&fs, &O32)?;
+    let effects = effects::summarize(&fs, &analysis, &O32)?;
+    let used = continuation_reads(&fs[&entry], entry, &analysis, &O32, |a| effects.get(&a));
+    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![2, 3, 10])]));
     Ok(())
 }

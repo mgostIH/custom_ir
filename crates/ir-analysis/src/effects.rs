@@ -160,6 +160,9 @@ pub struct Effects {
     pub must_write_regs: BTreeSet<RegId>,
     /// Explicit may-writes other than proved entry-value restorations.
     pub register_outputs: BTreeSet<RegId>,
+    /// Closed net register may-writes on returning paths, not all writes observed
+    /// in this function. `None` means no such closed control-flow proof.
+    pub returning_writes: Option<BTreeSet<RegId>>,
     /// Touched ABI callee-saved registers proved preserved at every normal exit of this function.
     pub preserved_registers: BTreeSet<RegId>,
     /// May-writes some nested callee (including a recursive activation) does
@@ -235,22 +238,10 @@ impl Effects {
         !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
     }
 
-    /// Proved to return with `reg` unchanged: no unknown call, unresolved
-    /// transfer, trap or opaque register observer below; no nested callee may
-    /// write `reg` except as a proved restoration; and this function either
-    /// never writes it (nor does any callee), or restores it at every normal
-    /// exit (`preserved_registers`). Restoration proofs assume every nested call
-    /// keeps SP and the callee-saved registers, so once a nested callee is known
-    /// to break that, only a register nothing writes (restorations included) counts.
+    /// Proved unchanged on returning paths, including across modeled nested calls.
+    /// A trap-only path can observe registers without clobbering a continuation.
     pub fn preserves(&self, reg: RegId) -> bool {
-        let written = self.register_outputs.contains(&reg);
-        self.register_transfer_safe()
-            && !self.nested_clobbers.contains(&reg)
-            && if self.nested_saved_clobber {
-                !written && !self.restored_outputs.contains(&reg)
-            } else {
-                !written || self.preserved_registers.contains(&reg)
-            }
+        self.returning_writes.as_ref().is_some_and(|writes| !writes.contains(&reg))
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
@@ -258,6 +249,7 @@ impl Effects {
     pub fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
+            returning_writes,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
@@ -275,6 +267,7 @@ impl Effects {
         let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
         Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
+            returning_writes,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
@@ -499,9 +492,8 @@ impl State {
     }
 
     fn after_call(&mut self, abi: &Abi<'_>, writes: Option<&BTreeSet<RegId>>) {
-        // SP follows the frame contract. Other exact origins need a closed
-        // machine write set; a high-level result list is not a clobber list.
-        self.regs.retain(|r, _| *r == abi.stack_pointer || writes.is_some_and(|w| !w.contains(r)));
+        // Exact register versions require a closed returning-path write set.
+        self.regs.retain(|r, _| writes.is_some_and(|w| !w.contains(r)));
         if abi.call_return_stack_adjust != 0
             && let Some(sp) = self.regs.get_mut(&abi.stack_pointer)
         {
@@ -872,7 +864,7 @@ fn local<'a>(
             .filter_map(|(&(_, id), &node)| Some((node, values.get(&id)?.current?)))
             .collect()
     };
-    let mut effects = Effects::default();
+    let mut effects = Effects { returning_writes: analysis.closed_writes.get(&key).cloned(), ..Effects::default() };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
     let mut calls = Vec::new();
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
@@ -1039,13 +1031,12 @@ fn local<'a>(
                     effects.unknown_memory_write = true;
                 }
             }
-            Term::IndirectJump { context, target } => {
+            Term::IndirectJump { .. } => {
                 let unresolved = !frame.machine_returns.contains_key(&block)
-                    && !dead.contains(&(key, block))
-                    && (imports.is_some() || destination(context, target).is_none());
+                    && !dead.contains(&(key, block));
                 effects.unresolved_indirect |= unresolved;
-                if imports.is_some() && unresolved {
-                    // This exact analysis view does not model subsequent effects.
+                if unresolved {
+                    // Resolving an address does not model its subsequent effects.
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
                 }

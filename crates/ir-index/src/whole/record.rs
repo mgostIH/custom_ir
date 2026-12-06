@@ -408,8 +408,10 @@ struct Flow {
 
 /// Which possible result registers may be consumed on each reachable call's
 /// continuation? A single backward worklist handles all continuations and loops.
-/// The result is a may-use set, not a proof of an observable SSA use or a count
-/// of registers the particular callee actually returns.
+/// Reads are machine-lane may-uses, not a proof of an observable SSA use or a
+/// count of registers the callee actually returns. At a normal caller exit only
+/// ABI result lanes are implicitly consumed; other lanes require a local use.
+/// Terminal traps are reported as effects, not as consumers of call results.
 pub(super) fn continuation_reads<'a>(
     f: &Function,
     key: Address,
@@ -462,6 +464,7 @@ pub(super) fn continuation_reads<'a>(
     for results in lanes.chunks(u64::BITS as usize) {
         let all = u64::MAX >> (u64::BITS as usize - results.len());
         let mask = |reg: RegId| results.iter().position(|&r| r == reg).map_or(0, |i| 1 << i);
+        let exit = abi.results.iter().fold(0, |set, &r| set | mask(r));
         for state in &mut flow {
             state.live = 0;
             state.queued = false;
@@ -474,7 +477,7 @@ pub(super) fn continuation_reads<'a>(
                 // treats the instruction as frame bookkeeping.
                 let reads = abi_inputs.keys().chain(&effects.register_inputs).chain(&effects.raw_register_inputs)
                     .fold(0, |set, &r| set | mask(r));
-                (reads & !kills, kills)
+                (reads, kills)
             });
             state.use_mask = uses;
             state.pass_mask = all & !kills;
@@ -484,10 +487,15 @@ pub(super) fn continuation_reads<'a>(
             if !ranges.reachable(block) { continue; }
             let body = &f.blocks[n];
             let (mut uses, mut passes) = match body.term {
-                Term::Return(_) | Term::TrapExit(_) => (all, 0),
+                Term::Return(_) => (exit, 0),
+                Term::TrapExit(_) => (0, 0),
                 Term::IndirectJump { .. } => {
-                    let scratch = frame.machine_returns.get(&block).and_then(|ret| ret.scratch).map_or(0, mask);
-                    (all & !scratch, 0)
+                    if let Some(ret) = frame.machine_returns.get(&block) {
+                        (exit & !ret.scratch.map_or(0, mask), 0)
+                    } else {
+                        // An open transfer may continue in an unmodeled body.
+                        (all, 0)
+                    }
                 }
                 // Caller-saved permits clobber but is not a must-write.
                 Term::Call { .. } => (flow[n].use_mask, flow[n].pass_mask),
@@ -501,6 +509,7 @@ pub(super) fn continuation_reads<'a>(
                         uses &= keep;
                         passes &= keep;
                     }
+                    Op::Trap(_) if matches!(body.term, Term::TrapExit(_)) => {}
                     Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                     | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                     | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_)

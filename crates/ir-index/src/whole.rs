@@ -10,7 +10,7 @@ use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence
 use crate::{CallEdge, EdgeKind, FunctionSummary};
 use ir_analysis::Pc;
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::{BlockId, Function, Term}, provenance::{Address, Provenance, Site}};
 use ir_passes::ReadOnlyImage;
 use serde::Serialize;
 use std::{
@@ -150,11 +150,10 @@ pub struct RunProfile {
     /// was re-derived without oversized callee summaries, or withheld.
     pub reduced_summaries: usize,
     pub withheld_summaries: usize,
-    /// Functions typed without some callee summaries after their region exceeded
-    /// a budget (or the node budget) with all of them.
+    /// Functions typed with omitted or reduced callee constraints, whether the
+    /// loss occurred in their own region or was inherited from an import.
     pub partial_regions: usize,
-    /// Functions whose affine field projection exceeded a budget and was redone
-    /// with shifting cycles widened (some cyclic field offsets omitted).
+    /// Functions typed with shifting cycles widened here or in a callee import.
     pub widened_regions: usize,
     /// Residual indirect transfers a SAT projection proved have no feasible
     /// target (`--index-sat-indirect`); counted resolved, not unresolved.
@@ -871,11 +870,10 @@ fn build_cached(
         let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
         let result: Result<(), String> = (|| {
             let (fs, sources) = reload(&members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache)?;
-            let preserved = |callee: Address, reg: RegId| imports.get(&callee).is_some_and(|e| e.preserves(reg));
             let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
                 module::Region {
                     imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times,
-                    frame_contract, guard: None, counts: &mut specialization, preserved: Some(&preserved), code: Some(&code_facts),
+                    frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts),
                 });
             for (callee, key) in specialization.uses.drain(..) {
                 variants.touch(callee, key);
@@ -966,11 +964,10 @@ fn build_cached(
             for &i in &members {
                 let addr = addresses[i];
                 if let Some(export) = exports.get_mut(&addr) {
-                    let preserved = |callee: Address, reg: RegId| imports.get(&callee).is_some_and(|e| e.preserves(reg));
                     let installed = specialization::build(specialization::Build {
                         addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
                         context: guarded, frame: &frames[&addr], private_stack_values,
-                        demand: &demands[i], imports: &schemes, preserved: Some(&preserved), code: Some(&code_facts),
+                        demand: &demands[i], imports: &schemes, code: Some(&code_facts),
                     }, export, &mut analysis_times, &mut specialization);
                     for (callee, key) in specialization.uses.drain(..) {
                         variants.touch(callee, key);
@@ -1021,9 +1018,9 @@ fn build_cached(
                 (&analysis_times.withheld_summaries, &mut profile.withheld_summaries,
                     "type summary withheld: callers analyze calls to it without its type constraints"),
                 (&analysis_times.partial_regions, &mut profile.partial_regions,
-                    "types analyzed without oversized callee summaries: the full region exceeded a budget"),
+                    "type analysis is partial: callee type constraints were withheld or reduced for a budget"),
                 (&analysis_times.widened_regions, &mut profile.widened_regions,
-                    "types analyzed with shifting cycles widened: affine field projection exceeded a budget; offsets reached only through repeated shifts in a cycle with several affine sources are omitted"),
+                    "type analysis is widened: the region or an import omitted offsets from repeated shifts in affine cycles"),
             ] {
                 for addr in list.iter().collect::<BTreeSet<_>>() {
                     *count += 1;

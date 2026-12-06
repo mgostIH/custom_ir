@@ -200,7 +200,7 @@ fn preserved_register_reporting_keeps_real_reads_and_nonrestoring_writes() -> Re
 
 #[test]
 fn return_scratch_filter_is_specific_to_the_proved_exit() -> Result<(), String> {
-    let f = parse("fn @two_results(%cond: bv1) -> () {
+    let body = "fn @two_results(%cond: bv1) -> () {
         entry:
           br_if %cond, saved, normal
         saved:
@@ -218,10 +218,34 @@ fn return_scratch_filter_is_specific_to_the_proved_exit() -> Result<(), String> 
         normal:
           write_reg[1, bv32] 55:bv32
           ret
-    }")?;
+    }";
     let addr = Address { context: THUMB, pc: 0x1000 };
-    let result = analyze(&BTreeMap::from([(addr, f)]), &AAPCS)?;
+    let caller = Address { context: THUMB, pc: 0x2000 };
+    let result = analyze(&BTreeMap::from([(addr, parse(body)?)]), &AAPCS)?;
     assert_eq!(result.frames[&addr].machine_returns[&BlockId(1)].scratch, Some(RegId(1)));
     assert!(result.signatures[&addr].outputs.contains_key(&RegId(1)));
+
+    // On the other return the scratch register is untouched. Its possible
+    // clobber remains hidden as a data port, but not as a value-flow fact.
+    let functions = BTreeMap::from([
+        (addr, parse(&body.replace("write_reg[1, bv32] 55:bv32", ""))?),
+        (caller, parse("fn @outer() -> () {
+            entry:
+                %pointer: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+                write_reg[1, bv32] %pointer
+                call 1:bv32, 4096:bv32, next
+            next:
+                %r1: bv32 = read_reg[1, bv32]
+                %field: bv32 = add %r1, 8:bv32
+                %byte: bv8 = read_mem[bv8, le, align=1] %field
+                ret
+        }")?),
+    ]);
+    let result = analyze(&functions, &AAPCS)?;
+    assert!(!result.signatures[&addr].outputs.contains_key(&RegId(1)));
+    assert!(result.closed_writes[&addr].contains(&RegId(1)));
+    let effects = summarize(&functions, &result, &AAPCS)?;
+    assert!(effects[&caller].unknown_memory_read);
+    assert!(ir_analysis::globals::aggregate(&result, &functions, &effects).pointer_cells.is_empty());
     Ok(())
 }

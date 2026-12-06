@@ -48,17 +48,23 @@ struct EntryStackPointer {
     value: AbsVal,
 }
 
+pub(crate) type Preserves<'a> = dyn Fn(&Term, RegId) -> bool + 'a;
+
+#[derive(Clone, Copy)]
+struct CallRegisters<'a> {
+    stack: RegId,
+    stack_adjust: u16,
+    preserves: Option<&'a Preserves<'a>>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Assumptions<'a, 'image> {
     image: Option<&'a ReadOnlyImage<'image>>,
     entry_sp: Option<&'a EntryStackPointer>,
     stack_reads: Option<&'a Env>,
     stack_loads: Option<&'a Env>,
-    register_args: Option<&'a Abi<'a>>,
+    call_registers: Option<CallRegisters<'a>>,
     entry_arg: Option<(RegId, Width, u64)>,
-    /// With register arguments: the registers each call block's callee is proved to
-    /// preserve (absent block: none). Without it, the ABI's callee-saved registers.
-    call_preserved: Option<&'a FxHashMap<usize, Vec<RegId>>>,
 }
 
 impl<'a> Assumptions<'a, '_> {
@@ -70,14 +76,10 @@ impl<'a> Assumptions<'a, '_> {
         state
     }
 
-    /// The registers whose versions survive the call ending `block`, and SP.
-    fn after_call(self, f: &Function, block: usize) -> Option<(&'a [RegId], RegId)> {
-        let abi = self.register_args.filter(|_| matches!(f.blocks[block].term, Term::Call { .. }))?;
-        let preserved = match self.call_preserved {
-            Some(proved) => proved.get(&block).map_or(&[][..], Vec::as_slice),
-            None => abi.callee_saved,
-        };
-        Some((preserved, abi.stack_pointer))
+    fn after_call(self, f: &Function, block: usize) -> Option<(&Term, CallRegisters<'a>)> {
+        let term = &f.blocks[block].term;
+        if !matches!(term, Term::Call { .. }) { return None; }
+        Some((term, self.call_registers?))
     }
 }
 
@@ -401,7 +403,7 @@ impl ValueAnalysis {
         let mut dirty = false;
         for inst in &body.insts {
             budget.spend(1 + inst.args.len() + inst.results.len())?;
-            if assumptions.register_args.is_some() {
+            if assumptions.call_registers.is_some() {
                 if let Op::ReadReg(reg, width) = inst.op {
                     let id = inst.results[0].id;
                     let mut value = registers.get(&reg).filter(|v| v.value.width() == width).map_or_else(
@@ -512,10 +514,13 @@ impl ValueAnalysis {
         } = incoming;
         let State { values: env, registers, relations, preserves_entry_sp } = state;
         let facts = &guard.values;
-        // The continuation cannot inherit caller-saved versions. Normal ABIs
-        // may also adjust SP on return.
+        // Only a proved unchanged register version crosses a call. A return
+        // adjustment is not an identity even when the callee itself keeps SP.
         let edge_reg = |reg, mut current: RegisterValue| {
-            if after_call.is_some_and(|(preserved, sp): (&[RegId], RegId)| reg == sp || !preserved.contains(&reg)) {
+            if after_call.is_some_and(|(term, policy)| {
+                reg == policy.stack && policy.stack_adjust != 0
+                    || !policy.preserves.is_some_and(|proof| proof(term, reg))
+            }) {
                 return None;
             }
             current.value = self.register_value(env, current, facts);
@@ -644,7 +649,7 @@ struct Incoming<'a> {
     args: &'a [Operand],
     params: &'a [Binding],
     widen: bool,
-    after_call: Option<(&'a [RegId], RegId)>,
+    after_call: Option<(&'a Term, CallRegisters<'a>)>,
 }
 
 fn lookup(env: &Env, id: ValueId, width: Width) -> AbsVal {
@@ -898,40 +903,39 @@ pub(crate) fn analyze_verified_with_image(
     analyze_verified_with(f, Assumptions { image, ..Assumptions::default() })
 }
 
-pub(crate) fn analyze_registers<'a>(
+pub(crate) fn analyze_registers(
     f: &Function,
-    image: Option<&'a ReadOnlyImage<'_>>,
-    abi: &'a Abi<'a>,
+    image: Option<&ReadOnlyImage<'_>>,
+    abi: &Abi<'_>,
     entry_arg: Option<(RegId, Width, u64)>,
+    preserves: Option<&Preserves<'_>>,
 ) -> Result<ValueAnalysis, String> {
-    analyze_verified_with(f, Assumptions { image, register_args: Some(abi), entry_arg, ..Assumptions::default() })
-}
-
-/// [`analyze_registers`] where a register version crosses a call only if `preserved`
-/// lists it for that call block (a proof about its callee), not by the ABI alone.
-pub(crate) fn analyze_registers_proven<'a>(
-    f: &Function,
-    image: Option<&'a ReadOnlyImage<'_>>,
-    abi: &'a Abi<'a>,
-    preserved: &'a FxHashMap<usize, Vec<RegId>>,
-) -> Result<ValueAnalysis, String> {
-    analyze_verified_with(f, Assumptions { image, register_args: Some(abi), call_preserved: Some(preserved), ..Assumptions::default() })
+    let call_registers = Some(CallRegisters { stack: abi.stack_pointer, stack_adjust: abi.call_return_stack_adjust, preserves });
+    analyze_verified_with(f, Assumptions { image, call_registers, entry_arg, ..Assumptions::default() })
 }
 
 /// A guarded analysis can read the value of a proved private spill without
 /// rewriting its memory events. Every surviving read must be reached by the
 /// one known write, not by an implicit entry memory definition.
-pub(crate) fn analyze_guarded_registers<'a>(
+pub(crate) fn analyze_guarded_registers(
     f: &Function,
-    image: Option<&'a ReadOnlyImage<'_>>,
-    abi: &'a Abi<'a>,
+    image: Option<&ReadOnlyImage<'_>>,
+    abi: &Abi<'_>,
     entry_arg: Option<(RegId, Width, u64)>,
     frame: &crate::frame::Frame,
+    preserves: Option<&Preserves<'_>>,
 ) -> Result<ValueAnalysis, String> {
     use crate::frame::{FrameContract, SlotKind, SlotLifetime};
     use ir_core::provenance::Site;
-    let assumptions = Assumptions { image, register_args: Some(abi), entry_arg, ..Assumptions::default() };
-    if frame.contract() != FrameContract::AbiPrivateLocals {
+    let call_registers = Some(CallRegisters { stack: abi.stack_pointer, stack_adjust: abi.call_return_stack_adjust, preserves });
+    let assumptions = Assumptions { image, call_registers, entry_arg, ..Assumptions::default() };
+    // Frame addresses can be held in SP or in an ABI-saved register across
+    // calls. A proof-only guard cannot assume those frame coordinates survived.
+    if frame.contract() != FrameContract::AbiPrivateLocals
+        || f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) &&
+            abi.callee_saved.iter().copied().chain([abi.stack_pointer])
+                .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg))))
+    {
         return analyze_verified_with(f, assumptions);
     }
     let webs = frame.scoped.iter().filter(|web| {

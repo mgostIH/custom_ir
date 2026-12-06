@@ -66,6 +66,106 @@ fn cop1_payload_crosses_a_known_call_without_integer_abi_bindings() -> Result<()
     Ok(())
 }
 
+#[test]
+fn cop1_word_transfers_only_demand_retained_bits_when_consumed() -> Result<(), String> {
+    let f4 = RegId(arch_mips::FPR0.0 + 4);
+    let cop = |sub: u32, rt: u32, fs: u32| (0x11 << 26) | (sub << 21) | (rt << 16) | (fs << 11);
+    let mtc1_even = cop(4, 4, 4);
+    let mtc1_odd = cop(4, 5, 5);
+    let lwc1_even = (0x31 << 26) | (4 << 21) | (4 << 16);
+    for (writes, read, needs_entry_pair) in [
+        (&[mtc1_even][..], cop(0, 2, 4), false),
+        (&[mtc1_even][..], cop(0, 2, 5), true),
+        (&[mtc1_odd][..], cop(0, 2, 5), false),
+        (&[mtc1_odd][..], cop(0, 2, 4), true),
+        (&[lwc1_even][..], cop(0, 2, 4), false),
+        (&[lwc1_even][..], cop(1, 2, 4), true),
+        (&[lwc1_even, mtc1_odd][..], cop(1, 2, 4), false),
+    ] {
+        let words: Vec<_> = writes.iter().copied().chain([read, 0x03e0_0008, 0]).collect();
+        let f = lift(&words)?;
+        let fs = BTreeMap::from([(ENTRY, f)]);
+        let a = analyze(&fs, &O32)?;
+        let signature = &a.signatures[&ENTRY];
+        assert_eq!(signature.inputs.contains_key(&f4), needs_entry_pair, "{words:x?}\n{}", fs[&ENTRY]);
+        assert!(signature.inputs.contains_key(&RegId(if writes[0] == mtc1_odd { 5 } else { 4 })));
+        assert!(signature.outputs.contains_key(&f4));
+    }
+    Ok(())
+}
+
+#[test]
+fn cop1_splice_does_not_hide_a_reused_snapshot() -> Result<(), String> {
+    for (between, observe) in [
+        ("write_reg[39, bv64] 0:bv64", ""),
+        ("", "write_reg[2, bv64] %old"),
+    ] {
+        let f = parse(&format!("fn @snapshot() -> () {{
+            entry:
+                %old: bv64 = read_reg[39, bv64]
+                %hi: bv32 = extract[32, bv32] %old
+                {between}
+                %cell: bv64 = concat %hi, 1:bv32
+                write_reg[39, bv64] %cell
+                {observe}
+                ret
+        }}"))?;
+        let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+        assert!(a.signatures[&ENTRY].inputs.contains_key(&RegId(39)));
+    }
+    Ok(())
+}
+
+#[test]
+fn o32_word_restore_is_not_full_register_preservation() -> Result<(), String> {
+    for (store, load, full_restore) in [
+        (0xafb0_0008, 0x8fb0_0008, false), // sw/lw s0, 8(sp)
+        (0xffb0_0008, 0xdfb0_0008, true),  // sd/ld s0, 8(sp)
+    ] {
+        let f = lift(&[
+            0x27bd_fff0, // addiu sp, sp, -16
+            store,
+            0x2410_0001, // addiu s0, zero, 1
+            load,
+            0x03e0_0008, // jr ra
+            0x27bd_0010, // addiu sp, sp, 16 (delay slot)
+        ])?;
+        let a = analyze(&BTreeMap::from([(ENTRY, f)]), &O32)?;
+        let s0 = RegId(16);
+        assert!(!a.frames[&ENTRY].machine_returns.is_empty());
+        assert_eq!(a.frames[&ENTRY].preserved_registers.contains(&s0), full_restore);
+        assert_eq!(a.signatures[&ENTRY].outputs.contains_key(&s0), !full_restore);
+    }
+    Ok(())
+}
+
+#[test]
+fn callee_word_write_is_not_a_full_pair_kill() -> Result<(), String> {
+    let f4 = RegId(39);
+    let leaf = Address { pc: 8192, ..ENTRY };
+    let callee = parse("fn @callee() -> () {
+        entry:
+            %old: bv64 = read_reg[39, bv64]
+            %high: bv32 = extract[32, bv32] %old
+            %new: bv64 = concat %high, 0:bv32
+            write_reg[39, bv64] %new
+            ret
+    }")?;
+    let caller = parse("fn @caller() -> (bv32) {
+        entry:
+            call 0:bv32, 8192:bv64, next
+        next:
+            %cell: bv64 = read_reg[39, bv64]
+            %high: bv32 = extract[32, bv32] %cell
+            ret %high
+    }")?;
+    let a = analyze(&BTreeMap::from([(ENTRY, caller), (leaf, callee)]), &O32)?;
+    assert!(!a.signatures[&leaf].inputs.contains_key(&f4));
+    assert!(a.closed_writes[&leaf].contains(&f4));
+    assert!(a.signatures[&ENTRY].inputs.contains_key(&f4));
+    Ok(())
+}
+
 fn word_region(base: RegionBase, offset: i64, outer_offset: i64) -> MemoryRegion {
     MemoryRegion {
         base,

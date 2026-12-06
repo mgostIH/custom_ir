@@ -438,7 +438,8 @@ fn ground_cells(
     // Use generating flows, not solved subtype/shape classes: those classes include
     // inherited type evidence and must not identify addresses or contents of cells.
     // Stack webs summarize reaching stores without proving initialization or byte
-    // order, and ABI interfaces summarize calls without proving a returned value.
+    // order, and call result ports do not prove a returned value. Extraction
+    // only forwards exact register origins across closed preservation proofs.
     let graph = &analysis.constraints;
     if let Some(budget) = call_budget {
         // Each vertex can be queued at most twice (Cell, then Unknown).

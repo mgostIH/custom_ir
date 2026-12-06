@@ -7,11 +7,11 @@ use crate::{
     model::{Affine, Graph, Inferred, Node, SketchFields},
     project::{BoundSummaries, BoundSummary},
     solve,
-    specialization::{Counts, Key, RegisterContext},
+    specialization::{Counts, Key},
     timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::Address, verify::verify};
+use ir_core::{ast::{BlockId, Function, Op, Term, TrapReason, Width}, provenance::Address, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -129,10 +129,6 @@ pub struct Scheme {
     constraints: summary::Summary,
     candidate: bool,
     guarded: BTreeMap<Key, summary::Summary>,
-    /// The planner requested variants of this callee. Callers choose their analysis
-    /// mode from this, not from the variants built or resident, so build success and
-    /// eviction or release order cannot change it.
-    planned: bool,
     /// The type summary was withheld (too large even without oversized callee
     /// instances): callers keep the known interface and instantiate no constraints.
     withheld: bool,
@@ -143,8 +139,8 @@ impl Scheme {
         self.candidate = candidate;
     }
 
-    pub fn mark_planned(&mut self, planned: bool) {
-        self.planned = planned;
+    pub(crate) fn preserves(&self, reg: ir_core::ast::RegId) -> bool {
+        self.interface.preserves(reg)
     }
 
     pub fn withheld(&self) -> bool {
@@ -216,11 +212,10 @@ pub struct AnalysisTimes {
     /// that stayed too large.
     pub reduced_summaries: Vec<Address>,
     pub withheld_summaries: Vec<Address>,
-    /// Functions typed without the type constraints of some callee instances
-    /// because their region exceeded a budget with all of them.
+    /// Functions typed with omitted or reduced callee constraints, including
+    /// omissions inherited from their imports.
     pub partial_regions: Vec<Address>,
-    /// Functions whose affine field projection exceeded a budget and was redone
-    /// with shifting cycles widened ([`solve::saturate_widened_profiled`]).
+    /// Functions typed with shifting cycles widened here or in an import.
     pub widened_regions: Vec<Address>,
 }
 
@@ -241,9 +236,9 @@ struct Instance {
 /// Positions in the region's instance list of omitted callee instances, ascending.
 type Omitted = Vec<usize>;
 
-/// Graphs of the region without progressively more callee instances, at most
-/// three, with the omitted instances: drop the instances of reduced callee
-/// summaries, then also those above a quarter, then above a sixteenth of `max`.
+/// Progressively omit reduced summaries, then large instances (above a quarter,
+/// then a sixteenth of `max`). Last, try the local constraints alone: many
+/// individually small instances can exhaust the region's closure budget together.
 /// Dropping an instance removes the callee's type constraints from its call site;
 /// the call boundary stays the callee's known register interface (an effect fact,
 /// not a type constraint). Each graph thus keeps only constraints of the full
@@ -254,7 +249,7 @@ fn omission_levels<'r>(
     max: usize,
 ) -> impl Iterator<Item = (Graph, Omitted)> + 'r {
     let mut previous = Vec::new();
-    [usize::MAX, max / 4, max / 16].into_iter().filter_map(move |above| {
+    [usize::MAX, max / 4, max / 16, 0].into_iter().filter_map(move |above| {
         let omitted: Omitted = (0..instances.len())
             .filter(|&k| instances[k].reduced || instances[k].nodes > above).collect();
         if omitted.is_empty() || omitted == previous {
@@ -330,7 +325,6 @@ struct Context<'a> {
     times: Option<&'a mut AnalysisTimes>,
     guard: Option<Guard<'a>>,
     counts: Option<&'a mut Counts>,
-    preserved: Option<&'a dyn Fn(Address, RegId) -> bool>,
     /// Values that are code pointers to known entries (tags their literals).
     code: Option<&'a crate::extract::CodeFacts<'a>>,
     /// Generic index regions degrade instead of failing on oversized callee
@@ -409,10 +403,6 @@ pub struct Region<'a> {
     pub frame_contract: frame::FrameContract,
     pub guard: Option<Guard<'a>>,
     pub counts: &'a mut Counts,
-    /// Proves an out-of-region callee returns with a register unchanged, so
-    /// stride evidence can trace that register across a call. `None` proves
-    /// nothing: register reads after any call stay opaque.
-    pub preserved: Option<&'a dyn Fn(Address, RegId) -> bool>,
     /// Values that are code pointers to known entries: their immutable literals get
     /// the `CodePointer` tag. `None` tags no literal.
     pub code: Option<&'a crate::extract::CodeFacts<'a>>,
@@ -433,7 +423,6 @@ pub fn analyze_region(
         times: Some(region.times),
         guard: region.guard,
         counts: Some(region.counts),
-        preserved: region.preserved,
         code: region.code,
         fallbacks: region.guard.is_none(),
     };
@@ -447,7 +436,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts, preserved, code, fallbacks }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -511,6 +500,10 @@ fn analyze_impl(
             .map(|members| members.iter().map(|&i| addresses[i])),
         imported_interfaces,
         &stateful,
+        |addr, block| code.is_some_and(|code| {
+            let canonical = guard.map_or(block, |g| g.canonical_blocks[block.0 as usize]);
+            (code.dead)(addr, canonical)
+        }),
     );
     if let Some(g) = guard {
         // A guarded arm may preserve a register written by another arm.
@@ -571,6 +564,7 @@ fn analyze_impl(
         // keeps the callee's interface but no type constraints. A guarded variant
         // fails instead, so its callers keep the complete generic summary.
         let mut skipped = false;
+        let mut imported_widened = false;
         let mut locals = Vec::with_capacity(members.len());
         let base = result.constraints.count;
         let remaining = limit - base;
@@ -581,36 +575,25 @@ fn analyze_impl(
             let value_timer = Timer::new(times.as_mut().map(|t| {
                 &mut t.functions.entry(addr).or_default().abstract_analysis
             }));
+            let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
+                .is_some_and(|callee| callee.preserves(reg));
             let ranges = if let Some(g) = guard {
-                RegisterContext { abi, image }.analyze(f, Some(g.key), g.private_stack_values.then_some(frame))?
-            } else if imports.is_some_and(|imports| f.blocks.iter().any(|block|
-                destination(&block.term).and_then(|a| imports.get(&a)).is_some_and(|s| s.planned)))
-            {
-                // Register versions cross a call only where the callee is proved to
-                // preserve them, never by the ABI alone. Failure to prove the exact
-                // register version must leave the generic import available rather than
-                // fail this caller.
-                let proved: crate::fx::FxHashMap<usize, Vec<RegId>> = f.blocks.iter().enumerate()
-                    .filter(|(_, block)| matches!(block.term, Term::Call { .. }))
-                    .map(|(n, block)| {
-                        let kept = destination(&block.term).map_or_else(Vec::new, |callee| {
-                            abi.callee_saved.iter().copied()
-                                .filter(|&reg| preserved.is_some_and(|proof| proof(callee, reg)))
-                                .collect()
-                        });
-                        (n, kept)
-                    })
-                    .collect();
-                crate::value::analyze_registers_proven(f, image, abi, &proved)
-                    .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
+                let Key(reg, width, bits) = g.key;
+                let entry = Some((reg, width, bits));
+                if g.private_stack_values {
+                    crate::value::analyze_guarded_registers(f, image, abi, entry, frame, Some(&preserves))?
+                } else {
+                    crate::value::analyze_registers(f, image, abi, entry, Some(&preserves))?
+                }
             } else {
-                crate::value::analyze_verified_with_image(f, image)?
+                // This is the primary canonical view, regardless of optional
+                // specialization requests, builds or eviction. A range budget
+                // failure must not make a register-dependent precision loss fatal.
+                crate::value::analyze_registers(f, image, abi, None, Some(&preserves))
+                    .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
             };
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
-            let preserved_call = |term: &Term, reg: RegId| {
-                destination(term).is_some_and(|callee| preserved.is_some_and(|proved| proved(callee, reg)))
-            };
-            let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserved_call));
+            let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserves));
             indexed.retain(|a| !literals.contains_key(&a.access.site));
             result.inductions.insert(addr, ivs);
             let context = crate::extract::ExtractContext {
@@ -707,12 +690,16 @@ fn analyze_impl(
                                     connect(&mut region, &site, &scheme.signature, fresh);
                                     result.widths.extend(scheme.widths.iter()
                                         .map(|(&n, &w)| (rebase(n, base + fresh), w)));
+                                    skipped |= scheme.reduced;
+                                    imported_widened |= scheme.widened;
                                     instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced });
                                 }
                                 Err(error) if !fallbacks => return Err(error),
                                 Err(_) => skipped = true,
                             }
-                        } else if !withheld[j] {
+                        } else if withheld[j] {
+                            skipped = true;
+                        } else {
                             return Err("missing callee summary".into());
                         }
                         uses[j] -= 1;
@@ -720,27 +707,34 @@ fn analyze_impl(
                             summaries[j] = None;
                         }
                     }
-                } else if let Some((target, import)) = call.target.and_then(|a| Some((a, imports?.get(&a)?)))
-                    .filter(|(_, import)| !import.withheld)
-                {
-                    let specialized = import.select(&result.ranges[&addr], block)
-                        .filter(|(_, s)| s.graph.count <= remaining - region.count);
-                    if specialized.is_none() && let Some(counts) = counts.as_deref_mut() {
-                        counts.fallback += usize::from(import.candidate);
-                    }
-                    let scheme = specialized.map_or(&import.constraints, |(_, s)| s);
-                    match append(&mut region, &scheme.graph, remaining) {
-                        Ok(fresh) => {
-                            connect(&mut region, &site, &scheme.signature, fresh);
-                            result.widths.extend(scheme.widths.iter()
-                                .map(|(&n, &w)| (rebase(n, base + fresh), w)));
-                            if let Some((key, _)) = specialized {
-                                selections.push((instances.len(), addr, block, target, key));
-                            }
-                            instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced });
+                } else if let Some((target, import)) = call.target.and_then(|a| Some((a, imports?.get(&a)?))) {
+                    if import.withheld {
+                        skipped = true;
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.fallback += usize::from(import.candidate);
                         }
-                        Err(error) if !fallbacks => return Err(error),
-                        Err(_) => skipped = true,
+                    } else {
+                        let specialized = import.select(&result.ranges[&addr], block)
+                            .filter(|(_, s)| s.graph.count <= remaining - region.count);
+                        if specialized.is_none() && let Some(counts) = counts.as_deref_mut() {
+                            counts.fallback += usize::from(import.candidate);
+                        }
+                        let scheme = specialized.map_or(&import.constraints, |(_, s)| s);
+                        match append(&mut region, &scheme.graph, remaining) {
+                            Ok(fresh) => {
+                                connect(&mut region, &site, &scheme.signature, fresh);
+                                result.widths.extend(scheme.widths.iter()
+                                    .map(|(&n, &w)| (rebase(n, base + fresh), w)));
+                                skipped |= scheme.reduced;
+                                imported_widened |= scheme.widened;
+                                if let Some((key, _)) = specialized {
+                                    selections.push((instances.len(), addr, block, target, key));
+                                }
+                                instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced });
+                            }
+                            Err(error) if !fallbacks => return Err(error),
+                            Err(_) => skipped = true,
+                        }
                     }
                 } else if let Some(record) = stateful_call.as_ref()
                     .filter(|record| matches!(record.disposition, StatefulDisposition::Applied))
@@ -786,7 +780,10 @@ fn analyze_impl(
         let (outer, mut kernel, mut phases, mut projection, mut lists) = match times.as_deref_mut() {
             Some(t) => (
                 Some(&mut t.shared.retypd), Some(&mut t.kernel_solve), Some(&mut t.phases), Some(&mut t.scheme_projection),
-                Some((&mut t.reduced_summaries, &mut t.withheld_summaries, &mut t.partial_regions, &mut t.widened_regions)),
+                // Optional guarded analysis must not change the generic region's
+                // diagnostics. Its exported constraints still record their loss.
+                guard.is_none().then_some((&mut t.reduced_summaries, &mut t.withheld_summaries,
+                    &mut t.partial_regions, &mut t.widened_regions)),
             ),
             None => (None, None, None, None, None),
         };
@@ -798,7 +795,7 @@ fn analyze_impl(
         // instance but no offset reached only through repeated shifts in a cycle with
         // several affine sources.
         let mut partial = skipped;
-        let mut widened = false;
+        let mut widened = imported_widened;
         let mut reduced_graph = None;
         let mut omitted = Vec::new();
         let first = { let _kernel = Timer::new(kernel.as_deref_mut()); solve::saturate_profiled(&region, phases.as_deref_mut()) };
@@ -860,12 +857,14 @@ fn analyze_impl(
             let projected = match full {
                 Ok(mut projected) if !fallbacks || projected.graph.count <= MAX_SUMMARY_NODES => {
                     projected.reduced |= partial;
+                    projected.widened |= widened;
                     Some(projected)
                 }
                 Err(error) if !fallbacks || !error.contains("budget") => return Err(error),
                 // Oversized, or over a projection budget: without oversized callee instances.
                 Ok(_) | Err(_) => {
-                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES);
+                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES)
+                        .map(|mut summary| { summary.widened |= widened; summary });
                     if let Some((reduced, withheld, _, _)) = lists.as_mut() {
                         if smaller.is_some() { reduced } else { withheld }.push(addresses[i]);
                     }
@@ -880,7 +879,6 @@ fn analyze_impl(
                         constraints: projected,
                         candidate: false,
                         guarded: BTreeMap::new(),
-                        planned: false,
                         withheld: false,
                     });
                 },
@@ -893,7 +891,6 @@ fn analyze_impl(
                             constraints: summary::Summary::default(),
                             candidate: false,
                             guarded: BTreeMap::new(),
-                            planned: false,
                             withheld: true,
                         });
                     }
@@ -920,6 +917,99 @@ fn analyze_impl(
 mod tests {
     use super::*;
     use crate::model::{AccessKind, Field};
+    use ir_core::ast::RegId;
+
+    #[test]
+    fn reduced_and_widened_imports_taint_the_caller_and_its_export() -> Result<(), String> {
+        let address = |pc| Address { context: arch_gba::ARM, pc };
+        let (caller, callee) = (address(4096), address(8192));
+        let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @caller() -> () {
+            entry: call 0:bv32, 8192:bv32, done
+            done: ret
+        }")?)]);
+        let imports = BTreeMap::from([(callee, Scheme {
+            interface: Interface::default(),
+            constraints: summary::Summary { reduced: true, widened: true, ..Default::default() },
+            candidate: false,
+            guarded: BTreeMap::new(),
+            withheld: false,
+        })]);
+        let interface = Interface::default();
+        let guarded = Guard {
+            key: Key(RegId(0), Width::B32, 1),
+            canonical_blocks: &[BlockId(0), BlockId(1)],
+            interface: &interface,
+            private_stack_values: false,
+        };
+        for guard in [None, Some(guarded)] {
+            let mut exports = BTreeMap::new();
+            let mut times = AnalysisTimes::default();
+            analyze_region(&fs, &arch_gba::AAPCS, 1000, &BTreeMap::new(), None, Region {
+                imports: &imports, wanted: &BTreeSet::from([caller]),
+                exports: &mut exports, times: &mut times, frame_contract: frame::FrameContract::default(),
+                guard, counts: &mut Counts::default(), code: None,
+            })?;
+            let diagnostics = if guard.is_some() { &[][..] } else { std::slice::from_ref(&caller) };
+            assert_eq!(times.partial_regions, diagnostics);
+            assert_eq!(times.widened_regions, diagnostics);
+            let export = &exports[&caller].constraints;
+            assert!(export.reduced && export.widened);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn primary_effects_use_the_same_facts_with_or_without_guarded_imports() -> Result<(), String> {
+        use crate::effects::{self, DelegationLimits, Effects, Transfers};
+        let address = |pc| Address { context: arch_gba::ARM, pc };
+        let (caller, callee) = (address(4096), address(8192));
+        let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @caller() -> () {
+            entry:
+                write_reg[0, bv32] 1:bv32
+                write_reg[4, bv32] 7:bv32
+                call 0:bv32, 8192:bv32, done
+            done:
+                %r: bv32 = read_reg[4, bv32]
+                %ok: bv1 = eq %r, 7:bv32
+                br_if %ok, good, bad
+            good:
+                ret
+            bad:
+                write_mem[bv8, le, align=1] 0x02001000:bv32, 0:bv8
+                ret
+        }")?)]);
+        let abi = &arch_gba::AAPCS;
+        let sources = BTreeMap::new();
+        let mut imports = BTreeMap::from([(callee, Scheme {
+            interface: Interface::default(),
+            constraints: summary::Summary::default(),
+            candidate: false,
+            guarded: BTreeMap::new(),
+            withheld: false,
+        })]);
+        let mut previous = None;
+        for with_guard in [false, true] {
+            if with_guard {
+                let scheme = imports.get_mut(&callee).expect("callee");
+                scheme.candidate = true;
+                scheme.guarded.insert(Key(RegId(0), Width::B32, 1), summary::Summary::default());
+            }
+            let mut counts = Counts::default();
+            let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {
+                imports: &imports, wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
+                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
+                guard: None, counts: &mut counts, code: None,
+            })?;
+            assert_eq!(counts.used, usize::from(with_guard));
+            let summary = effects::summarize_region(&fs, &analysis, abi,
+                &BTreeMap::from([(callee, Effects { can_return: true, ..Effects::default() })]),
+                &Transfers::default(), &sources, DelegationLimits::default())?.effects;
+            assert!(summary[&caller].memory_writes.is_empty());
+            if let Some(previous) = &previous { assert_eq!(previous, &summary); }
+            previous = Some(summary);
+        }
+        Ok(())
+    }
 
     fn load(offset: i64) -> Field {
         Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false }
@@ -975,6 +1065,16 @@ mod tests {
         assert_eq!(offsets(&first), BTreeSet::from([0, 4, 8, 12, 100]));
         // Nothing fits: the summary is withheld.
         assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn subthreshold_imports_can_degrade_to_a_local_region() -> Result<(), String> {
+        let (g, instances, signature) = region();
+        let (graph, solved, omitted) = reduced_region(&g, &instances, MAX_SUMMARY_NODES).ok_or("no local fallback")?;
+        assert_eq!(omitted, [0, 1]);
+        let projected = summary::project(&graph, &solved, &signature, |_| None, 1_000)?;
+        assert_eq!(offsets(&projected), BTreeSet::from([100]));
         Ok(())
     }
 

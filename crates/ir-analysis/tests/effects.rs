@@ -49,6 +49,58 @@ fn reg(reg: u16) -> RegionBase {
 }
 
 #[test]
+fn trap_only_path_does_not_clobber_the_returning_caller() -> Result<(), String> {
+    let effects = run([
+        (4096, "fn @caller() -> () {
+        entry:
+            write_reg[4, bv32] 0x02001000:bv32
+            call 0:bv32, 8192:bv32, next
+        next:
+            %base: bv32 = read_reg[4, bv32]
+            %field: bv8 = read_mem[bv8, le, align=1] %base
+            ret
+        }"),
+        (8192, "fn @callee(%bad: bv1) -> () {
+        entry:
+            br_if %bad, fault, normal
+        fault:
+            write_reg[4, bv32] 99:bv32
+            jump terminal
+        terminal:
+            trap[1]
+            trap_exit[1]
+        normal:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 4:bv32
+            %saved: bv32 = read_reg[4, bv32]
+            write_mem[bv32, le, align=4] %slot, %saved
+            write_reg[4, bv32] 0:bv32
+            %back: bv32 = read_mem[bv32, le, align=4] %slot
+            write_reg[4, bv32] %back
+            ret
+        }"),
+    ])?;
+    assert!(effects[&at(8192)].preserves(RegId(4)));
+    let caller = &effects[&at(4096)];
+    assert!(caller.trap);
+    assert!(caller.memory_reads.contains(&region(RegionBase::Global(0x02001000), 0, Width::B8)));
+    Ok(())
+}
+
+#[test]
+fn resolved_jump_is_not_a_modeled_memory_exit() -> Result<(), String> {
+    let effects = run([(4096, "fn @tail() -> () {
+    entry:
+        %address: bv32 = const 8192
+        indirect_jump 0:bv32, %address
+    }"), (8192, "fn @other() -> () { entry: ret }")])?;
+    let tail = &effects[&at(4096)];
+    assert!(tail.unresolved_indirect && tail.unknown_memory_read && tail.unknown_memory_write);
+    assert!(!tail.preserves(RegId(4)));
+    Ok(())
+}
+
+#[test]
 fn saved_lane_overwritten_by_known_callee_loses_its_entry_origin() -> Result<(), String> {
     for event in ["", "barrier[fence]"] {
     let setter = format!("fn @other() -> () {{
@@ -341,8 +393,8 @@ fn ambiguous_memory_and_opaque_calls_do_not_invent_regions() -> Result<(), Strin
         ),
     ])?;
     let open = &effects[&at(4096)];
-    assert!(open.unresolved_indirect && open.unknown_memory_read);
-    assert!(!open.trap && !open.unknown_memory_write && !open.unknown_call);
+    assert!(open.unresolved_indirect && open.unknown_memory_read && open.unknown_memory_write);
+    assert!(!open.trap && !open.unknown_call);
     assert!(open.memory_reads.is_empty());
     let missing = &effects[&at(8192)];
     let dynamic = &effects[&at(12288)];
