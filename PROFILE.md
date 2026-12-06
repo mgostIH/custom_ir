@@ -556,3 +556,81 @@ I=target/release/custom-ir; CK=../Github/pokeemerald
   --index-out /tmp/r5.index --profile-out /tmp/r5.profile.json [--index-sat-indirect]
 "$I" query /tmp/r5.index --stats; "$I" query target/round5-profile/sm64-jal-roots.index --stats
 ```
+
+## 8. Round 6: MIPS `jalr` computed calls and the frozen index
+
+The method is §7's: release builds, one serial fresh-process run per column under
+an 8 GiB memory cap (not a median). Round 5 is §7's published run of `d013fcd`.
+Round 6 is the frozen `adc7855` (`custom-ir` SHA-256
+`6e7c3b5b1cd7b8626743146bb44892e70c8fb950768c0c78474afb860e2206b0`).
+
+| Emerald, full sweep | Round 5 | **Round 6** |
+|---|---:|---:|
+| Analyzed / failed | 15,913 / 0 | 15,913 / 0 |
+| Wall, s | 64.5 | 65.8 |
+| Peak RSS, KiB | 762,832 | 763,108 |
+| Gzipped index, bytes | 1,947,175 | 1,947,175 |
+| Discovery and lift, s | 9.11 | 9.30 |
+| Value / frame / stride / planning, s | 11.52 | 11.67 |
+| Retypd, s | 35.56 | 36.31 |
+| SCC aggregation, s | 4.97 | 5.07 |
+| Indirect call edges (sites with edges) | 11,564 (298) | 11,564 (298) |
+| Caller-dead outputs among known callers | 2,639 | 2,639 |
+
+`query --stats` is identical for the two rounds. Round 6 changes nothing the
+GBA index computes:
+- **Computed calls.** M4's call handling applies only to computed calls, and the
+  Thumb/ARM lifter produces none: indirect calls go through `bl _call_via_rN`.
+- **Caller-dead accounting.** The stricter M4/M5 accounting changes only targets
+  of computed-call, witnessed or hinted edges, and this index has none.
+- **Presentation.** ELF labels and register names are added only when queries
+  print.
+
+The timing differences are run-to-run noise of one serial run each (±2%).
+
+### SM64: `jal`-target roots with `jalr` computed calls
+
+Same project as §7 (2,300 linear `jal` targets in the mapped boot payload),
+`n64 --index-all --max-functions 4096`. Round 5 is its frozen binary re-measured
+in this round.
+
+| | Round 5 | **Round 6** |
+|---|---:|---:|
+| Records / analyzed / failed | 2,356 / 2,301 / 55 | 2,356 / 2,301 / 55 |
+| Blocks / operations | 147,381 / 1,054,009 | 147,444 / 1,054,093 |
+| Proved direct calls (external) / machine returns | 6,885 (718) / 2,154 | 6,894 (722) / 2,155 |
+| Unknown calls | 1,044 | 1,055 |
+| Indirect call sites: field / unclassified | 0 | **17**: 3 / 14 |
+| Indirect call edges / `static_call` edges | 0 / 0 | 0 / 0 |
+| Gzipped index, bytes | 210,898 | 210,994 |
+| Wall / peak RSS | 8.87 s / 100,472 KiB | 8.99 s / 101,040 KiB |
+
+- **`jalr` as computed calls.** A `jalr` that links `$ra` is now a computed call
+  (the delay slot runs first, and the target is the pre-delay-slot register).
+  17 sites in analyzed functions become indirect call sites. Round 5 counted none
+  because `jalr` was a link write plus a register jump. Nine `jalr` sites with
+  constant targets become proved direct calls. There are 11 more unknown calls,
+  because computed calls are calls now.
+- **No edges (negative result).**
+  - The 3 field sites read 2 RDRAM locations that no analyzed function stores a
+    constant code pointer to.
+  - The 14 unclassified sites load `$t9` through struct pointers that are not
+    fixed.
+  - No site reads a table: the ROM file's bytes are not declared immutable
+    RDRAM (`ReadOnlyBytesUnavailable` stays at 39 sites), so no read-only table
+    exists.
+
+  The linear sweep of the payload contains 85 `jalr $ra` words, 84 through
+  `$t9`. Why the other 68 produce no site (unreached code, functions outside the
+  closure, or data that looks like code) was not checked one by one.
+- **Other diagnostics** are as in §7: residual indirect transfers (305), block
+  limits (156) and unsupported instructions (22).
+
+```sh
+I=target/release/custom-ir; CK=../Github/pokeemerald
+/usr/bin/time -v "$I" inspect --real --checkout $CK --index-private-stack-values --index-all \
+  --index-out /tmp/r6.index --profile-out /tmp/r6.profile.json
+"$I" n64 --rom 'Super Mario 64 (USA).n64' --project target/round5-profile/sm64-jal-roots.project \
+  --max-functions 4096 --index-all --index-out /tmp/sm64.index --profile-out /tmp/sm64.profile.json
+"$I" query /tmp/r6.index --stats; "$I" query /tmp/sm64.index --stats
+```

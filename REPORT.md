@@ -9,6 +9,332 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 6: regression closure, RE ergonomics, MIPS `jalr` (from `2603975`)
+
+Five milestones across `custom_ir` and `sat_solver`:
+- **M1:** the two round 5 solver regressions, and an `ir-sat` reachability fix.
+- **M2:** `verify` on non-demo functions (`from_rom` regions, receipts exported from contracts), DRAT-certified compositions, and division receipt coverage.
+- **M3:** `check` with register operands, fixed-address RAM for `--depends-on`, trampoline sinks, and the reasons behind imprecision.
+- **M4:** MIPS `jalr` as computed calls, code pointers through `lw`/`lwu`, and ELF names and register names in `query` and `inspect`.
+- **M5:** a cross-milestone review, release benchmarks, the offline matrix and this report.
+
+A scoped, neutral `reviewer` subagent reviewed each milestone. At the end, three
+more reviewed the whole round: solver/exact SAT, receipts/verify/check, and
+analysis/index/lifters. Each review ran at most three fix rounds.
+
+| Repository | Commits | Milestone |
+|---|---|---|
+| `sat_solver` | `38ba370` | M1: a comparison of subtracted operands shares the subtraction's carry chain |
+| `custom_ir` | `93b0fa8` | M1: uninitialized register reads leave reachability paths open |
+| `sat_solver` | `ad6dc84` | M2: work-bounded DRAT checking (`check_drat_bounded`) |
+| `custom_ir` | `2fd050c` | M2: `from_rom`, receipts from contracts, DRAT-certified compositions, division coverage |
+| `custom_ir` | `8d26c67` | M3: register operands, tracked fixed-address RAM, trampoline sinks, loss diagnostics |
+| `custom_ir` | `a19624d` | M4: `jalr` computed calls, code-pointer extensions, RE readability (includes the README update) |
+| `sat_solver` | `5905a17` | M5 review: DRAT work bound charges input indexing and proof literals |
+| `custom_ir` | `adc7855` | M5 review: proof-directory links, receipt image checks, computed-call discovery edges |
+
+Offline gates on the frozen code (`custom_ir` `adc7855`, `sat_solver` `5905a17`):
+`custom_ir` `cargo test --locked --workspace` 1,131 passed, 27 ignored;
+`sat_solver` `cargo test --workspace` 397 passed, 7 ignored. Release binaries:
+`custom-ir` SHA-256 `6e7c3b5b1cd7b8626743146bb44892e70c8fb950768c0c78474afb860e2206b0`,
+`sat-solver` SHA-256 `4719b9a631596c28bb960e3b98a6f9d2353a3ca3b4462893c938ce055d1c9e3f`.
+
+The offline matrix ran on the frozen code, every step exit 0:
+- **Static gates.** Clippy `-D warnings` in both repositories, and `cargo fmt
+  --check` in `sat_solver`. The unsafe grep finds `unsafe` only in
+  `ir-cranelift/src/lib.rs`, the Lean keyword grep is empty, and `cargo
+  metadata` shows no dependent of `emerald-save`.
+- **`custom_ir` checks.**
+  - Lean: the ignored `ir-lean` tests.
+  - `ir-core` SMT, 3 tests; MIPS control Z3, 1 test.
+  - Fuzzer: 256 cases; the Lean oracle agrees on 687 of 687 eligible runs.
+  - `emerald-save`.
+  - Tier-L differentials: x86-64 native, 1 test; MIPS QEMU, 706 cases, 0
+    mismatches.
+  - Tools: `verify_rules`, `verify_equiv` and `rewrite_corpus`.
+- **Solver differentials.** `SAT_SMT_Z3_CASES=3000` BV differentials (5 tests,
+  794 s) and FP Z3 (2 tests, 107 s): no disagreement.
+- **Release smoke.** The release smoke and ergonomics checks pass.
+
+**Interface changes.**
+- `arch_common::ComputedCall` and `Lifted.computed_call`. A MIPS `jalr` that links
+  `$ra` carries it unless its delay slot writes `$ra`; the L0 terminator is unchanged.
+- `ir_analysis`: `codeptr::Extension` and `IndirectSite.extension`;
+  `codeptr::Context.entry_pc`; computed calls get `EdgeEvidence::RomStatic`
+  edges to independently discovered callees; `VerifiedSummary::validate_for` is
+  public.
+- `ir_index`: call-edge kind `static_call`; query output carries ELF labels and
+  ABI register names.
+- `ir_sat`: `check::register_at_terminator`. `reachable_call` and
+  `reachable_access` return `Reach` with an optional DRAT proof. An uninitialized
+  register read leaves a reachability path open.
+- `sat_testkit::rup::check_drat_bounded`.
+- CLI:
+  - `verify`: contract `read_only` regions with `"from_rom": N`;
+    `--export-summary` for `--elf/--rom/--symbol` proofs;
+    `--callee-summary … --proof-dir`.
+  - `check`: register operands (`bb0:r0`, `regN`); standalone `--emit-ir`.
+  - `inspect --verbose`; `query --indirect-tables [SELECTOR]` with
+    `--all-witnesses` and `--witness-limit`.
+
+### M1: the round 5 solver regressions
+
+Linking round 5 `custom_ir` against round 4 `sat-smt` brought both numbers back
+(6.25 s and 38.7 s), so both regressions lay in the solver. Toggling round 5's
+rewrites isolated `wide_borrow`, which also slowed the mutant search together
+with `factor_ite`. It turns the top bit of `zext(x) - zext(y)` into `bvult(x, y)`,
+and the blaster encoded that comparison with a chain sharing no gates with
+`x - y`. The mutant query needed 449,018 conflicts instead of 29,603. Now a
+`bvult` whose operands are also subtracted is blasted as that subtraction's
+borrow; every other comparison keeps its chain. Both rewrites stay, because the
+multiplicative proofs need them. The [round 6 experiment
+note](../sat_solver/docs/experiments/2026-12-06-sat-smt-round6.md) has the
+bisection and the solver tables.
+
+`fuzz_tv_s7_154` is still the one corpus query slower than Z3 (37.8 ms against
+8.2 ms). Its time goes to the exhaustive evaluator (65,536 points × 264
+instructions). Bounding that search pushed another test query into a CDCL search
+that does not finish, so the change was reverted and the cause is documented.
+In `ir-sat`, `Engine::run` now leaves a path that reads an uninitialized register
+open as a cut in `reachable_call` and `reachable_access`; before, it was dropped,
+so it counted as closed.
+
+### M2: non-demo `verify`, DRAT compositions, division receipts
+
+- **`from_rom`.** A contract's `read_only` region may copy `N` bytes from the
+  paired ELF/ROM's immutable sections: one matched span, with the cumulative
+  `--max-bytes` budget checked before allocation. A raw guest IR with no ROM is
+  refused. A hand-written `Random` spec proves against the real image without any
+  pasted literal-pool bytes (0.03 s).
+- **Receipts from contracts.** `--export-summary` now works on `--elf/--rom/--symbol`
+  exact proofs. Each restriction on the entry state becomes a caller
+  precondition, is shown as unread, or refuses export by name. This covers fixed
+  registers the guest reads or preserves, fixed private stack bytes, results the
+  guest may leave unchanged, and spec reads outside the read envelope. Writable
+  regions over cartridge ROM or the save bus are refused (M5 review). Parametricity
+  also requires an ABI-aligned SP, a link address outside the body, and an exit at
+  the link. The output separates exportable from substitutable: a receipt with
+  non-private memory effects exports, and the CLI says L3 keeps calls to it.
+  `SanitizeItemId` exported from a spec and contract composes into
+  `GetItemHoldEffect` (proved, 0.19 s).
+- **DRAT compositions.** `verify --callee-summary --proof-dir` writes every
+  obligation refutation and the miter as CNF/DRAT and checks each one with the
+  bounded in-repo checker. `proof-manifest.json` is written last; it binds the
+  contract, guest, spec and receipt digests and the CNF/DRAT digests. An
+  exclusive lock and removal of the old manifest come before any write.
+  Artifacts are fresh regular files, and the lock refuses links (M5 review).
+  `GetItemHoldEffect` over `SanitizeItemId`: proved, every refutation checked, 6.69 s.
+- **Division receipts.** These add nonzero-divisor `r2` variants (`r1 ≥ 1` makes
+  `r2` defined), caller-side dead `r3` at continuations, and direct-call arity
+  from discovered callees. The sweep is below.
+
+`check --real --private-stack --callee-summary DIR --emit-ir` runs over all 452
+direct callers of the three helpers, with projects re-exported by each round's
+release binary. The cells count applied helper calls (`__udivsi3` / `__divsi3` /
+`__modsi3`).
+
+| 452-caller division sweep | Round 5 | Round 6 |
+|---|---:|---:|
+| `r0`-only receipts (full domain) | 488 (110 / 302 / 76) | **491** (110 / 302 / 79) |
+| with the `r2` extra result | 483 (111 / 306 / 66) | **503** (111 / 314 / 78) |
+| `r2` receipts guarded by a nonzero divisor (`r1 ≥ 1`) | — | 456 (104 / 271 / 81) |
+
+Proving `r3` dead where the continuation writes it before reading it, and
+taking a direct call's argument arity from its discovered callee, recover the
+`r2` loss: 483 → 503. The nonzero-divisor receipts define `r2` unconditionally
+but apply only where the caller's guard proves `r1 ≠ 0`. Many callers cannot,
+so the full-domain receipts stay the default.
+
+### M3: `check` ergonomics
+
+- **Register operands.** `--bounds`, `--assert` and `--depends-on` accept
+  `bbN:r0` (`regN`, or ABI names under `--real`): the value at bbN's terminator,
+  taken from the block's last write or unoverwritten read, or from its single
+  non-call predecessors. Anything else fails naming the register. `--emit-ir`
+  runs alone and prints ABI names.
+- **Trampoline sinks.** `--sink indirect` reports direct calls to pure register
+  trampolines: `CallCallbacks` finds its two `_call_via_r0` sites (round 5 found
+  0). With `--private-stack` both are UNKNOWN, imprecise, with a named first loss:
+  "load of bytes that are not immutable image bytes at bb0[8]".
+- **`--ram --depends-on`.** Each run tracks its fixed-address stores and applies
+  every store with an encoded address exactly, under RAM-completion guards; this
+  includes computed and private-frame stores. Only calls, device events, input
+  reads and unencoded addresses clobber. On `Random` (one block, two stores),
+  `bb0:r0` is INDEPENDENT of `mem:0x020249c0:4` and DEPENDENT on
+  `mem:0x03005d80:4`, with a replayed two-run witness. Round 5 answered UNKNOWN
+  for both. INDEPENDENT now reads "proved: value independent on jointly reaching
+  runs", and UNREACHABLE is reported separately.
+- **Imprecision.** `UNKNOWN (imprecise path)` names the first unmodeled site on a
+  satisfying path (a call, event, mutable load, overwritten RAM, a stack-pointer
+  dependence, …). A cyclic entry-to-site plan reports a loop. `--inline-depth`
+  stops at 512 blocks / 8,192 instructions before copying the caller (`call
+  retained: expansion budget`).
+
+### M4: MIPS `jalr`, code pointers through extensions, readability
+
+A `jalr` that links `$ra` is a computed call. It uses the pre-delay-slot target,
+keeps the L0 transfer, and is attached as a call in the analysis view, like a
+direct call. `jr` and other link registers stay jumps. If the delay slot rewrites
+`$ra`, the transfer stays a jump. Discovery recovers a computed call's statically
+provable targets (constants, bounded read-only tables) as independent callees
+(`static_call`), not local branches. Observed callees and hints share one target
+budget with them.
+
+`codeptr` traces one `SExt`/`ZExt` of a loaded target and decodes table, field
+and parameter values with that extension (`lw` sign-extends, `lwu`
+zero-extends). A big-endian fixture checks the pre-delay-slot target, both
+extensions and the index's cell attribution.
+
+| SM64 `jal`-target roots (`n64 --index-all --max-functions 4096`) | Round 5 | Round 6 |
+|---|---:|---:|
+| Records / analyzed / failed | 2,356 / 2,301 / 55 | 2,356 / 2,301 / 55 |
+| Proved direct calls (external) / machine returns | 6,885 (718) / 2,154 | 6,894 (722) / 2,155 |
+| Unknown calls | 1,044 | 1,055 |
+| Indirect call sites (field / unclassified) | 0 | **17** (3 / 14) |
+| Indirect call edges | 0 | 0 |
+| Wall / peak RSS | 8.87 s / 100,472 KiB | 8.99 s / 101,040 KiB |
+
+Recognizing `jalr` turns 17 sites into computed calls; the linear sweep of the
+payload holds 85 `jalr $ra` words, 84 of them through `$t9`. Nine `jalr` sites
+with constant targets now count as proved direct calls. No site gets an edge,
+which is a
+negative result. The ROM file's bytes are not declared immutable RDRAM, so no
+table is read-only. The three field sites load locations that receive no
+constant code-pointer store, and 14 sites load `$t9` through non-fixed struct
+pointers. No computed call has a statically provable target (`static_call`: 0).
+
+On Emerald, `query --indirect-tables`, `--callers` and `--function`, and `inspect
+--format brief --index`, label addresses with ELF objects (`0x30022c0
+(gMain+0x0)`). Register sets use ABI names (`[r0, r1]`). Indirect tables list the
+functions that own their sites and honor `--all-witnesses` and `--witness-limit`.
+In the brief, indirect sites carry the index's evidence: `CallCallbacks` bb1
+lists four `indirect:field (corroborated)` targets from `gMain+0x0`. Snapshot
+evidence is only an annotation. `--view clean` prunes dead flag and `pc` writes
+before calls only from facts of the live view, and keeps every flag that reaches
+a return. Offsets are hex, the default header is a short summary (`--verbose` and
+dossiers keep the full listing), and `check --sink` notes un-inlined calls when
+it finds 0 local sites.
+
+### Emerald `verify`, round 5 against round 6
+
+Release binaries (`custom-ir-r5` = `d013fcd`), serial, one run each, 8 GiB cap;
+`--max-ticks 4000000000` for the inductive runs, and 1 G ticks (the default)
+unless a row says otherwise.
+
+| Run | Round 5 | Round 6 |
+|---|---|---|
+| `__udivsi3 --mutant` (1 G ticks) | inconclusive, 6.48 s | **counterexample, 5.62 s** |
+| `__udivsi3 --mutant`, 2 G ticks | inconclusive, 11.24 s | **counterexample, 5.64 s** |
+| `__udivsi3 --inductive` | proved, 32.33 s | proved, 27.09 s |
+| `__divsi3 --inductive` | proved, 51.33 s | **proved, 41.29 s** |
+| `__modsi3 --inductive`, `r0 ≤ 0x1fffffff` / `r0 ≥ 0xe0000001` | proved, 33.99 / 29.24 s | proved, 30.47 / 27.13 s |
+| `__udivsi3` / `__divsi3 --inductive --invariant multiplicative` | proved, 0.20 / 0.41 s | proved, 0.20 / 0.50 s |
+| `__udivsi3 --inductive --houdini` (hybrid) | proved, 121.57 s | proved, 114.40 s |
+| `__udivsi3 --houdini` (automatic) | not proved, 1.58 s | not proved, 1.27 s |
+| `__udivsi3 --inductive --mutant` | counterexample, 0.06 s | counterexample, 0.06 s |
+| `GetItemHoldEffect` / with `--proof-dir` (DRAT) | proved, 0.25 / 0.29 s | proved, 0.26 / 0.30 s |
+| `CalculateChecksum` (4,096 bytes) / `--mutant` | proved, 17.78 s / counterexample, 1.09 s | proved, 18.50 s / counterexample, 1.11 s |
+| Exports `__udivsi3` / `__divsi3` / `__modsi3` (inductive) | 32.11 / 50.87 / 34.11 s | 27.22 / 41.42 / 30.49 s |
+| Exports with `--extra-results` (40 G ticks) `__udivsi3` / `__divsi3` | 36.72 / 53.08 s | 34.79 / 41.00 s |
+| `CalculateChecksum` full-domain export (40 G ticks) | 17.80 s | 18.07 s |
+| `verify --callee-summary`: `GetItemHoldEffect` / `ConvertScaleParam` / `GetTruckBoxYMovement` (bounded) | proved, 0.20 / 0.06 / 0.06 s | proved, 0.20 / 0.08 / 0.08 s |
+| `GetItemHoldEffect --callee-summary --proof-dir` | refused (not DRAT-certified) | **proved, every refutation DRAT-checked, 6.69 s** |
+| `Random` from a spec and a `from_rom` contract | refused (`from_rom` unknown) | **proved, 0.03 s** |
+| `SanitizeItemId` `--elf/--rom` export, then composed into `GetItemHoldEffect` | refused (demo only) | **0.07 s, then proved, 0.19 s** |
+| `Random --ram --depends-on bb0:r0:mem:0x020249c0:4` / `…0x03005d80:4` | refused (`r0` operand) | **INDEPENDENT / DEPENDENT, 0.03 s each** |
+| `CallCallbacks --private-stack --sink indirect` | 0 sites | **2 trampoline sites** (UNKNOWN, first loss named) |
+
+The other demo, `check --callee-summary`, `--inline-depth`, `--sink trap` and
+`--depends-on` rows give the same answers in both rounds (0.03–0.09 s). Every
+row with a changed answer is a round 6 feature or a fixed regression.
+
+### Emerald index and ergonomics
+
+The full Emerald index (`inspect --real --index-private-stack-values
+--index-all`) is unchanged by round 6: 15,913 / 0 analyzed / failed, with
+identical `query --stats`. Wall time is 65.8 s (round 5: 64.5 s), peak RSS
+763,108 KiB (762,832), and the gzipped index is 1,947,175 bytes (the same).
+GBA code has no computed calls, so M4's discovery changes do not apply, and
+labels and register names are added only when queries print.
+
+The blind ergonomics smoke runs on the final binary against that index:
+- `Random` proves from a spec plus a `from_rom` contract (0.05 s).
+- `Random --ram --depends-on 'bb0:r0:mem:0x020249c0:4'` is INDEPENDENT, and
+  `…0x03005d80:4` is DEPENDENT.
+- `CallCallbacks --sink indirect` reports 2 trampoline sites.
+- `SanitizeItemId` exports from `--elf/--rom` and composes into
+  `GetItemHoldEffect` (proved, 0.21 s).
+- `query --indirect-tables` prints `gMain+0x0` with its owning callers.
+- `inspect --format brief --index` annotates `CallCallbacks` bb1 with its four
+  corroborated `gMain+0x0` targets.
+
+The release smoke script passes 43 of 43 exit-code checks.
+
+### Review findings, round 6
+
+Every fix landed with a regression test that failed before it, except where
+noted.
+
+- **M1** (2 rounds). A cut path for an uninitialized read was also built for exact
+  and inductive proofs (now only for binary-only queries).
+- **M2** (3 rounds, 17 findings). Fixed:
+  - export: unchanged results; SP alignment; link inside the body or an exit
+    mismatch; spec window reads; region-end overflow; a bv65 parameter shift; null
+    byte sources;
+  - DRAT: partial proofs in certified mode, tombstone charging, linked artifacts;
+  - proof directories: an early or missing manifest invalidation, and concurrent
+    runs sharing a directory (now an exclusive lock);
+  - demos: `--max-bytes` was not applied to demo regions.
+
+  The single-input-snapshot and partial-proof fixes have no dedicated test. The
+  last round's lock fix was not re-reviewed.
+- **M3** (3 rounds). Fixed: private-frame stores bypassed the fixed-RAM overlay
+  (P1, a false INDEPENDENT when the stack aliases a fixed address); immediates as
+  register operands; the inline budget ignored return guards; an address range
+  overflowed at `u64::MAX`; encoded stores lacked the RAM-completion guard. The
+  trampoline-discovery gate is performance-only and has no test.
+- **M4** (3 rounds). Fixed:
+  - lifter and discovery: a delay slot writing `$ra` still produced a call (P1);
+    computed calls lost static target recovery (P1); the index never queued
+    statically recovered callees (P1);
+  - caller-dead accounting at computed calls;
+  - dossier and brief: dossier edges labeled local jumps; clean-view flags dropped
+    at returns; snapshot proofs used for pruning;
+  - candidate filtering and budgets: stored pointers filtered by the producer's
+    context and before zero extension; a per-site budget not shared with hints;
+    out-of-width observations.
+- **M5, cross-milestone.** Solver/exact SAT (3 rounds, final verdict correct):
+  the proof-directory lock followed links, and the DRAT work bound did not charge
+  input indexing or proof literals. Receipts/verify/check (3 rounds): writable
+  regions over matched ROM, over unmatched ROM padding and mirrors, and on the
+  save bus (P1 each); receipts beyond the GBA address space made the project
+  unloadable; standalone DRAT artifacts followed links. Analysis/index/lifters
+  (3 rounds): call-target observations unlinked the synthetic resume; entry hints
+  were missing from caller-dead accounting; observations and hints wider than the
+  call's target operand were accepted. The fixes for each review's third round
+  (the save bus; provenance-free resumes, now tracked explicitly) were not
+  re-reviewed.
+- **Open after three rounds:** `codeptr` keeps a stored code pointer only when its
+  raw (zero-extended) or ABI-normalized value names an entry. A narrower
+  sign-extending consumer (`sh 0x8000`, then `lh`, then `jalr`) is missed. This
+  costs precision only, never a wrong edge. The review also reports that `verify`
+  models a declared save-bus `ram` region as ordinary memory (not reproduced
+  here); export refuses such regions.
+
+### Limitations
+
+- `fuzz_tv_s7_154` is still 4.6× slower than Z3 (exhaustive evaluation, not
+  charged to `sat-smt`'s tick limit).
+- Automatic Houdini still does not find the division helpers' Euclidean relation.
+- SM64: the 17 `jalr` sites get no edges, and the 55 `jal` targets outside the
+  mapped payload stay external.
+- Computed calls recover static targets only from constants and read-only tables;
+  the SAT/external resolvers are not consulted at calls.
+- `check --depends-on` leaves outputs behind loops, calls, mutable loads and
+  stack-pointer dependence unknown, and the first loss is named.
+- Receipts preserve only the ABI projection; `verify --callee-summary` composes
+  `--sat` proofs and replays.
+
 ## SAT/SMT round 5 (from `8d7ca89`)
 
 Five milestones across `custom_ir` and `sat_solver`:
