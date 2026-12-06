@@ -716,8 +716,7 @@ fn origins(
     let width = abi.pointer_width;
     let mut state = State::default();
     state.regs.extend(
-        abi.args
-            .iter()
+        analysis.signatures[&key].inputs.keys()
             .map(|&r| (r, Location::new(RegionBase::Register(r), width))),
     );
     state
@@ -1030,9 +1029,8 @@ fn local<'a>(
                     Some((target, callee))
                 });
                 if let Some((target, callee)) = callee {
-                    state
-                        .regs
-                        .retain(|reg, _| *reg == abi.stack_pointer || abi.args.contains(reg));
+                    let inputs = &analysis.calls[&(key, block)].signature.inputs;
+                    state.regs.retain(|reg, _| *reg == abi.stack_pointer || inputs.contains_key(reg));
                     calls.push(Call { block, target, callee, state });
                 } else {
                     effects.unknown_call = true;

@@ -40,6 +40,32 @@ fn lift(words: &[u32]) -> Result<Function, String> {
     link_calls(ENTRY, units, &O32)
 }
 
+#[test]
+fn cop1_payload_crosses_a_known_call_without_integer_abi_bindings() -> Result<(), String> {
+    let leaf = Address { pc: 8192, ..ENTRY };
+    let f12 = RegId(arch_mips::FPR0.0 + 12);
+    let f0 = arch_mips::FPR0;
+    let callee = parse(&format!("fn @leaf() -> () {{
+        entry:
+            %x: bv64 = read_reg[{}, bv64]
+            write_reg[{}, bv64] %x
+            ret
+    }}", f12.0, f0.0))?;
+    let caller = parse("fn @caller() -> () {
+        entry:
+            call 0:bv32, 8192:bv64, resume
+        resume:
+            ret
+    }")?;
+    let a = analyze(&BTreeMap::from([(ENTRY, caller), (leaf, callee)]), &O32)?;
+    for ports in [&a.signatures[&leaf], &a.signatures[&ENTRY],
+        &a.calls[&(ENTRY, ir_core::ast::BlockId(0))].signature] {
+        assert_eq!(ports.inputs.keys().copied().collect::<Vec<_>>(), [f12]);
+        assert_eq!(ports.outputs.keys().copied().collect::<Vec<_>>(), [f0]);
+    }
+    Ok(())
+}
+
 fn word_region(base: RegionBase, offset: i64, outer_offset: i64) -> MemoryRegion {
     MemoryRegion {
         base,

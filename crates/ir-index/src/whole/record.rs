@@ -406,7 +406,7 @@ struct Flow {
     queued: bool,
 }
 
-/// Which ABI result registers may be consumed on each reachable call's
+/// Which possible result registers may be consumed on each reachable call's
 /// continuation? A single backward worklist handles all continuations and loops.
 /// The result is a may-use set, not a proof of an observable SSA use or a count
 /// of registers the particular callee actually returns.
@@ -452,7 +452,14 @@ pub(super) fn continuation_reads<'a>(
     if calls.is_empty() { return BTreeMap::new(); }
     let mut reads: BTreeMap<_, Vec<_>> = calls.iter().map(|&(block, _, _)| (block, Vec::new())).collect();
     let mut work = VecDeque::new();
-    for results in abi.results.chunks(u64::BITS as usize) {
+    let mut lanes: BTreeSet<_> = abi.results.iter().copied().collect();
+    for &(block, _, _) in &calls {
+        if let Some(call) = analysis.calls.get(&(key, block)) {
+            lanes.extend(call.signature.outputs.keys().copied());
+        }
+    }
+    let lanes: Vec<_> = lanes.into_iter().collect();
+    for results in lanes.chunks(u64::BITS as usize) {
         let all = u64::MAX >> (u64::BITS as usize - results.len());
         let mask = |reg: RegId| results.iter().position(|&r| r == reg).map_or(0, |i| 1 << i);
         for state in &mut flow {

@@ -59,6 +59,8 @@ type Regs = BTreeSet<RegId>;
 pub(crate) struct Interface {
     pub inputs: Regs,
     pub outputs: Regs,
+    /// An uncovered call or host effect could change registers not listed as outputs.
+    pub opaque: bool,
 }
 pub fn destination(term: &Term) -> Option<Address> {
     if let Term::Call {
@@ -115,10 +117,25 @@ fn opaque(op: &Op) -> bool {
 fn preserved(abi: &Abi<'_>, r: RegId) -> bool {
     r == abi.stack_pointer || abi.callee_saved.contains(&r)
 }
+
+// SP and the return token have their own architectural bindings. Neither is
+// an argument simply because a prologue or a machine return reads it.
+fn data_lane(abi: &Abi<'_>, r: RegId) -> bool {
+    use arch_common::ReturnAddress;
+    r != abi.stack_pointer && !matches!(abi.return_address,
+        ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } if reg == r)
+}
+
+impl Interface {
+    fn forwards(&self, abi: &Abi<'_>, r: RegId) -> bool {
+        !self.outputs.contains(&r) && (preserved(abi, r) || !self.opaque && data_lane(abi, r))
+    }
+}
 fn fallback_interface(abi: &Abi<'_>) -> Interface {
     Interface {
         inputs: abi.args.iter().copied().collect(),
         outputs: abi.results.iter().copied().collect(),
+        opaque: true,
     }
 }
 
@@ -142,6 +159,7 @@ fn liveness(
     calls: &Calls<'_>,
     abi: &Abi<'_>,
     frame: &Frame,
+    report_inputs: bool,
 ) -> Vec<Regs> {
     let mut before = vec![Regs::new(); f.blocks.len()];
     loop {
@@ -152,16 +170,19 @@ fn liveness(
                 live.extend(&before[e.block.0 as usize]);
             }
             if matches!(b.term, Term::Call { .. }) {
-                live.retain(|r| preserved(abi, *r));
-                live.extend(&calls.interface(BlockId(n as u32), &b.term).inputs);
+                let callee = calls.interface(BlockId(n as u32), &b.term);
+                live.retain(|r| callee.forwards(abi, *r));
+                live.extend(&callee.inputs);
             }
             if ordinary_exit(&b.term) {
                 let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
                 live.extend(outputs.iter().copied().filter(|r| Some(*r) != scratch));
             }
-            for i in b.insts.iter().rev() {
+            for (j, i) in b.insts.iter().enumerate().rev() {
                 if let Op::ReadReg(r, _) = i.op {
-                    live.insert(r);
+                    if !report_inputs || !frame.save_reads.contains(&Site::Inst(BlockId(n as u32), j)) {
+                        live.insert(r);
+                    }
                 } else if let Op::WriteReg(r, _) = i.op {
                     live.remove(&r);
                 } else if opaque(&i.op) {
@@ -179,7 +200,7 @@ fn liveness(
     }
     before
 }
-/// May-definitions of ABI result registers, restricted to paths reaching a normal exit.
+/// May-definitions of data registers, restricted to paths reaching a normal exit.
 /// A callee can produce a new return or clobber a caller-saved value; neither a dead-end
 /// trap branch nor a pre-call value killed on every path contributes a return register.
 fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Regs {
@@ -194,7 +215,7 @@ fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Re
         let mut state = before[n].as_ref().expect("reached").clone();
         for i in &b.insts {
             if let Op::WriteReg(r, _) = i.op {
-                if abi.results.contains(&r) {
+                if data_lane(abi, r) && !frame.preserved_registers.contains(&r) {
                     state.insert(r);
                 }
             } else if opaque(&i.op) {
@@ -202,8 +223,9 @@ fn returned(f: &Function, abi: &Abi<'_>, calls: &Calls<'_>, frame: &Frame) -> Re
             }
         }
         if matches!(b.term, Term::Call { .. }) {
-            state.retain(|r| preserved(abi, *r));
-            state.extend(&calls.interface(BlockId(n as u32), &b.term).outputs);
+            let callee = calls.interface(BlockId(n as u32), &b.term);
+            state.retain(|r| callee.forwards(abi, *r));
+            state.extend(&callee.outputs);
         }
         if ordinary_exit(&b.term) {
             let scratch = frame.machine_returns.get(&BlockId(n as u32)).and_then(|ret| ret.scratch);
@@ -246,14 +268,17 @@ pub(crate) fn interfaces(
                 let f = &fs[&a];
                 let calls = Calls { known: &known, stateful: stateful.get(&a), fallback: &fallback };
                 let outputs = returned(f, abi, &calls, &frames[&a]);
-                let live = liveness(f, &outputs, &calls, abi, &frames[&a]);
-                let inputs = abi
-                    .args
-                    .iter()
-                    .filter(|r| live[0].contains(r))
-                    .copied()
-                    .collect();
-                let new = Interface { inputs, outputs };
+                // Only real reads (not the implicit observation of an exit
+                // port on an unwritten path) name discovered arguments.
+                let mut live = liveness(f, &Regs::new(), &calls, abi, &frames[&a], true);
+                let mut inputs = std::mem::take(&mut live[0]);
+                inputs.retain(|&r| data_lane(abi, r));
+                let opaque = f.blocks.iter().enumerate().any(|(n, b)| {
+                    b.insts.iter().any(|i| opaque(&i.op)) ||
+                    matches!(b.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &b.term).opaque ||
+                    matches!(b.term, Term::IndirectJump { .. }) && !frames[&a].machine_returns.contains_key(&BlockId(n as u32))
+                });
+                let new = Interface { inputs, outputs, opaque };
                 if known[&a] != new {
                     known.insert(a, new);
                     changed = true;
@@ -822,7 +847,7 @@ pub(crate) fn extract(
     let interface = &known[&key];
     let fallback = fallback_interface(abi);
     let call_interfaces = Calls { known, stateful, fallback: &fallback };
-    let mut live = liveness(f, &interface.outputs, &call_interfaces, abi, frame);
+    let mut live = liveness(f, &interface.outputs, &call_interfaces, abi, frame, false);
     if canonical_blocks.is_some() {
         live[0].extend(&interface.inputs);
     }
@@ -907,7 +932,7 @@ pub(crate) fn extract(
                     sig.inputs
                         .insert(r, *regs.entry(r).or_insert_with(|| x.register(r)));
                 }
-                regs.retain(|r, _| preserved(abi, *r));
+                regs.retain(|r, _| footprint.forwards(abi, *r));
                 if abi.call_return_stack_adjust != 0
                     && let Some(sp) = regs.get_mut(&abi.stack_pointer)
                 {

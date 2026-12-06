@@ -186,7 +186,7 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
     let a = &baseline[&entry];
     let b = &padded[&entry];
     assert_eq!(a.inputs, [0]);
-    assert_eq!(a.outputs, [0]);
+    assert_eq!(a.outputs, [0, 2]);
     assert_eq!(a.input_types, b.input_types);
     assert_eq!(a.output_types, b.output_types);
     assert_eq!(a.shapes, b.shapes);
@@ -291,10 +291,10 @@ fn result_use_includes_non_argument_reads_and_survives_may_clobber() -> Result<(
         }")?),
     ]);
     let analysis = analyze(&fs, &abi)?;
-    assert!(analysis.calls[&(entry, BlockId(1))].signature.inputs.is_empty());
+    assert!(analysis.calls[&(entry, BlockId(1))].signature.inputs.contains_key(&RegId(0)));
     let effects = effects::summarize(&fs, &analysis, &abi)?;
     let used = continuation_reads(&fs[&entry], entry, &analysis, &abi, |a| effects.get(&a));
-    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1]), (BlockId(1), vec![1])]));
+    assert_eq!(used, BTreeMap::from([(BlockId(0), vec![0, 1]), (BlockId(1), vec![1, 2])]));
     Ok(())
 }
 

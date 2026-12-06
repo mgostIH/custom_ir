@@ -22,7 +22,8 @@ fn dead_end_and_clobbered_outputs_do_not_invent_live_ins() -> Result<(), String>
         let a = analyze(&fs, &AAPCS)?;
         let sig = &a.signatures[&ROOT];
         assert!(sig.inputs.is_empty());
-        assert!(sig.outputs.is_empty());
+        assert_eq!(sig.outputs.contains_key(&RegId(0)), arm.contains("call"),
+            "a known empty body does not kill its caller's definition");
     }
     Ok(())
 }
