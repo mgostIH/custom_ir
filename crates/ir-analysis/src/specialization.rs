@@ -44,7 +44,8 @@ impl RegisterContext<'_, '_> {
     ) -> Result<ValueAnalysis, String> {
         let entry = key.map(|Key(reg, width, value)| (reg, width, value));
         if let Some(frame) = frame {
-            value::analyze_guarded_registers(f, self.image, self.abi, entry, frame, preserves)
+            value::analyze_frame_registers(f, self.image, self.abi, entry, frame, preserves,
+                value::SpillFacts::GuardValues)
         } else {
             value::analyze_registers(f, self.image, entry, preserves)
         }

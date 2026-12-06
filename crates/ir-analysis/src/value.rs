@@ -908,16 +908,19 @@ pub(crate) fn analyze_registers(
     analyze_verified_with(f, Assumptions { image, call_registers, entry_arg, ..Assumptions::default() })
 }
 
-/// A guarded analysis can read the value of a proved private spill without
-/// rewriting its memory events. Every surviving read must be reached by the
-/// one known write, not by an implicit entry memory definition.
-pub(crate) fn analyze_guarded_registers(
+/// Scalar origins are witnesses under frame isolation; using private bytes
+/// to constrain control-flow decisions is a separate, opt-in guard contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpillFacts { Origins, GuardValues }
+
+pub(crate) fn analyze_frame_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
     abi: &Abi<'_>,
     entry_arg: Option<(RegId, Width, u64)>,
     frame: &crate::frame::Frame,
     preserves: Option<&Preserves<'_>>,
+    spills: SpillFacts,
 ) -> Result<ValueAnalysis, String> {
     use crate::frame::{FrameContract, SlotKind, SlotLifetime};
     use ir_core::provenance::Site;
@@ -941,8 +944,8 @@ pub(crate) fn analyze_guarded_registers(
     if webs.peek().is_none() {
         return analyze_verified_with(f, assumptions);
     }
-    let stack_reads = stack_read_facts(f, abi)?;
-    let assumptions = Assumptions { stack_reads: Some(&stack_reads), ..assumptions };
+    let stack_reads = (spills == SpillFacts::GuardValues).then(|| stack_read_facts(f, abi)).transpose()?;
+    let assumptions = Assumptions { stack_reads: stack_reads.as_ref(), ..assumptions };
     let base = analyze_verified_with(f, assumptions)?;
     let mut stack_loads = Env::default();
     let mut spill_copies = FxHashMap::default();
@@ -961,7 +964,9 @@ pub(crate) fn analyze_guarded_registers(
             abi.stack_alignment >= required && web.offset.rem_euclid(i64::from(required)) == 0
         };
         if !aligned(stored.align) { continue; }
-        let value = base.operand(block, &write.args[1]).filter(|v| *v != AbsVal::top(stored.width));
+        let value = if spills == SpillFacts::GuardValues {
+            base.operand(block, &write.args[1]).filter(|v| *v != AbsVal::top(stored.width))
+        } else { None };
         for &read in &web.reads {
             let Site::Inst(read_block, read_idx) = read else { continue };
             if !base.dominates(block.0 as usize, read_block.0 as usize)

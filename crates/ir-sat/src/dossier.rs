@@ -17,22 +17,22 @@ pub fn sample_facts(
     const SAMPLE: usize = 3;
     let limits = Limits { max_blocks: 24, max_ops: 128, max_gates: 8192, max_calls: 32,
         max_ticks: 2_000_000, max_table_cells: 1 << 12 };
-    let facts = analysis.ranges.get(&function).ok_or("missing function value analysis")?;
+    if !analysis.ranges.contains_key(&function) { return Err("missing function value analysis".into()); }
     let mut samples = Vec::new();
     let mut prepared = None;
     let mut consider = |at, arg: &Operand| -> Result<bool, String> {
         if samples.len() == SAMPLE { return Ok(false); }
-        if matches!(arg, Operand::Value(_)) && facts.operand(at, arg)
-            .and_then(|base| base.unsigned()).is_some_and(|(lo, hi)| lo != hi)
+        if matches!(arg, Operand::Value(_))
             && !samples.iter().any(|s: &SatSample| s.block == at && s.operand == *arg)
         {
-            // Module observations choose candidates, not proof assumptions. The
-            // sampling projection explicitly has no ABI-private frame contract.
+            // Choose non-singletons in the *sampling* contract. Module-only
+            // entry-SP alignment must not hide a variable raw alignment check.
             if prepared.is_none() {
                 prepared = Some(PreparedFunction::new(Cow::Borrowed(body), image, None, false)?);
             }
             let scope = Scope::new(prepared.as_ref().expect("prepared for SAT sampling"), limits);
             let base = scope.facts().operand(at, arg);
+            if base.and_then(|v| v.unsigned()).is_none_or(|(lo, hi)| lo == hi) { return Ok(true); }
             let report = symabs::tighten(&scope, at, arg)?;
             samples.push(SatSample {
                 function, block: at, operand: arg.clone(), baseline: base, outer: report.outer,

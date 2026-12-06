@@ -341,6 +341,33 @@ fn indexed_pointer_fields_keep_both_the_cell_offset_and_local_expression() -> Re
 }
 
 #[test]
+fn infeasible_operands_do_not_hide_a_pointer_cell() -> Result<(), String> {
+    let entry = arm(4096);
+    let f = parse("fn @conditional(%yes: bv1) -> () {
+        entry:
+            %ptr: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+            br_if %yes, yes, end
+        yes:
+            %selected: bv32 = select %yes, %ptr, 0:bv32
+            br_if %yes, join(%selected), alternate
+        alternate:
+            jump join(0:bv32)
+        join(%base: bv32):
+            %field: bv32 = add %base, 8:bv32
+            %val: bv8 = read_mem[bv8, le, align=1] %field
+            ret
+        end:
+            ret
+    }")?;
+    let fs = BTreeMap::from([(entry, f)]);
+    let analysis = analyze(&fs, &AAPCS)?;
+    let globals = aggregate_aapcs(&analysis, &fs)?;
+    assert!(globals.pointer_cells.get(&CellKey {address: 8192, width: Width::B32})
+        .is_some_and(|cell| cell.fields.contains_key(&(8, Width::B8))));
+    Ok(())
+}
+
+#[test]
 fn only_a_proved_scalar_reload_transports_a_pointer_cell() -> Result<(), String> {
     let entry = arm(4096);
     for (order, inherits) in [("le", true), ("be", false)] {

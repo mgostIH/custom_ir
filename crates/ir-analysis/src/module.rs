@@ -586,7 +586,8 @@ fn analyze_impl(
                 let Key(reg, width, bits) = g.key;
                 let entry = Some((reg, width, bits));
                 if g.private_stack_values {
-                    crate::value::analyze_guarded_registers(f, image, abi, entry, frame, Some(&preserves))?
+                    crate::value::analyze_frame_registers(f, image, abi, entry, frame, Some(&preserves),
+                        crate::value::SpillFacts::GuardValues)?
                 } else {
                     crate::value::analyze_registers(f, image, entry, Some(&preserves))?
                 }
@@ -594,7 +595,8 @@ fn analyze_impl(
                 // This is the primary canonical view, regardless of optional
                 // specialization requests, builds or eviction. A range budget
                 // failure must not make a register-dependent precision loss fatal.
-                crate::value::analyze_guarded_registers(f, image, abi, None, frame, Some(&preserves))
+                crate::value::analyze_frame_registers(f, image, abi, None, frame, Some(&preserves),
+                    crate::value::SpillFacts::Origins)
                     .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
             };
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);

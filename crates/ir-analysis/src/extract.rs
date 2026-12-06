@@ -629,6 +629,11 @@ fn stack_order(f: &Function, site: Site) -> Endian {
     }
 }
 
+fn known_bit(ranges: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<bool> {
+    let (lo, hi) = ranges.operand(block, arg)?.unsigned()?;
+    (lo == hi).then_some(lo != 0)
+}
+
 struct Extract<'a> {
     g: Graph,
     ids: BTreeMap<ValueId, Node>,
@@ -892,7 +897,10 @@ impl Extract<'_> {
         }
     }
 
-    fn ordinary(&mut self, i: &Inst, site: Site) {
+    // The value graph models possible operands, not syntactic alternatives
+    // excluded by facts at the use. Their type evidence must not taint joins.
+    fn ordinary(&mut self, i: &Inst, block: BlockId, index: usize, ranges: &ValueAnalysis) {
+        let site = Site::Inst(block, index);
         let witnesses = std::cell::OnceCell::new();
         let sources = self.sources;
         let origins = || witnesses.get_or_init(|| sources.at(site));
@@ -949,8 +957,9 @@ impl Extract<'_> {
             Op::Select => {
                 let n = result.expect("select result");
                 self.require(a.expect("condition"), Tag::Boolean, Strong, origins());
-                self.g.flow(b.expect("true"), n);
-                self.g.flow(c.expect("false"), n);
+                let choice = known_bit(ranges, block, &i.args[0]);
+                if choice != Some(false) { self.g.flow(b.expect("true"), n); }
+                if choice != Some(true) { self.g.flow(c.expect("false"), n); }
             }
             Op::Binary(op) => {
                 let (x, y) = ab();
@@ -1203,7 +1212,7 @@ pub(crate) fn extract(
                     x.produce(result, Tag::CodePointer, Weak, &origins);
                 }
             } else {
-                x.ordinary(i, site);
+                x.ordinary(i, block, index, ranges);
                 if opaque(&i.op) {
                     regs.clear();
                 }
@@ -1299,7 +1308,12 @@ pub(crate) fn extract(
                 }
             }
         }
-        for edge in bb.term.edges() {
+        if !ranges.reachable(block) { continue; }
+        let selected = if let Term::BranchIf { cond, .. } = &bb.term {
+            known_bit(ranges, block, cond).map(|bit| usize::from(!bit))
+        } else { None };
+        for (arm, edge) in bb.term.edges().enumerate() {
+            if selected.is_some_and(|taken| arm != taken) { continue; }
             let idx = edge.block.0 as usize;
             for (&r, &dst) in &entries[idx] {
                 let src = *regs.entry(r).or_insert_with(|| x.register(r));
