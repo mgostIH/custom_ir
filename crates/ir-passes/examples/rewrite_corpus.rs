@@ -340,7 +340,7 @@ fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Fun
             .into());
         }
     }
-    residual_register_branch(&canonicalize(&l0)?, mode.abi()).map_or(Ok(()), |block| {
+    residual_register_branch(&canonicalize(&l0)?, mode.abi(), mode.address(pc).context).map_or(Ok(()), |block| {
         Err(format!("{name}: register-targeted branch in canonical bb{block} is not an ABI return; refusing partial metrics"))
     })?;
     Ok(l0)

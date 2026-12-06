@@ -369,8 +369,10 @@ impl Project {
                 let spec = summary.parse_spec(text)?;
                 let bytes = fetch(address, summary.body_len)?;
                 summary.check_body(image, bytes)?;
-                // Flat proof addresses do not identify the GBA bus bytes.
-                let entry = if isa == "gba" && summary.contract.bus != SummaryBus::Gba {
+                // Exact image identity does not make Flat proof addresses agree
+                // with the GBA bus, even for accesses to an erased private frame.
+                let bus = if isa == "gba" { SummaryBus::Gba } else { SummaryBus::OrdinaryMemory };
+                let entry = if summary.contract.bus != bus {
                     BoundSummary::without_image(summary.clone(), spec)
                 } else {
                     BoundSummary::with_image(summary.clone(), spec, image, &readonly)

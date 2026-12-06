@@ -460,6 +460,10 @@ fn real_dependence_checks_on_emerald_helpers() {
     let run = |symbol, args: &[&str], code| checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["check", "--real", "--symbol", symbol, "--private-stack"])
         .args(args).output().expect("check real Emerald helper"), code);
+    let proved = run("SanitizeItemId", &["--assert", "return:r0 <= 376"], 0);
+    assert!(proved.contains("PROVED"), "{proved}");
+    let refuted = run("SanitizeItemId", &["--assert", "return:r0 < 376"], 1);
+    assert!(refuted.contains("COUNTEREXAMPLE") && refuted.contains("= 0x178"), "{refuted}");
     let text = run("SanitizeItemId", &["--depends-on", "bb2:%136:reg0[16+16]"], 0);
     assert!(text.contains("INDEPENDENT (proved: value independent on jointly reaching runs)"), "{text}");
     witnesses(&run("SanitizeItemId", &["--depends-on", "bb1:%9:reg0[0+16]"], 1));

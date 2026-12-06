@@ -1,11 +1,11 @@
 //! Bounded symbolic abstraction of a scalar at a block terminator.
 use ir_analysis::value::AbsVal;
 use ir_core::{ast::{BlockId, Operand}, provenance::Site};
-
+use ir_eval::Executable;
 use sat_smt::{Model, Term};
 
 use crate::{
-    check::Scope,
+    check::{Scope, replay::Observation},
     path::{self, Encode, Projection, Unknown, query::{Answer, Queries}},
 };
 
@@ -15,7 +15,7 @@ pub enum Status {
     Unreachable,
     /// No projection was built (unsupported slice/width or an encoding budget).
     NotProjected,
-    /// The query budget was exhausted; all bounds proved so far are retained.
+    /// The search stopped before certifying completion; proved outer bounds are retained.
     Partial,
     /// The bounds and known bits are optimal for the completed projection.
     Complete,
@@ -27,7 +27,7 @@ pub struct Report {
     /// Always a sound refinement of the input facts; `None` only for proved unreachability.
     pub outer: Option<AbsVal>,
     /// Distinct reachable values, encoded as unsigned bit patterns of the operand width.
-    /// Empty if no concrete SAT model is known. Not an exhaustive enumeration.
+    /// Empty if no concrete model has been replayed. Not an exhaustive enumeration.
     pub witnesses: Vec<u64>,
     pub status: Status,
     /// Solver calls charged to this query family.
@@ -76,14 +76,19 @@ pub fn tighten(
         report.stopped = Some(Unknown::Unsupported);
         return Ok(report);
     }
-    let encoded = path::encode_site(scope, Site::Term(at), &[target], false, None)?;
+    let site = Site::Term(at);
+    let params: Vec<_> = f.params.iter().map(|p| Operand::Value(p.id)).collect();
+    let operands = [target];
+    let outputs: Vec<_> = params.iter().chain(operands).collect();
+    let encoded = path::encode_site(scope, site, &outputs, false, None)?;
     report.stopped = encoded.unknown();
     let Encode::Projected(projection) = encoded else {
         return Ok(report);
     };
-    let Projection { solver, guard, outputs, exact, .. } = *projection;
-    let &[word] = outputs.as_slice() else {
-        return Err("symbolic abstraction projection must have one output".into());
+    let Projection { solver, query_budget, guard, outputs, exact, entry, inputs, entry_memory, .. } = *projection;
+    let (params, words) = outputs.split_at(params.len());
+    let &[word] = words else {
+        return Err("symbolic abstraction projection must have one observation".into());
     };
     if solver.width(word) != u32::from(width) {
         return Err("symbolic abstraction projection has the wrong width".into());
@@ -114,9 +119,9 @@ pub fn tighten(
         report.stopped = Some(Unknown::Budget(budget));
         return Ok(report);
     }
-    let mut query = Queries::new(solver, limits.max_calls, limits.max_ticks);
+    let mut query = Queries::from_budget(solver, query_budget);
     let seed = match query.solve(&[guard])? {
-        Answer::Sat(model) => query.value(&model, word),
+        Answer::Sat(model) => model,
         Answer::Unsat => {
             report.outer = None;
             report.status = Status::Unreachable;
@@ -129,22 +134,35 @@ pub fn tighten(
             return Ok(report);
         }
     };
-    if !outer.contains(seed) {
+    let executable = exact.then(|| Executable::new(f)).transpose()?;
+    let observation = executable.as_ref().map(|executable| Observation { scope, executable, site, operands: &operands,
+        entry: &entry, inputs: &inputs, memory: &entry_memory, params, words });
+    let value = match projected_value(observation.as_ref(), &query, &seed, word) {
+        Ok(value) => value,
+        Err(why) => {
+            report.stopped = Some(why);
+            report.projection_exact = false;
+            report.calls = query.calls();
+            return Ok(report);
+        }
+    };
+    if !outer.contains(value) {
         return Err("symbolic abstraction model contradicts input facts".into());
+    }
+    if exact {
+        report.witnesses.push(value);
     }
     let mut search = Search {
         word,
         guard,
         outer,
-        inner: AbsVal::constant(baseline.width(), seed),
-        witnesses: exact.then_some(&mut report.witnesses),
+        inner: AbsVal::constant(baseline.width(), value),
+        observation,
+        witnesses: &mut report.witnesses,
         mask,
         sign: 1 << (width - 1),
         stopped: None,
     };
-    if let Some(witnesses) = &mut search.witnesses {
-        witnesses.push(seed);
-    }
 
     // Interleave objectives so no single endpoint consumes the remaining budget.
     'search: while search.outer != search.inner {
@@ -157,42 +175,59 @@ pub fn tighten(
             }
         }
     }
-    report.status = if search.outer == search.inner {
+    report.status = if search.stopped.is_none() && search.outer == search.inner {
         Status::Complete
     } else {
         Status::Partial
     };
     report.stopped = search.stopped.take();
+    if matches!(report.stopped, Some(Unknown::Replay(_))) {
+        report.projection_exact = false;
+    }
     report.outer = Some(search.outer);
     report.calls = query.calls();
     Ok(report)
 }
 
-struct Search<'a> {
+struct Search<'a, 'f, 'i> {
     word: Term,
     guard: Term,
     outer: AbsVal,
     // The abstract hull of all observed models, not a set of reachable values.
     inner: AbsVal,
-    witnesses: Option<&'a mut Vec<u64>>,
+    observation: Option<Observation<'a, 'f, 'i>>,
+    witnesses: &'a mut Vec<u64>,
     mask: u64,
     sign: u64,
     /// Why the search stopped before the bounds met.
     stopped: Option<Unknown>,
 }
 
-impl Search<'_> {
-    fn observe(&mut self, query: &Queries, model: &Model) -> Result<(), String> {
-        let value = query.value(model, self.word);
+fn projected_value(observation: Option<&Observation<'_, '_, '_>>, query: &Queries, model: &Model, word: Term) -> Result<u64, Unknown> {
+    match observation {
+        Some(observation) => Ok(observation.validate(query, model)?.values[0].low_u64()),
+        None => Ok(query.value(model, word)),
+    }
+}
+
+impl Search<'_, '_, '_> {
+    fn observe(&mut self, query: &Queries, model: &Model) -> Result<bool, String> {
+        let value = match projected_value(self.observation.as_ref(), query, model, self.word) {
+            Ok(value) => value,
+            Err(why) => {
+                self.stopped = Some(why);
+                return Ok(false);
+            }
+        };
         if !self.outer.contains(value) {
             return Err("symbolic abstraction model contradicts proved bounds".into());
         }
-        self.inner = self.inner.join(AbsVal::constant(self.outer.width(), value));
-        // Each SAT probe requests a bit or endpoint not yet witnessed.
-        if let Some(witnesses) = &mut self.witnesses {
-            witnesses.push(value);
+        if self.observation.is_some() {
+            // Each SAT probe requests a bit or endpoint not yet witnessed.
+            self.witnesses.push(value);
         }
-        Ok(())
+        self.inner = self.inner.join(AbsVal::constant(self.outer.width(), value));
+        Ok(true)
     }
 
     fn probe_bit(&mut self, query: &mut Queries) -> Result<bool, String> {
@@ -210,7 +245,7 @@ impl Search<'_> {
         let wanted = t.bv_u64(u64::from(try_one), 1);
         let lit = t.eq(value, wanted);
         match query.solve(&[self.guard, lit])? {
-            Answer::Sat(model) => self.observe(query, &model)?,
+            Answer::Sat(model) => return self.observe(query, &model),
             Answer::Unsat => {
                 let (zero, one) = if try_one { (bit, 0) } else { (0, bit) };
                 self.outer = self
@@ -251,7 +286,7 @@ impl Search<'_> {
         let wanted = t.bv_u64(pattern >> split, width - split);
         let lit = t.eq(prefix, wanted);
         match query.solve(&[self.guard, lit])? {
-            Answer::Sat(model) => self.observe(query, &model)?,
+            Answer::Sat(model) => return self.observe(query, &model),
             Answer::Unsat => {
                 // The worse half starts at inner's prefix followed by zeros.
                 let bound = ((inner >> split) << split) ^ flip;

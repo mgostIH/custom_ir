@@ -840,8 +840,9 @@ impl Prover<'_> {
         let mut memory = Vec::with_capacity(contract.regions.len());
         for (region, &array) in contract.regions.iter().zip(&state.memory) {
             let mut bytes = Vec::with_capacity(region.bytes.len());
-            for address in region.base..region.base + region.bytes.len() as u64 {
-                let at = s.bv_u64(address, 64);
+            // Region validation proves the inclusive last address fits, not the exclusive end.
+            for offset in 0..region.bytes.len() {
+                let at = s.bv_u64(region.base + offset as u64, 64);
                 let byte = read_bytes(s, array, at, 1, ast::Endian::Little);
                 bytes.push(model.eval_bv(s, byte).ok_or("memory byte without a model value")?.low_u64() as u8);
             }

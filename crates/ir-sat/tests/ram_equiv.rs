@@ -274,6 +274,90 @@ fn faults_and_host_events_are_observations() -> Result<(), String> {
 }
 
 #[test]
+fn host_events_observe_live_ram_even_when_final_ram_agrees() -> Result<(), String> {
+    let program = |at_event: u8, event: &str| parse(&format!("fn @f() -> () {{
+        entry:
+            write_mem[bv8, le, align=1] 0x1000:bv32, {at_event}:bv8
+            {event}
+            write_mem[bv8, le, align=1] 0x1000:bv32, 0:bv8
+            ret
+    }}"));
+    for event in [
+        "barrier[fence]",
+        "%unused: bv8 = read_input[1, bv8]",
+        "%unused: bv8 = device_read[1, bv8]",
+        "device_write[1, bv8] 0:bv8",
+    ] {
+        let cex = mismatch(&program(1, event)?, &program(2, event)?, &FLAT)?;
+        assert_eq!(cex.left.events, cex.right.events, "{event}");
+        assert_eq!(cex.left.memory, cex.right.memory, "{event}");
+        assert_eq!(cex.left.host_state[&0].memory[&0x1000], 1, "{event}");
+        assert_eq!(cex.right.host_state[&0].memory[&0x1000], 2, "{event}");
+    }
+    Ok(())
+}
+
+#[test]
+fn devices_and_barriers_observe_and_replace_registers() -> Result<(), String> {
+    let program = |before: u8, event: &str, result: &str| parse(&format!("fn @f() -> bv8 {{
+        entry:
+            write_reg[3, bv8] {before}:bv8
+            {event}
+            %after: bv8 = read_reg[3, bv8]
+            write_reg[3, bv8] 0:bv8
+            ret {result}
+    }}"));
+    let reg = RegId(3);
+    for event in ["barrier[fence]", "%unused: bv8 = device_read[1, bv8]", "device_write[1, bv8] 0:bv8"] {
+        let constant = program(1, event, "1:bv8")?;
+        let cex = mismatch(&constant, &program(2, event, "1:bv8")?, &FLAT)?;
+        assert_eq!(cex.left.events, cex.right.events, "{event}");
+        assert_eq!(cex.left.exit, cex.right.exit, "{event}");
+        assert_eq!(cex.left.registers, cex.right.registers, "{event}");
+        assert_eq!(cex.left.host_state[&0].registers[&reg].low_u64(), 1, "{event}");
+        assert_eq!(cex.right.host_state[&0].registers[&reg].low_u64(), 2, "{event}");
+
+        let cex = mismatch(&program(1, event, "%after")?, &constant, &FLAT)?;
+        assert_eq!(cex.left.host_state, cex.right.host_state, "{event}");
+        let replacement = &cex.host_registers[&0][&reg];
+        assert_ne!(replacement.low_u64(), 1, "{event}");
+        assert_eq!(cex.left.exit, RamExit::Return(vec![replacement.clone()]), "{event}");
+    }
+    let input = "%unused: bv8 = read_input[1, bv8]";
+    equivalent(&program(1, input, "%after")?, &program(2, input, "1:bv8")?, &FLAT)
+}
+
+#[test]
+fn host_reads_replay_the_response_at_the_event_ordinal() -> Result<(), String> {
+    let program = |event: &str, result: &str| parse(&format!("fn @f() -> bv8 {{
+        entry:
+            barrier[fence]
+            %r: bv8 = {event}
+            ret {result}
+    }}"));
+    for event in ["read_input[1, bv8]", "device_read[1, bv8]"] {
+        let cex = mismatch(&program(event, "%r")?, &program(event, "0:bv8")?, &FLAT)?;
+        let response = &cex.host_reads[&(1, Width::B8)];
+        assert_ne!(response.low_u64(), 0, "{event}");
+        assert_eq!(cex.left.exit, RamExit::Return(vec![response.clone()]), "{event}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_private_frame_stays_hidden_at_host_events() -> Result<(), String> {
+    let program = |value: u8| parse(&format!("fn @f() -> () {{
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 1:bv32
+            write_mem[bv8, le, align=1] %slot, {value}:bv8
+            barrier[fence]
+            ret
+    }}"));
+    equivalent(&program(1)?, &program(2)?, &PRIVATE)
+}
+
+#[test]
 fn an_empty_private_frame_excludes_no_access() -> Result<(), String> {
     // A read exactly at the entry SP only differs when SP is 0x1000; an empty frame
     // must not assume that access away.

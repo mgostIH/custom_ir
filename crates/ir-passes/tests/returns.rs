@@ -21,7 +21,7 @@ fn proved(lifter: &dyn Lifter, abi: &Abi<'_>, context: ContextId, step: Option<u
         units.insert(address, unit);
     }
     let (l0, _) = cfg::link_with_origins(Address { context, pc }, &units)?;
-    Ok(residual_register_branch(&canonicalize(&l0)?, abi).is_none())
+    Ok(residual_register_branch(&canonicalize(&l0)?, abi, context).is_none())
 }
 
 fn thumb(halfwords: &[u16]) -> Result<bool, String> {
@@ -47,6 +47,10 @@ fn thumb_returns_need_the_entry_link_register_or_its_untouched_spill() -> Result
     // spill LR at the same entry-SP offset through distinct SP values.
     assert!(thumb(&[0x2800, 0xd001, 0xb500, 0xe000, 0xb500, 0xbc02, 0x4708])?);
     for case in [
+        // mov r0,lr; adds r0,#4; bx r0: derived from the token, but not equal.
+        &[0x4670, 0x3004, 0x4700][..],
+        // An unlinked immediate fallthrough is not an ABI return.
+        &[0x2001],
         // movs r0,#1; bx r1: a register tail call, not a return.
         &[0x2001, 0x4708][..],
         // ldr r1,[r0]; bx r1: a loaded (table) target, not a stack return slot.
@@ -108,5 +112,18 @@ fn stack_return_slot_must_still_hold_the_entry_return_address() -> Result<(), St
     assert!(x86(&[0x53, 0x5b, 0xc3])?);
     // mov [rsp], rdi; ret: the return slot was overwritten before `ret`.
     assert!(!x86(&[0x48, 0x89, 0x3c, 0x24, 0xc3])?);
+    Ok(())
+}
+
+#[test]
+fn fixed_mode_return_needs_the_current_context_and_unclobbered_link() -> Result<(), String> {
+    for (before, mode) in [("", 1), ("barrier[fence]", 0)] {
+        let ir = ir_core::text::parse(&format!("fn @exit() -> () {{
+            entry: {before}
+            %lr: bv64 = read_reg[31, bv64]
+            indirect_jump {mode}:bv32, %lr
+        }}"))?;
+        assert_eq!(residual_register_branch(&ir, &arch_mips::O32, MIPS), Some(0));
+    }
     Ok(())
 }

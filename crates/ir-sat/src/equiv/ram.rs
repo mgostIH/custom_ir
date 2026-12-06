@@ -5,15 +5,17 @@
 //! stores are state, not observations; the final RAM is compared instead, so passes that
 //! forward, remove or promote memory accesses can be checked. An access that is misaligned
 //! or wraps the address space faults, which ends the run and exposes RAM but not registers.
-//! Input reads, device events and barriers remain ordered observations whose host
-//! responses are shared by ordinal. Calls follow an explicit [`CallContract`] (rejected
-//! without one). Floating-point operations are exact; traps, floating-point ones
-//! included, are rejected unless no input reaches them.
+//! Input reads, device events and barriers observe live RAM and remain ordered. Devices
+//! and barriers also observe and may replace the register bank. These events do not
+//! modify RAM, and their responses are shared by ordinal. Calls follow an explicit
+//! [`CallContract`] (rejected without one). Floating-point operations are exact; traps,
+//! floating-point ones included, are rejected unless no input reaches them.
 //!
 //! Loops are unrolled up to [`RamLimits::max_blocks`] block entries per path. A path cut by
 //! a budget makes the check inconclusive (an error), never an equivalence. Counterexamples
 //! are replayed concretely in `ir-eval` before they are returned.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use ir_core::{
     ast::{self, Access, BlockId, Bits, Edge, Endian, Function, Op, Operand, RegId, ValueId, Width},
@@ -29,10 +31,10 @@ use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
 
 /// The callee-private stack frame `[sp - frame, sp)` below the entry stack pointer, as in
-/// `ir_analysis::view::PRIVATE_STACK_CONTRACT`: its final bytes are not observed, and a
-/// completed access whose address does not depend on the entry stack pointer never
-/// touches it. The checker reads dependence off the address term (it mentions the
-/// entry stack pointer) until a path branches on a condition that does: from there on,
+/// `ir_analysis::view::PRIVATE_STACK_CONTRACT`: its bytes are not visible at exit or to
+/// hosts, and a completed access whose address does not depend on the entry stack pointer
+/// never touches it. Dependence is tracked through terms, treating host reads and device
+/// register responses as potentially stack-dependent. After a branch on such a term,
 /// which blocks ran, and so any value, may depend on the stack pointer, and such a
 /// difference is only reported when it does not need those later accesses inside the
 /// frame (otherwise the check is inconclusive). The stack-pointer register is at most
@@ -116,9 +118,20 @@ pub struct RamOutcome {
     /// Ordered non-memory events with their written value, if any (`Call` for an opaque
     /// call, detailed in `calls`).
     pub events: Vec<(ObservationKind, Option<Bits>)>,
+    /// State observed by input reads, device events and barriers, keyed by event ordinal.
+    pub host_state: BTreeMap<usize, RamHostState>,
     /// The opaque calls, in order.
     pub calls: Vec<RamCall>,
     /// Final bytes, outside the private frame, at every address either run touched.
+    pub memory: BTreeMap<u64, u8>,
+}
+
+/// What a non-call host event sees just before its response is applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RamHostState {
+    /// The pre-event register bank for devices and barriers; empty for input reads.
+    pub registers: BTreeMap<RegId, Bits>,
+    /// RAM outside the private frame at the event, at every address either run touched.
     pub memory: BTreeMap<u64, u8>,
 }
 
@@ -152,6 +165,8 @@ pub struct RamCounterexample {
     pub default_byte: u8,
     /// Host read values by event ordinal and width.
     pub host_reads: BTreeMap<(usize, Width), Bits>,
+    /// Register replacements from devices and barriers, keyed by event ordinal.
+    pub host_registers: BTreeMap<usize, BTreeMap<RegId, Bits>>,
     /// Opaque call results by event ordinal.
     pub call_results: BTreeMap<usize, RamCallResult>,
     pub left: RamOutcome,
@@ -271,6 +286,19 @@ fn is_false(s: &Terms, t: Term) -> bool {
     s.bool_value(t) == Some(false)
 }
 
+const BYTE_STORE_BUDGET: &str = "RAM equivalence inconclusive: byte-store term budget exhausted";
+
+fn reserve_byte_stores(s: &Solver, count: u64) -> Result<(), String> {
+    // Reserve room for the four ordinary construction steps per byte: the byte
+    // value, offset, address arithmetic, and array store. Rewrites can use more
+    // terms; each lowering loop also stops as soon as the store is over its limit.
+    let remaining = s.config().term_limit.saturating_sub(s.len() as u64);
+    if count * 4 > remaining {
+        return Err(BYTE_STORE_BUDGET.into());
+    }
+    Ok(())
+}
+
 /// Zero-extends the narrower of two words to the wider width.
 fn widen(s: &mut Terms, a: Term, b: Term) -> (Term, Term) {
     let (wa, wb) = (s.width(a), s.width(b));
@@ -341,9 +369,8 @@ impl State {
     }
 }
 
-/// One ordered host event: its tag, its values (an opaque call's address and arguments
-/// as separate words), and for an opaque call the RAM the callee observes (the initial
-/// RAM for every other event). A missing value counts as a zero bit.
+/// One ordered host event: its tag, its values (including any observed registers,
+/// as separate words) and live RAM. A missing value counts as a zero bit.
 #[derive(Clone)]
 struct Observed {
     tag: Term,
@@ -373,7 +400,13 @@ impl Observed {
     }
 }
 
-/// Which terms mention the entry stack pointer, memoized (see `PrivateStack`).
+/// The normal memory contract: input reads preserve registers, devices and barriers
+/// observe and may replace them. Opaque calls use their own explicit contract.
+fn host_clobbers(kind: ObservationKind) -> bool {
+    matches!(kind, ObservationKind::DeviceRead(..) | ObservationKind::DeviceWrite(..) | ObservationKind::Barrier(_))
+}
+
+/// Which terms may depend on the entry stack pointer, memoized (see `PrivateStack`).
 struct SpDeps {
     sp: Term,
     memo: HashMap<Term, bool>,
@@ -453,11 +486,11 @@ impl Paths {
             return;
         }
         let key = (cursor.epoch, self.rank[cursor.block], cursor.state.events.len());
-        let merge = self.merge;
+        if !self.merge {
+            self.frontier.push_unmerged(key, cursor);
+            return;
+        }
         self.frontier.insert(key, cursor, |queued, cursor| {
-            if !merge {
-                return Some(cursor);
-            }
             let (ours, theirs) = (queued.state.path, cursor.state.path);
             match queued.state.join(s, cursor.state) {
                 Ok(()) => {
@@ -509,6 +542,8 @@ struct Engine {
     memory: Term,
     /// Host read values by (ordinal, width), shared by both sides.
     reads: BTreeMap<(usize, Width), Term>,
+    /// Post-event registers for devices and barriers, shared by ordinal.
+    host_registers: BTreeMap<usize, BTreeMap<RegId, Term>>,
     tags: HashMap<ObservationKind, u64>,
     domain: Term,
     /// Frame exclusions of accesses after a branch on the entry stack pointer: assumed
@@ -559,6 +594,7 @@ impl Engine {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, reads: BTreeMap::new(), tags: HashMap::new(), domain, window,
+            host_registers: BTreeMap::new(),
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: contract.private_stack.map(|stack| stack.sp),
             opaque: contract.calls.as_ref().and_then(|calls| calls.opaque.clone()),
@@ -574,9 +610,37 @@ impl Engine {
     }
 
     fn read_value(&mut self, ordinal: usize, width: Width) -> Term {
-        let s = &mut self.s;
-        *self.reads.entry((ordinal, width))
-            .or_insert_with(|| s.declare_bv(&format!("host{ordinal}_{}", width.bits()), u32::from(width.bits())))
+        *self.reads.entry((ordinal, width)).or_insert_with(|| {
+            let value = self.s.declare_bv(&format!("host{ordinal}_{}", width.bits()), u32::from(width.bits()));
+            if let Some(deps) = &mut self.deps {
+                deps.memo.insert(value, true);
+            }
+            value
+        })
+    }
+
+    fn host_event(&mut self, state: &mut State, kind: ObservationKind, value: Option<Term>) {
+        let tag = self.tag(kind);
+        let clobber = host_clobbers(kind);
+        let mut values = Vec::with_capacity(usize::from(value.is_some()) + if clobber { state.registers.len() } else { 0 });
+        values.extend(value);
+        if clobber {
+            let ordinal = state.events.len();
+            let replacements = self.host_registers.entry(ordinal).or_insert_with(|| {
+                self.initial.iter().map(|(&id, &r)| {
+                    let width = self.s.width(r);
+                    let after = self.s.declare_bv(&format!("host{ordinal}_r{}", id.0), width);
+                    if let Some(deps) = &mut self.deps {
+                        deps.memo.insert(after, true);
+                    }
+                    (id, after)
+                }).collect()
+            });
+            for (id, register) in &mut state.registers {
+                values.push(std::mem::replace(register, replacements[id]));
+            }
+        }
+        state.events.push(Observed { tag, values, ram: state.memory });
     }
 
     /// Fresh registers and RAM after the opaque call at `ordinal`.
@@ -619,11 +683,15 @@ impl Engine {
         let s = &mut self.s;
         let mut ram = fresh;
         if let Some((kept, entry)) = kept {
+            reserve_byte_stores(s, kept)?;
             for k in 1..=kept {
                 let offset = s.bv_u64(k, 64);
                 let at = s.bvsub(entry, offset);
                 let byte = s.select(state.memory, at);
                 ram = s.store(ram, at, byte);
+                if s.over_limit() {
+                    return Err(BYTE_STORE_BUDGET.into());
+                }
             }
         }
         state.memory = ram;
@@ -767,8 +835,12 @@ impl Engine {
                         }
                         let fine = s.not(fault);
                         state.path = s.and2(state.path, fine);
+                        if is_false(s, state.path) {
+                            continue 'path;
+                        }
                         let count = usize::from(access.width.bits() / 8);
                         if let Op::WriteMem(_) = inst.op {
+                            reserve_byte_stores(s, count as u64)?;
                             let value = state.operand(s, &inst.args[1]);
                             for i in 0..count {
                                 let shift = 8 * match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u32;
@@ -776,6 +848,9 @@ impl Engine {
                                 let offset = s.bv_u64(i as u64, 64);
                                 let at = s.bvadd(address, offset);
                                 state.memory = s.store(state.memory, at, byte);
+                                if s.over_limit() {
+                                    return Err(BYTE_STORE_BUDGET.into());
+                                }
                             }
                         } else {
                             let mut value: Option<Term> = None;
@@ -796,19 +871,16 @@ impl Engine {
                         } else {
                             ObservationKind::DeviceRead(*id, *width)
                         };
-                        let tag = self.tag(kind);
                         let value = self.read_value(state.events.len(), *width);
-                        state.events.push(Observed { tag, values: Vec::new(), ram: self.memory });
+                        self.host_event(&mut state, kind, None);
                         state.values.insert(inst.results[0].id, value);
                     }
                     Op::DeviceWrite(id, width) => {
                         let value = state.operand(s, &inst.args[0]);
-                        let tag = self.tag(ObservationKind::DeviceWrite(*id, *width));
-                        state.events.push(Observed { tag, values: vec![value], ram: self.memory });
+                        self.host_event(&mut state, ObservationKind::DeviceWrite(*id, *width), Some(value));
                     }
                     Op::Barrier(reason) => {
-                        let tag = self.tag(ObservationKind::Barrier(*reason));
-                        state.events.push(Observed { tag, values: Vec::new(), ram: self.memory });
+                        self.host_event(&mut state, ObservationKind::Barrier(*reason), None);
                     }
                     Op::Trap(_) => {
                         self.unreachable_or(state.path, "RAM equivalence does not model trap events")?;
@@ -920,6 +992,10 @@ impl Engine {
         let inputs = self.params.iter().map(|&t| value(t)).collect::<Result<Vec<_>, _>>()?;
         let registers = self.initial.iter().map(|(&id, &t)| Ok((id, value(t)?))).collect::<Result<BTreeMap<_, _>, String>>()?;
         let host_reads = self.reads.iter().map(|(&key, &t)| Ok((key, value(t)?))).collect::<Result<BTreeMap<_, _>, String>>()?;
+        let host_registers = self.host_registers.iter().map(|(&ordinal, after)| {
+            let registers = after.iter().map(|(&id, &t)| Ok((id, value(t)?))).collect::<Result<BTreeMap<_, _>, String>>()?;
+            Ok((ordinal, registers))
+        }).collect::<Result<BTreeMap<_, _>, String>>()?;
         let (memory, default_byte) = array(self.memory);
         let window = match self.window {
             Some((lo, size, _)) => Some((model.eval_bv(s, lo).ok_or("missing frame bound")?.low_u64(), size)),
@@ -936,9 +1012,10 @@ impl Engine {
             opaque: self.opaque.as_ref(), results: &call_results,
             frame: window.map(|(lo, size)| (lo.wrapping_add(size), size)), sp: self.sp_reg,
         };
+        let initial_ram = ReplayRam { bytes: Rc::new(memory.clone()), default: default_byte };
         let mut hosts = functions.map(|_| Host {
-            memory: memory.clone(), default: default_byte, registers: registers.clone(), reads: &host_reads,
-            events: Vec::new(), faulted: false, calls: &calls, seen: Vec::new(),
+            memory: initial_ram.clone(), registers: registers.clone(), reads: &host_reads, host_registers: &host_registers,
+            events: Vec::new(), faulted: false, calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
         });
         let mut exits = Vec::new();
         for (f, host) in functions.into_iter().zip(&mut hosts) {
@@ -946,22 +1023,28 @@ impl Engine {
         }
         let visible = |a: u64| window.is_none_or(|(lo, size)| a.wrapping_sub(lo) >= size);
         let touched: BTreeSet<u64> = hosts.iter()
-            .flat_map(|h| h.memory.keys().chain(h.seen.iter().flat_map(|call| call.memory.keys())))
-            .copied().filter(|&a| visible(a)).collect();
+            .flat_map(|h| std::iter::once(&h.memory)
+                .chain(h.seen_calls.iter().map(|call| &call.memory))
+                .chain(h.seen_host.values().map(|(memory, _)| memory)))
+            .flat_map(|ram| ram.bytes.keys().copied())
+            .filter(|&a| visible(a)).collect();
         let [l, r] = hosts;
         let [le, re]: [RamExit; 2] = exits.try_into().map_err(|_| "missing replay exit")?;
         let outcome = |host: Host<'_>, exit: RamExit| {
-            let memory = touched.iter().map(|&a| (a, host.byte(a))).collect();
-            let calls = host.seen.into_iter().map(|call| RamCall {
+            let memory = host.memory.at(&touched);
+            let calls = host.seen_calls.into_iter().map(|call| RamCall {
                 target: call.target,
                 arguments: call.arguments,
-                memory: touched.iter().map(|&a| (a, call.memory.get(&a).copied().unwrap_or(call.default))).collect(),
+                memory: call.memory.at(&touched),
+            }).collect();
+            let host_state = host.seen_host.into_iter().map(|(ordinal, (memory, registers))| {
+                (ordinal, RamHostState { registers, memory: memory.at(&touched) })
             }).collect();
             let registers = if exit == RamExit::Fault { BTreeMap::new() } else { host.registers };
-            RamOutcome { exit, registers, events: host.events, calls, memory }
+            RamOutcome { exit, registers, events: host.events, host_state, calls, memory }
         };
         let (left, right) = (outcome(l, le), outcome(r, re));
-        Ok(RamCounterexample { inputs, registers, memory, default_byte, host_reads, call_results, left, right })
+        Ok(RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, call_results, left, right })
     }
 }
 
@@ -1008,8 +1091,7 @@ struct CallReplay<'a> {
 struct SeenCall {
     target: Address,
     arguments: Vec<Bits>,
-    memory: BTreeMap<u64, u8>,
-    default: u8,
+    memory: ReplayRam,
 }
 
 fn finish(s: &mut Terms, summary: &mut Summary, state: State, kind: u64, returns: &[Term], jump: Option<(Term, Term)>) {
@@ -1102,8 +1184,7 @@ fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Te
         let presence = s.xor(*lp, *rp);
         let tag = unequal(s, left.tag, right.tag);
         let value = left.values_differ(s, right);
-        // The RAM an opaque call observes (the initial RAM on both sides otherwise).
-        let ram = visible_difference(s, left.ram, right.ram, window, &format!("call{i}_ram_witness"));
+        let ram = visible_difference(s, left.ram, right.ram, window, &format!("event{i}_ram_witness"));
         let changed = s.or(&[tag, value, ram]);
         let changed = s.and2(*lp, changed);
         same_kind.push(s.or2(presence, changed));
@@ -1116,23 +1197,37 @@ fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Te
     s.or(&same_kind)
 }
 
+/// Sparse RAM snapshots share their backing until replay writes another byte.
+#[derive(Clone)]
+struct ReplayRam {
+    bytes: Rc<BTreeMap<u64, u8>>,
+    default: u8,
+}
+
+impl ReplayRam {
+    fn byte(&self, address: u64) -> u8 {
+        self.bytes.get(&address).copied().unwrap_or(self.default)
+    }
+
+    fn at(&self, addresses: &BTreeSet<u64>) -> BTreeMap<u64, u8> {
+        addresses.iter().map(|&a| (a, self.byte(a))).collect()
+    }
+}
+
 /// Sparse flat RAM for concrete replay, with the counterexample's host responses.
 struct Host<'a> {
-    memory: BTreeMap<u64, u8>,
-    default: u8,
+    memory: ReplayRam,
     registers: BTreeMap<RegId, Bits>,
     reads: &'a BTreeMap<(usize, Width), Bits>,
+    host_registers: &'a BTreeMap<usize, BTreeMap<RegId, Bits>>,
     events: Vec<(ObservationKind, Option<Bits>)>,
     faulted: bool,
     calls: &'a CallReplay<'a>,
-    seen: Vec<SeenCall>,
+    seen_calls: Vec<SeenCall>,
+    seen_host: BTreeMap<usize, (ReplayRam, BTreeMap<RegId, Bits>)>,
 }
 
 impl Host<'_> {
-    fn byte(&self, address: u64) -> u8 {
-        self.memory.get(&address).copied().unwrap_or(self.default)
-    }
-
     fn range(&mut self, address: u64, access: Access) -> Result<u64, String> {
         let count = u64::from(access.width.bits() / 8);
         if !address.is_multiple_of(u64::from(access.align)) || address.checked_add(count - 1).is_none() {
@@ -1142,10 +1237,22 @@ impl Host<'_> {
         Ok(count)
     }
 
-    fn read(&mut self, ordinal_kind: ObservationKind, width: Width) -> Bits {
+    fn observe(&mut self, kind: ObservationKind, value: Option<Bits>) -> Result<usize, String> {
         let ordinal = self.events.len();
-        self.events.push((ordinal_kind, None));
-        self.reads.get(&(ordinal, width)).cloned().unwrap_or_else(|| Bits::from_u64(width, 0))
+        let registers = if host_clobbers(kind) {
+            let after = self.host_registers.get(&ordinal).ok_or("RAM replay: no register result for a device or barrier")?;
+            std::mem::replace(&mut self.registers, after.clone())
+        } else {
+            BTreeMap::new()
+        };
+        self.seen_host.insert(ordinal, (self.memory.clone(), registers));
+        self.events.push((kind, value));
+        Ok(ordinal)
+    }
+
+    fn read(&mut self, kind: ObservationKind, width: Width) -> Result<Bits, String> {
+        let ordinal = self.observe(kind, None)?;
+        self.reads.get(&(ordinal, width)).cloned().ok_or_else(|| format!("RAM replay: no read result for host event {ordinal}"))
     }
 
     /// An opaque call (see [`OpaqueCalls`]): observed, then the shared result replaces
@@ -1157,7 +1264,7 @@ impl Host<'_> {
         let ordinal = self.events.len();
         self.events.push((ObservationKind::Call, None));
         let arguments = opaque.arguments.iter().filter_map(|id| self.registers.get(id).cloned()).collect();
-        self.seen.push(SeenCall { target, arguments, memory: self.memory.clone(), default: self.default });
+        self.seen_calls.push(SeenCall { target, arguments, memory: self.memory.clone() });
         let result = calls.results.get(&ordinal).ok_or("RAM replay: no result for an opaque call")?;
         let mut kept = BTreeMap::new();
         if let (Some((entry, size)), Some(sp)) = (calls.frame, calls.sp) {
@@ -1167,14 +1274,13 @@ impl Host<'_> {
                 .ok_or("RAM replay: an opaque call with the stack pointer outside the private frame")?;
             for k in 1..=count {
                 let address = entry.wrapping_sub(k);
-                kept.insert(address, self.byte(address));
+                kept.insert(address, self.memory.byte(address));
             }
         }
         let mut memory: BTreeMap<u64, u8> =
             result.memory.iter().filter(|(address, _)| !kept.contains_key(address)).map(|(&a, &v)| (a, v)).collect();
         memory.extend(kept);
-        self.memory = memory;
-        self.default = result.default_byte;
+        self.memory = ReplayRam { bytes: Rc::new(memory), default: result.default_byte };
         for (id, value) in &mut self.registers {
             if !opaque.preserved.contains(id) {
                 *value = result.registers.get(id).cloned().ok_or("RAM replay: no register result for an opaque call")?;
@@ -1207,7 +1313,7 @@ impl MachineEnv for Host<'_> {
             }
             Event::ReadMem(address, access) => {
                 let count = self.range(address, access)?;
-                let bytes: Vec<u8> = (0..count).map(|i| self.byte(address + i)).collect();
+                let bytes: Vec<u8> = (0..count).map(|i| self.memory.byte(address + i)).collect();
                 Some(match access.endian {
                     Endian::Little => Bits::from_le_bytes(access.width, &bytes),
                     Endian::Big => Bits::from_be_bytes(access.width, &bytes),
@@ -1220,22 +1326,46 @@ impl MachineEnv for Host<'_> {
                 if access.endian == Endian::Big {
                     bytes.reverse();
                 }
+                let memory = Rc::make_mut(&mut self.memory.bytes);
                 for (i, byte) in (0..count).zip(bytes) {
-                    self.memory.insert(address + i, byte);
+                    memory.insert(address + i, byte);
                 }
                 None
             }
-            Event::ReadInput(id, width) => Some(self.read(ObservationKind::ReadInput(id, width), width)),
-            Event::DeviceRead(id, width) => Some(self.read(ObservationKind::DeviceRead(id, width), width)),
+            Event::ReadInput(id, width) => Some(self.read(ObservationKind::ReadInput(id, width), width)?),
+            Event::DeviceRead(id, width) => Some(self.read(ObservationKind::DeviceRead(id, width), width)?),
             Event::DeviceWrite(id, value) => {
-                self.events.push((ObservationKind::DeviceWrite(id, value.width()), Some(value.clone())));
+                self.observe(ObservationKind::DeviceWrite(id, value.width()), Some(value.clone()))?;
                 None
             }
             Event::Barrier(reason) => {
-                self.events.push((ObservationKind::Barrier(reason), None));
+                self.observe(ObservationKind::Barrier(reason), None)?;
                 None
             }
             Event::Trap(_) => return Err("RAM replay reached an unmodeled trap".into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_store_budget_is_checked_before_lowering_bytes() -> Result<(), String> {
+        let program = |address: u8| ir_core::text::parse(&format!("fn @wide(%value: bv1024) -> () {{
+            entry:
+                write_mem[bv1024, le, align=2] {address}:bv64, %value
+                ret
+        }}"));
+        let config = Config { term_limit: 64, ..Config::default() };
+        let store = program(0)?;
+        let mut engine = Engine::new(Solver::with_config(config), &store, &BTreeMap::new(), &RamContract::default())?;
+        let faulting = program(1)?;
+        assert!(engine.run(&faulting, RamLimits::default()).is_ok(), "an always-faulting store expands no bytes");
+        let error = engine.run(&store, RamLimits::default()).err().ok_or("expected a byte-store budget error")?;
+        assert_eq!(error, BYTE_STORE_BUDGET);
+        assert!(!engine.s.over_limit(), "the oversized store must not consume the term budget");
+        Ok(())
     }
 }

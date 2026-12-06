@@ -409,6 +409,19 @@ fn a_faulting_spec_fails_the_postcondition_with_its_replay() -> Result<(), Strin
     Ok(())
 }
 
+#[test]
+fn cut_witness_replays_the_last_addressable_byte() -> Result<(), String> {
+    use ir_sat::spec::{Byte, Region, RegionKind};
+    let binary = parse("fn @last() -> bv8 { entry:\n jump cut\n cut:\n %x: bv8 = read_mem[bv8, le, align=1] 0xffffffffffffffff:bv64\n ret %x }")?;
+    let spec = parse("fn @zero() -> bv8 { entry: ret 0:bv8 }")?;
+    let mut contract = register_contract(&[], &[(1, TRUE, Vec::new(), None)])?;
+    contract.regions.push(Region { base: u64::MAX, bytes: vec![Byte { value: 42, free: 0 }], kind: RegionKind::ReadOnly });
+    let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
+    let Verdict::Counterexample(witness) = verdict else { return Err(format!("expected refutation: {verdict:?}")); };
+    assert_eq!(witness.binary_outputs.outputs[0].low_u64(), 42);
+    Ok(())
+}
+
 /// Review regression: a register written on every feasible entry path (the other arm is
 /// dead) but not on every syntactic one was dropped from the cut point's state.
 #[test]

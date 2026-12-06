@@ -270,9 +270,9 @@ impl Entry {
         // Unread free bytes take the array model's default, as in the model's own evaluation.
         let memory = contract.regions.iter().zip(&self.free).map(|(region, base)| {
             let base = base.and_then(|b| model.array(b));
-            region.bytes.iter().zip(region.base..).map(|(byte, address)| {
+            region.bytes.iter().enumerate().map(|(offset, byte)| {
                 let fresh = base.map_or(0, |m| {
-                    let index = BvVal::from_u64(address, 64);
+                    let index = BvVal::from_u64(region.base + offset as u64, 64);
                     m.entries.get(&index).or(m.default.as_ref()).map_or(0, |v| v.low_u64() as u8)
                 });
                 byte.value | (fresh & byte.free)

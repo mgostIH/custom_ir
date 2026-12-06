@@ -226,28 +226,6 @@ fn read_endian(inst: &Inst) -> Endian {
     access.endian
 }
 
-fn return_raw<'a>(flow: &Flow<'a>, context: &Operand, target: &Operand, width: Width) -> Option<&'a Operand> {
-    let context = flow.inst(context)?;
-    if context.op != Op::ZExt(Width::B32) { return None; }
-    let mode = &context.args[0];
-    let bit = flow.inst(mode)?;
-    if !matches!(bit.op, Op::Extract { lo: 0, width: Width::B1 } | Op::Trunc(Width::B1)) {
-        return None;
-    }
-    let raw = &bit.args[0];
-    if flow.width(raw) != width || width != Width::B32 { return None; }
-    let and = flow.inst(target)?;
-    if and.op != Op::Binary(Binary::And) { return None; }
-    let mask = if &and.args[0] == raw { &and.args[1] } else if &and.args[1] == raw { &and.args[0] } else {
-        return None;
-    };
-    let select = flow.inst(mask)?;
-    (select.op == Op::Select
-        && &select.args[0] == mode
-        && flow.imm(&select.args[1], width) == Some(u64::from(!1u32))
-        && flow.imm(&select.args[2], width) == Some(u64::from(!3u32)))
-        .then_some(raw)
-}
 
 pub(super) fn classify(
     f: &Function,
@@ -439,7 +417,8 @@ pub(super) fn classify(
                     && flow.imm(mode, Width::B32) == Some(u64::from(c.0)))
                     && flow.width(target) == abi.pointer_width
                     && facts[flow.operand(target)].is(Entry::Register(reg))).then_some(None),
-                ReturnAddress::Interwork { reg } => return_raw(&flow, mode, target, abi.pointer_width).and_then(|raw| {
+                ReturnAddress::Interwork { reg } => ir_passes::returns::interwork_token(mode, target, |arg| flow.inst(arg)).and_then(|raw| {
+                    if flow.width(raw) != abi.pointer_width { return None; }
                     let fact = facts[flow.operand(raw)];
                     if !fact.is(Entry::Register(reg)) { return None; }
                     let mut carriers = widths.keys().copied().filter(|&r| fact_at_exit(n, r) == fact);

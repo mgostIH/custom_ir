@@ -159,6 +159,11 @@ impl<K: Ord, C> Frontier<K, C> {
         }
     }
 
+    /// Queues a state without inspecting the other states at its key.
+    pub(crate) fn push_unmerged(&mut self, key: K, cursor: C) {
+        self.buckets.entry(key).or_default().push(cursor);
+    }
+
     /// A state at the least key.
     pub(crate) fn pop(&mut self) -> Option<C> {
         let mut first = self.buckets.first_entry()?;

@@ -19,6 +19,19 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn standalone_export_refuses_views_with_unserialized_assumptions() {
+    let path = std::env::temp_dir().join(format!("contractless-{}.ir", std::process::id()));
+    for source in [&["inspect", "--fixture", "thumb"][..], &["n64", "--fixture"]] {
+        for view in [&["--mem2reg"][..], &["--view", "clean"], &["--view", "guided"]] {
+            let args = [source, view, &["--export-ir", path.to_str().expect("UTF-8 path")]].concat();
+            let run = custom_ir(&args);
+            assert!(!run.status.success() && text(&run.stderr).contains("canonical"), "{args:?}: {}", text(&run.stderr));
+            assert!(!path.exists(), "must not create a contractless export");
+        }
+    }
+}
+
+#[test]
 fn explicit_real_runs_without_images_exit_nonzero() {
     for args in [
         &["inspect", "--real", "--checkout", "/nonexistent"][..],

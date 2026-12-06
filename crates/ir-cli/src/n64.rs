@@ -390,6 +390,9 @@ pub fn run(
     if immutable && fixture { return Err("--immutable-boot-payload requires --rom (fixture image already immutable)".into()); }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
     if (verbose || index_file.is_some()) && output.format != Format::Brief { return Err("--verbose and --index require --format brief".into()); }
+    if output.export_ir.is_some() && output.view != IrView::Canonical {
+        return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
+    }
     if (aligned || immutable || use_summaries) && output.export_ir.is_some() { return Err("standalone IR export cannot encode conditional load, summary or immutable-payload assumptions".into()); }
     if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
         return Err("--export-ir requires a separate text inspection".into());

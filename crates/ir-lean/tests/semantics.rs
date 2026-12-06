@@ -185,6 +185,10 @@ set_option maxRecDepth 4096
     let source = ir_lean::export(&function).unwrap() + ir_lean::SEMANTICS;
     assertions.push_str(
         r#"
+-- Even an oversized host mapping cannot make an access span 2^64.
+example : (readMem [(2 ^ 64 - 1, [7, 8])] ⟨8, .little, 1⟩ (2 ^ 64 - 1)).map (fun w => w.bits.toNat) = some 7 := by decide
+example : readMem [(2 ^ 64 - 1, [7, 8])] ⟨16, .little, 1⟩ (2 ^ 64 - 1) = none := by decide
+example : writeMem [(2 ^ 64 - 1, [7, 8])] ⟨16, .little, 1⟩ (2 ^ 64 - 1) (Word.ofNat 16 0) = none := by decide
 -- Malformed syntax and operations outside the integer model are not evaluated.
 private def x8 := Word.ofNat 8 1
 private def x16 := Word.ofNat 16 1

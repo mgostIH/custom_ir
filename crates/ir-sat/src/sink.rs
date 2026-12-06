@@ -10,7 +10,7 @@ use ir_eval::Executable;
 use sat_smt::{Model, Term as Expr};
 
 use crate::{
-    check::{Budget, Imprecision, Scope, Unknown, Witness, entry_witness, imprecision, register_at_terminator, replay},
+    check::{Budget, Imprecision, Scope, Unknown, Witness, imprecision, register_at_terminator, replay::Observation},
     path::{self, Encode, Loss, Projection, query::{Answer, Queries}},
     word,
 };
@@ -171,27 +171,6 @@ pub fn analyze(
         };
         Ok(Report { site: sink.site, kind, slice_ops, total_ops, result })
     }).collect()
-}
-
-struct Observation<'a, 'f, 'i> {
-    scope: &'a Scope<'f, 'i>,
-    executable: &'a Executable<'f>,
-    site: Site,
-    operands: &'a [&'a Operand],
-    entry: &'a [(ir_core::ast::RegId, Expr)],
-    inputs: &'a [((BlockId, usize), u32, Expr)],
-    memory: &'a std::collections::BTreeMap<u64, Expr>,
-    params: &'a [Expr],
-    words: &'a [Expr],
-}
-
-impl Observation<'_, '_, '_> {
-    fn validate(&self, q: &Queries, model: &Model) -> Result<Witness, Unknown> {
-        let witness = entry_witness(q, model, self.entry, self.inputs, self.memory, self.params, self.words)
-            .map_err(Unknown::Replay)?;
-        replay::at(self.scope, self.executable, self.site, self.operands, &witness).map_err(Unknown::Replay)?;
-        Ok(witness)
-    }
 }
 
 fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -> Result<Verdict, String> {

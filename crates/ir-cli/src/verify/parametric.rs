@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use arch_gba::{AAPCS, LR, SP};
-use ir_core::ast::{Binary, BlockId, Bits, Edge, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
+use ir_core::ast::{Access, Binary, BlockId, Bits, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
 use ir_core::provenance::Address;
 use ir_eval::pure::eval_pure;
 use ir_sat::spec::{BinaryExit, Contract, ExactLimits, Output, Reach, WordInit, reachable_access};
@@ -78,8 +78,9 @@ impl Abs {
     }
 }
 
-/// Stack contents that depend on the entry SP or link (absent bytes are clean), as
+/// Known constants and contents that may depend on the entry SP or link, as
 /// non-overlapping `(offset, bytes, value)` slots keyed by entry-SP offset.
+/// Absent bytes are independent of SP and LR but have unknown contents.
 type Slots = BTreeMap<i64, (i64, Abs)>;
 
 #[derive(Clone, Eq, PartialEq)]
@@ -103,6 +104,7 @@ impl State {
         for (offset, (bytes, value)) in self.slots.iter().chain(&other.slots) {
             let joined = match (self.slots.get(offset), other.slots.get(offset)) {
                 (Some((a, x)), Some((b, y))) if a == b => x.join(y),
+                (Some((_, x)), Some((_, y))) if x.is_clean() && y.is_clean() => CLEAN,
                 (Some(_), Some(_)) => Abs::Mixed,
                 (Some(_), None) | (None, Some(_)) | (None, None) => value.join(&CLEAN),
             };
@@ -119,12 +121,12 @@ fn store(slots: &mut Slots, offset: i64, bytes: i64, value: Abs) {
     let (mut start, mut end, mut value) = (offset, offset + bytes, value);
     let overlapping: Vec<i64> = slots.range(..end).filter(|(at, (len, _))| *at + *len > start).map(|(at, _)| *at).collect();
     for at in overlapping {
-        let (len, _) = slots.remove(&at).expect("overlapping slot");
-        if at < offset || at + len > offset + bytes {
+        let (len, old) = slots.remove(&at).expect("overlapping slot");
+        if !old.is_clean() && (at < offset || at + len > offset + bytes) {
             (start, end, value) = (start.min(at), end.max(at + len), Abs::Mixed);
         }
     }
-    if !value.is_clean() {
+    if value != CLEAN {
         slots.insert(start, (end - start, value));
     }
 }
@@ -132,7 +134,7 @@ fn store(slots: &mut Slots, offset: i64, bytes: i64, value: Abs) {
 fn load(slots: &Slots, offset: i64, bytes: i64) -> Abs {
     match slots.get(&offset) {
         Some((len, value)) if *len == bytes => value.clone(),
-        Some(_) | None if slots.range(..offset + bytes).any(|(at, (len, _))| at + len > offset) => Abs::Mixed,
+        Some(_) | None if slots.range(..offset + bytes).any(|(at, (len, value))| at + len > offset && !value.is_clean()) => Abs::Mixed,
         Some(_) | None => CLEAN,
     }
 }
@@ -345,7 +347,7 @@ impl Checker<'_> {
             Op::ReadMem(access) => {
                 let bytes = i64::from(access.width.bits() / 8);
                 vec![match &args[0] {
-                    Abs::Stack(offset) => load(&state.slots, self.slot(block, *offset, bytes)?, bytes),
+                    Abs::Stack(offset) => load(&state.slots, *offset, self.slot(block, *offset, *access)?),
                     Abs::Clean(address) => {
                         self.outside_window(block, index, address.as_ref(), bytes)?;
                         CLEAN
@@ -358,7 +360,7 @@ impl Checker<'_> {
             Op::WriteMem(access) => {
                 let bytes = i64::from(access.width.bits() / 8);
                 match &args[0] {
-                    Abs::Stack(offset) => store(&mut state.slots, self.slot(block, *offset, bytes)?, bytes, args[1].clone()),
+                    Abs::Stack(offset) => store(&mut state.slots, *offset, self.slot(block, *offset, *access)?, args[1].clone()),
                     Abs::Clean(address) if args[1].is_clean() => self.outside_window(block, index, address.as_ref(), bytes)?,
                     Abs::Clean(_) | Abs::Link | Abs::LinkBit | Abs::Tainted | Abs::Mixed => {
                         return Err(format!("bb{} stores an SP- or LR-derived value or address outside the private window", block.0));
@@ -384,17 +386,23 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// The entry-SP offset of an access, which must lie in the private window and be
-    /// naturally aligned (a bus that rounds a misaligned address down would touch other
-    /// bytes than the offset names; the entry SP is word aligned).
-    fn slot(&self, block: BlockId, offset: i64, bytes: i64) -> Result<i64, String> {
-        if offset < -self.window || offset + bytes > 0 {
+    /// Validates one little-endian stack access. Exact-width reloads can reuse
+    /// stored values because every tracked access has the same byte order.
+    fn slot(&self, block: BlockId, offset: i64, access: Access) -> Result<i64, String> {
+        let bits = access.width.bits();
+        if !matches!(bits, 8 | 16 | 32) || access.endian != Endian::Little {
+            return Err(format!("bb{} uses an unsupported private stack access", block.0));
+        }
+        let bytes = i64::from(bits / 8);
+        if offset < -self.window || offset > -bytes {
             return Err(format!("bb{} accesses SP{offset:+} outside the receipt's {}-byte private window", block.0, self.window));
         }
-        if bytes > 4 || offset.rem_euclid(bytes) != 0 {
+        // The bus may round down an unaligned access. Caller SP is word aligned,
+        // so neither the natural alignment nor the IR requirement can exceed it.
+        if offset.rem_euclid(bytes) != 0 || !4u16.is_multiple_of(access.align) || offset.rem_euclid(i64::from(access.align)) != 0 {
             return Err(format!("bb{} makes a {bytes}-byte stack access at SP{offset:+} that is not naturally aligned", block.0));
         }
-        Ok(offset)
+        Ok(bytes)
     }
 
     /// A constant non-stack address must lie outside the proof's fixed window: an alias
@@ -596,6 +604,45 @@ mod tests {
     }
 
     #[test]
+    fn constant_nested_return_link_prunes_the_wrong_continuation_after_reload() -> Result<(), String> {
+        let f = guest(
+            "%inner: bv32 = sub %slot, 4:bv32
+             write_mem[bv32, le, align=1] %inner, 0x08001021:bv32
+             %nested: bv32 = read_mem[bv32, le, align=1] %inner
+             %target: bv32 = and %nested, 0xfffffffe:bv32
+             %resume: bv1 = eq %target, 0x08001020:bv32
+             br_if %resume, tail, wrong
+             wrong:
+                indirect_jump 1:bv32, %target",
+            "indirect_jump %mode, %to",
+        )?;
+        check(&f, &contract(), ENTRY, 0x40, 8, ExactLimits::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn differing_or_overwritten_stack_constants_do_not_survive_as_constants() {
+        let word = |n| Abs::Clean(Some(Bits::from_u64(Width::B32, n)));
+        let state = |value| {
+            let mut s = State { registers: BTreeMap::new(), slots: Slots::new(), params: vec![] };
+            store(&mut s.slots, -4, 4, value);
+            s
+        };
+        let fixed = state(word(0x0800_1021));
+        assert_eq!(load(&fixed.join(&fixed).slots, -4, 4), word(0x0800_1021));
+        for other in [state(word(0x0800_1023)), state(CLEAN)] {
+            assert_eq!(load(&fixed.join(&other).slots, -4, 4), CLEAN);
+        }
+        let mut slots = fixed.slots;
+        store(&mut slots, -3, 1, CLEAN);
+        assert_eq!(load(&slots, -4, 4), CLEAN);
+
+        let mut slots = state(Abs::Link).slots;
+        store(&mut slots, -3, 1, CLEAN);
+        assert_eq!(load(&slots, -4, 4), Abs::Mixed);
+    }
+
+    #[test]
     fn lossless_private_word_load_rotation_keeps_the_return_link_parametric() -> Result<(), String> {
         let f = guest("jump tail",
             "%low: bv32 = and %sp2, 3:bv32\n %shift: bv32 = shl %low, 3:bv32\n \
@@ -626,6 +673,11 @@ mod tests {
             (guest("%fixed: bv32 = read_mem[bv32, le, align=1] 0x03007efc:bv32\n jump tail", "indirect_jump %mode, %to")?, "constant address"),
             // A halfword at SP-3 touches SP-4..SP-2 on a bus that rounds it down.
             (guest("%odd: bv32 = add %sp, 0xfffffffd:bv32\n %half: bv16 = trunc[bv16] %lr\n write_mem[bv16, le, align=1] %odd, %half\n jump tail",
+                "indirect_jump %mode, %to")?, "not naturally aligned"),
+            // These accesses cannot share the same exact-width little-endian slot semantics.
+            (guest("%swapped: bv32 = read_mem[bv32, be, align=1] %slot\n jump tail",
+                "indirect_jump %mode, %to")?, "unsupported private stack access"),
+            (guest("%strict: bv32 = read_mem[bv32, le, align=8] %slot\n jump tail",
                 "indirect_jump %mode, %to")?, "not naturally aligned"),
         ];
         for (f, reason) in cases {

@@ -32,6 +32,7 @@ pub(crate) struct QueryBudget {
 }
 
 impl Queries {
+    #[cfg(test)]
     pub(crate) fn new(solver: Solver, max_calls: usize, max_ticks: u64) -> Self {
         Self { solver, budget: QueryBudget::new(max_calls, max_ticks) }
     }

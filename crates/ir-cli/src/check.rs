@@ -778,14 +778,17 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     d["solver_calls"] = report.calls.into();
                     d["values"] = json!(report.witnesses);
                 }
+                let replay_failed = matches!(report.stopped, Some(check::Unknown::Replay(_)));
                 let why = report.stopped.as_ref().map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
                 decision = match report.status {
                     Status::Unreachable => ("unreachable","bounded_proof"), Status::NotProjected => ("not_projected","inconclusive"),
+                    Status::Partial if replay_failed => ("unknown", "inconclusive"),
                     Status::Partial => ("sound_outer_bounds","partial_projection"), Status::Complete => ("complete_bounds","bounded_proof"),
                 };
                 let (status, result) = match report.status {
                     Status::Unreachable => ("unreachable (proved)".to_owned(), Outcome::Refuted),
                     Status::NotProjected => (format!("not projected ({why}): value-analysis facts only"), Outcome::Unknown),
+                    Status::Partial if replay_failed => (format!("UNKNOWN ({why}): bounds sound"), Outcome::Unknown),
                     Status::Partial => (format!("partial ({why}): bounds sound"), Outcome::Holds),
                     Status::Complete => ("complete: optimal for the projection".to_owned(), Outcome::Holds),
                 };

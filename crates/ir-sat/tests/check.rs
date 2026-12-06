@@ -289,6 +289,169 @@ fn unused_loads_constrain_private_stack_paths_by_their_faults() -> Result<(), St
     Ok(())
 }
 
+#[test]
+fn dead_faulting_memory_effects_make_all_observations_unreachable() -> Result<(), String> {
+    use ir_sat::{dep, sink, symabs};
+
+    let image = ReadOnlyImage::new(&[])?;
+    let at = BlockId(0);
+    for (access, address) in [("align=4", "1:bv32"), ("align=1", "0xffffffffffffffff:bv64")] {
+        for memory in [
+            format!("%unused: bv32 = read_mem[bv32, le, {access}] {address}"),
+            format!("write_mem[bv32, le, {access}] {address}, 0:bv32"),
+        ] {
+            let f = parse(&format!("fn @fault(%p: bv32) -> bv32 {{
+                entry:
+                    %out: bv32 = and %p, 0:bv32
+                    {memory}
+                    ret %out
+            }}"))?;
+            for ram in [false, true] {
+                let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, ram)?;
+                let scope = Scope::new(&prepared, Limits::default());
+                let out = value(1);
+                assert_eq!(reach(&scope, at)?, Verdict::Proved, "{memory}, ram={ram}");
+                assert_eq!(assert(&scope, at, &out, Cmp::Eq, Rhs::constant(1))?, Verdict::Proved);
+                assert_eq!(symabs::tighten(&scope, at, &out)?.status, symabs::Status::Unreachable);
+                assert_eq!(dep::analyze(&scope, at, &out, dep::Input::Parameter(ValueId(0), None))?, dep::Verdict::Unreachable);
+                let reports = sink::analyze(&scope, sink::Selector::Block(at), &Default::default(), |_| false)?;
+                assert_eq!(reports[0].result, sink::Verdict::Unreachable);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dead_load_completion_constrains_symbolic_entry_arguments() -> Result<(), String> {
+    use ir_sat::{dep, symabs};
+
+    let f = parse("fn @aligned(%p: bv8) -> bv8 {
+        entry:
+            %unused: bv32 = read_mem[bv32, le, align=4] %p
+            ret %p
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let at = BlockId(0);
+    let p = value(0);
+    assert_eq!(assert(&scope, at, &p, Cmp::Ne, Rhs::constant(1))?, Verdict::Proved);
+    let got = assert(&scope, at, &p, Cmp::Ne, Rhs::constant(252))?;
+    assert_eq!(counterexample(&got)?.low_u64(), 252);
+    let bounds = symabs::tighten(&scope, at, &p)?;
+    assert_eq!(bounds.status, symabs::Status::Complete);
+    assert_eq!(bounds.outer.and_then(|out| out.unsigned()), Some((0, 252)));
+    assert!(bounds.witnesses.iter().all(|value| value % 4 == 0));
+    let d = dep::analyze(&scope, at, &p, dep::Input::Parameter(ValueId(0), None))?;
+    let dep::Verdict::Dependent { first, second } = d else { return Err(format!("{d:?}")); };
+    assert!(first.params[0].low_u64().is_multiple_of(4) && second.params[0].low_u64().is_multiple_of(4));
+    Ok(())
+}
+
+#[test]
+fn replay_rejects_a_private_stack_mapped_as_immutable_memory() -> Result<(), String> {
+    use arch_common::{Abi, PointerDisplacement, ReturnAddress};
+    use ir_core::ast::RegId;
+    use ir_sat::{dep, sink, symabs};
+
+    let f = parse("fn @private(%p: bv8) -> bv8 {
+        entry:
+            %sp: bv8 = read_reg[7, bv8]
+            %slot: bv8 = sub %sp, 1:bv8
+            write_mem[bv8, le, align=1] %slot, %p
+            ret %p
+    }")?;
+    let abi = Abi {
+        stack_pointer: RegId(7), program_counter: None, stack_alignment: 1, call_return_stack_adjust: 0,
+        call_stack_home: 0, pointer_width: Width::B8, pointer_displacement: PointerDisplacement::Native,
+        return_address: ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
+        args: &[], results: &[], callee_saved: &[],
+    };
+    // Every possible concrete stack location is in the image. A model using the
+    // spill abstraction must not be published, even when %p itself still matches.
+    let image = ReadOnlyImage::new(&[(0, &[0; 256])])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, Some(&abi), false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let at = BlockId(0);
+    let p = value(0);
+    let is_replay = |why: &Unknown| matches!(why, Unknown::Replay(text) if text.contains("overlaps the immutable image"));
+    let check = |verdict| assert!(matches!(&verdict, Verdict::Unknown(why) if is_replay(why)), "{verdict:?}");
+    check(reach(&scope, at)?);
+    check(assert(&scope, at, &p, Cmp::Eq, Rhs::constant(1))?);
+    let bounds = symabs::tighten(&scope, at, &p)?;
+    assert!(bounds.stopped.as_ref().is_some_and(is_replay) && bounds.witnesses.is_empty(), "{bounds:?}");
+    let d = dep::analyze(&scope, at, &p, dep::Input::Parameter(ValueId(0), None))?;
+    assert!(matches!(&d, dep::Verdict::Unknown(why) if is_replay(why)), "{d:?}");
+    let sinks = sink::analyze(&scope, sink::Selector::Block(at), &Default::default(), |_| false)?;
+    assert!(matches!(&sinks[0].result, sink::Verdict::Unknown(why) if is_replay(why)), "{sinks:?}");
+    Ok(())
+}
+
+#[test]
+fn a_private_return_reload_does_not_taint_the_value_join() -> Result<(), String> {
+    use ir_core::{ast::{ContextId, RegId}, provenance::Address};
+    use ir_eval::{Executable, Exit, Step, memory::Ram};
+    use ir_sat::{check::register_at_terminator, dep, sink, symabs};
+
+    let f = parse("fn @saved_link(%input: bv32) -> () {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 4:bv32
+            %lr: bv32 = read_reg[14, bv32]
+            write_mem[bv32, le, align=4] %slot, %lr
+            %link_ok: bv1 = eq %lr, 0x08001001:bv32
+            br_if %link_ok, body, other
+        other:
+            trap_exit[unimplemented]
+        body:
+            %fits: bv1 = ule %input, 376:bv32
+            br_if %fits, keep, reset
+        keep:
+            jump done(%input)
+        reset:
+            jump done(0:bv32)
+        done(%out: bv32):
+            %link: bv32 = read_mem[bv32, le, align=4] %slot
+            %thumb: bv1 = extract[0, bv1] %link
+            %mask: bv32 = select %thumb, 0xfffffffe:bv32, 0xfffffffc:bv32
+            %pc: bv32 = and %link, %mask
+            %context: bv32 = zext[bv32] %thumb
+            write_reg[0, bv32] %out
+            write_reg[1, bv32] %link
+            indirect_jump %context, %pc
+    }")?;
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, Some(&arch_gba::AAPCS), false)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let at = BlockId(5);
+    assert!(scope.frame().is_some_and(|frame| frame.machine_returns.contains_key(&at)));
+    let out = register_at_terminator(&f, at, RegId(0))?;
+    assert_eq!(assert(&scope, at, &out, Cmp::Ule, Rhs::constant(376))?, Verdict::Proved);
+    let verdict = assert(&scope, at, &out, Cmp::Ult, Rhs::constant(376))?;
+    let Verdict::Witnessed(witness) = verdict else { return Err(format!("{verdict:?}")); };
+    assert_eq!(witness.values[0].low_u64(), 376);
+    let base = witness.registers[&RegId(13)].low_u64() - 4;
+    let mut ram = Ram { base, bytes: vec![0; 4], regs: witness.registers };
+    let executable = Executable::new(&f)?;
+    let mut machine = executable.start(&witness.params)?;
+    loop {
+        if let Step::Exit(exit) = machine.step(&mut ram)? {
+            assert_eq!(exit, Exit::IndirectJump(Address { context: ContextId(1), pc: 0x08001000 }));
+            assert_eq!(ram.regs[&RegId(0)].low_u64(), 376);
+            break;
+        }
+    }
+    assert!(matches!(reach(&scope, at)?, Verdict::Witnessed(_)));
+    assert!(matches!(dep::analyze(&scope, at, &out, dep::Input::Parameter(ValueId(0), None))?, dep::Verdict::Dependent { .. }));
+    let bounds = symabs::tighten(&scope, at, &out)?;
+    assert_eq!(bounds.status, symabs::Status::Complete, "{bounds:?}");
+    assert_eq!(bounds.outer.and_then(|out| out.unsigned()), Some((0, 376)));
+    let sinks = sink::analyze(&scope, sink::Selector::Block(at), &Default::default(), |_| false)?;
+    assert!(matches!(sinks[0].result, sink::Verdict::Reachable { .. }), "{sinks:?}");
+    Ok(())
+}
+
 /// `%a` (%0) and `%b` (%1) are bytes and `%w` (%2) a halfword; `less` (bb1) runs when
 /// `%a <u %b` and defines `%next` (%4), `negative` (bb3) when `%a <s 0`.
 const PAIR: &str = "fn @pair(%a: bv8, %b: bv8, %w: bv16) -> bv8 {

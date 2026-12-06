@@ -148,8 +148,10 @@ pub fn analyze(scope: &Scope<'_, '_>, at: BlockId, output: &Operand, input: Inpu
     if !a.inputs.is_empty() || !b.inputs.is_empty() {
         return Ok(Verdict::Unknown(Unknown::Unsupported));
     }
-    let first = a.witness(&q, &model)?;
-    let second = b.witness(&q, &model)?;
+    let (first, second) = match a.witness(&q, &model).and_then(|first| Ok((first, b.witness(&q, &model)?))) {
+        Ok(pair) => pair,
+        Err(why) => return Ok(Verdict::Unknown(Unknown::Replay(why))),
+    };
     let executable = Executable::new(f)?;
     if !input.differs(&first, &second) || first.values == second.values {
         return Ok(Verdict::Unknown(Unknown::Replay("model does not distinguish the selected input and output".into())));

@@ -107,3 +107,42 @@ fn immutable_exact_substitution_refuses_unsafe_spec_reads_and_effects() -> Resul
     assert!(l3::substitutable(&empirical, &AAPCS).is_err_and(|e| e.contains("immutable image coverage")));
     Ok(())
 }
+
+#[test]
+fn bounded_indexed_reads_fold_only_with_full_immutable_coverage() -> Result<(), String> {
+    let indexed = "fn @lookup(%x: bv32) -> bv32 {
+        entry:
+            %valid: bv1 = ule %x, 1:bv32
+            %index: bv32 = select %valid, %x, 0:bv32
+            %offset: bv32 = mul %index, 4:bv32
+            %addr: bv32 = add 0x08000104:bv32, %offset
+            %value: bv32 = read_mem[bv32, le, align=1] %addr
+            ret %value
+    }";
+    let ranges = [(TABLE, &IMAGE[4..])];
+    let image = ReadOnlyImage::new(&ranges)?;
+    let mut effects = footprint();
+    effects.memory_reads[0].end += 4;
+    let seal = |spec: &str, effects: SummaryFootprint| receipt(spec, Verification::ExactSmtUnsat, effects, &image);
+    let bound = seal(indexed, effects.clone())?;
+    l3::substitutable(&bound, &AAPCS)?;
+    let executable = ir_eval::Executable::new(bound.scalar_spec()?)?;
+    struct Pure;
+    impl ir_eval::MachineEnv for Pure {
+        fn event(&mut self, e: ir_eval::Event<'_>) -> Result<Option<Bits>, String> { Err(format!("unexpected event {e:?}")) }
+    }
+    for (input, expected) in [(0, 0x1234_5678), (1, 0xddcc_bbaa), (2, 0x1234_5678), (u32::MAX.into(), 0x1234_5678)] {
+        let exit = executable.start(&[Bits::from_u64(Width::B32, input)])?.run(&mut Pure, 64)?;
+        assert_eq!(exit, ir_eval::Exit::Return(vec![Bits::from_u64(Width::B32, expected)]));
+    }
+    for (spec, effects, reason) in [
+        (indexed.to_owned(), footprint(), "outside the sealed immutable read envelope"),
+        (indexed.replace("mul %index, 4:bv32", "mul %index, 0xffffffff:bv32"), effects.clone(), "nonwrapping"),
+        (indexed.replace("%x, 0:bv32", "%x, 2:bv32"), effects.clone(), "bounded"),
+        (indexed.replace("ule %x", "slt %x"), effects, "bounded"),
+    ] {
+        let err = l3::substitutable(&seal(&spec, effects)?, &AAPCS).expect_err(reason);
+        assert!(err.contains(reason), "{err}");
+    }
+    Ok(())
+}

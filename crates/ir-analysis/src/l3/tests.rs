@@ -206,11 +206,40 @@ fn zero_is_rejected_if_outside_domain_and_unknown_keeps_original_call() -> Resul
 }
 
 #[test]
+fn private_stack_substitution_requires_the_image_bus() -> Result<(), String> {
+    // movs r0,#0; movs r1,#1; mov r2,sp; subs r2,#4; strh r0,[r2];
+    // adds r2,#1; strh r1,[r2]; subs r2,#1; ldrb r0,[r2]; bx lr.
+    // The second store overlaps the first byte on GBA, but not on Flat.
+    const STACK: &[u8] = &[0, 0x20, 1, 0x21, 0x6a, 0x46, 4, 0x3a, 0x10, 0x80,
+        1, 0x32, 0x11, 0x80, 1, 0x3a, 0x10, 0x78, 0x70, 0x47];
+    let abi = &arch_gba::AAPCS;
+    for (bus, result, applies) in [(SummaryBus::OrdinaryMemory, 0, false), (SummaryBus::Gba, 1, true)] {
+        let mut c = contract(abi, 0, 1);
+        c.clobbers.extend([1, 2]);
+        c.stack = SummaryStack::AbiPrivate { below_sp: 4 };
+        c.bus = bus;
+        let spec = format!("fn @stack() -> bv32 {{ entry: ret {result}:bv32 }}");
+        let bound = bound(abi, GBA_HELPER, STACK, &spec, c, vec![])?;
+        let mut f = caller("", "write_reg[1, bv32] 0:bv32")?;
+        let report = substitute_with_projection(&mut f, &Provenance::new(), abi, &bound, Projection::AbiPrivate)?;
+        assert_eq!(report.applied.len(), usize::from(applies), "{bus:?}: {:?}", report.retained);
+        if applies {
+            assert_eq!(run(&f, &mut Probe::default())?, Exit::Return(vec![Bits::from_u64(Width::B32, result)]));
+        } else {
+            assert!(report.retained[0].reason.contains("bus"), "{:?}", report.retained);
+            assert!(f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn observed_flags_opaque_events_and_stateful_calls_stay_executable() -> Result<(), String> {
     let abi = &arch_gba::AAPCS;
     let mut c = contract(abi, 2, 1);
     c.preserved.push(1);
     c.clobbers.push(16);
+    c.bus = SummaryBus::Gba;
     c.stack = SummaryStack::AbiPrivate { below_sp: 4 };
     let bound_scalar = bound(abi, GBA_HELPER, THUMB_ZERO, TOTAL_SPEC, c, vec![])?;
     let source = Provenance::new();

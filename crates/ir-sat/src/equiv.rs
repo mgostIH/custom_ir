@@ -29,8 +29,8 @@ use crate::{Aig, Lit, Model, Word, blast};
 
 mod ram;
 pub use ram::{
-    CallContract, OpaqueCalls, PrivateStack, RamCall, RamCallResult, RamContract, RamCounterexample, RamExit, RamLimits,
-    RamOutcome, verify_ram_equivalence,
+    CallContract, OpaqueCalls, PrivateStack, RamCall, RamCallResult, RamContract, RamCounterexample, RamExit, RamHostState,
+    RamLimits, RamOutcome, verify_ram_equivalence,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

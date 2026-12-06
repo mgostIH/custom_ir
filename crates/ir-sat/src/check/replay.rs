@@ -1,13 +1,38 @@
 use std::collections::{HashMap, HashSet};
 
+use ir_analysis::frame::{Frame, SlotKind, SlotLifetime};
+
 use ir_core::{
     ast::{Access, Bits, BlockId, ContextId, Endian, Operand, RegId, Term, Width},
     provenance::{Address, Site},
 };
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 use ir_passes::ReadOnlyImage;
+use sat_smt::{Model, Term as Expr};
 
-use super::{Scope, Witness};
+use super::{Scope, Unknown, Witness, entry_witness};
+use crate::path::query::Queries;
+
+pub(crate) struct Observation<'a, 'f, 'i> {
+    pub scope: &'a Scope<'f, 'i>,
+    pub executable: &'a Executable<'f>,
+    pub site: Site,
+    pub operands: &'a [&'a Operand],
+    pub entry: &'a [(RegId, Expr)],
+    pub inputs: &'a [((BlockId, usize), u32, Expr)],
+    pub memory: &'a std::collections::BTreeMap<u64, Expr>,
+    pub params: &'a [Expr],
+    pub words: &'a [Expr],
+}
+
+impl Observation<'_, '_, '_> {
+    pub(crate) fn validate(&self, q: &Queries, model: &Model) -> Result<Witness, Unknown> {
+        let witness = entry_witness(q, model, self.entry, self.inputs, self.memory, self.params, self.words)
+            .map_err(Unknown::Replay)?;
+        at(self.scope, self.executable, self.site, self.operands, &witness).map_err(Unknown::Replay)?;
+        Ok(witness)
+    }
+}
 
 /// Check a projected model against execution of the original, unsliced function.
 pub(crate) fn at(
@@ -26,6 +51,7 @@ pub(crate) fn at(
     }
     let mut host = Host {
         readonly: scope.readonly(),
+        frame: scope.frame().filter(|_| !scope.readonly().is_empty()),
         witness,
         inputs,
         registers: HashMap::new(),
@@ -90,8 +116,19 @@ pub(crate) fn at(
             if host.accept_sink && !host.observed_sink {
                 return Err(format!("replay did not observe a sink event at {site:?}"));
             }
-            if let Some(exit) = expected && step != Step::Exit(exit) {
-                return Err(format!("replay observed an unexpected terminator exit at {site:?}: {step:?}"));
+            if let Site::Term(block) = site {
+                match (&scope.function().blocks[block.0 as usize].term, &step) {
+                    (Term::Return(operands), Step::Exit(Exit::Return(values))) if operands.len() == values.len() => {
+                        for (operand, actual) in operands.iter().zip(values) {
+                            if value(&machine, operand)? != actual {
+                                return Err(format!("replay returned an unexpected value at {site:?}"));
+                            }
+                        }
+                    }
+                    (Term::Jump(_) | Term::BranchIf { .. }, Step::Advanced(executed)) if *executed == site => {}
+                    (_, Step::Exit(exit)) if expected.as_ref() == Some(exit) => {}
+                    _ => return Err(format!("replay observed an unexpected terminator transfer at {site:?}: {step:?}")),
+                }
             }
             return Ok(());
         }
@@ -112,6 +149,7 @@ fn value<'a>(machine: &'a Machine<'_>, operand: &'a Operand) -> Result<&'a Bits,
 
 struct Host<'a, 'i> {
     readonly: &'a ReadOnlyImage<'i>,
+    frame: Option<&'a Frame>,
     witness: &'a Witness,
     inputs: HashMap<(BlockId, usize), &'a super::InputReply>,
     // Record only writes; fall back to the model's initial state, then zero.
@@ -139,8 +177,31 @@ impl Host<'_, '_> {
         Ok(len)
     }
 
+    fn check_private_ram(&self, address: u64, access: Access) -> Result<(), String> {
+        let Some(frame) = self.frame else { return Ok(()) };
+        let Some(sp) = frame.stack_pointer().and_then(|reg| self.witness.registers.get(&reg)).map(Bits::low_u64) else {
+            return Ok(());
+        };
+        let Some(depth) = sp.checked_sub(address).and_then(|depth| i64::try_from(depth).ok()) else { return Ok(()) };
+        let Some(slot) = frame.slots.get(&(-depth, access.width)) else { return Ok(()) };
+        if slot.kind != SlotKind::Local || slot.lifetime != SlotLifetime::NonEscaping
+            || !(slot.reads.contains(&self.site) || slot.writes.contains(&self.site))
+        {
+            return Ok(());
+        }
+        let ranges = self.readonly.ranges();
+        if let Some(i) = ranges.partition_point(|&(base, _)| base < sp).checked_sub(1) {
+            let (base, bytes) = ranges[i];
+            if base + (bytes.len() as u64 - 1) >= address {
+                return Err(format!("private stack at {address:#x} overlaps the immutable image"));
+            }
+        }
+        Ok(())
+    }
+
     fn load(&self, address: u64, access: Access) -> Result<Bits, String> {
         let len = Self::access_len(address, access)?;
+        self.check_private_ram(address, access)?;
         let mut inline = [0; 8];
         let mut wide;
         let bytes = if len <= inline.len() {
@@ -163,6 +224,7 @@ impl Host<'_, '_> {
 
     fn store(&mut self, address: u64, access: Access, value: &Bits) -> Result<(), String> {
         let len = Self::access_len(address, access)?;
+        self.check_private_ram(address, access)?;
         let inline;
         let wide;
         let bytes = if len <= 8 {

@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use arch_common::{Abi, image_sha1};
-use ir_core::{ast::{Endian, Function, Op, Operand, RegId, Term}, provenance::Address};
+use ir_core::{ast::{Binary, Binding, Bits, Block, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 use super::{Manifest, label};
@@ -136,14 +136,15 @@ pub struct RelativeRange {
 pub struct BoundSummary {
     pub record: VerifiedSummary,
     pub spec: Function,
+    pub(crate) bus_matches: bool,
     pub(crate) immutable_reads: bool,
     folded_spec: Result<Option<Function>, String>,
 }
 
 impl BoundSummary {
-    /// Inspect a receipt without granting any immutable memory assumption.
+    /// Inspect a receipt without granting any bus or immutable memory assumption.
     pub fn without_image(record: VerifiedSummary, spec: Function) -> Self {
-        Self { record, spec, immutable_reads: false, folded_spec: Ok(None) }
+        Self { record, spec, bus_matches: false, immutable_reads: false, folded_spec: Ok(None) }
     }
 
     pub(super) fn with_image(record: VerifiedSummary, spec: Function, image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>) -> Self {
@@ -160,7 +161,7 @@ impl BoundSummary {
         } else {
             Ok(None)
         };
-        Self { record, spec, immutable_reads, folded_spec }
+        Self { record, spec, bus_matches: true, immutable_reads, folded_spec }
     }
 
     pub(crate) fn scalar_spec(&self) -> Result<&Function, String> {
@@ -207,42 +208,157 @@ fn mapped_offset(image: &[u8], readonly: &ir_passes::ReadOnlyImage<'_>, range: &
     offset.checked_add(range.start - base)
 }
 
-/// Remove only fixed, bus-independent spec reads wholly inside a sealed range.
-/// We intentionally do not use general value facts or drop unresolved reads,
-/// including unused loads: these might fault or select different bus bytes.
+/// Remove only bus-independent spec reads whose entire statically bounded
+/// address set is in the sealed immutable mapping. Unused reads must also be
+/// covered: the original access might fault.
 fn fold_spec_reads(spec: &Function, record: &VerifiedSummary, readonly: &ir_passes::ReadOnlyImage<'_>) -> Result<Option<Function>, String> {
     if !spec.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ReadMem(_))) {
         return Ok(None);
     }
-    let constants: BTreeMap<_, _> = spec.blocks.iter().flat_map(|b| &b.insts)
-        .filter_map(|inst| if let Op::Const(bits) = &inst.op { Some((inst.results[0].id, bits)) } else { None })
+    let definitions: BTreeMap<_, _> = spec.blocks.iter().flat_map(|b| &b.insts)
+        .flat_map(|inst| inst.results.iter().map(move |binding| (binding.id, (inst, binding.width))))
         .collect();
-    let mut folded = spec.clone();
-    for inst in folded.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        let Op::ReadMem(access) = inst.op else { continue };
-        let bits = match &inst.args[0] {
-            Operand::Imm(bits) => Some(bits),
-            Operand::Value(id) => constants.get(id).copied(),
-        }.filter(|bits| bits.width().bits() <= 64).ok_or("spec memory reads require fixed scalar addresses")?;
-        let start = bits.low_u64();
-        let width = access.width.bits();
-        // A GBA export's spec can use either flat or GBA memory semantics.
-        // Naturally aligned supported little-endian accesses agree on both.
-        if !width.is_multiple_of(8) || (record.contract.bus == SummaryBus::Gba
-            && (bits.width().bits() != 32 || access.endian != Endian::Little || !matches!(width, 8 | 16 | 32)
-                || !(access.align == 1 || access.align == width / 8)))
-        {
-            return Err(format!("spec read at {start:#x} is not a supported immutable bus access"));
+    let def = |operand: &Operand| match operand {
+        Operand::Value(id) => definitions.get(id).copied(),
+        Operand::Imm(_) => None,
+    };
+    let constant = |operand: &Operand| {
+        let bits = match operand {
+            Operand::Imm(bits) => bits,
+            Operand::Value(_) => {
+                let Op::Const(bits) = &def(operand)?.0.op else { return None };
+                bits
+            }
+        };
+        (bits.width().bits() <= 64).then(|| (bits.low_u64(), bits.width()))
+    };
+    let mut next = spec.params.iter().chain(spec.blocks.iter().flat_map(|b| &b.params))
+        .map(|b| b.id).chain(definitions.keys().copied()).map(|id| u64::from(id.0) + 1).max().unwrap_or(0);
+    let mut budget = 4096u64;
+    let mut folded = Function {
+        name: spec.name.clone(), params: spec.params.clone(), returns: spec.returns.clone(),
+        blocks: Vec::with_capacity(spec.blocks.len()),
+    };
+    for block in &spec.blocks {
+        let mut insts = Vec::with_capacity(block.insts.len());
+        for inst in &block.insts {
+            let Op::ReadMem(access) = inst.op else {
+                insts.push(inst.clone());
+                continue;
+            };
+            let address = &inst.args[0];
+            let (base, stride, count, addr_width) = if let Some((at, width)) = constant(address) {
+                (at, 0, 1, width)
+            } else {
+                let bounded = bounded_addresses(address, &def, &constant)
+                    .ok_or("spec memory reads require fixed scalar addresses or bounded nonwrapping indexed addresses")?;
+                budget = budget.checked_sub(bounded.2).ok_or("spec immutable indexed reads exceed the expansion budget")?;
+                bounded
+            };
+            let width = access.width.bits();
+            // Naturally aligned supported little-endian GBA accesses agree
+            // with Flat, independent of which bus the original spec selected.
+            if !width.is_multiple_of(8) || (record.contract.bus == SummaryBus::Gba
+                && (addr_width != Width::B32 || access.endian != Endian::Little || !matches!(width, 8 | 16 | 32)
+                    || !(access.align == 1 || access.align == width / 8)))
+            {
+                return Err(format!("spec read at {base:#x} is not a supported immutable bus access"));
+            }
+            let read = |start: u64| {
+                let end = start.checked_add(u64::from(width / 8)).ok_or("spec read wraps the address space")?;
+                if !record.footprint.memory_reads.iter().any(|r| r.start <= start && end <= r.end) {
+                    return Err(format!("spec read [{start:#x},{end:#x}) is outside the sealed immutable read envelope"));
+                }
+                readonly.read(start, access).ok_or_else(|| format!("spec read [{start:#x},{end:#x}) is unaligned or not mapped immutably"))
+            };
+            if count == 1 {
+                insts.push(Inst { results: inst.results.clone(), op: Op::Const(read(base)?), args: Vec::new() });
+                continue;
+            }
+            let mut cases = Vec::new();
+            for n in 0..count {
+                let start = base + stride * n;
+                let value = read(start)?;
+                if cases.last().is_none_or(|(_, previous)| *previous != value) {
+                    cases.push((start, value));
+                }
+            }
+            if cases.len() == 1 {
+                insts.push(Inst { results: inst.results.clone(), op: Op::Const(cases.pop().expect("single case").1), args: Vec::new() });
+            } else {
+                build_lookup(&cases, address, addr_width, access.width, Some(inst.results[0]), &mut next, &mut insts)?;
+            }
         }
-        let end = start.checked_add(u64::from(width / 8)).ok_or("spec read wraps the address space")?;
-        if !record.footprint.memory_reads.iter().any(|r| r.start <= start && end <= r.end) {
-            return Err(format!("spec read [{start:#x},{end:#x}) is outside the sealed immutable read envelope"));
-        }
-        let value = readonly.read(start, access).ok_or_else(|| format!("spec read [{start:#x},{end:#x}) is unaligned or not mapped immutably"))?;
-        inst.op = Op::Const(value);
-        inst.args.clear();
+        folded.blocks.push(Block { params: block.params.clone(), insts, term: block.term.clone() });
     }
     Ok(Some(folded))
+}
+
+/// Match a nonnegative affine expression over a clamped unsigned index:
+/// `(index <= last ? index : fallback) * stride + base`. The fallback must
+/// also be in the enumerated domain. Only nonwrapping arithmetic is admitted.
+fn bounded_addresses<'a>(
+    address: &Operand, def: &impl Fn(&Operand) -> Option<(&'a Inst, Width)>,
+    constant: &impl Fn(&Operand) -> Option<(u64, Width)>,
+) -> Option<(u64, u64, u64, Width)> {
+    let mut address = address;
+    let width = def(address)?.1;
+    if width.bits() > 64 { return None; }
+    let (mut base, mut stride) = (0u64, 1u64);
+    for _ in 0..32 {
+        let (inst, _) = def(address)?;
+        if let Op::Binary(op @ (Binary::Add | Binary::Mul)) = inst.op {
+            let [a, b] = &inst.args[..] else { return None };
+            let ((k, _), other) = constant(a).map(|k| (k, b)).or_else(|| constant(b).map(|k| (k, a)))?;
+            if op == Binary::Add { base = base.checked_add(stride.checked_mul(k)?)?; }
+            else if k != 0 { stride = stride.checked_mul(k)?; }
+            else { return None; }
+            address = other;
+        } else if inst.op == Op::Select {
+            let [cond, index, otherwise] = &inst.args[..] else { return None };
+            let (test, _) = def(cond)?;
+            let [value, bound] = &test.args[..] else { return None };
+            let (bound, _) = constant(bound)?;
+            let last = if test.op == Op::Binary(Binary::ULe) { bound }
+                else if test.op == Op::Binary(Binary::ULt) { bound.checked_sub(1)? }
+                else { return None };
+            if value != index || constant(otherwise)?.0 > last || last >= 1024
+                || base.checked_add(stride.checked_mul(last)?)? > max_unsigned(width.bits())
+            {
+                return None;
+            }
+            return Some((base, stride, last + 1, width));
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn build_lookup(
+    cases: &[(u64, Bits)], address: &Operand, addr_width: Width, width: Width, result: Option<Binding>,
+    next: &mut u64, insts: &mut Vec<Inst>,
+) -> Result<Operand, String> {
+    if let [(_, value)] = cases {
+        return Ok(Operand::Imm(value.clone()));
+    }
+    let (low, high) = cases.split_at(cases.len() / 2);
+    let yes = build_lookup(low, address, addr_width, width, None, next, insts)?;
+    let no = build_lookup(high, address, addr_width, width, None, next, insts)?;
+    let mut emit = |op, width, args, result| {
+        let result = match result {
+            Some(binding) => binding,
+            None => {
+                let id = ValueId(u32::try_from(*next).map_err(|_| "spec immutable lookup exhausts the SSA identifier space")?);
+                *next += 1;
+                Binding { id, width }
+            }
+        };
+        insts.push(Inst { results: vec![result], op, args });
+        Ok::<_, String>(Operand::Value(result.id))
+    };
+    let test = emit(Op::Binary(Binary::ULt), Width::B1, vec![address.clone(), Operand::Imm(Bits::from_u64(addr_width, high[0].0))], None)?;
+    emit(Op::Select, width, vec![test, yes, no], result)
 }
 
 impl VerifiedSummary {

@@ -276,6 +276,9 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
         return Err("callee needs the ABI-private stack projection".into());
     }
+    if !summary.bus_matches && (!matches!(c.stack, SummaryStack::None) || !footprint.memory_reads.is_empty()) {
+        return Err("summary memory effects were proved under a different or unbound bus; keep executable call for L2".into());
+    }
     if !footprint.memory_reads.is_empty() && !summary.immutable_reads {
         return Err("summary absolute reads lack exact immutable image coverage; keep executable call for L2".into());
     }

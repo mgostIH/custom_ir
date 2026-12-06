@@ -45,8 +45,7 @@ impl State {
 pub(super) struct Load {
     pub word: Term,
     /// A table word is usable only where this holds: the access reads immutable
-    /// bytes. For a private spill this is the alignment and non-wrapping access
-    /// precondition.
+    /// bytes. For a private spill, completion is checked before looking up the cell.
     pub covered: Term,
     /// For tables, every address in the supplied domain was covered. An
     /// incomplete load requires a guarded precision loss on the uncovered arm.
@@ -146,8 +145,7 @@ impl<'a, 'i> Memory<'a, 'i> {
                 return None;
             }
             let word = byte_order(s, *state.0.get(&cell)?, access.endian);
-            let covered = valid_ram_access(s, address, access)?;
-            return Some(Load { word, covered, complete: true, capped: false });
+            return Some(Load { word, covered: s.tt(), complete: true, capped: false });
         }
         self.table_load(s, access, address, fact)
     }
@@ -162,26 +160,25 @@ impl<'a, 'i> Memory<'a, 'i> {
         state: &mut State,
         site: (BlockId, usize),
         access: Access,
-        operands: &[Option<Term>],
-    ) -> Option<Term> {
+        operands: &[Option<Term>; 2],
+    ) -> Option<()> {
         let site = Site::Inst(site.0, site.1);
         match self.sites.get(&site) {
             Some(&FrameSite::Private(cell)) => {
                 // A store replaces the previous definition even if its value
                 // was not included in the slice or couldn't be modeled.
                 state.0.remove(&cell);
-                if access.width != cell.1 {
+                let address = operands[0]?;
+                if access.width != cell.1 || s.width(address) > 64 {
                     return None;
                 }
-                let address = (*operands.first()?)?;
-                let valid = valid_ram_access(s, address, access)?;
-                if let Some(&Some(word)) = operands.get(1)
+                if let Some(word) = operands[1]
                     && s.width(word) == u32::from(access.width.bits())
                 {
                     let word = byte_order(s, word, access.endian);
                     state.0.insert(cell, word);
                 }
-                return Some(valid);
+                return Some(());
             }
             Some(FrameSite::DisjointWrite) => {}
             None => {
@@ -190,7 +187,7 @@ impl<'a, 'i> Memory<'a, 'i> {
                 }
             }
         }
-        Some(s.tt())
+        Some(())
     }
 
     /// A load from the immutable image as ROM-table reads over the image ranges
@@ -646,11 +643,10 @@ mod tests {
         let not_which = s.not(which);
         let mut left = State::default();
         let mut right = State::default();
-        let tt = s.tt();
         let args = store_args(&mut s, 0x100, LITTLE, 0x12345678);
-        assert_eq!(memory.store(&mut s, &mut left, A, LITTLE, &args), Some(tt));
+        assert!(memory.store(&mut s, &mut left, A, LITTLE, &args).is_some());
         let args = store_args(&mut s, 0x100, BIG, 0x11223344);
-        assert_eq!(memory.store(&mut s, &mut right, B, BIG, &args), Some(tt));
+        assert!(memory.store(&mut s, &mut right, B, BIG, &args).is_some());
         let mut merged = memory.merge(&mut s, &[(which, &left), (not_which, &right)]);
         let load = memory.load(&mut s, &merged, READ, BIG, addr, None).ok_or("missing joined spill")?;
         let flag = |s: &mut Terms, b: bool| if b { s.tt() } else { s.ff() };
@@ -663,7 +659,7 @@ mod tests {
         assert_eq!(at(&mut s, &load, on), (true, 0x78563412));
         assert_eq!(at(&mut s, &load, off), (true, 0x11223344));
         let args = store_args(&mut s, 0x100, LITTLE, 0xAABBCCDD);
-        assert_eq!(memory.store(&mut s, &mut merged, B, LITTLE, &args), Some(tt));
+        assert!(memory.store(&mut s, &mut merged, B, LITTLE, &args).is_some());
         let next = memory.load(&mut s, &merged, READ_AGAIN, BIG, addr, None).ok_or("missing overwritten spill")?;
         assert_eq!(at(&mut s, &next, on), (true, 0xDDCCBBAA));
         assert_eq!(at(&mut s, &load, on), (true, 0x78563412));
@@ -682,19 +678,14 @@ mod tests {
         assert_eq!(memory.stack_offset(READ), Some(-4));
         assert_eq!(memory.stack_offset(DISJOINT), None);
         let mut s = Terms::new();
-        let tt = s.tt();
         let ff = s.ff();
         let addr = s.bv_u64(0x100, 32);
-        let unknown_addr = s.bv_u64(0x101, 32);
         let mut state = State::default();
         let write = store_args(&mut s, 0x100, LITTLE, 123);
-        assert_eq!(generic.store(&mut s, &mut state, A, LITTLE, &write), Some(tt));
+        assert!(generic.store(&mut s, &mut state, A, LITTLE, &write).is_some());
         assert!(generic.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
         assert!(generic.exhausted().is_none());
-        assert_eq!(memory.store(&mut s, &mut state, A, LITTLE, &write), Some(tt));
-        let misaligned = memory.load(&mut s, &state, READ, LITTLE, unknown_addr, None)
-            .ok_or("expected a checked spill")?;
-        assert_eq!(misaligned.covered, ff);
+        assert!(memory.store(&mut s, &mut state, A, LITTLE, &write).is_some());
         let which = s.declare_bool("which");
         let not_which = s.not(which);
         let empty = State::default();
@@ -702,17 +693,17 @@ mod tests {
         assert!(memory.load(&mut s, &maybe, READ, LITTLE, addr, None).is_none());
         let present = memory.merge(&mut s, &[(which, &state), (ff, &empty)]);
         assert!(memory.load(&mut s, &present, READ, LITTLE, addr, None).is_some());
-        assert_eq!(memory.store(&mut s, &mut state, UNKNOWN, LITTLE, &write), Some(tt));
+        assert!(memory.store(&mut s, &mut state, UNKNOWN, LITTLE, &write).is_some());
         assert!(memory.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
-        assert_eq!(memory.store(&mut s, &mut state, B, LITTLE, &write), Some(tt));
+        assert!(memory.store(&mut s, &mut state, B, LITTLE, &write).is_some());
         let unrelated = store_args(&mut s, 0x104, LITTLE, 456);
-        assert_eq!(memory.store(&mut s, &mut state, DISJOINT, LITTLE, &unrelated), Some(tt));
+        assert!(memory.store(&mut s, &mut state, DISJOINT, LITTLE, &unrelated).is_some());
         let retained = memory.load(&mut s, &state, READ, LITTLE, addr, None)
             .ok_or("classified disjoint store killed private slot")?;
         assert_eq!(load_value(&mut s, &retained, &[]), (true, 123));
 
         let unavailable = [Some(addr), None];
-        assert_eq!(memory.store(&mut s, &mut state, B, LITTLE, &unavailable), Some(tt));
+        assert!(memory.store(&mut s, &mut state, B, LITTLE, &unavailable).is_some());
         assert!(memory.load(&mut s, &state, READ, LITTLE, addr, None).is_none());
         Ok(())
     }
@@ -726,5 +717,7 @@ mod tests {
         let (tt, ff) = (s.tt(), s.ff());
         assert_eq!(valid_ram_access(&mut s, at_limit, access), Some(tt));
         assert_eq!(valid_ram_access(&mut s, wraps, access), Some(ff));
+        let misaligned = s.bv_u64(0x101, 32);
+        assert_eq!(valid_ram_access(&mut s, misaligned, LITTLE), Some(ff));
     }
 }

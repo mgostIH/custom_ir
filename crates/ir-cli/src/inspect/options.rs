@@ -25,7 +25,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR
-  --export-ir FILE              Write the selected root alone as parseable ir-core text, without type inference
+  --export-ir FILE              Write one canonical root as standalone parseable ir-core text
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
   --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
                                 (no matching site: summary only, no L1 body)
@@ -259,6 +259,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     };
     if let Some(extra) = values.next() {
         return Err(format!("unexpected argument {extra:?}\n{USAGE}"));
+    }
+    if options.export_ir.is_some() && !matches!(options.view, View::Canonical) {
+        return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
     }
     if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
         || options.index.index_out.is_some() || match &source {

@@ -196,9 +196,10 @@ private def accessSize (a : Access) (address : Nat) : Option Nat :=
 
 /-- The region containing every accessed byte, and the offset of the first. -/
 private def locate (memory : Memory) (address size : Nat) : Option (Nat × List Nat × Nat) :=
-  memory.findSome? fun r =>
-    if r.1 ≤ address ∧ address + size ≤ r.1 + r.2.length
-    then some (r.1, r.2, address - r.1) else none
+  if address + size > 2 ^ 64 then none else
+    memory.findSome? fun r =>
+      if r.1 ≤ address ∧ address + size ≤ r.1 + r.2.length
+      then some (r.1, r.2, address - r.1) else none
 
 private def loadBytes (endian : Endian) (bytes : List Nat) : Nat :=
   match endian with

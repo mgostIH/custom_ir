@@ -1,5 +1,5 @@
-//! A static proof that an L1 `indirect_jump` is an ABI return: its target derives
-//! only from the entry return address. ARM/Thumb interworking and fixed link
+//! A static proof that an L1 `indirect_jump` matches the ABI return transfer
+//! of the entry return address. ARM/Thumb interworking and fixed link
 //! registers, x86-64 stack returns and MIPS O32 (sign-extended 32-bit stack
 //! arithmetic, `sw $ra` word spills) share one forward must-analysis.
 //!
@@ -9,22 +9,54 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use arch_common::{Abi, PointerDisplacement, ReturnAddress};
-use ir_core::ast::{Access, Binary, Bits, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
+use ir_core::ast::{Access, Binary, Bits, ContextId, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
+use ir_core::memory::{MemoryContract, RegisterEffect};
 
-/// The first canonical block whose `indirect_jump` target derives from anything
-/// but the ABI entry return address: the entry link register, or a load from an
-/// entry-SP slot proved to hold it ([`ReturnSlots`]). Jump tables, tail calls
-/// through registers, and computed branches leave the intraprocedural CFG partial.
-pub fn residual_register_branch(f: &Function, abi: &Abi<'_>) -> Option<usize> {
+/// Recognize the ARMv4T interworking transfer as a pair: `mode = link[0]`
+/// and `target = link & (mode ? ~1 : ~3)`. A dependency on LR alone proves neither.
+pub fn interwork_token<'a>(
+    context: &Operand, target: &Operand, def: impl Fn(&Operand) -> Option<&'a Inst>,
+) -> Option<&'a Operand> {
+    let mode_ext = def(context)?;
+    if mode_ext.op != Op::ZExt(Width::B32) { return None; }
+    let [mode] = mode_ext.args.as_slice() else { return None };
+    let bit = def(mode)?;
+    if !matches!(bit.op, Op::Extract { lo: 0, width: Width::B1 } | Op::Trunc(Width::B1)) { return None; }
+    let [raw] = bit.args.as_slice() else { return None };
+    let and = def(target)?;
+    let [a, b] = and.args.as_slice() else { return None };
+    if and.op != Op::Binary(Binary::And) { return None; }
+    let mask = def(if a == raw { b } else if b == raw { a } else { return None })?;
+    let [cond, thumb, arm] = mask.args.as_slice() else { return None };
+    let matches_mask = |operand: &Operand, value: u32| {
+        let bits = match operand {
+            Operand::Imm(bits) => Some(bits),
+            Operand::Value(_) => def(operand).and_then(|i| if let Op::Const(k) = &i.op { Some(k) } else { None }),
+        };
+        bits.is_some_and(|k| k.width() == Width::B32 && k.low_u64() == u64::from(value))
+    };
+    (mask.op == Op::Select && cond == mode && matches_mask(thumb, !1) && matches_mask(arm, !3)).then_some(raw)
+}
+
+/// First indirect exit not proved equal to the ABI-normalized entry return
+/// address and context. Jump tables, tail calls and unlinked fallthroughs
+/// leave the intraprocedural CFG partial.
+pub fn residual_register_branch(f: &Function, abi: &Abi<'_>, context: ContextId) -> Option<usize> {
     // O32: 32-bit stack arithmetic on sign-extended 64-bit registers.
     let words32 = abi.pointer_width == Width::B64
         && abi.pointer_displacement == PointerDisplacement::SignExtended(Width::B32);
     let slots = ReturnSlots::new(f, abi, words32);
-    let derives = |target: &Operand| {
+    let def = |operand: &Operand| {
+        let Operand::Value(id) = operand else { return None };
+        let &(block, index) = slots.defs.get(id)?;
+        Some(&f.blocks[block].insts[index])
+    };
+    let entry_token = |target: &Operand| {
         let mut work = vec![target];
         let mut seen = BTreeSet::new();
+        let mut rooted = false;
         while let Some(operand) = work.pop() {
-            let Operand::Value(id) = operand else { continue };
+            let Operand::Value(id) = operand else { return false };
             if !seen.insert(*id) {
                 continue;
             }
@@ -34,29 +66,32 @@ pub fn residual_register_branch(f: &Function, abi: &Abi<'_>) -> Option<usize> {
             }
             let Some(&(block, index)) = slots.defs.get(id) else { return false };
             let inst = &f.blocks[block].insts[index];
-            let root = match inst.op {
-                Op::ReadReg(reg, _) => Some(reg) == slots.link && slots.entry_read(*id, reg),
-                // A whole-word slot; a narrower O32 slot only through its sign extension below.
-                Op::ReadMem(access) => access.width == slots.word && slots.holds_return(block, index, access),
-                Op::SExt(Width::B64) if slots.sign_extended_reload(&inst.args) => true,
-                ref op if op.is_total_pure() => {
-                    work.extend(&inst.args);
-                    true
-                }
-                Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+            match inst.op {
+                Op::ReadReg(reg, width) if width == slots.word && Some(reg) == slots.link && slots.entry_read(*id, reg) => (),
+                Op::ReadMem(access) if access.width == slots.word && slots.holds_return(block, index, access) => (),
+                Op::SExt(Width::B64) if slots.sign_extended_reload(&inst.args) => (),
+                Op::Const(_) | Op::ReadReg(..) | Op::ReadMem(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                 | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                 | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..)
                 | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_)
-                | Op::DeviceRead(..) | Op::DeviceWrite(..) => false,
-            };
-            if !root {
-                return false;
+                | Op::DeviceRead(..) | Op::DeviceWrite(..) => return false,
             }
+            rooted = true;
         }
-        true
+        rooted
     };
     f.blocks.iter().position(|block| match &block.term {
-        Term::IndirectJump { target, .. } => !derives(target),
+        Term::IndirectJump { target, context: mode } => {
+            let fixed = |expected: ContextId| context == expected && matches!(mode, Operand::Imm(k)
+                if k.width() == Width::B32 && k.low_u64() == u64::from(expected.0));
+            !match abi.return_address {
+                ReturnAddress::None => false,
+                ReturnAddress::Stack { context, .. } => fixed(context) && entry_token(target),
+                ReturnAddress::Link { contexts, .. } => contexts.contains(&context) && fixed(context) && entry_token(target),
+                ReturnAddress::Interwork { .. } => abi.pointer_width == Width::B32
+                    && interwork_token(mode, target, def).is_some_and(entry_token),
+            }
+        }
         Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => false,
     })
 }
@@ -149,6 +184,10 @@ impl<'f> ReturnSlots<'f> {
             out.extend(f.blocks[b].insts.iter().filter_map(|inst| {
                 if let Op::WriteReg(reg, _) = inst.op { Some(reg) } else { None }
             }));
+            if matches!(f.blocks[b].term, Term::Call { .. }) || f.blocks[b].insts.iter().any(host_clobber) {
+                out.insert(abi.stack_pointer);
+                out.extend(link);
+            }
             for edge in f.blocks[b].term.edges() {
                 let next = edge.block.0 as usize;
                 if !visited[next] || !out.is_subset(&written_before[next]) {
@@ -292,7 +331,7 @@ impl<'f> ReturnSlots<'f> {
         let insts = &self.f.blocks[block].insts;
         matches!(insts[index].op, Op::ReadReg(r, _) if r == reg)
             && !self.written_before[block].contains(&reg)
-            && !insts[..index].iter().any(|inst| matches!(inst.op, Op::WriteReg(r, _) if r == reg))
+            && !insts[..index].iter().any(|inst| matches!(inst.op, Op::WriteReg(r, _) if r == reg) || host_clobber(inst))
     }
 
     /// The entry link register, whole, or (O32 `sw $ra`) truncated to its low word.
@@ -374,6 +413,10 @@ impl<'f> ReturnSlots<'f> {
     }
 
     fn transfer(&self, state: &mut BTreeSet<Slot>, inst: &Inst) {
+        if host_clobber(inst) {
+            state.clear();
+            return;
+        }
         let Op::WriteMem(access) = inst.op else { return };
         let bytes = u32::from(access.width.bits() / 8);
         let Some(at) = self.offset(&inst.args[0]) else {
@@ -399,4 +442,8 @@ impl<'f> ReturnSlots<'f> {
         self.offset(&insts[index].args[0])
             .is_some_and(|at| state.contains(&(at, bytes, access.endian == Endian::Big)))
     }
+}
+
+fn host_clobber(inst: &Inst) -> bool {
+    MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
 }

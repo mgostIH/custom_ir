@@ -8,6 +8,7 @@ use ir_analysis::{frame::Frame, value::ValueAnalysis, view::PreparedFunction};
 use ir_core::ast::{BlockId, Bits, Function, Op, Operand, RegId, Width};
 use ir_core::provenance::Site;
 use ir_passes::ReadOnlyImage;
+use ir_eval::Executable;
 pub use num_bigint::BigInt;
 use sat_smt::{Model, Term};
 
@@ -297,14 +298,14 @@ fn search(
     checked: usize,
     bad: impl FnOnce(&mut Queries, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
-    let limits = scope.limits();
-    let encoded = path::encode_site(scope, Site::Term(at), outputs, false, None)?;
+    let site = Site::Term(at);
+    let encoded = path::encode_site(scope, site, outputs, false, None)?;
     if let Some(why) = encoded.unknown() {
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, losses, .. } = *projection;
-    let mut q = Queries::new(solver, limits.max_calls, limits.max_ticks);
+    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, losses } = *projection;
+    let mut q = Queries::from_budget(solver, query_budget);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
         goal.push(bad);
@@ -315,7 +316,15 @@ fn search(
     let mut tried = goal.clone();
     tried.extend(precise);
     match q.solve(&tried)? {
-        Answer::Sat(model) => return Ok(Verdict::Witnessed(entry_witness(&q, &model, &entry, &inputs, &BTreeMap::new(), params, values)?)),
+        Answer::Sat(model) => {
+            let executable = Executable::new(scope.function())?;
+            let observation = replay::Observation { scope, executable: &executable, site, operands: &outputs[params.len()..],
+                entry: &entry, inputs: &inputs, memory: &entry_memory, params, words: values };
+            return Ok(match observation.validate(&q, &model) {
+                Ok(witness) => Verdict::Witnessed(witness),
+                Err(why) => Verdict::Unknown(why),
+            });
+        }
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
         Answer::Unsat if precise.is_none() => return Ok(Verdict::Proved),
         Answer::Unsat => {}
