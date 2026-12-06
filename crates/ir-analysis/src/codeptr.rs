@@ -457,7 +457,8 @@ fn indexed_location(indexed: Indexed, width: Width, access: Access) -> Option<(L
     let base = indexed.base & mask(width);
     let at = |k: u64| u64::try_from(u128::from(base) + u128::from(indexed.stride) * u128::from(k)).ok().filter(|&a| a <= mask(width));
     let (first, count) = match indexed.bounds {
-        Some((lo, hi)) if lo <= hi => (lo, Some(hi - lo + 1)),
+        // The full 64-bit interval has no representable count: it bounds nothing.
+        Some((lo, hi)) if lo <= hi && (hi - lo).checked_add(1).is_some() => (lo, Some(hi - lo + 1)),
         Some(_) | None => (0, None),
     };
     if let Some(count) = count {

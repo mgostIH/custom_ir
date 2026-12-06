@@ -84,13 +84,24 @@ fn id(block: usize) -> BlockId {
     BlockId(block as u32)
 }
 
+/// Loop memberships the tree may retain over all nesting levels. Each level stores its
+/// whole body and rescans it for children, so a deep nest costs the sum of its body
+/// sizes (quadratic in the worst case, such as a bidirectional chain).
+const MAX_LOOP_MEMBERS: usize = 1 << 22;
+
+/// Predecessor and dominator-chain steps the immediate-dominator fixpoint may take
+/// (quadratic in the worst case, such as a chain whose blocks all reach one exit).
+const MAX_DOMINATOR_STEPS: usize = 1 << 26;
+
 impl RegionTree {
     /// Build a region tree for structurally valid L0 or L1. An empty input has
-    /// no regions; a nonempty input starts at block 0.
-    pub fn build(function: &Function) -> Self {
+    /// no regions; a nonempty input starts at block 0. Refuses inputs whose loop
+    /// nest would retain more than [`MAX_LOOP_MEMBERS`] memberships, or whose
+    /// dominators take more than [`MAX_DOMINATOR_STEPS`] steps.
+    pub fn build(function: &Function) -> Result<Self, String> {
         let graph = Graph::new(function);
         let rank = graph.ranks();
-        let (idom, dominance) = graph.dominators(&rank);
+        let (idom, dominance) = graph.dominators(&rank)?;
         let mut tree = Self {
             immediate_dominators: graph
                 .rpo
@@ -106,7 +117,7 @@ impl RegionTree {
             dominance,
         };
         let mut owners = vec![None; function.blocks.len()];
-        tree.find_loops(function, &graph, &rank, &mut owners);
+        tree.find_loops(function, &graph, &rank, &mut owners)?;
         tree.find_acyclic_regions(&graph, &mut owners);
         for (block, &owner) in owners.iter().enumerate() {
             let Some(owner) = owner else { continue };
@@ -144,7 +155,7 @@ impl RegionTree {
             }
             tree.parents.insert(id(block), owner);
         }
-        tree
+        Ok(tree)
     }
 
     /// Whether `dominator` dominates `block`, including reflexively on reachable
@@ -162,12 +173,17 @@ impl RegionTree {
         graph: &Graph,
         rank: &[usize],
         owners: &mut [Option<RegionParent>],
-    ) {
+    ) -> Result<(), String> {
         let mut search = Tarjan::new(f.blocks.len());
         let roots = search.cyclic_components(graph, graph.rpo.iter().copied());
         let mut pending: Vec<_> = roots.into_iter().map(|body| (None, body)).collect();
         let mut in_body = vec![false; f.blocks.len()];
+        let mut retained = 0usize;
         while let Some((parent, mut body)) = pending.pop() {
+            retained += body.len();
+            if retained > MAX_LOOP_MEMBERS {
+                return Err(format!("loop nest exceeds {MAX_LOOP_MEMBERS} retained memberships"));
+            }
             body.sort_unstable();
             for &block in &body {
                 in_body[block] = true;
@@ -254,6 +270,7 @@ impl RegionTree {
         for loop_ in self.loops.values_mut() {
             loop_.children.sort_unstable();
         }
+        Ok(())
     }
 
     fn find_acyclic_regions(&mut self, graph: &Graph, owners: &mut [Option<RegionParent>]) {
@@ -362,11 +379,16 @@ impl Graph {
         rank
     }
 
-    fn dominators(&self, rank: &[usize]) -> (Vec<usize>, Vec<Range<usize>>) {
+    fn dominators(&self, rank: &[usize]) -> Result<(Vec<usize>, Vec<Range<usize>>), String> {
         let n = self.pred_head.len();
         if n == 0 {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
+        let mut steps = 0usize;
+        let mut step = || {
+            steps += 1;
+            (steps <= MAX_DOMINATOR_STEPS).then_some(()).ok_or_else(|| format!("dominators exceed {MAX_DOMINATOR_STEPS} steps"))
+        };
         // Cooper–Harvey–Kennedy: like value's budgeted analysis, intersect
         // known predecessor chains in RPO until immediate dominators stabilize.
         let mut idom = vec![NONE; n];
@@ -377,7 +399,9 @@ impl Graph {
                 let mut known = self.preds(block).filter(|&pred| idom[pred] != NONE);
                 let mut parent = known.next().expect("RPO provides a known predecessor");
                 for mut pred in known {
+                    step()?;
                     while pred != parent {
+                        step()?;
                         if rank[pred] > rank[parent] {
                             pred = idom[pred];
                         } else {
@@ -421,7 +445,7 @@ impl Graph {
                 block = idom[block];
             }
         }
-        (idom, ranges)
+        Ok((idom, ranges))
     }
 }
 

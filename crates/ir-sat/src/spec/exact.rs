@@ -138,6 +138,7 @@ pub fn exact_traced(
 /// engine does not model (such as the fallback call of a callee summary whose
 /// precondition may fail): `Ok(None)` proves that no input does; `Ok(Some((block,
 /// case)))` is a witness, replayed concretely to that call; a budget is an error.
+/// Refuses `limits.drat`: the answer carries no DRAT certificate.
 pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimits) -> Result<Option<(BlockId, Case)>, String> {
     let (engine, entry, summary, model) = query_binary(binary, contract, limits, None, |summary| &summary.calls)?;
     let Some(model) = model else { return Ok(None) };
@@ -158,7 +159,8 @@ pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimit
 /// Whether a contract input makes a memory access of `binary` (one of `sites`, block
 /// and instruction index, or any with `None`) touch a byte of `ranges` (half-open
 /// physical address ranges): `Ok(false)` proves that none does; a budget, a call or an
-/// unsupported operation on the way is an error.
+/// unsupported operation on the way is an error. Refuses `limits.drat`: the answer
+/// carries no DRAT certificate.
 pub fn reachable_access(
     binary: &Function, contract: &Contract, limits: ExactLimits, sites: Option<&[(BlockId, usize)]>, ranges: &[Range<u64>],
 ) -> Result<bool, String> {
@@ -185,6 +187,9 @@ fn query_binary<'a>(
     binary: &Function, contract: &'a Contract, limits: ExactLimits, watch: Option<Watch>,
     pick: fn(&Summary) -> &[(usize, Term)],
 ) -> Result<(Engine<'a>, Entry, Summary, Option<Model>), String> {
+    if limits.drat {
+        return Err("reachability queries are not DRAT-certified".into());
+    }
     contract.validate_binary(binary)?;
     if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
@@ -610,7 +615,8 @@ impl Engine<'_> {
                     }
                     Op::ReadMem(access) => {
                         let address = state.operand(&mut self.s, &inst.args[0]);
-                        let transfer = self.transfer(&mut state.memory, bus, *access, address, None)?;
+                        let watched = self.watched((block, index));
+                        let transfer = self.transfer(&mut state.memory, bus, *access, address, None, watched)?;
                         state.path = self.s.and2(state.path, transfer.valid);
                         self.touch(&mut result, (block, index), state.path, &transfer);
                         let value = transfer.read.unwrap_or_else(|| self.s.bv_zero(u32::from(access.width.bits())));
@@ -619,7 +625,8 @@ impl Engine<'_> {
                     Op::WriteMem(access) => {
                         let address = state.operand(&mut self.s, &inst.args[0]);
                         let value = state.operand(&mut self.s, &inst.args[1]);
-                        let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value))?;
+                        let watched = self.watched((block, index));
+                        let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value), watched)?;
                         state.path = self.s.and2(state.path, transfer.valid);
                         self.touch(&mut result, (block, index), state.path, &transfer);
                         let taken = self.s.and2(state.path, transfer.observed);
@@ -742,9 +749,14 @@ impl Engine<'_> {
         Ok((result, paths.arrivals))
     }
 
+    /// Whether the access at `site` (block, instruction index) is watched.
+    fn watched(&self, site: (usize, usize)) -> bool {
+        self.watch.as_ref().is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| sites.contains(&site)))
+    }
+
     /// Records the paths on which the access at `site`, if watched, touches a watched range.
     fn touch(&mut self, result: &mut Summary, site: (usize, usize), path: Term, transfer: &Transfer) {
-        if self.watch.as_ref().is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| sites.contains(&site))) {
+        if self.watched(site) {
             let touched = self.s.and2(path, transfer.touched);
             if !is_false(&self.s, touched) {
                 result.touched.push((site.0, touched));
@@ -764,6 +776,7 @@ impl Engine<'_> {
         access: Access,
         address: Term,
         write: Option<Term>,
+        watched: bool,
     ) -> Result<Transfer, String> {
         let len = usize::from(access.width.bits() / 8);
         self.spend(self.contract.regions.len() + len * 8)?;
@@ -784,7 +797,10 @@ impl Engine<'_> {
             {
                 transfer.valid = self.s.tt();
                 let end = physical.saturating_add(len as u64);
-                if self.watch.as_ref().is_some_and(|watch| watch.ranges.iter().any(|r| physical < r.end && end > r.start)) {
+                if watched && let Some(ranges) = self.watch.as_ref().map(|watch| watch.ranges.len()) {
+                    self.spend(ranges)?;
+                }
+                if watched && self.watch.as_ref().is_some_and(|watch| watch.ranges.iter().any(|r| physical < r.end && end > r.start)) {
                     transfer.touched = transfer.valid;
                 }
                 let at = self.s.bv_u64(physical, 64);
@@ -835,16 +851,24 @@ impl Engine<'_> {
             let guard = if single { None } else { Some(hit) };
             self.at(&mut transfer, memory, region, physical, guard);
         }
-        if let Some(watch) = &self.watch {
+        if watched && let Some(ranges) = self.watch.as_ref().map(|watch| watch.ranges.len()) {
+            self.spend(ranges.saturating_mul(4))?;
+        }
+        if watched && let Some(watch) = &self.watch {
             // [p, p + len) meets [start, end) iff start - (len - 1) <= p <= end - 1.
             let s = &mut self.s;
-            let overlaps: Vec<Term> = watch.ranges.iter().map(|r| {
+            let mut overlaps = Vec::with_capacity(watch.ranges.len());
+            for r in &watch.ranges {
+                // No answer stands past the term limit: stop building there.
+                if s.terms().over_limit() {
+                    return Err(inconclusive(Reason::TermLimit));
+                }
                 let first = s.bv_u64(r.start.saturating_sub(len as u64 - 1), 64);
                 let last = s.bv_u64(r.end - 1, 64);
                 let above = s.bvule(first, physical);
                 let below = s.bvule(physical, last);
-                s.and2(above, below)
-            }).collect();
+                overlaps.push(s.and2(above, below));
+            }
             let any = s.or(&overlaps);
             transfer.touched = s.and2(transfer.valid, any);
         }

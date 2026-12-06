@@ -43,10 +43,10 @@ Options:\n\
                                            remainder's magnitude)\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
-  --callee-summary DIR                     (--sat) prove the ELF function's canonical discovery L1 with the\n\
-                                           exact callee receipts of project DIR substituted at its direct\n\
-                                           calls (no inlining); every other call refuses, and a receipt\n\
-                                           precondition guard becomes an obligation: a contract input\n\
+  --callee-summary DIR                     (--sat or --replay) prove the ELF function's canonical discovery\n\
+                                           L1 with the exact callee receipts of project DIR substituted at\n\
+                                           its direct calls (no inlining); every other call refuses, and a\n\
+                                           receipt precondition guard becomes an obligation: a contract input\n\
                                            reaching its fallback call is reported with a witness (exit 2)\n\
   --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
   --counterexample FILE                    save a mismatch as replayable JSON\n\
@@ -79,7 +79,8 @@ pub(super) enum Input<'a> {
 pub(super) enum Check<'a> {
     Exact { limits: ExactLimits, proof_dir: Option<&'a Path> },
     Differential(DifferentialOptions),
-    Replay { file: &'a Path, block_budget: u64 },
+    /// `limits` bound the obligations of `--callee-summary` composition (`--max-*`).
+    Replay { file: &'a Path, block_budget: u64, limits: ExactLimits },
 }
 
 pub(super) struct Options<'a> {
@@ -208,10 +209,13 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let exact_only = seen.iter().any(|flag| flag.starts_with("--max-")) || proof_dir.is_some();
     let fuzz_only = seen.contains("--seed") || seen.contains("--cases");
     let check = if let Some(file) = replay {
-        if engine.is_some() || fuzz_only || exact_only || counterexample.is_some() {
-            return Err("--replay cannot be combined with solver/testing options or --counterexample".into());
+        // A composed replay checks the composition's obligations with the proof's limits.
+        let limits_only = callee_summary.is_some() && proof_dir.is_none();
+        if engine.is_some() || fuzz_only || (exact_only && !limits_only) || counterexample.is_some() {
+            return Err("--replay cannot be combined with solver/testing options or --counterexample \
+                (with --callee-summary it accepts the --max-* limits of its obligations)".into());
         }
-        Check::Replay { file, block_budget: diff.block_budget }
+        Check::Replay { file, block_budget: diff.block_budget, limits: exact }
     } else {
         match engine.unwrap_or(Engine::Sat) {
             Engine::Sat => {
@@ -250,16 +254,20 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     }
     if callee_summary.is_some() {
         let supported = match &input {
-            Input::Demo { real, mutant, inductive, .. } => real.is_some() && !mutant && !inductive,
+            Input::Demo { real, inductive, .. } => real.is_some() && !inductive,
             Input::Files { guest: Guest::Elf { entry, .. }, .. } => matches!(entry, ElfEntry::Symbol(_)),
             Input::Files { guest: Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
         };
         if seen.contains("--mode") || seen.contains("--lift-budget") {
             return Err("--callee-summary composes the canonical discovery L1 itself; --mode and --lift-budget do not apply".into());
         }
-        if !supported || !matches!(check, Check::Exact { .. }) || houdini || export_summary.is_some() || aligned {
-            return Err("--callee-summary proves a real ELF function (a non-mutated, non-inductive --demo with --real, \
-                or --elf, --rom and --symbol) with --sat, without --houdini, --export-summary or --assume-aligned-loads".into());
+        if matches!(check, Check::Exact { proof_dir: Some(_), .. }) {
+            return Err("--callee-summary obligations are not DRAT-certified; omit --proof-dir".into());
+        }
+        if !supported || matches!(check, Check::Differential(_)) || houdini || export_summary.is_some() || aligned {
+            return Err("--callee-summary proves a real ELF function (a non-inductive --demo with --real, \
+                or --elf, --rom and --symbol) with --sat, or replays its counterexample with --replay, \
+                without --houdini, --export-summary or --assume-aligned-loads".into());
         }
     }
     Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary, houdini, trace_obligations, callee_summary }))

@@ -52,8 +52,9 @@ def write_jal_roots(rom, project):
     for offset in range(start, end, 4):
         word = int.from_bytes(image[offset:offset + 4], "big")
         if word >> 26 == 3:
+            # The jump region is that of the delay slot (pc + 4), as in the lifter.
             pc = entry + offset - start
-            target = (pc & 0xF000_0000) | ((word & 0x03FF_FFFF) << 2)
+            target = ((pc + 4) & 0xF000_0000) | ((word & 0x03FF_FFFF) << 2)
             if entry <= target < entry + end - start:
                 targets.add(target)
     (project / "facts").mkdir(parents=True)
@@ -62,8 +63,9 @@ def write_jal_roots(rom, project):
     (project / "manifest.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     with (project / "facts" / "entries.jsonl").open("w", encoding="utf-8") as stream:
         for target in sorted(targets):
-            # KSEG0 addresses are sign-extended to the 64-bit MIPS pointer width.
-            stream.write(json.dumps({"address": [0, target | 0xFFFF_FFFF_0000_0000],
+            # 32-bit addresses are sign-extended to the 64-bit MIPS pointer width.
+            wide = target | 0xFFFF_FFFF_0000_0000 if target & 0x8000_0000 else target
+            stream.write(json.dumps({"address": [0, wide],
                                      "name": f"jal_{target:08x}"}) + "\n")
     return len(targets)
 

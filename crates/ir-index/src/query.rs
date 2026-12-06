@@ -449,7 +449,7 @@ fn edge_label(edge: &CallEdge) -> &str {
         "trace:project_branch" => "trace:project_branch (project-reported observation, not proved)",
         "indirect:constant" => "indirect:constant (proved: constant code pointer)",
         "indirect:table" => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
-        "indirect:table_run" => "indirect:table_run (corroborated: read-only table entries, bounds unproved)",
+        "indirect:table_run" => "indirect:table_run (corroborated: read-only table entries, target set incomplete)",
         "indirect:field" => "indirect:field (corroborated: code pointers stored to the loaded location)",
         "indirect:param" => "indirect:param (corroborated: code pointers known callers pass)",
         kind => kind,

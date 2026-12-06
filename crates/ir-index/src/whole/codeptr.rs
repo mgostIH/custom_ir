@@ -16,7 +16,7 @@
 //! Stored and passed values are decoded by the consuming site's own transfer. A
 //! function keeps at most [`MAX_FUNCTION_EDGES`] indirect edges: a site whose edges
 //! would exceed it gets none (an exhaustive set is published whole or not at all).
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 use ir_analysis::{
     Analysis, Pc,
@@ -126,32 +126,38 @@ pub(super) fn join(
     collected: &BTreeMap<Address, Collected>,
     trampolines: &Evaluations<'_>,
     entry: &dyn Fn(Address) -> bool,
-) -> (BTreeMap<Address, Vec<CallEdge>>, IndirectProfile) {
+) -> Joined {
     // Raw code-pointer values stored to each location, and passed per (callee, register).
-    let mut stores: BTreeMap<Location, BTreeSet<u64>> = BTreeMap::new();
+    let mut direct: BTreeMap<Location, BTreeSet<u64>> = BTreeMap::new();
     let mut params: BTreeMap<(Address, RegId), BTreeSet<u64>> = BTreeMap::new();
     for item in collected.values() {
         for &(location, value) in &item.facts.stores {
-            stores.entry(location).or_default().insert(value);
+            direct.entry(location).or_default().insert(value);
         }
         for &(callee, reg, value) in &item.facts.arguments {
             params.entry((callee, reg)).or_default().insert(value);
         }
     }
-    // A callee storing a parameter stores what its callers pass in that register.
+    // The value sets stored to each location: its direct stores, and what callers pass
+    // in a register the callee stores there (shared, not copied).
+    let mut stores: BTreeMap<Location, Vec<&BTreeSet<u64>>> = BTreeMap::new();
+    for (location, values) in &direct {
+        stores.entry(*location).or_default().push(values);
+    }
     for (&callee, item) in collected {
         for &(location, reg) in &item.facts.parameter_stores {
             if let Some(values) = params.get(&(callee, reg)) {
-                stores.entry(location).or_default().extend(values);
+                stores.entry(location).or_default().push(values);
             }
         }
     }
     // Stores by access size and byte order: single cells by address, patterns by stride.
-    type Stored<'s> = &'s BTreeSet<u64>;
+    type Stored<'s> = &'s [&'s BTreeSet<u64>];
     type Patterns<'s> = Vec<(&'s Location, Stored<'s>)>;
     let mut cells: BTreeMap<(u8, bool), BTreeMap<u64, Stored<'_>>> = BTreeMap::new();
     let mut patterns: BTreeMap<(u8, bool, u64), Patterns<'_>> = BTreeMap::new();
     for (location, values) in &stores {
+        let values = values.as_slice();
         let key = (location.bytes, location.big_endian);
         if location.stride == 0 {
             cells.entry(key).or_default().insert(location.base, values);
@@ -176,7 +182,14 @@ pub(super) fn join(
                 return None;
             }
             if location.may_load(&candidate) {
-                values.extend(found);
+                // Copying (and later decoding) each value is work too.
+                for set in found {
+                    comparisons = comparisons.saturating_add(set.len());
+                    if comparisons > MAX_FIELD_COMPARISONS {
+                        return None;
+                    }
+                    values.extend(set.iter().copied());
+                }
             }
         }
         Some(values)
@@ -190,20 +203,26 @@ pub(super) fn join(
     };
     let mut profile = IndirectProfile::default();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
-    let mut edges: BTreeMap<Address, Vec<CallEdge>> = BTreeMap::new();
+    let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
+    // Decoded parameter targets per (callee, register, transfer): sites sharing them
+    // decode once, and the decoded values count against one join-wide budget.
+    let mut decoded: BTreeMap<(Address, RegId, Option<Transfer>), Rc<BTreeSet<Address>>> = BTreeMap::new();
+    let mut parameter_values = 0usize;
     for (&function, item) in collected {
         let mut written = 0;
         for site in &item.facts.sites {
             profile.sites += 1;
-            let (kind, location, targets): (&str, Option<Location>, BTreeSet<Address>) = match &site.origin {
+            let (kind, location, targets): (&str, Option<Location>, Rc<BTreeSet<Address>>) = match &site.origin {
                 Some(Origin::Constant(target)) => {
                     profile.constant += 1;
-                    ("indirect:constant", None, BTreeSet::from([*target]))
+                    targets_seen.insert(*target);
+                    ("indirect:constant", None, Rc::new(BTreeSet::from([*target])))
                 }
                 Some(Origin::Table { location, targets, exhaustive }) => {
                     tables.insert(*location);
                     if *exhaustive { profile.table += 1 } else { profile.table_run += 1 }
-                    (if *exhaustive { "indirect:table" } else { "indirect:table_run" }, Some(*location), targets.iter().copied().collect())
+                    targets_seen.extend(targets.iter().copied());
+                    (if *exhaustive { "indirect:table" } else { "indirect:table_run" }, Some(*location), Rc::new(targets.iter().copied().collect()))
                 }
                 Some(Origin::Field(location)) => {
                     profile.field += 1;
@@ -214,12 +233,25 @@ pub(super) fn join(
                     };
                     let targets: BTreeSet<_> = values.into_iter().filter_map(|value| decode(site.transfer, value)).collect();
                     profile.uncorroborated += usize::from(targets.is_empty());
-                    ("indirect:field", Some(*location), targets)
+                    targets_seen.extend(targets.iter().copied());
+                    ("indirect:field", Some(*location), Rc::new(targets))
                 }
                 Some(Origin::Parameter(reg)) => {
                     profile.parameter += 1;
-                    let targets: BTreeSet<_> = params.get(&(function, *reg)).into_iter().flatten()
-                        .filter_map(|&value| decode(site.transfer, value)).collect();
+                    let key = (function, *reg, site.transfer);
+                    let targets = if let Some(targets) = decoded.get(&key) {
+                        Rc::clone(targets)
+                    } else {
+                        let values = params.get(&(function, *reg));
+                        parameter_values = parameter_values.saturating_add(values.map_or(0, BTreeSet::len));
+                        if parameter_values > MAX_FIELD_COMPARISONS {
+                            profile.join_limited += 1;
+                            continue;
+                        }
+                        let targets: BTreeSet<_> = values.into_iter().flatten().filter_map(|&value| decode(site.transfer, value)).collect();
+                        targets_seen.extend(targets.iter().copied());
+                        Rc::clone(decoded.entry(key).or_insert(Rc::new(targets)))
+                    };
                     profile.uncorroborated += usize::from(targets.is_empty());
                     ("indirect:param", None, targets)
                 }
@@ -228,6 +260,8 @@ pub(super) fn join(
                     continue;
                 }
             };
+            // Every evidenced target (in `targets_seen`) has an indirect caller, also when
+            // its edge is not written (no source provenance, or past the edge allowance).
             let Some(&source) = item.sources.get(&site.block) else {
                 profile.unsourced += 1;
                 continue;
@@ -238,7 +272,7 @@ pub(super) fn join(
             }
             written += targets.len();
             profile.edges += targets.len();
-            edges.entry(function).or_default().extend(targets.into_iter().map(|target| CallEdge {
+            edges.entry(function).or_default().extend(targets.iter().map(|&target| CallEdge {
                 target: target.into(),
                 kind: kind.into(),
                 source,
@@ -250,7 +284,16 @@ pub(super) fn join(
     profile.tables = tables.len();
     profile.fields = locations.len();
     (profile.evaluations, profile.evaluations_refused) = trampolines.counts();
-    (edges, profile)
+    Joined { edges, targets: targets_seen, profile }
+}
+
+/// The joined indirect-call evidence.
+pub(super) struct Joined {
+    /// Written edges by caller, at most `MAX_FUNCTION_EDGES` each.
+    pub edges: BTreeMap<Address, Vec<CallEdge>>,
+    /// Every evidenced target, including those of unwritten edges.
+    pub targets: BTreeSet<Address>,
+    pub profile: IndirectProfile,
 }
 
 #[cfg(test)]
@@ -260,23 +303,27 @@ mod tests {
     use ir_core::ast::ContextId;
 
     /// Review regression: a function's indirect edges are bounded, and a complete
-    /// table set is published whole or not at all.
+    /// table set is published whole or not at all; every evidenced target is still
+    /// reported (it has an indirect caller), also past the allowance.
     #[test]
     fn indirect_edges_per_function_are_bounded_by_whole_sites() {
         let at = |pc: u64| Address { context: ContextId(0), pc };
         let targets: Vec<Address> = (0..1024).map(|k| at(0x1_0000 + 4 * k)).collect();
         let location = Location { base: 0x0800_0000, stride: 4, count: Some(1024), bytes: 4, big_endian: false };
-        let sites = (0..5).map(|n| IndirectSite {
+        let mut sites: Vec<IndirectSite> = (0..5).map(|n| IndirectSite {
             block: BlockId(n),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Table { location, targets: targets.clone(), exhaustive: true }),
         }).collect();
-        let sources = (0..5).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
+        let late = at(0x9000);
+        sites.push(IndirectSite { block: BlockId(5), transfer: Some(Transfer::Context(ContextId(0))), origin: Some(Origin::Constant(late)) });
+        let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources })]);
-        let (edges, profile) = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
-        assert_eq!((profile.edges, profile.truncated), (4 * 1024, 1));
+        let Joined { edges, targets: seen, profile } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        assert_eq!((profile.edges, profile.truncated), (4 * 1024, 2));
         let sources: BTreeSet<Pc> = edges[&at(0x100)].iter().map(|e| e.source).collect();
         assert_eq!(sources.len(), 4, "the fifth site gets no edge rather than a subset");
+        assert!(seen.contains(&late) && !edges[&at(0x100)].iter().any(|e| Address::from(e.target) == late));
     }
 
     /// Review regression: the field join's store comparisons are bounded independently
@@ -292,7 +339,7 @@ mod tests {
             origin: Some(Origin::Field(Location::cell(0x0300_0000 + 4 * u64::from(n), 4, false))),
         }).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new() })]);
-        let (_, profile) = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
         assert!(profile.join_limited > 0 && profile.join_limited < 3000, "{profile:?}");
     }
 }

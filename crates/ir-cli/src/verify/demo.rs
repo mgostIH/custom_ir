@@ -97,14 +97,16 @@ pub(super) fn domain(name: &str, assume_aligned_loads: bool) -> Result<(&'static
     Ok((description, layer))
 }
 
-pub(super) struct Loaded {
-    pub binary: Function,
+pub(super) struct Loaded<B = Function> {
+    pub binary: B,
     pub spec: Function,
     pub contract: Contract,
     pub samples: SamplePlan,
     pub export: Option<export::Source>,
 }
 
+/// [`load_lifting`] with the demo's L0 lifted.
+#[cfg(test)]
 pub(super) fn load(
     name: &str,
     real: Option<&Path>,
@@ -114,6 +116,23 @@ pub(super) fn load(
     export_summary: bool,
     extra_results: bool,
 ) -> Result<Loaded, String> {
+    let Loaded { binary, spec, contract, samples, export } =
+        load_lifting(name, real, mutant, assume_aligned_loads, Some(lift_budget), export_summary, extra_results)?;
+    let binary = binary.ok_or("the demo's L0 was not lifted")?;
+    Ok(Loaded { binary, spec, contract, samples, export })
+}
+
+/// [`load`], lifting the demo's L0 only with a `lift_budget` (`None`: composition
+/// supplies the binary, so only the spec and contract are built).
+pub(super) fn load_lifting(
+    name: &str,
+    real: Option<&Path>,
+    mutant: bool,
+    assume_aligned_loads: bool,
+    lift_budget: Option<usize>,
+    export_summary: bool,
+    extra_results: bool,
+) -> Result<Loaded<Option<Function>>, String> {
     let demo = Demo::named(name)?;
     if export_summary { check_export(name)?; }
     let images = real.map(|dir| {
@@ -137,7 +156,7 @@ pub(super) fn load(
         kind.extra_result(libgcc).ok_or_else(|| format!("{name} in this image leaves no further result register exactly defined"))
     }).transpose()?;
     let cart = ExecutableRom::new(&elf, &rom)?;
-    let binary = elf_guest(&cart, ElfEntry::Symbol(name), Some(THUMB), assume_aligned_loads, lift_budget)?;
+    let binary = lift_budget.map(|budget| elf_guest(&cart, ElfEntry::Symbol(name), Some(THUMB), assume_aligned_loads, budget)).transpose()?;
     let table = if matches!(demo, Demo::Helper(Kind::Item)) {
         Some(ItemTable::read(&elf, &cart, entry, body_len)?)
     } else {
@@ -162,7 +181,7 @@ pub(super) fn load(
             checksum(&mut contract, entry.pc);
             samples = SamplePlan::Checksum;
             // Promote the ordinary-RAM guest to L1 without folding any image data.
-            ir_passes::canonicalize(&binary)?
+            binary.as_ref().map(ir_passes::canonicalize).transpose()?
         }
         Demo::Search => {
             search(&mut contract, assume_aligned_loads);

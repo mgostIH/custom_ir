@@ -328,6 +328,10 @@ fn an_unconstrained_wide_address_is_no_table() -> Result<(), String> {
     let top = Some(Indexed { base: 0, stride: 1, bounds: Some((u64::MAX, u64::MAX)) });
     assert_eq!(origin(&caller, Setup { indexed: top, ..Setup::default() })?,
         Some(Origin::Field(Location { base: u64::MAX, stride: 1, count: Some(1), bytes: 4, big_endian: false })));
+    // Cross-review regression: the full 64-bit index interval counts as unbounded.
+    let full = Some(Indexed { base: 0, stride: 1, bounds: Some((0, u64::MAX)) });
+    assert_eq!(origin(&caller, Setup { indexed: full, ..Setup::default() })?,
+        Some(Origin::Field(Location { base: 0, stride: 1, count: None, bytes: 4, big_endian: false })));
     Ok(())
 }
 

@@ -728,5 +728,13 @@ fn reachability_queries_witness_calls_and_accesses_and_stay_open_at_cuts() -> Re
     let clipped = ExactLimits { max_blocks: 1, ..limits };
     let error = reachable_access(&plain, &contract(0x10), clipped, None, high).expect_err("the budget cuts every path");
     assert!(error.contains("budget"), "{error}");
+    // Cross-review regression: reachability answers carry no DRAT certificate.
+    let drat = ExactLimits { drat: true, ..limits };
+    for error in [
+        reachable_call(&plain, &contract(0x10), drat).map(|_| ()).expect_err("DRAT mode refused"),
+        reachable_access(&plain, &contract(0x10), drat, None, high).map(|_| ()).expect_err("DRAT mode refused"),
+    ] {
+        assert!(error.contains("not DRAT-certified"), "{error}");
+    }
     Ok(())
 }

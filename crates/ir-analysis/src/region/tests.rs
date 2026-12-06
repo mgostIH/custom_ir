@@ -23,13 +23,44 @@ fn cfg(edges: &[&[u32]]) -> Function {
     parse(&source).expect("valid synthetic CFG")
 }
 
+fn region_tree(f: &Function) -> RegionTree {
+    RegionTree::build(f).expect("region tree within budget")
+}
+
+/// A bidirectional chain stays strongly connected after each chosen header is removed,
+/// so its nest retains bodies n, n - 1, ..., 2: the build refuses past its budget.
+#[test]
+fn deep_bidirectional_chain_exceeds_the_membership_budget() {
+    let n = 3_000_u32;
+    let edges: Vec<Vec<u32>> = (0..n).map(|b| match b {
+        0 => vec![1],
+        b if b + 1 == n => vec![b - 1],
+        b => vec![b - 1, b + 1],
+    }).collect();
+    let edges: Vec<&[u32]> = edges.iter().map(Vec::as_slice).collect();
+    let error = RegionTree::build(&cfg(&edges)).expect_err("quadratic nest");
+    assert!(error.contains("retained memberships"), "{error}");
+}
+
+/// Every block of a chain also branches to one common exit: the exit's immediate
+/// dominator walks each predecessor's chain back to the entry, so the fixpoint is
+/// quadratic and the build refuses past its step budget.
+#[test]
+fn a_chain_into_one_exit_exceeds_the_dominator_budget() {
+    let n = 12_000_u32;
+    let edges: Vec<Vec<u32>> = (0..n).map(|b| if b + 1 == n { vec![] } else { vec![b + 1, n - 1] }).collect();
+    let edges: Vec<&[u32]> = edges.iter().map(Vec::as_slice).collect();
+    let error = RegionTree::build(&cfg(&edges)).expect_err("quadratic dominators");
+    assert!(error.contains("dominators exceed"), "{error}");
+}
+
 fn ids(blocks: &[u32]) -> Vec<BlockId> {
     blocks.iter().copied().map(BlockId).collect()
 }
 
 #[test]
 fn straight_line_and_diamond() {
-    let line = RegionTree::build(&cfg(&[&[1], &[2], &[]]));
+    let line = region_tree(&cfg(&[&[1], &[2], &[]]));
     assert!(line.loops.is_empty());
     assert_eq!(
         line.acyclic_regions,
@@ -39,7 +70,7 @@ fn straight_line_and_diamond() {
         line.immediate_dominators,
         BTreeMap::from([(id(0), None), (id(1), Some(id(0))), (id(2), Some(id(1))),])
     );
-    let diamond = RegionTree::build(&cfg(&[&[1, 2], &[3], &[3], &[]]));
+    let diamond = region_tree(&cfg(&[&[1, 2], &[3], &[3], &[]]));
     assert_eq!(
         diamond.acyclic_regions,
         BTreeMap::from([(id(0), ids(&[0, 1, 2, 3]))])
@@ -52,7 +83,7 @@ fn straight_line_and_diamond() {
 #[test]
 fn three_nested_loops() {
     let f = cfg(&[&[1], &[2, 7], &[3, 6], &[4, 5], &[3], &[2], &[1], &[]]);
-    let tree = RegionTree::build(&f);
+    let tree = region_tree(&f);
     assert_eq!(tree.root_loops, ids(&[1]));
     for (header, body, latches, exit, children) in [
         (1, &[1, 2, 3, 4, 5, 6][..], &[6][..], 7, &[2][..]),
@@ -77,7 +108,7 @@ fn three_nested_loops() {
 #[test]
 fn multiple_latches_and_exits() {
     let f = cfg(&[&[1], &[2, 3], &[1, 4], &[1, 5], &[6], &[6], &[]]);
-    let tree = RegionTree::build(&f);
+    let tree = region_tree(&f);
     let loop_ = &tree.loops[&id(1)];
     assert_eq!(loop_.latches, ids(&[2, 3]));
     assert_eq!(loop_.normal_exits, [(id(2), id(4)), (id(3), id(5))]);
@@ -97,7 +128,7 @@ fn multiple_latches_and_exits() {
 
 #[test]
 fn shared_exit_of_distinct_loops() {
-    let tree = RegionTree::build(&cfg(&[&[1, 2], &[1, 3], &[2, 3], &[]]));
+    let tree = region_tree(&cfg(&[&[1, 2], &[1, 3], &[2, 3], &[]]));
     assert_eq!(tree.root_loops, ids(&[1, 2]));
     assert_eq!(tree.shared_exits, ids(&[3]));
     assert_eq!(tree.cross_jumped_tails, ids(&[1, 2, 3]));
@@ -105,7 +136,7 @@ fn shared_exit_of_distinct_loops() {
 
 #[test]
 fn irreducible_two_entry_loop() {
-    let tree = RegionTree::build(&cfg(&[&[1, 2], &[2], &[1, 3], &[]]));
+    let tree = region_tree(&cfg(&[&[1, 2], &[2], &[1, 3], &[]]));
     assert_eq!(tree.root_loops, ids(&[1]));
     let loop_ = &tree.loops[&id(1)];
     assert_eq!(loop_.headers, ids(&[1, 2]));
@@ -118,7 +149,7 @@ fn irreducible_two_entry_loop() {
 
 #[test]
 fn unreachable_predecessors_do_not_create_entries() {
-    let tree = RegionTree::build(&cfg(&[&[1], &[2], &[1, 4], &[2, 3], &[]]));
+    let tree = region_tree(&cfg(&[&[1], &[2], &[1, 4], &[2, 3], &[]]));
     assert_eq!(tree.root_loops, ids(&[1]));
     assert_eq!(tree.loops[&id(1)].headers, ids(&[1]));
     assert!(!tree.immediate_dominators.contains_key(&id(3)));
@@ -131,7 +162,7 @@ fn unreachable_predecessors_do_not_create_entries() {
 
 #[test]
 fn entry_self_loop_and_parallel_edges() {
-    let tree = RegionTree::build(&cfg(&[&[0, 0]]));
+    let tree = region_tree(&cfg(&[&[0, 0]]));
     let loop_ = &tree.loops[&id(0)];
     assert_eq!(loop_.headers, ids(&[0]));
     assert_eq!(loop_.body, ids(&[0]));
@@ -141,9 +172,9 @@ fn entry_self_loop_and_parallel_edges() {
     assert!(tree.cross_jumped_tails.is_empty());
     assert_eq!(tree.immediate_dominators[&id(0)], None);
 
-    let tree = RegionTree::build(&cfg(&[&[0, 1], &[]]));
+    let tree = region_tree(&cfg(&[&[0, 1], &[]]));
     assert_eq!(tree.loops[&id(0)].normal_exits, [(id(0), id(1))]);
-    let tree = RegionTree::build(&cfg(&[&[1], &[1, 2], &[3, 3], &[]]));
+    let tree = region_tree(&cfg(&[&[1], &[1, 2], &[3, 3], &[]]));
     assert_eq!(tree.acyclic_regions[&id(2)], ids(&[2, 3]));
     assert!(tree.shared_exits.is_empty());
 }
@@ -158,7 +189,7 @@ fn call_continuation_is_an_intraprocedural_edge() -> Result<(), String> {
         done: ret
     }",
     )?;
-    let tree = RegionTree::build(&f);
+    let tree = region_tree(&f);
     assert_eq!(tree.immediate_dominators[&id(2)], Some(id(1)));
     let loop_ = &tree.loops[&id(1)];
     assert_eq!(loop_.body, ids(&[1, 2]));
@@ -183,9 +214,9 @@ fn deterministic_and_read_only_in_l0_and_l1() -> Result<(), String> {
     )?;
     verify(&f)?;
     let snapshot = f.clone();
-    let first = RegionTree::build(&f);
+    let first = region_tree(&f);
     assert_eq!(f, snapshot);
-    assert_eq!(first, RegionTree::build(&f));
+    assert_eq!(first, region_tree(&f));
 
     let mut permuted = f.clone();
     permuted.blocks[0].insts.swap(0, 1);
@@ -198,9 +229,9 @@ fn deterministic_and_read_only_in_l0_and_l1() -> Result<(), String> {
     verify(&permuted)?;
     assert_eq!(
         format!("{first:?}"),
-        format!("{:?}", RegionTree::build(&permuted))
+        format!("{:?}", region_tree(&permuted))
     );
-    assert_eq!(first, RegionTree::build(&ir_passes::canonicalize(&f)?));
+    assert_eq!(first, region_tree(&ir_passes::canonicalize(&f)?));
     Ok(())
 }
 
@@ -307,7 +338,7 @@ fn random_cfg_dominance_matches_vertex_removal() {
             .map(|_| (0..next() % 3).map(|_| next() % n).collect())
             .collect();
         let f = cfg(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        let tree = RegionTree::build(&f);
+        let tree = region_tree(&f);
         let live = reachable(&f, id(0), |_| true);
         assert_eq!(
             tree.immediate_dominators
@@ -416,7 +447,7 @@ fn real_emerald_regions() -> Result<(), String> {
             .get(&entry)
             .ok_or_else(|| format!("could not recover {name}: {:?}", discovery.diagnostics))?;
         let start = Instant::now();
-        let tree = RegionTree::build(function);
+        let tree = region_tree(function);
         let elapsed = start.elapsed();
         let loops = tree.loops.len();
         let depth = loop_depth(&tree);

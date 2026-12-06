@@ -131,7 +131,8 @@ pub struct Scope<'a, 'i> {
     pub readonly: &'a ReadOnlyImage<'i>,
     pub frame: Option<&'a Frame>,
     /// Memory is ordinary byte RAM: a read sees the initial or last written bytes, not
-    /// a device's reply. A private `frame` asserts this too.
+    /// a device's reply. A private `frame` asserts this too. Only the dependence query
+    /// uses it (both runs share fixed-address entry bytes).
     pub ordinary_ram: bool,
     pub limits: Limits,
 }

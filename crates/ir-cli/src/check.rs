@@ -69,8 +69,9 @@ Inputs:
                            immutable bytes as ROM tables; --checkout DIR, else $POKEEMERALD_DIR
   --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
                            (which includes --ram)
-  --ram                    assume ordinary byte RAM: a read sees the initial or last written bytes,
-                           not a device's reply; --depends-on then equates fixed-address entry bytes
+  --ram                    (--depends-on) assume ordinary byte RAM: a read sees the initial or last
+                           written bytes, not a device's reply, so both runs share fixed-address
+                           entry bytes; the other queries do not use a memory contract
   --inline-depth N         (--real) inline direct calls to acyclic callees of at most 64 blocks, and
                            their calls, N levels deep (default 0: calls stay calls)
   --callee-summary DIR     (--real) substitute the exact callee summaries (L3 refinement receipts) of
@@ -536,8 +537,13 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject, readon
     } else {
         format!("inlined callees: {}", inlined.join(", "))
     };
-    let ram = if options.ordinary_ram || options.private_stack { "ordinary byte RAM" } else { "reads may be device replies" };
-    writeln!(out, "Contracts: image: {image}; private stack: {stack}; memory: {ram}; {calls}").map_err(w)?;
+    let depends = options.queries.iter().any(|query| matches!(query, Query::DependsOn(..)));
+    let ram = match (depends, options.ordinary_ram || options.private_stack) {
+        (true, true) => "; dependence memory: ordinary byte RAM",
+        (true, false) => "; dependence memory: reads may be device replies",
+        (false, _) => "",
+    };
+    writeln!(out, "Contracts: image: {image}; private stack: {stack}{ram}; {calls}").map_err(w)?;
     for line in summarized.iter().map(|call| &call.line).chain(retained) {
         writeln!(out, "  {line}").map_err(w)?;
     }
@@ -840,6 +846,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     }
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
+    }
+    if ordinary_ram && !queries.iter().any(|query| matches!(query, Query::DependsOn(..))) {
+        return Err("--ram applies to --depends-on only (the other queries use no memory contract)".into());
     }
     Ok(Some(Options { source, queries, limits, emit_ir, private_stack, ordinary_ram, inline_depth, summaries }))
 }

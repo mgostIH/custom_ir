@@ -194,8 +194,8 @@ impl SliceGraph {
 
     fn walk_roots(&self, roots: Vec<NodeId>, forward: bool) -> Slice {
         let mut slice = Slice::default();
-        let mut seen: HashSet<NodeId> = roots.iter().copied().collect();
-        let mut todo = roots;
+        let mut seen: HashSet<NodeId> = HashSet::with_capacity(roots.len());
+        let mut todo: Vec<NodeId> = roots.into_iter().filter(|&root| seen.insert(root)).collect();
         while let Some(id) = todo.pop() {
             let node = &self.nodes[id];
             match node.label {

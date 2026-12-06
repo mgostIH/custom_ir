@@ -40,8 +40,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     let mut narrowed = None;
     // An exported receipt's parametricity query and `--callee-summary` use the proof's limits.
     let exact_limits = match &options.check {
-        Check::Exact { limits, .. } => *limits,
-        Check::Differential(_) | Check::Replay { .. } => ir_sat::spec::ExactLimits::default(),
+        Check::Exact { limits, .. } | Check::Replay { limits, .. } => *limits,
+        Check::Differential(_) => ir_sat::spec::ExactLimits::default(),
     };
     // `--callee-summary`: the ELF and ROM bytes and the symbol to compose.
     let mut composed = None;
@@ -66,8 +66,10 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             // An explicit real checkout must exist; the embedded fixture is never substituted.
             let checkout = real.map(|dir| gba_image::checkout(dir.map(Path::to_path_buf))).transpose()?;
             let checkout = checkout.as_deref();
-            let demo::Loaded { binary, spec, mut contract, samples, export } = demo::load(
-                name, checkout, mutant, aligned, options.lift_budget, options.export_summary.is_some(), extra_results,
+            // Composition supplies the binary: the linked L0 is then not lifted.
+            let lift_budget = options.callee_summary.is_none().then_some(options.lift_budget);
+            let demo::Loaded { binary, spec, mut contract, samples, export } = demo::load_lifting(
+                name, checkout, mutant, aligned, lift_budget, options.export_summary.is_some(), extra_results,
             )?;
             if options.callee_summary.is_some() {
                 let dir = checkout.ok_or("--callee-summary requires --real")?;
@@ -88,12 +90,13 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 writeln!(out, "Entry range: r{} in {lo:#x}..={hi:#x} (narrowed domain)", register.0)?;
             }
             if inductive {
-                contract.loops = demo::loop_annotations(name, checkout, &binary, invariant, houdini)?;
+                let binary = binary.as_ref().ok_or("--inductive needs the lifted L0")?;
+                contract.loops = demo::loop_annotations(name, checkout, binary, invariant, houdini)?;
                 let heads: Vec<String> = contract.loops.iter().map(|a| format!("bb{}", a.header)).collect();
                 let what = if houdini { "core relations" } else { "invariants" };
                 writeln!(out, "Loops: built-in {what} at cut points {}", heads.join(", "))?;
             }
-            (Some(binary), spec, contract, samples, export)
+            (binary, spec, contract, samples, export)
         }
     };
     let (mut fallbacks, mut windows) = (BTreeMap::new(), Vec::new());
@@ -171,7 +174,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             let keep = |&(reg, value): &(ir_core::ast::RegId, u64)| narrowed.as_ref().is_none_or(|(r, range)| *r != reg || range.contains(&value));
             (differential_with_register_cases(&binary, &spec, &contract, test, |case| samples.overrides(case).filter(keep)), None, Some(test.seed))
         }
-        Check::Replay { file, block_budget } => {
+        Check::Replay { file, block_budget, .. } => {
             let inputs = contract::replay_case(file, &contract, aligned)?;
             let (binary_outputs, spec_outputs) = replay(&binary, &spec, &contract, &inputs, block_budget)
                 .map_err(|error| format!("INCONCLUSIVE: {error}"))?;
@@ -824,6 +827,20 @@ entry:
         let r0 = u64::from_str_radix(witness.split(',').next().unwrap_or_default(), 16)?;
         assert!(r0 > 0x100, "the witness violates the receipt's precondition: {out}");
         assert!(out.contains("Witness memory 0x"), "the witness names its symbolic RAM: {out}");
+        // Cross-review regression: a composed counterexample replays through the same
+        // composition, as its message instructs.
+        let witness = tmp.path("mutant.json");
+        let (status, out) = run(&[&getter[..], &[&exact, "--mutant", "--counterexample", &witness]].concat())?;
+        assert_eq!(status, Outcome::Counterexample, "{out}");
+        let (status, out) = run(&[&getter[..], &[&exact, "--mutant", "--replay", &witness]].concat())?;
+        assert_eq!(status, Outcome::Counterexample, "{out}");
+        assert!(out.contains("Composed: GetItemHoldEffect") && out.contains("REPLAY COUNTEREXAMPLE"), "{out}");
+        let (status, out) = run(&[&getter[..], &[&exact, "--replay", &witness]].concat())?;
+        assert!(status == Outcome::Success && out.contains("REPLAY MATCH"), "{out}");
+        // The composed replay's obligations take the proof's --max-* limits.
+        let (status, out) = run(&[&getter[..], &[&exact, "--replay", &witness, "--max-bytes", "131072"]].concat())?;
+        assert!(status == Outcome::Success && out.contains("REPLAY MATCH"), "{out}");
+        assert!(run(&[&getter[..], &[&exact, "--replay", &witness, "--proof-dir", &tmp.path("drat")]].concat()).is_err());
 
         let demo::Loaded { binary, spec, mut contract, export, .. } =
             demo::load("__udivsi3", Some(Path::new(checkout)), false, false, 4096, true, true)?;
@@ -852,6 +869,7 @@ entry:
             &["--demo", "GetItemHoldEffect", "--callee-summary", &exact][..],
             &[&getter[..], &[&exact, "--fuzz"]].concat(),
             &["--demo", "__modsi3", "--real", "--checkout", checkout, "--inductive", "--callee-summary", &udiv],
+            &[&getter[..], &[&exact, "--proof-dir", &tmp.path("drat")]].concat(),
         ] {
             assert!(run(args).is_err(), "{args:?}");
         }

@@ -1081,16 +1081,16 @@ fn build_cached(
     profile.canonical_cache = cache.finish();
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
-    let (indirect, counts) = codeptr::join(&collected, &evaluations, &known_entry);
-    for (a, edges) in indirect {
-        // Continuation reads are not analyzed at indirect call sites: caller-dead
-        // conclusions for their targets would not cover these known callers.
-        for edge in &edges {
-            caller_use.entry(edge.target.into()).or_default().incomplete = true;
-        }
+    let joined = codeptr::join(&collected, &evaluations, &known_entry);
+    // Continuation reads are not analyzed at indirect call sites: caller-dead
+    // conclusions for their targets would not cover these callers, written or not.
+    for &target in &joined.targets {
+        caller_use.entry(target).or_default().incomplete = true;
+    }
+    for (a, edges) in joined.edges {
         catalog[indices[&a]].wire.calls.extend(edges);
     }
-    profile.indirect = counts;
+    profile.indirect = joined.profile;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
     Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
 }
