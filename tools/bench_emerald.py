@@ -23,6 +23,31 @@ def digest(path: Path, algorithm: str) -> str:
         return hashlib.file_digest(f, algorithm).hexdigest()
 
 
+def sweep(binary, checkout, receipts, callers):
+    """A guarded replacement is an application even if its fallback is reachable."""
+    applied = dict.fromkeys(HELPERS, 0)
+    guarded = dict.fromkeys(HELPERS, 0)
+    refused, inconclusive = [], []
+    for name, (ctx, address) in callers:
+        cmd = [binary, 'check', '--real', '--checkout', checkout, '--entry', hex(address | int(ctx == 1)),
+               '--private-stack', '--callee-summary', receipts, '--emit-ir', '--format', 'json']
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        record = json.loads(r.stdout) if r.stdout else {}
+        if record.get('verdict') not in ('holds', 'unknown', 'refuted'):
+            refused.append({'name': name, 'entry': [ctx, address], 'error': record.get('error') or r.stderr})
+            continue
+        if r.returncode:
+            inconclusive.append({'name': name, 'entry': [ctx, address], 'verdict': record['verdict']})
+        for line in record['report'].splitlines():
+            if line.startswith('  summary of ') and ' applied (' in line:
+                helper = line.split()[2]
+                if helper in applied:
+                    applied[helper] += 1
+                    guarded[helper] += '; guarded:' in line
+    return {'selected': len(callers), 'applied': applied, 'guarded': guarded,
+            'inconclusive_callers': inconclusive, 'refused': refused}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ('bin', 'checkout', 'index', 'out'):
@@ -74,15 +99,7 @@ def main():
                 '--export-summary', receipts]) for name in HELPERS]
             ok &= all(exported)
             if not all(exported): continue
-            applied = dict.fromkeys(HELPERS, 0); refused = []
-            for name, pc in callers[:args.limit_callers]:
-                ctx, address = pc
-                cmd = [args.bin, 'check','--real','--checkout',args.checkout,'--entry',hex(address | int(ctx == 1)),'--private-stack','--callee-summary',receipts,'--emit-ir']
-                r = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if r.returncode: refused.append({'name':name,'entry':pc,'error':r.stderr}); continue
-                for helper in HELPERS:
-                    applied[helper] += sum(line.startswith('  summary of '+helper+' at ') and ' applied (' in line for line in r.stdout.splitlines())
-            summary[variant] = {'selected':len(callers[:args.limit_callers]), 'applied':applied,'refused':refused}
+            summary[variant] = sweep(args.bin, args.checkout, receipts, callers[:args.limit_callers])
     (args.out/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
     return int(not ok)
 
