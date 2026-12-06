@@ -145,6 +145,60 @@ fn division_helpers_match_native_edges_then_reject_bad_zero_specs() -> Result<()
 }
 
 #[test]
+fn division_extra_receipt_drops_entry_r2_only_for_a_nonzero_divisor() -> Result<(), String> {
+    use super::super::cli::EntryRange;
+
+    for (kind, dividend, quotient, magnitude) in [
+        (Kind::UnsignedDiv, 39, 13, 13),
+        (Kind::SignedDiv, 0xffff_ffd9, 0xffff_fff3, 13),
+    ] {
+        for (domain, needs_r2) in [
+            (None, true),
+            (Some((R0, 1, 0xffff_ffff)), true),
+            (Some((R1, 0, 7)), true),
+            (Some((R1, 1, 0xffff_ffff)), false),
+        ] {
+            let range = domain.map(|(register, lo, hi)| EntryRange { register, lo, hi });
+            let scope = ExtraResults::new(true, range).expect("extra result requested");
+            let extra = kind.extra_result(true, scope).expect("helper has extra result");
+            let spec = text::parse(extra.spec)?;
+            let mut contract = Contract::default();
+            helper_state(&mut contract, ROM, kind.private_bytes(true), kind.clobbers());
+            let (projection, footprint) = summary_contract(Demo::Helper(kind), None, &contract, kind.plan(), false, Some(extra))?;
+            let source = export::Source {
+                name: String::new(), entry: Address { pc: ROM, context: THUMB }, body_len: 0,
+                rom: Vec::new(), catalog: Default::default(), spec_text: extra.spec.to_owned(), projection, footprint,
+            }.exact(domain.map(|(r, lo, hi)| (r, lo..=hi)), "test", "test")?;
+
+            let parameters = if needs_r2 { &[0, 1, 2][..] } else { &[0, 1][..] };
+            assert_eq!(spec.params.len(), parameters.len());
+            assert!(source.projection.parameters.iter().map(|p| p.register).eq(parameters.iter().copied()));
+            assert_eq!(source.footprint.register_reads, parameters);
+            assert!(source.projection.results.iter().map(|r| r.register).eq([0, 2]));
+            let precondition: Vec<_> = domain.into_iter().map(|(r, lo, hi)| bounded(r, lo, hi)).collect();
+            assert_eq!(source.projection.preconditions, precondition);
+
+            // Run the exported scalar spec, including the full-domain r2 passthrough.
+            let observe = |divisor| {
+                let mut args = vec![word(dividend), word(divisor)];
+                if needs_r2 { args.push(word(0xdead_beef)); }
+                let case = Contract {
+                    binary_args: args.iter().cloned().map(Source::Constant).collect(),
+                    spec_args: args.into_iter().map(Source::Constant).collect(),
+                    outputs: vec![(Output::Return(0), Output::Return(0)), (Output::Return(1), Output::Return(1))],
+                    ..Contract::default()
+                };
+                let (_, result) = replay(&spec, &spec, &case, &fixture_case(&case), 32)?;
+                Ok::<_, String>(result.outputs)
+            };
+            assert_eq!(observe(3)?, [word(quotient), word(magnitude)]);
+            if needs_r2 { assert_eq!(observe(0)?, [word(0), word(0xdead_beef)]); }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn hold_effect_dispatches_to_sanitizer_and_reads_table() -> Result<(), String> {
     for name in ["SanitizeItemId", "GetItemHoldEffect"] {
         let Loaded { binary, spec, contract, samples, .. } = load(name, None, false, false, 4096, false, false)?;

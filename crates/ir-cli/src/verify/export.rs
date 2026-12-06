@@ -1,22 +1,22 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
-use arch_gba::AAPCS;
-use gba_image::rom_bytes;
+use arch_gba::{AAPCS, LR, PC, SP, T};
+use gba_image::{ExecutableRom, parse_elf, rom_bytes};
 use ir_analysis::project::{
-    Manifest, Project, SummaryContract, SummaryFootprint, SummaryStack, ValueConstraint, ValuePrecondition, Verification,
-    VerifiedSummary,
+    BoundSummary, ByteRange, Manifest, Project, RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack,
+    ValueConstraint, ValuePrecondition, Verification, VerifiedSummary,
 };
 use ir_core::{
-    ast::{Function, RegId},
+    ast::{Function, Op, Operand, RegId},
     provenance::Address,
 };
-use ir_sat::spec::{Contract, ExactLimits};
+use ir_sat::spec::{BinaryExit, Bus, Contract, ExactLimits, Output, RegionKind, Source as Input, WordInit};
 
 pub(super) struct Source {
     pub name: String,
@@ -89,6 +89,299 @@ impl Source {
             project.bind_summaries(&rom, "gba", "aapcs", &AAPCS, fetch).map(|_| ())
         })?;
         Ok(summary)
+    }
+}
+
+/// The receipt of an exact proof of the ELF function `symbol` under a supplied verify
+/// `contract` (`verify --elf --rom --symbol --export-summary`). A receipt is applied at
+/// every caller, so each restriction the contract places on the entry state is retained
+/// as a caller precondition (a narrowed or fixed spec parameter), shown irrelevant (a
+/// non-parameter register the guest never reads before writing; PC and Thumb state fixed
+/// to the entry, which every same-mode call establishes; SP and LR, which
+/// [`Source::parametric`] generalizes after the proof), or refused by name. Memory must be
+/// arbitrary except read-only bytes equal to the image's immutable ones; a private window
+/// must end at the fixed SP and be entirely arbitrary (SP relocation does not generalize
+/// stack contents).
+pub(super) fn from_contract(
+    elf: &[u8], rom: Vec<u8>, symbol: &str, binary: &Function, spec: &Function, spec_text: String, contract: &Contract,
+) -> Result<Source, String> {
+    // Widths, regions and the interface first: what follows assumes them valid.
+    contract.validate(binary, spec)?;
+    let (entry, body_len, catalog) = {
+        let elf = parse_elf(elf)?;
+        let cartridge = ExecutableRom::new(&elf, &rom)?;
+        let entry = cartridge.select(&[symbol.to_owned()], &[], None)?.roots[0];
+        let catalog = cartridge.function_catalog();
+        let body_len = catalog.get(&entry).map(|(_, len)| *len)
+            .ok_or_else(|| format!("{symbol} is not an executable ELF function with a size"))?;
+        contract_rom_bytes(contract, cartridge.readonly())?;
+        (entry, body_len, catalog)
+    };
+    if contract.binary_bus != Bus::Gba {
+        return Err("the contract's binary bus is flat; receipts are applied on the GBA bus".into());
+    }
+    if !matches!(contract.binary_exit, BinaryExit::Indirect(_)) {
+        return Err("receipts need the machine return: declare an indirect binary exit to the fixed LR".into());
+    }
+    if !contract.binary_args.is_empty() {
+        return Err("binary_args have no receipt form: a lifted ELF function reads registers".into());
+    }
+    let fixed = |register: RegId| match contract.registers.get(&register) {
+        Some(WordInit::Fixed(bits)) => Some(bits.low_u64()),
+        Some(WordInit::Range { .. }) | None => None,
+    };
+    let sp = fixed(SP).ok_or("the proof must fix SP: the private window and the parametricity check are relative to it")?;
+    // Spec parameters: registers, each narrowed or fixed domain retained as a guard.
+    let mut parameters = Vec::new();
+    let mut preconditions = Vec::new();
+    for (index, (source, param)) in contract.spec_args.iter().zip(&spec.params).enumerate() {
+        let &Input::Register(register) = source else {
+            return Err(format!("spec argument {index} is not a register; a receipt binds spec parameters to registers"));
+        };
+        if parameters.iter().any(|b: &RegisterBinding| b.register == register.0) {
+            return Err(format!("r{} binds two spec parameters", register.0));
+        }
+        let width = param.width.bits();
+        if width > 64 {
+            return Err(format!("spec parameter {index} is {width} bits wide; receipt parameter ranges hold at most 64"));
+        }
+        let (lo, hi) = match contract.registers.get(&register) {
+            Some(WordInit::Range { width: w, lo, hi }) if w.bits() == width => (*lo, *hi),
+            Some(WordInit::Fixed(bits)) if bits.width().bits() == width => (bits.low_u64(), bits.low_u64()),
+            Some(_) => return Err(format!("r{}'s entry domain width differs from spec parameter {index}", register.0)),
+            None => return Err(format!("spec parameter register r{} has no entry domain", register.0)),
+        };
+        if lo != 0 || hi != u64::MAX >> (64 - width) {
+            preconditions.push(ValuePrecondition { register: register.0, width, constraint: ValueConstraint::UnsignedRange { min: lo, max: hi } });
+        }
+        parameters.push(RegisterBinding { register: register.0, width });
+    }
+    if contract.spec_args.len() != spec.params.len() {
+        return Err("the contract's spec arguments do not match the spec's parameters".into());
+    }
+    // Results: register outputs bound to the spec's returns, in order.
+    let mut by_return = BTreeMap::new();
+    for (binary_place, spec_place) in &contract.outputs {
+        let (Output::Register(register), Output::Return(index)) = (binary_place, spec_place) else {
+            return Err(format!("output {binary_place:?} -> {spec_place:?} has no receipt form: results bind registers to spec returns"));
+        };
+        if by_return.insert(*index, *register).is_some() {
+            return Err(format!("spec return {index} is observed twice"));
+        }
+    }
+    if by_return.keys().copied().ne(0..spec.returns.len()) {
+        return Err("every spec return must be bound to exactly one register output".into());
+    }
+    let results: Vec<RegisterBinding> = by_return.values().zip(&spec.returns)
+        .map(|(register, width)| RegisterBinding { register: register.0, width: width.bits() }).collect();
+    // Every other restricted register: implied by the call, irrelevant, or refused. A
+    // result the guest may leave unchanged observes its entry value at the exit.
+    let (reads, written_at_exit) = register_flow(binary);
+    let mut unread = Vec::new();
+    for (&register, init) in &contract.registers {
+        let restricted = match init {
+            WordInit::Fixed(bits) => Some(format!("fixes r{} to {:#x}", register.0, bits.low_u64())),
+            WordInit::Range { width, lo, hi } => (*lo != 0 || *hi != u64::MAX >> (64 - width.bits()))
+                .then(|| format!("narrows r{} to {lo:#x}..={hi:#x}", register.0)),
+        };
+        let Some(restriction) = restricted else { continue };
+        if parameters.iter().any(|b| b.register == register.0) || register == SP || register == LR {
+            continue;
+        }
+        if register == PC && fixed(PC) == Some(entry.pc) || register == T && fixed(T) == Some(u64::from(entry.context.0)) {
+            continue;
+        }
+        if contract.preserved.contains(&register) {
+            return Err(format!(
+                "the contract {restriction} and preserves it, but a receipt would claim r{} preserved for every caller value; widen its domain",
+                register.0
+            ));
+        }
+        if reads.contains(&register) {
+            return Err(format!(
+                "the contract {restriction}, which the guest reads; a receipt cannot generalize it (make it a spec parameter or widen its domain)"
+            ));
+        }
+        if results.iter().any(|b| b.register == register.0) && !written_at_exit.contains(&register) {
+            return Err(format!(
+                "the contract {restriction}, which the guest may return unchanged as a result; a receipt cannot generalize it"
+            ));
+        }
+        unread.push(format!("r{}", register.0));
+    }
+    // Memory: a private window ending at SP, read-only bytes, and arbitrary RAM.
+    let (mut below_sp, mut memory_reads, mut memory_writes) = (0u64, Vec::new(), Vec::new());
+    for region in &contract.regions {
+        let end = region.base.checked_add(region.bytes.len() as u64)
+            .ok_or_else(|| format!("the region at {:#x} reaches the end of the address space", region.base))?;
+        let (start, end) = (region.base, end);
+        let fixed_byte = region.bytes.iter().position(|byte| byte.free != 0xff).map(|at| start + at as u64);
+        match region.kind {
+            RegionKind::MmioWrite => {
+                return Err(format!("the contract monitors MMIO writes at {start:#010x}; device effects have no receipt form"));
+            }
+            RegionKind::Ram if end == sp => {
+                if let Some(at) = fixed_byte {
+                    return Err(format!(
+                        "the contract fixes private stack byte SP-{:#x}; SP relocation does not generalize stack contents",
+                        sp - at
+                    ));
+                }
+                below_sp = end - start;
+            }
+            RegionKind::ObservedRam if end == sp => return Err("an observed private stack window has no receipt form".into()),
+            RegionKind::Ram | RegionKind::ObservedRam => {
+                if let Some(at) = fixed_byte {
+                    return Err(format!(
+                        "the contract fixes RAM byte {at:#010x}; a receipt holds for every caller's memory, so it must be arbitrary"
+                    ));
+                }
+                memory_reads.push(ByteRange { start, end });
+                memory_writes.push(ByteRange { start, end });
+            }
+            // Fixed read-only bytes were checked against the image's immutable ones.
+            RegionKind::ReadOnly => memory_reads.push(ByteRange { start, end }),
+        }
+    }
+    let stack = if below_sp == 0 { SummaryStack::None } else { SummaryStack::AbiPrivate { below_sp } };
+    spec_reads_within(spec, &memory_reads)?;
+    // May-clobbers: every register the guest writes and the contract does not preserve or
+    // map as a result, and the PC the return changes.
+    let result_registers: BTreeSet<u16> = results.iter().map(|b| b.register).collect();
+    let preserved: BTreeSet<u16> = contract.preserved.iter().map(|r| r.0).collect();
+    let written = binary.blocks.iter().flat_map(|b| &b.insts)
+        .filter_map(|inst| if let Op::WriteReg(register, _) = inst.op { Some(register.0) } else { None })
+        .chain([PC.0]);
+    let clobbers: Vec<u16> = written.collect::<BTreeSet<_>>().into_iter()
+        .filter(|r| !result_registers.contains(r) && !preserved.contains(r)).collect();
+    if let Some(r) = clobbers.iter().find(|&&r| r == SP.0 || AAPCS.callee_saved.contains(&RegId(r))) {
+        return Err(format!("the guest writes r{r}, which the ABI preserves but the contract does not; add it to \"preserved\""));
+    }
+    let register_reads: Vec<u16> = parameters.iter().map(|b| b.register)
+        .chain(reads.iter().filter(|&&r| r != PC && r != T && contract.registers.contains_key(&r)).map(|r| r.0))
+        .collect::<BTreeSet<_>>().into_iter().collect();
+    let register_writes = result_registers.iter().chain(&clobbers).copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let span = |r: &[ByteRange]| r.iter().map(|r| format!("[{:#010x},{:#010x})", r.start, r.end)).collect::<Vec<_>>().join(" ");
+    let mut domain = format!(
+        "{symbol} under a supplied verify contract: parameters {}; results {}; GBA bus",
+        names(parameters.iter().map(|b| b.register)), names(results.iter().map(|b| b.register)),
+    );
+    for p in &preconditions {
+        if let ValueConstraint::UnsignedRange { min, max } = p.constraint {
+            domain.push_str(&format!("; precondition r{} in {min:#x}..={max:#x}", p.register));
+        }
+    }
+    if below_sp != 0 {
+        domain.push_str(&format!("; the {below_sp} bytes directly below entry SP are aligned, writable, disjoint, ABI-private and unobserved"));
+    }
+    if !memory_reads.is_empty() { domain.push_str(&format!("; may read {}", span(&memory_reads))); }
+    if !memory_writes.is_empty() { domain.push_str(&format!("; may write {} (not specified by the spec)", span(&memory_writes))); }
+    if !unread.is_empty() { domain.push_str(&format!("; the proof fixed {} but the guest never reads their entry values", unread.join(", "))); }
+    domain.push_str("; remaining caller-saved state is not an output");
+    let projection = SummaryContract {
+        domain, test_domain: String::new(), parameters, results, preserved: preserved.into_iter().collect(), clobbers,
+        preconditions, stack, bus: SummaryBus::Gba,
+    };
+    let footprint = SummaryFootprint { register_reads, register_writes, memory_reads, memory_writes, ..SummaryFootprint::default() };
+    Ok(Source { name: symbol.to_owned(), entry, body_len, rom, catalog, spec_text, projection, footprint })
+}
+
+fn names(registers: impl Iterator<Item = u16>) -> String {
+    let names: Vec<String> = registers.map(|r| format!("r{r}")).collect();
+    if names.is_empty() { "none".into() } else { names.join(", ") }
+}
+
+/// Registers some path from `f`'s entry reads before writing (their entry values can
+/// matter to the proof), and those written on every path to every exit.
+fn register_flow(f: &Function) -> (BTreeSet<RegId>, BTreeSet<RegId>) {
+    // Registers written on every path to each block's entry; `None` until reached.
+    let mut written: Vec<Option<BTreeSet<RegId>>> = vec![None; f.blocks.len()];
+    let (mut reads, mut at_exit): (BTreeSet<RegId>, Option<BTreeSet<RegId>>) = (BTreeSet::new(), None);
+    let Some(first) = written.first_mut() else { return (reads, BTreeSet::new()) };
+    *first = Some(BTreeSet::new());
+    let mut pending = VecDeque::from([0]);
+    while let Some(n) = pending.pop_front() {
+        let mut set = written[n].clone().expect("a queued block was reached");
+        for inst in &f.blocks[n].insts {
+            if let Op::ReadReg(register, _) = inst.op {
+                if !set.contains(&register) { reads.insert(register); }
+            } else if let Op::WriteReg(register, _) = inst.op {
+                set.insert(register);
+            }
+        }
+        let mut edges = f.blocks[n].term.edges().peekable();
+        if edges.peek().is_none() {
+            at_exit = Some(at_exit.map_or_else(|| set.clone(), |old| old.intersection(&set).copied().collect()));
+        }
+        for edge in edges {
+            let to = edge.block.0 as usize;
+            let next = match &written[to] {
+                None => set.clone(),
+                Some(old) => old.intersection(&set).copied().collect(),
+            };
+            if written[to].as_ref() != Some(&next) {
+                written[to] = Some(next);
+                pending.push_back(to);
+            }
+        }
+    }
+    (reads, at_exit.unwrap_or_default())
+}
+
+/// A spec memory read must be at a fixed address inside the declared read envelope:
+/// export generalizes the guest's SP, not an address in the spec, so a spec read of
+/// the proof's private window (or anything else outside the envelope) refuses, as does
+/// a spec store or a computed spec address.
+fn spec_reads_within(spec: &Function, envelope: &[ByteRange]) -> Result<(), String> {
+    let constants: BTreeMap<_, u64> = spec.blocks.iter().flat_map(|b| &b.insts)
+        .filter_map(|inst| if let Op::Const(bits) = &inst.op { Some((inst.results.first()?.id, bits.low_u64())) } else { None })
+        .collect();
+    for inst in spec.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::WriteMem(_) = inst.op {
+            return Err("the spec writes memory; a receipt's spec is a scalar function of its parameters".into());
+        }
+        let Op::ReadMem(access) = inst.op else { continue };
+        let address = match inst.args.first() {
+            Some(Operand::Imm(bits)) => Some(bits.low_u64()),
+            Some(Operand::Value(id)) => constants.get(id).copied(),
+            None => None,
+        }.ok_or("the spec reads memory at a computed address; only fixed spec addresses inside the read envelope export")?;
+        let end = address.checked_add(u64::from(access.width.bits() / 8)).ok_or("spec read wraps the address space")?;
+        if !envelope.iter().any(|r| r.start <= address && end <= r.end) {
+            return Err(format!("the spec reads {address:#010x}, outside the contract's arbitrary or immutable read regions"));
+        }
+    }
+    Ok(())
+}
+
+/// Fixed bits of every read-only contract byte inside the image's immutable spans must
+/// equal the image's: elsewhere fixed read-only bytes are a restriction on the caller's
+/// memory, refused.
+fn contract_rom_bytes(contract: &Contract, spans: &[(u64, &[u8])]) -> Result<(), String> {
+    for region in contract.regions.iter().filter(|r| r.kind == RegionKind::ReadOnly) {
+        for (offset, byte) in region.bytes.iter().enumerate() {
+            // Validated regions end at or below the top of the address space.
+            let address = region.base + offset as u64;
+            if byte.free == 0xff { continue; }
+            let image = spans.iter().find_map(|&(start, bytes)| bytes.get(usize::try_from(address.checked_sub(start)?).ok()?));
+            if image.is_none_or(|&image| image & !byte.free != byte.value) {
+                return Err(format!(
+                    "the contract fixes read-only byte {address:#010x}, which the image does not hold immutably with that value; a receipt holds for every caller's memory"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `check`/`verify --callee-summary` (the L3 ABI-private projection) can
+/// substitute the written receipt at direct calls: exportable is not substitutable.
+pub(super) fn substitution(receipt: &VerifiedSummary, spec: &Function) -> String {
+    let bound = BoundSummary { record: receipt.clone(), spec: spec.clone() };
+    match ir_analysis::l3::substitutable(&bound, &AAPCS) {
+        Ok(()) if receipt.contract.preconditions.is_empty() => "Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls".into(),
+        Ok(()) => "Substitution: check/verify --callee-summary substitute this receipt at same-mode direct calls, behind its precondition guard".into(),
+        Err(reason) => format!("Substitution: exported, but L3 substitution keeps calls to it ({reason})"),
     }
 }
 
@@ -200,4 +493,164 @@ impl Drop for Pending {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() { let _ = fs::remove_file(path); }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use ir_core::ast::{Bits, ContextId, Width};
+    use ir_sat::spec::{Byte, Region};
+
+    use super::*;
+
+    const ELF: &[u8] = include_bytes!("data/thumb.elf");
+    const STACK_TOP: u64 = 0x0300_7f00;
+    const IDENTITY: &str = "fn @id(%x: bv32) -> bv32 { entry: ret %x }";
+
+    fn image() -> Vec<u8> {
+        super::super::demo::fixture_rom(&parse_elf(ELF).expect("fixture ELF")).expect("fixture ROM")
+    }
+
+    /// An ABI receipt's verify contract: r0 to r0, fixed SP and LR, an arbitrary 4-byte
+    /// private window, callee-saved registers and SP preserved.
+    fn contract() -> Contract {
+        let mut c = Contract {
+            binary_bus: Bus::Gba, binary_exit: BinaryExit::Indirect(Address { pc: 0x0800_ff00, context: ContextId(1) }),
+            ..Contract::default()
+        };
+        for r in 0..=12 {
+            c.registers.insert(RegId(r), WordInit::Range { width: Width::B32, lo: 0, hi: u64::from(u32::MAX) });
+        }
+        c.registers.insert(SP, WordInit::Fixed(Bits::from_u64(Width::B32, STACK_TOP)));
+        c.registers.insert(LR, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0800_ff01)));
+        c.regions.push(Region { base: STACK_TOP - 4, bytes: vec![Byte::ANY; 4], kind: RegionKind::Ram });
+        c.spec_args = vec![Input::Register(RegId(0))];
+        c.outputs = vec![(Output::Register(RegId(0)), Output::Return(0))];
+        c.preserved = (4..=11).map(RegId).chain([SP]).collect();
+        c
+    }
+
+    fn export(guest: &str, contract: &Contract) -> Result<Source, String> {
+        let binary = ir_core::text::parse(guest).expect("guest parses");
+        let spec = ir_core::text::parse(IDENTITY).expect("spec parses");
+        from_contract(ELF, image(), "__udivsi3", &binary, &spec, IDENTITY.into(), contract)
+    }
+
+    fn fix(c: &mut Contract, register: u16, value: u64) {
+        c.registers.insert(RegId(register), WordInit::Fixed(Bits::from_u64(Width::B32, value)));
+    }
+
+    /// Addendum acceptance: a contract fixing r4 = 0 proves "r4 preserved" for a guest
+    /// that writes 0 to r4, which says nothing about other caller values of r4.
+    #[test]
+    fn fixed_preserved_register_is_refused_not_generalized() {
+        let guest = "fn @g() -> () { entry:\n write_reg[4, bv32] 0:bv32\n ret }";
+        let mut c = contract();
+        fix(&mut c, 4, 0);
+        let error = export(guest, &c).map(|_| ()).expect_err("r4's fixed value cannot be generalized");
+        assert!(error.contains("fixes r4") && error.contains("preserved"), "{error}");
+        let source = export(guest, &contract()).expect("an arbitrary r4 generalizes");
+        assert!(source.projection.preserved.contains(&4));
+    }
+
+    /// Addendum acceptance: a guest reading a private stack byte before writing it, under
+    /// a contract fixing that byte, holds only for that stack content.
+    #[test]
+    fn fixed_private_stack_byte_is_refused() {
+        let guest = "fn @g() -> () { entry:\n %sp: bv32 = read_reg[13, bv32]\n %a: bv32 = sub %sp, 3:bv32\n \
+                     %v: bv8 = read_mem[bv8, le, align=1] %a\n ret }";
+        let mut c = contract();
+        c.regions[0].bytes[1] = Byte::fixed(0x5a);
+        let error = export(guest, &c).map(|_| ()).expect_err("fixed stack contents do not move with SP");
+        assert!(error.contains("private stack byte SP-0x3"), "{error}");
+        let source = export(guest, &contract()).expect("an arbitrary window generalizes");
+        assert_eq!(source.projection.stack, SummaryStack::AbiPrivate { below_sp: 4 });
+    }
+
+    /// Each restricted register is kept as a parameter precondition, shown unread, or
+    /// refused; restricted memory and unsupported observations refuse by name.
+    #[test]
+    fn restrictions_become_preconditions_are_shown_unread_or_refuse() {
+        let reads_r6 = "fn @g() -> () { entry:\n %x: bv32 = read_reg[6, bv32]\n ret }";
+        let mut c = contract();
+        c.registers.insert(RegId(0), WordInit::Range { width: Width::B32, lo: 0, hi: 0x100 });
+        fix(&mut c, 2, 7);
+        let source = export(reads_r6, &c).expect("narrowed parameter and unread register");
+        assert_eq!(source.projection.preconditions, [ValuePrecondition {
+            register: 0, width: 32, constraint: ValueConstraint::UnsignedRange { min: 0, max: 0x100 },
+        }]);
+        assert!(source.projection.domain.contains("fixed r2 but the guest never reads"), "{}", source.projection.domain);
+
+        let mut c = contract();
+        c.preserved.retain(|r| r.0 != 6);
+        fix(&mut c, 6, 1);
+        let error = export(reads_r6, &c).map(|_| ()).expect_err("a fixed register the guest reads");
+        assert!(error.contains("fixes r6 to 0x1, which the guest reads"), "{error}");
+
+        let ram = Region { base: 0x0200_0000, bytes: vec![Byte::ANY, Byte::fixed(1)], kind: RegionKind::Ram };
+        let mut c = contract();
+        c.regions.push(ram);
+        let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("fixed RAM");
+        assert!(error.contains("fixes RAM byte 0x02000001"), "{error}");
+
+        let rom = image();
+        let elf = parse_elf(ELF).expect("fixture ELF");
+        let cartridge = ExecutableRom::new(&elf, &rom).expect("fixture cartridge");
+        let &(start, bytes) = cartridge.readonly().iter().find(|(_, bytes)| bytes.len() >= 2).expect("an immutable span");
+        let mut c = contract();
+        c.regions.push(Region { base: start, bytes: vec![Byte::fixed(bytes[0]), Byte::fixed(bytes[1])], kind: RegionKind::ReadOnly });
+        let source = export(IDENTITY_GUEST, &c).expect("image-equal read-only bytes");
+        assert_eq!(source.footprint.memory_reads, [ByteRange { start, end: start + 2 }]);
+        c.regions.last_mut().expect("pushed").bytes[1] = Byte::fixed(!bytes[1]);
+        let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("read-only bytes the image does not hold");
+        assert!(error.contains("does not hold immutably"), "{error}");
+
+        let mut c = contract();
+        c.regions.push(Region { base: 0x0200_0000, bytes: vec![Byte::ANY; 4], kind: RegionKind::ObservedRam });
+        c.outputs[0].0 = Output::Memory(ir_sat::spec::MemoryWord { address: 0x0200_0000, width: Width::B32, endian: ir_core::ast::Endian::Little });
+        let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("a memory output");
+        assert!(error.contains("has no receipt form"), "{error}");
+    }
+
+    /// Review regressions: a fixed non-parameter result the guest may leave unchanged,
+    /// a spec read of the projected-out window, an invalid width and a region at the
+    /// top of the address space refuse (never panic).
+    #[test]
+    fn unchanged_results_window_reads_and_malformed_domains_refuse() {
+        let constant = "fn @seven() -> bv32 { entry: ret 7:bv32 }";
+        let export_with = |guest: &str, spec_text: &str, c: &Contract| {
+            let (binary, spec) = (ir_core::text::parse(guest).expect("guest"), ir_core::text::parse(spec_text).expect("spec"));
+            from_contract(ELF, image(), "__udivsi3", &binary, &spec, spec_text.into(), c)
+        };
+        let mut c = contract();
+        c.spec_args.clear();
+        fix(&mut c, 0, 7);
+        let error = export_with(IDENTITY_GUEST, constant, &c).map(|_| ()).expect_err("r0 may be returned unchanged");
+        assert!(error.contains("may return unchanged"), "{error}");
+        let writes = "fn @g() -> () { entry:\n write_reg[0, bv32] 7:bv32\n ret }";
+        assert!(export_with(writes, constant, &c).is_ok(), "a result written on every path does not observe its entry value");
+
+        let window = "fn @w(%x: bv32) -> bv32 { entry:\n %b: bv8 = read_mem[bv8, le, align=1] 0x03007eff:bv32\n \
+                      %r: bv32 = zext[bv32] %b\n ret %r }";
+        let mut c = contract();
+        c.regions.push(Region { base: 0x0800_0000, bytes: vec![Byte::ANY; 4], kind: RegionKind::ReadOnly });
+        let error = export_with(IDENTITY_GUEST, window, &c).map(|_| ()).expect_err("the spec reads the window");
+        assert!(error.contains("outside the contract's"), "{error}");
+
+        let mut c = contract();
+        c.registers.insert(RegId(5), WordInit::Range { width: Width::new(65).expect("a width"), lo: 0, hi: 0 });
+        assert!(export(IDENTITY_GUEST, &c).is_err(), "an invalid domain width refuses");
+        let mut c = contract();
+        c.regions.push(Region { base: u64::MAX, bytes: vec![Byte::ANY], kind: RegionKind::Ram });
+        let error = export(IDENTITY_GUEST, &c).map(|_| ()).expect_err("a region at the top of the address space");
+        assert!(error.contains("end of the address space"), "{error}");
+        // Round 2: a fixed parameter wider than a receipt range refuses (no shift overflow).
+        let wide = "fn @w(%x: bv65) -> bv32 { entry:\n %t: bv32 = trunc[bv32] %x\n ret %t }";
+        let mut c = contract();
+        c.spec_args = vec![Input::Register(RegId(5))];
+        c.registers.insert(RegId(5), WordInit::Fixed(Bits::from_u64(Width::new(65).expect("a width"), 0)));
+        let error = export_with(IDENTITY_GUEST, wide, &c).map(|_| ()).expect_err("a 65-bit parameter");
+        assert!(error.contains("at most 64"), "{error}");
+    }
+
+    const IDENTITY_GUEST: &str = "fn @g() -> () { entry: ret }";
 }

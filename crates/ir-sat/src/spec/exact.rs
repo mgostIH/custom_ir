@@ -8,7 +8,7 @@ use ir_core::ast::{self, Access, Binary, BlockId, Edge, Endian, Function, Op, Op
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
-    BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region, RegionKind,
+    BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region, RegionKind,
     Source, Verdict, native::{replay, replay_binary}, proof::{Certified, query},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
@@ -134,14 +134,27 @@ pub fn exact_traced(
     Ok(Verdict::Counterexample(Box::new(Counterexample { inputs, binary_outputs, spec_outputs, case: None })))
 }
 
+/// A binary-only query's answer (see [`reachable_call`], [`reachable_access`]).
+#[derive(Debug)]
+pub enum Reach<W> {
+    /// No contract input reaches it. With `limits.drat`, `proof` is the query's DRAT
+    /// refutation of exactly its eagerly instantiated CNF (as for an exact miter).
+    Unreachable { proof: Option<Proof> },
+    /// An input reaches it: the witness.
+    Reached(W),
+}
+
 /// Whether a contract input drives `binary` to a `call` terminator, which the exact
 /// engine does not model (such as the fallback call of a callee summary whose
-/// precondition may fail): `Ok(None)` proves that no input does; `Ok(Some((block,
-/// case)))` is a witness, replayed concretely to that call; a budget is an error.
-/// Refuses `limits.drat`: the answer carries no DRAT certificate.
-pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimits) -> Result<Option<(BlockId, Case)>, String> {
-    let (engine, entry, summary, model) = query_binary(binary, contract, limits, None, |summary| &summary.calls)?;
-    let Some(model) = model else { return Ok(None) };
+/// precondition may fail): `Reach::Unreachable` proves that no input does (with its
+/// DRAT refutation under `limits.drat`); `Reach::Reached((block, case))` is a witness,
+/// replayed concretely to that call; a budget is an error.
+pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimits) -> Result<Reach<(BlockId, Case)>, String> {
+    let (engine, entry, summary, answer) = query_binary(binary, contract, limits, None, |summary| &summary.calls)?;
+    let model = match answer {
+        Answer::Unsat(proof) => return Ok(Reach::Unreachable { proof }),
+        Answer::Sat(model) => model,
+    };
     let terms: &Terms = &engine.s;
     let Some(&(block, _)) = summary.calls.iter().find(|&&(_, path)| model.eval_bool(terms, path) == Some(true)) else {
         return Err(OPEN_PATH.into());
@@ -150,7 +163,7 @@ pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimit
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
     // The witness must reach a call concretely: the interpreter suspends there.
     match replay_binary(binary, contract, &case, budget) {
-        Err(error) if error.contains("got Call(") => Ok(Some((BlockId(block as u32), case))),
+        Err(error) if error.contains("got Call(") => Ok(Reach::Reached((BlockId(block as u32), case))),
         Err(error) => Err(format!("exact SAT input does not reach the call in concrete replay: {error}")),
         Ok(_) => Err("exact SAT input completes instead of reaching the call in concrete replay".into()),
     }
@@ -158,19 +171,22 @@ pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimit
 
 /// Whether a contract input makes a memory access of `binary` (one of `sites`, block
 /// and instruction index, or any with `None`) touch a byte of `ranges` (half-open
-/// physical address ranges): `Ok(false)` proves that none does; a budget, a call or an
-/// unsupported operation on the way is an error. Refuses `limits.drat`: the answer
-/// carries no DRAT certificate.
+/// physical address ranges): `Reach::Unreachable` proves that none does (with its DRAT
+/// refutation under `limits.drat`); a budget, a call or an unsupported operation on the
+/// way is an error.
 pub fn reachable_access(
     binary: &Function, contract: &Contract, limits: ExactLimits, sites: Option<&[(BlockId, usize)]>, ranges: &[Range<u64>],
-) -> Result<bool, String> {
+) -> Result<Reach<()>, String> {
     let sites = sites.map(|sites| sites.iter().map(|&(block, index)| (block.0 as usize, index)).collect());
     let ranges = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
     let watch = Some(Watch { sites, ranges });
-    let (engine, _, summary, model) = query_binary(binary, contract, limits, watch, |summary| &summary.touched)?;
-    let Some(model) = model else { return Ok(false) };
+    let (engine, _, summary, answer) = query_binary(binary, contract, limits, watch, |summary| &summary.touched)?;
+    let model = match answer {
+        Answer::Unsat(proof) => return Ok(Reach::Unreachable { proof }),
+        Answer::Sat(model) => model,
+    };
     if summary.touched.iter().any(|&(_, path)| model.eval_bool(&engine.s, path) == Some(true)) {
-        Ok(true)
+        Ok(Reach::Reached(()))
     } else {
         Err(OPEN_PATH.into())
     }
@@ -180,16 +196,20 @@ pub fn reachable_access(
 const OPEN_PATH: &str =
     "exact verification incomplete: a block or path-state budget, a call, an uninitialized register, or an input, device, trap or barrier operation cut a path";
 
+enum Answer {
+    /// No model, with the DRAT refutation in DRAT mode.
+    Unsat(Option<Proof>),
+    Sat(Model),
+}
+
 /// Runs `binary` alone over the contract domain and asks whether an input satisfies
 /// one of the path conditions `pick` selects, or takes a path a budget, a call or an
-/// unsupported operation cut (which may reach one beyond the cut): a model if so.
+/// unsupported operation cut (which may reach one beyond the cut): a model if so. With
+/// `limits.drat`, a fresh proof-logging solve of the eager CNF decides it.
 fn query_binary<'a>(
     binary: &Function, contract: &'a Contract, limits: ExactLimits, watch: Option<Watch>,
     pick: fn(&Summary) -> &[(usize, Term)],
-) -> Result<(Engine<'a>, Entry, Summary, Option<Model>), String> {
-    if limits.drat {
-        return Err("reachability queries are not DRAT-certified".into());
-    }
+) -> Result<(Engine<'a>, Entry, Summary, Answer), String> {
     contract.validate_binary(binary)?;
     if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
@@ -215,14 +235,21 @@ fn query_binary<'a>(
     let open = s.or(&[reached, calls, summary.clipped, summary.unsupported]);
     s.assert(domain);
     s.assert(open);
-    let model = match s.check_sat() {
-        SolveResult::Unsat(_) => None,
-        SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
-        SolveResult::Sat(model) => Some(model),
+    let answer = if limits.drat {
+        let cnf = s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive)?;
+        match query(cnf.cnf(), limits.max_ticks)? {
+            Certified::Unsat(proof) => Answer::Unsat(Some(proof)),
+            Certified::Sat(bits) => Answer::Sat(s.certified_model(&cnf, &bits).map_err(inconclusive)?),
+        }
+    } else {
+        match s.check_sat() {
+            SolveResult::Unsat(_) => Answer::Unsat(None),
+            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+            SolveResult::Sat(model) => Answer::Sat(model),
+        }
     };
-    Ok((engine, entry, summary, model))
+    Ok((engine, entry, summary, answer))
 }
-
 fn inconclusive(reason: Reason) -> String {
     format!("exact verification inconclusive: {reason}")
 }

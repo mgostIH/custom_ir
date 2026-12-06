@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, error::Error, fs, io::Write, ops::Range, path::
 use ir_analysis::project::Verification;
 use ir_core::ast::{BlockId, Function, RegId, Term};
 use ir_sat::spec::{
-    Bus, Certificate, Contract, Counterexample, HoudiniOptions, Obligation, ObligationTrace, Output, RegionKind, Verdict, WordInit,
-    differential_with_register_cases, exact, exact_traced, reachable_access, reachable_call, replay, synthesize,
+    Bus, Certificate, Contract, Counterexample, HoudiniOptions, Obligation, ObligationTrace, Output, Proof, Reach, RegionKind, Verdict,
+    WordInit, differential_with_register_cases, exact, exact_traced, reachable_access, reachable_call, replay, synthesize,
 };
 
 mod cli;
@@ -15,6 +15,7 @@ mod demo;
 mod export;
 mod load;
 mod parametric;
+mod proofs;
 
 use cli::{Check, Guest, Input};
 
@@ -43,23 +44,59 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         Check::Exact { limits, .. } | Check::Replay { limits, .. } => *limits,
         Check::Differential(_) => ir_sat::spec::ExactLimits::default(),
     };
+    // Any run writing proofs to a directory locks it and invalidates an earlier
+    // certified run's manifest there before anything can fail or overwrite the files
+    // it binds; the lock is held until this run's artifacts are written.
+    let (mut proofs, _standalone_lock) = match (&options.check, options.callee_summary) {
+        (Check::Exact { proof_dir: Some(dir), .. }, Some(_)) => (Some(proofs::Proofs::begin(dir)?), None),
+        (Check::Exact { proof_dir: Some(dir), .. }, None) => (None, Some(proofs::invalidate(dir)?)),
+        _ => (None, None),
+    };
     // `--callee-summary`: the ELF and ROM bytes and the symbol to compose.
     let mut composed = None;
     let (binary, spec, mut contract, samples, summary) = match options.input {
         Input::Files { guest, spec, contract } => {
             let view = if matches!(guest, Guest::Ir(_)) { "supplied mnemonic guest IR" } else { view };
             let layer = if matches!(guest, Guest::Ir(_)) { "" } else { "L0 of " };
-            let spec = load::ir(spec)?;
-            let contract = contract::read(contract)?;
-            // The composed L1 replaces the L0, which is then not lifted.
-            let binary = if let (Some(_), Guest::Elf { elf, rom, entry: load::ElfEntry::Symbol(symbol), .. }) = (options.callee_summary, &guest) {
-                composed = Some((fs::read(elf)?, fs::read(rom)?, (*symbol).to_owned(), false));
-                None
+            // One snapshot of every input: what is proved is what a receipt seals.
+            let spec_text = fs::read_to_string(spec).map_err(|error| format!("{}: {error}", spec.display()))?;
+            let spec = ir_core::text::parse(&spec_text).map_err(|error| format!("{}: {error}", spec.display()))?;
+            let images = if let Guest::Elf { elf, rom, .. } = &guest { Some((load::read(elf)?, load::read(rom)?)) } else { None };
+            let symbol = if let Guest::Elf { entry: load::ElfEntry::Symbol(symbol), .. } = &guest { Some((*symbol).to_owned()) } else { None };
+            let (contract, binary) = if let Some((elf_bytes, image)) = &images {
+                let elf = gba_image::parse_elf(elf_bytes)?;
+                let cartridge = gba_image::ExecutableRom::new(&elf, image)?;
+                // `"from_rom"` regions copy the paired ELF/ROM's immutable matched bytes.
+                let contract = contract::read(contract, Some(cartridge.readonly()), options.max_bytes)?;
+                // The composed L1 replaces the L0, which is then not lifted.
+                let binary = match (options.callee_summary, &symbol, guest) {
+                    (Some(_), Some(symbol), _) => {
+                        composed = Some((elf_bytes.clone(), image.clone(), symbol.clone(), false));
+                        None
+                    }
+                    (_, _, Guest::Elf { entry, mode, .. }) => {
+                        writeln!(out, "View: {layer}{view}")?;
+                        Some(load::elf_guest(&cartridge, entry, mode, aligned, options.lift_budget)?)
+                    }
+                    (_, _, Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => return Err("paired images without an ELF guest".into()),
+                };
+                (contract, binary)
             } else {
+                let contract = contract::read(contract, None, options.max_bytes)?;
                 writeln!(out, "View: {layer}{view}")?;
-                Some(load::guest(guest, aligned, options.lift_budget)?)
+                (contract, Some(load::guest(guest, aligned, options.lift_budget)?))
             };
-            (binary, spec, contract, demo::SamplePlan::Default, None)
+            // An exact receipt of a supplied contract: derived (or refused) before the proof.
+            let summary = match (options.export_summary, symbol, images, &binary) {
+                (Some(_), Some(symbol), Some((elf, rom)), Some(lifted)) => {
+                    let source = export::from_contract(&elf, rom, &symbol, lifted, &spec, spec_text, &contract)
+                        .map_err(|reason| format!("--export-summary refused before the proof: {reason}"))?;
+                    Some(source)
+                }
+                (Some(_), ..) => return Err("--export-summary needs --elf, --rom and --symbol (or a real --demo)".into()),
+                (None, ..) => None,
+            };
+            (binary, spec, contract, demo::SamplePlan::Default, summary)
         }
         Input::Demo { name, real, mutant, inductive, invariant, entry_range, extra_results } => {
             let (domain, layer) = demo::domain(name, aligned)?;
@@ -69,8 +106,12 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             // Composition supplies the binary: the linked L0 is then not lifted.
             let lift_budget = options.callee_summary.is_none().then_some(options.lift_budget);
             let demo::Loaded { binary, spec, mut contract, samples, export } = demo::load_lifting(
-                name, checkout, mutant, aligned, lift_budget, options.export_summary.is_some(), extra_results,
+                name, checkout, mutant, aligned, lift_budget, options.export_summary.is_some(), demo::ExtraResults::new(extra_results, entry_range),
             )?;
+            let bytes = contract.regions.iter().try_fold(0usize, |total, r| total.checked_add(r.bytes.len()));
+            if bytes.is_none_or(|bytes| bytes > options.max_bytes) {
+                return Err(format!("the {name} contract's regions exceed the {}-byte budget (--max-bytes)", options.max_bytes).into());
+            }
             if options.callee_summary.is_some() {
                 let dir = checkout.ok_or("--callee-summary requires --real")?;
                 let images = gba_image::read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
@@ -99,11 +140,11 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             (binary, spec, contract, samples, export)
         }
     };
-    let (mut fallbacks, mut windows) = (BTreeMap::new(), Vec::new());
+    let (mut fallbacks, mut windows, mut receipts) = (BTreeMap::new(), Vec::new(), Vec::new());
     let binary = match (binary, options.callee_summary.zip(composed.as_ref())) {
         (Some(_) | None, Some((dir, (elf, rom, symbol, demo)))) => {
             let composition = compose(dir, (elf, rom), symbol, &spec, &mut contract, *demo, out)?;
-            (fallbacks, windows) = (composition.fallbacks, composition.windows);
+            (fallbacks, windows, receipts) = (composition.fallbacks, composition.windows, composition.receipts);
             composition.binary
         }
         (Some(binary), None) => binary,
@@ -114,8 +155,11 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         // Each guarded receipt's precondition is an obligation: no contract input may
         // reach the original call its false edge keeps.
         match reachable_call(&binary, &contract, exact_limits) {
-            Ok(None) => writeln!(out, "Summary preconditions: no contract input reaches the {} guarded fallback call(s)", fallbacks.len())?,
-            Ok(Some((block, case))) => {
+            Ok(Reach::Unreachable { proof }) => {
+                certify(&mut proofs, "obligation-fallback-calls", proof, out)?;
+                writeln!(out, "Summary preconditions: no contract input reaches the {} guarded fallback call(s)", fallbacks.len())?;
+            }
+            Ok(Reach::Reached((block, case))) => {
                 let callee = fallbacks.get(&block).map_or("a callee", String::as_str);
                 writeln!(out, "SUMMARY PRECONDITION MAY FAIL (not a proof): a contract input reaches the fallback call of {callee} at bb{}", block.0)?;
                 let registers: Vec<String> = case.registers.iter().map(|(reg, value)| format!("r{}={:#x}", reg.0, value.low_u64())).collect();
@@ -134,8 +178,11 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     if !windows.is_empty() {
         // With every fallback call unreachable, no path stops at a call here.
         match reachable_access(&binary, &contract, exact_limits, None, &windows) {
-            Ok(false) => writeln!(out, "Erased callee windows: no access of the composed caller touches the {} window(s) below SP", windows.len())?,
-            Ok(true) => return Err("INCONCLUSIVE: an access of the composed caller may touch an erased callee window below SP".into()),
+            Ok(Reach::Unreachable { proof }) => {
+                certify(&mut proofs, "obligation-erased-windows", proof, out)?;
+                writeln!(out, "Erased callee windows: no access of the composed caller touches the {} window(s) below SP", windows.len())?;
+            }
+            Ok(Reach::Reached(())) => return Err("INCONCLUSIVE: an access of the composed caller may touch an erased callee window below SP".into()),
             Err(error) => return Err(format!("INCONCLUSIVE: erased callee windows: {error}").into()),
         }
     }
@@ -199,8 +246,13 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 Certificate::Inductive(proof) => Some(Verification::ExactInductive { queries: proof.queries.len() }),
                 Certificate::Drat(_) => None,
             };
-            let kind = describe(certificate, proof_dir, "", out)?;
+            let kind = describe(certificate, proof_dir, "", out, &mut proofs)?;
             writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view\nCertificate: {kind}")?;
+            if let Some(proofs) = proofs.take() {
+                // Last: every obligation and miter refutation is written and checked.
+                let manifest = proofs.finish(&binary, &spec, &contract, &receipts)?;
+                writeln!(out, "Proof manifest: {} (every refutation DRAT-checked)", manifest.display())?;
+            }
             if let Some((source, dir)) = summary.zip(options.export_summary) {
                 let evidence = evidence.ok_or("this certificate has no summary receipt form")?;
                 let fixed = match source.parametric(&binary, &contract, exact_limits) {
@@ -214,12 +266,17 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
                 writeln!(out, "Summary receipt: {}/facts/summaries.jsonl entry={} sha1={} (exact: {kind})\nSpec artifact: {}/facts/{} sha1={}",
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}", receipt.contract.domain)?;
+                writeln!(out, "{}", export::substitution(&receipt, &spec))?;
             }
             Ok(Outcome::Success)
         }
         Verdict::ProvedPartial { certificate } => {
-            let kind = describe(certificate, proof_dir, "", out)?;
+            let kind = describe(certificate, proof_dir, "", out, &mut proofs)?;
             writeln!(out, "PROVED PARTIAL: every input on which the guest completes matches the spec; termination is not proved (no measure at every cut point)\nCertificate: {kind}")?;
+            if proofs.is_some() {
+                writeln!(out, "Proof manifest: none (a certified composition publishes only proofs with termination)")?;
+                return Ok(Outcome::NotProved);
+            }
             if options.export_summary.is_some() {
                 writeln!(out, "Summary receipt: none (only a proof with termination is exported)")?;
                 return Ok(Outcome::NotProved);
@@ -253,11 +310,13 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
 }
 
 /// A `--callee-summary` composition: the binary to prove, its guards' fallback calls
-/// by block, and the absolute private windows of its erased calls.
+/// by block, the absolute private windows of its erased calls, and every receipt of the
+/// project (entry and receipt SHA-1), which a certified run's manifest binds.
 struct Composition {
     binary: Function,
     fallbacks: BTreeMap<BlockId, String>,
     windows: Vec<Range<u64>>,
+    receipts: Vec<(String, String)>,
 }
 
 /// The canonical discovery L1 of `symbol` with project `dir`'s exact callee receipts
@@ -363,7 +422,8 @@ fn compose(
             ).into());
         }
     }
-    Ok(Composition { binary: subject.function, fallbacks, windows })
+    let receipts = bound.iter().map(|(entry, summary)| (format!("{entry:?}"), summary.record.receipt_sha1.clone())).collect();
+    Ok(Composition { binary: subject.function, fallbacks, windows, receipts })
 }
 
 /// The absolute windows of entry-SP offset `ranges` at the fixed entry `sp`. The callee's
@@ -382,8 +442,18 @@ fn call_windows(sp: u64, ranges: &[Range<i64>], word: u64) -> Result<Vec<Range<u
 
 /// The certificate's description; DRAT proofs are written to `proof_dir` (prefixed by
 /// `prefix` inside an inductive proof).
-fn describe(certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, out: &mut impl Write) -> Result<String> {
+/// In a certified composition (`proofs`), each refutation is recorded and checked, and a
+/// certificate kind without one refuses.
+fn describe(
+    certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, out: &mut impl Write, proofs: &mut Option<proofs::Proofs<'_>>,
+) -> Result<String> {
     Ok(match certificate {
+        Certificate::Drat(proof) if proofs.is_some() => {
+            let log = proofs.as_mut().expect("guarded");
+            let (cnf, drat) = log.record(&format!("{prefix}miter"), &proof)?;
+            writeln!(out, "Proof artifacts: {} and {} (DRAT checked)", cnf.display(), drat.display())?;
+            "DRAT refutation".to_string()
+        }
         Certificate::Drat(proof) => {
             let dir = proof_dir.ok_or("INCONCLUSIVE: DRAT certificate without a proof directory")?;
             fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -393,6 +463,9 @@ fn describe(certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, ou
             writeln!(out, "Proof artifacts: {} and {}", cnf.display(), drat.display())?;
             "DRAT refutation".to_string()
         }
+        Certificate::SmtUnsat | Certificate::Exhaustive { .. } if proofs.is_some() => {
+            return Err("INCONCLUSIVE: a certified composition produced a certificate without a DRAT refutation".into());
+        }
         Certificate::SmtUnsat => "sat-smt UNSAT".to_string(),
         Certificate::Exhaustive { domain_size } => format!("exhaustive evaluation of {domain_size} inputs"),
         Certificate::Inductive(proof) => {
@@ -400,7 +473,7 @@ fn describe(certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, ou
             let mut kinds = std::collections::BTreeMap::<String, usize>::new();
             let count = proof.queries.len();
             for (i, query) in proof.queries.into_iter().enumerate() {
-                let kind = describe(query.certificate, proof_dir, &format!("{prefix}obligation{i}-"), out)?;
+                let kind = describe(query.certificate, proof_dir, &format!("{prefix}obligation{i}-"), out, proofs)?;
                 *kinds.entry(kind).or_default() += 1;
             }
             let kinds: Vec<String> = kinds.into_iter().map(|(kind, n)| format!("{n} {kind}")).collect();
@@ -412,6 +485,16 @@ fn describe(certificate: Certificate, proof_dir: Option<&Path>, prefix: &str, ou
             )
         }
     })
+}
+
+/// Records a composition obligation's refutation in a certified run, which fails closed
+/// without one.
+fn certify(proofs: &mut Option<proofs::Proofs<'_>>, name: &str, proof: Option<Proof>, out: &mut impl Write) -> Result<()> {
+    let Some(log) = proofs.as_mut() else { return Ok(()) };
+    let proof = proof.ok_or_else(|| format!("INCONCLUSIVE: obligation {name} has no DRAT refutation"))?;
+    let (cnf, drat) = log.record(name, &proof)?;
+    writeln!(out, "Proof artifacts: {} and {} (DRAT checked)", cnf.display(), drat.display())?;
+    Ok(())
 }
 
 /// The slowest obligation queries of an inductive check, with their solver work.
@@ -869,10 +952,58 @@ entry:
             &["--demo", "GetItemHoldEffect", "--callee-summary", &exact][..],
             &[&getter[..], &[&exact, "--fuzz"]].concat(),
             &["--demo", "__modsi3", "--real", "--checkout", checkout, "--inductive", "--callee-summary", &udiv],
-            &[&getter[..], &[&exact, "--proof-dir", &tmp.path("drat")]].concat(),
         ] {
             assert!(run(args).is_err(), "{args:?}");
         }
+
+        // Round 6: a certified composition writes and checks every refutation, then the
+        // manifest binding them, last.
+        let drat = tmp.path("drat");
+        let (status, out) = run(&[&getter[..], &[&exact, "--proof-dir", &drat]].concat())?;
+        assert_eq!(status, Outcome::Success, "{out}");
+        assert!(out.contains("(DRAT checked)") && out.contains("Proof manifest:"), "{out}");
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(Path::new(&drat).join(proofs::MANIFEST))?)?;
+        let names: Vec<&str> = manifest["refutations"].as_array().ok_or("no refutations")?.iter()
+            .filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, ["obligation-erased-windows", "miter"], "{manifest}");
+        assert!(Path::new(&drat).join("obligation-erased-windows.drat").is_file() && Path::new(&drat).join("miter.cnf").is_file());
+        assert_eq!(manifest["receipts"].as_array().map(Vec::len), Some(1), "{manifest}");
+        // Addendum regression: a later run in the same directory that does not complete
+        // removes the earlier manifest first, so stale files never look certified.
+        let (status, out) = run(&[&getter[..], &[&narrow, "--proof-dir", &drat]].concat())?;
+        assert_eq!(status, Outcome::NotProved, "{out}");
+        assert!(!Path::new(&drat).join(proofs::MANIFEST).exists(), "a stale manifest survived an incomplete run");
+        // Review regression: so does a run whose composition fails before any obligation.
+        run(&[&getter[..], &[&exact, "--proof-dir", &drat]].concat())?;
+        assert!(Path::new(&drat).join(proofs::MANIFEST).is_file());
+        assert!(run(&[&getter[..], &[&tmp.path("missing-project"), "--proof-dir", &drat]].concat()).is_err());
+        assert!(!Path::new(&drat).join(proofs::MANIFEST).exists(), "a failed composition left the old manifest");
+        // Round 2: a standalone proof writing the same directory also invalidates it.
+        run(&[&getter[..], &[&exact, "--proof-dir", &drat]].concat())?;
+        run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--proof-dir", &drat])?;
+        assert!(!Path::new(&drat).join(proofs::MANIFEST).exists(), "a standalone proof left the old manifest");
+        // Round 3: a run holding the directory excludes another writer until it is done.
+        let held = proofs::invalidate(Path::new(&drat))?;
+        let error = run(&[&getter[..], &[&exact, "--proof-dir", &drat]].concat()).expect_err("the directory is held");
+        assert!(error.to_string().contains("in use by another run"), "{error}");
+        drop(held);
+        run(&[&getter[..], &[&exact, "--proof-dir", &drat]].concat())?;
+        // Round 2: artifacts are fresh regular files; a link left in the directory
+        // cannot redirect one artifact onto another.
+        #[cfg(unix)]
+        {
+            let linked = tmp.path("linked");
+            fs::create_dir(&linked)?;
+            std::os::unix::fs::symlink(Path::new(&linked).join("miter.drat"), Path::new(&linked).join("miter.cnf"))?;
+            let (status, out) = run(&[&getter[..], &[&exact, "--proof-dir", &linked]].concat())?;
+            assert_eq!(status, Outcome::Success, "{out}");
+            let cnf = Path::new(&linked).join("miter.cnf");
+            assert!(fs::symlink_metadata(&cnf)?.file_type().is_file(), "the CNF artifact is still a link");
+            assert!(fs::read_to_string(&cnf)?.contains("p cnf") && !fs::read_to_string(Path::new(&linked).join("miter.drat"))?.contains("p cnf"));
+        }
+        // Review regression: a demo's generated regions also honor --max-bytes.
+        let error = run(&["--demo", "CalculateChecksum", "--fuzz", "--cases", "1", "--max-bytes", "1"]).expect_err("over budget");
+        assert!(error.to_string().contains("--max-bytes"), "{error}");
         Ok(())
     }
 

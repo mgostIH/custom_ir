@@ -8,7 +8,7 @@ use ir_core::{ast::{Access, Bits, Endian, Function, RegId, Width}, provenance::A
 mod exact;
 mod native;
 mod proof;
-pub use exact::{HoudiniOptions, HoudiniStats, Synthesis, exact, exact_traced, reachable_access, reachable_call, synthesize};
+pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, reachable_access, reachable_call, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
 
 #[derive(Clone, Debug)]

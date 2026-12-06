@@ -1,0 +1,6 @@
+// With a nonzero divisor, both r0 and r2 return the unsigned quotient.
+fn @unsigned_quotient_r2_nonzero(%dividend: bv32, %divisor: bv32) -> (bv32, bv32) {
+entry:
+    %quotient: bv32 = udiv %dividend, %divisor
+    ret %quotient, %quotient
+}

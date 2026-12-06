@@ -259,6 +259,13 @@ fn register_width(op: &Op) -> Option<(RegId, Width)> {
     if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = *op { Some((reg, width)) } else { None }
 }
 
+/// Whether L3 substitutes `summary` at direct calls under the ABI-private projection
+/// (`Err` names why calls to it are kept): the receipt-level conditions, before any
+/// call-site guard or continuation-liveness check.
+pub fn substitutable(summary: &BoundSummary, abi: &Abi<'_>) -> Result<(), String> {
+    validate(summary, abi, Projection::AbiPrivate)
+}
+
 fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Result<(), String> {
     let record = &summary.record;
     let c = &record.contract;

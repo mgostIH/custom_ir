@@ -22,6 +22,8 @@ ir-index = { path = "../ir-index" }
 ir-passes = { path = "../ir-passes" }
 ir-report = { path = "../ir-report" }
 ir-sat = { path = "../ir-sat" }
+sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
+sat-types = { path = "../../../sat_solver/crates/sat-types" }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

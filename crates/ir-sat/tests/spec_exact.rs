@@ -1,10 +1,10 @@
 use ir_core::{
-    ast::{Bits, ContextId, Endian, Function, RegId, Width},
+    ast::{Bits, BlockId, ContextId, Endian, Function, RegId, Width},
     provenance::Address,
     text::parse,
 };
 use ir_sat::spec::{
-    BinaryExit, Bus, Byte, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Region,
+    BinaryExit, Bus, Byte, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Reach, Region,
     RegionKind, Source, Verdict, WordInit, exact, reachable_access, reachable_call,
 };
 
@@ -707,10 +707,12 @@ fn reachability_queries_witness_calls_and_accesses_and_stay_open_at_cuts() -> Re
     };
     let limits = ExactLimits::default();
     let plain = binary("")?;
-    let (block, case) = reachable_call(&plain, &contract(0x20), limits)?.ok_or("the call is reachable for r0 > 0x10")?;
+    let Reach::Reached((block, case)) = reachable_call(&plain, &contract(0x20), limits)? else {
+        return Err("the call is reachable for r0 > 0x10".into());
+    };
     assert_eq!(block.0, 1);
     assert!(case.registers[&RegId(0)].low_u64() > 0x10, "{case:?}");
-    assert!(reachable_call(&plain, &contract(0x10), limits)?.is_none());
+    assert!(matches!(reachable_call(&plain, &contract(0x10), limits)?, Reach::Unreachable { proof: None }));
     let error = reachable_call(&binary("barrier[23]")?, &contract(0x20), limits).expect_err("a barrier cuts the path to the call");
     assert!(error.contains("barrier"), "{error}");
     // The interpreter runs an operation the symbolic lowering rejects (a carry chain past
@@ -724,21 +726,35 @@ fn reachability_queries_witness_calls_and_accesses_and_stay_open_at_cuts() -> Re
     assert!(error.contains("cut a path"), "{error}");
 
     let (low, high) = (std::slice::from_ref(&(0x8..0xc)), std::slice::from_ref(&(0x30..0x40)));
-    assert!(reachable_access(&plain, &contract(0x10), limits, None, low)?);
-    assert!(!reachable_access(&plain, &contract(0x10), limits, None, high)?);
+    assert!(matches!(reachable_access(&plain, &contract(0x10), limits, None, low)?, Reach::Reached(())));
+    assert!(matches!(reachable_access(&plain, &contract(0x10), limits, None, high)?, Reach::Unreachable { proof: None }));
     // The interpreter resumes after a call, so a path reaching one stays open too.
     let error = reachable_access(&plain, &contract(0x20), limits, None, high).expect_err("the call cuts a path");
     assert!(error.contains("a call"), "{error}");
     let clipped = ExactLimits { max_blocks: 1, ..limits };
     let error = reachable_access(&plain, &contract(0x10), clipped, None, high).expect_err("the budget cuts every path");
     assert!(error.contains("budget"), "{error}");
-    // Cross-review regression: reachability answers carry no DRAT certificate.
+    // Round 6: in DRAT mode an unreachability answer carries a refutation of exactly its
+    // CNF, which the independent checker accepts; a reachable call still has a witness.
     let drat = ExactLimits { drat: true, ..limits };
-    for error in [
-        reachable_call(&plain, &contract(0x10), drat).map(|_| ()).expect_err("DRAT mode refused"),
-        reachable_access(&plain, &contract(0x10), drat, None, high).map(|_| ()).expect_err("DRAT mode refused"),
-    ] {
-        assert!(error.contains("not DRAT-certified"), "{error}");
+    let refutations = [
+        refutation(reachable_call(&plain, &contract(0x10), drat)?),
+        refutation(reachable_access(&plain, &contract(0x10), drat, None, high)?),
+    ];
+    for proof in refutations {
+        let proof = proof.ok_or("expected a DRAT refutation")?;
+        let cnf = sat_types::dimacs::parse_dimacs(&proof.dimacs, sat_types::dimacs::ParseOptions { relaxed: false })
+            .map_err(|error| format!("{error:?}"))?.cnf;
+        let text = std::str::from_utf8(&proof.drat).map_err(|error| error.to_string())?;
+        sat_testkit::rup::check_drat(&cnf, text)?;
     }
+    assert!(matches!(reachable_call(&plain, &contract(0x20), drat)?, Reach::Reached((BlockId(1), _))));
     Ok(())
+}
+
+fn refutation<W>(reach: Reach<W>) -> Option<Proof> {
+    match reach {
+        Reach::Unreachable { proof } => proof,
+        Reach::Reached(_) => None,
+    }
 }

@@ -454,6 +454,99 @@ fn support_inputs_follow_forwarded_arguments_and_fail_closed_at_opaque_boundarie
 }
 
 #[test]
+fn an_unavailable_nested_call_does_not_hide_preceding_overwrites() -> Result<(), String> {
+    let abi = &arch_gba::AAPCS;
+    let at = |pc| Address { pc, ..GBA_HELPER };
+    let wrapper = at(0x0800_0140);
+    let child = at(0x0800_0160);
+    // movs r2,#0; movs r3,#0; bl child; bx lr. The unadmitted child
+    // may read every register, but it receives the freshly assigned r2/r3.
+    let code: [u8; 10] = [0, 0x22, 0, 0x23, 0, 0xf0, 0x0c, 0xf8, 0x70, 0x47];
+    for max_functions in [1, 2] {
+        let found = crate::discover::discover(
+            &[wrapper], abi, &[], crate::discover::Limits { max_functions, ..Default::default() }, |address| {
+                let Some(offset) = address.pc.checked_sub(wrapper.pc).filter(|&n| n < code.len() as u64) else {
+                    return Ok(None);
+                };
+                arch_gba::Gba.lift(Window { address, bytes: &code[offset as usize..] }).map(Some)
+            }, None,
+        )?;
+        assert!(found.diagnostics.iter().any(|d| d.function == wrapper && d.target == Some(child)));
+        let inputs = CalleeInputs::recover(&found, abi)?;
+        assert_eq!(inputs.get(&wrapper), Some(&BTreeSet::from([RegId(0), RegId(1)])));
+        assert_eq!(inputs.get(&child), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn dead_scalar_result_does_not_make_its_input_live_at_a_preceding_call() -> Result<(), String> {
+    // lsls r2,r3,#0; movs r3,#7; bx lr.
+    const COPY: &[u8] = &[0x1a, 0x00, 0x07, 0x23, 0x70, 0x47];
+    let abi = &arch_gba::AAPCS;
+    let mut c = contract(abi, 1, 1);
+    c.parameters.push(RegisterBinding { register: 3, width: 32 });
+    c.results.push(RegisterBinding { register: 2, width: 32 });
+    c.preserved.push(1);
+    c.clobbers.push(3);
+    let summaries = bound(abi, GBA_HELPER, COPY,
+        "fn @pair(%a: bv32, %b: bv32) -> (bv32, bv32) { entry: ret %a, %b }", c, vec![])?;
+    for (after, expected) in [
+        ("ret", 2),
+        ("%second: bv32 = read_reg[2, bv32]\nwrite_mem[bv32, le, align=4] 0x02000000:bv32, %second\nret", 1),
+    ] {
+        let mut f = parse(&format!("fn @pair_chain() -> () {{
+            entry: call 1:bv32, 0x08000120:bv32, second
+            second: call 1:bv32, 0x08000120:bv32, done
+            done: {after}
+        }}"))?;
+        let report = substitute_with_projection(&mut f, &Provenance::new(), abi, &summaries, Projection::AbiPrivate)?;
+        assert_eq!(report.applied.len(), expected, "{:?}", report.retained);
+        if expected == 1 { assert!(report.retained[0].reason.ends_with("r3")); }
+    }
+    Ok(())
+}
+
+#[test]
+fn support_scan_includes_the_native_body_of_a_guarded_receipt() -> Result<(), String> {
+    // movs r2,#0; movs r3,#0; bx lr.
+    const CLEAR: &[u8] = &[0, 0x22, 0, 0x23, 0x70, 0x47];
+    let abi = &arch_gba::AAPCS;
+    let mut c = contract(abi, 1, 1);
+    c.preserved.push(1);
+    c.clobbers.extend([2, 3]);
+    c.preconditions.push(ValuePrecondition { register: 0, width: 32, constraint: ValueConstraint::NonZero });
+    let summaries = bound(abi, GBA_HELPER, CLEAR,
+        "fn @id(%a: bv32) -> bv32 { entry: ret %a }", c, vec![])?;
+    let mut caller = crate::discover::Discovery::default();
+    caller.functions.insert(GBA_CALLER, parse("fn @chain(%unknown: bv32) -> () {
+        entry: write_reg[0, bv32] 1:bv32
+            call 1:bv32, 0x08000120:bv32, second
+        second: write_reg[0, bv32] %unknown
+            write_reg[14, bv32] 0x08000109:bv32
+            call 1:bv32, 0x08000120:bv32, after
+        after: ret
+    }")?);
+    caller.provenance.insert(GBA_CALLER, Provenance::new());
+    let frame = crate::frame::FrameContract::AbiPrivateLocals;
+    let support = crate::view::support_inputs(&caller, abi, frame, Some(&summaries), |roots, limits| {
+        crate::discover::discover(roots, abi, &[], limits, |address| {
+            let Some(offset) = address.pc.checked_sub(GBA_HELPER.pc).filter(|&n| n < CLEAR.len() as u64) else {
+                return Ok(None);
+            };
+            arch_gba::Gba.lift(Window { address, bytes: &CLEAR[offset as usize..] }).map(Some)
+        }, None)
+    });
+    assert_eq!(support.direct, [(GBA_HELPER, vec![])]);
+    let prepared = crate::view::prepare_module(&caller, abi, frame, crate::view::IrView::Canonical, Some(&summaries), support)?;
+    let log = prepared.summary.expect("projection with bound receipts");
+    assert_eq!(log.applied.len(), 2, "{:?}", log.retained);
+    assert!(!log.applied[0].1.guarded);
+    assert!(log.applied[1].1.guarded);
+    Ok(())
+}
+
+#[test]
 fn report_tracks_a_guard_fallback_eliminated_by_regenerated_register_ssa() -> Result<(), String> {
     let abi = &arch_gba::AAPCS;
     let mut c = contract(abi, 2, 2);

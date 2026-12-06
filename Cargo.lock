@@ -1026,6 +1026,8 @@ dependencies = [
  "ir-report",
  "ir-sat",
  "object 0.41.0",
+ "sat-testkit",
+ "sat-types",
  "serde",
  "serde_json",
 ]
@@ -1149,6 +1151,7 @@ dependencies = [
  "num-bigint",
  "sat-cdcl",
  "sat-smt",
+ "sat-testkit",
  "sat-types",
 ]
 
@@ -1627,6 +1630,13 @@ name = "sat-smt"
 version = "0.1.0"
 dependencies = [
  "sat-cdcl",
+ "sat-types",
+]
+
+[[package]]
+name = "sat-testkit"
+version = "0.1.0"
+dependencies = [
  "sat-types",
 ]
 

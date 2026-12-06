@@ -60,6 +60,7 @@ pub fn support_inputs(
         return SupportInputs::default();
     };
     let mut roots = BTreeSet::new();
+    let mut receipted = BTreeSet::new();
     for f in d.functions.values() {
         let calls = || {
             f.blocks
@@ -67,13 +68,18 @@ pub fn support_inputs(
                 .filter_map(|b| crate::extract::destination(&b.term))
         };
         if calls().any(|at| bound.get(&at).is_some()) {
-            roots.extend(calls().filter(|at| bound.get(at).is_none()));
+            for at in calls() {
+                // A receipt can still execute the actual body on guard failure
+                // or when scalar substitution was refused.
+                if bound.get(&at).is_some() { receipted.insert(at); } else { roots.insert(at); }
+            }
         }
     }
+    // Prioritize unreceipted direct callees in the bounded support scan.
+    let roots: Vec<_> = roots.into_iter().chain(receipted).collect();
     if roots.is_empty() {
         return SupportInputs::default();
     }
-    let roots: Vec<_> = roots.into_iter().collect();
     let result = scan(&roots, SUPPORT_LIMITS)
     .and_then(|d| {
         let scanned = d.functions.len();

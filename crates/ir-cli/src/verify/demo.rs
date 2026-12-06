@@ -105,6 +105,22 @@ pub(super) struct Loaded<B = Function> {
     pub export: Option<export::Source>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ExtraResults {
+    Full,
+    NonzeroDivisor,
+}
+
+impl ExtraResults {
+    pub(super) fn new(enabled: bool, range: Option<super::cli::EntryRange>) -> Option<Self> {
+        enabled.then_some(if range.is_some_and(|range| range.register == R1 && range.lo > 0) {
+            Self::NonzeroDivisor
+        } else {
+            Self::Full
+        })
+    }
+}
+
 /// [`load_lifting`] with the demo's L0 lifted.
 #[cfg(test)]
 pub(super) fn load(
@@ -117,7 +133,7 @@ pub(super) fn load(
     extra_results: bool,
 ) -> Result<Loaded, String> {
     let Loaded { binary, spec, contract, samples, export } =
-        load_lifting(name, real, mutant, assume_aligned_loads, Some(lift_budget), export_summary, extra_results)?;
+        load_lifting(name, real, mutant, assume_aligned_loads, Some(lift_budget), export_summary, ExtraResults::new(extra_results, None))?;
     let binary = binary.ok_or("the demo's L0 was not lifted")?;
     Ok(Loaded { binary, spec, contract, samples, export })
 }
@@ -131,7 +147,7 @@ pub(super) fn load_lifting(
     assume_aligned_loads: bool,
     lift_budget: Option<usize>,
     export_summary: bool,
-    extra_results: bool,
+    extra_results: Option<ExtraResults>,
 ) -> Result<Loaded<Option<Function>>, String> {
     let demo = Demo::named(name)?;
     if export_summary { check_export(name)?; }
@@ -150,10 +166,10 @@ pub(super) fn load_lifting(
         Demo::Helper(kind) if matches!(kind.plan(), SamplePlan::Division) => helper_layout(&elf, &rom, name, symbol.address() & !1, body_len)?,
         Demo::Helper(_) | Demo::GetCamera | Demo::SetCamera | Demo::Checksum | Demo::Search => false,
     };
-    let extra = extra_results.then(|| {
+    let extra = extra_results.map(|scope| {
         let Demo::Helper(kind) = demo else { return Err(format!("--extra-results applies to the division helpers, not {name}")) };
         if mutant { return Err("--extra-results has no mutant spec".into()); }
-        kind.extra_result(libgcc).ok_or_else(|| format!("{name} in this image leaves no further result register exactly defined"))
+        kind.extra_result(libgcc, scope).ok_or_else(|| format!("{name} in this image leaves no further result register exactly defined"))
     }).transpose()?;
     let cart = ExecutableRom::new(&elf, &rom)?;
     let binary = lift_budget.map(|budget| elf_guest(&cart, ElfEntry::Symbol(name), Some(THUMB), assume_aligned_loads, budget)).transpose()?;

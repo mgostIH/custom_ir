@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use arch_common::{Abi, ReturnAddress};
 use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, provenance::Provenance};
 
-use crate::{extract::destination, frame::{self, FrameContract}, project::{BoundSummaries, BoundSummary}};
+use crate::{
+    extract::destination, frame::{self, FrameContract}, project::{BoundSummaries, BoundSummary},
+    slice::{Seed, SliceGraph},
+};
 
 use super::{CalleeInputs, Plan, Projection};
 
@@ -97,7 +100,7 @@ impl Flow {
 
     fn at_term(
         &self, n: usize, term: &Term, ins: &[Live], bank: &BTreeSet<RegId>,
-        call: &impl Fn(usize, &Term, &mut Live),
+        call: &mut impl FnMut(usize, &Term, &mut Live),
     ) -> Live {
         let mut live = Live::default();
         for e in term.edges() {
@@ -121,7 +124,7 @@ impl Flow {
     }
 
     fn solve(
-        &self, f: &Function, bank: &BTreeSet<RegId>, call: &impl Fn(usize, &Term, &mut Live),
+        &self, f: &Function, bank: &BTreeSet<RegId>, call: &mut impl FnMut(usize, &Term, &mut Live),
     ) -> Vec<Live> {
         let mut ins = vec![Live::default(); f.blocks.len()];
         let mut pending: VecDeque<_> = (0..ins.len()).rev().collect();
@@ -142,6 +145,44 @@ impl Flow {
     }
 }
 
+struct ResultUses {
+    conditions: Vec<RegId>,
+    returns: Vec<(RegId, Vec<RegId>)>,
+}
+
+impl ResultUses {
+    fn recover(summary: &BoundSummary) -> Result<Self, String> {
+        let spec = &summary.spec;
+        let contract = &summary.record.contract;
+        let graph = SliceGraph::new(spec)?;
+        let registers = |params: &BTreeSet<ValueId>| {
+            spec.params.iter().zip(&contract.parameters).filter_map(|(arg, reg)| {
+                params.contains(&arg.id).then_some(RegId(reg.register))
+            }).collect()
+        };
+        // The entire spec is total and pure. A dead result need not keep its
+        // inputs live, but all still-executed branch conditions do.
+        let conditions = graph.backward_all(spec.blocks.iter().filter_map(|block| {
+            if let Term::BranchIf { cond, .. } = &block.term { Some(Seed::Operand(cond)) } else { None }
+        }))?;
+        let returns = contract.results.iter().enumerate().map(|(i, binding)| {
+            let result = graph.backward_all(spec.blocks.iter().filter_map(|block| {
+                if let Term::Return(values) = &block.term { Some(Seed::Operand(&values[i])) } else { None }
+            }))?;
+            Ok((RegId(binding.register), registers(&result.params)))
+        }).collect::<Result<_, String>>()?;
+        Ok(Self { conditions: registers(&conditions.params), returns })
+    }
+
+    fn transfer(&self, live: &mut Live, needed: &mut Vec<RegId>) {
+        for (reg, inputs) in &self.returns {
+            if live.regs.remove(reg) || live.opaque { needed.extend(inputs); }
+        }
+        live.regs.extend(needed.drain(..));
+        live.regs.extend(&self.conditions);
+    }
+}
+
 /// First assume all eligible candidates are inlined. Remove those whose omitted
 /// outputs are observed; repeat because restoring a covered machine call can
 /// expose additional machine inputs absent from the inlined spec.
@@ -152,22 +193,41 @@ pub(super) fn reject(
     let flow = Flow::new(f, calls.abi, projection)?;
     let bank = BTreeSet::new();
     let private = projection == Projection::AbiPrivate;
+    let mut result_uses = BTreeMap::new();
+    if private {
+        for plan in plans.iter().flatten().filter(|p| p.summary.record.contract.results.len() > 1) {
+            result_uses.entry(plan.callee).or_insert_with(|| ResultUses::recover(plan.summary).ok());
+        }
+    }
+    let mut needed = Vec::new();
     let mut rejected = Vec::new();
     loop {
-        let ins = flow.solve(f, &bank, &|n, term, live| {
-            if let Some(summary) = covered[n] {
-                let c = &summary.record.contract;
-                if plans[n].is_some() || !private {
+        let ins = flow.solve(f, &bank, &mut |n, term, live| {
+            if let Some(plan) = &plans[n] && (private || covered[n].is_some()) {
+                let c = &plan.summary.record.contract;
+                let fallback = if plan.unresolved.is_empty() { None } else {
+                    let mut fallback = live.clone();
+                    calls.observe(term, None, &mut fallback, &bank);
+                    Some(fallback)
+                };
+                if let Some(Some(uses)) = result_uses.get(&plan.callee) {
+                    uses.transfer(live, &mut needed);
+                } else {
                     for r in &c.results { live.regs.remove(&RegId(r.register)); }
+                    live.regs.extend(c.parameters.iter().map(|r| RegId(r.register)));
                 }
-                live.regs.extend(c.parameters.iter().map(|r| RegId(r.register)));
-                if plans[n].is_none() {
-                    if private {
-                        calls.observe(term, Some(summary), live, &bank);
-                    } else {
-                        live.regs.extend(summary.record.footprint.register_reads.iter().copied().map(RegId));
-                        live.regs.extend(calls.link());
-                    }
+                if let Some(fallback) = fallback {
+                    live.regs.extend(fallback.regs);
+                    live.regs.extend(plan.unresolved.iter().map(|guard| RegId(guard.register)));
+                    live.opaque |= fallback.opaque;
+                }
+            } else if let Some(summary) = covered[n] {
+                if private {
+                    calls.observe(term, Some(summary), live, &bank);
+                } else {
+                    for r in &summary.record.contract.results { live.regs.remove(&RegId(r.register)); }
+                    live.regs.extend(summary.record.footprint.register_reads.iter().copied().map(RegId));
+                    live.regs.extend(calls.link());
                 }
             } else if private {
                 calls.observe(term, None, live, &bank);
@@ -210,14 +270,14 @@ pub(super) fn trim_writes(
     }).collect();
     if bank.is_empty() { return Ok(false); }
     let flow = Flow::new(f, calls.abi, Projection::AbiPrivate)?;
-    let call = |n: usize, term: &Term, live: &mut Live| {
+    let mut call = |n: usize, term: &Term, live: &mut Live| {
         calls.observe(term, covered.get(origins[n].0 as usize).copied().flatten(), live, &bank);
     };
-    let ins = flow.solve(f, &bank, &call);
+    let ins = flow.solve(f, &bank, &mut call);
     let mut trimmed = false;
     let mut dead = Vec::new();
     for (n, b) in f.blocks.iter_mut().enumerate() {
-        let mut live = flow.at_term(n, &b.term, &ins, &bank, &call);
+        let mut live = flow.at_term(n, &b.term, &ins, &bank, &mut call);
         dead.extend(b.insts.iter().enumerate().rev().filter_map(|(i, inst)| {
             (!live.step(&inst.op, &bank)).then_some(i)
         }));

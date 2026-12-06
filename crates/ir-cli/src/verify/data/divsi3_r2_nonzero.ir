@@ -1,0 +1,14 @@
+// For a nonzero divisor, r0 returns the wrapping signed quotient and r2 its
+// unsigned magnitude, including the magnitude of signed MIN.
+fn @signed_quotient_r2_nonzero(%dividend: bv32, %divisor: bv32) -> (bv32, bv32) {
+entry:
+    %quotient: bv32 = sdiv %dividend, %divisor
+    %n_negative: bv1 = slt %dividend, 0:bv32
+    %n_negated: bv32 = neg %dividend
+    %n: bv32 = select %n_negative, %n_negated, %dividend
+    %d_negative: bv1 = slt %divisor, 0:bv32
+    %d_negated: bv32 = neg %divisor
+    %d: bv32 = select %d_negative, %d_negated, %divisor
+    %magnitude: bv32 = udiv %n, %d
+    ret %quotient, %magnitude
+}

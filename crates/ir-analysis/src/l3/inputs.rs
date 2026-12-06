@@ -37,11 +37,25 @@ impl CalleeInputs {
     }
 
     /// Only verified whole bodies can narrow inputs or prove a kill. Missing
-    /// callees, partial discovery and unresolved transfers fail closed.
+    /// callees and unresolved transfers are opaque at their actual sites.
     pub fn recover(discovery: &Discovery, abi: &Abi<'_>) -> Result<Self, String> {
-        let mut incomplete: BTreeSet<_> = discovery.diagnostics.iter().filter(|d| !matches!(d.kind,
-            DiagnosticKind::MachineReturn | DiagnosticKind::ResidualIndirect
-        )).map(|d| d.function).collect();
+        let direct_calls: BTreeSet<_> = discovery.edges().iter().filter(|e| e.evidence == EdgeEvidence::Direct)
+            .map(|e| (e.function, e.source, e.target)).collect();
+        let mut incomplete: BTreeSet<_> = discovery.diagnostics.iter().filter(|d| {
+            match d.kind {
+                DiagnosticKind::MachineReturn | DiagnosticKind::ResidualIndirect | DiagnosticKind::FunctionLimit => false,
+                DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
+                | DiagnosticKind::InvalidTarget | DiagnosticKind::BlockLimit => {
+                    // A refused child is represented by its Call. Rejecting its
+                    // parent would discard overwrites before that opaque boundary.
+                    !d.target.is_some_and(|target| direct_calls.contains(&(d.function, d.source, target)))
+                }
+                DiagnosticKind::UnsupportedInstruction | DiagnosticKind::IndirectLimit
+                | DiagnosticKind::IndirectAnalysisLimit | DiagnosticKind::ReadOnlyBytesUnavailable
+                | DiagnosticKind::ValueAnalysisFailed(_) | DiagnosticKind::ResolverFailed(_)
+                | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry => true,
+            }
+        }).map(|d| d.function).collect();
         incomplete.extend(discovery.edges().iter().filter(|e| !matches!(e.evidence,
             EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. }
         )).map(|e| e.function));

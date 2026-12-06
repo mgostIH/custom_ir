@@ -26,6 +26,10 @@ Other register initialization: {"fixed": "0x1234:bv32"}. Sources also accept
 Outputs also accept {"register": 0} or {"memory": {...}}. Memory mappings read raw
 initial/final bytes, not CPU bus events. Region kinds: ram, read_only, observed_ram,
 mmio_write; a fill byte's fixed value and independent free-bit mask must not overlap.
+A read_only region may take "from_rom": N instead of "bytes": N bytes copied from the
+paired --elf/--rom image at its base, which must lie in one span of the ELF's read-only
+sections matched against the ROM (literal pools, tables); raw --rom, --guest-ir and
+--fixture have no such span. Region bytes count against --max-bytes (default 65536).
 Memory byte order: le or be. Bus: flat or gba. Indirect guest exit example:
 {"indirect": {"address": "0x03007f00", "mode": "thumb"}}. Declare guest LR separately.
 For supplied IR, use {"indirect": {"address": "0x00400000", "context": 1}}.
@@ -115,7 +119,22 @@ struct Range { width: u16, lo: Number, hi: Number }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JsonRegion { base: Number, kind: JsonKind, bytes: Vec<ByteRun> }
+struct JsonRegion {
+    base: Number,
+    kind: JsonKind,
+    #[serde(default, deserialize_with = "present")] bytes: Option<Vec<ByteRun>>,
+    #[serde(default, deserialize_with = "present")] from_rom: Option<Number>,
+}
+
+/// A key that is present must hold a valid value: an explicit `null` is not an omitted
+/// key (`default` covers omission).
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The paired ELF/ROM's immutable matched bytes (`ExecutableRom::readonly`), which
+/// `"from_rom"` regions copy.
+pub(super) type RomSpans<'a> = &'a [(u64, &'a [u8])];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,11 +188,13 @@ struct IrExit { address: Number, context: u32 }
 #[serde(rename_all = "snake_case")]
 enum JsonBus { Flat, Gba }
 
-pub(super) fn read(path: &Path) -> Result<Contract, String> {
-    decode(&load::read(path)?).map_err(|error| format!("{}: {error}", path.display()))
+pub(super) fn read(path: &Path, rom: Option<RomSpans<'_>>, max_bytes: usize) -> Result<Contract, String> {
+    decode(&load::read(path)?, rom, max_bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn decode(text: &[u8]) -> Result<Contract, String> {
+/// Decodes a contract; its regions together may hold at most `max_bytes` bytes, checked
+/// before any region is allocated.
+fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize) -> Result<Contract, String> {
     let input: JsonContract = serde_json::from_slice(text).map_err(|error| error.to_string())?;
     let mut registers = BTreeMap::new();
     for Register { id, init } in input.registers {
@@ -194,9 +215,11 @@ fn decode(text: &[u8]) -> Result<Contract, String> {
             Indirect::Ir(IrExit { address, context }) => Address { pc: address.get("exit address")?, context: ContextId(context) },
         }),
     };
+    let mut budget = max_bytes;
+    let regions = input.regions.into_iter().map(|r| region(r, rom, &mut budget, max_bytes)).collect::<Result<_, _>>()?;
     Ok(Contract {
         registers,
-        regions: input.regions.into_iter().map(region).collect::<Result<_, _>>()?,
+        regions,
         binary_args: input.binary_args.into_iter().map(source).collect::<Result<_, _>>()?,
         spec_args: input.spec_args.into_iter().map(source).collect::<Result<_, _>>()?,
         outputs: input.outputs.into_iter().map(|pair| Ok((output(pair.binary)?, output(pair.spec)?)))
@@ -350,24 +373,47 @@ fn format_bytes(bytes: &[u8]) -> String {
     text
 }
 
-fn region(JsonRegion { base, kind, bytes }: JsonRegion) -> Result<Region, String> {
+fn region(
+    JsonRegion { base, kind, bytes, from_rom }: JsonRegion, rom: Option<RomSpans<'_>>, budget: &mut usize, max_bytes: usize,
+) -> Result<Region, String> {
     let base = base.get("region base")?;
     let kind = match kind {
         JsonKind::Ram => RegionKind::Ram, JsonKind::ReadOnly => RegionKind::ReadOnly,
         JsonKind::ObservedRam => RegionKind::ObservedRam, JsonKind::MmioWrite => RegionKind::MmioWrite,
     };
-    let len = bytes.iter().try_fold(0usize, |total, run| {
-        let len = match run {
-            ByteRun::Hex(text) => hex_bytes(text)?.len(),
-            ByteRun::Fill(fill) if fill.count != 0 => fill.count,
-            ByteRun::Fill(_) => return Err("fill count must be positive".into()),
-        };
-        total.checked_add(len).ok_or_else(|| "region byte count overflows".to_owned())
-    })?;
+    let from_rom = from_rom.map(|count| count.get("from_rom byte count")).transpose()?;
+    let bytes = match (bytes, from_rom) {
+        (Some(_), Some(_)) => return Err("a region takes \"bytes\" or \"from_rom\", not both".into()),
+        (None, None) => return Err("a region needs \"bytes\" or \"from_rom\"".into()),
+        (bytes, _) => bytes.unwrap_or_default(),
+    };
+    let len = match from_rom {
+        Some(count) => {
+            if kind != RegionKind::ReadOnly {
+                return Err("\"from_rom\" copies immutable image bytes, so its region must be read_only".into());
+            }
+            usize::try_from(count).map_err(|_| "from_rom byte count does not fit the host size")?
+        }
+        None => bytes.iter().try_fold(0usize, |total, run| {
+            let len = match run {
+                ByteRun::Hex(text) => hex_bytes(text)?.len(),
+                ByteRun::Fill(fill) if fill.count != 0 => fill.count,
+                ByteRun::Fill(_) => return Err("fill count must be positive".into()),
+            };
+            total.checked_add(len).ok_or_else(|| "region byte count overflows".to_owned())
+        })?,
+    };
     len.checked_sub(1).and_then(|last| u64::try_from(last).ok())
         .and_then(|last| base.checked_add(last)).ok_or("empty or wrapping interface region")?;
+    *budget = budget.checked_sub(len)
+        .ok_or_else(|| format!("contract regions exceed the {max_bytes}-byte budget (--max-bytes) at the region at {base:#x}"))?;
     let mut data = Vec::new();
     data.try_reserve_exact(len).map_err(|error| format!("region is too large: {error}"))?;
+    if from_rom.is_some() {
+        let spans = rom.ok_or("\"from_rom\" needs the paired --elf and --rom (raw --rom, --guest-ir and --fixture have no matched immutable bytes)")?;
+        data.extend(immutable(spans, base, len)?.iter().map(|&byte| Byte::fixed(byte)));
+        return Ok(Region { base, kind, bytes: data });
+    }
     for run in bytes {
         match run {
             ByteRun::Hex(text) => {
@@ -382,6 +428,16 @@ fn region(JsonRegion { base, kind, bytes }: JsonRegion) -> Result<Region, String
         }
     }
     Ok(Region { base, kind, bytes: data })
+}
+
+/// `len` bytes at `base` from one span of the image's immutable matched bytes.
+fn immutable<'a>(spans: RomSpans<'a>, base: u64, len: usize) -> Result<&'a [u8], String> {
+    spans.iter().find_map(|&(start, bytes)| {
+        let offset = usize::try_from(base.checked_sub(start)?).ok()?;
+        bytes.get(offset..)?.get(..len)
+    }).ok_or_else(|| format!(
+        "from_rom: {len} bytes at {base:#010x} are not inside one read-only ELF section matched against the ROM"
+    ))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -474,11 +530,17 @@ fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<Cas
 mod tests {
     use super::*;
 
+    const BUDGET: usize = 64 * 1024;
+    const EMPTY: &str = r#"{"binary_args": [], "spec_args": [], "outputs": [],
+            "binary_exit":"return", "binary_bus":"flat", "spec_bus":"flat"}"#;
+
+    fn with(fields: &str) -> String {
+        format!("{{{fields},{}", &EMPTY[1..])
+    }
+
     #[test]
     fn contract_rejects_unknown_fields_duplicates_and_overflow() {
-        let json = r#"{"binary_args": [], "spec_args": [], "outputs": [],
-            "binary_exit":"return", "binary_bus":"flat", "spec_bus":"flat"}"#;
-        assert!(decode(json.as_bytes()).is_ok());
+        assert!(decode(EMPTY.as_bytes(), None, BUDGET).is_ok());
         for fields in [
             r#""unknown":true"#,
             r#""binary_bus":"gba""#,
@@ -487,8 +549,68 @@ mod tests {
             r#""regions":[{"base":32,"kind":"ram","bytes":[{"hex":"abc"}]}]"#,
             r#""regions":[{"base":32,"kind":"ram","bytes":[{"fill":{"count":1,"value":1,"free":1}}]}]"#,
         ] {
-            let invalid = format!("{{{fields},{}", &json[1..]);
-            assert!(decode(invalid.as_bytes()).is_err(), "accepted {invalid}");
+            let invalid = with(fields);
+            assert!(decode(invalid.as_bytes(), None, BUDGET).is_err(), "accepted {invalid}");
         }
+    }
+
+    /// `"from_rom"` copies the paired image's immutable matched bytes into a read-only
+    /// region, and refuses anything else: no image, a writable region, bytes outside one
+    /// immutable span, or both sources at once.
+    #[test]
+    fn from_rom_regions_copy_only_immutable_image_bytes() {
+        let image = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
+        let spans: &[(u64, &[u8])] = &[(0x0800_0100, &image)];
+        let region = |kind: &str, base: &str, count: u64| {
+            with(&format!(r#""regions":[{{"base":"{base}","kind":"{kind}","from_rom":{count}}}]"#))
+        };
+        let contract = decode(region("read_only", "0x08000101", 4).as_bytes(), Some(spans), BUDGET).expect("inside the span");
+        assert_eq!(contract.regions[0].base, 0x0800_0101);
+        assert_eq!(contract.regions[0].bytes, [0x11, 0x12, 0x13, 0x14].map(Byte::fixed));
+        assert_eq!(contract.regions[0].kind, RegionKind::ReadOnly);
+        for (json, rom, expected) in [
+            (region("read_only", "0x08000101", 4), None, "paired --elf and --rom"),
+            (region("ram", "0x08000101", 4), Some(spans), "must be read_only"),
+            (region("read_only", "0x08000103", 4), Some(spans), "not inside one read-only ELF section"),
+            (region("read_only", "0x080000ff", 2), Some(spans), "not inside one read-only ELF section"),
+            (
+                with(r#""regions":[{"base":"0x08000101","kind":"read_only","from_rom":2,"bytes":[{"hex":"1112"}]}]"#),
+                Some(spans), "not both",
+            ),
+            // Review regression: an explicitly empty "bytes" is still a second source.
+            (
+                with(r#""regions":[{"base":"0x08000101","kind":"read_only","from_rom":1,"bytes":[]}]"#),
+                Some(spans), "not both",
+            ),
+            // Round 2: an explicit null is not an omitted key.
+            (
+                with(r#""regions":[{"base":"0x08000101","kind":"read_only","from_rom":1,"bytes":null}]"#),
+                Some(spans), "invalid type: null",
+            ),
+            (
+                with(r#""regions":[{"base":"0x08000101","kind":"read_only","from_rom":null,"bytes":[{"hex":"11"}]}]"#),
+                Some(spans), "did not match any variant",
+            ),
+            (with(r#""regions":[{"base":"0x08000101","kind":"read_only"}]"#), Some(spans), "needs \"bytes\" or \"from_rom\""),
+        ] {
+            let error = decode(json.as_bytes(), rom, BUDGET).map(|_| ()).expect_err(&json);
+            assert!(error.contains(expected), "{json}: {error}");
+        }
+    }
+
+    /// Addendum regression: the regions' cumulative size is checked against
+    /// `--max-bytes` before any region is allocated (a huge fill count used to reach the
+    /// allocator, and regions over the budget were refused only after decoding).
+    #[test]
+    fn region_bytes_are_budgeted_before_allocation() {
+        let fill = |count: u64| format!(r#"{{"base":"0x02000000","kind":"ram","bytes":[{{"fill":{{"count":{count},"value":0,"free":255}}}}]}}"#);
+        let huge = with(&format!(r#""regions":[{}]"#, fill(1 << 40)));
+        let two = with(&format!(r#""regions":[{},{}]"#, fill(40_000), fill(40_000).replace("0x02000000", "0x03000000")));
+        for json in [huge, two] {
+            let error = decode(json.as_bytes(), None, BUDGET).map(|_| ()).expect_err("over budget");
+            assert!(error.contains("--max-bytes"), "{error}");
+        }
+        let one = with(&format!(r#""regions":[{}]"#, fill(40_000)));
+        assert!(decode(one.as_bytes(), None, BUDGET).is_ok());
     }
 }

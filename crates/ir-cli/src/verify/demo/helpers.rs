@@ -87,29 +87,38 @@ impl Kind {
 
     /// The second result register this image's helper leaves exactly defined
     /// (`--extra-results`), if any.
-    pub(super) fn extra_result(self, real: bool) -> Option<ExtraResult> {
-        Some(match (self, real) {
-            (Self::UnsignedDiv, true) => ExtraResult {
+    pub(super) fn extra_result(self, real: bool, scope: ExtraResults) -> Option<ExtraResult> {
+        use ExtraResults::{Full, NonzeroDivisor};
+        Some(match (self, real, scope) {
+            (Self::UnsignedDiv, true, NonzeroDivisor) => ExtraResult {
+                register: RegId(2), entry_input: false, spec: include_str!("../data/udivsi3_r2_nonzero.ir"),
+                meaning: "r2 returns the unsigned quotient",
+            },
+            (Self::SignedDiv, true, NonzeroDivisor) => ExtraResult {
+                register: RegId(2), entry_input: false, spec: include_str!("../data/divsi3_r2_nonzero.ir"),
+                meaning: "r2 returns the quotient's magnitude |r0| / |r1| (unsigned)",
+            },
+            (Self::UnsignedDiv, true, Full) => ExtraResult {
                 register: RegId(2), entry_input: true, spec: include_str!("../data/udivsi3_r2.ir"),
                 meaning: "r2 returns the unsigned quotient, and keeps its entry value for a zero divisor",
             },
-            (Self::SignedDiv, true) => ExtraResult {
+            (Self::SignedDiv, true, Full) => ExtraResult {
                 register: RegId(2), entry_input: true, spec: include_str!("../data/divsi3_r2.ir"),
                 meaning: "r2 returns the quotient's magnitude |r0| / |r1| (unsigned), and keeps its entry value for a zero divisor",
             },
-            (Self::UnsignedDiv, false) => ExtraResult {
+            (Self::UnsignedDiv, false, _) => ExtraResult {
                 register: R1, entry_input: false, spec: include_str!("../data/fixture_udivsi3_r1.ir"),
                 meaning: "r1 returns the unsigned remainder, and 0 for a zero divisor",
             },
-            (Self::SignedDiv, false) => ExtraResult {
+            (Self::SignedDiv, false, _) => ExtraResult {
                 register: R1, entry_input: false, spec: include_str!("../data/fixture_divsi3_r1.ir"),
                 meaning: "r1 returns the remainder's magnitude |r0| % |r1| (unsigned), and 0 for a zero divisor",
             },
-            (Self::SignedRem, false) => ExtraResult {
+            (Self::SignedRem, false, _) => ExtraResult {
                 register: R1, entry_input: false, spec: include_str!("../data/fixture_modsi3_r1.ir"),
                 meaning: "r1 returns the remainder's magnitude |r0| % |r1| (unsigned), and 0 for a zero divisor",
             },
-            (Self::SignedRem, true) | (Self::Sanitize | Self::Item, _) => return None,
+            (Self::SignedRem, true, _) | (Self::Sanitize | Self::Item, _, _) => return None,
         })
     }
 }

@@ -25,7 +25,14 @@ Choose one source:\n\
 Options:\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
-  --proof-dir DIR                          DRAT-certified proof: write miter.cnf and proof.drat\n\
+                                           (--max-bytes also bounds a contract's region bytes\n\
+                                           for every check, default 65536)\n\
+  --proof-dir DIR                          DRAT-certified proof: write miter.cnf and proof.drat; with\n\
+                                           --callee-summary, every refutation (obligation-fallback-calls,\n\
+                                           obligation-erased-windows, miter) as NAME.cnf/NAME.drat,\n\
+                                           each checked by the in-repo DRAT checker, then\n\
+                                           proof-manifest.json binding them to the guest, spec, contract\n\
+                                           and receipts (written last; a stale one is removed first)\n\
   --inductive                              demo loop proof from built-in invariants at cut points\n\
                                            (division helpers) instead of unrolling\n\
   --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: udiv/urem of\n\
@@ -48,7 +55,13 @@ Options:\n\
                                            its direct calls (no inlining); every other call refuses, and a\n\
                                            receipt precondition guard becomes an obligation: a contract input\n\
                                            reaching its fallback call is reported with a witness (exit 2)\n\
-  --export-summary DIR                     save a real helper's passing differential receipt (>=10000 cases)\n\
+  --export-summary DIR                     save a summary receipt to project DIR: an exact proof (--sat)\n\
+                                           of a real --demo helper, or of an --elf/--rom --symbol function\n\
+                                           under its contract (each restriction on the entry state becomes a\n\
+                                           parameter precondition, is shown irrelevant, or refuses by name;\n\
+                                           SP/LR must be fixed and are checked parametric), or a real helper's\n\
+                                           passing differential test (>=10000 cases); prints whether\n\
+                                           check/verify --callee-summary can substitute it\n\
   --counterexample FILE                    save a mismatch as replayable JSON\n\
   --replay FILE                            run that concrete case, not a proof\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
@@ -90,6 +103,8 @@ pub(super) struct Options<'a> {
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
     pub export_summary: Option<&'a Path>,
+    /// `--max-bytes`: the contract's region bytes, for every check.
+    pub max_bytes: usize,
     pub houdini: bool,
     pub trace_obligations: bool,
     /// `--callee-summary DIR`: prove the canonical L1 with the project's exact callee
@@ -206,7 +221,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         let contract = contract.ok_or("--contract is required; input state is never implicit")?;
         Input::Files { guest, spec, contract }
     };
-    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-")) || proof_dir.is_some();
+    // `--max-bytes` also bounds the contract's regions, which every check decodes.
+    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-") && *flag != "--max-bytes") || proof_dir.is_some();
     let fuzz_only = seen.contains("--seed") || seen.contains("--cases");
     let check = if let Some(file) = replay {
         // A composed replay checks the composition's obligations with the proof's limits.
@@ -235,22 +251,26 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         return Err("--houdini and --trace-obligations require --sat".into());
     }
     if export_summary.is_some() {
-        let Input::Demo { name, real: Some(_), mutant: false, entry_range, .. } = input else {
-            return Err("--export-summary requires a real, non-mutated --demo".into());
-        };
         if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
+        let (demo_name, entry_range) = match &input {
+            Input::Demo { name, real: Some(_), mutant: false, entry_range, .. } => (Some(*name), *entry_range),
+            Input::Files { guest: Guest::Elf { entry: ElfEntry::Symbol(_), .. }, .. } => (None, None),
+            Input::Demo { .. } | Input::Files { .. } => {
+                return Err("--export-summary requires a real, non-mutated --demo, or --elf and --rom with --symbol".into());
+            }
+        };
         match check {
             // An exact receipt records a narrowed entry range as a precondition.
             Check::Exact { proof_dir: None, .. } => {}
             Check::Exact { proof_dir: Some(_), .. } => {
                 return Err("--export-summary records sat-smt certificates; DRAT proofs (--proof-dir) are not exported".into());
             }
-            Check::Differential(test) if test.cases >= 10_000 && entry_range.is_none() => {}
+            Check::Differential(test) if test.cases >= 10_000 && entry_range.is_none() && demo_name.is_some() => {}
             Check::Differential(_) | Check::Replay { .. } => {
-                return Err("--export-summary requires --sat, or --fuzz with at least 10000 cases on the full domain".into());
+                return Err("--export-summary requires --sat (or, for a real --demo helper, --fuzz with at least 10000 cases on the full domain)".into());
             }
         }
-        super::demo::check_export(name)?;
+        if let Some(name) = demo_name { super::demo::check_export(name)?; }
     }
     if callee_summary.is_some() {
         let supported = match &input {
@@ -261,16 +281,16 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         if seen.contains("--mode") || seen.contains("--lift-budget") {
             return Err("--callee-summary composes the canonical discovery L1 itself; --mode and --lift-budget do not apply".into());
         }
-        if matches!(check, Check::Exact { proof_dir: Some(_), .. }) {
-            return Err("--callee-summary obligations are not DRAT-certified; omit --proof-dir".into());
-        }
         if !supported || matches!(check, Check::Differential(_)) || houdini || export_summary.is_some() || aligned {
             return Err("--callee-summary proves a real ELF function (a non-inductive --demo with --real, \
                 or --elf, --rom and --symbol) with --sat, or replays its counterexample with --replay, \
                 without --houdini, --export-summary or --assume-aligned-loads".into());
         }
     }
-    Ok(Some(Options { input, check, aligned, lift_budget, counterexample, export_summary, houdini, trace_obligations, callee_summary }))
+    Ok(Some(Options {
+        input, check, aligned, lift_budget, counterexample, export_summary, max_bytes: exact.max_bytes, houdini, trace_obligations,
+        callee_summary,
+    }))
 }
 
 /// `--entry-range rN=LO:HI`: one demo entry register narrowed to an inclusive range.

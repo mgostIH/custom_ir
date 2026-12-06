@@ -17,6 +17,7 @@ sat-smt = { path = "../../../sat_solver/crates/sat-smt" }
 
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }
+sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
 
 [lints]
 workspace = true

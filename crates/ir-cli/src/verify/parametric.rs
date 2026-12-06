@@ -23,11 +23,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
-use arch_gba::{LR, SP};
+use arch_gba::{AAPCS, LR, SP};
 use ir_core::ast::{Binary, BlockId, Bits, Edge, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
 use ir_core::provenance::Address;
 use ir_eval::pure::eval_pure;
-use ir_sat::spec::{Contract, ExactLimits, Output, WordInit, reachable_access};
+use ir_sat::spec::{BinaryExit, Contract, ExactLimits, Output, Reach, WordInit, reachable_access};
 
 /// Block visits before the check gives up (the lattice is finite; this bounds work).
 const MAX_VISITS: usize = 1 << 20;
@@ -167,6 +167,19 @@ pub(super) fn check(
     if link & 1 != u64::from(entry.context.0) {
         return Err(format!("the proof's link {link:#010x} does not return to the callee's mode"));
     }
+    // The checks below assume an ABI-aligned SP (a misaligned one makes the bus round
+    // accesses the receipt's callers never see) and a return address outside the body
+    // (its continuation guards are pruned as false), reached by the proof's exit.
+    if !sp.is_multiple_of(u64::from(AAPCS.stack_alignment)) {
+        return Err(format!("the proof's SP {sp:#010x} is not {}-byte aligned as the ABI requires", AAPCS.stack_alignment));
+    }
+    let target = link & !1;
+    if (entry.pc..entry.pc.saturating_add(body_len)).contains(&target) {
+        return Err(format!("the proof's link {link:#010x} returns inside the callee body"));
+    }
+    if !matches!(contract.binary_exit, BinaryExit::Indirect(exit) if exit.pc == target && exit.context == entry.context) {
+        return Err(format!("the proof's binary exit must be its link's return address {target:#010x}"));
+    }
     let window = i64::try_from(below_sp).map_err(|_| "private window too large".to_owned())?;
     let mut defs = HashMap::new();
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -189,9 +202,11 @@ pub(super) fn check(
     } else {
         let window = sp.saturating_sub(below_sp)..sp;
         let sites: Vec<(BlockId, usize)> = checker.dependent.iter().copied().collect();
+        // An export records a sat-smt certificate: this query needs no DRAT refutation.
+        let limits = ExactLimits { drat: false, ..limits };
         match reachable_access(f, contract, limits, Some(&sites), std::slice::from_ref(&window)) {
-            Ok(false) => {}
-            Ok(true) => return Err("an input-dependent access may touch the private window at the proof's SP".into()),
+            Ok(Reach::Unreachable { .. }) => {}
+            Ok(Reach::Reached(())) => return Err("an input-dependent access may touch the private window at the proof's SP".into()),
             Err(reason) => return Err(format!("input-dependent accesses not shown outside the private window: {reason}")),
         }
         format!(
@@ -523,7 +538,7 @@ mod tests {
     const ENTRY: Address = Address { context: THUMB, pc: 0x0800_1000 };
 
     fn contract() -> Contract {
-        let mut contract = Contract::default();
+        let mut contract = Contract { binary_exit: BinaryExit::Indirect(Address { context: THUMB, pc: 0x0800_ff00 }), ..Contract::default() };
         contract.registers.insert(SP, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0300_7f00)));
         contract.registers.insert(LR, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0800_ff01)));
         contract.registers.insert(RegId(4), WordInit::Range { width: Width::B32, lo: 0, hi: 0xffff_ffff });
@@ -592,6 +607,27 @@ mod tests {
         ];
         for (f, reason) in cases {
             let error = verdict(&f).expect_err(reason);
+            assert!(error.contains(reason), "{error}");
+        }
+        Ok(())
+    }
+
+    /// Review regressions: the checks assume the proof entered like an ABI call, so a
+    /// misaligned SP, a link back into the callee body, or an exit that is not the
+    /// link's return address refuse.
+    #[test]
+    fn the_proofs_entry_must_be_an_abi_call() -> Result<(), String> {
+        let f = guest("jump tail", "indirect_jump %mode, %to")?;
+        let fixed = |value: u64| WordInit::Fixed(Bits::from_u64(Width::B32, value));
+        let mut misaligned = contract();
+        misaligned.registers.insert(SP, fixed(0x0300_7f04));
+        let mut inside = contract();
+        inside.registers.insert(LR, fixed(ENTRY.pc + 0x11));
+        inside.binary_exit = BinaryExit::Indirect(Address { context: THUMB, pc: ENTRY.pc + 0x10 });
+        let mut elsewhere = contract();
+        elsewhere.binary_exit = BinaryExit::Indirect(Address { context: THUMB, pc: 0x0800_fe00 });
+        for (c, reason) in [(misaligned, "8-byte aligned"), (inside, "inside the callee body"), (elsewhere, "link's return address")] {
+            let error = check(&f, &c, ENTRY, 0x40, 4, ExactLimits::default()).expect_err(reason);
             assert!(error.contains(reason), "{error}");
         }
         Ok(())
