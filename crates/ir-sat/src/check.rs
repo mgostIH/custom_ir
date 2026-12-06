@@ -139,11 +139,19 @@ pub struct InputReply {
 pub struct Scope<'a, 'i> {
     prepared: &'a PreparedFunction<'a, 'i>,
     limits: Limits,
+    pub(crate) model_ram_values: bool,
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
-        Self { prepared, limits }
+        Self { prepared, limits, model_ram_values: prepared.ordinary_ram() }
+    }
+
+    /// Keep a private frame but decline ordinary-RAM value modeling outside it.
+    /// The two-run dependence contract is independent of single-run projection.
+    pub fn without_ram_values(mut self) -> Self {
+        self.model_ram_values = false;
+        self
     }
 
     pub fn function(&self) -> &'a Function { self.prepared.function() }
@@ -304,7 +312,7 @@ fn search(
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, losses } = *projection;
+    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses } = *projection;
     let mut q = Queries::from_budget(solver, query_budget);
     let mut goal = vec![guard];
     if let Some(bad) = bad(&mut q, &words[words.len() - checked..]) {
@@ -319,7 +327,7 @@ fn search(
         Answer::Sat(model) => {
             let executable = Executable::new(scope.function())?;
             let observation = replay::Observation { scope, executable: &executable, site, operands: &outputs[params.len()..],
-                entry: &entry, inputs: &inputs, memory: &entry_memory, params, words: values };
+                entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words: values };
             return Ok(match observation.validate(&q, &model) {
                 Ok(witness) => Verdict::Witnessed(witness),
                 Err(why) => Verdict::Unknown(why),

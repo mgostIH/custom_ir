@@ -269,11 +269,8 @@ entry:
     // bytes stay unconstrained, and no concrete pair is claimed.
     let text = fixture.check(&["--depends-on", "bb0:%byte:mem:0x02000000:1"], 2);
     assert!(text.contains("UNKNOWN") && text.contains("dependence memory: reads may be device replies"), "{text}");
-    // Cross-review regression: only the dependence query uses the RAM contract.
-    let refused = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["check", "--ir"]).arg(&fixture.0).args(["--ram", "--reach", "bb0"]).output().expect("run custom-ir");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(refused.status.code() == Some(2) && stderr.contains("--ram applies to --depends-on only"), "{stderr}");
+    let text = fixture.check(&["--ram", "--assert", "bb0:%byte == 0"], 1);
+    assert!(text.contains("COUNTEREXAMPLE") && text.contains("entry memory 0x2000000=0x"), "{text}");
     let text = fixture.check(&["--ram", "--depends-on", "bb0:%byte:mem:0x02000000:1"], 1);
     let [(_, first), (_, second)] = witnesses(&text);
     for state in [first, second] {

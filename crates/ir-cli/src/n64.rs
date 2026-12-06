@@ -161,25 +161,6 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
         None => discover(&[root], &O32, &[], limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    if aligned {
-        // A path query may project away an unused memory operation. Do not
-        // offer witnesses under an omitted alignment guard unless all those
-        // guards already hold. Otherwise the lossless CFG is the checkable view.
-        use ir_core::ast::{BlockId,Op};
-        let facts = ir_analysis::value::analyze(&function)?;
-        for (n,block) in function.blocks.iter().enumerate() {
-            let at = BlockId(n as u32);
-            if !facts.reachable(at) { continue; }
-            for inst in &block.insts {
-                if let Op::ReadMem(access) = inst.op && access.align > 1 {
-                    let mask = u64::from(access.align - 1);
-                    if !facts.operand(at, &inst.args[0]).and_then(|v| v.known_bits()).is_some_and(|(z,_)| z & mask == mask) {
-                        return Err(format!("load alignment at bb{n} is not proved; check the lossless body without --assume-aligned-loads"));
-                    }
-                }
-            }
-        }
-    }
     Ok((function, root, digest))
 }
 

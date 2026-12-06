@@ -85,7 +85,7 @@ pub fn tighten(
     let Encode::Projected(projection) = encoded else {
         return Ok(report);
     };
-    let Projection { solver, query_budget, guard, outputs, exact, entry, inputs, entry_memory, .. } = *projection;
+    let Projection { solver, query_budget, guard, outputs, exact, entry, inputs, entry_memory, ram_reads, .. } = *projection;
     let (params, words) = outputs.split_at(params.len());
     let &[word] = words else {
         return Err("symbolic abstraction projection must have one observation".into());
@@ -136,7 +136,7 @@ pub fn tighten(
     };
     let executable = exact.then(|| Executable::new(f)).transpose()?;
     let observation = executable.as_ref().map(|executable| Observation { scope, executable, site, operands: &operands,
-        entry: &entry, inputs: &inputs, memory: &entry_memory, params, words });
+        entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words });
     let value = match projected_value(observation.as_ref(), &query, &seed, word) {
         Ok(value) => value,
         Err(why) => {

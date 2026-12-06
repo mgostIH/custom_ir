@@ -189,8 +189,8 @@ fn check_cannot_project_away_the_alignment_precondition() -> Result<(), Box<dyn 
         "--entry","80004200","--assume-aligned-loads","--bounds","bb0:$v0","--format","json"]).output()?;
     std::fs::remove_file(path)?;
     assert_eq!(result.status.code(),Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("load alignment"),"{:?}",result);
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert!(report["error"].as_str().is_some_and(|s| s.contains("load alignment")), "{report}");
     assert_eq!(report["verdict"],"error"); assert_eq!(report["format"],"custom-ir-check-v2");
     Ok(())
 }

@@ -65,7 +65,7 @@ fn result_writes(
     input: &Input<'_>, addr: Address, f: &Function, reverse: &[Vec<usize>], seeds: &mut Seeds,
 ) {
     let frame = &input.analysis.frames[&addr];
-    for &reg in input.analysis.signatures[&addr].outputs.keys() {
+    for &reg in input.abi.results.iter().filter(|r| input.analysis.signatures[&addr].outputs.contains_key(r)) {
         let mut pending = frame.machine_returns.iter().filter(|(_, r)| r.scratch != Some(reg))
             .map(|(block, _)| block.0 as usize).collect::<Vec<_>>();
         let mut visited = vec![false; f.blocks.len()];
@@ -105,12 +105,12 @@ pub fn query_focus(input: &Input<'_>, roots: &[Address], seed: &str) -> Result<V
     let query = Query::parse(input, seed)?;
     let mut seeds = Seeds::new();
     for &addr in roots.iter().collect::<BTreeSet<_>>() {
-        let f = input.functions.get(&addr).ok_or_else(|| format!("query root {addr:?} not discovered"))?;
+        let f = input.functions.get(&addr).ok_or_else(|| format!("query root {} not discovered", ir_analysis::Pc::from(addr)))?;
         match query {
             Query::Site(site) => {
                 let (id, index) = match site { Site::Term(id) => (id,None), Site::Inst(id, i) => (id,Some(i)) };
                 let exists = f.blocks.get(id.0 as usize).is_some_and(|b| index.is_none_or(|i| i < b.insts.len()));
-                if !exists { return Err(format!("{seed} does not exist in {addr:?}")) }
+                if !exists { return Err(format!("{seed} does not exist in {}", ir_analysis::Pc::from(addr))) }
                 seeds.insert((addr, site, SliceDirection::Backward, "queried L1 site"));
             }
             Query::Register(reg) => {

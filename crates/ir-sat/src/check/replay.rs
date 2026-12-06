@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ir_analysis::frame::{Frame, SlotKind, SlotLifetime};
 
@@ -21,14 +21,21 @@ pub(crate) struct Observation<'a, 'f, 'i> {
     pub entry: &'a [(RegId, Expr)],
     pub inputs: &'a [((BlockId, usize), u32, Expr)],
     pub memory: &'a std::collections::BTreeMap<u64, Expr>,
+    pub ram_reads: &'a [(Expr, Expr)],
     pub params: &'a [Expr],
     pub words: &'a [Expr],
 }
 
 impl Observation<'_, '_, '_> {
     pub(crate) fn validate(&self, q: &Queries, model: &Model) -> Result<Witness, Unknown> {
-        let witness = entry_witness(q, model, self.entry, self.inputs, self.memory, self.params, self.words)
+        let mut witness = entry_witness(q, model, self.entry, self.inputs, self.memory, self.params, self.words)
             .map_err(Unknown::Replay)?;
+        for &(address, byte) in self.ram_reads {
+            let address = q.value(model, address);
+            if self.scope.readonly().ranges().iter().all(|&(base, data)| address.wrapping_sub(base) >= data.len() as u64) {
+                witness.memory.insert(address, q.value(model, byte) as u8);
+            }
+        }
         at(self.scope, self.executable, self.site, self.operands, &witness).map_err(Unknown::Replay)?;
         Ok(witness)
     }
@@ -42,16 +49,37 @@ pub(crate) fn at(
     outputs: &[&Operand],
     witness: &Witness,
 ) -> Result<(), String> {
-    if outputs.len() != witness.values.len() {
-        return Err("replay operand count differs from model".into());
+    let actual = observe(scope, executable, site, outputs, witness)?;
+    if actual != witness.values {
+        return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
+    Ok(())
+}
+
+/// One concrete attempt, not a proof by testing. Never resume unknown calls.
+pub(super) fn sample(scope: &Scope<'_, '_>, site: Site, outputs: &[&Operand], seed: u64) -> Option<Witness> {
+    let f = scope.function();
+    let executable = Executable::new(f).ok()?;
+    let mut w = Witness { params: f.params.iter().map(|p| Bits::from_u64(p.width, seed)).collect(), ..Witness::default() };
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let ir_core::ast::Op::ReadReg(reg, width) = inst.op {
+            let sp = scope.frame().is_some_and(|fr| fr.stack_pointer() == Some(reg));
+            let raw = if sp { 1 << (width.bits().clamp(2, 32) - 2) } else { seed };
+            w.registers.insert(reg, Bits::from_u64(width, raw));
+        }
+    }
+    w.values = observe(scope, &executable, site, outputs, &w).ok()?;
+    Some(w)
+}
+
+fn observe(scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site, outputs: &[&Operand], witness: &Witness) -> Result<Vec<Bits>, String> {
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
     if inputs.len() != witness.inputs.len() {
         return Err("duplicate modeled input reply site".into());
     }
     let mut host = Host {
         readonly: scope.readonly(),
-        frame: scope.frame().filter(|_| !scope.readonly().is_empty()),
+        frame: scope.frame(),
         witness,
         inputs,
         registers: HashMap::new(),
@@ -66,19 +94,17 @@ pub(crate) fn at(
         }
     }
     let mut machine = executable.start(&witness.params)?;
-    let mut visited = HashSet::new();
+    let mut entries = 0;
+    let mut observed = Vec::new();
     while let Some(current) = machine.site() {
         let entry = match current {
             Site::Inst(block, 0) => Some(block),
             Site::Inst(..) => None,
             Site::Term(block) => scope.function().blocks[block.0 as usize].insts.is_empty().then_some(block),
         };
-        if let Some(block) = entry {
-            // A successful acyclic projection visits each block at most once. Limit
-            // block entries, not instructions: replay also runs ops outside the slice.
-            if visited.len() == scope.limits().max_blocks || !visited.insert(block) {
-                return Err(format!("replay exceeded the acyclic block bound before {site:?} at {current:?}"));
-            }
+        if entry.is_some() {
+            entries += 1;
+            if entries > scope.limits().max_blocks { return Err(format!("replay exceeded block budget before {site:?}")); }
         }
         host.site = current;
         let reached = current == site;
@@ -87,12 +113,7 @@ pub(crate) fn at(
         host.observed_sink = false;
         let mut expected = None;
         if reached {
-            for (i, (&output, bits)) in outputs.iter().zip(&witness.values).enumerate() {
-                let actual = value(&machine, output)?;
-                if actual != bits {
-                    return Err(format!("replay operand {i} at {site:?}: model {bits}, execution {actual}"));
-                }
-            }
+            for output in outputs { observed.push(value(&machine, output)?.clone()); }
             match site {
                 Site::Inst(..) => host.accept_sink = true,
                 Site::Term(block) => {
@@ -130,7 +151,7 @@ pub(crate) fn at(
                     _ => return Err(format!("replay observed an unexpected terminator transfer at {site:?}: {step:?}")),
                 }
             }
-            return Ok(());
+            return Ok(observed);
         }
         if let Step::Exit(exit) = step {
             // In particular, do not resume a suspended call without callee semantics.
@@ -182,6 +203,14 @@ impl Host<'_, '_> {
         let Some(sp) = frame.stack_pointer().and_then(|reg| self.witness.registers.get(&reg)).map(Bits::low_u64) else {
             return Ok(());
         };
+        for slot in frame.slots.values().filter(|s| s.kind == SlotKind::Local && s.lifetime == SlotLifetime::NonEscaping) {
+            let base = sp.checked_add_signed(slot.offset).ok_or("private slot wraps the address space")?;
+            let last = base.checked_add(u64::from(slot.width.bits() / 8) - 1).ok_or("private slot wraps")?;
+            if address <= last && address + (u64::from(access.width.bits() / 8) - 1) >= base
+                && !(base == address && slot.width == access.width && (slot.reads.contains(&self.site) || slot.writes.contains(&self.site))) {
+                return Err("unrelated access overlaps a private stack slot".into());
+            }
+        }
         let Some(depth) = sp.checked_sub(address).and_then(|depth| i64::try_from(depth).ok()) else { return Ok(()) };
         let Some(slot) = frame.slots.get(&(-depth, access.width)) else { return Ok(()) };
         if slot.kind != SlotKind::Local || slot.lifetime != SlotLifetime::NonEscaping

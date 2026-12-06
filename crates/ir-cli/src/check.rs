@@ -91,9 +91,8 @@ Inputs:
                            --project DIR clips code; --assume-aligned-loads is a precondition
   --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
                            (which includes --ram)
-  --ram                    (--depends-on) assume ordinary byte RAM: a read sees the initial or last
-                           written bytes, not a device's reply, so both runs share fixed-address
-                           entry bytes; the other queries do not use a memory contract
+  --ram                    assume ordinary byte RAM on all queries; single-run queries model
+                           symbolic addresses, including aliasing stores, and replay initial bytes
   --inline-depth N         (--real) inline direct calls to acyclic callees of at most 64 blocks, and
                            their calls, N levels deep (default 0: calls stay calls), while the
                            function stays within 512 blocks and 8192 instructions (a call past that
@@ -676,6 +675,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     mut guards: Option<&mut Vec<Value>>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
     let scope = Scope::new(prepared, options.limits);
+    let scope = if options.ordinary_ram { scope } else { scope.without_ram_values() };
     let (function, facts, readonly, frame) = (scope.function(), scope.facts(), scope.readonly(), scope.frame());
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
@@ -693,7 +693,8 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let ram = match (depends, prepared.ordinary_ram() || frame.is_some()) {
         (true, true) => "; dependence memory: ordinary byte RAM",
         (true, false) => "; dependence memory: reads may be device replies",
-        (false, _) => "",
+        (false, true) => "; memory: ordinary byte RAM",
+        (false, false) => "",
     };
     writeln!(out, "Contracts: image: {image}; private stack: {stack}{ram}; {calls}").map_err(w)?;
     for call in summarized { writeln!(out, "  {}", call.line).map_err(w)?; }
@@ -719,7 +720,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         abi.map(|abi| ir_analysis::frame::recover_with_contract(function, abi, ir_analysis::frame::FrameContract::StrictFlatMemory)).transpose()?
     } else { None };
     let returns = frame.or(strict_frame.as_ref());
-    let block = |text: &str| {
+    let resolve_query_block = |text: &str| {
         if text != "return" { return resolve_block(names, function.blocks.len(), text); }
         let mut exits = function.blocks.iter().enumerate().filter_map(|(n, b)| {
             let id = BlockId(n as u32);
@@ -730,14 +731,25 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned());
         };
         let literal = names.and_then(|n| n.blocks.get("return")).copied();
-        if literal != Some(at) && function.blocks.iter().enumerate().any(|(n,b)| matches!(b.term, Term::IndirectJump { .. })
-            && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&BlockId(n as u32)))) {
-            return Err("unclassified indirect exit; select an explicit bbN".to_owned());
+        if literal != Some(at) {
+            for (n, b) in function.blocks.iter().enumerate() {
+                let id = BlockId(n as u32);
+                if matches!(b.term, Term::IndirectJump { .. }) && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))
+                    && (inlined.is_empty() || check::reach(&scope, id)? != Verdict::Proved) {
+                    return Err("unclassified indirect exit; select an explicit bbN".to_owned());
+                }
+            }
         }
         if exits.next().is_some() || literal.is_some_and(|label| label != at) {
             return Err("ambiguous return target; select the desired bbN".to_owned());
         }
         Ok(at)
+    };
+    let aligned = matches!(options.source, Source::N64 { aligned: true, .. });
+    let block = |text: &str| {
+        let id = resolve_query_block(text)?;
+        if aligned { check_alignment(&scope, [id])?; }
+        Ok::<_, String>(id)
     };
     let mut outcome = Outcome::Holds;
     // A guarded summary's false edge keeps the original call: reaching it means the
@@ -866,7 +878,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         sink::Selector::Block(block(label)?)
                     }
                 };
-                let result = report_sinks(out, &scope, selector, text, trampolines, arch, returns)?;
+                let result = report_sinks(out, &scope, (selector, text), trampolines, arch, returns, aligned)?;
                 if let Some(rows) = records.as_deref_mut() {
                     rows.push(json!({"query":"sink","selector":text,"verdict":match result {Outcome::Holds=>"reported",Outcome::Refuted=>"includes_unreachable",Outcome::Unknown=>"incomplete"},"evidence_kind":"local_site_analysis"}));
                 }
@@ -912,19 +924,48 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     Ok(outcome)
 }
 
+/// Verified CFGs are structurally reachable from entry. Reverse closure
+/// includes all paths to the selected sites, including backedges.
+fn check_alignment(scope: &Scope<'_, '_>, sites: impl IntoIterator<Item = BlockId>) -> Result<(), String> {
+    let f = scope.function();
+    let mut preds = vec![Vec::new(); f.blocks.len()];
+    for (n, b) in f.blocks.iter().enumerate() {
+        for edge in b.term.edges() { preds[edge.block.0 as usize].push(BlockId(n as u32)); }
+    }
+    let mut seen = vec![false; f.blocks.len()];
+    let mut pending: Vec<_> = sites.into_iter().collect();
+    while let Some(at) = pending.pop() {
+        let n = at.0 as usize;
+        if std::mem::replace(&mut seen[n], true) { continue; }
+        for inst in &f.blocks[n].insts {
+            if let Op::ReadMem(access) = inst.op && access.align > 1 {
+                let mask = u64::from(access.align - 1);
+                if !scope.facts().operand(at, &inst.args[0]).and_then(|v| v.known_bits()).is_some_and(|(z, _)| z & mask == mask) {
+                    return Err(format!("load alignment at bb{n} is not proved; check the lossless body without --assume-aligned-loads"));
+                }
+            }
+        }
+        pending.extend_from_slice(&preds[n]);
+    }
+    Ok(())
+}
+
 fn report_sinks(
     out: &mut impl Write,
     scope: &Scope<'_, '_>,
-    selector: sink::Selector,
-    text: &str,
+    (selector, text): (sink::Selector, &str),
     trampolines: &BTreeMap<BlockId, (RegId, String)>,
     arch: Option<&dyn Lifter>,
     returns: Option<&Frame>,
+    aligned: bool,
 ) -> Result<Outcome, String> {
     let w = |e: std::io::Error| e.to_string();
     // A strict machine return needs no private-stack assumption. Saved-link
     // returns must satisfy the frame contract selected for this same function.
     let reports = sink::analyze(scope, selector, trampolines, |at| returns.is_some_and(|fr| fr.machine_returns.contains_key(&at)))?;
+    if aligned {
+        check_alignment(scope, reports.iter().map(|r| match r.site { Site::Inst(b, _) | Site::Term(b) => b }))?;
+    }
     writeln!(out, "sink {text}: {} sites; per site, the backward slice of the site and its reported operands / all ops", reports.len()).map_err(w)?;
     if reports.is_empty() && matches!(selector, sink::Selector::Trap | sink::Selector::Device | sink::Selector::Indirect) {
         let calls = scope.function().blocks.iter().filter(|block| destination(&block.term).is_some()).count();
@@ -1119,9 +1160,6 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     }
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
-    }
-    if ordinary_ram && !queries.iter().any(|query| matches!(query, Query::DependsOn(..))) {
-        return Err("--ram applies to --depends-on only (the other queries use no memory contract)".into());
     }
     Ok(Some(Options { source, queries, limits, emit_ir, json, private_stack, ordinary_ram, inline_depth, summaries }))
 }
