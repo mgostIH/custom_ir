@@ -52,13 +52,36 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         _ => return Err("select a single scaffold entry".into()),
     };
     let [entry] = selected.roots.as_slice() else { return Err("ambiguous scaffold entry".into()); };
+    let discovered = ir_analysis::discover::discover(&[*entry], &arch_gba::AAPCS, cart.readonly(),
+        ir_analysis::discover::Limits { max_functions: 1, ..Default::default() }, |a| cart.decode(a, &arch_gba::Gba), None)?;
+    let analysis = ir_analysis::analyze_with_readonly(&discovered.functions, &arch_gba::AAPCS, 100_000,
+        &discovered.provenance, ir_analysis::frame::FrameContract::AbiPrivateLocals, cart.readonly())?;
+    let mut regions = Vec::new();
+    let frame = analysis.frames.get(entry).ok_or("scaffold entry not decoded")?;
+    let sp = 0x0300_7f00_u64;
+    if let Some(depth) = frame.slots.values().filter(|s| s.offset < 0 &&
+        s.lifetime == ir_analysis::frame::SlotLifetime::NonEscaping)
+        .map(|s| s.offset.unsigned_abs()).max().filter(|&n| n <= sp - 0x0300_0000) {
+        regions.push(json!({"kind":"ram","base":sp-depth,"bytes":[{"fill":{"count":depth,"value":0,"free":255}}]}));
+    }
+    // A literal load is contained in one checked byte span. Do not join
+    // adjacent loads across a span boundary or assume bytes in a gap.
+    let pools: BTreeSet<_> = analysis.immutable_literals.iter()
+        .filter(|((owner, _), lit)| owner == entry && lit.local_pool)
+        .map(|(_, lit)| (lit.address, u64::from(lit.access.width.bits().div_ceil(8)))).collect();
+    let mut prior_end = 0;
+    for (base, count) in pools {
+        let start = base.max(prior_end);
+        prior_end = prior_end.max(base + count);
+        if start < prior_end { regions.push(json!({"kind":"read_only","base":start,"from_rom":prior_end-start})); }
+    }
     let mut registers: Vec<_> = (0..13).map(|id| json!({"id":id,"init":{"range":{"width":32,"lo":0,"hi":"0xffffffff"}}})).collect();
     let thumb = entry.context == THUMB;
     for (r, value, width) in [(SP, 0x0300_7f00, 32), (LR, 0x0300_7e00 | u64::from(thumb), 32), (PC, entry.pc, 32), (T, u64::from(thumb), 1)] {
         registers.push(json!({"id":r.0,"init":{"fixed":format!("{value:#x}:bv{width}")}}));
     }
     for r in [N, Z, C, V] { registers.push(json!({"id":r.0,"init":{"range":{"width":1,"lo":0,"hi":1}}})); }
-    let contract = json!({"registers":registers,"regions":[],"binary_args":[],"spec_args":[{"register":0}],
+    let contract = json!({"registers":registers,"regions":regions,"binary_args":[],"spec_args":[{"register":0}],
         "outputs":[{"binary":{"register":0},"spec":{"return":0}}],"preserved":[4,5,6,7,8,9,10,11,13],
         "binary_exit":{"indirect":{"address":"0x03007e00","mode":if thumb {"thumb"} else {"arm"}}},"binary_bus":"gba","spec_bus":"flat"});
     serde_json::to_writer_pretty(&mut *out, &contract)?;

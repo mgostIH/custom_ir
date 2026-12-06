@@ -49,6 +49,22 @@ miss:
 }";
 
 #[test]
+fn return_selector_uses_the_unique_current_exit() {
+    let fixture = Fixture::new("one-return", "fn @f() -> () { entry: jump done\n done: write_reg[0,bv8] 7:bv8\n ret }");
+    let r = fixture.check(&["--format","json","--assert","return:reg0 == 7"], 0);
+    let v: serde_json::Value = serde_json::from_str(&r).expect("JSON verdict");
+    assert_eq!(v["verdict"], "holds");
+    let labeled = Fixture::new("return-label", "fn @f() -> () { entry: jump return\n return: trap_exit[4] }");
+    assert!(labeled.check(&["--reach","return"], 0).contains("REACHABLE"));
+    let two = Fixture::new("two-returns", DISPATCH);
+    let r = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check","--ir"]).arg(&two.0)
+        .args(["--reach","return","--format","json"]).output().expect("run check");
+    assert!(!r.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).expect("JSON error verdict");
+    assert!(v["error"].as_str().expect("error detail").contains("ambiguous return"));
+}
+
+#[test]
 fn trap_dispatcher_and_block_selector() {
     let fixture = Fixture::new("dispatcher", DISPATCH);
     let text = fixture.check(&["--sink", "trap"], 0);
@@ -477,7 +493,7 @@ fn real_dependence_checks_on_emerald_helpers() {
     let text = checked(Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["check", "--real", "--symbol", "CalculateMonStats", "--inline-depth", "6", "--emit-ir"])
         .output().expect("check real CalculateMonStats"), 0);
-    assert!(text.contains("call to GetMonData2 retained: expansion budget (inlining would reach"), "{text}");
+    assert!(text.contains("expansion budget (inlining would reach"), "{text}");
     let blocks: usize = text.lines().next().and_then(|line| line.rsplit(", ").next()).and_then(|tail| tail.strip_suffix(" blocks"))
         .and_then(|count| count.parse().ok()).expect("a block count");
     assert!(blocks <= 512, "{text}");

@@ -186,7 +186,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
     };
     if let Some(record) = record {
         record["contract"] = evidence::contract(&contract);
-        record["contract_sha1"] = crate::n64::dossier::sha1_hex(arch_common::image_sha1(format!("{contract:?}").as_bytes())).into();
+        record["contract_sha1"] = evidence::contract_sha1(&record["contract"]).into();
         record["guest_ir_sha1"] = crate::n64::dossier::sha1_hex(arch_common::image_sha1(binary.to_string().as_bytes())).into();
         record["spec_ir_sha1"] = crate::n64::dossier::sha1_hex(arch_common::image_sha1(spec.to_string().as_bytes())).into();
         record["imported_receipts"] = serde_json::json!(receipts);
@@ -246,6 +246,11 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                         for clause in clauses {
                             writeln!(out, "  {clause}")?;
                         }
+                    }
+                    contract.loops = found.loops;
+                    if let Some(record) = record {
+                        record["contract"] = evidence::contract(&contract);
+                        record["contract_sha1"] = evidence::contract_sha1(&record["contract"]).into();
                     }
                     Ok(found.verdict)
                 }
@@ -392,7 +397,7 @@ struct Composition {
     binary: Function,
     fallbacks: BTreeMap<BlockId, String>,
     windows: Vec<Range<u64>>,
-    receipts: Vec<(String, String)>,
+    receipts: Vec<(ir_analysis::Pc, String)>,
 }
 
 /// The canonical discovery L1 of `symbol` with project `dir`'s exact callee receipts
@@ -427,7 +432,8 @@ fn compose(
     let unmodeled = function.blocks.iter().enumerate()
         .any(|(n, block)| matches!(block.term, Term::Call { .. }) && !fallbacks.contains_key(&BlockId(n as u32)));
     if unmodeled {
-        return Err(format!("INCONCLUSIVE: --callee-summary needs every call substituted: {}", subject.retained.join("; ")).into());
+        return Err(format!("INCONCLUSIVE: --callee-summary needs every call substituted: {}",
+            subject.retained.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")).into());
     }
     // Validation also refuses wrapping regions, so inclusive region ends below do not overflow.
     contract.validate(function, spec)?;
@@ -513,7 +519,7 @@ fn compose(
     for call in &subject.summarized {
         writeln!(out, "  {}", call.line)?;
     }
-    let receipts = bound.iter().map(|(entry, summary)| (format!("{entry:?}"), summary.record.receipt_sha1.clone())).collect();
+    let receipts = bound.iter().map(|(entry, summary)| ((*entry).into(), summary.record.receipt_sha1.clone())).collect();
     Ok(Composition { binary: subject.prepared.into_function(), fallbacks, windows, receipts })
 }
 
@@ -957,6 +963,14 @@ entry:
         let (outcome, text) = checked(&[&getter[..], &["--reach", "bb0", "--callee-summary", &ranged]].concat())?;
         assert_eq!(outcome, Check::Unknown, "{text}");
         assert!(text.contains("guarded") && text.contains("precondition of SanitizeItemId: MAY FAIL"), "{text}");
+        let (_, events) = checked(&[&getter[..], &["--format","json","--reach","bb0","--callee-summary",&ranged]].concat())?;
+        let events: serde_json::Value = serde_json::from_str(&events)?;
+        let applied = &events["receipt_applications"][0];
+        let guard = &events["guards"][0];
+        assert_eq!(applied["guarded"], true);
+        assert_eq!(guard["pc"], applied["pc"]);
+        assert_eq!(guard["block"], applied["fallback_blocks"][0]);
+        assert_eq!(guard["status"], "reachable");
 
         // CalculateChecksum reads its buffer through an input-dependent address; an
         // exact query shows no input of the proof's domain touches the stack window at

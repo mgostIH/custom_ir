@@ -675,6 +675,14 @@ fn cold_hardware_lookup_labels_spans_without_fabricating_accesses() -> Result<()
     assert!(missing.contains("no matching observed access") && !missing.contains("witness="), "{missing}");
     let top = render(&["--top-globals", "1"])?;
     assert!(top.contains("KEYINPUT/KEYCNT [hardware]") && !top.contains("[ELF]"), "{top}");
+    index.functions[0].accesses.extend([
+        access(0x0400_0130, 0, 16, false, None),
+        Access { cell:true, cell_width:Some(32), ..access(0x0400_0130,0,8,false,None) },
+    ]);
+    let mut buffer = Vec::new();
+    index.query_with_options("--top-globals",Some("8"),&mut buffer,None,Some(HardwareNames {label:&label,resolve_register:&resolve}),QueryOptions::default())?;
+    let ranked = String::from_utf8(buffer).expect("UTF-8");
+    assert!(ranked.lines().any(|r| r.contains("cell storage") && r.contains("KEYINPUT [hardware]")), "{ranked}");
     Ok(())
 }
 
@@ -779,6 +787,22 @@ fn top_globals_lists_a_pointer_cell_once_with_storage_and_pointee() -> Result<()
     assert!(rows.iter().any(|row| row.starts_with("  R1 W0 (1 functions) global 0x500")), "{top}");
     assert!(rows.iter().any(|row| row.contains("global 0x700 Counter [ELF]")), "{top}");
     assert_eq!(rows.iter().filter(|row| row.contains("pointer-cell 0x500")).count(), 1, "one row per object: {top}");
+    // Relabel the adjacent direct fields as one ELF object that contains, but
+    // is larger than, the cell. The neighboring store must stay on the global.
+    index.objects.retain(|o| o.base != 0x500);
+    index.objects.push(object(0x4fc, 16, "Cluster"));
+    index.functions[1].accesses.push(access(0x4fc, 0, 32, true, None));
+    let ranked = query(&index, "--top-globals", Some("8"))?;
+    assert!(ranked.lines().any(|row| row.starts_with("  R3 W0") && row.contains("pointer-cell 0x500")), "{ranked}");
+    assert!(ranked.lines().any(|row| row.starts_with("  R") && row.contains("W1") && row.contains("global 0x4fc")), "{ranked}");
+    let mut overlapping = make_index();
+    overlapping.functions = vec![function(Pc(1,0x100), "reader", vec![
+        Access { cell:true, cell_width:Some(64), ..access(0x500,0,8,false,None) },
+        Access { cell:true, cell_width:Some(16), ..access(0x504,0,8,false,None) },
+        access(0x504,0,32,true,None),
+    ])];
+    let rows = query(&overlapping, "--top-globals", Some("8"))?;
+    assert!(rows.lines().any(|r| r.starts_with("  R1 W1") && r.contains("pointer-cell 0x500")), "{rows}");
     Ok(())
 }
 

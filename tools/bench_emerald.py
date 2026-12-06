@@ -33,17 +33,18 @@ def sweep(binary, checkout, receipts, callers):
                '--private-stack', '--callee-summary', receipts, '--emit-ir', '--format', 'json']
         r = subprocess.run(cmd, capture_output=True, text=True, check=False)
         record = json.loads(r.stdout) if r.stdout else {}
+        if record and record.get('format') != 'custom-ir-check-v2':
+            raise SystemExit('division sweep requires custom-ir-check-v2 with structured receipt applications')
         if record.get('verdict') not in ('holds', 'unknown', 'refuted'):
             refused.append({'name': name, 'entry': [ctx, address], 'error': record.get('error') or r.stderr})
             continue
         if r.returncode:
             inconclusive.append({'name': name, 'entry': [ctx, address], 'verdict': record['verdict']})
-        for line in record['report'].splitlines():
-            if line.startswith('  summary of ') and ' applied (' in line:
-                helper = line.split()[2]
-                if helper in applied:
-                    applied[helper] += 1
-                    guarded[helper] += '; guarded:' in line
+        for event in record['receipt_applications']:
+            helper = event['name']
+            if helper in applied:
+                applied[helper] += 1
+                guarded[helper] += event['guarded']
     return {'selected': len(callers), 'applied': applied, 'guarded': guarded,
             'inconclusive_callers': inconclusive, 'refused': refused}
 
@@ -61,6 +62,10 @@ def main():
     cgroup = Path('/sys/fs/cgroup') / Path('/proc/self/cgroup').read_text().split('::', 1)[1].strip().lstrip('/')
     if not any((d / 'memory.max').is_file() and (v := (d / 'memory.max').read_text().strip()).isdigit() and int(v) <= 8 << 30 for d in (cgroup, *cgroup.parents)):
         p.error('run under systemd-run --user --scope -p MemoryMax=8G')
+    if not args.suite_only:
+        help_text = subprocess.run([args.bin, 'check', '--help'], capture_output=True, text=True, check=True).stdout
+        if 'custom-ir-check-v2' not in help_text:
+            p.error('--bin must emit custom-ir-check-v2 receipt events (older binaries cannot be counted)')
     image = digest(args.checkout / 'pokeemerald.gba', 'sha1')
     with gzip.open(args.index, 'rt') as f:
         hdr = json.loads(next(f))

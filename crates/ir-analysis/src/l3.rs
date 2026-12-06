@@ -136,7 +136,7 @@ pub fn substitute_with_inputs(
     let mut validated = BTreeMap::new();
     let mut guard_analysis = None;
     let mut guard_error = None;
-    let pc = |site| source.get(&site).and_then(|b| b.last()).map(|i| i.address);
+    let pc = |site| source.get(&site).and_then(|b| b.first()).map(|i| i.address);
     for (n, block) in f.blocks.iter().enumerate() {
         if !matches!(block.term, Term::Call { .. }) { continue; }
         let id = BlockId(n as u32);

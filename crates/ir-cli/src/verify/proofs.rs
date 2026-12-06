@@ -19,7 +19,7 @@ use crate::n64::dossier::sha1_hex;
 
 pub(super) const MANIFEST: &str = "proof-manifest.json";
 pub(super) const LOCK: &str = ".proof-dir.lock";
-const FORMAT: &str = "custom-ir-verify-proof-manifest-v1";
+const FORMAT: &str = "custom-ir-verify-proof-manifest-v2";
 /// Clause-literal visits the quadratic checker may spend on one refutation.
 const CHECK_WORK: u64 = 1 << 34;
 
@@ -44,8 +44,9 @@ struct Manifest<'a> {
     spec_sha1: String,
     /// SHA-1 of the decoded (and composition-narrowed) contract's canonical rendering.
     contract_sha1: String,
+    contract: serde_json::Value,
     /// Every receipt of the composition project: entry and receipt SHA-1.
-    receipts: &'a [(String, String)],
+    receipts: &'a [(ir_analysis::Pc, String)],
     refutations: &'a [Refutation],
 }
 
@@ -149,17 +150,19 @@ impl<'a> Proofs<'a> {
     /// Writes the manifest, binding every checked refutation to the proved guest, spec,
     /// contract and imported receipts.
     pub(super) fn finish(
-        self, guest: &Function, spec: &Function, contract: &Contract, receipts: &[(String, String)],
+        self, guest: &Function, spec: &Function, contract: &Contract, receipts: &[(ir_analysis::Pc, String)],
     ) -> Result<PathBuf, String> {
         if self.refutations.is_empty() {
             return Err("no DRAT refutation to certify".into());
         }
+        let contract = super::evidence::contract(contract);
         let manifest = Manifest {
             format: FORMAT,
             checker: "sat-testkit rup::check_drat_bounded (independent RUP/RAT replay)",
             guest_sha1: digest(guest.to_string().as_bytes()),
             spec_sha1: digest(spec.to_string().as_bytes()),
-            contract_sha1: digest(format!("{contract:?}").as_bytes()),
+            contract_sha1: super::evidence::contract_sha1(&contract),
+            contract,
             receipts,
             refutations: &self.refutations,
         };

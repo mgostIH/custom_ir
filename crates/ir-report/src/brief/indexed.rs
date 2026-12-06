@@ -81,12 +81,7 @@ pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
 pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     if !verbose {
-        write!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only)", index.header.view)?;
-        if !index.header.contracts.is_empty() {
-            write!(out, "; index assumptions: ")?;
-            list(out, &index.header.contracts, ", ", |out, contract| write!(out, "{contract:?}"))?;
-        }
-        return writeln!(out);
+        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only; --verbose for assumptions)", index.header.view);
     }
     writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.header.view)?;
     for contract in &index.header.contracts {
@@ -100,10 +95,24 @@ pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
 pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
     let Some(sites) = input.supplements.index.and_then(|index| index.summary(owner))
         .and_then(|summary| summary.indirect_sites.as_deref()).filter(|sites| !sites.is_empty()) else { return Ok(()); };
-    writeln!(out, "  Indexed indirect sites (snapshot blocks and resolution evidence):")?;
+    let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
+    if let Some(provenance) = input.provenance.get(&owner) {
+        for (site, bundle) in provenance {
+            if let ir_core::provenance::Site::Term(block) = site && let Some(first) = bundle.first()
+                && let Some(body) = input.functions.get(&owner).and_then(|f| f.blocks.get(block.0 as usize)) {
+                let call = matches!(body.term, ir_core::ast::Term::Call { .. });
+                live.entry((first.address, call)).or_default().insert(*block);
+            }
+        }
+    }
+    writeln!(out, "  Indexed indirect sites (matched by machine PC to live terminators):")?;
     for site in sites {
         write!(out, "    ")?;
-        if let Some(block) = site.block { write!(out, "bb{block} ")?; }
+        let call = matches!(site.kind, ir_index::SiteKind::ComputedCall | ir_index::SiteKind::TrampolineCall);
+        match site.source.and_then(|source| live.get(&(source.into(), call))) {
+            Some(blocks) => for block in blocks { write!(out, "bb{} ", block.0)?; },
+            None => write!(out, "no_live_block ")?,
+        }
         if let Some(source) = site.source { write!(out, "{} ", Addr(source.into()))?; }
         else { write!(out, "no_pc ")?; }
         write!(out, "{:?} {:?} {:?} targets={}", site.kind, site.origin, site.completeness, site.targets.len())?;

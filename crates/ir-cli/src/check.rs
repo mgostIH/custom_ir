@@ -43,6 +43,7 @@ Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n6
 Decide properties of one function at block terminators and sink sites, using the
 bounded SAT/SMT path projection from entry. Blocks and values use the printed IR
 numbering (bbN, %N); with --ir they may also use the file's block labels and %names.
+The pseudo-block return denotes the unique explicit return or frame-proved machine return.
 Where a query takes a value %V it also takes a register REG, meaning the value REG holds
 at the terminator of bbN: regN, or with --real an ABI name (r0..r12, sp, lr, pc, n, z, c,
 v, t). It resolves to the last write (or an unoverwritten read) of REG in bbN or in its
@@ -107,7 +108,7 @@ Options:
   --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N
                            budgets per query (defaults 64, 512, 100000, 512, 200000000, 65536)
   --emit-ir                print the checked function first
-  --format text|json       default text; json emits one custom-ir-check-v1 verdict
+  --format text|json       default text; json emits one custom-ir-check-v2 verdict
 
 Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable, refuted or dependent,
 else 0. An unknown names its reason: a budget (block, op, gate, table byte, call, tick or
@@ -175,10 +176,26 @@ pub(crate) struct Subject<'a, 'i> {
     inlined: Vec<String>,
     /// Callee summaries applied (`--callee-summary`), and calls kept.
     pub(crate) summarized: Vec<SummaryCall>,
-    pub(crate) retained: Vec<String>,
+    pub(crate) retained: Vec<KeptCall>,
     /// Entry-SP offset ranges the erased calls of applied summaries may write (their
     /// private windows below SP at each call).
     pub(crate) windows: Vec<Range<i64>>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct KeptCall {
+    name: String,
+    entry: Option<ir_analysis::Pc>,
+    pc: Option<ir_analysis::Pc>,
+    reason: String,
+}
+
+impl std::fmt::Display for KeptCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "call to {}", self.name)?;
+        if let Some(pc) = self.pc { write!(f, " at {:#010x}", pc.1)?; }
+        write!(f, " kept: {}", self.reason)
+    }
 }
 
 pub(crate) struct Memory<'a, 'i> {
@@ -193,6 +210,7 @@ pub(crate) struct SummaryCall {
     pub(crate) entry: Address,
     pub(crate) line: String,
     pub(crate) callee: String,
+    pc: Option<ir_analysis::Pc>,
     guarded: bool,
     pub(crate) fallbacks: Vec<BlockId>,
 }
@@ -205,8 +223,9 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     };
     let result = run_prepared(&options, out);
     if options.json && let Err(reason) = &result {
-        let record = json!({"format":"custom-ir-check-v1","arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
-            "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[]});
+        let record = json!({"format":"custom-ir-check-v2","arguments":args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
+            "receipt_applications":[],"guards":[],"retained_calls":[]});
         serde_json::to_writer(&mut *out,&record).map_err(|e|e.to_string())?;
         writeln!(out).map_err(|e|e.to_string())?;
     }
@@ -340,7 +359,8 @@ pub(crate) fn lift<'a, 'i>(
         // The expansion budget is checked before `inline_call` copies the caller.
         let (blocks, ops) = inlined_size(&function, body);
         if blocks > INLINE_MAX_TOTAL_BLOCKS || ops > INLINE_MAX_TOTAL_INSTS {
-            over_budget.push(format!("call to {name} retained: expansion budget (inlining would reach {blocks} blocks, {ops} instructions)"));
+            over_budget.push(KeptCall { name, entry: Some(callee.into()), pc: None,
+                reason: format!("expansion budget (inlining would reach {blocks} blocks, {ops} instructions)") });
             continue;
         }
         let next = inline_call(&function, at, body, CalleeReturn::Jump(back))?;
@@ -408,10 +428,9 @@ pub(crate) fn lift<'a, 'i>(
             }
         }
         summarized = applied.iter().map(|a| summary_call(a, proof.function(), &source, &name(a.callee))).collect();
-        retained = kept.iter().map(|call: &RetainedCall| {
-            let callee = call.callee.map_or_else(|| "an indirect target".to_owned(), name);
-            let at = call.pc.map_or_else(String::new, |pc| format!(" at {:#010x}", pc.pc));
-            format!("call to {callee}{at} kept: {}", call.reason)
+        retained = kept.into_iter().map(|call: RetainedCall| KeptCall {
+            entry: call.callee.map(Into::into), pc: call.pc.map(Into::into), reason: call.reason,
+            name: call.callee.map_or_else(|| "an indirect target".to_owned(), name),
         }).collect();
         proof
     } else if private_stack && inlined.is_empty() {
@@ -495,7 +514,7 @@ fn erased_windows(f: &Function, source: &Provenance, applied: &[Application], bo
         };
         let call = (0..f.blocks.len()).map(|n| BlockId(n as u32)).find(|&at| {
             matches!(f.blocks[at.0 as usize].term, Term::Call { .. })
-                && source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address) == application.pc
+                && source.get(&Site::Term(at)).and_then(|bundle| bundle.first()).map(|inst| inst.address) == application.pc
         });
         let sp = call.and_then(|at| offsets.get(&at).copied().flatten()).ok_or_else(|| {
             format!("SP at the summarized call {:?} is not a known offset of the entry SP", application.pc)
@@ -602,30 +621,35 @@ fn summary_call(application: &Application, f: &Function, source: &Provenance, ca
             let at = BlockId(n as u32);
             let Term::Call { context: Operand::Imm(context), target: Operand::Imm(target), .. } = &block.term else { return None };
             let callee = Address { context: ContextId(u32::try_from(context.low_u64()).ok()?), pc: target.low_u64() };
-            let pc = source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address);
+            let pc = source.get(&Site::Term(at)).and_then(|bundle| bundle.first()).map(|inst| inst.address);
             (callee == application.callee && pc == application.pc).then_some(at)
         }).collect()
     } else {
         Vec::new()
     };
-    SummaryCall { line, entry: application.callee, callee: callee.to_owned(), guarded: application.guarded, fallbacks }
+    SummaryCall { line, entry: application.callee, callee: callee.to_owned(), pc: application.pc.map(Into::into),
+        guarded: application.guarded, fallbacks }
 }
 
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<Outcome, String> {
-    if !options.json { return report_queries(out, options, subject, None); }
+    if !options.json { return report_queries(out, options, subject, None, None); }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
-    let result = report_queries(&mut detail, options, subject, Some(&mut observations));
+    let mut guards = Vec::new();
+    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards));
     let (source, entry, isa) = match &options.source {
         Source::Ir(p) => (json!(p), json!(subject.prepared.function().name), "ir"),
         Source::Real { checkout, root } => (json!({"checkout":checkout}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "gba"),
         Source::N64 { rom, entry, project, .. } => (json!({"rom":rom,"project":project}), json!(entry), "mips"),
     };
-    let record = json!({"format":"custom-ir-check-v1","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
+    let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
         "view":if options.summaries.is_some() {"summary_l1"} else if options.inline_depth!=0 {"inlined_l1"} else if matches!(options.source,Source::Ir(_)) {"supplied_ir"} else {"canonical_l1"},
         "contract":{"bus":"ir_byte_addresses","readonly_tables":!subject.prepared.readonly().is_empty(),"private_stack":subject.prepared.frame().is_some(),
             "ordinary_ram":subject.prepared.ordinary_ram() || subject.prepared.frame().is_some(),
             "aligned_loads":matches!(options.source,Source::N64{aligned:true,..}),"callee_summary":options.summaries},
+        "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
+            "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "guards":guards, "retained_calls":subject.retained,
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
@@ -634,7 +658,8 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
     Ok(result.unwrap_or(Outcome::Unknown))
 }
 
-fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>) -> Result<Outcome, String> {
+fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
+    mut guards: Option<&mut Vec<Value>>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
     let scope = Scope::new(prepared, options.limits);
     let (function, facts, readonly, frame) = (scope.function(), scope.facts(), scope.readonly(), scope.frame());
@@ -657,12 +682,12 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         (false, _) => "",
     };
     writeln!(out, "Contracts: image: {image}; private stack: {stack}{ram}; {calls}").map_err(w)?;
-    for line in summarized.iter().map(|call| &call.line).chain(retained) {
-        writeln!(out, "  {line}").map_err(w)?;
-    }
+    for call in summarized { writeln!(out, "  {}", call.line).map_err(w)?; }
+    for call in retained { writeln!(out, "  {call}").map_err(w)?; }
     let arch: Option<&dyn Lifter> = match options.source {
         Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300), Source::Ir(_) => None,
     };
+    let entry = |w: &Witness| witness_entry(w, arch);
     if options.emit_ir {
         if let Some(lifter) = arch {
             write!(out, "{}", with_register_names(&function.to_string(), lifter)).map_err(w)?;
@@ -671,23 +696,56 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         }
     }
     let resolve = |at: BlockId, text: &str| resolve_operand(names, arch, function, at, text);
-    let blocks = function.blocks.len();
+    let needs_returns = options.queries.iter().any(|q| match q {
+        Query::Reach(b) | Query::Bounds(b, _) | Query::Assert(b, ..) | Query::DependsOn(b, ..) => *b == "return",
+        Query::Sink(s) => matches!(*s, "block:return" | "indirect"),
+    });
+    let strict_frame = if needs_returns && frame.is_none() {
+        let abi = match options.source { Source::Real { .. } => Some(&AAPCS), Source::N64 { .. } => Some(&O32), Source::Ir(_) => None };
+        abi.map(|abi| ir_analysis::frame::recover_with_contract(function, abi, ir_analysis::frame::FrameContract::StrictFlatMemory)).transpose()?
+    } else { None };
+    let returns = frame.or(strict_frame.as_ref());
+    let block = |text: &str| {
+        if text != "return" { return resolve_block(names, function.blocks.len(), text); }
+        if function.blocks.iter().enumerate().any(|(n,b)| matches!(b.term, Term::IndirectJump { .. })
+            && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&BlockId(n as u32)))) {
+            return Err("unclassified indirect exit; select an explicit bbN".to_owned());
+        }
+        let mut exits = function.blocks.iter().enumerate().filter_map(|(n, b)| {
+            let id = BlockId(n as u32);
+            (matches!(b.term, Term::Return(_)) || returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))).then_some(id)
+        });
+        let Some(at) = exits.next() else {
+            return names.and_then(|n| n.blocks.get("return")).copied().ok_or_else(||
+                "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned());
+        };
+        if exits.next().is_some() || names.and_then(|n| n.blocks.get("return")).is_some_and(|&label| label != at) {
+            return Err("ambiguous return target; select the desired bbN".to_owned());
+        }
+        Ok(at)
+    };
     let mut outcome = Outcome::Holds;
     // A guarded summary's false edge keeps the original call: reaching it means the
     // precondition can fail there, and that path stays inexact (fail closed).
     for call in summarized {
         if call.guarded && call.fallbacks.is_empty() {
+            if let Some(events) = guards.as_deref_mut() {
+                events.push(json!({"entry":ir_analysis::Pc::from(call.entry),"pc":call.pc,"block":null,"status":"unlocated"}));
+            }
             writeln!(out, "precondition of {}: UNKNOWN (the guard-failure call was not located)", call.callee).map_err(w)?;
             outcome = outcome.max(Outcome::Unknown);
         }
         for &fallback in &call.fallbacks {
-            let (text, result) = match check::reach(&scope, fallback)? {
-                Verdict::Proved => (format!("holds on every path (the original call at bb{} is unreachable)", fallback.0), Outcome::Holds),
+            let (text, result, status) = match check::reach(&scope, fallback)? {
+                Verdict::Proved => (format!("holds on every path (the original call at bb{} is unreachable)", fallback.0), Outcome::Holds, "unreachable"),
                 Verdict::Witnessed(witness) => {
-                    (format!("MAY FAIL: the original call at bb{} is reachable; witness {}", fallback.0, entry(&witness)), Outcome::Unknown)
+                    (format!("MAY FAIL: the original call at bb{} is reachable; witness {}", fallback.0, entry(&witness)), Outcome::Unknown, "reachable")
                 }
-                Verdict::Unknown(why) => (format!("UNKNOWN ({why}) at the original call at bb{}", fallback.0), Outcome::Unknown),
+                Verdict::Unknown(why) => (format!("UNKNOWN ({why}) at the original call at bb{}", fallback.0), Outcome::Unknown, "unknown"),
             };
+            if let Some(events) = guards.as_deref_mut() {
+                events.push(json!({"entry":ir_analysis::Pc::from(call.entry),"pc":call.pc,"block":fallback.0,"status":status}));
+            }
             writeln!(out, "precondition of {}: {text}", call.callee).map_err(w)?;
             outcome = outcome.max(result);
         }
@@ -697,7 +755,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         let mut decision = ("unknown", "inconclusive");
         let (line, result) = match query {
             Query::Reach(at_text) => {
-                let at = resolve_block(names, blocks, at_text)?;
+                let at = block(at_text)?;
                 let (text, result) = match check::reach(&scope, at)? {
                     // Reachability may be decided by abstract facts alone; don't call it SMT UNSAT.
                     Verdict::Witnessed(witness) => { decision = ("reachable", "witness"); if let Some(d) = &mut data { d["witness"] = witness_json(&witness); } (format!("REACHABLE; witness {}", entry(&witness)), Outcome::Holds) }
@@ -707,7 +765,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
             Query::Bounds(at_text, value_text) => {
-                let at = resolve_block(names, blocks, at_text)?;
+                let at = block(at_text)?;
                 let (operand, shown) = resolve(at, value_text)?;
                 if facts.operand(at, &operand).is_none() && facts.reachable(at) {
                     return Err(format!("{shown} is not in scope at the terminator of bb{}", at.0));
@@ -742,7 +800,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 (text, result)
             }
             Query::Assert(at_text, value_text, relation) => {
-                let at = resolve_block(names, blocks, at_text)?;
+                let at = block(at_text)?;
                 // `%vs<0` names `%vs`: a signed operator needs a space before it.
                 let (value, value_shown) = resolve(at, value_text).map_err(|error| {
                     let unsigned_order = relation.as_ref().is_some_and(|(cmp, _)| matches!(cmp, Cmp::Ult | Cmp::Ule | Cmp::Ugt | Cmp::Uge));
@@ -786,11 +844,11 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     "device" => sink::Selector::Device,
                     "indirect" => sink::Selector::Indirect,
                     selector => {
-                        let block = selector.strip_prefix("block:").ok_or("expected a sink selector: trap, device, indirect or block:bbN")?;
-                        sink::Selector::Block(resolve_block(names, blocks, block)?)
+                        let label = selector.strip_prefix("block:").ok_or("expected a sink selector: trap, device, indirect or block:bbN")?;
+                        sink::Selector::Block(block(label)?)
                     }
                 };
-                let result = report_sinks(out, &scope, selector, text, trampolines)?;
+                let result = report_sinks(out, &scope, selector, text, trampolines, arch, returns)?;
                 if let Some(rows) = records.as_deref_mut() {
                     rows.push(json!({"query":"sink","selector":text,"verdict":match result {Outcome::Holds=>"reported",Outcome::Refuted=>"includes_unreachable",Outcome::Unknown=>"incomplete"},"evidence_kind":"local_site_analysis"}));
                 }
@@ -798,7 +856,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 continue;
             }
             Query::DependsOn(at_text, value_text, input_text) => {
-                let at = resolve_block(names, blocks, at_text)?;
+                let at = block(at_text)?;
                 let (output, shown) = resolve(at, value_text)?;
                 let input = dependence_input(names, arch, input_text)?;
                 let (status, result) = match dep::analyze(&scope, at, &output, input)? {
@@ -842,13 +900,13 @@ fn report_sinks(
     selector: sink::Selector,
     text: &str,
     trampolines: &BTreeMap<BlockId, (RegId, String)>,
+    arch: Option<&dyn Lifter>,
+    returns: Option<&Frame>,
 ) -> Result<Outcome, String> {
     let w = |e: std::io::Error| e.to_string();
-    // Real L1 expresses even a return as `indirect_jump`. Its classification as a
-    // machine return rests on the private-stack contract (a saved link is read back
-    // unchanged and callees preserve callee-saved registers), so only that requested
-    // contract hides it as an indirect sink.
-    let reports = sink::analyze(scope, selector, trampolines, |at| scope.frame().is_some_and(|frame| frame.machine_returns.contains_key(&at)))?;
+    // A strict machine return needs no private-stack assumption. Saved-link
+    // returns must satisfy the frame contract selected for this same function.
+    let reports = sink::analyze(scope, selector, trampolines, |at| returns.is_some_and(|fr| fr.machine_returns.contains_key(&at)))?;
     writeln!(out, "sink {text}: {} sites; per site, the backward slice of the site and its reported operands / all ops", reports.len()).map_err(w)?;
     if reports.is_empty() && matches!(selector, sink::Selector::Trap | sink::Selector::Device | sink::Selector::Indirect) {
         let calls = scope.function().blocks.iter().filter(|block| destination(&block.term).is_some()).count();
@@ -872,7 +930,7 @@ fn report_sinks(
         write!(out, "  {site} {} ({size}): ", report.kind).map_err(w)?;
         match report.result {
             sink::Verdict::Reachable { witness, operands } => {
-                writeln!(out, "REACHABLE; witness {}", entry(&witness)).map_err(w)?;
+                writeln!(out, "REACHABLE; witness {}", witness_entry(&witness, arch)).map_err(w)?;
                 for (label, values) in operands {
                     let values = match values {
                         sink::Values::Constants(values) => format!("{{{}}}", values.iter().map(hex).collect::<Vec<_>>().join(", ")),
@@ -905,9 +963,12 @@ fn witness_json(w: &Witness) -> Value {
         "input_replies":w.inputs.iter().map(|r|json!({"block":r.site.0.0,"inst":r.site.1,"source":r.source,"value":hex(&r.value)})).collect::<Vec<_>>()})
 }
 
-fn entry(witness: &Witness) -> String {
+fn witness_entry(witness: &Witness, arch: Option<&dyn Lifter>) -> String {
     let params: Vec<String> = witness.params.iter().map(hex).collect();
-    let registers: Vec<String> = witness.registers.iter().map(|(reg, v)| format!("reg{}={}", reg.0, hex(v))).collect();
+    let registers: Vec<String> = witness.registers.iter().map(|(r, v)| match arch.and_then(|isa| isa.register(*r)) {
+        Some(desc) => format!("{}={}", desc.name, hex(v)),
+        None => format!("reg{}={}", r.0, hex(v)),
+    }).collect();
     let mut parts = Vec::new();
     if !params.is_empty() {
         parts.push(format!("params [{}]", params.join(", ")));

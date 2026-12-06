@@ -279,7 +279,11 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     use ir_index::{Completeness, EdgeKind, IndirectRecord, SiteKind, SiteOrigin};
 
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @fixture() -> () { entry: ret }")?);
+    discovery.functions.insert(ENTRY, parse("fn @fixture() -> () { entry: call 1:bv32, 7:bv32, resume\n resume: ret }")?);
+    discovery.provenance.insert(ENTRY, [
+        (Site::Term(BlockId(0)), vec![source(0x10), source(0x12)].into()),
+        (Site::Term(BlockId(1)), vec![source(0x10), source(0x12)].into()),
+    ].into());
     let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
     let sha1 = "34".repeat(20);
     let index = Index {
@@ -288,7 +292,7 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
         functions: vec![FunctionSummary {
             entry: ENTRY.into(), blocks: 2,
             indirect_sites: Some(vec![
-                IndirectRecord { block: Some(0), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
+                IndirectRecord { block: Some(1), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
                     origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
                     reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new() },
                 IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
@@ -310,9 +314,9 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     let mut out = Vec::new();
     write_with_verbosity(&mut out, &live, false)?;
     let out = String::from_utf8(out)?;
-    assert!(out.contains("index assumptions: \"bounded test bytes\""), "{out}");
+    assert!(!out.contains("bounded test bytes"), "{out}");
     assert!(out.contains("bb0 0x8000010/1 ComputedCall Field Open targets=0 from 0x3020"), "{out}");
-    assert!(out.contains("bb1 no_pc IndirectJump Unclassified Exhaustive targets=1 0x8000040/1"), "{out}");
+    assert!(out.contains("no_live_block no_pc IndirectJump Unclassified Exhaustive targets=1 0x8000040/1"), "{out}");
     assert!(!out.contains("0x8000044/1"), "{out}");
     Ok(())
 }

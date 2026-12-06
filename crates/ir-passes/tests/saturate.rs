@@ -42,6 +42,21 @@ fn compare(source: &str) -> Result<(Function, Function), String> {
 }
 
 #[test]
+fn word_shift_pairs_extract_the_low_byte_or_halfword() -> Result<(), String> {
+    for shift in [16, 24] {
+        let (original, simplified) = compare(&format!("fn @narrow(%x: bv32) -> bv32 {{
+            entry: %left: bv32 = shl %x, {shift}:bv32
+                %low: bv32 = lshr %left, {shift}:bv32
+                ret %low
+        }}"))?;
+        assert!(simplified.blocks[0].insts.iter().any(|i| i.op == Op::Binary(Binary::And)
+            && i.args.iter().any(|a| matches!(a, Operand::Imm(bits) if bits.low_u64() == u64::from(u32::MAX >> shift)))));
+        assert_parity(&original, &simplified, [0xff00_ff00, 0x1234_5678, u64::from(u32::MAX)].map(|x| [Bits::from_u64(Width::B32,x)]))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_narrow_range_keeps_both_modular_interval_boundaries() -> Result<(), String> {
     let (before, after) = compare(
         "fn @fit(%x: bv128) -> bv1 {

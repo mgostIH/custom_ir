@@ -1,7 +1,7 @@
 //! Build the JSON verdict from the same decoded inputs and typed certificate as the text report.
 use super::cli::{Guest, Input, Options};
 use super::load::ElfEntry;
-use ir_sat::spec::{BinaryExit, Bus, Certificate, Contract, MemoryWord, Output, RegionKind, Source, WordInit};
+use ir_sat::spec::{BinaryExit, Bus, Byte, Certificate, Contract, CutValue, MemoryWord, Output, Predicate, RegionKind, Source, WordInit};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -44,7 +44,7 @@ pub(super) fn header(options: &Options<'_>) -> Value {
         }
         Input::Demo { name, real, mutant, .. } => (json!({"demo":name,"real":real.is_some(),"mutant":mutant}), super::demo::domain(name, options.aligned).map_or("demo", |(_, layer)| layer)),
     };
-    json!({"format":"custom-ir-verify-v1", "subject":subject,
+    json!({"format":"custom-ir-verify-v2", "subject":subject,
         "view":if options.callee_summary.is_some() { "composed_l1" } else { view },
         "aligned_loads":options.aligned, "callee_summary":options.callee_summary,
         "observation":"contract_outputs_preserved_registers_and_ordered_stores", "artifacts":{}})
@@ -61,6 +61,38 @@ fn source(s: &Source) -> Value { match s {
     Source::Constant(v)=>json!({"constant":format!("{v}:{}", v.width())}), Source::Register(id)=>json!({"register":id.0}), Source::Memory(w)=>json!({"memory":word(*w)})
 } }
 
+fn cut(v: CutValue) -> Value {
+    match v {
+        CutValue::Entry(r) => json!({"entry": r.0}), CutValue::Register(r) => json!({"register": r.0}),
+        CutValue::Param(i) => json!({"param": i}), CutValue::Memory(w) => json!({"memory": word(w)}),
+        CutValue::EntryMemory(w) => json!({"entry_memory": word(w)}),
+    }
+}
+
+fn predicate(p: &Predicate) -> Value {
+    json!({"ir":p.function.to_string(), "args":p.args.iter().copied().map(cut).collect::<Vec<_>>()})
+}
+
+fn byte_runs(bytes: &[Byte]) -> Vec<Value> {
+    use std::fmt::Write as _;
+    bytes.chunk_by(|a, b| a == b || a.free == 0 && b.free == 0).map(|s| {
+        if s[0].free == 0 && !s.iter().all(|b| b.value == s[0].value) {
+            let mut hex = String::with_capacity(s.len() * 2);
+            for byte in s { write!(hex, "{:02x}", byte.value).expect("String write"); }
+            json!({"hex":hex})
+        } else {
+            json!({"fill":{"value":s[0].value,"free":s[0].free,"count":s.len()}})
+        }
+    }).collect()
+}
+
+/// SHA-1 over compact UTF-8 JSON, sorted object keys, no trailing LF.
+/// The schema uses only integers, strings, bools, arrays, objects and null.
+pub(super) fn contract_sha1(contract: &Value) -> String {
+    let bytes = serde_json::to_vec(contract).expect("JSON value is serializable");
+    crate::n64::dossier::sha1_hex(arch_common::image_sha1(&bytes))
+}
+
 pub(super) fn contract(c: &Contract) -> Value {
     let registers = c.registers.iter().map(|(r, v)| json!({"id":r.0,"init":match v {
         WordInit::Fixed(b)=>json!({"fixed":format!("{b}:{}",b.width())}),
@@ -68,11 +100,16 @@ pub(super) fn contract(c: &Contract) -> Value {
     }})).collect::<Vec<_>>();
     let regions = c.regions.iter().map(|r| json!({"base":r.base,"kind":match r.kind {
         RegionKind::Ram=>"ram", RegionKind::ObservedRam=>"observed_ram", RegionKind::ReadOnly=>"read_only", RegionKind::MmioWrite=>"mmio_write",
-    },"bytes":r.bytes.chunk_by(|a,b| a==b).map(|s| json!({"fill":{"value":s[0].value,"free":s[0].free,"count":s.len()}})).collect::<Vec<_>>() })).collect::<Vec<_>>();
-    json!({"registers":registers,"regions":regions,"preserved":c.preserved.iter().map(|r| r.0).collect::<Vec<_>>(),
+    },"bytes":byte_runs(&r.bytes)})).collect::<Vec<_>>();
+    let mut value = json!({"registers":registers,"regions":regions,"preserved":c.preserved.iter().map(|r| r.0).collect::<Vec<_>>(),
         "binary_bus":bus(c.binary_bus),"spec_bus":bus(c.spec_bus),"binary_exit":match c.binary_exit {
             BinaryExit::Return=>json!("return"), BinaryExit::Indirect(a)=>json!({"indirect":{"address":a.pc,"context":a.context.0}}),
         },"binary_args":c.binary_args.iter().map(source).collect::<Vec<_>>(),"spec_args":c.spec_args.iter().map(source).collect::<Vec<_>>(),
         "outputs":c.outputs.iter().map(|&(b,s)| json!({"binary":output(b),"spec":output(s)})).collect::<Vec<_>>(),
-        "cut_points":c.loops.iter().map(|l| json!({"header":l.header,"has_measure":l.variant.is_some()})).collect::<Vec<_>>()})
+        "loops":c.loops.iter().map(|l| json!({"header":l.header,"invariant":predicate(&l.invariant),
+            "extra":l.extra.iter().map(predicate).collect::<Vec<_>>(),
+            "variant":l.variant.as_ref().map(|m|json!({"ir":m.function.to_string(),"args":m.args.iter().copied().map(cut).collect::<Vec<_>>(),"signed":m.signed})),
+            "split":l.split.as_ref().map(|s|json!({"value":cut(s.value),"cases":s.cases}))})).collect::<Vec<_>>()});
+    value.sort_all_objects();
+    value
 }

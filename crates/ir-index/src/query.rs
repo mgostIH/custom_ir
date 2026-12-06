@@ -1119,61 +1119,41 @@ fn render_layout_notes(names: &Names<'_>, layout: &Layout<'_>, out: &mut impl Wr
     Ok(())
 }
 
-/// Which observations of a layout belong to one ranked object.
-#[derive(Clone, Copy)]
-enum Part {
-    All,
-    /// Direct byte observations: a pointer cell's storage.
-    Direct,
-    /// Everything else, e.g. a strided table that merely starts at a cell's address.
-    Table,
-}
-
-impl Part {
-    fn keeps(self, site: &globals::Observation<'_>) -> bool {
-        match self {
-            Self::All => true,
-            Self::Direct => site.bytes().is_some(),
-            Self::Table => site.bytes().is_none(),
-        }
-    }
-}
-
-/// Local and `via_call` observation totals of one object's layouts.
+/// Counts use actual access bytes, not a layout's envelope or ELF extent.
 #[derive(Default)]
-struct Tally<'l, 'a> {
+struct SiteCounts {
     local: Counts,
     functions: BTreeSet<Pc>,
     delegated: Counts,
     callers: BTreeSet<Pc>,
-    layouts: Vec<(&'l Layout<'a>, Part)>,
+    hardware_spans: BTreeSet<(u64, u16)>,
 }
 
-impl<'l, 'a> Tally<'l, 'a> {
-    fn add(&mut self, layout: &'l Layout<'a>, part: Part) {
-        for site in layout.observations().filter(|site| part.keeps(site)) {
-            if site.via_call.is_some() {
-                self.callers.insert(site.function.entry);
-                self.delegated.add(site.access.write);
-            } else {
-                self.functions.insert(site.function.entry);
-                self.local.add(site.access.write);
-            }
+impl SiteCounts {
+    fn add(&mut self, site: &Observation<'_>) {
+        if site.via_call.is_some() {
+            self.callers.insert(site.function.entry);
+            self.delegated.add(site.access.write);
+        } else {
+            self.functions.insert(site.function.entry);
+            self.local.add(site.access.write);
         }
-        self.layouts.push((layout, part));
     }
 }
 
-/// The pointer cell whose storage holds every direct byte (and the ELF extent,
-/// if any) of this global layout: the same object as that cell's pointee row.
-/// A layout without direct bytes is no evidence of touching the storage.
-fn storage_of(layout: &Layout<'_>, cells: &BTreeMap<u64, globals::Cell>) -> Option<u64> {
-    let cell = cells.get(&layout.base)?;
-    let storage = cell.storage();
-    let within = |bytes: &Range<u128>| storage.start <= bytes.start && bytes.end <= storage.end;
-    (!layout.direct_bytes.is_empty() && layout.direct_bytes.iter().all(within)
-        && layout.extent.is_none_or(|extent| within(&extent.bytes())))
-        .then_some(cell.0)
+struct Tally<'l, 'a> {
+    title: &'l Layout<'a>,
+    totals: SiteCounts,
+    pointee: SiteCounts,
+    // Per source layout, so a cell inside a named global retains its ELF label.
+    storage: BTreeMap<usize, (&'l Layout<'a>, SiteCounts)>,
+    has_direct: bool,
+}
+
+impl<'l, 'a> Tally<'l, 'a> {
+    fn new(title: &'l Layout<'a>) -> Self {
+        Self { title, totals: SiteCounts::default(), pointee: SiteCounts::default(), storage: BTreeMap::new(), has_direct: false }
+    }
 }
 
 fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], count: usize, out: &mut impl Write) -> io::Result<()> {
@@ -1181,25 +1161,44 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
     if count == 0 {
         return Ok(());
     }
-    let cells: BTreeMap<u64, globals::Cell> = layouts.iter().filter_map(|l| l.cell.map(|c| (c.0, c))).collect();
+    let cells: BTreeMap<_, _> = layouts.iter().filter_map(|l| l.cell.map(|c| ((c.2, c.0, c.1), l))).collect();
+    let max_bytes = cells.keys().map(|(_,_,bits)| u64::from(bits.div_ceil(8))).max().unwrap_or(0);
     // One object per pointer-cell address; any other layout stands alone, except
     // that a cell's direct storage observations join the cell's object.
     let mut objects = BTreeMap::<(u64, usize), Tally<'_, '_>>::new();
     for (n, layout) in layouts.iter().enumerate() {
-        if let Some(cell) = layout.cell {
-            objects.entry((cell.0, usize::MAX)).or_default().add(layout, Part::All);
-        } else if let Some(cell) = storage_of(layout, &cells) {
-            objects.entry((cell, usize::MAX)).or_default().add(layout, Part::Direct);
-            if layout.observations().any(|site| Part::Table.keeps(site)) {
-                objects.entry((layout.base, n)).or_default().add(layout, Part::Table);
+        for site in layout.observations() {
+            let span = site.bytes();
+            let storage = span.as_ref().and_then(|bytes| {
+                let start = u64::try_from(bytes.start).ok()?;
+                let bits = site.access.address_bits;
+                let mut fits = cells.range((bits, start.saturating_sub(max_bytes), 0)..=(bits, start, u16::MAX))
+                    .filter(|(_, l)| l.cell.is_some_and(|c| bytes.end <= c.storage().end));
+                let (&(_, base, _), &candidate) = fits.next()?;
+                // Multiple candidate cells are not evidence for a particular one.
+                fits.next().is_none().then_some((base, candidate))
+            });
+            let (key, title) = if let Some(cell) = layout.cell { ((cell.0, usize::MAX), layout) }
+                else if let Some((base, title)) = storage { ((base, usize::MAX), title) }
+                else { ((layout.base, n), layout) };
+            let tally = objects.entry(key).or_insert_with(|| Tally::new(title));
+            tally.totals.add(site);
+            if layout.cell.is_some() {
+                tally.pointee.add(site);
+            } else if storage.is_some() {
+                let row = &mut tally.storage.entry(n).or_insert_with(|| (layout, SiteCounts::default())).1;
+                row.add(site);
+                if names.hardware.is_some() && let Some(bytes) = span { row.hardware_spans.insert((bytes.start as u64, site.access.width)); }
+            } else if let Some(bytes) = span {
+                tally.has_direct = true;
+                if names.hardware.is_some() { tally.totals.hardware_spans.insert((bytes.start as u64, site.access.width)); }
             }
-        } else {
-            objects.entry((layout.base, n)).or_default().add(layout, Part::All);
         }
     }
     let tallies: Vec<_> = objects.into_values().collect();
     let mut ranked = BinaryHeap::new();
     for (n, tally) in tallies.iter().enumerate() {
+        let tally = &tally.totals;
         if tally.local.total() == 0 && tally.delegated.total() == 0 {
             continue;
         }
@@ -1216,30 +1215,24 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
     }
     for (.., n) in ranked.into_sorted_vec() {
         let tally = &tallies[n];
-        let (local, delegated) = (&tally.local, &tally.delegated);
-        write!(out, "  R{} W{} ({} functions)", local.reads, local.writes, tally.functions.len())?;
-        if !tally.callers.is_empty() {
-            write!(out, "; via_call R{} W{} ({} callers)", delegated.reads, delegated.writes, tally.callers.len())?;
+        let (local, delegated) = (&tally.totals.local, &tally.totals.delegated);
+        write!(out, "  R{} W{} ({} functions)", local.reads, local.writes, tally.totals.functions.len())?;
+        if !tally.totals.callers.is_empty() {
+            write!(out, "; via_call R{} W{} ({} callers)", delegated.reads, delegated.writes, tally.totals.callers.len())?;
         }
         write!(out, " ")?;
-        // Title the pointee row when there is one; its storage is broken out below.
-        let &(title, part) = tally.layouts.iter().find(|(l, _)| l.cell.is_some()).unwrap_or(&tally.layouts[0]);
-        // A table part excludes the layout's direct bytes, so it does not take their labels.
-        layout_title(names, symbols, title, !matches!(part, Part::Table), out)?;
-        if tally.layouts.len() > 1 {
-            let mut pointee = Tally::default();
-            for &(layout, part) in tally.layouts.iter().filter(|(l, _)| l.cell.is_some()) {
-                pointee.add(layout, part);
-            }
+        for &(base, width) in &tally.totals.hardware_spans { write_hardware(names, base, width, out)?; }
+        layout_title(names, symbols, tally.title, !tally.has_direct && tally.title.direct_bytes.is_empty(), out)?;
+        if !tally.storage.is_empty() {
+            let pointee = &tally.pointee;
             writeln!(out, "    pointee R{} W{}; via_call R{} W{}",
                 pointee.local.reads, pointee.local.writes, pointee.delegated.reads, pointee.delegated.writes)?;
             // The storage keeps its own labels, which the pointee title does not show.
-            for &(layout, part) in tally.layouts.iter().filter(|(l, _)| l.cell.is_none()) {
-                let mut storage = Tally::default();
-                storage.add(layout, part);
+            for (layout, storage) in tally.storage.values() {
                 write!(out, "    cell storage R{} W{} ({} functions) ", storage.local.reads, storage.local.writes,
                     storage.functions.len())?;
-                layout_title(names, symbols, layout, true, out)?;
+                for &(base, width) in &storage.hardware_spans { write_hardware(names, base, width, out)?; }
+                layout_title(names, symbols, layout, false, out)?;
             }
         }
     }

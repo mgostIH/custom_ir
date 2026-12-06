@@ -274,7 +274,7 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
 
 fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>, function: Address, e: &Effects) -> io::Result<()> {
     if let Some(signature) = input.analysis.signatures.get(&function) {
-        write!(out, "  ABI live-in (")?;
+        write!(out, "  Register live-in (")?;
         list(out, &signature.inputs, ", ", |out, (&reg, &node)| {
             write!(out, "{}:{}", Reg(input.supplements.reg_names, reg), objects::node(layout, node))
         })?;
