@@ -51,11 +51,7 @@ struct EntryStackPointer {
 pub(crate) type Preserves<'a> = dyn Fn(&Term, RegId) -> bool + 'a;
 
 #[derive(Clone, Copy)]
-struct CallRegisters<'a> {
-    stack: RegId,
-    stack_adjust: u16,
-    preserves: Option<&'a Preserves<'a>>,
-}
+struct CallRegisters<'a>(Option<&'a Preserves<'a>>);
 
 #[derive(Clone, Copy, Default)]
 struct Assumptions<'a, 'image> {
@@ -517,13 +513,9 @@ impl ValueAnalysis {
         } = incoming;
         let State { values: env, registers, relations, preserves_entry_sp } = state;
         let facts = &guard.values;
-        // Only a proved unchanged register version crosses a call. A return
-        // adjustment is not an identity even when the callee itself keeps SP.
+        // Only a proved unchanged register version crosses a call, including SP.
         let edge_reg = |reg, mut current: RegisterValue| {
-            if after_call.is_some_and(|(term, policy)| {
-                reg == policy.stack && policy.stack_adjust != 0
-                    || !policy.preserves.is_some_and(|proof| proof(term, reg))
-            }) {
+            if after_call.is_some_and(|(term, policy)| !policy.0.is_some_and(|proof| proof(term, reg))) {
                 return None;
             }
             current.value = self.register_value(env, current, facts);
@@ -909,11 +901,10 @@ pub(crate) fn analyze_verified_with_image(
 pub(crate) fn analyze_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
-    abi: &Abi<'_>,
     entry_arg: Option<(RegId, Width, u64)>,
     preserves: Option<&Preserves<'_>>,
 ) -> Result<ValueAnalysis, String> {
-    let call_registers = Some(CallRegisters { stack: abi.stack_pointer, stack_adjust: abi.call_return_stack_adjust, preserves });
+    let call_registers = Some(CallRegisters(preserves));
     analyze_verified_with(f, Assumptions { image, call_registers, entry_arg, ..Assumptions::default() })
 }
 
@@ -930,7 +921,7 @@ pub(crate) fn analyze_guarded_registers(
 ) -> Result<ValueAnalysis, String> {
     use crate::frame::{FrameContract, SlotKind, SlotLifetime};
     use ir_core::provenance::Site;
-    let call_registers = Some(CallRegisters { stack: abi.stack_pointer, stack_adjust: abi.call_return_stack_adjust, preserves });
+    let call_registers = Some(CallRegisters(preserves));
     let assumptions = Assumptions { image, call_registers, entry_arg, ..Assumptions::default() };
     // Frame addresses can be held in SP or in an ABI-saved register across
     // calls. A proof-only guard cannot assume those frame coordinates survived.

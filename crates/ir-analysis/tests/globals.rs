@@ -717,7 +717,7 @@ fn callee_saved_cell_address_survives_a_call_and_loop() -> Result<(), String> {
 }
 
 #[test]
-fn only_closed_calls_carry_pointer_cell_provenance() -> Result<(), String> {
+fn only_proved_preservation_carries_pointer_cell_provenance() -> Result<(), String> {
     let caller = arm(0x1000);
     let callee = arm(0x2000);
     let body = parse("fn @outer() -> () {
@@ -733,6 +733,12 @@ next:
 }")?;
     for (helper, grounded) in [
         ("fn @closed() -> () { entry: ret }", true),
+        ("fn @restores() -> () {
+            entry: %before: bv32 = read_reg[4, bv32]
+                call 0:bv32, 16384:bv32, next
+            next: write_reg[4, bv32] %before
+                ret
+        }", true),
         ("fn @opaque() -> () { entry: indirect_jump 0:bv32, 16384:bv32 }", false),
     ] {
         let functions = BTreeMap::from([(caller, body.clone()), (callee, parse(helper)?)]);

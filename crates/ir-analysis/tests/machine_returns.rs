@@ -249,3 +249,63 @@ fn return_scratch_filter_is_specific_to_the_proved_exit() -> Result<(), String> 
     assert!(ir_analysis::globals::aggregate(&result, &functions, &effects).pointer_cells.is_empty());
     Ok(())
 }
+
+#[test]
+fn fixed_mode_return_requires_the_actual_link_token_and_unaliased_save() -> Result<(), String> {
+    let thumb = |pc| Address { context: THUMB, pc };
+    let (leaf, wrapper, caller) = (thumb(0x1000), thumb(0x2000), thumb(0x3000));
+    let outer = parse("fn @caller() -> () {
+        entry:
+            %ptr: bv32 = read_mem[bv32, le, align=4] 16384:bv32
+            write_reg[4, bv32] %ptr
+            call 1:bv32, 8192:bv32, next
+        next:
+            %r4: bv32 = read_reg[4, bv32]
+            %field: bv32 = add %r4, 8:bv32
+            %value: bv8 = read_mem[bv8, le, align=1] %field
+            ret
+    }")?;
+    for (token_write, slot_store, normalization, kept) in [
+        ("write_reg[14, bv32] 0x2005:bv32", "", "0xfffffffe", true),
+        ("", "", "0xfffffffe", false),
+        ("write_reg[4, bv32] 0x2005:bv32", "", "0xfffffffe", false),
+        ("write_reg[14, bv32] 0x2004:bv32", "", "0xfffffffe", false),
+        ("write_reg[14, bv32] 0x2005:bv32", "", "0xfffffffc", false),
+        ("write_reg[14, bv32] 0x2005:bv32", "write_mem[bv8, le, align=1] %slot, 7:bv8", "0xfffffffe", false),
+    ] {
+        let leaf_body = parse(&format!("fn @leaf() -> () {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %lr: bv32 = read_reg[14, bv32]
+                %slot: bv32 = sub %sp, 4:bv32
+                write_mem[bv32, le, align=4] %slot, %lr
+                {slot_store}
+                %entry4: bv32 = read_reg[4, bv32]
+                write_reg[4, bv32] 7:bv32
+                %saved: bv32 = read_mem[bv32, le, align=4] %slot
+                write_reg[4, bv32] %entry4
+                %target: bv32 = and %saved, {normalization}:bv32
+                indirect_jump 1:bv32, %target
+        }}"))?;
+        let middle = parse(&format!("fn @wrapper() -> () {{
+            entry:
+                {token_write}
+                call 1:bv32, 4096:bv32, done
+            done:
+                ret
+        }}"))?;
+        let functions = BTreeMap::from([(leaf, leaf_body), (wrapper, middle), (caller, outer.clone())]);
+        let analysis = analyze(&functions, &AAPCS)?;
+        assert!(analysis.frames[&leaf].machine_returns.is_empty());
+        assert!(!analysis.preserves_at_call(leaf, RegId(4)), "unchecked head");
+        assert_eq!(analysis.preserves_at_call(wrapper, RegId(4)), kept, "{token_write}, {slot_store}");
+        let effects = summarize(&functions, &analysis, &AAPCS)?;
+        assert!(effects[&leaf].unresolved_indirect && effects[&leaf].unknown_memory_write);
+        assert_eq!(effects[&wrapper].unresolved_indirect, !kept);
+        let globals = ir_analysis::globals::aggregate(&analysis, &functions, &effects);
+        let cell = ir_analysis::globals::CellKey { address: 16384, width: ir_core::ast::Width::B32 };
+        assert_eq!(globals.pointer_cells.get(&cell)
+            .is_some_and(|p| p.fields.contains_key(&(8, ir_core::ast::Width::B8))), kept);
+    }
+    Ok(())
+}

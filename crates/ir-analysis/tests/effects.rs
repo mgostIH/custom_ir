@@ -122,6 +122,50 @@ fn resolved_jump_is_not_a_modeled_memory_exit() -> Result<(), String> {
 }
 
 #[test]
+fn open_wrapper_preserves_only_independently_restored_lanes() -> Result<(), String> {
+    let effects = run([
+        (4096, "fn @caller() -> () {
+        entry:
+            write_reg[4, bv32] 0x02001000:bv32
+            write_reg[5, bv32] 0x02002000:bv32
+            call 0:bv32, 8192:bv32, next
+        next:
+            %kept: bv32 = read_reg[4, bv32]
+            %unknown: bv32 = read_reg[5, bv32]
+            write_mem[bv8, le, align=1] %kept, 0:bv8
+            write_mem[bv8, le, align=1] %unknown, 0:bv8
+            ret
+        }"),
+        (8192, "fn @wrapper() -> () {
+        entry:
+            %saved: bv32 = read_reg[4, bv32]
+            write_reg[8, bv32] %saved
+            call 0:bv32, 12288:bv32, next
+        next:
+            %back: bv32 = read_reg[8, bv32]
+            write_reg[4, bv32] %back
+            ret
+        }"),
+        (12288, "fn @restores_carrier() -> () {
+        entry:
+            %carrier: bv32 = read_reg[8, bv32]
+            call 0:bv32, 16384:bv32, next
+        next:
+            write_reg[8, bv32] %carrier
+            ret
+        }"),
+    ])?;
+    let inner = &effects[&at(8192)];
+    assert!(inner.returning_writes.is_none() && inner.unknown_call);
+    assert!(inner.preserves(RegId(4)) && !inner.preserves(RegId(5)));
+    let outer = &effects[&at(4096)];
+    assert!(outer.memory_writes.contains(&region(RegionBase::Global(0x02001000), 0, Width::B8)));
+    assert!(!outer.memory_writes.contains(&region(RegionBase::Global(0x02002000), 0, Width::B8)));
+    assert!(outer.unknown_memory_write);
+    Ok(())
+}
+
+#[test]
 fn saved_lane_overwritten_by_known_callee_loses_its_entry_origin() -> Result<(), String> {
     for event in ["", "barrier[fence]"] {
     let setter = format!("fn @other() -> () {{

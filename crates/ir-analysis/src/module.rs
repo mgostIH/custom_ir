@@ -139,8 +139,8 @@ impl Scheme {
         self.candidate = candidate;
     }
 
-    pub(crate) fn preserves(&self, reg: ir_core::ast::RegId) -> bool {
-        self.interface.preserves(reg)
+    pub(crate) fn preserves(&self, bit: Option<bool>, reg: ir_core::ast::RegId) -> bool {
+        self.interface.preserves(bit, reg)
     }
 
     pub fn withheld(&self) -> bool {
@@ -371,6 +371,7 @@ fn stateful_scheme(
         indexed,
         ranges: &ranges,
         immutable_literals: &BTreeMap::new(),
+        call_tokens: &crate::extract::CallTokens::default(),
         stateful: None,
         canonical_blocks: None,
         code: None,
@@ -491,10 +492,12 @@ fn analyze_impl(
     } else {
         BTreeMap::new()
     };
+    let tokens: BTreeMap<_, _> = fs.iter().map(|(&addr, f)| (addr, crate::extract::CallTokens::collect(f, abi))).collect();
     let mut known = interfaces(
         fs,
         &frames,
         abi,
+        &tokens,
         components
             .iter()
             .map(|members| members.iter().map(|&i| addresses[i])),
@@ -539,6 +542,8 @@ fn analyze_impl(
         facts: BTreeMap::new(),
         signatures: BTreeMap::new(),
         closed_writes: BTreeMap::new(),
+        returning_preserved: BTreeMap::new(),
+        fixed_writes: BTreeMap::new(),
         frames,
         scoped_nodes: BTreeMap::new(),
         calls: BTreeMap::new(),
@@ -576,14 +581,14 @@ fn analyze_impl(
                 &mut t.functions.entry(addr).or_default().abstract_analysis
             }));
             let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
-                .is_some_and(|callee| callee.preserves(reg));
+                .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
             let ranges = if let Some(g) = guard {
                 let Key(reg, width, bits) = g.key;
                 let entry = Some((reg, width, bits));
                 if g.private_stack_values {
                     crate::value::analyze_guarded_registers(f, image, abi, entry, frame, Some(&preserves))?
                 } else {
-                    crate::value::analyze_registers(f, image, abi, entry, Some(&preserves))?
+                    crate::value::analyze_registers(f, image, entry, Some(&preserves))?
                 }
             } else {
                 // This is the primary canonical view, regardless of optional
@@ -600,6 +605,7 @@ fn analyze_impl(
                 indexed,
                 ranges: &ranges,
                 immutable_literals: &literals,
+                call_tokens: &tokens[&addr],
                 stateful: stateful.get(&addr),
                 canonical_blocks: guard.map(|g| g.canonical_blocks),
                 code,
@@ -770,6 +776,7 @@ fn analyze_impl(
                         target: call.target,
                         signature: remap_signature(&site, |n| rebase(n, base)),
                         stateful: stateful_call,
+                        return_token_bit: call.return_token_bit,
                     },
                 );
             }
@@ -909,7 +916,16 @@ fn analyze_impl(
         }
         result.types.append(&mut types);
     }
-    result.closed_writes.extend(known.into_iter().filter(|(_, s)| !s.opaque).map(|(a, s)| (a, s.clobbers)));
+    for (addr, interface) in known {
+        if !interface.opaque {
+            result.closed_writes.insert(addr, interface.clobbers);
+        } else if !interface.returning_preserved.is_empty() {
+            result.returning_preserved.insert(addr, interface.returning_preserved);
+        }
+        if let Some(fixed) = interface.fixed_writes {
+            result.fixed_writes.insert(addr, fixed);
+        }
+    }
     Ok(result)
 }
 

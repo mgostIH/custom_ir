@@ -356,3 +356,35 @@ fn rebases_sysv_stack_pointer_on_the_call_resume_edge() -> Result<(), String> {
     assert_eq!(offsets(&analysis.types[callee_sp.0]), [8]);
     Ok(())
 }
+
+#[test]
+fn sysv_abi_stack_shape_does_not_create_exact_pointer_provenance() -> Result<(), String> {
+    let caller = Address { context: LONG, pc: 0x1000 };
+    let callee = Address { context: LONG, pc: 0x2000 };
+    let body = parse("fn @call() -> () {
+        entry:
+            %base: bv64 = read_mem[bv64, le, align=8] 0x4000:bv64
+            write_reg[4, bv64] %base
+            call 0:bv32, 0x2000:bv64, resume
+        resume:
+            %sp: bv64 = read_reg[4, bv64]
+            %field: bv8 = read_mem[bv8, le, align=1] %sp
+            ret
+    }")?;
+    for (callee_body, expected_shape, grounded) in [
+        (None, &[8][..], false),
+        (Some("fn @keeps_sp() -> () { entry: ret }"), &[0][..], true),
+        (Some("fn @clobbers_sp() -> () { entry: write_reg[4, bv64] 0:bv64\n ret }"), &[][..], false),
+    ] {
+        let mut functions = BTreeMap::from([(caller, body.clone())]);
+        if let Some(text) = callee_body { functions.insert(callee, parse(text)?); }
+        let analysis = analyze(&functions, &SYSV)?;
+        let pointer = body.blocks[0].insts[0].results[0].id;
+        assert_eq!(offsets(&analysis.types[analysis.values[&(caller, pointer)].0]), expected_shape);
+        let effects = ir_analysis::effects::summarize(&functions, &analysis, &SYSV)?;
+        let globals = ir_analysis::globals::aggregate(&analysis, &functions, &effects);
+        let cell = ir_analysis::globals::CellKey { address: 0x4000, width: Width::B64 };
+        assert_eq!(globals.pointer_cells.get(&cell).is_some_and(|p| p.fields.contains_key(&(0, Width::B8))), grounded);
+    }
+    Ok(())
+}

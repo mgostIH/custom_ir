@@ -226,6 +226,24 @@ fn read_endian(inst: &Inst) -> Endian {
     access.endian
 }
 
+/// Same target normalization as the interworking transfer, but under a
+/// separately checked incoming token bit. Merely branching through LR is not enough.
+fn fixed_token<'a>(
+    flow: &Flow<'a>, abi: &Abi<'_>, context: Option<ContextId>, mode: &Operand, target: &Operand,
+) -> Option<(bool, &'a Operand)> {
+    let mode = ContextId(flow.imm(mode, Width::B32)? as u32);
+    if abi.pointer_width != Width::B32 || context.is_some_and(|entry| entry != mode) { return None; }
+    let thumb = (abi.code_pointer)(1).is_some_and(|addr| addr.context == mode);
+    if !thumb && !(abi.code_pointer)(0).is_some_and(|addr| addr.context == mode) { return None; }
+    let and = flow.inst(target)?;
+    let [a, b] = and.args.as_slice() else { return None };
+    if and.op != Op::Binary(Binary::And) { return None; }
+    let mask = u64::from(if thumb { !1u32 } else { !3u32 });
+    let raw = if flow.imm(a, Width::B32) == Some(mask) { b }
+        else if flow.imm(b, Width::B32) == Some(mask) { a } else { return None };
+    (flow.width(raw) == Width::B32).then_some((thumb, raw))
+}
+
 
 pub(super) fn classify(
     f: &Function,
@@ -233,6 +251,7 @@ pub(super) fn classify(
     context: Option<ContextId>,
     stack_at_exit: &[Option<i64>],
     frame: &mut Frame,
+    preserves: Option<&crate::value::Preserves<'_>>,
 ) {
     let link = match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
@@ -384,8 +403,12 @@ pub(super) fn classify(
             deps.push(id);
         }
         for &(from, _) in &predecessors[n] {
-            let preserved = reg == abi.stack_pointer || abi.callee_saved.contains(&reg);
-            deps.push(if !preserved && matches!(f.blocks[from].term, Term::Call { .. }) {
+            let term = &f.blocks[from].term;
+            let preserved = preserves.map_or_else(
+                || reg == abi.stack_pointer || abi.callee_saved.contains(&reg),
+                |proof| proof(term, reg),
+            );
+            deps.push(if !preserved && matches!(term, Term::Call { .. }) {
                 UNKNOWN
             } else {
                 flow.reg(from, &states[from], reg)
@@ -402,6 +425,8 @@ pub(super) fn classify(
         })
     };
     let mut all_exits_known = true;
+    let mut fixed_mode = None;
+    let mut fixed_complete = true;
     let fact_at_exit = |n, reg| facts[reg_at_exit(n, reg)];
     for (n, b) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
@@ -433,16 +458,38 @@ pub(super) fn classify(
             if let Some(scratch) = matched {
                 frame.machine_returns.insert(block, MachineReturn { scratch });
             } else {
+                if let ReturnAddress::Interwork { reg } = abi.return_address
+                    && let Some((bit, raw)) = fixed_token(&flow, abi, context, mode, target)
+                    && facts[flow.operand(raw)].is(Entry::Register(reg))
+                    && fixed_mode.is_none_or(|prior| prior == bit)
+                {
+                    fixed_mode = Some(bit);
+                    frame.fixed_returns.insert(block, bit);
+                } else {
+                    fixed_complete = false;
+                }
                 all_exits_known = false;
             }
         }
-        if matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&block) {
+        if matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&block)
+            || frame.fixed_returns.contains_key(&block)
+        {
             return_exits.push(n);
             writes.retain(|&r| fact_at_exit(n, r).is(Entry::Register(r)));
             restores_stack &= stack_at_exit[n] == Some(0);
         }
     }
-    if !all_exits_known || return_exits.is_empty() { return; }
+    if !fixed_complete {
+        frame.fixed_returns.clear();
+    }
+    if return_exits.is_empty() { return; }
+    if !all_exits_known {
+        if !frame.fixed_returns.is_empty() {
+            if restores_stack { writes.insert(abi.stack_pointer); }
+            frame.fixed_preserved = writes;
+        }
+        return;
+    }
     if restores_stack {
         // SP reads and writes still participate in actual address computation.
         frame.preserved_registers.insert(abi.stack_pointer);

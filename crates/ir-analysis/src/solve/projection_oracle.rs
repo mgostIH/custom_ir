@@ -44,7 +44,7 @@ fn transfer(edge: Edge, offset: i64, kind: Kind) -> Option<(i64, Kind)> {
         (Edge::Affine(a), kind) => match a.kind {
             AffineKind::Exact => Some((a.shift(offset), kind)),
             AffineKind::Alignment => matches!(kind, Kind::Direct | Kind::Aligned).then_some((offset, Kind::Aligned)),
-            AffineKind::AbiWord => {
+            AffineKind::AbiWord | AffineKind::AbiCallStack => {
                 // The offset must be a canonical word displacement, and the
                 // logical sum must not wrap within the word.
                 let bits = u32::from(a.width.bits());

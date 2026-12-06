@@ -46,7 +46,7 @@ impl RegisterContext<'_, '_> {
         if let Some(frame) = frame {
             value::analyze_guarded_registers(f, self.image, self.abi, entry, frame, preserves)
         } else {
-            value::analyze_registers(f, self.image, self.abi, entry, preserves)
+            value::analyze_registers(f, self.image, entry, preserves)
         }
     }
 }
@@ -557,8 +557,9 @@ pub fn build(
         return installed;
     }
     let stack = private_stack_values.then_some(frame);
+    let tokens = crate::extract::CallTokens::collect(f, context.abi);
     let keeps = |term: &Term, reg| destination(term)
-        .and_then(|callee| imports.get(&callee)).is_some_and(|callee| callee.preserves(reg));
+        .and_then(|callee| imports.get(&callee)).is_some_and(|callee| callee.preserves(tokens.bit(term), reg));
     let wanted = BTreeSet::from([addr]);
     let base = {
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));

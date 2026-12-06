@@ -133,6 +133,8 @@ fn summary(target: Address, record: &VerifiedSummary, abi: &Abi<'_>) -> Summary 
         outputs: effects.register_outputs.iter().copied().filter(|r| abi.results.contains(r)).collect(),
         definite: effects.register_outputs.iter().copied().filter(|r| abi.results.contains(r)).collect(),
         clobbers: Default::default(), // opaque: not a closed body
+        returning_preserved: Default::default(),
+        fixed_writes: None,
         opaque: true,
     };
     Summary { contract: c.clone(), verification: record.verification.clone(), interface, effects }

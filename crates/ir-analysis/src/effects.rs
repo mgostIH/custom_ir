@@ -151,6 +151,13 @@ impl Default for DelegationLimits {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixedReturnCoverage {
+    bit: bool,
+    /// Unresolved indirect, unknown reads, unknown writes before publishing the open head.
+    bounded: Option<(bool, bool, bool)>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
@@ -163,6 +170,10 @@ pub struct Effects {
     /// Closed net register may-writes on returning paths, not all writes observed
     /// in this function. `None` means no such closed control-flow proof.
     pub returning_writes: Option<BTreeSet<RegId>>,
+    /// Independently proved returning lanes when `returning_writes` is open.
+    pub returning_preserved: BTreeSet<RegId>,
+    /// Coverage that can be sharpened only at a call with a verified link mode.
+    pub fixed_return: Option<FixedReturnCoverage>,
     /// Touched ABI callee-saved registers proved preserved at every normal exit of this function.
     pub preserved_registers: BTreeSet<RegId>,
     /// May-writes some nested callee (including a recursive activation) does
@@ -235,13 +246,29 @@ const DELEGATED_HOPS: usize = 8;
 
 impl Effects {
     pub fn register_transfer_safe(&self) -> bool {
-        !self.unknown_call && !self.unresolved_indirect && !self.trap && !self.register_observer
+        !self.unknown_call && !self.unresolved_indirect && self.fixed_return.is_none()
+            && !self.trap && !self.register_observer
     }
 
-    /// Proved unchanged on returning paths, including across modeled nested calls.
-    /// A trap-only path can observe registers without clobbering a continuation.
+    /// Proved unchanged on returning paths. An opaque effect need not clobber
+    /// the continuation if an independent restore proves the final value.
     pub fn preserves(&self, reg: RegId) -> bool {
-        self.returning_writes.as_ref().is_some_and(|writes| !writes.contains(&reg))
+        self.returning_writes.as_ref().map_or_else(
+            || self.returning_preserved.contains(&reg), |writes| !writes.contains(&reg),
+        )
+    }
+
+    fn coverage_for(&self, token: Option<bool>) -> (bool, bool, bool) {
+        let current = (self.unresolved_indirect, self.unknown_memory_read, self.unknown_memory_write);
+        match self.fixed_return {
+            Some(fixed) if token == Some(fixed.bit) => fixed.bounded.unwrap_or(current),
+            Some(_) => (true, true, true),
+            None => current,
+        }
+    }
+
+    fn mode_matches(&self, token: Option<bool>) -> bool {
+        self.fixed_return.is_none_or(|fixed| token == Some(fixed.bit))
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
@@ -249,7 +276,8 @@ impl Effects {
     pub fn for_import(self) -> Self {
         let Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
-            returning_writes,
+            returning_writes, returning_preserved,
+            mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
@@ -263,11 +291,16 @@ impl Effects {
                 (regions, unknown)
             }
         };
+        if let Some((_, read, write)) = fixed_return.as_mut().and_then(|fixed| fixed.bounded.as_mut()) {
+            *read |= memory_reads.len() > PROPAGATED_REGIONS;
+            *write |= memory_writes.len() > PROPAGATED_REGIONS;
+        }
         let (memory_reads, unknown_memory_read) = bounded(memory_reads, unknown_memory_read);
         let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
         Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
-            returning_writes,
+            returning_writes, returning_preserved,
+            fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
@@ -491,17 +524,15 @@ impl State {
         }
     }
 
-    fn after_call(&mut self, abi: &Abi<'_>, writes: Option<&BTreeSet<RegId>>) {
-        // Exact register versions require a closed returning-path write set.
-        self.regs.retain(|r, _| writes.is_some_and(|w| !w.contains(r)));
-        if abi.call_return_stack_adjust != 0
-            && let Some(sp) = self.regs.get_mut(&abi.stack_pointer)
-        {
-            if sp.width == abi.pointer_width {
-                *sp = sp.shift(i64::from(abi.call_return_stack_adjust));
-            } else {
-                self.regs.remove(&abi.stack_pointer);
-            }
+    fn after_call(&mut self, analysis: &Analysis, caller: Address, block: BlockId, callee: Option<Address>) {
+        // These are facts about the actual returning state; an ABI stack
+        // adjustment is not an extra write on that state.
+        if let Some(writes) = callee.and_then(|a| analysis.returning_writes_at(caller, block, a)) {
+            self.regs.retain(|r, _| !writes.contains(r));
+        } else if let Some(kept) = callee.and_then(|a| analysis.returning_preserved.get(&a)) {
+            self.regs.retain(|r, _| kept.contains(r));
+        } else {
+            self.regs.clear();
         }
     }
 }
@@ -751,8 +782,7 @@ fn origins(
         }
         let taken = match &body.term {
             Term::Call { .. } => {
-                let writes = crate::extract::destination(&body.term).and_then(|callee| analysis.closed_writes.get(&callee));
-                state.after_call(abi, writes);
+                state.after_call(analysis, key, BlockId(block as u32), crate::extract::destination(&body.term));
                 None
             }
             Term::BranchIf { cond, .. } => at_block(ranges, BlockId(block as u32), cond)
@@ -797,6 +827,14 @@ struct Call<'a> {
     target: Address,
     callee: Callee<'a>,
     state: State,
+    token: Option<bool>,
+    returning_writes: Option<&'a BTreeSet<RegId>>,
+}
+
+impl Call<'_> {
+    fn preserves(&self, effects: &Effects, reg: RegId) -> bool {
+        self.returning_writes.map_or_else(|| effects.preserves(reg), |writes| !writes.contains(&reg))
+    }
 }
 
 impl Call<'_> {
@@ -875,7 +913,13 @@ fn local<'a>(
             .filter_map(|(&(_, id), &node)| Some((node, values.get(&id)?.current?)))
             .collect()
     };
-    let mut effects = Effects { returning_writes: analysis.closed_writes.get(&key).cloned(), ..Effects::default() };
+    let mut effects = Effects {
+        returning_writes: analysis.closed_writes.get(&key).cloned(),
+        returning_preserved: analysis.returning_preserved.get(&key).cloned().unwrap_or_default(),
+        fixed_return: analysis.fixed_writes.get(&key)
+            .map(|&(bit, _)| FixedReturnCoverage { bit, bounded: None }),
+        ..Effects::default()
+    };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
     let mut calls = Vec::new();
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
@@ -1044,7 +1088,11 @@ fn local<'a>(
                 if let Some((target, callee)) = callee {
                     let inputs = &analysis.calls[&(key, block)].signature.inputs;
                     state.regs.retain(|reg, _| *reg == abi.stack_pointer || inputs.contains_key(reg));
-                    calls.push(Call { block, target, callee, state });
+                    calls.push(Call {
+                        block, target, callee, state,
+                        token: analysis.calls[&(key, block)].return_token_bit,
+                        returning_writes: analysis.returning_writes_at(key, block, target),
+                    });
                 } else {
                     effects.unknown_call = true;
                     effects.unknown_memory_read = true;
@@ -1053,7 +1101,8 @@ fn local<'a>(
             }
             Term::IndirectJump { .. } => {
                 let unresolved = !frame.machine_returns.contains_key(&block)
-                    && !dead.contains(&(key, block));
+                    && !dead.contains(&(key, block))
+                    && !(effects.fixed_return.is_some() && frame.fixed_returns.contains_key(&block));
                 effects.unresolved_indirect |= unresolved;
                 if unresolved {
                     // Resolving an address does not model its subsequent effects.
@@ -1151,7 +1200,7 @@ fn transfer(
         );
     }
     into.register_outputs.extend(&from.register_outputs);
-    for &reg in from.register_outputs.iter().filter(|&&r| !from.preserves(r)) {
+    for &reg in from.register_outputs.iter().filter(|&&r| !call.preserves(from, r)) {
         if into.nested_clobbers.insert(reg) && kept.contains(reg) {
             into.nested_saved_clobber = true;
         }
@@ -1170,7 +1219,8 @@ fn transfer(
             into.immutable_reads.len(),
             into.stateful_callees.len(),
         );
-    changed |= add_flag(&mut into.unresolved_indirect, from.unresolved_indirect);
+    let (indirect, unknown_read, unknown_write) = from.coverage_for(call.token);
+    changed |= add_flag(&mut into.unresolved_indirect, indirect);
     changed |= add_flag(&mut into.device_read, from.device_read);
     changed |= add_flag(&mut into.device_write, from.device_write);
     changed |= add_flag(&mut into.trap, from.trap);
@@ -1178,8 +1228,8 @@ fn transfer(
     changed |= add_flag(&mut into.read_input, from.read_input);
     changed |= add_flag(&mut into.register_observer, from.register_observer);
     changed |= add_flag(&mut into.unknown_call, from.unknown_call);
-    changed |= add_flag(&mut into.unknown_memory_read, from.unknown_memory_read);
-    changed |= add_flag(&mut into.unknown_memory_write, from.unknown_memory_write);
+    changed |= add_flag(&mut into.unknown_memory_read, unknown_read);
+    changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
     for &read in &from.memory_reads {
         changed |= insert_region(
             &mut into.memory_reads,
@@ -1212,7 +1262,7 @@ fn transfer_self(
     // The nested activation writes what this one may write and, by induction on
     // the recursion depth, restores what this one proves it restores.
     budget.spend(into.register_outputs.len())?;
-    let unrestored: Vec<_> = into.register_outputs.iter().copied().filter(|&r| !into.preserves(r)).collect();
+    let unrestored: Vec<_> = into.register_outputs.iter().copied().filter(|&r| !call.preserves(into, r)).collect();
     let before = into.nested_clobbers.len();
     for reg in unrestored {
         if into.nested_clobbers.insert(reg) && kept.contains(reg) {
@@ -1220,6 +1270,11 @@ fn transfer_self(
         }
     }
     let mut changed = into.nested_clobbers.len() != before;
+    if !into.mode_matches(call.token) {
+        changed |= add_flag(&mut into.unresolved_indirect, true);
+        changed |= add_flag(&mut into.unknown_memory_read, true);
+        changed |= add_flag(&mut into.unknown_memory_write, true);
+    }
     for (regions, unknown, limit) in [
         (
             &mut into.memory_reads,
@@ -1301,7 +1356,11 @@ pub fn summarize_region(
     if walk_calls {
         let eligible: Vec<_> = addresses.iter().map(|a| {
             let e = &effects[a];
-            !transfers.incomplete.contains(a) && !e.unknown_call && !e.unresolved_indirect
+            !e.unknown_call && if let Some(fixed) = e.fixed_return {
+                !e.coverage_for(Some(fixed.bit)).0
+            } else {
+                !transfers.incomplete.contains(a) && !e.unresolved_indirect
+            }
         }).collect();
         let mut seen = vec![false; effects.len()];
         for members in components {
@@ -1434,9 +1493,10 @@ impl Delegation<'_, '_> {
 
     fn node(&self, call: &Call<'_>, seen: &[bool]) -> Option<Node> {
         match call.callee {
-            Callee::Resident(callee) if self.eligible[callee] && !seen[callee] => Some(Node::Resident(callee)),
-            Callee::Imported(addr) => Some(Node::Imported(addr)),
-            Callee::Resident(_) | Callee::Stateful(_) => None,
+            Callee::Resident(callee) if self.eligible[callee] && !seen[callee]
+                && self.effects[&self.addresses[callee]].mode_matches(call.token) => Some(Node::Resident(callee)),
+            Callee::Imported(addr) if self.imports[&addr].mode_matches(call.token) => Some(Node::Imported(addr)),
+            Callee::Resident(_) | Callee::Imported(_) | Callee::Stateful(_) => None,
         }
     }
 
@@ -1709,6 +1769,12 @@ fn summarize_impl<'a>(
     }
     for e in &mut effects {
         if !e.register_transfer_safe() { e.must_write_regs.clear(); }
+        if let Some(fixed) = &mut e.fixed_return {
+            fixed.bounded = Some((e.unresolved_indirect, e.unknown_memory_read, e.unknown_memory_write));
+            e.unresolved_indirect = true;
+            e.unknown_memory_read = true;
+            e.unknown_memory_write = true;
+        }
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
 }

@@ -197,7 +197,7 @@ done:
     ret
 }")?;
     let keeps_4 = |_: &Term, reg| reg == RegId(4);
-    let ranges = value::analyze_registers(&f, None, &AAPCS, None, Some(&keeps_4))?;
+    let ranges = value::analyze_registers(&f, None, None, Some(&keeps_4))?;
     assert_eq!(Key::at(&ranges, BlockId(0), SELECTOR), Some(Key(SELECTOR, Width::B32, 1)));
     assert_eq!(Key::at(&ranges, BlockId(1), SELECTOR), None);
     assert_eq!(Key::at(&ranges, BlockId(1), RegId(4)), Some(Key(RegId(4), Width::B32, 3)));

@@ -79,6 +79,8 @@ pub struct CallInfo {
     pub signature: Signature,
     /// Matched stateful L3 contract, or the reason this site kept the unknown-callee boundary.
     pub stateful: Option<l3::StatefulCall>,
+    /// Mode bit established by the actual architectural link write at this site.
+    pub return_token_bit: Option<bool>,
 }
 pub struct Analysis {
     /// Word and machine address widths when this ABI encodes pointers by sign extension.
@@ -89,6 +91,10 @@ pub struct Analysis {
     /// Closed net may-writes on returning paths, including bookkeeping.
     /// Missing entries have unknown clobbers.
     pub closed_writes: BTreeMap<Address, std::collections::BTreeSet<RegId>>,
+    /// Individually proved returning lanes in otherwise open bodies.
+    pub returning_preserved: BTreeMap<Address, std::collections::BTreeSet<RegId>>,
+    /// Closed returning may-writes conditional on the checked interwork bit.
+    pub fixed_writes: BTreeMap<Address, (bool, std::collections::BTreeSet<RegId>)>,
     pub frames: BTreeMap<Address, frame::Frame>,
     /// Content type of each non-escaping def-use web, indexed by `ScopedSlot::web_id`.
     pub scoped_nodes: BTreeMap<(Address, usize), Node>,
@@ -106,6 +112,26 @@ pub struct Analysis {
     pub facts: BTreeMap<Node, value::AbsVal>,
     pub constraints: Graph,
 }
+
+impl Analysis {
+    /// Value-preservation proof, not an ABI assumption about an open call.
+    pub fn preserves_at_call(&self, callee: Address, reg: RegId) -> bool {
+        self.closed_writes.get(&callee).map_or_else(
+            || self.returning_preserved.get(&callee).is_some_and(|regs| regs.contains(&reg)),
+            |writes| !writes.contains(&reg),
+        )
+    }
+
+    pub(crate) fn returning_writes_at(
+        &self, caller: Address, block: BlockId, callee: Address,
+    ) -> Option<&std::collections::BTreeSet<RegId>> {
+        self.closed_writes.get(&callee).or_else(|| {
+            let (required, writes) = self.fixed_writes.get(&callee)?;
+            (self.calls.get(&(caller, block))?.return_token_bit == Some(*required)).then_some(writes)
+        })
+    }
+}
+
 /// Analyze direct calls from callees to callers. Mutually recursive functions share a
 /// constraint region; calls from outside that region get independent register-interface
 /// summaries, including observable field witnesses and address displacements. Each

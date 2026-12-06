@@ -420,8 +420,8 @@ impl Step<'_> {
             None if kind == Logical => Some((offset, Logical)),
             None => Some((offset, Inherited)),
             Some(a) if a.kind == AffineKind::Exact => Some((a.shift(offset), kind)),
-            Some(a) if a.kind == AffineKind::AbiWord && kind == Aligned => None,
-            Some(a) if a.kind == AffineKind::AbiWord => {
+            Some(a) if matches!(a.kind, AffineKind::AbiWord | AffineKind::AbiCallStack) && kind == Aligned => None,
+            Some(a) if matches!(a.kind, AffineKind::AbiWord | AffineKind::AbiCallStack) => {
                 // A native-width suffix must not be reduced modulo the word;
                 // it can move an otherwise canonical address out of the object.
                 let extension = 64 - a.width.bits();

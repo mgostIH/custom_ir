@@ -641,7 +641,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             || abi.callee_saved.contains(&reg),
             |written| !written.contains(&reg),
         );
-        value::analyze_registers(self.f, self.cx.image, abi, None, Some(&kept)).ok()
+        value::analyze_registers(self.f, self.cx.image, None, Some(&kept)).ok()
     }
 
     fn constant(&self, block: BlockId, arg: &Operand) -> Option<u64> {

@@ -58,6 +58,9 @@ pub struct Frame {
     pub scoped: Vec<ScopedSlot>,
     /// Proofs for indirect terminators, without rewriting the executable IR.
     pub machine_returns: BTreeMap<BlockId, MachineReturn>,
+    /// Alternate normal exits, conditional on the incoming interworking link bit.
+    pub(crate) fixed_returns: BTreeMap<BlockId, bool>,
+    pub(crate) fixed_preserved: BTreeSet<RegId>,
     /// Touched callee-saved registers proved to carry their entry value at all normal exits.
     pub preserved_registers: BTreeSet<RegId>,
     pub(crate) save_reads: BTreeSet<Site>,
@@ -724,7 +727,7 @@ pub(crate) fn stack_read_residues<'a>(
     stack_word_width(abi)?;
     let read = Op::ReadReg(abi.stack_pointer, abi.pointer_width);
     let mask = u64::from(abi.stack_alignment - 1) & (u64::MAX >> (64 - abi.pointer_width.bits()));
-    let values = if mask == 0 { Values::new() } else { affine(f, abi, &mut Registers::new())?.values };
+    let values = if mask == 0 { Values::new() } else { affine(f, abi, &mut Registers::new(), None)?.values };
     let reads = f.blocks.iter().flat_map(|b| &b.insts).filter_map(move |inst| {
         if mask != 0 && inst.op == read && let Fact::Stack(address) = values[&inst.results[0].id].fact {
             Some((inst.results[0].id, address.low_offset() & mask))
@@ -777,7 +780,7 @@ fn stack_word_width(abi: &Abi<'_>) -> Result<Width, String> {
     Ok(word)
 }
 
-fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers) -> Result<Affine, String> {
+fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers, preserves: Option<&crate::value::Preserves<'_>>) -> Result<Affine, String> {
     let mut values = definitions(f);
     let mut inputs: Vec<Option<Inputs>> = f.blocks.iter().map(|_| None).collect();
     // Entry has an implicit predecessor even when an IR edge branches back to it.
@@ -840,8 +843,11 @@ fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers) -> Result<Affine, S
             }
         }
         if matches!(body.term, Term::Call { .. }) {
-            regs.retain(|reg, _| *reg == abi.stack_pointer || abi.callee_saved.contains(reg));
-            if abi.call_return_stack_adjust != 0
+            regs.retain(|&reg, _| preserves.map_or_else(
+                || reg == abi.stack_pointer || abi.callee_saved.contains(&reg),
+                |proof| proof(&body.term, reg),
+            ));
+            if preserves.is_none() && abi.call_return_stack_adjust != 0
                 && let Some(sp) = regs.get_mut(&abi.stack_pointer)
             {
                 *sp = binary(
@@ -894,9 +900,23 @@ pub(crate) fn recover_verified(
     contract: FrameContract,
     context: Option<ContextId>,
 ) -> Result<Frame, String> {
+    recover_inner(f, abi, contract, context, None)
+}
+
+/// Recheck without assuming that opaque calls preserve register or spill values.
+pub(crate) fn recover_with_preservation(
+    f: &Function, abi: &Abi<'_>, context: ContextId, preserves: &crate::value::Preserves<'_>,
+) -> Result<Frame, String> {
+    recover_inner(f, abi, FrameContract::StrictFlatMemory, Some(context), Some(preserves))
+}
+
+fn recover_inner(
+    f: &Function, abi: &Abi<'_>, contract: FrameContract, context: Option<ContextId>,
+    preserves: Option<&crate::value::Preserves<'_>>,
+) -> Result<Frame, String> {
     let word = stack_word_width(abi)?;
     let mut regs = Registers::new();
-    let Affine { values, inputs } = affine(f, abi, &mut regs)?;
+    let Affine { values, inputs } = affine(f, abi, &mut regs, preserves)?;
 
     // Emit only fixed-point facts, not provisional offsets seen on the first pass through a loop.
     let mut frame = Frame {
@@ -1071,6 +1091,6 @@ pub(crate) fn recover_verified(
         mark_overlaps(&mut frame.slots, width);
     }
     frame.scoped = webs::split(f, &frame.slots)?;
-    returns::classify(f, abi, context, &stack_at_exit, &mut frame);
+    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves);
     Ok(frame)
 }

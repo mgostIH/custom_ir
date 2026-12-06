@@ -204,6 +204,9 @@ pub enum AffineKind {
     /// A logical ABI object projection, not full-width affine arithmetic or
     /// permission to alias the base with the result, even at zero displacement.
     AbiWord,
+    /// Logical resume-SP displacement under an ABI-conforming opaque call.
+    /// This describes stack shape, not an exact address preimage.
+    AbiCallStack,
     /// A local aligned access may describe the unmasked logical address.
     /// This is not an alias or a relation transferable through calls.
     Alignment,

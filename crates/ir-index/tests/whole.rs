@@ -80,6 +80,33 @@ fn summary(index: &[FunctionSummary], pc: u64) -> &FunctionSummary {
 }
 
 #[test]
+fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(), String> {
+    let leaf = "fn @fixed() -> () {
+        entry:
+            %base: bv32 = read_reg[0, bv32]
+            %field: bv32 = add %base, 4:bv32
+            %payload: bv32 = read_mem[bv32, le, align=4] %field
+            %link: bv32 = read_reg[14, bv32]
+            %target: bv32 = and %link, 0xfffffffc:bv32
+            indirect_jump 0:bv32, %target
+    }";
+    let entries = BTreeMap::from([named(MAIN, "caller")]);
+    for (token, matched) in [("", false), ("write_reg[14, bv32] 4100:bv32", true),
+        ("write_reg[14, bv32] 4101:bv32", false)]
+    {
+        let body = CELL_CALLER.replace("call 0:bv32", &format!("{token}\n        call 0:bv32"));
+        let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry|
+            root(entry, &[(MAIN, &body), (CALLEE, leaf)]))?;
+        assert_eq!(profile.failed_functions, 0);
+        assert!(summary(&index, CALLEE).effects.unresolved_indirect);
+        let caller = summary(&index, MAIN);
+        assert_eq!(caller.effects.unresolved_indirect, !matched);
+        assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), String> {
     let entries = BTreeMap::from([named(MAIN, "caller")]);
     let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
