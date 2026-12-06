@@ -236,3 +236,33 @@ fn symbolic_call_order_is_observable_even_when_state_never_changes() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn symbolic_spilled_destination_keeps_its_alias_to_state() -> Result<(), String> {
+    let c: Contract = serde_json::from_str(r#"{
+        "abi":"aapcs", "private_stack":true, "registers":{"sp":"0x1000"},
+        "result_register":"r0", "link_register":"lr", "initial":0,
+        "state":{"address":16,"width":8},
+        "inputs":[{"name":"address","address":32,"width":32,"range":[16,17]}]
+    }"#).map_err(|e| e.to_string())?;
+    let helper = function("%sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = sub %sp, 4:bv32
+        %dst: bv32 = read_mem[bv32, le, align=4] 32:bv32
+        write_mem[bv32, le, align=4] %slot, %dst
+        %reload: bv32 = read_mem[bv32, le, align=4] %slot
+        write_mem[bv8, le, align=1] %reload, 1:bv8
+        ret")?;
+    let p = Program {
+        handlers: vec![0, 1],
+        bodies: BTreeMap::from([(0, function("call 0:bv32, 90:bv32, done\n done:\n ret")?),
+                                (1, function("ret")?), (90, helper)]),
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    symbolic::run(&Machine::new(&c, &p)?, BTreeMap::new(), "json", &mut output)?;
+    let result: serde_json::Value = serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+    let replays = result["machine"]["replayed_counterexamples"].as_array().ok_or("no replays")?;
+    assert!(replays.iter().any(|r| r["state"] == 0 && r["word"] == json!([[16]])
+        && r["observed"]["next"] == 1 && r["observed"]["emits"] == json!(["call 0x5a"])));
+    Ok(())
+}
