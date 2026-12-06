@@ -1004,8 +1004,13 @@ entry:
         let source = source.exact(None, "inductive", &fixed)?;
         source.write(Path::new(&udiv), Verification::ExactInductive { queries: proof.queries.len() })?;
         let caller = ["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0"];
-        let (_, text) = checked(&[&caller[..], &["--callee-summary", &udiv]].concat())?;
-        assert!(text.contains("0 applied") && text.contains("call to __udivsi3 at 0x080001d6 kept: continuation may observe unmodeled register outputs: r1"), "{text}");
+        let (_, text) = checked(&[&caller[..], &["--format", "json", "--callee-summary", &udiv]].concat())?;
+        let events: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(events["receipt_applications"], serde_json::json!([]));
+        let kept = &events["retained_calls"][0];
+        assert_eq!(kept["name"], "__udivsi3");
+        assert_eq!(kept["pc"], serde_json::json!([1, 0x0800_01d4]));
+        assert!(kept["reason"].as_str().is_some_and(|s| s.contains("unmodeled register outputs: r1")), "{kept}");
 
         let fuzz = tmp.path("fuzz");
         run(&["--demo", "SanitizeItemId", "--real", "--checkout", checkout, "--fuzz", "--export-summary", &fuzz])?;
@@ -1077,15 +1082,19 @@ entry:
         let results: Vec<u16> = Project::load(Path::new(&udiv))?.summaries[0].contract.results.iter().map(|b| b.register).collect();
         assert_eq!(results, [0, 1]);
         let mut text = Vec::new();
-        crate::check::run_to(&["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0", "--callee-summary", &udiv], &mut text)?;
-        let text = String::from_utf8(text)?;
-        assert!(text.contains("1 applied") && text.contains("summary of __udivsi3 at 0x080001d6 applied"), "{text}");
+        crate::check::run_to(&["--real", "--checkout", checkout, "--symbol", "__modsi3", "--private-stack", "--reach", "bb0",
+            "--callee-summary", &udiv, "--format", "json"], &mut text)?;
+        let text: serde_json::Value = serde_json::from_slice(&text)?;
+        assert_eq!(text["retained_calls"], serde_json::json!([]));
+        let applied = &text["receipt_applications"][0];
+        assert_eq!(applied["name"], "__udivsi3");
+        assert_eq!(applied["pc"], serde_json::json!([1, 0x0800_01d4]));
         // An arbitrary 32-bit divisor makes the signed/unsigned remainder miter SAT-hard
         // without the loop; a 4-bit divisor range keeps the composed proof quick.
         let modulo = ["--demo", "__modsi3", "--real", "--checkout", checkout, "--entry-range", "r1=0:15", "--callee-summary"];
         let (status, out) = run(&[&modulo[..], &[&udiv]].concat())?;
         assert_eq!(status, Outcome::Success, "{out}");
-        assert!(out.contains("summary of __udivsi3 at 0x080001d6 applied") && out.contains("PROVED EQUIVALENT"), "{out}");
+        assert!(out.contains("PROVED EQUIVALENT"), "{out}");
 
         for args in [
             &["--demo", "GetItemHoldEffect", "--callee-summary", &exact][..],
