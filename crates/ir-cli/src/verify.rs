@@ -422,8 +422,9 @@ fn compose(
 ) -> Result<Composition> {
     let elf = gba_image::parse_elf(elf)?;
     let cartridge = gba_image::ExecutableRom::new(&elf, rom)?;
-    let bound = crate::check::exact_summaries(dir, &cartridge, rom)?;
-    let image = ir_passes::ReadOnlyImage::new(cartridge.readonly())?;
+    let mapped = crate::check::exact_summaries(dir, &cartridge, rom)?;
+    let bound = mapped.bound;
+    let image = ir_passes::ReadOnlyImage::new(&mapped.ranges)?;
     let memory = crate::check::Memory { readonly: &image, private_stack: true, ordinary_ram: true };
     let subject = crate::check::lift(&cartridge, crate::check::ElfRoot::Symbol(symbol), memory, 0, Some(&bound), false)?;
     let fallbacks: BTreeMap<BlockId, String> = subject.summarized.iter()
@@ -453,7 +454,7 @@ fn compose(
         }
     }
     let last = |base: u64, len: usize| base + (len as u64 - 1);
-    for &(base, bytes) in cartridge.readonly().iter().filter(|(_, bytes)| !bytes.is_empty()) {
+    for &(base, bytes) in image.ranges() {
         let image_last = last(base, bytes.len());
         for region in &contract.regions {
             let region_last = last(region.base, region.bytes.len());

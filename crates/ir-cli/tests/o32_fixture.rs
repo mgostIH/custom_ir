@@ -30,8 +30,8 @@ fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box
             Vr4300.lift(Window { address: at, bytes }).map(Some)
         }, None)?;
         let f = decoded.functions.get(&root).ok_or("missing dispatcher")?;
-        let target = f.blocks.iter().find_map(|block| match &block.term {
-            Term::Call { target: Operand::Value(id), .. } => Some(*id), _ => None,
+        let target = f.blocks.iter().find_map(|block| {
+            if let Term::Call { target: Operand::Value(id), .. } = &block.term { Some(*id) } else { None }
         }).ok_or("compiler-generated jalr did not lift as a computed call")?;
         assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::SExt(Width::B64) && i.results[0].id == target), "{f}");
         let frame = frame::recover(f, &O32)?;

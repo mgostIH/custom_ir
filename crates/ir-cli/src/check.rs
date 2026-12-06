@@ -266,9 +266,9 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             let cartridge = ExecutableRom::new(&elf, &rom)?;
             let bound = options.summaries.map(|dir| exact_summaries(dir, &cartridge, &rom)).transpose()?;
             let indirect = options.queries.iter().any(|query| matches!(query, Query::Sink("indirect")));
-            let image = ReadOnlyImage::new(cartridge.readonly())?;
+            let image = ReadOnlyImage::new(bound.as_ref().map_or_else(|| cartridge.readonly(), |view| view.ranges.as_ref()))?;
             let memory = Memory { readonly: &image, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
-            let subject = lift(&cartridge, *root, memory, options.inline_depth, bound.as_ref(), indirect)?;
+            let subject = lift(&cartridge, *root, memory, options.inline_depth, bound.as_ref().map(|view| &view.bound), indirect)?;
             report(out, options, &subject)
         }
     }
@@ -301,9 +301,8 @@ fn discover_one<'a, 'i>(cartridge: &ExecutableRom<'_, 'i>, entry: Address, reado
     Ok((discovered, function, provenance))
 }
 
-/// The direct calls of `f`: call block, callee, and the address the callee returns to,
-/// the end of the call instruction (the last instruction in the call's provenance).
-fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address, Address)> {
+/// For each direct call: block, callee, return PC and first instruction PC.
+fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address, Address, Address)> {
     let mut calls = Vec::new();
     for (index, block) in f.blocks.iter().enumerate() {
         let Term::Call { context: Operand::Imm(context), target: Operand::Imm(target), .. } = &block.term else {
@@ -311,10 +310,11 @@ fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address,
         };
         let Ok(context) = u32::try_from(context.low_u64()) else { continue };
         let at = BlockId(index as u32);
-        let Some(call) = provenance.get(&Site::Term(at)).and_then(|bundle| bundle.last()) else { continue };
+        let Some(bundle) = provenance.get(&Site::Term(at)) else { continue };
+        let (Some(first), Some(call)) = (bundle.first(), bundle.last()) else { continue };
         let Some(pc) = call.address.pc.checked_add(call.bytes.len() as u64) else { continue };
         let callee = Address { context: ContextId(context), pc: target.low_u64() };
-        calls.push((at, callee, Address { context: call.address.context, pc }));
+        calls.push((at, callee, Address { context: call.address.context, pc }, first.address));
     }
     calls
 }
@@ -338,12 +338,12 @@ pub(crate) fn lift<'a, 'i>(
     let &[root] = selection.roots.as_slice() else { return Err("select one executable entry".into()); };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
     let (discovered, mut function, provenance) = discover_one(cartridge, root, readonly)?;
-    let mut pending: VecDeque<(BlockId, Address, Address, usize)> =
-        direct_calls(&function, &provenance).into_iter().map(|(at, callee, back)| (at, callee, back, 1)).collect();
+    let mut pending: VecDeque<_> = direct_calls(&function, &provenance).into_iter()
+        .map(|(at, callee, back, pc)| (at, callee, back, pc, 1)).collect();
     let mut callees: BTreeMap<Address, Option<(Function, Provenance)>> = BTreeMap::new();
     let mut inlined = Vec::new();
     let mut over_budget = Vec::new();
-    while let Some((at, callee, back, level)) = pending.pop_front() {
+    while let Some((at, callee, back, pc, level)) = pending.pop_front() {
         if level > inline_depth {
             continue;
         }
@@ -359,7 +359,7 @@ pub(crate) fn lift<'a, 'i>(
         // The expansion budget is checked before `inline_call` copies the caller.
         let (blocks, ops) = inlined_size(&function, body);
         if blocks > INLINE_MAX_TOTAL_BLOCKS || ops > INLINE_MAX_TOTAL_INSTS {
-            over_budget.push(KeptCall { name, entry: Some(callee.into()), pc: None,
+            over_budget.push(KeptCall { name, entry: Some(callee.into()), pc: Some(pc.into()),
                 reason: format!("expansion budget (inlining would reach {blocks} blocks, {ops} instructions)") });
             continue;
         }
@@ -369,10 +369,10 @@ pub(crate) fn lift<'a, 'i>(
         // Earlier call sites move with their blocks (or vanish when only this callee's
         // return reached them).
         pending = pending.into_iter()
-            .filter_map(|(site, inner, inner_back, depth)| Some((next.caller[site.0 as usize]?, inner, inner_back, depth)))
+            .filter_map(|(site, inner, back, pc, depth)| Some((next.caller[site.0 as usize]?, inner, back, pc, depth)))
             .collect();
-        for (site, inner, inner_back) in direct_calls(body, body_provenance) {
-            pending.push_back((next.callee[site.0 as usize], inner, inner_back, level + 1));
+        for (site, inner, back, pc) in direct_calls(body, body_provenance) {
+            pending.push_back((next.callee[site.0 as usize], inner, back, pc, level + 1));
         }
     }
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
@@ -466,7 +466,8 @@ pub(crate) fn lift<'a, 'i>(
 
 /// The exact callee summaries of project `dir` bound to this cartridge image; a
 /// differential (fuzz) receipt is refused: it is a sample, not a proof.
-pub(crate) fn exact_summaries(dir: &Path, cartridge: &ExecutableRom<'_, '_>, rom: &[u8]) -> Result<BoundSummaries, String> {
+pub(crate) fn exact_summaries<'a>(dir: &Path, cartridge: &'a ExecutableRom<'_, 'a>, rom: &'a [u8])
+    -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
     let project = Project::load(dir)?;
     let catalog = cartridge.function_catalog();
     let bound = project.bind_summaries_with_readonly(rom, "gba", "aapcs", &AAPCS, cartridge.readonly(), |entry, len| {
@@ -475,14 +476,14 @@ pub(crate) fn exact_summaries(dir: &Path, cartridge: &ExecutableRom<'_, '_>, rom
         }
         rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
     })?;
-    if let Some((address, summary)) = bound.iter().find(|(_, summary)| !summary.record.verification.is_exact()) {
+    if let Some((address, summary)) = bound.bound.iter().find(|(_, summary)| !summary.record.verification.is_exact()) {
         let name = catalog.get(address).map_or_else(|| format!("{:#010x}", address.pc), |(name, _)| name.clone());
         return Err(format!(
             "callee summary {name} is differential evidence ({:?}), not a proof; --callee-summary accepts only exact receipts",
             summary.record.verification
         ));
     }
-    if bound.is_empty() {
+    if bound.bound.is_empty() {
         return Err(format!("{}: the project has no callee summary", dir.display()));
     }
     Ok(bound)
@@ -707,10 +708,6 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let returns = frame.or(strict_frame.as_ref());
     let block = |text: &str| {
         if text != "return" { return resolve_block(names, function.blocks.len(), text); }
-        if function.blocks.iter().enumerate().any(|(n,b)| matches!(b.term, Term::IndirectJump { .. })
-            && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&BlockId(n as u32)))) {
-            return Err("unclassified indirect exit; select an explicit bbN".to_owned());
-        }
         let mut exits = function.blocks.iter().enumerate().filter_map(|(n, b)| {
             let id = BlockId(n as u32);
             (matches!(b.term, Term::Return(_)) || returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))).then_some(id)
@@ -719,6 +716,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             return names.and_then(|n| n.blocks.get("return")).copied().ok_or_else(||
                 "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned());
         };
+        if function.blocks.iter().enumerate().any(|(n,b)| matches!(b.term, Term::IndirectJump { .. })
+            && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&BlockId(n as u32)))) {
+            return Err("unclassified indirect exit; select an explicit bbN".to_owned());
+        }
         if exits.next().is_some() || names.and_then(|n| n.blocks.get("return")).is_some_and(|&label| label != at) {
             return Err("ambiguous return target; select the desired bbN".to_owned());
         }

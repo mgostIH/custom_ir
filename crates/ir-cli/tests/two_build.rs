@@ -128,6 +128,16 @@ fn refuse_unmatched_contract(build: &Build, caller_spec: &Path, contract: &Path,
     clipped["memory"] = json!([{"start":at,"end":at+count as u64,"kind":"mutable"}]);
     fs::write(&manifest, serde_json::to_vec(&clipped)?)?;
     let check = cli(&[&build.check("caller")[..], &["--callee-summary",path(&build.receipt),"--emit-ir"]].concat(), 0)?;
+    // The helper itself has no calls. Excluding its table must also prevent
+    // the *caller preparation* pass from folding the direct ROM load.
+    let helper = build.dir.join("helper-contract.json");
+    let mut symbolic: Value = serde_json::from_slice(&fs::read(&helper)?)?;
+    symbolic["regions"][1] = json!({"base":at,"kind":"read_only","bytes":[{"fill":{"count":count,"value":0,"free":255}}]});
+    fs::write(&negative_contract, serde_json::to_vec(&symbolic)?)?;
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build/helper.ir");
+    let direct = cli(&[&build.verify("helper")[..], &["--spec",path(&spec),"--contract",path(&negative_contract),
+        "--format","json","--callee-summary",path(&build.receipt)]].concat(), 1)?;
+    assert_eq!(serde_json::from_str::<Value>(&direct)?["verdict"], "counterexample", "{direct}");
     fs::write(&manifest, good)?;
     assert!(check.contains("0 applied, 1 calls kept") && check.contains("lack exact immutable image coverage"), "{check}");
     Ok(())

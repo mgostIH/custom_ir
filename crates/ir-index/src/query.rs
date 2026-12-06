@@ -1221,7 +1221,9 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
             write!(out, "; via_call R{} W{} ({} callers)", delegated.reads, delegated.writes, tally.totals.callers.len())?;
         }
         write!(out, " ")?;
-        for &(base, width) in &tally.totals.hardware_spans { write_hardware(names, base, width, out)?; }
+        for &(base, width) in &tally.totals.hardware_spans {
+            if let Some(label) = hardware_label(names, base, width) { write!(out, "{label} [hardware] ")?; }
+        }
         layout_title(names, symbols, tally.title, !tally.has_direct && tally.title.direct_bytes.is_empty(), out)?;
         if !tally.storage.is_empty() {
             let pointee = &tally.pointee;
@@ -1231,7 +1233,9 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
             for (layout, storage) in tally.storage.values() {
                 write!(out, "    cell storage R{} W{} ({} functions) ", storage.local.reads, storage.local.writes,
                     storage.functions.len())?;
-                for &(base, width) in &storage.hardware_spans { write_hardware(names, base, width, out)?; }
+                for &(base, width) in &storage.hardware_spans {
+                    if let Some(label) = hardware_label(names, base, width) { write!(out, "{label} [hardware] ")?; }
+                }
                 layout_title(names, symbols, layout, false, out)?;
             }
         }

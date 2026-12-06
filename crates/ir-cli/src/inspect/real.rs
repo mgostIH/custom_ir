@@ -40,7 +40,7 @@ pub(super) fn bind_summaries(
             return Err(format!("summary extent does not match executable ELF function {entry:?}"));
         }
         rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
-    })
+    }).map(|view| view.bound)
 }
 
 /// Cartridge file-to-address identity for the modes the ELF admits.

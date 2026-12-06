@@ -13,6 +13,12 @@ pub use receipts::{
     Verification, VerifiedSummary,
 };
 
+/// Receipt binding and the exact address ranges admitted by the same project.
+pub struct ReadonlySummaries<'a> {
+    pub bound: BoundSummaries,
+    pub ranges: std::borrow::Cow<'a, [(u64, &'a [u8])]>,
+}
+
 use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, Pc};
 use arch_common::{Abi, Lifted};
 use ir_core::{ast::ContextId, memory::MemoryContract, provenance::Address};
@@ -332,7 +338,7 @@ impl Project {
         &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
         fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
     ) -> Result<BoundSummaries, String> {
-        self.bind_summaries_with_readonly(image, isa, abi_name, abi, &[], fetch)
+        self.bind_summaries_with_readonly(image, isa, abi_name, abi, &[], fetch).map(|view| view.bound)
     }
 
     /// Additionally admit absolute reads only if their full ranges are mapped
@@ -340,15 +346,12 @@ impl Project {
     /// is supplied by the same trusted loader as `fetch`; no mutable RAM,
     /// relative reads, writes or other effects are discharged here.
     pub fn bind_summaries_with_readonly<'a>(&self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
-        readonly: &[(u64, &[u8])], mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
-    ) -> Result<BoundSummaries, String> {
+        readonly: &'a [(u64, &'a [u8])], mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+    ) -> Result<ReadonlySummaries<'a>, String> {
         if readonly.iter().any(|(_, span)| !receipts::is_backed_by(image, span)) { return Err("immutable range is not backed by the bound image".into()); }
-        let clipped;
-        let admitted = if self.manifest.memory.is_empty() { readonly } else {
-            clipped = self.readonly(readonly);
-            &clipped
-        };
-        let readonly = ir_passes::ReadOnlyImage::new(admitted)?;
+        let ranges = if self.manifest.memory.is_empty() { std::borrow::Cow::Borrowed(readonly) }
+            else { std::borrow::Cow::Owned(self.readonly(readonly)) };
+        let readonly = ir_passes::ReadOnlyImage::new(&ranges)?;
         self.check_image(&receipts::sha1(image), isa, abi_name)?;
         let mut bound = BoundSummaries::default();
         for summary in &self.summaries {
@@ -377,7 +380,7 @@ impl Project {
             })();
             result.map_err(|error: String| format!("summary {}: {error}", summary.entry))?;
         }
-        Ok(bound)
+        Ok(ReadonlySummaries { bound, ranges })
     }
 
     /// Check for explicit range approval, including the complete decode window.

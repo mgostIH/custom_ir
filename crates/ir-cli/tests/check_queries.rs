@@ -54,7 +54,7 @@ fn return_selector_uses_the_unique_current_exit() {
     let r = fixture.check(&["--format","json","--assert","return:reg0 == 7"], 0);
     let v: serde_json::Value = serde_json::from_str(&r).expect("JSON verdict");
     assert_eq!(v["verdict"], "holds");
-    let labeled = Fixture::new("return-label", "fn @f() -> () { entry: jump return\n return: trap_exit[4] }");
+    let labeled = Fixture::new("return-label", "fn @f() -> () { entry: jump return\n return: indirect_jump 1:bv32, 0x104:bv32 }");
     assert!(labeled.check(&["--reach","return"], 0).contains("REACHABLE"));
     let two = Fixture::new("two-returns", DISPATCH);
     let r = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check","--ir"]).arg(&two.0)

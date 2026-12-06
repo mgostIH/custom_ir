@@ -100,7 +100,12 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
         for (site, bundle) in provenance {
             if let ir_core::provenance::Site::Term(block) = site && let Some(first) = bundle.first()
                 && let Some(body) = input.functions.get(&owner).and_then(|f| f.blocks.get(block.0 as usize)) {
-                let call = matches!(body.term, ir_core::ast::Term::Call { .. });
+                let call = match body.term {
+                    ir_core::ast::Term::Call { .. } => true,
+                    ir_core::ast::Term::IndirectJump { .. } => false,
+                    ir_core::ast::Term::Jump(_) | ir_core::ast::Term::BranchIf { .. }
+                    | ir_core::ast::Term::Return(_) | ir_core::ast::Term::TrapExit(_) => continue,
+                };
                 live.entry((first.address, call)).or_default().insert(*block);
             }
         }
