@@ -3,7 +3,7 @@ use std::{
     io::{self, BufRead, Write},
 };
 
-use ir_core::{ast::{RegId, Width}, provenance::Address};
+use ir_core::{ast::{RegId, Term, Width}, provenance::{Address, Site}};
 
 use super::{Addr, list, regs};
 use crate::dossier::Input;
@@ -97,17 +97,22 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
         .and_then(|summary| summary.indirect_sites.as_deref()).filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
     if let Some(provenance) = input.provenance.get(&owner) {
+        let computed: BTreeSet<_> = input.discovery.provenance.get(&owner).into_iter().flat_map(|canonical| {
+            input.discovery.indirect_jumps(owner).iter()
+                .flat_map(|jump| jump.block.into_iter().chain(jump.residual))
+                .filter_map(|block| canonical.get(&Site::Term(block)).map(|bundle| bundle.as_ptr()))
+        }).collect();
         for (site, bundle) in provenance {
-            if let ir_core::provenance::Site::Term(block) = site && let Some(first) = bundle.first()
+            if let Site::Term(block) = site && let Some(first) = bundle.first()
                 && let Some(body) = input.functions.get(&owner).and_then(|f| f.blocks.get(block.0 as usize)) {
                 let call = match body.term {
-                    ir_core::ast::Term::Call { .. } => true,
-                    // A predicated jump's skipped path can leave the admitted
-                    // range as an unlinked, fixed-target fallthrough at the same PC.
-                    ir_core::ast::Term::IndirectJump { context: ir_core::ast::Operand::Imm(_), target: ir_core::ast::Operand::Imm(_) } => continue,
-                    ir_core::ast::Term::IndirectJump { .. } => false,
-                    ir_core::ast::Term::Jump(_) | ir_core::ast::Term::BranchIf { .. }
-                    | ir_core::ast::Term::Return(_) | ir_core::ast::Term::TrapExit(_) => continue,
+                    Term::Call { .. } => true,
+                    Term::IndirectJump { .. } if computed.contains(&bundle.as_ptr()) => false,
+                    // A fixed fallthrough is not an indirect jump just because its
+                    // destination was not linked into this function.
+                    Term::IndirectJump { context: ir_core::ast::Operand::Imm(_), target: ir_core::ast::Operand::Imm(_) } => continue,
+                    Term::IndirectJump { .. } => false,
+                    Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => continue,
                 };
                 live.entry((first.address, call)).or_default().insert(*block);
             }
@@ -125,10 +130,34 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
         else { write!(out, "no_pc ")?; }
         write!(out, "{:?} {:?} {:?} targets={}", site.kind, site.origin, site.completeness, site.targets.len())?;
         if let Some(base) = site.location { write!(out, " from {}", address(input, base))?; }
+        if !site.evidence.conditions.is_empty() { write!(out, " {}", site.evidence.conditions)?; }
+        if let Some(table) = &site.evidence.parameter_table {
+            write!(out, " parameter-table ")?;
+            regs(out, input, [RegId(table.register)])?;
+            write!(out, " offset={:+} stride={:+}B", table.offset, table.stride)?;
+            if let Some((word, outer_offset)) = table.sign_extended_sum {
+                write!(out, " signed-bv{word} sum, outer-offset={outer_offset:+}")?;
+            }
+        }
         if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
         for &target in site.targets.iter().take(4) { write!(out, " {}", Addr(target.into()))?; }
         if site.targets.len() > 4 { write!(out, " …")?; }
         writeln!(out)?;
+        for writer in site.evidence.writers.iter().take(4) {
+            write!(out, "      store candidate {} by {} snapshot bb{}.{}",
+                Addr(writer.target.into()), Addr(writer.function.into()), writer.block, writer.instruction)?;
+            if let Some(source) = writer.source { write!(out, " @{}", Addr(source.into()))?; }
+            write!(out, " writing {}", address(input, writer.base))?;
+            if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
+            if let Some(reg) = writer.parameter { write!(out, " from caller-supplied register {reg}")?; }
+            if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }
+            writeln!(out)?;
+        }
+        if site.evidence.writers.len() > 4 || site.evidence.writers_truncated {
+            writeln!(out, "      writer witnesses shown: {} of {} retained{}",
+                site.evidence.writers.len().min(4), site.evidence.writers.len(),
+                if site.evidence.writers_truncated { " (budget capped)" } else { "" })?;
+        }
     }
     Ok(())
 }

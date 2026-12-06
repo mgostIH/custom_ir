@@ -181,17 +181,15 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
         assert!(callback.contains(&format!("{:#x}/ctx1", symbol("helper").address() & !1)), "{name}: {callback}");
         fs::write(build.dir.join("dispatch.txt"), callback)?;
         let switch = cli(&["query",path(&idx),"--indirect-sites","choose"], 0)?;
-        if name == "B" {
-            assert!(switch.contains("IndirectJump") && switch.contains("Exhaustive targets=8"), "{switch}");
+        if matches!(name, "B" | "C") {
+            assert!(switch.contains("IndirectJump") && switch.contains("Exhaustive targets=8"), "{name}: {switch}");
         } else {
             assert!(switch.trim().is_empty(), "{name}: {switch}");
         }
         fs::write(build.dir.join("switch-sites.txt"), switch)?;
         if name == "C" {
-            // Thumb-1 -Os lowers the switch into a call with an inline byte
-            // table at LR. The thunk's transfer must remain unresolved.
             let brief = cli(&["inspect","--real","--checkout",path(&build.dir),"--symbol","choose","--format","brief"], 0)?;
-            assert!(brief.lines().any(|line| line.contains("__gnu_thumb1_case_uqi") && line.contains("residual-indirect")), "{brief}");
+            assert_eq!(brief.lines().filter(|line| line.contains("ROM-candidate/exhaustive")).count(), 8, "{brief}");
             fs::write(build.dir.join("switch-brief.txt"), brief)?;
         }
         for (global, expected, exit) in [("counter","dependent",1),("state","independent",0)] {

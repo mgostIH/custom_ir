@@ -332,9 +332,10 @@ fn indexed_pointer_fields_keep_both_the_cell_offset_and_local_expression() -> Re
         width: Width::B32,
     };
     let cell = &globals.pointer_cells[&key];
-    let write = cell.strided[&8][&(14, Width::B16)].writes[&site(a, 6)];
-    assert_eq!(write.offset, 2);
-    assert_eq!(write, analysis.strided[&site(a, 6)]);
+    let write = &cell.strided[&8][&(14, Width::B16)].writes[&site(a, 6)];
+    assert_eq!(write.address_width, Width::B32);
+    assert_eq!(write.observation.offset, 2);
+    assert_eq!(write.observation, analysis.strided[&site(a, 6)]);
     assert!(cell.fields.is_empty());
     Ok(())
 }

@@ -12,6 +12,8 @@
 //!   loaded from, at the same access size: corroborated, not complete.
 //! - `indirect:param`: code pointers the function's known callers pass in the register
 //!   the target comes from: corroborated, not complete (callers may be unknown).
+//! - `indirect:abi_candidate`: evidence that relies on open-call preservation or a
+//!   stack-frame contract. It never proves completeness or preservation.
 //!
 //! Stored and passed values are decoded by the consuming site's own transfer.
 //! Each function has a shared site-target allowance; a set is retained whole
@@ -29,7 +31,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use crate::{CallEdge, Completeness, EdgeKind, IndirectRecord, SiteKind, SiteOrigin};
+use crate::{CallEdge, Completeness, EdgeKind, FieldWriter, IndirectEvidence, IndirectRecord, ParameterTable, SiteKind, SiteOrigin};
 
 /// Total retained site targets in one function, including targets with no source PC.
 pub const MAX_FUNCTION_EDGES: usize = 4096;
@@ -41,10 +43,14 @@ pub const MAX_TRAMPOLINE_EVALUATIONS: usize = 1 << 17;
 /// get no corroboration (counted as `join_limited`).
 pub const MAX_FIELD_COMPARISONS: usize = 1 << 22;
 
+const MAX_WRITERS_PER_SITE: usize = 32;
+const MAX_WRITERS_PER_FUNCTION: usize = 4096;
+
 /// One function's facts and the source PC of each indirect site.
 pub(super) struct Collected {
     pub facts: Facts,
     pub sources: BTreeMap<BlockId, Pc>,
+    pub writer_sources: BTreeMap<Site, Pc>,
     pub discovery: Discovered,
 }
 
@@ -143,6 +149,8 @@ pub(super) fn collect(
         entry: shared.entry,
         entry_pc: shared.entry_pc,
         trampolines: shared.trampolines,
+        frame: analysis.frames.get(&entry),
+        closed_writes: &analysis.closed_writes,
         indexed: &indexed,
         constant: &constant,
     };
@@ -154,13 +162,19 @@ pub(super) fn collect(
         bundle.first().map(|inst| inst.address.into())
     };
     discovery.folded_calls.retain(|(block, _)| analysis.ranges[&entry].reachable(*block));
+    let writer_sources = facts.stores.iter().map(|&(site, ..)| site)
+        .chain(facts.parameter_stores.iter().map(|s| s.site))
+        .filter_map(|site| match sources.get(&entry)?.get(&site)?.as_ref() {
+            [inst] => Some((site, inst.address.into())),
+            _ => None,
+        }).collect();
     let sources = facts.sites.iter().map(|site| site.block).chain(discovery.folded_calls.iter().map(|&(block, _)| block))
         .filter_map(|block| Some((block, first(block)?))).collect();
     discovery.jumps.retain(|jump| jump.residual.is_none_or(|block| {
         analysis.ranges[&entry].reachable(block)
             && !analysis.frames[&entry].machine_returns.contains_key(&block)
     }));
-    Collected { facts, sources, discovery }
+    Collected { facts, sources, writer_sources, discovery }
 }
 
 /// Indirect-site counts for the run profile.
@@ -172,14 +186,20 @@ pub struct IndirectProfile {
     pub closed: usize,
     pub partial: usize,
     pub open: usize,
-    /// Sites by origin: exhaustive (constant, bounded table), corroborated (table
-    /// run, field, parameter), and unclassified.
+    /// Origin counts; only `closed` counts exhaustive sites.
     pub constant: usize,
     pub table: usize,
     pub table_run: usize,
     pub field: usize,
     pub parameter: usize,
     pub unclassified: usize,
+    /// Parameter-derived table bases (included in `parameter`).
+    pub parameter_tables: usize,
+    /// Rows carrying ABI-conditional (never exhaustive by itself) evidence.
+    pub abi_conditional: usize,
+    /// Store-side witnesses retained, and sites for which some did not fit.
+    pub writer_witnesses: usize,
+    pub writer_limited: usize,
     /// Corroborated sites that found no code pointer to corroborate.
     pub uncorroborated: usize,
     /// Distinct read-only tables and writable locations the sites load from.
@@ -203,72 +223,103 @@ pub(super) fn join(
     trampolines: &Evaluations<'_>,
     entry: &dyn Fn(Address) -> bool,
 ) -> Joined {
-    // Raw code-pointer values stored to each location, and passed per (callee, register).
-    let mut direct: BTreeMap<Location, BTreeSet<u64>> = BTreeMap::new();
+    // Keep writer sites, not just the union of raw values per location. Share
+    // the set of imported arguments across all stores of the same entry register.
     let mut params: BTreeMap<(Address, RegId), BTreeSet<u64>> = BTreeMap::new();
     for item in collected.values() {
-        for &(location, value) in &item.facts.stores {
-            direct.entry(location).or_default().insert(value);
-        }
         for &(callee, reg, value) in &item.facts.arguments {
             params.entry((callee, reg)).or_default().insert(value);
         }
     }
-    // The value sets stored to each location: its direct stores, and what callers pass
-    // in a register the callee stores there (shared, not copied).
-    let mut stores: BTreeMap<Location, Vec<&BTreeSet<u64>>> = BTreeMap::new();
-    for (location, values) in &direct {
-        stores.entry(*location).or_default().push(values);
+    enum Value<'s> {
+        Constant(u64),
+        Parameter(codeptr::ParameterStore, &'s BTreeSet<u64>),
     }
-    for (&callee, item) in collected {
-        for &(location, reg) in &item.facts.parameter_stores {
-            if let Some(values) = params.get(&(callee, reg)) {
-                stores.entry(location).or_default().push(values);
+    struct Writer<'s> {
+        function: Pc,
+        site: Site,
+        source: Option<Pc>,
+        value: Value<'s>,
+    }
+    let mut stores: BTreeMap<Location, Vec<Writer<'_>>> = BTreeMap::new();
+    for (&function, item) in collected {
+        let mut push = |site, location, value| stores.entry(location).or_default().push(Writer {
+            function: function.into(), site, source: item.writer_sources.get(&site).copied(), value,
+        });
+        for &(site, location, value) in &item.facts.stores {
+            push(site, location, Value::Constant(value));
+        }
+        for &store in &item.facts.parameter_stores {
+            if let Some(values) = params.get(&(function, store.register)) {
+                push(store.site, store.location, Value::Parameter(store, values));
             }
         }
     }
     // Stores by access size and byte order: single cells by address, patterns by stride.
-    type Stored<'s> = &'s [&'s BTreeSet<u64>];
+    type Stored<'s> = &'s [Writer<'s>];
     type Patterns<'s> = Vec<(&'s Location, Stored<'s>)>;
     let mut cells: BTreeMap<(u8, bool), BTreeMap<u64, Stored<'_>>> = BTreeMap::new();
     let mut patterns: BTreeMap<(u8, bool, u64), Patterns<'_>> = BTreeMap::new();
-    for (location, values) in &stores {
-        let values = values.as_slice();
+    for (location, writers) in &stores {
         let key = (location.bytes, location.big_endian);
         if location.stride == 0 {
-            cells.entry(key).or_default().insert(location.base, values);
+            cells.entry(key).or_default().insert(location.base, writers);
         } else {
-            patterns.entry((key.0, key.1, location.stride)).or_default().push((location, values));
+            patterns.entry((key.0, key.1, location.stride)).or_default().push((location, writers));
         }
     }
     let mut comparisons = 0usize;
-    // Raw values stored to cells a load from `location` may read; `None` past the budget.
-    let mut stored = |location: &Location| -> Option<BTreeSet<u64>> {
+    // Decode raw values through this consumer. A writer witness names the store
+    // and its specific decoded candidate; it is not an alias or reachability proof.
+    let mut stored = |location: &Location, decode: &dyn Fn(u64) -> Option<Address>, cap: usize| {
         let (bytes, order) = (location.bytes, location.big_endian);
-        let empty = BTreeMap::new();
-        let near = cells.get(&(bytes, order)).unwrap_or(&empty).range(location.base..=location.last())
-            .map(|(&base, &values)| (Location::cell(base, bytes, order), values));
+        let near = cells.get(&(bytes, order)).into_iter().flat_map(|cells| cells.range(location.base..=location.last()))
+            .map(|(&base, &writers)| (Location::cell(base, bytes, order), writers));
         let strides = if location.stride == 0 { (0, u64::MAX) } else { (location.stride, location.stride) };
         let indexed = patterns.range((bytes, order, strides.0)..=(bytes, order, strides.1))
-            .flat_map(|(_, list)| list.iter().map(|&(l, values)| (*l, values)));
-        let mut values = BTreeSet::new();
-        for (candidate, found) in near.chain(indexed) {
+            .flat_map(|(_, list)| list.iter().map(|&(l, writers)| (*l, writers)));
+        let mut targets = BTreeSet::new();
+        let mut witnesses: Vec<FieldWriter> = Vec::new();
+        let mut truncated = false;
+        let mut conditions = codeptr::Conditions::default();
+        for (candidate, writers) in near.chain(indexed) {
             comparisons += 1;
-            if comparisons > MAX_FIELD_COMPARISONS {
-                return None;
-            }
-            if location.may_load(&candidate) {
-                // Copying (and later decoding) each value is work too.
-                for set in found {
-                    comparisons = comparisons.saturating_add(set.len());
-                    if comparisons > MAX_FIELD_COMPARISONS {
-                        return None;
+            if comparisons > MAX_FIELD_COMPARISONS { return None; }
+            if !location.may_load(&candidate) { continue; }
+            for writer in writers {
+                let Site::Inst(block, instruction) = writer.site else { continue };
+                let (constant, parameters, parameter, extension, writer_conditions) = match &writer.value {
+                    Value::Constant(value) => (Some(value), None, None, None, Default::default()),
+                    Value::Parameter(store, values) => (None, Some(*values), Some(store.register.0), store.extension, store.conditions),
+                };
+                comparisons = comparisons.saturating_add(usize::from(constant.is_some()) + parameters.map_or(0, BTreeSet::len));
+                if comparisons > MAX_FIELD_COMPARISONS { return None; }
+                // Different caller arguments can narrow to the same stored word.
+                // Keep one witness per (writer, target), not one per raw argument.
+                let first_witness = witnesses.len();
+                for &value in constant.into_iter().chain(parameters.into_iter().flatten()) {
+                    let Some(value) = extension.map_or(Some(value), |ext| ext.apply(value)) else { continue };
+                    let bits = u32::from(candidate.bytes) * 8;
+                    let raw = value & (u64::MAX >> (64 - bits.clamp(1, 64)));
+                    let Some(target) = decode(raw) else { continue };
+                    targets.insert(target);
+                    conditions.open_call_preservation |= writer_conditions.open_call_preservation;
+                    conditions.stack_frame |= writer_conditions.stack_frame;
+                    let target = Pc::from(target);
+                    if witnesses[first_witness..].iter().any(|w| w.target == target) { continue; }
+                    if witnesses.len() < cap {
+                        witnesses.push(FieldWriter {
+                            function: writer.function, source: writer.source, block: block.0, instruction, target,
+                            base: candidate.base, stride: candidate.stride, count: candidate.count,
+                            parameter, conditions: writer_conditions.into(),
+                        });
+                    } else {
+                        truncated = true;
                     }
-                    values.extend(set.iter().copied());
                 }
             }
         }
-        Some(values)
+        Some((targets, witnesses, truncated, conditions))
     };
     let decode = |site: &IndirectSite, value: u64| -> Option<Address> {
         let value = match site.extension {
@@ -294,6 +345,7 @@ pub(super) fn join(
     let no_discovery = BTreeMap::new();
     for (&function, item) in collected {
         let mut written = 0;
+        let mut written_writers = 0;
         let rows = records.entry(function).or_insert_with(Vec::new);
         for jump in &item.discovery.jumps {
             let mut row = IndirectRecord {
@@ -301,6 +353,7 @@ pub(super) fn join(
                 origin: if jump.constant { SiteOrigin::Constant } else { SiteOrigin::Unclassified },
                 completeness: Completeness::Open, reason: Some("residual_indirect_jump".into()),
                 location: None, targets: Vec::new(),
+                evidence: IndirectEvidence::default(),
             };
             if reserve_targets(&mut written, jump.targets.len(), &mut profile, &mut row) {
                 row.targets.extend(jump.targets.iter().copied().map(Pc::from));
@@ -320,7 +373,8 @@ pub(super) fn join(
             profile.constant += 1;
             profile.unsourced += usize::from(source.is_none());
             let mut row = IndirectRecord { block: Some(block.0), source, kind: SiteKind::ComputedCall,
-                origin: SiteOrigin::Constant, completeness: Completeness::Open, location: None, targets: Vec::new(), reason: None };
+                origin: SiteOrigin::Constant, completeness: Completeness::Open, location: None, targets: Vec::new(), reason: None,
+                evidence: IndirectEvidence::default() };
             if reserve_targets(&mut written, 1, &mut profile, &mut row) {
                 row.targets.push(Pc::from(target));
                 row.completeness = Completeness::Exhaustive;
@@ -331,17 +385,21 @@ pub(super) fn join(
             profile.sites += 1;
             let origin = match &site.origin {
                 Some(Origin::Constant(_)) => SiteOrigin::Constant,
-                Some(Origin::Table { exhaustive: true, .. }) => SiteOrigin::Table,
-                Some(Origin::Table { exhaustive: false, .. }) => SiteOrigin::TableRun,
-                Some(Origin::Field(_)) => SiteOrigin::Field, Some(Origin::Parameter(_)) => SiteOrigin::Param, None => SiteOrigin::Unclassified,
+                Some(Origin::Table { exhaustive: true, .. }) if site.conditions.is_empty() => SiteOrigin::Table,
+                Some(Origin::Table { .. }) => SiteOrigin::TableRun,
+                Some(Origin::Field(_)) => SiteOrigin::Field,
+                Some(Origin::Parameter(_) | Origin::ParameterTable(_)) => SiteOrigin::Param,
+                None => SiteOrigin::Unclassified,
             };
             let location = match &site.origin {
                 Some(Origin::Field(location) | Origin::Table { location, .. }) => Some(location.base),
-                Some(Origin::Constant(_) | Origin::Parameter(_)) | None => None,
+                Some(Origin::Constant(_) | Origin::Parameter(_) | Origin::ParameterTable(_)) | None => None,
             };
             let row = rows.push_mut(IndirectRecord { block: Some(site.block.0), source: item.sources.get(&site.block).copied(),
                 kind: if matches!(site.transfer, Some(Transfer::Trampoline(_))) {SiteKind::TrampolineCall} else {SiteKind::ComputedCall},
-                origin, completeness: Completeness::Open, location, targets: Vec::new(), reason: None });
+                origin, completeness: Completeness::Open, location, targets: Vec::new(), reason: None,
+                evidence: IndirectEvidence { conditions: site.conditions.into(), ..Default::default() } });
+            let mut conditional = !site.conditions.is_empty();
             let (kind, targets) = match &site.origin {
                 Some(Origin::Constant(target)) => {
                     profile.constant += 1;
@@ -350,7 +408,7 @@ pub(super) fn join(
                 }
                 Some(Origin::Table { location, targets, exhaustive }) => {
                     tables.insert(*location);
-                    if *exhaustive { profile.table += 1 } else { profile.table_run += 1 }
+                    if origin == SiteOrigin::Table { profile.table += 1 } else { profile.table_run += 1 }
                     targets_seen.extend(targets.iter().copied());
                     (Some(if *exhaustive { EdgeKind::IndirectTable } else { EdgeKind::IndirectTableRun }),
                         Some(Rc::new(targets.iter().copied().collect())))
@@ -358,8 +416,13 @@ pub(super) fn join(
                 Some(Origin::Field(location)) => {
                     profile.field += 1;
                     locations.insert(*location);
-                    if let Some(values) = stored(location) {
-                        let targets: BTreeSet<_> = values.into_iter().filter_map(|value| decode(site, value)).collect();
+                    let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
+                    if let Some((targets, writers, truncated, conditions)) = stored(location, &|raw| decode(site, raw), cap) {
+                        conditional |= !conditions.is_empty();
+                        row.evidence.conditions.open_call_preservation |= conditions.open_call_preservation;
+                        row.evidence.conditions.stack_frame |= conditions.stack_frame;
+                        row.evidence.writers = writers;
+                        row.evidence.writers_truncated = truncated;
                         profile.uncorroborated += usize::from(targets.is_empty());
                         targets_seen.extend(targets.iter().copied());
                         (Some(EdgeKind::IndirectField), Some(Rc::new(targets)))
@@ -396,11 +459,27 @@ pub(super) fn join(
                         (None, None)
                     }
                 }
+                Some(Origin::ParameterTable(table)) => {
+                    profile.parameter += 1;
+                    profile.parameter_tables += 1;
+                    profile.uncorroborated += 1;
+                    row.evidence.parameter_table = Some(ParameterTable {
+                        register: table.register.0, offset: table.offset, stride: table.stride,
+                        base_conversion: table.base_extension.map(|ext| (ext.from.bits(), ext.to.bits(), ext.signed)),
+                        sign_extended_sum: match table.arithmetic {
+                            AddressArithmetic::Native => None,
+                            AddressArithmetic::SignExtended { word, outer_offset } => Some((word.bits(), outer_offset)),
+                        },
+                    });
+                    row.reason = Some("parameter_table_contents_unknown".into());
+                    (None, None)
+                }
                 None => {
                     profile.unclassified += 1;
                     (None, None)
                 }
             };
+            let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
             let local = targets.as_deref().unwrap_or(&no_targets);
             let discovered = if row.kind == SiteKind::ComputedCall {
                 item.discovery.calls.get(&site.block).unwrap_or(&no_discovery)
@@ -409,7 +488,12 @@ pub(super) fn join(
             };
             let count = local.len() + discovered.keys().filter(|&t| !local.contains(t)).count();
             profile.unsourced += usize::from(row.source.is_none());
-            if !reserve_targets(&mut written, count, &mut profile, row) { continue; }
+            if !reserve_targets(&mut written, count, &mut profile, row) {
+                row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
+                row.evidence.writers.clear();
+                continue;
+            }
+            written_writers += row.evidence.writers.len();
             if count == 0 {
                 row.reason.get_or_insert_with(|| match origin {
                     SiteOrigin::Field => "no_admitted_stored_code_pointers", SiteOrigin::Param => "no_admitted_argument_targets",
@@ -419,7 +503,7 @@ pub(super) fn join(
                 }.into());
                 continue;
             }
-            let local_complete = matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
+            let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
                 && count == local.len();
             let discovery_complete = count == discovered.len() && discovered.values().all(|&proved| proved);
             if local_complete || discovery_complete {
@@ -432,8 +516,8 @@ pub(super) fn join(
             row.targets.reserve_exact(count);
             row.targets.extend(local.iter().chain(discovered.keys().filter(|&t| !local.contains(t))).copied().map(Pc::from));
             row.targets.sort_unstable();
-            // Discovery edges already exist in the legacy call graph. Only add the
-            // code-pointer inference's edges, and only with a real machine source.
+            // Discovery edges already exist in the legacy call graph. Without a
+            // machine source, the V5 site row is itself the call witness.
             if let (Some(kind), Some(source)) = (kind, row.source)
                 && !local.is_empty()
             {
@@ -444,9 +528,16 @@ pub(super) fn join(
             }
         }
         rows.sort_unstable_by_key(|r| r.block);
-        for row in rows.iter() { match row.completeness {
-            Completeness::Exhaustive => profile.closed += 1, Completeness::Corroborated => profile.partial += 1, Completeness::Open => profile.open += 1,
-        } }
+        for row in rows.iter() {
+            profile.abi_conditional += usize::from(!row.evidence.conditions.is_empty());
+            profile.writer_witnesses += row.evidence.writers.len();
+            profile.writer_limited += usize::from(row.evidence.writers_truncated);
+            match row.completeness {
+                Completeness::Exhaustive => profile.closed += 1,
+                Completeness::Corroborated => profile.partial += 1,
+                Completeness::Open => profile.open += 1,
+            }
+        }
     }
     profile.tables = tables.len();
     profile.fields = locations.len();
@@ -492,11 +583,14 @@ mod tests {
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Table { location, targets: targets.clone(), exhaustive: true }),
             extension: None,
+            conditions: Default::default(),
         }).collect();
         let late = at(0x9000);
-        sites.push(IndirectSite { block: BlockId(5), transfer: Some(Transfer::Context(ContextId(0))), origin: Some(Origin::Constant(late)), extension: None });
+        sites.push(IndirectSite { block: BlockId(5), transfer: Some(Transfer::Context(ContextId(0))), origin: Some(Origin::Constant(late)),
+            extension: None, conditions: Default::default() });
         let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
-        let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources, discovery: Discovered::default() })]);
+        let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources,
+            writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
         let Joined { edges, targets: seen, profile, records } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
         assert_eq!(records[&at(0x100)][4].reason.as_deref(), Some("target_budget_capped"));
         assert_eq!((profile.closed, profile.partial, profile.open), (4,0,2));
@@ -512,10 +606,12 @@ mod tests {
         let site = |n: u32| IndirectSite {
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Constant(at(0x10_000 + 4 * u64::from(n)))), extension: None,
+            conditions: Default::default(),
         };
         let facts = Facts { sites: (0..=MAX_FUNCTION_EDGES as u32).map(site).collect(), ..Facts::default() };
         let collected = BTreeMap::from([(at(0x100), Collected {
             facts, sources: BTreeMap::new(), discovery: Discovered::default(),
+            writer_sources: BTreeMap::new(),
         })]);
         let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
         assert!(joined.edges.is_empty());
@@ -531,14 +627,16 @@ mod tests {
     fn field_join_comparisons_are_bounded() {
         let at = |pc: u64| Address { context: ContextId(0), pc };
         let pattern = |n: u64| Location { base: 0x0200_0000 + 0x1_0000 * n, stride: 8, count: Some(4), bytes: 4, big_endian: false };
-        let stores = (0..2048).map(|n| (pattern(n), 0x100)).collect();
+        let stores = (0..2048).map(|n| (Site::Inst(BlockId(0), n as usize), pattern(n), 0x100)).collect();
         let sites = (0..3000).map(|n| IndirectSite {
             block: BlockId(n),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Field(Location::cell(0x0300_0000 + 4 * u64::from(n), 4, false))),
             extension: None,
+            conditions: Default::default(),
         }).collect();
-        let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(), discovery: Discovered::default() })]);
+        let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
+            writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
         let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
         assert!(profile.join_limited > 0 && profile.join_limited < 3000, "{profile:?}");
     }
@@ -557,20 +655,94 @@ mod tests {
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Field(cell)),
             extension: Some(Extension { signed, from: Width::B32, to: Width::B64 }),
+            conditions: Default::default(),
         };
         let caller = mips(0xffff_ffff_8000_0400);
         let join_with = |signed| {
-            let facts = Facts { sites: vec![site(signed)], stores: vec![(cell, 0x8000_1000)], ..Facts::default() };
+            let facts = Facts { sites: vec![site(signed)], stores: vec![(Site::Inst(BlockId(0), 2), cell, 0x8000_1000)], ..Facts::default() };
             let sources = BTreeMap::from([(BlockId(0), Pc::from(mips(0xffff_ffff_8000_0414)))]);
-            let collected = BTreeMap::from([(caller, Collected { facts, sources, discovery: Discovered::default() })]);
+            let writer_sources = BTreeMap::from([(Site::Inst(BlockId(0), 2), Pc::from(mips(0xffff_ffff_8000_0408)))]);
+            let collected = BTreeMap::from([(caller, Collected { facts, sources, writer_sources, discovery: Discovered::default() })]);
             join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == entry)
         };
         let signed = join_with(true);
         let [edge] = signed.edges[&caller].as_slice() else { panic!("one edge: {:?}", signed.edges) };
         assert_eq!((Address::from(edge.target), edge.kind.as_str(), edge.location), (entry, "indirect:field", Some(cell.base)));
+        let row = &signed.records[&caller][0];
+        assert_eq!(row.completeness, Completeness::Corroborated);
+        assert_eq!(row.evidence.writers, [FieldWriter {
+            function: caller.into(), source: Some(mips(0xffff_ffff_8000_0408).into()), block: 0, instruction: 2,
+            target: entry.into(), base: cell.base, stride: 0, count: Some(1), parameter: None, conditions: Default::default(),
+        }]);
         let unsigned = join_with(false);
         assert!(unsigned.edges.get(&caller).is_none_or(Vec::is_empty) && unsigned.profile.uncorroborated == 1);
         let row = &unsigned.records[&caller][0];
         assert_eq!((row.origin, row.completeness, row.location), (SiteOrigin::Field, Completeness::Open, Some(cell.base)));
+        assert!(row.evidence.writers.is_empty());
+    }
+
+    #[test]
+    fn abi_origin_and_caller_fed_writers_are_not_exhaustive() {
+        let at = |pc| Address { context: ContextId(0), pc };
+        let use_fn = at(0x100);
+        let writer = at(0x200);
+        let callback = at(0x300);
+        let cell = Location::cell(0x3000, 4, false);
+        let access = Site::Inst(BlockId(1), 2);
+        let transfer = Some(Transfer::Context(ContextId(0)));
+        let collect = |facts, sources, writer_sources| Collected { facts, sources, writer_sources, discovery: Discovered::default() };
+        let collected = BTreeMap::from([
+            (use_fn, collect(Facts {
+                sites: vec![
+                    IndirectSite { block: BlockId(0), transfer, origin: Some(Origin::Field(cell)), extension: None, conditions: Default::default() },
+                    IndirectSite { block: BlockId(1), transfer, origin: Some(Origin::Constant(callback)), extension: None,
+                        conditions: codeptr::Conditions { open_call_preservation: true, stack_frame: false } },
+                    IndirectSite { block: BlockId(2), transfer, extension: None, conditions: Default::default(),
+                        origin: Some(Origin::ParameterTable(codeptr::ParameterTable {
+                            register: RegId(4), base_extension: None, offset: 0, stride: 4, arithmetic: AddressArithmetic::Native,
+                        })) },
+                ],
+                arguments: vec![(writer, RegId(4), 0xab00_0000_0000_0300), (writer, RegId(4), callback.pc), (use_fn, RegId(4), callback.pc)],
+                ..Facts::default()
+            }, BTreeMap::from([(BlockId(0), Pc::from(use_fn)), (BlockId(1), Pc::from(at(0x108)))]), BTreeMap::new())),
+            (writer, collect(Facts { parameter_stores: vec![codeptr::ParameterStore {
+                site: access, location: cell, register: RegId(4), extension: None,
+                conditions: codeptr::Conditions { stack_frame: true, open_call_preservation: false },
+            }], ..Facts::default() }, BTreeMap::new(), BTreeMap::new())),
+        ]);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback);
+        let rows = &joined.records[&use_fn];
+        assert_eq!((rows[0].completeness, rows[1].completeness, rows[2].completeness),
+            (Completeness::Corroborated, Completeness::Corroborated, Completeness::Open));
+        assert_eq!(rows[0].targets, [Pc::from(callback)]);
+        let [witness] = rows[0].evidence.writers.as_slice() else { panic!("{rows:?}") };
+        assert_eq!((witness.function, witness.source, witness.block, witness.instruction, witness.parameter),
+            (writer.into(), None, 1, 2, Some(4)));
+        assert!(witness.conditions.stack_frame && rows[0].evidence.conditions.stack_frame);
+        assert!(rows[1].evidence.conditions.open_call_preservation);
+        assert!(rows[2].targets.is_empty() && rows[2].evidence.parameter_table.is_some());
+        assert_eq!(joined.edges[&use_fn].len(), 2);
+        assert!(joined.edges[&use_fn].iter().all(|edge| edge.kind == EdgeKind::IndirectAbi));
+    }
+
+    #[test]
+    fn writer_witness_cap_does_not_remove_candidates() {
+        let at = |pc| Address { context: ContextId(0), pc };
+        let owner = at(0x100);
+        let location = Location::cell(0x3000, 4, false);
+        let stores = (0..=MAX_WRITERS_PER_SITE).map(|i| (Site::Inst(BlockId(0), i), location, 0x200 + 4 * i as u64)).collect();
+        let sites = vec![IndirectSite { block: BlockId(1), origin: Some(Origin::Field(location)),
+            transfer: Some(Transfer::Context(ContextId(0))), extension: None, conditions: Default::default() }];
+        let collected = BTreeMap::from([(owner, Collected {
+            facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
+            writer_sources: BTreeMap::new(), discovery: Discovered::default(),
+        })]);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true);
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.completeness, Completeness::Corroborated);
+        assert_eq!(row.targets.len(), MAX_WRITERS_PER_SITE + 1);
+        assert_eq!(row.evidence.writers.len(), MAX_WRITERS_PER_SITE);
+        assert!(row.evidence.writers_truncated);
+        assert_eq!(joined.profile.writer_limited, 1);
     }
 }

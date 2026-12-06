@@ -46,11 +46,12 @@ struct Setup<'a> {
     words: &'a [u32],
     table: u64,
     indexed: Option<Indexed>,
+    closed_writes: Option<&'a BTreeMap<Address, BTreeSet<RegId>>>,
 }
 
 impl Default for Setup<'_> {
     fn default() -> Self {
-        Self { trampoline: TRAMPOLINE, words: &[], table: TABLE, indexed: None }
+        Self { trampoline: TRAMPOLINE, words: &[], table: TABLE, indexed: None, closed_writes: None }
     }
 }
 
@@ -64,12 +65,16 @@ fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
     let trampolines = BTreeMap::from([(veneer(), trampoline)]);
     let trampolines = Evaluations::new(&trampolines, 1 << 10);
     let indexed = setup.indexed;
+    let frame = crate::frame::recover(&f, &AAPCS)?;
+    let no_closed = BTreeMap::new();
     let cx = Context {
         abi: &AAPCS,
         image: Some(&image),
         entry: &known,
         entry_pc: &|pc| [THUMB, ARM].into_iter().any(|context| known(Address { context, pc })),
         trampolines: &trampolines,
+        frame: Some(&frame),
+        closed_writes: setup.closed_writes.unwrap_or(&no_closed),
         indexed: &|site: Site| indexed.filter(|_| matches!(site, Site::Inst(..))),
         constant: &|_: Site| None,
     };
@@ -133,7 +138,7 @@ fn a_computed_call_needs_a_proved_context() -> Result<(), String> {
     ret
 }";
     let found = facts(caller, &[])?;
-    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), transfer: None, origin: None, extension: None }]);
+    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), transfer: None, origin: None, extension: None, conditions: Conditions::default() }]);
     let fixed = caller.replace("call %mode,", "call 1:bv32,").replace("0x08000204", "0x08000300");
     let found = facts(&fixed, &[])?;
     assert_eq!(found.sites.len(), 0, "a constant context and target is a direct call");
@@ -220,6 +225,7 @@ fn a_bounded_read_only_table_is_exhaustive_only_if_every_word_is_an_entry() -> R
         transfer: Some(Transfer::Trampoline(veneer())),
         origin: Some(Origin::Table { location: Location { base: TABLE, stride: 4, count: Some(4), bytes: 4, big_endian: false }, targets, exhaustive: true }),
         extension: None,
+        conditions: Conditions::default(),
     }]);
     let found = facts(&caller, &[0x0800_0201, 0x0800_0301, 0x1234, 0x0800_0501])?;
     assert_eq!(found.sites[0].origin, None);
@@ -383,7 +389,10 @@ fn a_host_operation_ends_entry_register_values() -> Result<(), String> {
 }";
     assert!(facts(caller, &[])?.parameter_stores.is_empty());
     let plain = caller.replace("    device_write[3, bv32] 1:bv32\n", "");
-    assert_eq!(facts(&plain, &[])?.parameter_stores, [(Location::cell(0x0300_0024, 4, false), RegId(1))]);
+    assert_eq!(facts(&plain, &[])?.parameter_stores, [ParameterStore {
+        site: Site::Inst(BlockId(0), 1), location: Location::cell(0x0300_0024, 4, false), register: RegId(1),
+        extension: None, conditions: Conditions::default(),
+    }]);
     Ok(())
 }
 
@@ -428,8 +437,11 @@ fn constants_fields_parameters_stores_and_arguments() -> Result<(), String> {
         Some(Origin::Constant(thumb(0x0800_0300))),
         Some(Origin::Field(Location::cell(0x0300_0010, 4, false))),
     ]);
-    assert_eq!(found.stores, [(Location::cell(0x0300_0020, 4, false), 0x0800_0401)]);
-    assert_eq!(found.parameter_stores, [(Location::cell(0x0300_0024, 4, false), RegId(2))]);
+    assert_eq!(found.stores, [(Site::Inst(BlockId(2), 0), Location::cell(0x0300_0020, 4, false), 0x0800_0401)]);
+    assert_eq!(found.parameter_stores, [ParameterStore {
+        site: Site::Inst(BlockId(2), 1), location: Location::cell(0x0300_0024, 4, false), register: RegId(2),
+        extension: None, conditions: Conditions::default(),
+    }]);
     assert_eq!(found.arguments, [(Address { context: ARM, pc: 0x0800_0600 }, RegId(0), 0x0800_0501)]);
     // Values that decode to no known entry are not code pointers.
     let unknown = caller.replace("0x08000401:bv32", "0x08000403:bv32");
@@ -438,7 +450,7 @@ fn constants_fields_parameters_stores_and_arguments() -> Result<(), String> {
     // still kept when an entry starts at that PC in another mode (the ARM alias):
     // a consumer decodes it with its own transfer.
     let other_mode = caller.replace("0x08000401:bv32", "0x08000205:bv32");
-    assert_eq!(facts(&other_mode, &[])?.stores, [(Location::cell(0x0300_0020, 4, false), 0x0800_0205)]);
+    assert_eq!(facts(&other_mode, &[])?.stores, [(Site::Inst(BlockId(2), 0), Location::cell(0x0300_0020, 4, false), 0x0800_0205)]);
     Ok(())
 }
 
@@ -506,7 +518,8 @@ fn a_mips_jalr_dispatch_decodes_its_pre_delay_slot_loaded_target() -> Result<(),
         let trampolines = BTreeMap::new();
         let trampolines = Evaluations::new(&trampolines, 1 << 10);
         let known = |a: Address| a.context == MIPS && entries.contains(&a.pc);
-        let cx = Context { abi: &O32, image: Some(&image), entry: &known, entry_pc: &|pc| entries.contains(&pc), trampolines: &trampolines, indexed: &|_| None, constant: &|_| None };
+        let cx = Context { abi: &O32, image: Some(&image), entry: &known, entry_pc: &|pc| entries.contains(&pc), trampolines: &trampolines,
+            frame: None, closed_writes: &BTreeMap::new(), indexed: &|_| None, constant: &|_| None };
         Ok(collect(&f, &ranges, &cx))
     };
     let word = |signed: bool| Some(Extension { signed, from: Width::B32, to: Width::B64 });
@@ -551,7 +564,7 @@ fn a_raw_store_is_kept_when_its_zero_extended_value_is_an_entry() -> Result<(), 
         let known = |a: Address| a.pc == entry;
         let cx = Context {
             abi: &O32, image: None, entry: &known, entry_pc: &|pc| pc == entry,
-            trampolines: &trampolines, indexed: &|_| None, constant: &|_| None,
+            trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(), indexed: &|_| None, constant: &|_| None,
         };
         collect(&f, &ranges, &cx).stores.len()
     };
@@ -573,7 +586,94 @@ entry:
     let trampolines = BTreeMap::new();
     let eval = Evaluations::new(&trampolines, 8);
     let cx = Context { abi: &arch_mips::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
-        trampolines: &eval, indexed: &|_| None, constant: &|_| None };
-    assert_eq!(collect(&f, &ranges, &cx).stores, [(Location::cell(4096, 2, true), 0x8000)]);
+        trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), indexed: &|_| None, constant: &|_| None };
+    assert_eq!(collect(&f, &ranges, &cx).stores, [(Site::Inst(BlockId(0), 0), Location::cell(4096, 2, true), 0x8000)]);
+    Ok(())
+}
+
+#[test]
+fn open_calls_corroborate_saved_base_at_a_join_and_on_a_backedge() -> Result<(), String> {
+    let caller = format!("fn @caller(%skip: bv1, %again: bv1, %i: bv8) -> () {{
+  entry:
+    write_reg[5, bv32] 0x03000010:bv32
+    br_if %skip, site, invokes
+  invokes:
+    call 0:bv32, 0x08000600:bv32, site
+  site:
+    %base: bv32 = read_reg[5, bv32]
+    %idx: bv32 = zext[bv32] %i
+    %off: bv32 = shl %idx, 2:bv32
+    %addr: bv32 = add %base, %off
+    %cb: bv32 = read_mem[bv32, le, align=4] %addr
+    %low: bv32 = and %addr, 3:bv32
+    %rot: bv32 = shl %low, 3:bv32
+    %target: bv32 = ror %cb, %rot
+    write_reg[1, bv32] %target
+    call 0:bv32, {VENEER}:bv32, after
+  after:
+    br_if %again, site, done
+  done:
+    ret
+}}");
+    let found = facts(&caller, &[])?;
+    let site = &found.sites[0];
+    assert_eq!(site.origin, Some(Origin::Field(Location { base: 0x0300_0010, stride: 4, count: Some(256), bytes: 4, big_endian: false })));
+    assert_eq!(site.conditions, Conditions { open_call_preservation: true, stack_frame: false });
+
+    let killed = facts(&caller.replace("reg[5,", "reg[2,"), &[])?;
+    assert_eq!(killed.sites[0].origin, None, "caller scratch registers do not survive open calls");
+    let writes = BTreeMap::from([(Address { context: ARM, pc: 0x0800_0600 }, BTreeSet::from([RegId(5)]))]);
+    let killed = facts_with(&caller, Setup { closed_writes: Some(&writes), ..Setup::default() })?;
+    assert_eq!(killed.sites[0].origin, None, "an analyzed clobber defeats ABI fallback");
+    Ok(())
+}
+
+#[test]
+fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), String> {
+    let text = "fn @dispatcher(%i: bv32) -> () {
+  entry:
+    %sp: bv64 = read_reg[29, bv64]
+    %local: bv64 = add %sp, 0xffffffffffffffe0:bv64
+    write_reg[29, bv64] %local
+    %p: bv64 = read_reg[4, bv64]
+    %p32: bv32 = trunc[bv32] %p
+    write_mem[bv32, be, align=4] %sp, %p32
+    jump body
+  body:
+    %base: bv32 = read_mem[bv32, be, align=4] %sp
+    %scaled: bv32 = shl %i, 2:bv32
+    %addr32: bv32 = add %base, %scaled
+    %addr: bv64 = sext[bv64] %addr32
+    %word: bv32 = read_mem[bv32, be, align=4] %addr
+    %spill: bv64 = add %sp, 0xfffffffffffffffc:bv64
+    write_mem[bv32, be, align=4] %spill, %word
+    %again: bv32 = read_mem[bv32, be, align=4] %spill
+    %target: bv64 = sext[bv64] %again
+    call 0:bv32, %target, done
+  done:
+    ret
+}";
+    let analyze = |text| -> Result<Facts, String> {
+        let f = parse(text)?;
+        let frame = crate::frame::recover(&f, &arch_mips::O32)?;
+        let ranges = analyze_verified_with_image(&f, None)?;
+        let empty = BTreeMap::new();
+        let trampolines = Evaluations::new(&empty, 0);
+        let cx = Context { abi: &arch_mips::O32, frame: Some(&frame), closed_writes: &BTreeMap::new(),
+            image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines, indexed: &|_| None, constant: &|_| None };
+        Ok(collect(&f, &ranges, &cx))
+    };
+    let found = analyze(text)?;
+    let [site] = found.sites.as_slice() else { return Err(format!("one site: {found:?}")) };
+    assert_eq!(site.origin, Some(Origin::ParameterTable(ParameterTable {
+        register: RegId(4), offset: 0, stride: 4, arithmetic: AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 0 },
+        base_extension: Some(Extension { from: Width::B32, to: Width::B32, signed: false }),
+    })));
+    assert_eq!(site.conditions, Conditions { open_call_preservation: false, stack_frame: true });
+
+    let wrong_order = text.replace("%again: bv32 = read_mem[bv32, be", "%again: bv32 = read_mem[bv32, le");
+    assert_eq!(analyze(&wrong_order)?.sites[0].origin, None);
+    let overlap = text.replace("    %again:", "    write_mem[bv8, be, align=1] %spill, 0:bv8\n    %again:");
+    assert_eq!(analyze(&overlap)?.sites[0].origin, None);
     Ok(())
 }

@@ -1,6 +1,6 @@
 use super::{Options, Target};
 use arch_common::{Abi, Lifted};
-use ir_analysis::{discover::{IndirectResolver, Limits, discover}, frame::FrameContract, project::Project};
+use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
 use ir_index::{Header, Index, ObjectName, driver::DriverTiming, whole};
 use ir_core::provenance::Address;
@@ -102,17 +102,17 @@ pub(super) fn build(
     }).with_discovery_projection();
     let (mut functions, mut profile) =
         whole::build_with_options(&roots, abi, readonly, limits, build, |root| {
-            let mut decoder = |at| {
+            let mut decoder = |scope, at| {
                 let start = Instant::now();
-                let unit = lift(root, at);
+                let unit = lift(scope, at);
                 decode_time += start.elapsed();
                 unit
             };
             let resolver = options.index_sat_indirect.then_some(&mut resolver as &mut dyn IndirectResolver);
             let d = if let Some(p) = project {
-                p.discover(&[root], abi, readonly, one, &mut decoder, resolver)?
+                p.discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver)?
             } else {
-                discover(&[root], abi, readonly, one, &mut decoder, resolver)?
+                discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver)?
             };
             canonical_time += d.canonical_time;
             Ok(d)

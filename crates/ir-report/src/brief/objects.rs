@@ -214,7 +214,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             for (stride, fields) in &cell.strided {
                 writeln!(out, "    referent stride={stride:+}B")?;
                 memory_fields(out, input, fields, offset_field, relative_bytes, |out, access| {
-                    indexed_expression(out, input, access, key.width)
+                    indexed_expression(out, input, &access.observation, access.address_width)
                 })?;
             }
         }

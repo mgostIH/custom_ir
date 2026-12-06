@@ -162,8 +162,9 @@ fn record_globals(
         }
         for fields in cell.strided.values() {
             for (&(offset, _), field) in fields {
-                for (at, _, obs) in sites(field) {
-                    let bits = width_at(fs, analysis, at);
+                for (at, _, indexed) in sites(field) {
+                    let bits = indexed.address_width.bits();
+                    let obs = &indexed.observation;
                     // The aggregate has translated the arithmetic bias from the
                     // local SSA base to the cell root. Translate the logical field
                     // by the same displacement (it can have a different bias).

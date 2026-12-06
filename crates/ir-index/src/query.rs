@@ -1,5 +1,5 @@
 use ir_analysis::Pc;
-use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
+use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, IndirectRecord, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
 use crate::display::{HexRange, ObjectLabels, Offset};
 use arch_common::Lifter;
 use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
@@ -144,6 +144,7 @@ impl Index {
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
         let mut available: BTreeSet<_> = functions.keys().copied().collect();
         available.extend(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)));
+        available.extend(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()));
         available.extend(names.function_entries());
         let named = |pc: Pc, name: &str| {
             functions.get(&pc).is_some_and(|f| f.name == name) || names.function(pc) == Some(name)
@@ -179,9 +180,31 @@ impl Index {
                 write!(out, "{} {:?} {:?} {:?} targets={}",
                     site.source.map_or_else(|| "no_pc".to_owned(), |pc|pc.to_string()), site.kind, site.origin, site.completeness, site.targets.len())?;
                 if let Some(base) = site.location { write!(out, " from {}", names.object_labels().address(base))?; }
+                if !site.evidence.conditions.is_empty() { write!(out, " {}", site.evidence.conditions)?; }
+                if let Some(table) = &site.evidence.parameter_table {
+                    write!(out, " parameter-table {} offset={:+} stride={:+}B", names.register(table.register), table.offset, table.stride)?;
+                    if let Some((word, outer_offset)) = table.sign_extended_sum {
+                        write!(out, " signed-bv{word} sum, outer-offset={outer_offset:+}")?;
+                    }
+                }
                 if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
                 for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
                 writeln!(out)?;
+                for writer in site.evidence.writers.iter().take(opts.limit()) {
+                    write!(out, "  store candidate {} by {} bb{}.{} at {} writing {}",
+                        writer.target, FnName(names, names.indexed_functions().get(&writer.function).copied(), writer.function),
+                        writer.block, writer.instruction, writer.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string()),
+                        names.object_labels().address(writer.base))?;
+                    if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
+                    if let Some(reg) = writer.parameter { write!(out, " from caller-supplied {}", names.register(reg))?; }
+                    if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }
+                    writeln!(out)?;
+                }
+                if site.evidence.writers.len() > opts.limit() || site.evidence.writers_truncated {
+                    writeln!(out, "  writer witnesses shown: {} of {} retained{}",
+                        site.evidence.writers.len().min(opts.limit()), site.evidence.writers.len(),
+                        if site.evidence.writers_truncated { " (budget capped)" } else { "" })?;
+                }
             }
         }
         if missing != 0 { writeln!(out, "site inventory unavailable for {missing} functions (failed analysis or older snapshot)")?; }
@@ -207,16 +230,24 @@ impl Index {
             let mut indirect: Vec<_> = functions.values()
                 .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (function.entry, e)))
                 .collect();
-            if !found && indirect.is_empty() {
-                writeln!(out, "  no recorded callers")?;
-            }
             indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller, edge.source));
+            found |= !indirect.is_empty();
             for (caller, edge) in indirect {
                 write!(out, "  {} via {}", label(caller), edge_label(edge))?;
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.object_labels().address(base))?;
                 }
                 writeln!(out, " at {}", edge.source)?;
+            }
+            for function in functions.values() {
+                for site in unsourced_calls(function).filter(|site| site.targets.contains(&target)) {
+                    found = true;
+                    write!(out, "  {} via {}", label(function.entry), UnsourcedCall(site))?;
+                    write_unsourced_call_location(out, names, site)?;
+                }
+            }
+            if !found {
+                writeln!(out, "  no recorded callers")?;
             }
             if let Some(focus) = focus {
                 if focus.unknown_callers {
@@ -239,7 +270,8 @@ impl Index {
                 return writeln!(out, "  no indexed body; outgoing transfers unknown");
             };
             let mut edges: Vec<_> = focus.calls.iter().filter(|edge| include_local || is_call(edge) || is_indirect(edge)).collect();
-            if edges.is_empty() {
+            let unsourced = unsourced_calls(focus);
+            if edges.is_empty() && unsourced.clone().next().is_none() {
                 let kind = if include_local { "transfers" } else { "calls" };
                 writeln!(out, "  no recorded {kind}")?;
             }
@@ -257,6 +289,12 @@ impl Index {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
                 }
                 writeln!(out)?;
+            }
+            for site in unsourced {
+                for &target in &site.targets {
+                    write!(out, "  {} -> {}", UnsourcedCall(site), label(target))?;
+                    write_unsourced_call_location(out, names, site)?;
+                }
             }
             if focus.local_unresolved {
                 writeln!(out, "  unresolved local transfers; outgoing list is not exhaustive")?;
@@ -417,10 +455,10 @@ impl Index {
         let edges = |kind| indirect.get(&kind).copied().unwrap_or(0);
         if inventoried == 0 {
             let sites = |kind| legacy_sites.iter().filter(|(.., k)| *k == kind).count();
-            writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({})",
+            writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({}), ABI-conditional {} ({})",
                 edges(EdgeKind::IndirectConstant), sites(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), sites(EdgeKind::IndirectTable),
                 edges(EdgeKind::IndirectTableRun), sites(EdgeKind::IndirectTableRun), edges(EdgeKind::IndirectField), sites(EdgeKind::IndirectField),
-                edges(EdgeKind::IndirectParam), sites(EdgeKind::IndirectParam))?;
+                edges(EdgeKind::IndirectParam), sites(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi), sites(EdgeKind::IndirectAbi))?;
         } else {
             writeln!(out, "indirect sites: {} (closed {closed}, partially evidenced {partial}, open {open}); \
                 computed calls {computed}, trampoline calls {trampolines}, jumps {jumps}; source PC unavailable {without_pc}",
@@ -433,9 +471,9 @@ impl Index {
                 }).count();
                 writeln!(out, "site inventory unavailable for {missing} functions; {sites} additional sites have legacy edge evidence")?;
             }
-            writeln!(out, "indirect call edges (code-pointer evidence): proved constant {}, proved table {}; corroborated table run {}, field {}, parameter {}",
+            writeln!(out, "indirect call edges (code-pointer evidence): proved constant {}, proved table {}; corroborated table run {}, field {}, parameter {}, ABI-conditional {}",
                 edges(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), edges(EdgeKind::IndirectTableRun),
-                edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam))?;
+                edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi))?;
         }
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
@@ -538,6 +576,39 @@ fn is_indirect(edge: &CallEdge) -> bool {
     edge.kind.indirect_confidence().is_some()
 }
 
+/// V5 retains call evidence without a machine PC in the site inventory only.
+/// Sourced calls continue to use their existing edges, including legacy snapshots.
+fn unsourced_calls(function: &FunctionSummary) -> impl Iterator<Item = &IndirectRecord> + Clone {
+    function.indirect_sites.iter().flatten().filter(|site| {
+        site.source.is_none() && !site.targets.is_empty()
+            && matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
+    })
+}
+
+struct UnsourcedCall<'a>(&'a IndirectRecord);
+
+impl fmt::Display for UnsourcedCall<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let site = self.0;
+        write!(out, "{:?} {:?} {:?}", site.kind, site.origin, site.completeness)?;
+        if !site.evidence.conditions.is_empty() {
+            out.write_str(" ABI-conditional")?;
+        }
+        Ok(())
+    }
+}
+
+fn write_unsourced_call_location(out: &mut impl Write, names: &Names<'_>, site: &IndirectRecord) -> io::Result<()> {
+    if let Some(base) = site.location {
+        write!(out, " from {}", names.object_labels().address(base))?;
+    }
+    write!(out, " at no_pc")?;
+    if let Some(block) = site.block {
+        write!(out, " bb{block}")?;
+    }
+    writeln!(out, " continuation-reads=unknown")
+}
+
 /// Whether an indirect edge belongs to a complete target set (sorted first).
 fn proved_indirect(edge: &CallEdge) -> std::cmp::Reverse<bool> {
     std::cmp::Reverse(edge.kind.exhaustive())
@@ -561,6 +632,7 @@ fn edge_label(edge: &CallEdge) -> &str {
         EdgeKind::TraceProjectCall => "trace:project_call (project-reported observation, not proved)",
         EdgeKind::TraceProjectEntry => "trace:project_entry (project-reported observation, not proved)",
         EdgeKind::TraceProjectBranch => "trace:project_branch (project-reported observation, not proved)",
+        EdgeKind::IndirectAbi => "indirect:abi_candidate (corroborated under ABI assumptions, not proved)",
         EdgeKind::IndirectConstant => "indirect:constant (proved: constant code pointer)",
         EdgeKind::IndirectTable => "indirect:table (proved: every entry the bounded index selects in a read-only table)",
         EdgeKind::IndirectTableRun => "indirect:table_run (corroborated: read-only table entries, target set incomplete)",

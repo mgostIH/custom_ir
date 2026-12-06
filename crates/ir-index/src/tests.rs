@@ -220,6 +220,22 @@ fn signed_and_wrapping_addresses_preserve_access_certainty() -> Result<(), Strin
 }
 
 #[test]
+fn narrow_address_arithmetic_does_not_clip_memory_bytes() -> Result<(), String> {
+    let mut index = make_index();
+    let direct = access(0xffff_ffff, 0, 16, false, Some(Pc(0, 0x104)));
+    let indexed = Access {
+        stride: 2, bounds: Some((0, 1)), ..access(0xffff_fffd, 0, 16, true, Some(Pc(0, 0x108)))
+    };
+    index.functions.push(function(Pc(0, 0x100), "Touches", vec![direct, indexed]));
+    let cold = Index::read(wire(&index).as_slice())?;
+    let filters = WitnessOptions { include_possible: true, ..Default::default() };
+    let touches = witnesses(&cold, "--who-touches", "0x100000000", filters)?;
+    assert!(touches.contains("[0xffffffff, 0x100000001)"), "{touches}");
+    assert!(touches.contains("possible strided access") && touches.contains("[0xfffffffd, 0x100000001)"), "{touches}");
+    Ok(())
+}
+
+#[test]
 fn malformed_records_and_invalid_geometry_are_rejected() {
     let mut index = make_index();
     index.functions.push(function(Pc(1, 0x100), "A", vec![Access {
@@ -877,10 +893,10 @@ fn site_inventory_stats_prefer_v5_rows_and_fall_back_for_uninventoried_functions
     caller.indirect_sites = Some(vec![
         IndirectRecord { block: Some(0), source: Some(Pc(0, 0x100)), kind: SiteKind::TrampolineCall,
             origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
-            reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new() },
+            reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new(), evidence: Default::default() },
         IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
             origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive, location: None,
-            reason: None, targets: vec![Pc(0, 0x104)] },
+            reason: None, targets: vec![Pc(0, 0x104)], evidence: Default::default() },
     ]);
     index.functions.push(caller);
     let cold = Index::read(wire(&index).as_slice())?;
@@ -891,5 +907,77 @@ fn site_inventory_stats_prefer_v5_rows_and_fall_back_for_uninventoried_functions
     let sites = query(&cold, "--indirect-sites", Some("caller"))?;
     assert!(sites.contains("Field Open targets=0 from 0x3020"), "{sites}");
     assert!(sites.contains("bb1 no_pc IndirectJump Unclassified Exhaustive targets=1"), "{sites}");
+    Ok(())
+}
+
+#[test]
+fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> Result<(), String> {
+    let mut index = make_index();
+    let mut caller = function(Pc(1, 0x100), "reader", vec![]);
+    let writer = FieldWriter {
+        function: Pc(1, 0x200), source: None, block: 1, instruction: 2, base: 0x3000, stride: 40,
+        count: Some(5), target: Pc(1, 0x300), parameter: Some(0), conditions: CodePtrConditions { stack_frame: true, ..Default::default() },
+    };
+    caller.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: Some(caller.entry), kind: SiteKind::TrampolineCall, origin: SiteOrigin::Field,
+        completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![writer.target],
+        evidence: IndirectEvidence {
+            conditions: CodePtrConditions { open_call_preservation: true, stack_frame: false },
+            writers: vec![writer], writers_truncated: true, parameter_table: None,
+        },
+    }]);
+    index.functions.push(caller);
+    let cold = Index::read(wire(&index).as_slice())?;
+    assert_eq!(cold.functions, index.functions);
+    let sites = query(&cold, "--indirect-sites", Some("reader"))?;
+    assert!(sites.contains("Field Corroborated") && sites.contains("ABI-conditional (open-call preservation)"), "{sites}");
+    assert!(sites.contains("bb1.2 at no_pc writing 0x3000 stride=40B from caller-supplied"), "{sites}");
+    assert!(sites.contains("writer witnesses shown: 1 of 1 retained (budget capped)"), "{sites}");
+    Ok(())
+}
+
+#[test]
+fn unsourced_v5_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), String> {
+    let caller_pc = Pc(0, 0x100);
+    let target = Pc(0, 0x200);
+    let trampoline = Pc(1, 0x200);
+    let local = Pc(0, 0x300);
+    let source = Pc(0, 0x104);
+    let row = |block, source, kind, origin, completeness, target| IndirectRecord {
+        block: Some(block), source, kind, origin, completeness, targets: vec![target],
+        location: None, reason: None, evidence: IndirectEvidence {
+            conditions: CodePtrConditions {
+                open_call_preservation: target == trampoline, ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    let mut index = make_index();
+    index.functions.push(FunctionSummary {
+        entry: caller_pc, name: "Caller".into(), blocks: 4,
+        calls: vec![CallEdge {
+            target, source, kind: EdgeKind::IndirectConstant, reads: None, location: None,
+        }],
+        indirect_sites: Some(vec![
+            row(0, None, SiteKind::ComputedCall, SiteOrigin::Constant, Completeness::Exhaustive, target),
+            row(1, Some(source), SiteKind::ComputedCall, SiteOrigin::Constant, Completeness::Exhaustive, target),
+            row(2, None, SiteKind::TrampolineCall, SiteOrigin::Param, Completeness::Corroborated, trampoline),
+            row(3, None, SiteKind::IndirectJump, SiteOrigin::Constant, Completeness::Exhaustive, local),
+        ]),
+        ..Default::default()
+    });
+    let cold = Index::read(wire(&index).as_slice())?;
+    let incoming = query(&cold, "--callers", Some("0x200/ctx0"))?;
+    assert_eq!(incoming.matches("via ").count(), 2, "{incoming}");
+    assert!(incoming.contains("ComputedCall Constant Exhaustive at no_pc bb0"), "{incoming}");
+    let trampoline = query(&cold, "--callers", Some("0x200/ctx1"))?;
+    assert!(trampoline.contains("TrampolineCall Param Corroborated ABI-conditional at no_pc bb2"), "{trampoline}");
+    assert!(!trampoline.contains("no recorded callers"), "{trampoline}");
+    let outgoing = query(&cold, "--callees", Some("Caller"))?;
+    assert_eq!(outgoing.matches(" -> ").count(), 3, "{outgoing}");
+    assert!(outgoing.contains("ComputedCall Constant Exhaustive -> 0x200/ctx0 at no_pc bb0"), "{outgoing}");
+    assert!(outgoing.contains("TrampolineCall Param Corroborated ABI-conditional -> 0x200/ctx1 at no_pc bb2"), "{outgoing}");
+    assert!(!outgoing.contains("0x300"), "{outgoing}");
+    assert!(query(&cold, "--callers", Some("0x300")).is_err());
     Ok(())
 }

@@ -18,7 +18,7 @@ use ir_eval::pure::eval_pure;
 /// additional targets. Unresolved transfers, calls, and transfers outside `units`
 /// remain exits. Only the entry window can declare function parameters.
 pub fn link(entry: Address, units: &BTreeMap<Address, Lifted>) -> Result<Function, String> {
-    link_impl(entry, units, |_, _| {})
+    link_impl(entry, units, |_, _| true, |_, _| {})
 }
 
 /// Like [`link`], with one source window address per output block, indexed by `BlockId`.
@@ -27,7 +27,7 @@ pub fn link_with_origins(
     units: &BTreeMap<Address, Lifted>,
 ) -> Result<(Function, Vec<Address>), String> {
     let mut origins = Vec::new();
-    let function = link_impl(entry, units, |window, _| {
+    let function = link_impl(entry, units, |_, _| true, |window, _| {
         origins.extend(std::iter::repeat_n(window.address, window.blocks.len()));
     })?;
     Ok((function, origins))
@@ -40,7 +40,7 @@ pub fn link_with_provenance(
     units: &BTreeMap<Address, Lifted>,
 ) -> Result<(Function, Provenance), String> {
     let mut provenance = Provenance::new();
-    let function = link_impl(entry, units, |window, start| {
+    let function = link_impl(entry, units, |_, _| true, |window, start| {
         record_provenance(&mut provenance, window, start, |_| true);
     })?;
     Ok((function, provenance))
@@ -52,13 +52,15 @@ pub type BlockSources = Vec<(Address, BlockId)>;
 
 /// Track exact window block locations and surviving non-register events for
 /// an analysis view. Block locations remain available even without byte provenance.
+/// `link_static` can leave a static transfer as a machine exit at particular sites.
 pub fn link_with_sources(
     entry: Address,
     units: &BTreeMap<Address, Lifted>,
+    link_static: impl Fn(Address, BlockId) -> bool,
 ) -> Result<(Function, Provenance, BlockSources), String> {
     let mut provenance = Provenance::new();
     let mut sources = Vec::new();
-    let function = link_impl(entry, units, |window, start| {
+    let function = link_impl(entry, units, link_static, |window, start| {
         record_provenance(&mut provenance, window, start, super::readonly::tracked_event);
         sources.extend(
             window
@@ -113,6 +115,7 @@ pub fn window_exits(
 fn link_impl(
     entry: Address,
     units: &BTreeMap<Address, Lifted>,
+    link_static: impl Fn(Address, BlockId) -> bool,
     mut record: impl FnMut(&PlannedWindow<'_>, usize),
 ) -> Result<Function, String> {
     let root = units
@@ -172,6 +175,7 @@ fn link_impl(
         for (local, action) in window.blocks {
             let block = &source.blocks[local];
             let target = if let Action::Indirect(address) = action
+                && link_static(window.address, BlockId(local as u32))
                 && let Some(unit) = units.get(&address)
             {
                 Some(linker.schedule(address, unit)?)

@@ -25,6 +25,7 @@ edges! {
     HumanBranch => "human:branch", Local;
     HumanCall => "human:call", CallCandidate;
     HumanEntry => "human:entry", EntryCandidate;
+    IndirectAbi => "indirect:abi_candidate", IndirectCorroborated;
     IndirectConstant => "indirect:constant", IndirectExhaustive;
     IndirectField => "indirect:field", IndirectCorroborated;
     IndirectParam => "indirect:param", IndirectCorroborated;

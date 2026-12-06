@@ -317,7 +317,7 @@ fn pointer_cell(
             "stride_bytes": stride,
             "coordinate_overlaps_half_open": overlaps(fields),
             "fields": memory_fields(input, fields, |offset| json!({"offset_bytes": offset}), |access| {
-                indexed_evidence(layout, access, width, None)
+                indexed_evidence(layout, &access.observation, access.address_width, None)
             }),
         })),
     })

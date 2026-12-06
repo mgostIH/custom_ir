@@ -541,3 +541,91 @@ fn lifted_continuations_keep_observations_and_hints_fit_the_operand() -> Result<
     assert!(result.edges().iter().any(|e| e.target == at(ARM, 0x4000)), "{:?}", result.edges());
     Ok(())
 }
+
+#[test]
+fn witnessed_static_entry_stays_external_when_another_site_links_it_locally() -> Result<(), String> {
+    let entry = at(THUMB, ARM_BASE);
+    let local_site = at(THUMB, ARM_BASE + 2);
+    let target = at(THUMB, ARM_BASE + 0x10);
+    let mut observed = ObservedTargets::default();
+    observed.insert(entry, target, ObservedTargetKind::ExternalEntry);
+    let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), |address| {
+        let word: u16 = match address.pc - ARM_BASE {
+            0 => 0xd006, // beq target
+            2 => 0xe005, // b target
+            0x10 => 0x4770, // bx lr
+            _ => return Ok(None),
+        };
+        Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
+    }, None, &observed)?;
+    assert!(result.functions.contains_key(&target));
+    assert!(exit_at(&result, entry, target, |term| matches!(term, Term::IndirectJump { .. })));
+    assert!(!exit_at(&result, entry, local_site, |term| matches!(term, Term::IndirectJump { .. })));
+    assert!(result.edges().iter().any(|e| e.source == entry && e.target == target
+        && e.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)
+        && e.analysis_site.is_some()));
+    Ok(())
+}
+
+#[test]
+fn computed_link_leaf_dispatches_into_its_caller_without_decoding_inline_data() -> Result<(), String> {
+    use ir_analysis::discover::discover_scoped;
+    const ROM: &[u8] = include_bytes!("fixtures/two-build/C.gba");
+    let entry = at(THUMB, ARM_BASE + 0x848);
+    let leaf = at(THUMB, ARM_BASE + 0x8d8);
+    let call = at(THUMB, ARM_BASE + 0x850);
+    let table = 0x854..0x85c;
+    let discover = |roots: &[Address], rom: &[u8], readonly: &[(u64, &[u8])]| {
+        let limits = Limits { max_functions: roots.len(), ..Limits::default() };
+        let mut decoded = BTreeSet::new();
+        discover_scoped(roots, &AAPCS, readonly, limits, |scope, address| {
+            assert!(decoded.insert((scope, address)), "repeated decode at {address:?} in {scope:?}");
+            let offset = (address.pc - ARM_BASE) as usize;
+            let last = if scope == entry {
+                if table.contains(&offset) { return Err("attempted to decode the switch table".into()); }
+                if !(0x848..0x8a8).contains(&offset) { return Ok(None); }
+                if offset < table.start { table.start } else { 0x8a8 }
+            } else if scope == leaf && (0x8d8..0x8ea).contains(&offset) {
+                0x8ea
+            } else {
+                return Ok(None);
+            };
+            Gba.lift(Window { address, bytes: &rom[offset..last] }).map(Some)
+        }, None)
+    };
+    let found = discover(&[entry], ROM, &[(ARM_BASE, ROM)])?;
+    let targets = [0x85c, 0x868, 0x872, 0x87a, 0x882, 0x88a, 0x894, 0x89e]
+        .map(|offset| at(THUMB, ARM_BASE + offset));
+    let jump = |d: &Discovery| d.indirect_jumps(entry).iter().position(|j| j.source == Some(call)).ok_or("missing contextual switch");
+    let closed = &found.indirect_jumps(entry)[jump(&found)?];
+    assert_eq!(closed.exhaustive_targets, Some(BTreeSet::from(targets)));
+    assert_eq!(closed.residual, None);
+    for roots in [[entry, leaf], [leaf, entry]] {
+        let found = discover(&roots, ROM, &[(ARM_BASE, ROM)])?;
+        assert!(found.functions.contains_key(&leaf));
+        assert_eq!(found.indirect_jumps(entry)[jump(&found)?].exhaustive_targets, closed.exhaustive_targets);
+    }
+    assert!(!found.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::DecodeFailed(_))));
+    let body = &found.functions[&entry];
+    assert!(!body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
+    for (offset, allowed) in [(0x8d8, true), (0x8e0, false), (0x8e6, false)] {
+        assert!(body.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().enumerate().any(|(i, inst)| {
+            (if allowed { matches!(inst.op, Op::WriteMem(_)) } else { matches!(inst.op, Op::ReadMem(_)) })
+                && source(&found, entry, Site::Inst(BlockId(b as u32), i)) == Some(at(THUMB, ARM_BASE + offset))
+        })), "removed a leaf memory event at {offset:#x}");
+    }
+
+    // Missing immutable cells never authorize closure, even when the leaf shape is known.
+    let partial = discover(&[entry], ROM, &[(ARM_BASE + table.start as u64, &ROM[table.start..table.start + 4])])?;
+    let open = &partial.indirect_jumps(entry)[jump(&partial)?];
+    assert_eq!(open.exhaustive_targets, None);
+    assert!(open.residual.is_some());
+
+    // Same computed transfer, but replacing the pop with a nop leaves SP changed.
+    let mut unbalanced = ROM.to_vec();
+    unbalanced[0x8e6..0x8e8].copy_from_slice(&0x46c0u16.to_le_bytes());
+    let unbalanced = discover(&[entry], &unbalanced, &[(ARM_BASE, &unbalanced)])?;
+    assert!(unbalanced.functions[&entry].blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
+    assert!(jump(&unbalanced).is_err());
+    Ok(())
+}

@@ -3,6 +3,7 @@
 //! unless the decode callback independently accepts their address.
 mod dispatch;
 mod targets;
+mod thunk;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -269,6 +270,7 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     image: ReadOnlyImage<'i>,
     readonly: &'i [(u64, &'i [u8])],
     decode: D,
+    thunk_leaves: BTreeMap<Address, thunk::Probe>,
     resolver: Option<&'r mut dyn IndirectResolver>,
     observed: &'o ObservedTargets,
     hints: &'o [TargetHint],
@@ -301,11 +303,25 @@ pub fn discover_with_observed(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, observed, &[])
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[])
+}
+
+/// Like [`discover`], but the decoder receives the function entry whose code
+/// extent it must respect. A bounded leaf probe uses its own callee entry;
+/// the caller's recovered destinations still use the caller's extent.
+pub fn discover_scoped(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+) -> Result<Discovery, String> {
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[])
 }
 
 pub(crate) fn discover_with_hints(
@@ -313,7 +329,7 @@ pub(crate) fn discover_with_hints(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     hints: &[TargetHint],
 ) -> Result<Discovery, String> {
@@ -332,12 +348,15 @@ fn discover_inner(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
     hints: &[TargetHint],
 ) -> Result<Discovery, String> {
-    let mut input = Inputs { abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode, resolver, observed, hints };
+    let mut input = Inputs {
+        abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode,
+        thunk_leaves: BTreeMap::new(), resolver, observed, hints,
+    };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
     pending.extend(entries.iter().copied().map(|addr| EntryRequest::direct(addr, addr, addr)));
@@ -373,6 +392,9 @@ fn discover_inner(
             }
         };
         local.follow(&mut input, exits);
+        if limits.max_functions > 1 && !input.image.is_empty() {
+            input.thunk_leaves.entry(entry).or_insert_with(|| thunk::from_admitted(&local.units, entry, &input.abi));
+        }
         let linked = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
         let (mut analysis, mut definitions) = (None, None);
@@ -477,7 +499,9 @@ fn discover_inner(
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
             .collect::<BTreeMap<_, _>>();
         let jumps = local.take_jumps(&sites);
+        let mut provenance = linked.provenance;
         if !jumps.is_empty() {
+            preserve_jump_sources(&linked.function, &mut provenance, &jumps);
             result.indirect_jumps.insert(entry, jumps);
         }
         for ((location, source, target), evidence) in local.edges {
@@ -504,13 +528,32 @@ fn discover_inner(
             Site::Inst(..) => None,
         }));
         result.functions.insert(entry, linked.function);
-        result.provenance.insert(entry, linked.provenance);
+        result.provenance.insert(entry, provenance);
         if observed.is_some() {
             diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
         }
     }
     result.diagnostics.extend(diagnostics);
     Ok(result)
+}
+
+/// Keep transfer identity in the surviving bundles, including across presentation
+/// views that renumber blocks. A predicated jump and its fixed fallthrough may
+/// share the same instruction bytes and even the same original allocation.
+fn preserve_jump_sources(function: &Function, provenance: &mut Provenance, jumps: &[DiscoveredJump]) {
+    let computed: BTreeSet<_> = jumps.iter().flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
+    let fixed: BTreeSet<_> = provenance.iter().filter_map(|(&site, bundle)| {
+        let Site::Term(block) = site else { return None };
+        (!computed.contains(&block) && matches!(&function.blocks[block.0 as usize].term, Term::IndirectJump { .. }))
+            .then(|| bundle.as_ptr())
+    }).collect();
+    for block in computed {
+        if let Some(bundle) = provenance.get_mut(&Site::Term(block))
+            && fixed.contains(&bundle.as_ptr())
+        {
+            *bundle = bundle.as_ref().into();
+        }
+    }
 }
 
 fn immediate_address(context: &Operand, target: &Operand) -> Option<Address> {
@@ -528,28 +571,61 @@ struct DecodedWindow {
     resume: Option<BlockId>,
 }
 
+fn decode_raw(
+    decode: &mut impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    pointer_width: Width,
+    entry: Address,
+    address: Address,
+) -> Result<Lifted, DiagnosticKind> {
+    if !view::fits(pointer_width, address.pc) {
+        return Err(DiagnosticKind::InvalidTarget);
+    }
+    let unit = decode(entry, address).map_err(DiagnosticKind::DecodeFailed)?.ok_or(DiagnosticKind::Unavailable)?;
+    let end = u64::try_from(unit.len).ok().and_then(|n| n.checked_sub(1)).and_then(|last| address.pc.checked_add(last));
+    if end.is_none_or(|end| !view::fits(pointer_width, end)) {
+        return Err(DiagnosticKind::InvalidLift("empty or wrapping instruction window".into()));
+    }
+    if address != entry && !unit.function.params.is_empty() {
+        return Err(DiagnosticKind::InvalidLift("local destination declares function parameters".into()));
+    }
+    Ok(unit)
+}
+
 fn decode_window<D>(
     input: &mut Inputs<'_, '_, '_, '_, D>,
     entry: Address,
     address: Address,
     remaining: usize,
 ) -> Result<DecodedWindow, DiagnosticKind>
-where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
 {
-    if !view::fits(input.abi.pointer_width, address.pc) {
-        return Err(DiagnosticKind::InvalidTarget);
-    }
-    let mut unit = (input.decode)(address).map_err(DiagnosticKind::DecodeFailed)?.ok_or(DiagnosticKind::Unavailable)?;
-    let end = u64::try_from(unit.len).ok().and_then(|n| n.checked_sub(1)).and_then(|last| address.pc.checked_add(last));
-    if end.is_none_or(|end| !view::fits(input.abi.pointer_width, end)) {
-        return Err(DiagnosticKind::InvalidLift("empty or wrapping instruction window".into()));
-    }
-    if address != entry && !unit.function.params.is_empty() {
-        return Err(DiagnosticKind::InvalidLift("local destination declares function parameters".into()));
-    }
-    let resume = view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
+    let mut unit = match input.thunk_leaves.get_mut(&entry).and_then(|probe| probe.take(address)) {
+        Some(staged) => staged?,
+        None => decode_raw(&mut input.decode, input.abi.pointer_width, entry, address)?,
+    };
+    let call = unit.direct_call;
+    let mut resume = view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
     if unit.function.blocks.len() > remaining {
         return Err(DiagnosticKind::BlockLimit);
+    }
+    if let Some(call) = call
+        && call.target != entry
+        && thunk::can_probe(&input.abi, &input.image, call.resume)
+    {
+        let source = view::source_address(&unit.provenance, Site::Term(call.block), address);
+        // A runtime observation or hint at the original call belongs to the
+        // callee transfer, not the contextual jump that would replace it.
+        if input.observed.targets(source).next().is_none() && hints_at(input.hints, source).is_empty() {
+            let probe = input.thunk_leaves.entry(call.target).or_insert_with(|| {
+                thunk::probe(&mut input.decode, &input.abi, input.limits.max_blocks_per_function, call.target)
+            });
+            if probe.leaf.as_ref().is_some_and(|leaf| leaf.expand(&mut unit, call.block, remaining)) {
+                resume = None;
+                // This containing scope has a real machine call, even though
+                // the admitted IR no longer contains a call terminator.
+                input.thunk_leaves.entry(entry).or_default();
+            }
+        }
     }
     let (count, exits) = cfg::window_exits(address, &unit).map_err(DiagnosticKind::InvalidLift)?;
     let exits = exits.into_iter().map(|(block, target)| ((address, block), target)).collect();
@@ -561,6 +637,7 @@ struct Local {
     units: BTreeMap<Address, Lifted>,
     refuted: BTreeMap<Address, DiagnosticKind>,
     blocked_static: BTreeMap<Location, (Address, DiagnosticKind)>,
+    external_static: BTreeSet<Location>,
     dispatch: BTreeMap<Location, Dispatch>,
     ids: BTreeMap<Address, ValueIds>,
     blocks: usize,
@@ -584,6 +661,7 @@ impl Local {
             entry,
             canonical_time: std::time::Duration::ZERO,
             units: BTreeMap::new(), refuted: BTreeMap::new(), blocked_static: BTreeMap::new(),
+            external_static: BTreeSet::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
             dead: BTreeSet::new(),
             edges: BTreeMap::new(), resumes: BTreeSet::new(),
@@ -651,7 +729,7 @@ impl Local {
         address: Address,
         reserve: usize,
     ) -> Result<StaticExits, DiagnosticKind>
-    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let remaining = input.limits.max_blocks_per_function.saturating_sub(self.blocks);
         if let Some(kind) = self.refuted.get(&address) { return Err(kind.clone()); }
@@ -674,7 +752,7 @@ impl Local {
     }
 
     fn follow<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>, exits: StaticExits)
-    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let mut pending = VecDeque::from(exits);
         while let Some((site, target)) = pending.pop_front() {
@@ -683,8 +761,9 @@ impl Local {
             // A call's synthesized resume shares the call's source PC: an observation
             // there names the callee, never the resume, which always links locally.
             if !self.resumes.contains(&site) && input.observed.is_external(source, target) {
-                // Keep a machine transfer to this independently witnessed entry,
-                // rather than requiring it to decode as a parameter-free local.
+                // Exclude the edge, not the target window: a different site can
+                // still admit the same address locally.
+                self.external_static.insert(site);
                 continue;
             }
             match self.admit(input, target, 0) {
@@ -701,13 +780,15 @@ impl Local {
 
     fn link(&mut self, image: &ReadOnlyImage<'_>) -> Result<Linked,String> {
         let start = std::time::Instant::now();
-        let linked = view::with_sources(self.entry, &self.units, image);
+        let linked = view::with_sources(self.entry, &self.units, image, |window, block| {
+            !self.external_static.contains(&(window, block))
+        });
         self.canonical_time += start.elapsed();
         linked
     }
 
     fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Linked, String>
-    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         loop {
             let linked = self.link(&input.image)?;
@@ -898,7 +979,7 @@ impl Local {
         exit: &mut Exit,
         targets: Vec<Address>,
     ) -> Result<bool, String>
-    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let dispatch = &exit.dispatch;
         let additional = targets.iter().filter(|target| {
@@ -986,7 +1067,7 @@ impl Local {
         mut exhaustive: bool,
         evidence: EdgeEvidence,
     ) -> Result<bool, String>
-    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         for target in candidates {
             if input.observed.is_external(exit.source, target) {
@@ -1008,7 +1089,7 @@ impl Local {
         target: Address,
         evidence: EdgeEvidence,
     ) -> Result<bool, String>
-    where D: FnMut(Address) -> Result<Option<Lifted>, String>,
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let origin = (exit.location.0, exit.dispatch.origin);
         if exit.dispatch.accepted.contains(&target) {

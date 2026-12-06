@@ -447,10 +447,18 @@ impl Project {
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
     ) -> Result<Discovery, String> {
-        discover::discover_with_hints(entries, abi, readonly, limits, |address| {
+        self.discover_scoped(entries, abi, readonly, limits, |_, address| decode(address), resolver)
+    }
+
+    /// Project admission with a decoder bounded by each analysis or leaf-probe entry.
+    pub fn discover_scoped(
+        &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
+        mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+    ) -> Result<Discovery, String> {
+        discover::discover_with_hints(entries, abi, readonly, limits, |scope, address| {
             let restricted = !self.manifest.code.is_empty();
             if restricted && !self.admits_code(address, 1) { return Ok(None); }
-            let unit = decode(address)?;
+            let unit = decode(scope, address)?;
             if restricted && unit.as_ref().is_some_and(|unit| {
                 u64::try_from(unit.len).ok().is_some_and(|len| len != 0 && !self.admits_code(address, len))
             }) {

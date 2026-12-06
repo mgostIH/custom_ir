@@ -1,8 +1,13 @@
 //! Owned, independently compiled O32 callbacks; no cross-compiler runs in this test.
 use arch_common::{Lifter, Window};
 use arch_mips::{MIPS, O32, Vr4300};
-use ir_analysis::{discover::{Limits, discover}, frame};
-use ir_core::{ast::{Op, Operand, Term, Width}, provenance::Address};
+use ir_analysis::{
+    codeptr::{Context, Evaluations, Location, Origin, collect},
+    discover::{Limits, discover},
+    frame,
+};
+use ir_core::{ast::{Op, Operand, RegId, Term, Width}, provenance::{Address, Site}};
+use std::collections::BTreeMap;
 use object::{Object, ObjectSection, ObjectSymbol};
 
 #[test]
@@ -38,6 +43,26 @@ fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box
         // -O0 spills the loaded pointer at entry SP-12 and reloads it before
         // jalr. -O2 loads it directly into t9 (only the return link spills).
         assert_eq!(frame.slots.get(&(-12, Width::B32)).is_some_and(|s| !s.reads.is_empty() && !s.writes.is_empty()), spilled, "{f}");
+
+        let analysis = ir_analysis::analyze(&decoded.functions, &O32)?;
+        let trampolines = BTreeMap::new();
+        let trampolines = Evaluations::new(&trampolines, 16);
+        let known = |at| decoded.functions.contains_key(&at);
+        let check = |entry| {
+            let context = Context { abi: &O32, image: None, entry: &known, entry_pc: &|pc| known(Address { context: MIPS, pc }),
+                trampolines: &trampolines, frame: analysis.frames.get(&entry), closed_writes: &analysis.closed_writes,
+                indexed: &|_| None, constant: &|site| analysis.constant_accesses.get(&(entry, site)).map(|a| a.address) };
+            collect(&decoded.functions[&entry], &analysis.ranges[&entry], &context)
+        };
+        let slot = Location::cell(address(symbol("slot").address()).pc, 4, true);
+        let dispatcher = check(root);
+        let [site] = dispatcher.sites.as_slice() else { return Err(format!("one dispatch site: {dispatcher:?}").into()) };
+        assert_eq!(site.origin, Some(Origin::Field(slot)), "{f}");
+        assert_eq!(site.conditions.stack_frame, spilled);
+        let writes = check(setter);
+        let [writer] = writes.parameter_stores.as_slice() else { return Err(format!("one callback store: {writes:?}").into()) };
+        assert!(matches!(writer.site, Site::Inst(..)));
+        assert_eq!((writer.location, writer.register, writer.conditions.stack_frame), (slot, RegId(4), spilled));
 
         let setter = decoded.functions.get(&setter).ok_or("missing callback setter")?;
         let mut narrow = setter.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.op == Op::Trunc(Width::B32));

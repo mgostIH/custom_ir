@@ -300,13 +300,25 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
             indirect_sites: Some(vec![
                 IndirectRecord { block: Some(1), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
                     origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
-                    reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new() },
+                    reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new(), evidence: Default::default() },
                 IndirectRecord { block: Some(0), source: Some(at(0x14).into()), kind: SiteKind::IndirectJump,
                     origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
-                    reason: Some("unclassified_origin".into()), targets: Vec::new() },
+                    reason: Some("unclassified_origin".into()), targets: Vec::new(), evidence: Default::default() },
                 IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
                     origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive, location: None,
-                    reason: None, targets: vec![at(0x40).into()] },
+                    reason: None, targets: vec![at(0x40).into()], evidence: Default::default() },
+                IndirectRecord { block: Some(1), source: None, kind: SiteKind::TrampolineCall,
+                    origin: SiteOrigin::Field, completeness: Completeness::Corroborated, location: Some(0x3020),
+                    reason: None, targets: vec![at(0x54).into()], evidence: ir_index::IndirectEvidence {
+                        conditions: ir_index::CodePtrConditions { open_call_preservation: true, ..Default::default() },
+                        writers: vec![ir_index::FieldWriter {
+                            function: at(0x60).into(), source: Some(at(0x64).into()), block: 1, instruction: 2,
+                            target: at(0x54).into(), base: 0x3020, stride: 0, count: Some(1), parameter: None,
+                            conditions: Default::default(),
+                        }],
+                        ..Default::default()
+                    },
+                },
             ]),
             calls: vec![ir_index::CallEdge { kind: EdgeKind::IndirectField, target: at(0x44).into(),
                 source: at(0x10).into(), reads: None, location: Some(0x3020) }],
@@ -328,6 +340,75 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     let taken = out.lines().find(|line| line.contains("0x8000014/1 IndirectJump")).ok_or("missing jump site")?;
     assert!(taken.trim_start().starts_with("bb2 0x8000014/1"), "{taken}");
     assert!(out.contains("no_live_block no_pc IndirectJump Unclassified Exhaustive targets=1 0x8000040/1"), "{out}");
+    assert!(out.contains("Field Corroborated targets=1 from 0x3020 ABI-conditional (open-call preservation)"), "{out}");
+    assert!(out.contains("store candidate 0x8000054/1 by 0x8000060/1 snapshot bb1.2 @0x8000064/1 writing 0x3020"), "{out}");
     assert!(!out.contains("0x8000044/1"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn folded_computed_jump_does_not_match_its_predicated_fallthrough() -> TestResult {
+    use ir_core::ast::Term;
+    use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
+
+    let entry = Address { context: arch_gba::ARM, ..ENTRY };
+    let bx = Address { pc: entry.pc + 4, ..entry };
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let discovery = ir_analysis::discover::discover(&[entry], &AAPCS, &[], limits, |address| {
+        let word: u32 = if address == entry { 0xe3a0_3001 } // mov r3, #1
+            else if address == bx { 0x112f_ff13 } // bxne r3
+            else { return Ok(None); };
+        Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
+    }, None)?;
+    let jump = discovery.indirect_jumps(entry).first().ok_or("missing computed jump provenance")?;
+    assert_eq!(jump.source, Some(bx));
+    let sha1 = "34".repeat(20);
+    let snapshot = Index {
+        header: Header { isa: "gba".into(), abi: "aapcs".into(), sha1: sha1.clone(),
+            view: "canonical".into(), ..Default::default() },
+        functions: vec![FunctionSummary {
+            entry: entry.into(), blocks: discovery.functions[&entry].blocks.len() as u32,
+            indirect_sites: Some(vec![IndirectRecord {
+                block: jump.block.map(|b| b.0), source: Some(bx.into()),
+                kind: SiteKind::IndirectJump, origin: SiteOrigin::Constant, completeness: Completeness::Open,
+                location: None, reason: None, targets: Vec::new(), evidence: Default::default(),
+            }]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut wire = Vec::new();
+    snapshot.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
+    for view in [IrView::Canonical, IrView::Unconditional] {
+        let (function, provenance) = ir_analysis::view::prepare(
+            &discovery.functions[&entry], &discovery.provenance[&entry],
+            &AAPCS, FrameContract::AbiPrivateLocals, view,
+        )?;
+        let mut fixed_exits = BTreeMap::new();
+        for (&site, bundle) in &provenance {
+            if let Site::Term(block) = site && bundle.first().is_some_and(|inst| inst.address == bx)
+                && let Term::IndirectJump { context: Operand::Imm(_), target: Operand::Imm(target) } = &function.blocks[block.0 as usize].term
+            {
+                fixed_exits.insert(target.low_u64(), block);
+            }
+        }
+        let taken = fixed_exits[&0];
+        assert!(fixed_exits.contains_key(&(bx.pc + 4)), "{fixed_exits:?}");
+        let functions = BTreeMap::from([(entry, function)]);
+        let provenance = BTreeMap::from([(entry, provenance)]);
+        let analysis = ir_analysis::analyze_with_provenance(&functions, &AAPCS, &provenance)?;
+        let mut live = input(&discovery, &analysis);
+        live.image.digest = Some(&sha1);
+        live.supplements.index = Some(&index);
+        live.functions = &functions;
+        live.provenance = &provenance;
+        live.view = view;
+        let mut out = Vec::new();
+        indexed::write_sites(&mut out, &live, entry)?;
+        let out = String::from_utf8(out)?;
+        let line = out.lines().find(|line| line.contains("0x8000004/0 IndirectJump")).ok_or("missing jump line")?;
+        assert!(line.trim_start().starts_with(&format!("bb{} 0x8000004/0", taken.0)), "{out}");
+    }
     Ok(())
 }

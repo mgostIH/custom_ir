@@ -106,7 +106,7 @@ pub struct PointerCell {
     pub fields: Fields<i64, Payload>,
     /// Outer keys are strides; inner keys are (offset from the loaded pointer, width).
     /// Each site retains its original SSA base and offset.
-    pub strided: BTreeMap<i64, Fields<i64, StridedAccess>>,
+    pub strided: BTreeMap<i64, Fields<i64, IndexedAccess>>,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -145,12 +145,6 @@ impl Memory<'_> {
             Err(bits) => Payload::Immediate(bits.clone()),
         }
     }
-
-
-    fn direct_bytes(self, address: u64) -> Range<u128> {
-        let span = bytes(address, self.width);
-        span.start..span.end.min(1u128 << self.address_width.bits())
-    }
 }
 
 fn constant(value: AbsVal) -> Option<u64> {
@@ -174,7 +168,8 @@ fn displacement(width: Width, value: u64) -> i64 {
 
 fn bytes(start: u64, width: Width) -> Range<u128> {
     let start = u128::from(start);
-    start..start + u128::from(width.bits().div_ceil(8))
+    // The address operand bounds the start, not the byte extent of the memory event.
+    start..(start + u128::from(width.bits().div_ceil(8))).min(1u128 << 64)
 }
 
 /// Connected overlaps of distinct field coordinates/widths, not unions or storage types.
@@ -552,7 +547,11 @@ fn pointer_cells(
                 .or_default()
                 .entry((offset, m.width))
                 .or_default()
-                .record(m.kind, m.site, observation);
+                .record(m.kind, m.site, IndexedAccess {
+                    observation,
+                    address_width: m.address_width,
+                    byte_envelope: None,
+                });
         }
     }
     for seed in seeds {
@@ -576,8 +575,9 @@ fn envelope(m: Memory<'_>, base: u64, access: StridedAccess) -> Option<Range<u12
     };
     let (a, b) = (at(lo)?, at(hi)?);
     let start = u64::try_from(a.min(b)).ok()?;
-    let end = bytes(u64::try_from(a.max(b)).ok()?, m.width).end;
-    (end <= 1u128 << m.address_width.bits()).then_some(u128::from(start)..end)
+    let last = u64::try_from(a.max(b)).ok()?;
+    (u128::from(last) < 1u128 << m.address_width.bits())
+        .then(|| u128::from(start)..bytes(last, m.width).end)
 }
 
 fn zero_index_address(m: Memory<'_>, base: u64, access: StridedAccess) -> u64 {
@@ -648,7 +648,7 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
     direct.sort_unstable();
     let mut active = None;
     for &(addr, i) in &direct {
-        let span = memory[i].direct_bytes(addr);
+        let span = bytes(addr, memory[i].width);
         if let Some((other, end)) = active
             && span.start <= end
         {
@@ -663,7 +663,7 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
     for (addr, i) in direct {
         let m = memory[i];
         let cluster = result.entry(groups.find(i)).or_default();
-        let span = m.direct_bytes(addr);
+        let span = bytes(addr, m.width);
         if let Some(last) = cluster.direct_bytes.last_mut()
             && span.start <= last.end
         {

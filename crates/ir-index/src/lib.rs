@@ -146,6 +146,92 @@ pub struct IndirectRecord {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<Pc>,
+    #[serde(default, skip_serializing_if = "IndirectEvidence::is_empty")]
+    pub evidence: IndirectEvidence,
+}
+
+/// Supplemental provenance, not a proof of target-set completeness.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndirectEvidence {
+    #[serde(default, skip_serializing_if = "CodePtrConditions::is_empty")]
+    pub conditions: CodePtrConditions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_table: Option<ParameterTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writers: Vec<FieldWriter>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub writers_truncated: bool,
+}
+
+impl IndirectEvidence {
+    fn is_empty(&self) -> bool {
+        self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodePtrConditions {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open_call_preservation: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stack_frame: bool,
+}
+
+impl CodePtrConditions {
+    pub fn is_empty(&self) -> bool { !self.open_call_preservation && !self.stack_frame }
+}
+
+impl std::fmt::Display for CodePtrConditions {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match (self.open_call_preservation, self.stack_frame) {
+            (true, true) => "ABI-conditional (open-call preservation, stack frame)",
+            (true, false) => "ABI-conditional (open-call preservation)",
+            (false, true) => "ABI-conditional (stack frame)",
+            (false, false) => "",
+        })
+    }
+}
+
+impl From<ir_analysis::codeptr::Conditions> for CodePtrConditions {
+    fn from(value: ir_analysis::codeptr::Conditions) -> Self {
+        Self { open_call_preservation: value.open_call_preservation, stack_frame: value.stack_frame }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterTable {
+    pub register: u16,
+    pub offset: i64,
+    pub stride: i64,
+    /// `(input low bits, result bits, sign-extend)` before the address sum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_conversion: Option<(u16, u16, bool)>,
+    /// `(inner word bits, outer displacement)` if the address sum is sign extended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_extended_sum: Option<(u16, i64)>,
+}
+
+/// A store contributing one candidate. A parameter store uses an observed
+/// argument value at a known call, not a claim about all of its invocations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldWriter {
+    pub function: Pc,
+    pub source: Option<Pc>,
+    pub block: u32,
+    pub instruction: usize,
+    pub target: Pc,
+    pub base: u64,
+    pub stride: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<u16>,
+    #[serde(default, skip_serializing_if = "CodePtrConditions::is_empty")]
+    pub conditions: CodePtrConditions,
 }
 
 // Keep register IDs numeric in JSON, including inside the tagged record envelope.

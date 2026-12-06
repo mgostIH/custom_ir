@@ -338,6 +338,43 @@ fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> T
 }
 
 #[test]
+fn o32_pointer_cells_report_storage_and_referent_widths_separately() -> TestResult {
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(Address { context: MIPS, ..ENTRY }, parse(
+        "fn @word_cell(%index: bv64) -> () {
+            entry:
+                %word: bv32 = read_mem[bv32, be, align=4] 8192:bv64
+                %base: bv64 = sext[bv64] %word
+                %scaled: bv64 = shl %index, 3:bv64
+                %address: bv64 = add %base, %scaled
+                %item: bv8 = read_mem[bv8, be, align=1] %address
+                ret
+        }",
+    )?);
+    let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("mips", "o32", &O32))?)?;
+    let cell = self::rows(&rows, "pointer_cell").next().expect("O32 pointer cell");
+    assert_eq!(cell["width_bits"], 32);
+    let field = &items(&items(&cell["referent_strided"])[0]["fields"])[0];
+    assert_eq!(items(&field["reads"])[0]["evidence"]["address_width_bits"], 64);
+
+    let analysis = ir_analysis::analyze(&discovery.functions, &O32)?;
+    let mut brief = Vec::new();
+    ir_report::brief::write(&mut brief, &Input {
+        module: "object-evidence", isa: "mips", abi_name: "o32", abi: &O32,
+        image: Image { origin: "offline test", digest: None, mappings: &[], readonly: &[] },
+        discovery: &discovery, view: IrView::Canonical, functions: &discovery.functions,
+        provenance: &discovery.provenance, analysis: &analysis, memory: MemoryContract::Normal,
+        frame: FrameContract::AbiPrivateLocals, limits: Limits::default(),
+        supplements: Supplements::default(),
+    })?;
+    let brief = String::from_utf8(brief)?;
+    assert!(brief.contains("pointer-cell 0x2000:bv32"), "{brief}");
+    let (_, referent) = brief.split_once("referent stride=").ok_or("missing referent stride")?;
+    assert!(referent.lines().nth(1).is_some_and(|field| field.contains("address:bv64")), "{brief}");
+    Ok(())
+}
+
+#[test]
 fn endpoints_are_exact_past_signed_offset_and_unsigned_address_limits() -> TestResult {
     let mut discovery = Discovery::default();
     discovery.functions.insert(Address { context: MIPS, ..ENTRY }, parse(
@@ -358,6 +395,22 @@ fn endpoints_are_exact_past_signed_offset_and_unsigned_address_limits() -> TestR
     assert_eq!(overlap["offsets_half_open"], json!(["9223372036854775806", "9223372036854775808"]));
     let cluster = self::rows(&rows, "global_cluster").next().expect("last byte in the address space");
     assert_eq!(items(&cluster["direct_bytes_half_open"]), [json!(["0xffffffffffffffff", "0x10000000000000000"])]);
+    Ok(())
+}
+
+#[test]
+fn narrow_address_does_not_truncate_a_physical_byte_span() -> TestResult {
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(ENTRY, parse(
+        "fn @narrow_span() -> () {
+            entry:
+                %physical: bv16 = read_mem[bv16, le, align=1] 0xffffffff:bv32
+                ret
+        }",
+    )?);
+    let rows = parse_lines(emit(&discovery, &[], None)?)?;
+    let cluster = self::rows(&rows, "global_cluster").next().expect("physical bytes");
+    assert_eq!(items(&cluster["direct_bytes_half_open"]), [json!(["0xffffffff", "0x100000001"])]);
     Ok(())
 }
 

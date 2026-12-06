@@ -12,13 +12,13 @@
 //! known entry starts, in any execution context); the index decodes them again with each
 //! consuming site's transfer.
 //!
-//! Only two origins are exhaustive: a target the value analysis proves constant, and a
-//! read-only table whose every word the proved address bounds can select decodes to a
-//! known entry. Every other origin (table words without such a proof, a writable field,
-//! an entry register) only corroborates targets seen elsewhere and never stands for the
-//! complete target set.
+//! Only two origins without ABI conditions are exhaustive: a target the value
+//! analysis proves constant, and a read-only table whose every word the proved
+//! address bounds can select decodes to a known entry. Writable fields and entry
+//! parameters only corroborate targets seen elsewhere. A parameter-derived
+//! table base identifies where to look, not any of its contents.
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -30,7 +30,12 @@ use ir_core::{
 };
 use ir_passes::ReadOnlyImage;
 
-use crate::{extract::destination, value::ValueAnalysis};
+use crate::{
+    extract::destination,
+    frame::{Frame, Slot, SlotKind},
+    stride::{self, AddressArithmetic, IndexedObservation},
+    value::{self, ValueAnalysis},
+};
 
 /// Table words read for one indirect site, at most.
 pub const MAX_TABLE_WORDS: u64 = 1024;
@@ -52,7 +57,9 @@ impl Location {
     }
 
     fn of(base: u64, stride: u64, count: Option<u64>, access: Access) -> Option<Self> {
-        let bytes = u8::try_from(access.width.bits() / 8).ok()?;
+        let bits = access.width.bits();
+        if !(8..=64).contains(&bits) || !bits.is_multiple_of(8) { return None; }
+        let bytes = (bits / 8) as u8;
         Some(Self { base, stride, count, bytes, big_endian: access.endian == Endian::Big })
     }
 
@@ -105,7 +112,7 @@ impl Location {
 /// Where an indirect transfer's target comes from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Origin {
-    /// The value analysis proves the target constant: an exhaustive single target.
+    /// A single constant in the recovered context; exhaustive only without conditions.
     Constant(Address),
     /// Words of the read-only image at `location`. With `exhaustive`, the proved address
     /// bounds select only these words and each decodes to a known entry; else `targets`
@@ -115,6 +122,35 @@ pub enum Origin {
     Field(Location),
     /// The value an entry register had when the function was called.
     Parameter(RegId),
+    /// A table loaded relative to an entry register. The argument is the table's
+    /// base, not a code pointer (and the table need not be immutable).
+    ParameterTable(ParameterTable),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParameterTable {
+    pub register: RegId,
+    /// Scalar conversion applied to the entry register before address arithmetic.
+    pub base_extension: Option<Extension>,
+    pub offset: i64,
+    pub stride: i64,
+    pub arithmetic: AddressArithmetic,
+}
+
+/// Assumptions of a trace, independent of whether the origin was classified or
+/// corroborated. Such a trace never proves an exhaustive set.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Conditions {
+    /// An open call preserves the whole modeled value of a callee-saved register.
+    pub open_call_preservation: bool,
+    /// Ordinary aligned stack memory and the frame analysis's ABI conditions.
+    pub stack_frame: bool,
+}
+
+impl Conditions {
+    pub fn is_empty(self) -> bool {
+        !self.open_call_preservation && !self.stack_frame
+    }
 }
 
 /// How a site turns a target value into a machine address.
@@ -135,12 +171,14 @@ pub struct IndirectSite {
     pub transfer: Option<Transfer>,
     /// `None`: the target's source is not one of the recognized forms.
     pub origin: Option<Origin>,
-    /// How the target extends the value `origin` describes (a MIPS `lw` sign-extends the
-    /// loaded word, `lwu` zero-extends it); raw stored or passed values decode through it.
+    /// Scalar conversion after the source (e.g. MIPS `lw` sign-extends the loaded
+    /// word, `lwu` zero-extends it); raw stored or passed values decode through it.
     pub extension: Option<Extension>,
+    pub conditions: Conditions,
 }
 
-/// A sign or zero extension from `from` to `to` bits, as `sext`/`zext` compute it.
+/// Project the low `from` bits, then sign or zero extend to `to` bits.
+/// When the widths are equal this also represents a low-bit truncation.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Extension {
     pub signed: bool,
@@ -166,12 +204,21 @@ impl Extension {
 pub struct Facts {
     pub sites: Vec<IndirectSite>,
     /// Raw code-pointer values stored as constants to memory.
-    pub stores: Vec<(Location, u64)>,
-    /// Entry registers stored to memory.
-    pub parameter_stores: Vec<(Location, RegId)>,
+    pub stores: Vec<(Site, Location, u64)>,
+    /// Stores fed by entry registers, with the exact scalar conversion and its assumptions.
+    pub parameter_stores: Vec<ParameterStore>,
     /// Raw code-pointer values passed as constants in argument registers:
     /// (callee, register, value).
     pub arguments: Vec<(Address, RegId, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParameterStore {
+    pub site: Site,
+    pub location: Location,
+    pub register: RegId,
+    pub extension: Option<Extension>,
+    pub conditions: Conditions,
 }
 
 /// An indexed access with a known base: `base` is the effective address at index 0,
@@ -194,6 +241,10 @@ pub struct Context<'a, 'i> {
     /// and context) when its ABI decoding names such a PC.
     pub entry_pc: &'a dyn Fn(u64) -> bool,
     pub trampolines: &'a Evaluations<'a>,
+    pub frame: Option<&'a Frame>,
+    /// Returning-path may-writes. Missing targets, including computed callees,
+    /// have no preservation proof.
+    pub closed_writes: &'a BTreeMap<Address, BTreeSet<RegId>>,
     /// Indexed accesses by site, and constant effective addresses by site.
     pub indexed: &'a dyn Fn(Site) -> Option<Indexed>,
     pub constant: &'a dyn Fn(Site) -> Option<u64>,
@@ -325,7 +376,14 @@ impl Trampoline {
 /// Collects the code-pointer facts of `f` (see the module docs).
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
     let defs = definitions(f);
-    let predecessors = predecessors(f);
+    let pred = predecessors(f);
+    let trace = Trace::new(f, ranges, cx, &defs, &pred);
+    let conditional_ranges = OnceCell::new();
+    let conditional = OnceCell::new();
+    let fallback = || {
+        conditional.get_or_init(|| conditional_ranges.get_or_init(|| trace.conditional()).as_ref()
+            .map(|fallback| Trace::new(f, fallback, cx, &defs, &pred).abi_conditional(ranges))).as_ref()
+    };
     // Raw candidates: the value itself (as a zero-extending consumer sees it) or its ABI
     // decoding names an entry PC in some context; each consumer validates its own decoding.
     let code = |value: u64| (cx.entry_pc)(value)
@@ -339,13 +397,18 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
         for (index, inst) in block.insts.iter().enumerate() {
             let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) else { continue };
             let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
-            if let Some(raw) = constant(f, &defs, ranges, id, value).filter(|&raw| {
+            if let Some(raw) = trace.constant(id, value).filter(|&raw| {
                 code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
                     .apply(raw).is_some_and(|extended| extended != raw && code(extended))
             }) {
-                facts.stores.push((location, raw));
-            } else if let Some(reg) = entry_register(f, &defs, value) {
-                facts.parameter_stores.push((location, reg));
+                facts.stores.push((Site::Inst(id, index), location, raw));
+            } else {
+                let (root, extension, conditions) = trace.root(id, value);
+                if let Root::Register(register) = root {
+                    facts.parameter_stores.push(ParameterStore {
+                        site: Site::Inst(id, index), location, register, extension, conditions,
+                    });
+                }
             }
         }
         let Term::Call { context, target, .. } = &block.term else { continue };
@@ -353,18 +416,22 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
             Some(callee) => match cx.trampolines.get(&callee) {
                 Some(trampoline) => {
                     let decode = |value: u64| cx.trampolines.target(callee, value).filter(|&a| (cx.entry)(a));
-                    let (origin, extension) = match reaching(f, &predecessors, id, trampoline.register) {
-                        Reaching::Value(value, at) => traced(f, &defs, ranges, at, value, cx, &decode),
-                        Reaching::Entry => (Some(Origin::Parameter(trampoline.register)), None),
-                        Reaching::Unknown => (None, None),
-                    };
-                    facts.sites.push(IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)), origin, extension });
+                    let mut site = IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)),
+                        origin: None, extension: None, conditions: Conditions::default() };
+                    trace.classify(&mut site, trace.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode);
+                    if site.origin.is_none() && let Some(fallback) = fallback() {
+                        fallback.classify(&mut site, fallback.reaching(id, block.insts.len(), trampoline.register, Some(trampoline.width)), &decode);
+                    }
+                    facts.sites.push(site);
                 }
                 None => {
                     for &reg in cx.abi.args {
-                        if let Reaching::Value(value, at) = reaching(f, &predecessors, id, reg)
-                            && let Some(raw) = constant(f, &defs, ranges, at, value).filter(|&raw| code(raw))
-                        {
+                        let raw = ranges.register_constant(id, reg).map(|(_, raw)| raw).or_else(||
+                            match trace.reaching(id, block.insts.len(), reg, None) {
+                                Root::Value(value, at) => trace.constant(at, value),
+                                Root::Register(_) | Root::Load(_) | Root::Unknown => None,
+                            });
+                        if let Some(raw) = raw.filter(|&raw| code(raw)) {
                             facts.arguments.push((callee, reg, raw));
                         }
                     }
@@ -372,13 +439,17 @@ pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Fa
             },
             None => {
                 // The IR names the execution context separately from the target PC.
-                let context = constant(f, &defs, ranges, id, context).and_then(|c| u32::try_from(c).ok()).map(ContextId);
-                let decode = |pc: u64| context.map(|context| Address { context, pc }).filter(|&a| (cx.entry)(a));
-                let (origin, extension) = match context {
-                    Some(_) => traced(f, &defs, ranges, id, target, cx, &decode),
-                    None => (None, None),
-                };
-                facts.sites.push(IndirectSite { block: id, transfer: context.map(Transfer::Context), origin, extension });
+                let context = trace.constant(id, context).and_then(|c| u32::try_from(c).ok()).map(ContextId);
+                let mut site = IndirectSite { block: id, transfer: context.map(Transfer::Context),
+                    origin: None, extension: None, conditions: Conditions::default() };
+                if let Some(context) = context {
+                    let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
+                    trace.classify(&mut site, Root::Value(target, id), &decode);
+                    if site.origin.is_none() && let Some(fallback) = fallback() {
+                        fallback.classify(&mut site, Root::Value(target, id), &decode);
+                    }
+                }
+                facts.sites.push(site);
             }
         }
     }
@@ -403,7 +474,11 @@ fn predecessors(f: &Function) -> Vec<Vec<BlockId>> {
     let mut predecessors = vec![Vec::new(); f.blocks.len()];
     for (n, block) in f.blocks.iter().enumerate() {
         for edge in block.term.edges() {
-            predecessors[edge.block.0 as usize].push(BlockId(n as u32));
+            let preds = &mut predecessors[edge.block.0 as usize];
+            let source = BlockId(n as u32);
+            if preds.last() != Some(&source) {
+                preds.push(source);
+            }
         }
     }
     predecessors
@@ -423,19 +498,6 @@ fn entry_read(f: &Function, block: BlockId, index: usize, reg: RegId) -> bool {
 /// Whether a CFG edge enters block 0, so that it can run more than once.
 fn reentered(f: &Function) -> bool {
     f.blocks.iter().any(|b| b.term.edges().any(|e| e.block == BlockId(0)))
-}
-
-/// The entry register a value is, if it is one read directly.
-fn entry_register(f: &Function, defs: &Definitions, value: &Operand) -> Option<RegId> {
-    let Operand::Value(id) = value else { return None };
-    let &(block, index) = defs.get(id)?;
-    if let Op::ReadReg(reg, _) = f.blocks[block.0 as usize].insts[index].op
-        && entry_read(f, block, index, reg)
-    {
-        Some(reg)
-    } else {
-        None
-    }
 }
 
 /// The single entry register (and its width) a value is computed from by pure
@@ -465,12 +527,11 @@ fn single_register_root(f: &Function, defs: &Definitions, value: &Operand) -> Op
 }
 
 /// The value analysis's constant for `value`, read where it is defined.
-fn constant(f: &Function, defs: &Definitions, ranges: &ValueAnalysis, block: BlockId, value: &Operand) -> Option<u64> {
+fn constant(defs: &Definitions, ranges: &ValueAnalysis, block: BlockId, value: &Operand) -> Option<u64> {
     let at = match value {
         Operand::Imm(bits) => return Some(bits.low_u64()),
         Operand::Value(id) => defs.get(id).map_or(block, |&(at, _)| at),
     };
-    let _ = f;
     let (lo, hi) = ranges.operand(at, value)?.unsigned()?;
     (lo == hi).then_some(lo)
 }
@@ -513,119 +574,307 @@ fn mask(width: Width) -> u64 {
     u64::MAX >> (64 - u32::from(width.bits()).min(64))
 }
 
-/// What a register holds at the end of a block (just before its terminator).
-enum Reaching<'f> {
-    /// The value of its last write, in the writing block.
+// Bound each backward walk, including loop-carried register and memory versions.
+const MAX_TRACE_STEPS: usize = 128;
+
+enum Root<'f> {
     Value(&'f Operand, BlockId),
-    /// Its value at function entry.
-    Entry,
-    /// Anything else: several predecessors, a call, or a host operation that may
-    /// replace registers.
+    Register(RegId),
+    Load(Read<'f>),
     Unknown,
 }
 
-/// The value `reg` holds at the end of `block`: its last write on the unique chain of
-/// single predecessors, if no call or register-clobbering operation intervenes.
-fn reaching<'f>(f: &'f Function, predecessors: &[Vec<BlockId>], block: BlockId, reg: RegId) -> Reaching<'f> {
-    let mut block = block;
-    let mut seen = BTreeSet::new();
-    loop {
-        for inst in f.blocks[block.0 as usize].insts.iter().rev() {
-            if let Op::WriteReg(written, _) = inst.op
-                && written == reg
-            {
-                return Reaching::Value(&inst.args[0], block);
-            }
-            if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
-                return Reaching::Unknown;
-            }
-        }
-        if block == BlockId(0) {
-            // A re-entered entry block holds no entry value on its later runs.
-            return if predecessors[0].is_empty() { Reaching::Entry } else { Reaching::Unknown };
-        }
-        match predecessors[block.0 as usize].as_slice() {
-            &[previous] if seen.insert(previous)
-                && matches!(f.blocks[previous.0 as usize].term, Term::Jump(_) | Term::BranchIf { .. }) =>
-            {
-                block = previous;
-            }
-            [] | [_] | [_, _, ..] => return Reaching::Unknown,
-        }
-    }
+struct Read<'f> {
+    block: BlockId,
+    index: usize,
+    access: Access,
+    address: &'f Operand,
 }
 
-/// [`origin`], looking through one sign or zero extension of a non-constant target:
-/// the origin of the extended value, whose candidates decode after the extension.
-fn traced(
-    f: &Function, defs: &Definitions, ranges: &ValueAnalysis, block: BlockId, target: &Operand, cx: &Context<'_, '_>,
-    decode: &dyn Fn(u64) -> Option<Address>,
-) -> (Option<Origin>, Option<Extension>) {
-    let extended = match target {
-        Operand::Value(id) if constant(f, defs, ranges, block, target).is_none() => defs.get(id).and_then(|&(at, index)| {
-            let inst = &f.blocks[at.0 as usize].insts[index];
-            let (signed, to) = if let Op::SExt(to) = inst.op {
-                (true, to)
-            } else if let Op::ZExt(to) = inst.op {
-                (false, to)
-            } else {
-                return None;
-            };
-            let [inner @ Operand::Value(inner_id)] = inst.args.as_slice() else { return None };
-            let &(def_block, def_index) = defs.get(inner_id)?;
-            let from = f.blocks[def_block.0 as usize].insts[def_index].results.iter().find(|r| r.id == *inner_id)?.width;
-            Some((at, inner, Extension { signed, from, to }))
-        }),
-        Operand::Value(_) | Operand::Imm(_) => None,
-    };
-    match extended {
-        Some((at, inner, extension)) => {
-            let decode = |raw: u64| extension.apply(raw).and_then(decode);
-            (origin(f, defs, ranges, at, inner, cx, &decode), Some(extension))
-        }
-        None => (origin(f, defs, ranges, block, target, cx, decode), None),
-    }
+enum Reload<'f> {
+    Scoped(Site, i64),
+    Incoming(&'f Slot),
 }
 
-/// The origin of a target value used at the end of `block`; `decode` maps a candidate
-/// value to the known entry the site would transfer to.
-fn origin(
-    f: &Function, defs: &Definitions, ranges: &ValueAnalysis, block: BlockId, target: &Operand, cx: &Context<'_, '_>,
-    decode: &dyn Fn(u64) -> Option<Address>,
-) -> Option<Origin> {
-    if let Some(value) = constant(f, defs, ranges, block, target) {
-        return decode(value).map(Origin::Constant);
+struct Trace<'f, 'a, 'i> {
+    f: &'f Function,
+    ranges: &'f ValueAnalysis,
+    cx: &'f Context<'a, 'i>,
+    defs: &'f Definitions,
+    pred: &'f [Vec<BlockId>],
+    indexed: OnceCell<BTreeMap<Site, IndexedObservation>>,
+    reloads: OnceCell<BTreeMap<Site, Reload<'f>>>,
+    baseline: Option<&'f ValueAnalysis>,
+}
+
+impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
+    fn new(f: &'f Function, ranges: &'f ValueAnalysis, cx: &'f Context<'a, 'i>, defs: &'f Definitions, pred: &'f [Vec<BlockId>]) -> Self {
+        Self { f, ranges, cx, defs, pred,
+            indexed: OnceCell::new(), reloads: OnceCell::new(), baseline: None }
     }
-    let Operand::Value(id) = target else { return None };
-    let &(at, index) = defs.get(id)?;
-    let inst = &f.blocks[at.0 as usize].insts[index];
-    if let Op::ReadReg(reg, _) = inst.op
-        && entry_read(f, at, index, reg)
-    {
-        Some(Origin::Parameter(reg))
-    } else if let (Op::ReadMem(access), [address]) = (&inst.op, inst.args.as_slice()) {
-        loaded(Site::Inst(at, index), *access, address, at, ranges, cx, decode)
-    } else if let (Op::Binary(Binary::Rol | Binary::Ror | Binary::Shl | Binary::LShr | Binary::AShr), [value, amount]) =
-            (&inst.op, inst.args.as_slice())
-        && ranges.operand(at, amount).and_then(|v| v.unsigned()) == Some((0, 0))
-    {
-        // A rotation or shift by a proved-zero amount is the identity: ARMv4 word loads
-        // rotate by the address's low bits, which an aligned table address clears.
-        origin(f, defs, ranges, at, value, cx, decode)
-    } else {
+
+    fn abi_conditional(mut self, baseline: &'f ValueAnalysis) -> Self {
+        self.baseline = Some(baseline);
+        self
+    }
+
+    fn closed(&self, term: &Term) -> Option<&BTreeSet<RegId>> {
+        self.cx.closed_writes.get(&destination(term)?)
+    }
+
+    fn preserved(&self, term: &Term, reg: RegId) -> bool {
+        if reg == self.cx.abi.stack_pointer && self.cx.abi.call_return_stack_adjust != 0 {
+            return false;
+        }
+        self.closed(term).map_or_else(
+            || self.baseline.is_some() && self.cx.abi.callee_saved.contains(&reg),
+            |written| !written.contains(&reg),
+        )
+    }
+
+    fn conditional(&self) -> Option<ValueAnalysis> {
+        let abi = self.cx.abi;
+        if !self.f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && self.closed(&b.term).is_none()) {
+            return None;
+        }
+        let kept = |term: &Term, reg| self.closed(term).map_or_else(
+            || abi.callee_saved.contains(&reg),
+            |written| !written.contains(&reg),
+        );
+        value::analyze_registers(self.f, self.cx.image, abi, None, Some(&kept)).ok()
+    }
+
+    fn constant(&self, block: BlockId, arg: &Operand) -> Option<u64> {
+        constant(self.defs, self.ranges, block, arg)
+    }
+
+    /// The exact reaching register value on a straight predecessor chain. For
+    /// multi-path constants (including loop invariants) use value analysis instead.
+    fn reaching(&self, mut block: BlockId, mut end: usize, reg: RegId, width: Option<Width>) -> Root<'f> {
+        for _ in 0..MAX_TRACE_STEPS {
+            let body = &self.f.blocks[block.0 as usize];
+            for inst in body.insts[..end].iter().rev() {
+                if let Op::WriteReg(written, w) = inst.op && written == reg {
+                    return if width.is_none_or(|read| read == w) {
+                        Root::Value(&inst.args[0], block)
+                    } else { Root::Unknown };
+                }
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    return Root::Unknown;
+                }
+            }
+            if block == BlockId(0) {
+                return if self.pred[0].is_empty() { Root::Register(reg) } else { Root::Unknown };
+            }
+            let &[previous] = self.pred[block.0 as usize].as_slice() else { return Root::Unknown };
+            let previous_body = &self.f.blocks[previous.0 as usize];
+            if matches!(previous_body.term, Term::Call { .. }) && !self.preserved(&previous_body.term, reg) {
+                return Root::Unknown;
+            }
+            block = previous;
+            end = previous_body.insts.len();
+        }
+        Root::Unknown
+    }
+
+    fn same_address(&self, a: &Operand, b: &Operand) -> bool {
+        if a == b { return true; }
+        let defining = |operand: &Operand| {
+            let Operand::Value(id) = operand else { return None };
+            let &(block, index) = self.defs.get(id)?;
+            let inst = &self.f.blocks[block.0 as usize].insts[index];
+            (inst.results.len() == 1 && inst.op.is_total_pure()).then_some(inst)
+        };
+        defining(a).zip(defining(b)).is_some_and(|(a, b)| a.op == b.op && a.args == b.args)
+    }
+
+    fn reload(&self, read: Site, access: Access) -> Option<(Site, i64)> {
+        let Site::Inst(mut block, mut end) = read else { return None };
+        let frame = self.cx.frame?;
+        let reloads = self.reloads.get_or_init(|| {
+            let mut reads = BTreeMap::new();
+            for slot in frame.slots.values().filter(|slot| slot.kind == SlotKind::Incoming) {
+                reads.extend(slot.reads.iter().map(|&read| (read, Reload::Incoming(slot))));
+            }
+            for web in frame.scoped.iter().filter(|web| !web.has_entry) {
+                if let &[write] = web.writes.as_slice() {
+                    reads.extend(web.reads.iter().map(|&read| (read, Reload::Scoped(write, web.offset))));
+                }
+            }
+            reads
+        });
+        // Incoming home/argument slots are not private across calls. A local
+        // store still reaches a subsequent read with no intervening write or host
+        // event, even when the frame cannot form a private web for that slot.
+        let slot = match *reloads.get(&read)? {
+            Reload::Scoped(write, offset) => return Some((write, offset)),
+            Reload::Incoming(slot) => slot,
+        };
+        let address = &self.f.blocks[block.0 as usize].insts[end].args[0];
+        for _ in 0..MAX_TRACE_STEPS {
+            let body = &self.f.blocks[block.0 as usize];
+            for (index, inst) in body.insts[..end].iter().enumerate().rev() {
+                if matches!(inst.op, Op::WriteMem(_)) {
+                    let site = Site::Inst(block, index);
+                    return (slot.width == access.width && slot.writes.binary_search(&site).is_ok()
+                        && self.same_address(address, &inst.args[0]))
+                        .then_some((site, slot.offset));
+                }
+                if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    return None;
+                }
+            }
+            if block == BlockId(0) { return None; }
+            let &[previous] = self.pred[block.0 as usize].as_slice() else { return None };
+            let previous_body = &self.f.blocks[previous.0 as usize];
+            if matches!(previous_body.term, Term::Call { .. }) { return None; }
+            block = previous;
+            end = previous_body.insts.len();
+        }
         None
     }
+
+    fn root<'s>(&'s self, block: BlockId, value: &'s Operand) -> (Root<'s>, Option<Extension>, Conditions) {
+        let mut root = Root::Value(value, block);
+        let mut extension = None;
+        let mut conditions = Conditions { open_call_preservation: self.baseline.is_some(), stack_frame: false };
+        for _ in 0..MAX_TRACE_STEPS {
+            let Root::Value(operand, block) = root else { return (root, extension, conditions) };
+            if self.constant(block, operand).is_some() {
+                return (root, extension, conditions);
+            }
+            let Operand::Value(id) = operand else { break };
+            let Some(&(at, index)) = self.defs.get(id) else { break };
+            let inst = &self.f.blocks[at.0 as usize].insts[index];
+            let site = Site::Inst(at, index);
+            match (&inst.op, inst.args.as_slice()) {
+                (Op::ReadReg(reg, width), []) => root = self.reaching(at, index, *reg, Some(*width)),
+                (Op::ReadMem(access), [address]) => {
+                    root = Root::Load(Read { block: at, index, access: *access, address });
+                    if let Some((Site::Inst(from, write), offset)) = self.reload(site, *access)
+                        && self.ranges.dominates(from.0 as usize, at.0 as usize)
+                        && (from != at || write < index)
+                    {
+                        let store = &self.f.blocks[from.0 as usize].insts[write];
+                        let Op::WriteMem(stored) = store.op else { break };
+                        let bytes = stored.width.bits() / 8;
+                        let aligned = |align: u16| {
+                            let required = align.max(bytes);
+                            self.cx.abi.stack_alignment >= required && offset.rem_euclid(i64::from(required)) == 0
+                        };
+                        if stored.width == access.width && stored.endian == access.endian
+                            && stored.width.bits().is_multiple_of(8) && bytes.is_power_of_two()
+                            && aligned(stored.align) && aligned(access.align)
+                        {
+                            root = Root::Value(&store.args[1], from);
+                            conditions.stack_frame = true;
+                        }
+                    }
+                }
+                (Op::SExt(to) | Op::ZExt(to) | Op::Trunc(to), [inner]) => {
+                    let from = if matches!(inst.op, Op::Trunc(_)) {
+                        *to
+                    } else if let Some(value) = self.ranges.operand(at, inner) {
+                        value.width()
+                    } else { break };
+                    let inner_ext = Extension { from, to: *to, signed: matches!(inst.op, Op::SExt(_)) };
+                    extension = match extension {
+                        Some(outer) => match compose(outer, inner_ext) { Some(ext) => Some(ext), None => break },
+                        None => Some(inner_ext),
+                    };
+                    root = Root::Value(inner, at);
+                }
+                (Op::Binary(Binary::Rol | Binary::Ror | Binary::Shl | Binary::LShr | Binary::AShr), [value, amount])
+                    if self.ranges.operand(at, amount).and_then(|v| v.unsigned()) == Some((0, 0)) =>
+                {
+                    root = Root::Value(value, at);
+                }
+                _ => break,
+            }
+        }
+        (Root::Unknown, extension, conditions)
+    }
+
+    fn indexed(&self, site: Site) -> Option<&IndexedObservation> {
+        let preserved = |term: &Term, reg| self.preserved(term, reg);
+        self.indexed.get_or_init(|| stride::recover_verified(self.f, self.ranges, self.cx.abi, Some(&preserved))
+            .1.into_iter().map(|obs| (obs.access.site, obs)).collect()).get(&site)
+    }
+
+    fn classify(&self, site: &mut IndirectSite, start: Root<'f>, decode: &dyn Fn(u64) -> Option<Address>) {
+        let (root, extension, mut conditions) = match start {
+            Root::Value(value, block) => self.root(block, value),
+            root @ (Root::Register(_) | Root::Load(_) | Root::Unknown) =>
+                (root, None, Conditions { open_call_preservation: self.baseline.is_some(), stack_frame: false }),
+        };
+        let decode = |raw| match extension {
+            Some(ext) => ext.apply(raw).and_then(decode),
+            None => decode(raw),
+        };
+        let mut origin = match root {
+            Root::Value(value, at) => self.constant(at, value).and_then(decode).map(Origin::Constant),
+            Root::Register(reg) => Some(Origin::Parameter(reg)),
+            Root::Load(read) => {
+                let block = read.block;
+                let at = Site::Inst(block, read.index);
+                let indexed = (self.cx.indexed)(at).or_else(|| {
+                    let baseline = self.baseline?;
+                    let obs = self.indexed(at)?;
+                    // This pass adds ABI-derived bases, not unrelated table
+                    // guesses that also could have been made without a call.
+                    if constant(self.defs, baseline, block, &obs.access.base).is_some() { return None; }
+                    let base = obs.constant_base?;
+                    (obs.access.arithmetic == AddressArithmetic::Native && obs.access.stride > 0).then(|| Indexed {
+                        base: base.wrapping_add_signed(obs.access.offset),
+                        stride: obs.access.stride.unsigned_abs(),
+                        bounds: obs.access.count_bound,
+                    })
+                });
+                loaded(read, self.ranges, self.cx, indexed, &decode).or_else(|| {
+                    let obs = self.indexed(at)?;
+                    let (root, base_extension, base_conditions) = self.root(block, &obs.access.base);
+                    let Root::Register(register) = root else { return None };
+                    conditions.stack_frame |= base_conditions.stack_frame;
+                    Some(Origin::ParameterTable(ParameterTable {
+                        register, base_extension, offset: obs.access.offset, stride: obs.access.stride,
+                        arithmetic: obs.access.arithmetic,
+                    }))
+                })
+            }
+            Root::Unknown => None,
+        };
+        if let Some(Origin::Table { exhaustive, .. }) = &mut origin && !conditions.is_empty() {
+            *exhaustive = false;
+        }
+        if origin.is_some() || self.baseline.is_none() {
+            site.origin = origin;
+            site.extension = extension;
+            site.conditions = conditions;
+        }
+    }
+}
+
+/// Compose low-bit projections when the result is still one scalar conversion.
+fn compose(outer: Extension, inner: Extension) -> Option<Extension> {
+    if outer.from <= inner.from {
+        return Some(outer);
+    }
+    if !inner.signed || outer.signed || outer.from == outer.to {
+        return Some(Extension { signed: inner.signed, from: inner.from, to: outer.to });
+    }
+    None
 }
 
 /// The origin of a value loaded from `address` with `access` at `site`.
 fn loaded(
-    site: Site, access: Access, address: &Operand, block: BlockId, ranges: &ValueAnalysis, cx: &Context<'_, '_>,
-    decode: &dyn Fn(u64) -> Option<Address>,
+    Read { block, index, access, address }: Read<'_>, ranges: &ValueAnalysis, cx: &Context<'_, '_>,
+    indexed: Option<Indexed>, decode: &dyn Fn(u64) -> Option<Address>,
 ) -> Option<Origin> {
+    let site = Site::Inst(block, index);
     let cell = |base: u64| Location::of(base, 0, Some(1), access);
     let read_only = |addr: u64| cx.image.and_then(|image| image.read(addr, access)).map(|value| value.low_u64());
     let width = ranges.operand(block, address)?.width();
-    if let Some(indexed) = (cx.indexed)(site) {
+    if let Some(indexed) = indexed {
         let (location, addresses) = indexed_location(indexed, width, access)?;
         let readable: Vec<Option<u64>> = addresses.iter().map(|&a| read_only(a)).collect();
         if readable.iter().all(Option::is_none) {

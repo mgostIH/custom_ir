@@ -647,7 +647,7 @@ impl Report<'_> {
             rows(out, &fields.strided, ITEMS, "    ", |out, (&stride, fields)| {
                 writeln!(out, "    pointee stride {stride:+}")?;
                 rows(out, fields, ITEMS, "    ", |out, (&(offset, width), access)| {
-                    self.global_access(out, &format!("{} {width}", off(offset)), access, |p| self.strided_payload(p))
+                    self.global_access(out, &format!("{} {width}", off(offset)), access, |p| self.strided_payload(&p.observation))
                 })
             })
         })

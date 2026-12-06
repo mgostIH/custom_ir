@@ -71,8 +71,9 @@ pub(crate) fn with_sources(
     entry: Address,
     units: &BTreeMap<Address, Lifted>,
     image: &ir_passes::ReadOnlyImage<'_>,
+    link_static: impl Fn(Address, BlockId) -> bool,
 ) -> Result<Linked, String> {
-    let (mut function, source, locations) = ir_passes::cfg::link_with_sources(entry, units)?;
+    let (mut function, source, locations) = ir_passes::cfg::link_with_sources(entry, units, link_static)?;
     let view = ir_passes::canonicalize_with_sources(&mut function, &source, image)?;
     Ok(Linked {
         function,

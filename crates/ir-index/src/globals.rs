@@ -77,7 +77,6 @@ impl Form {
             last: a.max(b),
             step: u128::from(access.stride.unsigned_abs()),
             width: byte_width(access.width),
-            limit: modulus as u128,
         })
     }
 }
@@ -92,9 +91,10 @@ fn byte_width(bits: u16) -> u128 {
     u128::from(bits.div_ceil(8))
 }
 
-fn byte_range(base: u64, width: u16, address_bits: u16) -> Range<u128> {
+fn byte_range(base: u64, width: u16) -> Range<u128> {
     let start = u128::from(base);
-    start..(start + byte_width(width)).min(1u128 << address_bits)
+    // Modular address arithmetic determines the start, before byte addressing.
+    start..(start + byte_width(width)).min(1u128 << 64)
 }
 
 #[derive(Clone, Copy)]
@@ -103,12 +103,11 @@ pub(super) struct Progression {
     last: u128,
     step: u128,
     width: u128,
-    limit: u128,
 }
 
 impl Progression {
     pub(super) fn envelope(self) -> Range<u128> {
-        self.first..(self.last + self.width).min(self.limit)
+        self.first..(self.last + self.width).min(1u128 << 64)
     }
 
     pub(super) fn intersects(self, range: &Range<u128>) -> bool {
@@ -168,7 +167,7 @@ pub(super) struct Cell(pub u64, pub u16, pub u16);
 
 impl Cell {
     pub(super) fn storage(self) -> Range<u128> {
-        byte_range(self.0, self.1, self.2)
+        byte_range(self.0, self.1)
     }
 }
 
@@ -190,7 +189,7 @@ pub(super) struct Observation<'a> {
 impl Observation<'_> {
     pub(super) fn bytes(&self) -> Option<Range<u128>> {
         match self.coordinate {
-            Coordinate::Direct { start } => Some(byte_range(start, self.access.width, self.access.address_bits)),
+            Coordinate::Direct { start } => Some(byte_range(start, self.access.width)),
             Coordinate::Cell(_) | Coordinate::Table { .. } => None,
         }
     }
