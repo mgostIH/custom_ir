@@ -17,6 +17,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, Write},
+    ops::Range,
 };
 
 /// Architecture-specific name lookup for a known absolute access, with no inference
@@ -116,6 +117,127 @@ pub struct FunctionSummary {
     pub caller_dead: Vec<u16>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unknown_callers: bool,
+    /// Bottom-up: register values proved at every modeled return to the
+    /// caller, for any caller and entry state, under the index's contracts.
+    /// An absent register is unconstrained; traps and nonreturning paths say nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<RegisterFact>,
+    /// The incoming link-mode bit `returns` is conditional on, when some
+    /// return is an exit only in that mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns_mode: Option<bool>,
+    /// Top-down: what reachable known direct call sites hold in this
+    /// function's input registers. Evidence about those sites, never a fact
+    /// about the function: its other callers are unknown, and no analysis of
+    /// its body used these values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_arguments: Vec<CallerArgument>,
+    /// Some known caller failed analysis or transfers here through a computed
+    /// target, so `caller_arguments` omits its sites even among known callers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub caller_arguments_incomplete: bool,
+}
+
+/// One register's abstract value: inclusive unsigned and two's-complement
+/// bounds and masks of bits known zero and known one, all in `bits` bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterFact {
+    pub register: u16,
+    pub bits: u16,
+    pub unsigned: (u64, u64),
+    pub signed: (i64, i64),
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub known_zero: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub known_one: u64,
+}
+
+impl RegisterFact {
+    pub fn new(register: u16, value: ir_analysis::value::AbsVal) -> Option<Self> {
+        let (zero, one) = value.known_bits()?;
+        Some(Self { register, bits: value.width().bits(), unsigned: value.unsigned()?, signed: value.signed()?,
+            known_zero: zero, known_one: one })
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let mask = if (1..=64).contains(&self.bits) { u64::MAX >> (64 - self.bits) } else { return Err("invalid register width") };
+        if self.unsigned.0 > self.unsigned.1 || self.unsigned.1 > mask || self.signed.0 > self.signed.1
+            || self.known_zero & self.known_one != 0 || (self.known_zero | self.known_one) & !mask != 0
+        {
+            return Err("inconsistent register bounds");
+        }
+        Ok(())
+    }
+}
+
+/// Distinct exact constants kept per caller-argument register.
+pub const MAX_ARGUMENT_CONSTANTS: usize = 16;
+/// Distinct pointer origins kept per caller-argument register.
+pub const MAX_ARGUMENT_ORIGINS: usize = 8;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerArgument {
+    pub register: u16,
+    /// Reachable known direct call sites observed for this register.
+    pub sites: u32,
+    /// The join over all of those sites; absent when a site's value is
+    /// untracked or the sites disagree on the register's width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<RegisterFact>,
+    /// Distinct exact constants among the sites, ascending, at most
+    /// [`MAX_ARGUMENT_CONSTANTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub constants_truncated: bool,
+    /// Sites whose value is not one exact constant.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nonconstant_sites: u32,
+    /// Distinct origins of non-constant values, at most [`MAX_ARGUMENT_ORIGINS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<ArgumentOrigin>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub origins_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    /// The pointer-width word loaded from the cell at `base`, plus `offset`.
+    LoadedWord,
+    /// The caller's own entry value of `register`, plus `offset`: a forwarded parameter.
+    CallerParameter,
+    /// An address in the caller's stack frame.
+    CallerFrame,
+    /// An element address of a strided sequence whose zero-index address is
+    /// `base`. Kept only for registers the callee's types use as a pointer:
+    /// elsewhere the same sum is index arithmetic on a scalar. The element
+    /// kinds sort last, so the origin cap drops them first.
+    GlobalElement,
+    /// An element address of a strided sequence in the pointee of the cell at
+    /// `base`, under the same condition.
+    CellElement,
+}
+
+/// Where a non-constant argument value came from at known call sites.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArgumentOrigin {
+    pub kind: OriginKind,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub base: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub register: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stride: i64,
+    /// Inclusive index bounds joined over the sites, when every site has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<(u64, u64)>,
+    pub sites: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -260,6 +382,49 @@ mod ports {
 }
 
 impl FunctionSummary {
+    /// Return values and caller argument evidence are well formed, and only a
+    /// snapshot new enough to define them, of an analyzed function, has any.
+    fn validate_values(&self, version: u32) -> Result<(), String> {
+        let any = !self.returns.is_empty() || self.returns_mode.is_some()
+            || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
+        if !any {
+            return Ok(());
+        }
+        if version < GENERAL_DELEGATION {
+            return Err(format!("index version {version} cannot carry interprocedural register values"));
+        }
+        let invalid = |what: &str| format!("register values of {}: {what}", self.entry);
+        if self.failure.is_some() {
+            return Err(invalid("a failed function certifies none"));
+        }
+        if !self.returns.is_sorted_by(|a, b| a.register < b.register) || (self.returns.is_empty() && self.returns_mode.is_some()) {
+            return Err(invalid("returns are not one fact per register"));
+        }
+        if !self.caller_arguments.is_sorted_by(|a, b| a.register < b.register)
+            || (self.caller_arguments.is_empty() && self.caller_arguments_incomplete)
+        {
+            return Err(invalid("caller arguments are not one summary per register"));
+        }
+        for fact in self.returns.iter().chain(self.caller_arguments.iter().filter_map(|a| a.value.as_ref())) {
+            fact.validate().map_err(invalid)?;
+        }
+        for argument in &self.caller_arguments {
+            let constants = &argument.constants;
+            let exact = u32::try_from(constants.len()).unwrap_or(u32::MAX);
+            if argument.sites == 0 || argument.nonconstant_sites > argument.sites
+                || argument.value.is_some_and(|value| value.register != argument.register)
+                || constants.len() > MAX_ARGUMENT_CONSTANTS || !constants.is_sorted_by(|a, b| a < b)
+                || (exact > argument.sites - argument.nonconstant_sites && !argument.constants_truncated)
+                || argument.origins.len() > MAX_ARGUMENT_ORIGINS || !argument.origins.is_sorted_by(|a, b| a < b)
+                || argument.origins.iter().any(|origin| origin.sites == 0
+                    || origin.bounds.is_some_and(|(lo, hi)| lo > hi || origin.stride == 0))
+            {
+                return Err(invalid("inconsistent caller argument summary"));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `via_call` evidence is a subset, from the typed field or, for a
     /// snapshot written before it existed, a [`VIA_CALL_TRUNCATED`] diagnostic.
     pub fn via_call_truncated(&self) -> bool {
@@ -491,27 +656,118 @@ fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
     (Cow::Owned(fitted), trailer)
 }
 
-fn next_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, remaining: &mut usize, line: usize) -> Result<Option<OwnedRecord>, String> {
-    if line > MAX_INDEX_RECORDS {
-        return Err("index exceeds total record limit".into());
+/// Framed bytes parsed as one batch.
+const BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Why framing stopped after the lines already queued.
+enum Stop {
+    Io(String),
+    /// The next line would exceed the record count; none of it was read.
+    Records,
+    /// A malformed or oversized line whose bytes are present.
+    Frame(String),
+}
+
+/// Index lines framed sequentially under the byte and record limits, then
+/// parsed a batch at a time on several threads. Records and errors surface in
+/// the order a one-line-at-a-time reader meets them.
+struct Records<R> {
+    input: R,
+    line: usize,
+    remaining: usize,
+    /// Each parsed line with the byte budget left after it.
+    ready: std::collections::VecDeque<(Result<OwnedRecord, String>, usize)>,
+    stop: Option<Stop>,
+    end: bool,
+}
+
+impl<R: BufRead> Records<R> {
+    fn new(input: R) -> Self {
+        // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
+        // trailer may use the extra allowance.
+        Self { input, line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None, end: false }
     }
-    buffer.clear();
-    loop {
-        let chunk = input.fill_buf().map_err(|e| e.to_string())?;
-        if chunk.is_empty() {
-            return if buffer.is_empty() { Ok(None) } else { Err(format!("unterminated index record at line {line}")) };
+
+    fn next(&mut self) -> Result<Option<(OwnedRecord, usize)>, String> {
+        loop {
+            if let Some((record, remaining)) = self.ready.pop_front() {
+                return record.map(|record| Some((record, remaining)));
+            }
+            match self.stop.take() {
+                Some(Stop::Io(error) | Stop::Frame(error)) => return Err(error),
+                Some(Stop::Records) => return Err("index exceeds total record limit".into()),
+                None if self.end => return Ok(None),
+                None => self.fill(),
+            }
         }
-        let newline = chunk.iter().position(|&b| b == b'\n');
-        let count = newline.map_or(chunk.len(), |n| n + 1);
-        if count > MAX_RECORD_BYTES - buffer.len() {
-            return Err(format!("index record exceeds byte limit at line {line}"));
+    }
+
+    /// Whether any byte follows the records returned so far.
+    fn trailing(&mut self) -> Result<bool, String> {
+        if !self.ready.is_empty() {
+            return Ok(true);
         }
-        *remaining = remaining.checked_sub(count).ok_or("index exceeds total byte limit")?;
-        buffer.extend_from_slice(&chunk[..count]);
-        input.consume(count);
-        if newline.is_some() {
-            return serde_json::from_slice(buffer).map(Some).map_err(|e| format!("index line {line}: {e}"));
+        match self.stop.take() {
+            Some(Stop::Io(error)) => Err(error),
+            Some(Stop::Frame(_)) => Ok(true),
+            Some(Stop::Records) | None if self.end => Ok(false),
+            Some(Stop::Records) | None => Ok(!self.input.fill_buf().map_err(|e| e.to_string())?.is_empty()),
         }
+    }
+
+    fn fill(&mut self) {
+        let mut bytes = Vec::new();
+        let mut lines = Vec::new();
+        'batch: while bytes.len() < BATCH_BYTES {
+            if self.line > MAX_INDEX_RECORDS {
+                self.stop = Some(Stop::Records);
+                break;
+            }
+            let start = bytes.len();
+            loop {
+                let stop = match self.input.fill_buf() {
+                    Err(error) => Stop::Io(error.to_string()),
+                    Ok([]) if bytes.len() == start => {
+                        self.end = true;
+                        break 'batch;
+                    }
+                    Ok([]) => Stop::Frame(format!("unterminated index record at line {}", self.line)),
+                    Ok(chunk) => {
+                        let newline = chunk.iter().position(|&b| b == b'\n');
+                        let count = newline.map_or(chunk.len(), |n| n + 1);
+                        if count > MAX_RECORD_BYTES - (bytes.len() - start) {
+                            Stop::Frame(format!("index record exceeds byte limit at line {}", self.line))
+                        } else if let Some(left) = self.remaining.checked_sub(count) {
+                            self.remaining = left;
+                            bytes.extend_from_slice(&chunk[..count]);
+                            self.input.consume(count);
+                            if newline.is_none() { continue; }
+                            lines.push((start..bytes.len(), self.line, left));
+                            self.line += 1;
+                            break;
+                        } else {
+                            Stop::Frame("index exceeds total byte limit".into())
+                        }
+                    }
+                };
+                self.stop = Some(stop);
+                break 'batch;
+            }
+        }
+        let parse = |(range, line, _): &(Range<usize>, usize, usize)| {
+            serde_json::from_slice::<OwnedRecord>(&bytes[range.clone()]).map_err(|e| format!("index line {line}: {e}"))
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(lines.len() / 64 + 1);
+        let parsed: Vec<_> = if threads == 1 {
+            lines.iter().map(parse).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = lines.chunks(lines.len().div_ceil(threads))
+                    .map(|chunk| scope.spawn(|| chunk.iter().map(parse).collect::<Vec<_>>())).collect();
+                workers.into_iter().flat_map(|worker| worker.join().expect("index record parser panicked")).collect()
+            })
+        };
+        self.ready.extend(parsed.into_iter().zip(lines.iter().map(|&(_, _, remaining)| remaining)));
     }
 }
 
@@ -578,15 +834,12 @@ impl Index {
         }
     }
 
-    fn read_jsonl(mut input: impl BufRead) -> Result<Self, String> {
-        let mut buffer = Vec::new();
-        // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
-        // trailer may use the extra allowance.
-        let mut remaining = MAX_INDEX_BYTES + TRAILER_ALLOWANCE;
+    fn read_jsonl(input: impl BufRead) -> Result<Self, String> {
+        let mut records = Records::new(input);
         let within_rows = |remaining: usize| {
             if remaining < TRAILER_ALLOWANCE { Err("index exceeds total byte limit".to_owned()) } else { Ok(()) }
         };
-        let Some(Record::Header { version, header, annotations }) = next_record(&mut input, &mut buffer, &mut remaining, 1)? else {
+        let Some((Record::Header { version, header, annotations }, remaining)) = records.next()? else {
             return Err("missing index header".into());
         };
         within_rows(remaining)?;
@@ -595,16 +848,19 @@ impl Index {
         }
         let mut index = Self { header, annotations, ..Self::default() };
         for line in 2.. {
-            match next_record(&mut input, &mut buffer, &mut remaining, line)? {
-                Some(Record::Object { data }) => {
+            let Some((record, remaining)) = records.next()? else {
+                return Err("missing index trailer".into());
+            };
+            match record {
+                Record::Object { data } => {
                     within_rows(remaining)?;
                     index.objects.push(data);
                 }
-                Some(Record::Function { data }) => {
+                Record::Function { data } => {
                     within_rows(remaining)?;
                     index.functions.push(data);
                 }
-                Some(Record::End { objects, functions, delegation_truncated }) => {
+                Record::End { objects, functions, delegation_truncated } => {
                     if objects != index.objects.len() || functions != index.functions.len() {
                         return Err("index trailer counts do not match records".into());
                     }
@@ -630,14 +886,13 @@ impl Index {
                             }
                         }
                     }
-                    if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+                    if records.trailing()? {
                         return Err("unexpected bytes after index trailer".into());
                     }
                     index.validate(version)?;
                     return Ok(index);
                 }
-                Some(Record::Header { .. }) => return Err(format!("unexpected index header at line {line}")),
-                None => return Err("missing index trailer".into()),
+                Record::Header { .. } => return Err(format!("unexpected index header at line {line}")),
             }
         }
         unreachable!()
@@ -663,6 +918,7 @@ impl Index {
             for access in &function.accesses {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
             }
+            function.validate_values(version)?;
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
             let mut seen = BTreeSet::new();

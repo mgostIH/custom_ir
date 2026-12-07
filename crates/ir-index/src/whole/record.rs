@@ -10,9 +10,9 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, RegionBase, RegionEffects, Truncation}, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, Place, RegionBase, RegionEffects, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::{Accesses, Globals};
-use crate::{Access, DelegatedAccess, EffectFlags, FunctionSummary, VIA_CALL_TRUNCATED};
+use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, OriginKind, RegisterFact, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
 /// Delegated witnesses kept per function. Each is a few hundred JSON bytes, so
@@ -36,6 +36,97 @@ fn bounded_witnesses(witnesses: &BTreeSet<GroundedAccess>) -> (Vec<&GroundedAcce
     ranked.truncate(MAX_DELEGATED_WITNESSES);
     ranked.sort_unstable_by_key(|&(_, order, _)| order);
     (ranked.into_iter().map(|(_, _, w)| w).collect(), omitted)
+}
+
+/// One input register of a callee across its reachable known direct call
+/// sites. Kept sets are the smallest keys, so they do not depend on the order
+/// in which callers were analyzed.
+#[derive(Default)]
+pub(super) struct ArgumentUse {
+    sites: u32,
+    /// `None` before any site; `Some(None)` once a site was untracked or the
+    /// widths disagreed.
+    value: Option<Option<AbsVal>>,
+    constants: BTreeSet<u64>,
+    constants_truncated: bool,
+    nonconstant: u32,
+    /// Sites and joined index bounds per origin; bounds end once a site has none.
+    origins: BTreeMap<ArgumentOrigin, (u32, Option<(u64, u64)>)>,
+    origins_truncated: bool,
+}
+
+impl ArgumentUse {
+    pub(super) fn observe(&mut self, value: Option<AbsVal>, place: Option<Place>) {
+        let value = value.filter(|value| *value != AbsVal::top(value.width()) && value.width().bits() <= 64);
+        self.sites = self.sites.saturating_add(1);
+        self.value = Some(match (self.value, value) {
+            (None, value) => value,
+            (Some(Some(prior)), Some(next)) if prior.width() == next.width() => Some(prior.join(next)),
+            (Some(_), _) => None,
+        });
+        let exact = value.and_then(AbsVal::unsigned).filter(|(lo, hi)| lo == hi).map(|(lo, _)| lo)
+            .or_else(|| place.and_then(|place| match (place.base, place.stride) {
+                (RegionBase::Global(address), None) => Some(address),
+                _ => None,
+            }));
+        if let Some(constant) = exact {
+            self.constants.insert(constant);
+            if self.constants.len() > MAX_ARGUMENT_CONSTANTS {
+                self.constants.pop_last();
+                self.constants_truncated = true;
+            }
+            return;
+        }
+        self.nonconstant = self.nonconstant.saturating_add(1);
+        let Some((origin, bounds)) = place.and_then(origin) else { return };
+        if let Some((sites, joined)) = self.origins.get_mut(&origin) {
+            *sites = sites.saturating_add(1);
+            *joined = joined.zip(bounds).map(|((lo, hi), (a, b))| (lo.min(a), hi.max(b)));
+        } else {
+            self.origins.insert(origin, (1, bounds));
+            if self.origins.len() > MAX_ARGUMENT_ORIGINS {
+                self.origins.pop_last();
+                self.origins_truncated = true;
+            }
+        }
+    }
+
+    /// `pointer`: the callee's types use the register as a pointer, so a
+    /// strided sum passed in it is an element address.
+    pub(super) fn finish(&self, register: u16, pointer: bool) -> CallerArgument {
+        let element = |origin: &ArgumentOrigin| matches!(origin.kind, OriginKind::GlobalElement | OriginKind::CellElement);
+        CallerArgument {
+            register,
+            sites: self.sites,
+            value: self.value.flatten().and_then(|value| RegisterFact::new(register, value)),
+            constants: self.constants.iter().copied().collect(),
+            constants_truncated: self.constants_truncated,
+            nonconstant_sites: self.nonconstant,
+            origins: self.origins.iter().filter(|(origin, _)| pointer || !element(origin))
+                .map(|(&origin, &(sites, bounds))| ArgumentOrigin { sites, bounds, ..origin }).collect(),
+            origins_truncated: self.origins_truncated,
+        }
+    }
+}
+
+/// The origin a non-constant argument place names, keyed without its site
+/// count or index bounds, and those bounds. A word sum with no single logical
+/// displacement, and an index over a register or frame base, name none.
+fn origin(place: Place) -> Option<(ArgumentOrigin, Option<(u64, u64)>)> {
+    let key = |kind, base, register, offset: i64| ArgumentOrigin {
+        kind, base, register, offset, stride: place.stride.map_or(0, |stride| stride.step), bounds: None, sites: 0,
+    };
+    let bounds = place.stride.and_then(|stride| stride.index_bounds);
+    let offset = place.arithmetic.object_offset(place.offset);
+    Some((match (place.base, place.stride) {
+        (RegionBase::Loaded(cell), None) => key(OriginKind::LoadedWord, cell.address, 0, offset?),
+        (RegionBase::Loaded(cell), Some(_)) => key(OriginKind::CellElement, cell.address, 0, offset?),
+        (RegionBase::Global(address), Some(_)) => key(OriginKind::GlobalElement, address, 0, offset?),
+        (RegionBase::Register(reg), None) => key(OriginKind::CallerParameter, 0, reg.0, offset?),
+        (RegionBase::Stack, None) => key(OriginKind::CallerFrame, 0, 0, 0),
+        (RegionBase::Global(_), None) | (RegionBase::Register(_) | RegionBase::Stack, Some(_))
+        | (RegionBase::Parameter(_), _) => return None,
+    }, bounds))
 }
 
 fn source(sources: &BTreeMap<Address, Provenance>, owner: Address, site: Site) -> Option<Pc> {
@@ -374,6 +465,7 @@ pub(super) fn summarize(
                 was already incomplete (its own walk budget or the per-summary export cap); recorded witnesses are a subset")),
             None => {}
         }
+        let returned = analysis.return_values.get(&entry);
         let exported = local.export_omits();
         if exported != 0 {
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: callers see {} of {} parameter witnesses \
@@ -409,6 +501,10 @@ pub(super) fn summarize(
                     leaf_source: witness.leaf.source.map(Pc::from),
                 })
             }).collect(),
+            returns: returned.map_or_else(Vec::new, |values| {
+                values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
+            }),
+            returns_mode: returned.and_then(|values| values.mode()),
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,

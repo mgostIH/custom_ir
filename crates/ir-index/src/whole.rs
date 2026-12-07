@@ -359,6 +359,9 @@ impl CatalogEntry {
 
     fn failed(&mut self, why: String) {
         self.wire.failure = Some(why);
+        // A failed function certifies no register value.
+        self.wire.returns.clear();
+        self.wire.returns_mode = None;
         self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;
         self.wire.effects.unknown_read = true;
@@ -620,6 +623,7 @@ fn finalize(
     mut catalog: Vec<CatalogEntry>,
     indices: &BTreeMap<Address, usize>,
     caller_use: &BTreeMap<Address, CallerUse>,
+    caller_arguments: &BTreeMap<Address, BTreeMap<u16, record::ArgumentUse>>,
     shared: &Times,
     mut profile: RunProfile,
 ) -> (Vec<FunctionSummary>, RunProfile) {
@@ -635,6 +639,15 @@ fn finalize(
         if let Some(uses) = caller_use.get(&item.wire.entry.into()) && uses.known && !uses.incomplete {
             item.wire.caller_dead = item.wire.outputs.iter().copied()
                 .filter(|r| !uses.observed.contains(r)).collect();
+        }
+        // Evidence about the known sites only: the function's own summary was
+        // complete before any caller was read and is not revisited here.
+        if item.wire.failure.is_none() && let Some(arguments) = caller_arguments.get(&item.wire.entry.into()) {
+            let pointer = |reg| item.wire.input_types.get(&reg).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code"));
+            item.wire.caller_arguments = item.wire.inputs.iter()
+                .filter_map(|&reg| Some(arguments.get(&reg)?.finish(reg, pointer(reg)))).collect();
+            item.wire.caller_arguments_incomplete = !item.wire.caller_arguments.is_empty()
+                && caller_use.get(&item.wire.entry.into()).is_none_or(|uses| uses.incomplete);
         }
         for edge in std::mem::take(&mut item.edges) {
             let mut wire = edge.wire;
@@ -910,6 +923,7 @@ fn build_cached(
     }
     let mut imports = BTreeMap::<Address, Effects>::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
+    let mut caller_arguments = BTreeMap::<Address, BTreeMap<u16, record::ArgumentUse>>::new();
     for item in &catalog {
         // Continuation reads at computed-call sites, and at transfers whose target is
         // only witnessed or hinted as an entry, are not aggregated (as at indirect sites
@@ -933,6 +947,8 @@ fn build_cached(
         profile.largest_scc = profile.largest_scc.max(members.len());
         let wanted = members.iter().filter(|&&i| needed[i] != 0).map(|&i| addresses[i]).collect();
         let mut exports = BTreeMap::new();
+        // Call-site register evidence of this region, kept only if it succeeds.
+        let mut passed = Vec::new();
         let mut analysis_times = AnalysisTimes::default();
         let mut joint=Times::default();
         let mut region_nodes=None;
@@ -973,6 +989,7 @@ fn build_cached(
                     let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
                         |target| effects.get(&target).or_else(|| imports.get(&target)));
                     let item = &mut catalog[i];
+                    let ranges = &analysis.ranges[&a];
                     for &(block, callee) in &item.direct {
                         let uses = caller_use.entry(callee).or_default();
                         uses.known = true;
@@ -980,6 +997,14 @@ fn build_cached(
                             uses.observed.extend(reads);
                         } else {
                             uses.incomplete = true;
+                        }
+                        // What this reachable site holds in the registers its callee may read.
+                        if ranges.reachable(block) && let Some(call) = analysis.calls.get(&(a, block)) {
+                            let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
+                            for &reg in call.signature.inputs.keys() {
+                                let place = places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place);
+                                passed.push((callee, reg.0, ranges.register(block, reg), place));
+                            }
                         }
                     }
                     for edge in &mut item.edges {
@@ -1098,7 +1123,12 @@ fn build_cached(
             }
         }
         match result {
-            Ok(()) => schemes.append(&mut exports),
+            Ok(()) => {
+                schemes.append(&mut exports);
+                for (callee, reg, value, place) in passed {
+                    caller_arguments.entry(callee).or_default().entry(reg).or_default().observe(value, place);
+                }
+            }
             Err(error) => {
                 (specialization.used, specialization.fallback, _) = selection_counts;
                 specialization.witnesses.truncate(selection_counts.2);
@@ -1170,5 +1200,5 @@ fn build_cached(
     profile.indirect = joined.profile;
     profile.indirect.parameter_seeded = seeded;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
-    Ok(finalize(catalog, &indices, &caller_use, &shared, profile))
+    Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))
 }

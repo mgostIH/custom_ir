@@ -25,6 +25,10 @@ macro_rules! query_usage {
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
+        --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
+        transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
+        --call-paths FROM TO       Shortest chains of proved direct calls, with the call sites of each hop\n      \
+        --max-depth N              Call-depth bound (default: none for --transitive-effects, 8 for --call-paths)\n    \
         --find PATTERN             Case-insensitive substring over function and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
@@ -92,6 +96,7 @@ pub struct IndexOptions {
     queries: Vec<(String, Option<String>)>,
     include_local: bool,
     witnesses: WitnessOptions,
+    max_depth: Option<usize>,
 }
 
 /// Microseconds in image admission, per-instruction lifting and linking/canonicalization.
@@ -170,8 +175,20 @@ impl IndexOptions {
                     } else { None };
                     result.queries.push((flag.into(), selector));
                 }
+                "--call-paths" => {
+                    let mut end = || value()?.into_string().map_err(|_| format!("{flag} requires UTF-8"));
+                    let (from, to) = (end()?, end()?);
+                    result.queries.push((flag.into(), Some(format!("{from}\n{to}"))));
+                }
+                "--max-depth" => {
+                    let depth = value()?.to_str().and_then(|s| s.parse().ok())
+                        .ok_or("--max-depth expects a nonnegative decimal call depth")?;
+                    if result.max_depth.replace(depth).is_some() {
+                        return Err(format!("repeated {flag}"));
+                    }
+                }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--top-globals" | "--find" | "--function" => {
+                | "--top-globals" | "--find" | "--function" | "--transitive-effects" => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
@@ -243,13 +260,18 @@ impl IndexOptions {
         let globals = result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"));
         let sites = result.queries.iter().any(|(flag, _)| flag == "--indirect-sites");
         if result.witnesses.open_only && !sites { return Err("--open-only requires --indirect-sites".into()); }
-        let tables = sites || result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
+        let reach = result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--transitive-effects" | "--call-paths"));
+        if result.max_depth.is_some() && !reach {
+            return Err("--max-depth requires --transitive-effects or --call-paths".into());
+        }
+        let tables = sites || reach || result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
         if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
             || result.witnesses.offset.is_some()) {
             return Err("witness filters require --who-touches or --global-struct".into());
         }
         if !globals && !tables && (result.witnesses.all || result.witnesses.limit.is_some()) {
-            return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct or --indirect-tables".into());
+            return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct, --indirect-tables, \
+                --transitive-effects or --call-paths".into());
         }
         if result.witnesses.all && result.witnesses.limit.is_some() {
             return Err("--all-witnesses and --witness-limit are mutually exclusive".into());
@@ -287,7 +309,7 @@ impl IndexOptions {
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
-        let options = QueryOptions { witnesses: self.witnesses, include_local: self.include_local };
+        let options = QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth };
         for (flag, value) in &self.queries {
             index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }

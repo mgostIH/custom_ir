@@ -7,6 +7,7 @@ use ir_core::ast::{RegId, Width};
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
 mod lookup;
+mod reach;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Direction {
@@ -46,7 +47,12 @@ pub(super) struct WitnessOptions {
 
 impl WitnessOptions {
     fn limit(self) -> usize {
-        if self.all { usize::MAX } else { self.limit.unwrap_or(3) }
+        self.cap(3)
+    }
+
+    /// The requested row limit, or this query's default.
+    fn cap(self, default: usize) -> usize {
+        if self.all { usize::MAX } else { self.limit.unwrap_or(default) }
     }
 }
 
@@ -54,6 +60,8 @@ impl WitnessOptions {
 pub(super) struct QueryOptions {
     pub(super) witnesses: WitnessOptions,
     pub(super) include_local: bool,
+    /// Call-depth bound of the call-graph queries.
+    pub(super) max_depth: Option<usize>,
 }
 
 impl Index {
@@ -117,6 +125,14 @@ impl Index {
             "--indirect-tables" => {
                 let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
                 self.indirect_tables(&names, selector, options.witnesses, &mut out)
+            }
+            "--transitive-effects" => {
+                self.transitive_effects(&names, required()?, options.max_depth, options.witnesses.cap(12), &mut out)
+            }
+            "--call-paths" => {
+                let ends = required()?.split_once('\n').ok_or("--call-paths requires FROM and TO")?;
+                let depth = options.max_depth.unwrap_or(reach::CALL_PATH_DEPTH);
+                self.call_paths(&names, ends, depth, options.witnesses.cap(5), &mut out)
             }
             "--find" => self.find(&names, required()?, &mut out),
             "--function" => self.describe_function(&names, required()?, &mut out),
@@ -490,6 +506,18 @@ impl Index {
         if delegated_kinds[1] + delegated_kinds[2] != 0 {
             writeln!(out, "delegated coordinates: pointer-cell pointees {}, direct global bytes {}, strided global elements {}",
                 delegated_kinds[0], delegated_kinds[1], delegated_kinds[2])?;
+        }
+        let returning = self.functions.iter().filter(|f| !f.returns.is_empty()).count();
+        let evidenced = self.functions.iter().filter(|f| !f.caller_arguments.is_empty()).count();
+        if returning + evidenced != 0 {
+            let facts: usize = self.functions.iter().map(|f| f.returns.len()).sum();
+            let constant = self.functions.iter().flat_map(|f| &f.caller_arguments)
+                .filter(|a| a.nonconstant_sites == 0 && !a.constants_truncated && a.constants.len() == 1).count();
+            let registers: usize = self.functions.iter().map(|f| f.caller_arguments.len()).sum();
+            let partial = self.functions.iter().filter(|f| f.caller_arguments_incomplete).count();
+            writeln!(out, "proved return values: {returning} functions, {facts} register facts (any caller, at modeled returns)")?;
+            writeln!(out, "known-caller argument evidence: {evidenced} functions, {registers} registers ({constant} one constant at \
+                every known site); {partial} functions with known callers not analyzed; not a proof about unknown callers")?;
         }
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
     }

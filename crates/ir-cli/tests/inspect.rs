@@ -515,6 +515,9 @@ use ir_analysis::Pc;
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
     callee.failure = Some("unavailable body".into());
     callee.calls.clear();
+    // A failed row may not carry register values.
+    (callee.returns, callee.returns_mode) = (vec![], None);
+    (callee.caller_arguments, callee.caller_arguments_incomplete) = (vec![], false);
     save(&snapshot)?;
     let after = text(&raw)?;
     assert!(after.contains("summary failed") && after.contains("caller-dead outputs unknown"), "{after}");

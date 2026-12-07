@@ -267,11 +267,14 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     assert!(Index::read(Cursor::new(trailing)).expect_err("invalid or ambiguous request").contains("after index trailer"));
     let overlong = vec![b' '; MAX_RECORD_BYTES + 1];
     assert!(Index::read(Cursor::new(overlong)).expect_err("invalid or ambiguous request").contains("byte limit"));
-    let mut budget = 1;
-    let failure = next_record(&mut Cursor::new(&bytes), &mut Vec::new(), &mut budget, 1).expect_err("oversized record");
+    let limited = |remaining, line| {
+        let mut records = Records::new(Cursor::new(&bytes));
+        (records.remaining, records.line) = (remaining, line);
+        records.next().map(|_| ()).expect_err("oversized record")
+    };
+    let failure = limited(1, 1);
     assert!(failure.contains("total byte limit"), "{failure}");
-    let mut budget = MAX_INDEX_BYTES;
-    let failure = next_record(&mut Cursor::new(&bytes), &mut Vec::new(), &mut budget, MAX_INDEX_RECORDS + 1).expect_err("oversized record");
+    let failure = limited(MAX_INDEX_BYTES, MAX_INDEX_RECORDS + 1);
     assert!(failure.contains("total record limit"), "{failure}");
     index.functions.push(index.functions[0].clone());
     assert!(index.write(Vec::new()).expect_err("invalid or ambiguous request").contains("duplicate index function entry"));
@@ -992,5 +995,197 @@ fn unsourced_v5_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), 
     assert!(outgoing.contains("TrampolineCall Param Corroborated ABI-conditional -> 0x200/ctx1 at no_pc bb2"), "{outgoing}");
     assert!(!outgoing.contains("0x300"), "{outgoing}");
     assert!(query(&cold, "--callers", Some("0x300")).is_err());
+    Ok(())
+}
+
+fn reach(index: &Index, option: &str, arg: &str, max_depth: Option<usize>, limit: Option<usize>) -> Result<String, String> {
+    let mut buffer = Vec::new();
+    let options = QueryOptions { witnesses: WitnessOptions { limit, ..Default::default() }, max_depth, ..Default::default() };
+    index.query_with_options(option, Some(arg), &mut buffer, None, None, options)?;
+    Ok(String::from_utf8(buffer).expect("UTF-8 call-graph report"))
+}
+
+/// Top calls Mid and Leaf directly (Leaf twice) and Hidden only through a
+/// field; Mid calls Leaf, Deep and itself; Deep calls Leaf.
+fn call_graph() -> Index {
+    let pc = |n: u64| Pc(1, 0x1000 * n);
+    let edge = |from: u64, at: u64, kind, target| CallEdge { target, kind, source: Pc(1, 0x1000 * from + at), reads: None, location: None };
+    let site = |completeness| IndirectRecord {
+        block: Some(0), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Field, completeness,
+        targets: vec![pc(5)], location: None, reason: None, evidence: IndirectEvidence::default(),
+    };
+    let mut index = make_index();
+    index.objects = vec![object(0x3000, 8, "gState"), object(0x3020, 4, "gPointer")];
+    let global = |offset, write| access(0x3000, offset, 32, write, None);
+    index.functions = vec![
+        FunctionSummary {
+            calls: vec![edge(1, 4, EdgeKind::Direct, pc(2)), edge(1, 8, EdgeKind::Direct, pc(3)), edge(1, 12, EdgeKind::Direct, pc(3)),
+                edge(1, 16, EdgeKind::IndirectField, pc(5)), edge(1, 20, EdgeKind::DirectExternal, pc(9))],
+            indirect_sites: Some(vec![site(Completeness::Corroborated)]),
+            ..function(pc(1), "Top", vec![global(0, false)])
+        },
+        FunctionSummary {
+            calls: vec![edge(2, 4, EdgeKind::Direct, pc(3)), edge(2, 8, EdgeKind::Direct, pc(4)), edge(2, 12, EdgeKind::Direct, pc(2))],
+            indirect_sites: Some(vec![]),
+            ..function(pc(2), "Mid", vec![global(4, true)])
+        },
+        FunctionSummary {
+            effects: EffectFlags { device_write: true, ..EffectFlags::default() },
+            indirect_sites: Some(vec![]),
+            ..function(pc(3), "Leaf", vec![Access { cell: true, cell_width: Some(32), ..access(0x3020, 8, 16, true, None) }])
+        },
+        FunctionSummary {
+            calls: vec![edge(4, 4, EdgeKind::Direct, pc(3))],
+            effects: EffectFlags { device_write: true, ..EffectFlags::default() },
+            indirect_sites: Some(vec![]),
+            ..function(pc(4), "Deep", vec![])
+        },
+        FunctionSummary {
+            effects: EffectFlags { trap: true, unknown_write: true, ..EffectFlags::default() },
+            indirect_sites: Some(vec![]),
+            ..function(pc(5), "Hidden", vec![access(0x4000, 0, 8, true, None)])
+        },
+    ];
+    index
+}
+
+#[test]
+fn call_paths_are_the_shortest_proved_direct_chains() -> Result<(), String> {
+    let index = Index::read(wire(&call_graph()).as_slice())?;
+    let shortest = reach(&index, "--call-paths", "Top\nLeaf", None, None)?;
+    assert!(shortest.contains("shortest length 1: 1 path\n"), "{shortest}");
+    // Both call sites of the one hop, ascending; the longer chain through Mid is not a shortest path.
+    assert!(shortest.contains("Top@0x1000/ctx1 calls Leaf@0x3000/ctx1 at 0x1008/ctx1, 0x100c/ctx1"), "{shortest}");
+    assert!(!shortest.contains("Mid"), "{shortest}");
+    let two = reach(&index, "--call-paths", "Top\nDeep", None, None)?;
+    assert!(two.contains("shortest length 2: 1 path") && two.contains("Mid@0x2000/ctx1 calls Deep@0x4000/ctx1 at 0x2008/ctx1"), "{two}");
+    // The depth bound is a hop count: one call cannot reach Deep.
+    let bounded = reach(&index, "--call-paths", "Top\nDeep", Some(1), None)?;
+    assert!(bounded.contains("no such path: 2 functions are within 1 direct calls"), "{bounded}");
+    assert!(bounded.contains("not a proof of unreachability"), "{bounded}");
+    // A function reaches itself only around a cycle, never by the empty path.
+    let cycle = reach(&index, "--call-paths", "Mid\nMid", None, None)?;
+    assert!(cycle.contains("shortest length 1: 1 path") && cycle.contains("Mid@0x2000/ctx1 calls Mid@0x2000/ctx1 at 0x200c/ctx1"), "{cycle}");
+    let none = reach(&index, "--call-paths", "Leaf\nLeaf", None, None)?;
+    assert!(none.contains("no such path"), "{none}");
+    // The indirect edge that really reaches Hidden is evidence, not a proved call.
+    let hidden = reach(&index, "--call-paths", "Top\nHidden", None, None)?;
+    assert!(hidden.contains("no such path: 3 functions") && hidden.contains("the target has 0 known direct callers"), "{hidden}");
+    assert!(reach(&index, "--call-paths", "Top", None, None).expect_err("one endpoint").contains("FROM and TO"));
+    Ok(())
+}
+
+#[test]
+fn shortest_call_paths_are_counted_exactly_and_listed_in_callee_order() -> Result<(), String> {
+    // Two layers of three functions between Start and End: nine shortest paths.
+    let pc = |n: u64| Pc(0, 0x100 * n);
+    let direct = |from: u64, targets: &[u64]| targets.iter().map(|&to| CallEdge {
+        target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * from + to), reads: None, location: None,
+    }).collect::<Vec<_>>();
+    let mut index = make_index();
+    let node = |n: u64, targets: &[u64]| FunctionSummary { calls: direct(n, targets), ..function(pc(n), &format!("F{n}"), vec![]) };
+    index.functions = vec![node(1, &[2, 3, 4]), node(2, &[5, 6, 7]), node(3, &[5, 6, 7]), node(4, &[5, 6, 7]),
+        node(5, &[8]), node(6, &[8]), node(7, &[8]), node(8, &[])];
+    let index = Index::read(wire(&index).as_slice())?;
+    let listed = reach(&index, "--call-paths", "F1\nF8", None, Some(2))?;
+    assert!(listed.contains("shortest length 3: 9 paths, showing 2"), "{listed}");
+    assert_eq!(listed.matches("  path ").count(), 2, "{listed}");
+    let first = listed.find("F2@0x200/ctx0 calls F5@").expect("first path in callee order");
+    let second = listed.find("F2@0x200/ctx0 calls F6@").expect("second path in callee order");
+    assert!(first < second && !listed.contains("F3@0x300/ctx0 calls"), "{listed}");
+    let all = reach(&index, "--call-paths", "F1\nF8", None, Some(100))?;
+    assert_eq!(all.matches("  path ").count(), 9, "{all}");
+    assert!(all.contains("shortest length 3: 9 paths\n"), "{all}");
+    Ok(())
+}
+
+#[test]
+fn transitive_effects_separate_the_proved_summary_from_subtree_observations() -> Result<(), String> {
+    let index = Index::read(wire(&call_graph()).as_slice())?;
+    let report = reach(&index, "--transitive-effects", "Top", None, None)?;
+    assert!(report.contains("subtree: 3 functions reachable below it (deepest shortest path 2 calls)"), "{report}");
+    // Hidden is reached only through the field: its trap, unknown write and global stay out.
+    assert!(report.contains("not followed: 1 direct targets without an analyzed body; 1 indirect sites (closed 0, partially evidenced 1, open 0)"), "{report}");
+    assert!(!report.contains("Hidden") && !report.contains("0x4000") && !report.contains("trap"), "{report}");
+    assert!(report.contains("proved summary of the function (effect analysis, including every modeled callee): none flagged"), "{report}");
+    // Deep has the device write only because Leaf does: Leaf alone is where it enters.
+    assert!(report.contains("device-write enters in 1 functions: Leaf@0x3000/ctx1\n"), "{report}");
+    assert!(report.contains("direct globals: 1 (1 touched by the function itself, 0 only below it); R1 W1"), "{report}");
+    assert!(report.contains("[local] 0x3000 (gState+0x0) R1 W1 in 2 functions (nearest at depth 0)"), "{report}");
+    assert!(report.contains("[below] pointee of 0x3020 (gPointer+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
+    let shallow = reach(&index, "--transitive-effects", "Top", Some(1), None)?;
+    assert!(shallow.contains("subtree: 2 functions reachable below it") && shallow.contains("depth limit 1: 1 further callees not followed"), "{shallow}");
+    let leaf = reach(&index, "--transitive-effects", "Leaf", Some(4), None)?;
+    assert!(leaf.contains("subtree: 0 functions reachable below it") && leaf.contains("depth limit 4 not reached"), "{leaf}");
+    Ok(())
+}
+
+#[test]
+fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
+    let fact = |register, lo, hi| RegisterFact {
+        register, bits: 32, unsigned: (lo, hi), signed: (lo as i64, hi as i64), known_zero: 0, known_one: 0,
+    };
+    let mut index = make_index();
+    index.functions.push(FunctionSummary {
+        inputs: vec![0, 1], returns: vec![fact(0, 0, 3)], returns_mode: Some(true), unknown_callers: true,
+        input_types: BTreeMap::from([(0, "ptr".into())]),
+        caller_arguments: vec![
+            CallerArgument {
+                register: 0, sites: 4, value: None, constants: vec![0x0300_0000], constants_truncated: false, nonconstant_sites: 3,
+                origins: vec![
+                    ArgumentOrigin { kind: OriginKind::LoadedWord, base: 0x3020, register: 0, offset: 8, stride: 0, bounds: None, sites: 1 },
+                    ArgumentOrigin { kind: OriginKind::CallerParameter, base: 0, register: 2, offset: -4, stride: 0, bounds: None, sites: 1 },
+                    ArgumentOrigin { kind: OriginKind::GlobalElement, base: 0x3000, register: 0, offset: 0, stride: 12, bounds: Some((0, 5)), sites: 1 },
+                ],
+                origins_truncated: false,
+            },
+            CallerArgument {
+                register: 1, sites: 4, value: Some(fact(1, 2, 9)), constants: vec![2, 9], constants_truncated: false,
+                nonconstant_sites: 1, origins: vec![], origins_truncated: false,
+            },
+        ],
+        caller_arguments_incomplete: true,
+        ..function(Pc(1, 0x100), "Values", vec![])
+    });
+    index.objects = vec![object(0x3000, 24, "gRows"), object(0x3020, 4, "gPointer")];
+    let bytes = wire(&index);
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+    let cold = Index::read(Cursor::new(text))?;
+    assert_eq!(cold.functions, index.functions);
+    let report = query(&cold, "--function", Some("Values"))?;
+    for line in [
+        "return values (proved at every modeled return, for any caller; only where the call's link write establishes mode bit 1):",
+        "    r0:bv32 unsigned [0x0, 0x3]\n",
+        "known-caller arguments (among known direct callers only; unknown callers possible; some known callers were not analyzed",
+        "    r0 at 4 sites: no joined bound constants {0x3000000} (3 of them not one constant)\n",
+        "      the word loaded from 0x3020 (gPointer+0x0) +0x8 (1 site)\n",
+        "      element of 0x3000 (gRows+0x0) +0x0 stride 12 index 0..=5 (1 site)\n",
+        "      the caller's entry r2 -0x4 (1 site)\n",
+        "    r1 at 4 sites: joined r1:bv32 unsigned [0x2, 0x9] constants {0x2, 0x9} (1 of them not one constant)\n",
+    ] {
+        assert!(report.contains(line), "missing {line:?}: {report}");
+    }
+    let old = Index::read(Cursor::new(text.replacen("\"version\":6", "\"version\":5", 1))).expect_err("register values in V5");
+    assert!(old.contains("cannot carry interprocedural register values"), "{old}");
+
+    let rejected = |change: &dyn Fn(&mut FunctionSummary), error: &str| {
+        let mut bad = index.clone();
+        change(&mut bad.functions[0]);
+        let failure = bad.write(Vec::new()).expect_err("invalid register values");
+        assert!(failure.contains(error), "expected {error:?}; got {failure:?}");
+    };
+    rejected(&|f| f.returns[0].unsigned = (4, 3), "inconsistent register bounds");
+    rejected(&|f| f.returns[0].known_one = 1 << 40, "inconsistent register bounds");
+    rejected(&|f| f.returns.push(f.returns[0]), "returns are not one fact per register");
+    rejected(&|f| f.returns.clear(), "returns are not one fact per register");
+    rejected(&|f| f.caller_arguments.swap(0, 1), "caller arguments are not one summary per register");
+    rejected(&|f| f.caller_arguments[1].nonconstant_sites = 5, "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[1].constants = vec![9, 2], "inconsistent caller argument summary");
+    // Three exact sites cannot show four distinct constants unless the list is marked cut.
+    rejected(&|f| f.caller_arguments[1].constants = vec![1, 2, 3, 4], "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[0].origins[2].bounds = Some((6, 5)), "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[0].origins.swap(0, 1), "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[0].value = Some(fact(1, 0, 1)), "inconsistent caller argument summary");
+    rejected(&|f| f.failure = Some("lift failed".into()), "a failed function certifies none");
     Ok(())
 }

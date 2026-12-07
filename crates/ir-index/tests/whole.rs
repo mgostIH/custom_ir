@@ -1173,3 +1173,233 @@ fn site_inventory_does_not_drop_a_computed_call_folded_to_an_immediate() -> Resu
     assert!(caller.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct));
     Ok(())
 }
+
+/// One provenance row per block terminator, so every indirect site is sourced.
+fn sourced(a: Address, programs: &[(u64, &str)]) -> Result<Option<Lifted>, String> {
+    let mut lifted = decode(a, programs)?;
+    if let Some(unit) = &mut lifted {
+        for block in 0..unit.function.blocks.len() {
+            let address = at(a.pc + 4 * (block as u64 + 1));
+            unit.provenance.insert(Site::Term(BlockId(block as u32)), vec![SourceInst { address, bytes: [0, 0, 0, 0].into() }].into());
+        }
+    }
+    Ok(lifted)
+}
+
+/// A dispatcher that indexes a two-word code table with whatever its helper
+/// returned in r0.
+fn dispatch_through(helper: &str) -> Result<Vec<FunctionSummary>, String> {
+    const A: u64 = 0x6000;
+    const B: u64 = 0x7000;
+    let dispatch = "fn @dispatch() -> () { entry:
+        call 0:bv32, 8192:bv32, selected
+    selected:
+        %idx: bv32 = read_reg[0, bv32]
+        %off: bv32 = shl %idx, 2:bv32
+        %addr: bv32 = add 0x08000100:bv32, %off
+        %t: bv32 = read_mem[bv32, le, align=4] %addr
+        call 0:bv32, %t, done
+    done: ret }";
+    let leaf = "fn @leaf() -> () { entry: ret }";
+    let programs = [(MAIN, dispatch), (CALLEE, helper), (A, leaf), (B, leaf)];
+    let entries: BTreeMap<_, _> = [(MAIN, "dispatch"), (CALLEE, "helper"), (A, "a"), (B, "b")]
+        .into_iter().map(|(pc, name)| named(pc, name)).collect();
+    let table: Vec<u8> = [A as u32, B as u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let readonly = [(0x0800_0100, table.as_slice())];
+    let (functions, profile) = whole::build(&entries, &AAPCS, &readonly, Limits::default(), |entry| {
+        discover(&[entry], &AAPCS, &readonly, Limits { max_functions: 1, ..Limits::default() }, |a| sourced(a, &programs), None)
+    })?;
+    assert_eq!(profile.failed_functions, 0);
+    Ok(functions)
+}
+
+#[test]
+fn a_callee_bounded_return_closes_the_callers_table_dispatch() -> Result<(), String> {
+    let exhaustive = |functions: &[FunctionSummary]| {
+        let rows = summary(functions, MAIN).indirect_sites.as_deref().expect("inventory");
+        let [row] = rows else { panic!("unexpected dispatch inventory: {rows:?}") };
+        let mut targets = row.targets.clone();
+        targets.sort_unstable();
+        (row.completeness, targets)
+    };
+    let both = vec![Pc::from(at(0x6000)), Pc::from(at(0x7000))];
+
+    // The helper's mask is proved at its only exit: the index stays in the table.
+    let functions = dispatch_through("fn @helper() -> () { entry:
+        %raw: bv32 = read_reg[1, bv32]
+        %idx: bv32 = and %raw, 1:bv32
+        write_reg[0, bv32] %idx
+        ret }")?;
+    let returns = &summary(&functions, CALLEE).returns;
+    assert_eq!(returns.iter().map(|fact| (fact.register, fact.bits, fact.unsigned)).collect::<Vec<_>>(), [(0, 32, (0, 1))]);
+    assert_eq!(exhaustive(&functions), (Completeness::Exhaustive, both.clone()));
+    assert!(summary(&functions, MAIN).calls.iter().filter(|e| e.kind == ir_index::EdgeKind::IndirectTable).count() == 2);
+    let (index, _) = snapshot(functions)?;
+    let mut out = Vec::new();
+    index.query("--function", Some("helper"), &mut out)?;
+    let report = String::from_utf8(out).map_err(|e| e.to_string())?;
+    assert!(report.contains("return values (proved at every modeled return, for any caller):\n    r0:bv32 unsigned [0x0, 0x1]\n"), "{report}");
+
+    // An unmasked return bounds nothing.
+    let functions = dispatch_through("fn @helper() -> () { entry:
+        %raw: bv32 = read_reg[1, bv32]
+        write_reg[0, bv32] %raw
+        ret }")?;
+    assert!(summary(&functions, CALLEE).returns.iter().all(|fact| fact.register != 0), "{:?}", summary(&functions, CALLEE).returns);
+    assert_ne!(exhaustive(&functions).0, Completeness::Exhaustive);
+
+    // The same mask with one unmodeled exit: control may come back with any r0.
+    let functions = dispatch_through("fn @helper() -> () { entry:
+        %raw: bv32 = read_reg[1, bv32]
+        %idx: bv32 = and %raw, 1:bv32
+        write_reg[0, bv32] %idx
+        %odd: bv1 = eq %idx, 1:bv32
+        br_if %odd, leave, back
+    back: ret
+    leave:
+        %target: bv32 = read_reg[2, bv32]
+        indirect_jump 0:bv32, %target }")?;
+    assert!(summary(&functions, CALLEE).returns.is_empty(), "{:?}", summary(&functions, CALLEE).returns);
+    assert_ne!(exhaustive(&functions).0, Completeness::Exhaustive);
+    Ok(())
+}
+
+#[test]
+fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result<(), String> {
+    const PARAM: u64 = 0x4000;
+    const TABLE: u64 = 0x5000;
+    let callee = "fn @callee() -> () { entry:
+        %p: bv32 = read_reg[0, bv32]
+        %field: bv32 = add %p, 4:bv32
+        %v: bv32 = read_mem[bv32, le, align=4] %field
+        %k: bv32 = read_reg[1, bv32]
+        %sum: bv32 = add %v, %k
+        write_reg[0, bv32] %sum
+        ret }";
+    let constant = "fn @constant() -> () { entry:
+        write_reg[0, bv32] 0x03000100:bv32
+        write_reg[1, bv32] 5:bv32
+        call 0:bv32, 8192:bv32, done
+    done: ret }";
+    let cell = "fn @cell() -> () { entry:
+        %p: bv32 = read_mem[bv32, le, align=4] 0x03005d8c:bv32
+        %q: bv32 = add %p, 8:bv32
+        write_reg[0, bv32] %q
+        write_reg[1, bv32] 7:bv32
+        call 0:bv32, 8192:bv32, done
+    done: ret }";
+    let param = "fn @param() -> () { entry:
+        %p: bv32 = read_reg[0, bv32]
+        %q: bv32 = add %p, 12:bv32
+        write_reg[0, bv32] %q
+        %raw: bv32 = read_reg[2, bv32]
+        %small: bv32 = and %raw, 3:bv32
+        write_reg[1, bv32] %small
+        call 0:bv32, 8192:bv32, done
+    done: ret }";
+    let table = "fn @table() -> () { entry:
+        %raw: bv32 = read_reg[3, bv32]
+        %idx: bv32 = and %raw, 7:bv32
+        %off: bv32 = shl %idx, 4:bv32
+        %element: bv32 = add 0x03001000:bv32, %off
+        write_reg[0, bv32] %element
+        write_reg[1, bv32] 5:bv32
+        call 0:bv32, 8192:bv32, done
+    done: ret }";
+    let programs = [(MAIN, constant), (CALLEE, callee), (OTHER, cell), (PARAM, param), (TABLE, table)];
+    let build = |names: &[(u64, &str)]| {
+        let entries: BTreeMap<_, _> = names.iter().map(|&(pc, name)| named(pc, name)).collect();
+        whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))
+    };
+    let (functions, profile) = build(&[(MAIN, "constant"), (CALLEE, "callee"), (OTHER, "cell"), (PARAM, "param"), (TABLE, "table")])?;
+    assert_eq!(profile.failed_functions, 0);
+    let seen = summary(&functions, CALLEE);
+    let [pointer, scalar] = seen.caller_arguments.as_slice() else { panic!("unexpected arguments: {:?}", seen.caller_arguments) };
+    assert_eq!((pointer.register, pointer.sites, pointer.nonconstant_sites), (0, 4, 3));
+    assert_eq!((pointer.constants.as_slice(), pointer.constants_truncated, &pointer.value), ([0x0300_0100].as_slice(), false, &None));
+    let origin = |kind, base, register, offset, stride, bounds| ir_index::ArgumentOrigin { kind, base, register, offset, stride, bounds, sites: 1 };
+    assert_eq!(pointer.origins, [
+        origin(ir_index::OriginKind::LoadedWord, CELL, 0, 8, 0, None),
+        origin(ir_index::OriginKind::CallerParameter, 0, 0, 12, 0, None),
+        origin(ir_index::OriginKind::GlobalElement, 0x0300_1000, 0, 0, 16, Some((0, 7))),
+    ]);
+    assert_eq!((scalar.register, scalar.sites, scalar.nonconstant_sites), (1, 4, 1));
+    assert_eq!(scalar.constants, [5, 7]);
+    assert_eq!(scalar.value.map(|fact| fact.unsigned), Some((0, 7)));
+    assert!(scalar.origins.is_empty(), "a scalar's index arithmetic is no pointer origin: {:?}", scalar.origins);
+    assert!(seen.unknown_callers && !seen.caller_arguments_incomplete);
+
+    // The same callee indexed without any caller: everything proved about it is unchanged.
+    let (alone, _) = build(&[(CALLEE, "callee")])?;
+    let alone = summary(&alone, CALLEE);
+    assert!(alone.caller_arguments.is_empty());
+    let proved = |f: &FunctionSummary| FunctionSummary {
+        caller_arguments: vec![], caller_arguments_incomplete: false, caller_dead: vec![], ..f.clone()
+    };
+    assert_eq!(proved(seen), proved(alone));
+    // No argument evidence became a return value: r0 depends on memory and r1.
+    assert!(seen.returns.iter().all(|fact| fact.register != 0), "{:?}", seen.returns);
+
+    // A caller that reaches the callee through a stored code pointer is known,
+    // but its registers are not analyzed: the summary says it is partial.
+    let install = "fn @install() -> () { entry:
+        write_mem[bv32, le, align=4] 0x03000010:bv32, 8192:bv32
+        ret }";
+    let run = "fn @run() -> () { entry:
+        %f: bv32 = read_mem[bv32, le, align=4] 0x03000010:bv32
+        call 0:bv32, %f, done
+    done: ret }";
+    let indirect = [(MAIN, constant), (CALLEE, callee), (OTHER, install), (PARAM, run)];
+    let entries: BTreeMap<_, _> = [named(MAIN, "constant"), named(CALLEE, "callee"), named(OTHER, "install"), named(PARAM, "run")].into();
+    let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+        discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, |a| sourced(a, &indirect), None)
+    })?;
+    assert_eq!(profile.failed_functions, 0);
+    assert!(summary(&functions, PARAM).calls.iter().any(|e| e.kind == ir_index::EdgeKind::IndirectField && e.target == at(CALLEE).into()));
+    let seen = summary(&functions, CALLEE);
+    assert_eq!(seen.caller_arguments.iter().map(|a| (a.register, a.sites)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+    assert!(seen.caller_arguments_incomplete);
+    let (index, _) = snapshot(functions)?;
+    let mut out = Vec::new();
+    index.query("--function", Some("callee"), &mut out)?;
+    let report = String::from_utf8(out).map_err(|e| e.to_string())?;
+    assert!(report.contains("known-caller arguments (among known direct callers only; unknown callers possible; \
+        some known callers were not analyzed or transfer through computed targets;"), "{report}");
+    assert!(report.contains("    r0 at 1 sites: constants {0x3000100}\n"), "{report}");
+    Ok(())
+}
+
+/// Every known caller passes the same code pointer, and the snapshot says so;
+/// the callee's own computed call stays open to callers nobody listed.
+#[test]
+fn a_constant_at_every_known_call_site_does_not_close_the_callees_site() -> Result<(), String> {
+    const TARGET: u64 = 0x6000;
+    const SECOND: u64 = 0x4000;
+    let via = "fn @via_r1() -> () { entry:
+        %t: bv32 = read_reg[1, bv32]
+        call 0:bv32, %t, done
+    done: ret }";
+    let caller = "fn @caller() -> () { entry:
+        write_reg[1, bv32] 24576:bv32
+        call 0:bv32, 8192:bv32, done
+    done: ret }";
+    let leaf = "fn @leaf() -> () { entry: ret }";
+    let programs = [(MAIN, caller), (SECOND, caller), (CALLEE, via), (TARGET, leaf)];
+    let entries: BTreeMap<_, _> = [named(MAIN, "first"), named(SECOND, "second"), named(CALLEE, "via_r1"), named(TARGET, "leaf")].into();
+    let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
+        discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, |a| sourced(a, &programs), None)
+    })?;
+    assert_eq!(profile.failed_functions, 0);
+    let callee = summary(&functions, CALLEE);
+    // The open call may read every argument register; r1 is the one both callers set.
+    let argument = callee.caller_arguments.iter().find(|a| a.register == 1).expect("r1 evidence");
+    assert_eq!((argument.register, argument.sites, argument.nonconstant_sites, argument.constants.as_slice()), (1, 2, 0, [TARGET].as_slice()));
+    assert!(callee.unknown_callers);
+    let rows = callee.indirect_sites.as_deref().expect("inventory");
+    let [row] = rows else { panic!("unexpected inventory: {rows:?}") };
+    assert_eq!(row.kind, SiteKind::ComputedCall);
+    assert_ne!(row.completeness, Completeness::Exhaustive, "{row:?}");
+    assert!(callee.effects.unresolved_indirect || callee.effects.unknown_call, "{:?}", callee.effects);
+    assert!(callee.calls.iter().all(|e| !matches!(e.kind, ir_index::EdgeKind::IndirectConstant | ir_index::EdgeKind::IndirectTable)), "{:?}", callee.calls);
+    Ok(())
+}

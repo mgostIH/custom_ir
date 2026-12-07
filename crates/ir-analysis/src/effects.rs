@@ -189,6 +189,21 @@ pub struct RegionEffects {
     /// Functions whose delegated evidence is a deterministic subset, and why.
     /// Their `delegated` witnesses and exported parameter accesses are affected.
     pub delegation_truncated: BTreeMap<Address, Truncation>,
+    /// By caller and direct call block: the registers the callee may read
+    /// whose value there has a known origin, sorted by register.
+    pub arguments: BTreeMap<(Address, BlockId), Vec<(RegId, Place)>>,
+}
+
+/// Where a register's value at a call came from, as an address form: an exact
+/// displacement from its base, or with `stride` one element of a strided
+/// sequence. A fact about that call site, not about the callee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Place {
+    pub base: RegionBase,
+    pub offset: i64,
+    pub arithmetic: AddressArithmetic,
+    pub width: Width,
+    pub stride: Option<Stride>,
 }
 
 /// Why a function's delegated `via_call` evidence is incomplete.
@@ -1550,7 +1565,19 @@ pub fn summarize_region(
             }
         }
     }
-    Ok(RegionEffects { effects, globals, delegated, delegation_truncated })
+    let arguments = addresses.iter().zip(&calls).flat_map(|(&caller, sites)| sites.iter().map(move |call| {
+        let exact = call.state.regs.iter().map(|(&reg, loc)| (reg, Place {
+            base: loc.base, offset: loc.offset, arithmetic: loc.arithmetic, width: loc.width, stride: None,
+        }));
+        let elements = call.elements.iter().map(|(&reg, element)| (reg, Place {
+            base: element.base, offset: element.offset, arithmetic: element.arithmetic, width: element.width,
+            stride: Some(element.stride),
+        }));
+        let mut places: Vec<_> = exact.chain(elements).collect();
+        places.sort_unstable_by_key(|&(reg, _)| reg);
+        ((caller, call.block), places)
+    })).collect();
+    Ok(RegionEffects { effects, globals, delegated, delegation_truncated, arguments })
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]

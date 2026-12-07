@@ -1,6 +1,6 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
 use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
-use crate::{Access, FunctionSummary, Index};
+use crate::{Access, FunctionSummary, Index, OriginKind, RegisterFact};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Effect and completeness flags recorded for one function.
-fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
+pub(super) fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
     let e = &f.effects;
     [
         (f.local_unresolved, "unresolved-local"),
@@ -90,6 +90,96 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
     Ok(())
 }
 
+/// One register's bounds: a constant, or whichever of the unsigned range,
+/// the signed range and the known bits says more than the width alone.
+fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> io::Result<()> {
+    write!(out, "{}:bv{}", names.register(fact.register), fact.bits)?;
+    let (lo, hi) = fact.unsigned;
+    if lo == hi {
+        return write!(out, " = {lo:#x}");
+    }
+    let full = u64::MAX >> (64 - fact.bits.clamp(1, 64));
+    if (lo, hi) != (0, full) {
+        write!(out, " unsigned [{lo:#x}, {hi:#x}]")?;
+    }
+    let (signed_lo, signed_hi) = fact.signed;
+    let sign = 1i128 << (fact.bits.clamp(1, 64) - 1);
+    if (i128::from(signed_lo), i128::from(signed_hi)) != (-sign, sign - 1) && (signed_lo < 0 || (lo, hi) == (0, full)) {
+        write!(out, " signed [{signed_lo}, {signed_hi}]")?;
+    }
+    // Zero bits above the unsigned bound repeat it.
+    let below = if hi == u64::MAX { u64::MAX } else { (hi + 1).next_power_of_two() - 1 };
+    if fact.known_one != 0 || fact.known_zero & below != 0 {
+        write!(out, " known-zero {:#x} known-one {:#x}", fact.known_zero, fact.known_one)?;
+    }
+    Ok(())
+}
+
+/// The bottom-up return values and the top-down caller argument evidence,
+/// each under its own scope.
+fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
+    if !f.returns.is_empty() {
+        let mode = f.returns_mode.map_or_else(String::new, |bit| {
+            format!("; only where the call's link write establishes mode bit {}", u8::from(bit))
+        });
+        writeln!(out, "  return values (proved at every modeled return, for any caller{mode}):")?;
+        for fact in &f.returns {
+            write!(out, "    ")?;
+            write_fact(out, names, fact)?;
+            writeln!(out)?;
+        }
+    }
+    if f.caller_arguments.is_empty() {
+        return Ok(());
+    }
+    let unknown = if f.unknown_callers { "; unknown callers possible" } else { "" };
+    let missing = if f.caller_arguments_incomplete { "; some known callers were not analyzed or transfer through computed targets" } else { "" };
+    writeln!(out, "  known-caller arguments (among known direct callers only{unknown}{missing}; \
+        register contents at the call, not all are real arguments):")?;
+    let labels = names.object_labels();
+    for argument in &f.caller_arguments {
+        write!(out, "    {} at {} sites:", names.register(argument.register), argument.sites)?;
+        // A complete constant list already is the joined value.
+        let listed = argument.nonconstant_sites == 0 && !argument.constants_truncated;
+        match &argument.value {
+            Some(fact) if !listed => {
+                write!(out, " joined ")?;
+                write_fact(out, names, fact)?;
+            }
+            Some(_) => {}
+            None => write!(out, " no joined bound")?,
+        }
+        if !argument.constants.is_empty() {
+            let values: Vec<_> = argument.constants.iter().map(|value| format!("{value:#x}")).collect();
+            write!(out, " constants {{{}{}}}", values.join(", "), if argument.constants_truncated { ", …" } else { "" })?;
+        }
+        if argument.nonconstant_sites != 0 {
+            write!(out, " ({} of them not one constant)", argument.nonconstant_sites)?;
+        }
+        writeln!(out)?;
+        for origin in &argument.origins {
+            let offset = Offset(i128::from(origin.offset));
+            write!(out, "      ")?;
+            match origin.kind {
+                OriginKind::LoadedWord => write!(out, "the word loaded from {} {offset}", labels.address(origin.base))?,
+                OriginKind::GlobalElement => write!(out, "element of {} {offset} stride {}", labels.address(origin.base), origin.stride)?,
+                OriginKind::CellElement => write!(out, "element of the pointee loaded from {} {offset} stride {}",
+                    labels.address(origin.base), origin.stride)?,
+                OriginKind::CallerParameter => write!(out, "the caller's entry {} {offset}", names.register(origin.register))?,
+                OriginKind::CallerFrame => write!(out, "an address in the caller's frame")?,
+            }
+            if let Some((lo, hi)) = origin.bounds {
+                write!(out, " index {lo}..={hi}")?;
+            }
+            writeln!(out, " ({} site{})", origin.sites, if origin.sites == 1 { "" } else { "s" })?;
+        }
+        if argument.origins_truncated {
+            writeln!(out, "      … further origins omitted")?;
+        }
+    }
+    Ok(())
+}
+
 impl Index {
     /// Case-insensitive substring search over function names (indexed and
     /// human) and object labels (ELF and human), functions first.
@@ -165,6 +255,7 @@ impl Index {
         writeln!(out, "  preserved {}; must-write {}", RegisterList(names, &f.preserved), RegisterList(names, &f.must_write_regs))?;
         let scope = if f.unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
         writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.caller_dead))?;
+        write_values(out, names, f)?;
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
         if !f.shapes.is_empty() {
