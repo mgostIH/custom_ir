@@ -9,6 +9,243 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 12: what a call returns, what it is handed, and what follows it
+
+Rust freeze `7ece3d0075220a86ea5df17c140e4deeecbe793f`. Full workspace
+Clippy (`--locked --workspace --all-targets -- -D warnings`) passed.
+Unfiltered `cargo test --locked --workspace`: **1,280 passed, 0 failed,
+28 ignored**. Lean and Z3 gates (including the rewrite rules and 17
+translation cases), native x86 (87,147 compared cases), MIPS QEMU (706),
+the two external `emerald-save` tests, the real receipt and `rewrite_corpus`
+passed separately. No new unsafe site or Lean proof escape, and no line added
+under `crates/*/src` names a symbol or address of a measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls. The release CLI smoke gate passed **51/51**. The full
+Emerald index has 15,913 functions and zero failures; a second build of each
+index was byte-identical. [PROFILE.md §14](PROFILE.md#14-round-12-frozen-whole-image-measurements)
+has the gate commands, wall/RSS, the query latencies and the checksum-verified
+evidence archive.
+
+Summaries now move across calls in both directions. Each direction has its own
+strength of claim, and the outputs keep them apart.
+
+**Up: what a callee proves at its returns.** A function exports the value
+analysis's bounds on its registers at every modeled return (`ReturnValues`),
+and a caller's continuation takes them: for a register the callee may write
+they replace the caller's knowledge, and for one it keeps they are met with it.
+The export exists only when the callee's interface is closed: every reachable
+exit is a return, a recognized machine return, a matching mode-fixed return, an
+architectural trap or proved dead. An unresolved transfer, an open nested call
+or an instruction the lifter did not model anywhere below withholds everything.
+A summary closed only under a link-mode bit applies only at a call whose link
+write establishes that bit. Guarded (specialized) bodies export nothing, the
+stack pointer and program counter are never exported, and a member of a
+recursive region never uses a summary that is not finished. These are facts of
+the same frame and value analyses as the existing preserved-register proofs,
+under the same contracts; they are not ABI assumptions.
+
+On Emerald 8,794 functions export 30,035 register facts (43 of those functions
+only under a link mode); the SM64 boot view has 860 and 6,276. `Random` returns
+`r0` in `[0, 0xffff]`. A callee-bounded index now reaches the table and
+code-pointer analyses, which is where the seven additional closed indirect
+sites and 35 additional proved table edges on Emerald come from.
+
+**Down: a callee's footprint, placed at what the caller passed.** A region
+relative to a callee's entry register is rebased at each call onto the caller's
+value in that register: an offset from the caller's own entry register, a
+global address, an element of a strided global sequence, or a word loaded from
+a constant cell. The last is a new symbolic base, `Loaded(cell)`: *a
+pointer-width word read from this cell at some point during the activation*.
+It names no address and says nothing about two loads being equal, so nothing
+treats two such bases as the same or as disjoint. O32 sums made in the 32-bit
+word and sign-extended keep that arithmetic through the rebase. A strided
+argument composes only with an unindexed callee region; anything that does not
+rebase exactly sets the unknown-read or unknown-write flag as before.
+
+`via_call` witnesses were limited to native fields of pointer cells. They now
+also carry direct global bytes, strided global elements and sign-extended word
+coordinates (index schema V6), so `--who-touches` and `--global-struct` see a
+callee's accesses to a global its caller named. A witness places a callee
+operation at whatever the register holds at the call. It does not show that
+the register is a real argument or that the operation runs for this caller.
+
+**Sideways: what known callers hold at their call sites.** For each input
+register of a function the index records how many reachable known direct call
+sites were seen, the join of the value analysis's bounds there, up to 16
+distinct constants and up to 8 origins of non-constant values (a loaded word, a
+caller's entry register plus an offset, a distance from the caller's entry
+stack pointer, an element). This is printed as *known-caller arguments (among
+known direct callers only)*, with *unknown callers possible* wherever the
+function has them, and it says when known call sites are left out. It is
+evidence about those sites. Nothing reads it back: no callee summary, effect
+flag, site completeness or caller-dead claim depends on it, and an owned test
+builds the same callee with and without its callers and compares everything
+proved about it. A constant at every known site does not close a computed call
+in the callee.
+
+Round 10 found the same thing at one SM64 site through the indirect-call
+analysis: the dispatcher at `0x802a3e30` indexes a table its callers pass. The
+general evidence now prints it for that function as for any other: seven known
+call sites, each with a different constant in `$a0`, two of them `0x803303e8`
+and `0x80330408`, the tables the machine contracts of rounds 10 and 11 name.
+
+**Two queries over the stored call graph.** `query INDEX --transitive-effects
+FUNC` walks proved direct calls between analyzed bodies and reports the
+subtree, every transfer it did not follow (unanalyzed targets, indirect sites
+by completeness, unproved candidates), where device, barrier, trap and input
+effects enter, and the globals, pointer-cell pointees and tables touched by the
+function itself or only below it. The function's own flags are the proved
+summary; the listed accesses are recorded sites and are complete only where no
+unknown flag is set. `--call-paths FROM TO` lists the shortest chains of proved
+direct calls with the call sites of each hop; *no path* is stated not to be a
+proof of unreachability. `--max-depth N` bounds both. Neither relifts anything:
+fresh-process time on the Emerald index is 0.19 to 0.20 s (0.24 s for
+`--stats`), after the index reader was changed to frame lines sequentially
+under the existing limits and parse each batch on several threads.
+
+### Whole-image counts against round 11
+
+The middle column is this round's analysis before the correction described
+below (commit `41f49f9`); it is the like-for-like comparison with round 11.
+
+| Emerald, 15,913 functions | R11 | R12 before correction | R12 frozen |
+|---|---:|---:|---:|
+| Functions with unknown reads | 11,727 | 10,600 | 10,952 |
+| Functions with unknown writes | 10,910 | 10,170 | 10,620 |
+| Same, among 11,043 with closed control (reads / writes) | 6,871 / 6,054 | 5,746 / 5,316 | 6,098 / 5,766 |
+| `via_call` witnesses (reads / writes) | 4,488 / 1,682 | 67,046 / 17,043 | 64,513 / 16,619 |
+| Local observations: direct / pointer-cell / strided | 38,588 / 17,822 / 27,614 | 38,601 / 17,825 / 27,620 | 37,160 / 17,057 / 26,693 |
+| Indirect sites closed / partially evidenced / open | 700 / 323 / 847 | 707 / 316 / 847 | 707 / 315 / 848 |
+| Proved table edges | 65 | 100 | 100 |
+| Functions exporting return values | – | 8,794 | 8,794 |
+
+| SM64, 2,301 analyzed roots | R11 | R12 before correction | R12 frozen |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes (55 failed rows included) | 1,941 / 1,876 | 1,717 / 1,648 | 1,732 / 1,652 |
+| Same, among 1,002 with closed control | 603 / 538 | 379 / 310 | 394 / 314 |
+| `via_call` witnesses (reads / writes) | 183 / 86 | 722 / 640 | 722 / 640 |
+| Pointer-cell observations | 5,729 | 5,729 | 5,708 |
+| Functions exporting return values | – | 860 | 860 |
+
+Closed control means no unresolved local transfer, unresolved indirect transfer
+or unknown call; about 4,870 Emerald functions have open control and stay
+unknown for that reason alone. The witness counts grew mostly because one
+callee operation is now placed at every caller that names its object, up to
+eight direct hops away. They are capped per function and per export, no
+function hit a cap, and they are witnesses, not an inventory of effects.
+
+### Instructions the lifter does not model
+
+The first review pass showed that the new return values could be exported over
+an arm ending in `trap_exit[unimplemented]`, the lifter's placeholder for an
+instruction it cannot translate. The IR stops there; the machine does not.
+Following that through showed the older analyses had the same reading: a body
+that is only such a placeholder, which is what the 15 GBA BIOS call wrappers
+are, had no returning path, so its write set was empty and every register was
+proved kept across a call to it, `r0` across `Div` included.
+
+The frozen analysis marks a function when its body or any body it calls holds a
+placeholder. A marked function exports no return values, no register is proved
+kept across a call to it (the stack pointer included), its row lists no
+preserved register, and a caller whose own body holds a placeholder withholds
+caller-dead claims for its callees. Registers still flow through such a call as
+inputs and outputs on the modeled paths. The row carries the mark, and whether
+the instruction is in the body itself; the text says it is presence in analyzed
+code, not a proof that it executes.
+
+Emerald has 17 such bodies (15 BIOS wrappers, a sound BIOS call and an inline
+halt) and 4,081 marked functions; SM64 has 17 (`MFC0`, `MTC0`, `CACHE`) and
+471. The right-hand columns above are the cost: 352 Emerald functions that
+had regained a known read set lose it again, and 1,441 direct, 768
+pointer-cell and 927 strided observations go, because they rested on a
+register held across a call that reaches a BIOS wrapper. Round 11's counts
+included those too, so the frozen direct, pointer-cell and strided counts are
+below round 11's.
+
+What this does not change: effect flags still describe modeled instructions
+only. A marked function is not flagged unknown-read or unknown-write on account
+of the placeholder, as before; the mark and the `trap` flag are what say the
+row is incomplete there. Floating-point trap conditions are a declared part of
+the IR's semantics and are not treated as placeholders.
+
+### Fuzzing, controls and review
+
+`interprocedural_summaries_fuzz` generates four-function modules for AAPCS and
+O32 (leaves with field, global, strided and untracked accesses and with plain,
+branching, trapping, open, machine-return and unmodeled exits; wrappers that
+forward, load, index or pass a frame object, spill a callee-saved register, and
+recurse through themselves or a second function). Each module runs concretely
+from every function as a root over eight entry states. Every activation is held
+against its function's exported return values, every register fact at each
+executed terminator, and its memory footprint including its callees' accesses,
+resolved at the activation's own entry state. The same runs are held against
+the rows the indexer publishes for the module after a round trip through the
+index: return facts, and at every executed call the callee's joined argument
+bound, constants and origins. Coming back from an unmodeled instruction is
+modeled as a host call that rewrites every data register and leaves memory and
+the stack pointer alone. 256 cases gave 6,633 continuations seeded by a
+callee's return values, 1,967 callee accesses covered through a loaded word,
+2,019 through a sign-extended word sum, 16,183 checks of a published return
+fact and 13,666 call-site values matched to a published origin; 124 runs came
+back from an unmodeled instruction. 2,048 cases at each of four other seeds
+also passed. These are coverage counts, not a proof. The generator never
+produces a mode-fixed return, so that path is covered only by owned tests.
+
+The controls execute code the summaries were not computed for (an unmasked
+return, an extra global write, a moved field, a different pointer, a clobbered
+callee-saved register, a trap) or corrupt a summary of the unmutated code, and
+each must be caught through the named fact. Summaries computed as if an
+unmodeled arm trapped are caught twice: by the missing mark and, with the mark
+restored, by the registers the machine brings back.
+
+Three independent read-only review passes preceded the freeze. The first
+reported 14 findings against the round as built; the second and third reviewed
+the fixes and reported what those left open or introduced. Fixed as a result,
+beyond the correction above: argument origins dropped the word a sum was made
+in; `--stats` counted mode-fixed returns under "any caller"; a delegated
+witness with no index coordinate vanished without marking the row; the
+call-graph queries entered failed rows, counted a callee beyond the depth
+limit once per edge, printed a saturated path count as exact, and resolved
+global addresses without their width; a register-fact row could be internally
+contradictory and still validate; the batched reader reported a later stream
+error ahead of bytes after the trailer; the fuzz skipped a fact of the wrong
+width, and tallied checks it had not made. Each has a regression test.
+
+Left as they are, by decision:
+
+- A V5 file whose rows spell out the new fields with their empty defaults is
+  accepted. Every version gate in this reader checks carried information, not
+  key presence, and such a file means the same as one without the keys.
+- A trailer whose keys are not in the writer's order, followed by an
+  unterminated byte on a stream that never ends, makes the batched reader wait
+  where the old one failed at once. A canonical trailer stops the read.
+- The fixes for the third pass's findings (commits `259d5a9` and `7ece3d0`)
+  were verified by their owned tests, the fuzz and the full gates, not by a
+  fourth review.
+
+### Limitations
+
+- Return values are bounds and known bits per register. A returned pointer has
+  no symbolic origin, so `p = Alloc(); p->x` is still an unknown access, and
+  pointers loaded through a pointer (`p->q->x`), carried around a loop, or
+  selected among several origins do not rebase. A first-cause census of the
+  remaining closed-control unknown reads on Emerald, taken before the
+  correction, found about two thirds inherited from a callee and the rest
+  local: nested loads, loop-carried pointers, returned pointers and strided
+  accesses over a loaded base, in that order.
+- `via_call` placement is path-insensitive: a register still holding an older
+  value at a call counts as passed. Known-caller evidence has the same reading
+  and is labelled *register contents at the call, not all are real arguments*.
+- Element origins are kept only for registers the callee's types use as a
+  pointer; elsewhere the same sum is index arithmetic. A frame origin gives no
+  displacement and may be an address in a frame already released.
+- The index grew by half (Emerald 2,385,181 to 3,605,501 bytes), almost all of
+  it witnesses. Peak memory for the Emerald build rose 6.6%.
+- The optional items of the plan were not done: using caller evidence to
+  corroborate open indirect sites (existing table-run and parameter evidence
+  already covers most of it), and regrouping fragmented pointer-cell layouts.
+
 ## Round 11: blind loop bounds and symbolic handler equivalence
 
 Rust freeze `1137c89e0728a75047771e55678b7b65ae79625a`. Full workspace

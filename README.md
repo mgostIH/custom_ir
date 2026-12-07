@@ -123,6 +123,19 @@ evidence in a brief annotates live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
 
+`query INDEX --function NAME` prints two kinds of register facts under
+separate headings. *Return values* are proved at every modeled return of the
+function, for any caller (or only for calls that establish a stated link
+mode). *Known-caller arguments* describe what known direct call sites hold in
+each input register: evidence about those sites, never a premise, and silent
+about unknown callers. A row marked `unmodeled-instruction` has, in its body or
+below it, an instruction the lifter could not translate: it describes the
+modeled instructions only and proves nothing kept across a call to it.
+`--transitive-effects NAME` walks proved direct calls and reports the subtree,
+what it did not follow, and the globals touched locally and below;
+`--call-paths FROM TO` lists the shortest proved direct call chains, and a
+missing path is not a proof of unreachability. `--max-depth N` bounds both.
+
 ### Real Emerald ROM
 
 Real runs read `pokeemerald.elf` and `pokeemerald.gba` (SHA-1

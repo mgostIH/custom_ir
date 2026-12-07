@@ -998,3 +998,139 @@ The false assertion is expected to exit 1 with a replay. Both learners use
 `"domain":"full"` for the 32-bit timer. The broad boot code envelope admits
 decoding, not immutable RAM; the immutable table/sentinel bytes are separate
 manifest entries. Neither machine has an assumption about *timer values*.
+
+## 14. Round 12: frozen whole-image measurements
+
+Rust freeze `7ece3d0075220a86ea5df17c140e4deeecbe793f`. The workloads are the
+ones §13 measured: the **default** 2,301-root SM64 boot project and the full
+Emerald ELF/GBA pair with `--index-private-stack-values`. One process per
+image, serial, measured with `/usr/bin/time` after the other gates.
+
+| Default index | R11 wall s | R12 wall s | R11 peak KiB | R12 peak KiB | R11 index bytes | R12 index bytes | Records / failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 | 30.69 | 25.77 | 332,836 | 292,472 | 347,934 | 479,067 | 2,356 / 55 |
+| Emerald | 78.36 | 74.35 | 496,908 | 529,948 | 2,385,181 | 3,605,501 | 15,913 / 0 |
+
+These are individual measurements, not medians. The indexes are schema V6
+and are not comparable byte for byte with round 11's; a second build of each
+with the frozen executable was byte-identical to the first (`determinism.log`
+in the archive). Emerald's peak memory rose 6.6% and its index 51%, almost all
+of the latter `via_call` witnesses. SM64 became faster and smaller because
+calls that reach an instruction the lifter does not model no longer carry
+register facts across (REPORT, round 12).
+
+Stored counts, with the middle column from commit `41f49f9`, before that
+correction:
+
+| Emerald | R11 | R12 at `41f49f9` | R12 frozen |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes | 11,727 / 10,910 | 10,600 / 10,170 | 10,952 / 10,620 |
+| Same, among functions with closed control | 6,871 / 6,054 of 11,041 | 5,746 / 5,316 of 11,043 | 6,098 / 5,766 of 11,043 |
+| `via_call` reads / writes | 4,488 / 1,682 | 67,046 / 17,043 | 64,513 / 16,619 |
+| Delegated coordinates: cell pointee / global bytes / strided elements | 6,170 / – / – | 10,398 / 19,431 / 54,260 | 9,585 / 18,391 / 53,156 |
+| Observations: direct / pointer-cell / strided | 38,588 / 17,822 / 27,614 | 38,601 / 17,825 / 27,620 | 37,160 / 17,057 / 26,693 |
+| Observed global layouts / pointer-cell layouts / strided tables | 2,849 / 161 / 2,352 | 3,819 / 161 / 3,235 | 3,769 / 153 / 3,163 |
+| Indirect sites closed / partial / open | 700 / 323 / 847 | 707 / 316 / 847 | 707 / 315 / 848 |
+| Proved constant / proved table edges | 81 / 65 | 81 / 100 | 81 / 100 |
+| Caller-dead outputs among known callers | 47,434 | 47,419 | 47,417 |
+| Functions with return values / register facts | – | 8,794 / 30,035 | 8,794 / 30,035 |
+| Functions with known-caller argument evidence / registers | – | 6,616 / 17,848 | 6,616 / 17,848 |
+| Bodies holding an unmodeled instruction / marked functions | 17 / – | 17 / – | 17 / 4,081 |
+
+| SM64 | R11 | R12 at `41f49f9` | R12 frozen |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes | 1,941 / 1,876 | 1,717 / 1,648 | 1,732 / 1,652 |
+| Same, among 1,002 analyzed functions with closed control | 603 / 538 | 379 / 310 | 394 / 314 |
+| `via_call` reads / writes | 183 / 86 | 722 / 640 | 722 / 640 |
+| Observations: direct / pointer-cell / strided | 9,449 / 5,729 / 800 | 9,449 / 5,729 / 800 | 9,449 / 5,708 / 800 |
+| Observed global layouts / pointer-cell layouts / strided tables | 673 / 52 / 287 | 694 / 52 / 301 | 694 / 52 / 301 |
+| Functions with return values / register facts | – | 860 / 6,276 | 860 / 6,276 |
+| Functions with known-caller argument evidence / registers | – | 1,289 / 6,577 | 1,289 / 6,577 |
+| Bodies holding an unmodeled instruction / marked functions | 17 / – | 17 / – | 17 / 471 |
+
+The unknown-read and unknown-write rows count index rows, so SM64's 55 failed
+rows are in them; the closed-control row counts analyzed functions only. The
+layout counts grew because a delegated direct or strided witness now joins the
+layout of the global it names. The R11 cell-pointee count is that round's
+total of `via_call` witnesses, all of which were pointer-cell fields.
+
+Fresh-process query times on the frozen Emerald index, three runs each:
+
+| Query | Wall s | Peak KiB |
+|---|---:|---:|
+| `--function Random` | 0.19 to 0.20 | 141,572 to 142,512 |
+| `--transitive-effects CB2_InitBattle` | 0.19 to 0.20 | 141,360 to 142,600 |
+| `--call-paths CB2_InitBattle Random` | 0.19 | 141,204 to 142,220 |
+| `--stats` | 0.23 to 0.24 | 140,644 to 141,508 |
+
+The reader decompresses and frames lines sequentially under the existing byte
+and record limits, then parses each batch of up to 32 MiB on at most eight
+threads. With the sequential parser an index of this size (3,715,904 bytes,
+from before the review) took 0.32 s and 91,700 KiB for `--function`; round
+11's executable on its smaller index takes 0.19 s and 66,000 KiB. The batch
+held while it is parsed accounts for the rest of the peak.
+
+Evidence archive: `~/.cache/custom_ir-round12-7ece3d0075-evidence.tar.gz`,
+SHA-256 `b5a2607a1c4b81226e62ed37f8481b8c1b9a6ae987311e37eae3ea85f9bd903c`.
+After extraction, all 206 manifest entries passed `sha256sum -c`. It holds
+both indexes and release profiles, every gate log and timing, the query
+outputs named in the report, the three review reports, the round 11 and
+pre-correction statistics used in the tables above, the determinism record
+and the four additional 2,048-case fuzz seeds, but no commercial binaries. Input digests and the release executable's
+digest are in `inputs.sha256` and `outputs.sha256`.
+
+### Reproduction
+
+From the repository root at the freeze, with `POKEEMERALD_DIR` naming a
+directory that holds just the paired `pokeemerald.elf` and `pokeemerald.gba`,
+and `ROM` the `.n64` image:
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round12-7ece3d0075-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d)
+cp -r "$E"/{sm64-default,sm64-machine,first.json,second.json,second-open.json,frozen.sh,smoke.sh} "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64'
+for gate in clippy workspace external release live indexes; do bash "$D/frozen.sh" "$gate" || exit; done
+cmp "$E/sm64-default.index" "$D/sm64-default.index"
+cmp "$E/emerald.index" "$D/emerald.index"
+```
+
+The `workspace` gate is `cargo test --locked --workspace` without a test-name
+or target filter. The `external` gate adds, to round 11's list,
+`IR_FUZZ_CASES=256 cargo test --locked -p ir-fuzz --test oracles interprocedural -- --nocapture`,
+which runs the interprocedural fuzz and its mutant controls. The two measured
+release commands are unchanged:
+
+```sh
+"$D/custom-ir" n64 --rom "$ROM" --project "$D/sm64-default" --max-functions 4096 \
+  --index-all --index-out "$D/sm64-default.index" --profile-out "$D/sm64-default.profile.json"
+"$D/custom-ir" inspect --real --checkout "$POKEEMERALD_DIR" --index-private-stack-values \
+  --index-all --index-out "$D/emerald.index" --profile-out "$D/emerald.profile.json"
+```
+
+The round's queries alone, with the frozen executable `B=$D/custom-ir`:
+
+```sh
+"$B" query "$D/emerald.index" --stats
+"$B" query "$D/emerald.index" --function Random
+"$B" query "$D/emerald.index" --function CalculateBoxMonChecksum
+"$B" query "$D/emerald.index" --transitive-effects CB2_InitBattle
+"$B" query "$D/emerald.index" --transitive-effects GetMonData2 --all-witnesses
+"$B" query "$D/emerald.index" --call-paths GetMonData2 CalculateBoxMonChecksum
+"$B" query "$D/emerald.index" --call-paths CB2_InitBattle Random --all-witnesses
+"$B" query "$D/emerald.index" --call-paths AgbMain GetMonData2
+for g in gBattleMons gTasks gSprites gSaveBlock1Ptr gMain; do
+  "$B" query "$D/emerald.index" --global-struct "$g"
+done
+"$B" query "$D/sm64-default.index" --function 0x802a3e30
+"$B" query "$D/sm64-default.index" --global-struct 0x80361160
+"$B" query "$D/sm64-default.index" --transitive-effects 0x802a3e30
+```
+
+`--call-paths AgbMain GetMonData2` is expected to find no path: the main loop
+reaches the rest of the game through callbacks, and the query says that
+indirect transfers were not followed. The sibling `sat_solver` checkout these
+gates built against was one documentation-only commit past the revision in
+`sat_solver.rev`.
