@@ -1047,7 +1047,7 @@ impl Runner<'_> {
         };
         self.active.pop();
         let fixed = (self.fixed_returns.0 != returns_before.1.0, self.fixed_returns.1 != returns_before.1.1);
-        self.footprint(function, &entry, first, leave, (self.machine_returns != returns_before.0, fixed))?;
+        self.footprint(function, (&entry, link), first, leave, (self.machine_returns != returns_before.0, fixed))?;
         Ok(leave)
     }
 
@@ -1266,9 +1266,14 @@ impl Runner<'_> {
     /// `returns` tells whether the activation, or one below it, returned by a
     /// jump to its link value, and whether by one fixed to a link mode that
     /// the analysis's summaries, and the indexer's, count as no return.
-    fn footprint(&mut self, function: Address, entry: &Entry, first: usize, leave: Leave, (machine, fixed): (bool, (bool, bool))) -> Result<(), String> {
+    /// An activation entered in the one link mode a function returns in is
+    /// checked against the coverage a call establishing that mode imports.
+    fn footprint(&mut self, function: Address, (entry, link): (&Entry, Option<u64>), first: usize, leave: Leave, (machine, fixed): (bool, (bool, bool))) -> Result<(), String> {
         let facts = self.facts;
-        self.covered(function, &facts.effects[&function], false, facts.analysis.unmodeled.contains(&function), (entry, first), leave, (machine, fixed.0))?;
+        let entered = |bit: bool| link.is_some_and(|value| if bit { value & 1 == 1 } else { value & 3 == 0 });
+        let analyzed = &facts.effects[&function];
+        let mode = analyzed.link_mode_coverage().filter(|&(bit, _)| entered(bit)).map(|(_, (_, read, write))| (read, write));
+        self.covered(function, analyzed, (false, mode), facts.analysis.unmodeled.contains(&function), (entry, first), leave, (machine, fixed.0))?;
         let Some(published) = self.published else { return Ok(()) };
         let row = &published[&function];
         // No generated module is beyond the indexer: a failed row would skip the check below.
@@ -1280,13 +1285,18 @@ impl Runner<'_> {
         if row.effects.guarded {
             self.tally.add("index", "activation of a guarded row");
         }
-        self.covered(function, effects, true, row.unmodeled, (entry, first), leave, (machine, fixed.1))
+        let mode = row.effects_mode.filter(|mode| entered(mode.bit)).map(|mode| (mode.unknown_read, mode.unknown_write));
+        if mode.is_some() {
+            self.tally.add("index", "activation entered in its row's link mode");
+        }
+        self.covered(function, effects, (true, mode), row.unmodeled, (entry, first), leave, (machine, fixed.1))
     }
 
-    /// [`Self::footprint`] against one summary of the function, the indexer's if `indexed`.
+    /// [`Self::footprint`] against one summary of the function, the indexer's if `indexed`;
+    /// with `mode`, the unknown reads and writes of its link-mode coverage instead of its flags.
     #[allow(clippy::too_many_arguments)]
     fn covered(
-        &mut self, function: Address, effects: &Effects, indexed: bool, unmodeled: bool,
+        &mut self, function: Address, effects: &Effects, (indexed, mode): (bool, Option<(bool, bool)>), unmodeled: bool,
         (entry, first): (&Entry, usize), leave: Leave, (machine, fixed): (bool, bool),
     ) -> Result<(), String> {
         let which = if indexed { "index" } else { "analysis" };
@@ -1297,8 +1307,10 @@ impl Runner<'_> {
                     loads.push(*load);
                     continue;
                 }
-                Effect::Request(Request::ReadMem(address, access)) => (&effects.memory_reads, effects.unknown_memory_read, *address, access.width, "read"),
-                Effect::Request(Request::WriteMem(address, access, _)) => (&effects.memory_writes, effects.unknown_memory_write, *address, access.width, "write"),
+                Effect::Request(Request::ReadMem(address, access)) =>
+                    (&effects.memory_reads, mode.map_or(effects.unknown_memory_read, |(read, _)| read), *address, access.width, "read"),
+                Effect::Request(Request::WriteMem(address, access, _)) =>
+                    (&effects.memory_writes, mode.map_or(effects.unknown_memory_write, |(_, write)| write), *address, access.width, "write"),
                 Effect::Request(_) | Effect::Call(_) => continue,
             };
             let nested = self.owners[n] != function;
@@ -1315,6 +1327,9 @@ impl Runner<'_> {
                 return Err(format!("{function:?} omits the {direction} of {address:#x} executed by {:?} at {site:?} ({which} summary)\nentry: {:?}\nsummary: {effects:?}",
                     self.owners[n], entry.regs));
             };
+            if mode.is_some() {
+                self.tally.add(which, "access covered by a link-mode coverage");
+            }
             if indexed {
                 self.tally.add("indexed access", if effects.guarded { "covered under a guarded summary" } else { "covered" });
                 if nested && region.stride.is_some_and(|stride| stride.index_bounds.is_none()) {
@@ -1880,6 +1895,44 @@ after:
     ret
 }";
 
+/// A callee returning only to a word-aligned link value writes through a
+/// product (no place); its caller establishes that mode with a constant link.
+const MODE_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %q: bv32 = mul %p, %p
+    write_mem[bv8, le, align=1] %q, 1:bv8
+    %link: bv32 = read_reg[14, bv32]
+    %target: bv32 = and %link, 0xfffffffc:bv32
+    indirect_jump 0:bv32, %target
+}";
+
+const MODE_CALLER: &str = "fn @mid() -> () {
+entry:
+    write_reg[14, bv32] 4100:bv32
+    call 0:bv32, 4096:bv32, after
+after:
+    ret
+}";
+
+/// Round 16: an activation entered in its row's link mode is checked against
+/// `effects_mode`; a row claiming that mode imports no unknown write is
+/// caught by the write it omits.
+#[test]
+fn link_mode_coverage_controls() -> Result<(), String> {
+    let original = module(&[(LEAF_A, MODE_LEAF.into()), (MID, MODE_CALLER.into())])?;
+    let published = publish(&original, &AAPCS)?;
+    let facts = facts(&original, &AAPCS)?;
+    let mode = published.rows[&at(LEAF_A)].effects_mode.ok_or("no link-mode coverage recorded")?;
+    assert!(!mode.bit && mode.unknown_write, "{mode:?}");
+    assert_eq!(violation_of((&facts, Some(&published)), &original), None);
+    let mut lying = published.clone();
+    lying.rows.get_mut(&at(LEAF_A)).and_then(|row| row.effects_mode.as_mut()).ok_or("row")?.unknown_write = false;
+    let error = violation_of((&facts, Some(&lying)), &original).ok_or("a false link-mode coverage survived")?;
+    assert!(error.contains("omits the write") && error.contains("index summary"), "{error}");
+    Ok(())
+}
+
 /// The indexer places an access through a returned pointer where the callee
 /// proves every return leaves it; a callee that returns something else on one
 /// path proves nothing, and a run of one is caught by the other's summaries.
@@ -1897,8 +1950,10 @@ fn returned_pointer_controls() -> Result<(), String> {
     for function in [MID, TOP] {
         assert_eq!(stored(&summaries, function), (vec![(8, Width::B16, None)], false), "{function:#x}");
     }
-    // The module analysis summarizes all four functions at once and places nothing.
-    assert!(facts(&original, &AAPCS)?.effects[&at(MID)].unknown_memory_write);
+    // The module analysis walks its functions callee first and places the store too.
+    let module = facts(&original, &AAPCS)?;
+    assert!(!module.effects[&at(MID)].unknown_memory_write);
+    assert!(module.effects[&at(MID)].memory_writes.iter().any(|region| matches!(region.base, RegionBase::Loaded(_)) && region.offset == 8));
 
     // Another field than the summaries say.
     let moved = control(&FIELD_LEAF.replace("add %p, 8:bv32", "add %p, 12:bv32"), THROUGH_MID)?;
