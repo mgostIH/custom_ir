@@ -122,3 +122,89 @@ fn a_row_that_gains_an_unmodeled_instruction_is_a_changed_function() {
     let text = String::from_utf8(text).expect("UTF-8 diff");
     assert!(text.contains("Functions: 2 matched, 0 added, 0 removed, 1 changed") && text.contains("  holds an unmodeled instruction: false -> true"), "{text}");
 }
+
+fn fact(register: u16, hi: u64) -> RegisterFact {
+    RegisterFact { register, bits: 32, unsigned: (0, hi), signed: (0, hi as i64), known_zero: !hi & 0xffff_ffff, known_one: 0 }
+}
+
+#[test]
+fn return_values_and_their_link_mode_are_compared_per_register() {
+    let mut left = image('a', vec![function("getter", 1, 0x10), function("same", 1, 0x20)]);
+    left.functions[0].returns = vec![fact(0, 0xff), fact(1, 0xf)];
+    left.functions[1].returns = vec![fact(0, 1)];
+    let mut right = left.clone();
+    assert_eq!(report(&left, &right)["changed_functions"], json!([]));
+    // One register's bound widens, one fact goes, one appears, and the
+    // summary becomes conditional on the link mode.
+    right.functions[0].returns = vec![fact(0, 0xffff), fact(2, 0x3)];
+    right.functions[0].returns_mode = Some(true);
+    let raw = report(&left, &right);
+    assert_eq!(raw["format"], "custom-ir-index-diff-v2");
+    let changes = raw["changed_functions"].as_array().expect("changed functions");
+    assert_eq!(changes.len(), 1, "{raw}");
+    let registers = |side: &str| -> Vec<u64> {
+        changes[0]["returns"][side].as_array().expect("facts").iter().map(|f| f["register"].as_u64().expect("register")).collect()
+    };
+    assert_eq!((registers("removed"), registers("added")), (vec![0, 1], vec![0, 2]));
+    assert_eq!(changes[0]["returns"]["added"][0]["unsigned"], json!([0, 0xffff]));
+    assert_eq!(changes[0]["returns_mode"], json!({"before": null, "after": true}));
+    let mut text = Vec::new();
+    compare(&left, &right).expect("compatible snapshots").text(&mut text).expect("rendered diff");
+    let text = String::from_utf8(text).expect("UTF-8 diff");
+    for line in [
+        "  - return value r0:bv32 unsigned [0x0, 0xff] signed [0, 255] known-zero 0xffffff00 known-one 0x0\n",
+        "  + return value r0:bv32 unsigned [0x0, 0xffff] signed [0, 65535] known-zero 0xffff0000 known-one 0x0\n",
+        "  - return value r1:bv32", "  + return value r2:bv32",
+        "  return values conditional on link mode: None -> Some(true)\n",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    // A failed side has no facts to compare: only the failure is a change.
+    right.functions[0].failure = Some("budget".into());
+    let failed = &report(&left, &right)["changed_functions"][0];
+    assert!(failed.get("returns").is_none() && failed.get("returns_mode").is_none(), "{failed}");
+}
+
+#[test]
+fn known_caller_arguments_compare_by_named_objects_across_images() {
+    use ir_index::{ArgumentOrigin, CallerArgument, OriginKind};
+    let argument = |base: u64| CallerArgument {
+        register: 1, sites: 3, value: None, constants: vec![5, base + 8], constants_truncated: false, nonconstant_sites: 1,
+        origins: vec![ArgumentOrigin { kind: OriginKind::LoadedWord, base, register: 0, offset: 4, stride: 0, word: 0, bounds: None, sites: 1 }],
+        origins_truncated: false,
+    };
+    let mut a = image('a', vec![function("callee", 1, 0x10)]);
+    let mut b = image('b', vec![function("callee", 1, 0x90)]);
+    a.objects.push(ObjectName { base: 0x100, size: 16, name: "table".into() });
+    b.objects.push(ObjectName { base: 0x200, size: 16, name: "table".into() });
+    a.functions[0].caller_arguments = vec![argument(0x100)];
+    b.functions[0].caller_arguments = vec![argument(0x200)];
+    // The same evidence about a relocated object is not a change.
+    assert_eq!(report(&a, &b)["changed_functions"], json!([]));
+
+    b.functions[0].caller_arguments[0].constants = vec![6, 0x208];
+    b.functions[0].caller_arguments[0].sites = 4;
+    b.functions[0].caller_arguments_incomplete = true;
+    let raw = report(&a, &b);
+    let change = &raw["changed_functions"][0];
+    assert_eq!(change["caller_arguments_incomplete"], json!({"before": false, "after": true}));
+    let (removed, added) = (&change["caller_arguments"]["removed"][0], &change["caller_arguments"]["added"][0]);
+    assert_eq!(removed["constants"], json!([{"object": "table", "displacement": 8}, {"address": 5}]));
+    assert_eq!(added["constants"], json!([{"object": "table", "displacement": 8}, {"address": 6}]));
+    assert_eq!((removed["sites"].as_u64(), added["sites"].as_u64()), (Some(3), Some(4)));
+    assert_eq!(added["origins"][0]["base"], json!({"object": "table", "displacement": 0}));
+    let mut text = Vec::new();
+    compare(&a, &b).expect("compatible snapshots").text(&mut text).expect("rendered diff");
+    let text = String::from_utf8(text).expect("UTF-8 diff");
+    for line in [
+        "  - known-caller argument r1 at 3 known sites; no joined bound; constants {table+0x8, 0x5}; 1 sites not one constant; origin loaded word table offset=+0x4 (1 sites)\n",
+        "  + known-caller argument r1 at 4 known sites; no joined bound; constants {table+0x8, 0x6}; 1 sites not one constant; origin loaded word table offset=+0x4 (1 sites)\n",
+        "  known-caller arguments incomplete: false -> true\n",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    // Within one image nothing is renamed: a moved constant is a change.
+    let mut moved = a.clone();
+    moved.functions[0].caller_arguments = vec![argument(0x200)];
+    assert_eq!(report(&a, &moved)["changed_functions"].as_array().map(Vec::len), Some(1));
+}

@@ -1,6 +1,6 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
 use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
-use crate::{Access, FunctionSummary, Index, OriginKind, RegisterFact};
+use crate::{Access, FunctionSummary, Index, OriginKind, RegisterFact, display::{Arithmetic, Count}};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,7 +83,7 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
         }
     }
     if access.arithmetic != "native" {
-        write!(out, " {}", access.arithmetic)?;
+        write!(out, " {}", Arithmetic(&access.arithmetic))?;
     }
     if access.cell_width.is_some_and(|width| width != access.address_bits) {
         write!(out, " (address arithmetic bv{})", access.address_bits)?;
@@ -146,20 +146,25 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         register contents at the call, not all are real arguments):")?;
     let labels = names.object_labels();
     for argument in &f.caller_arguments {
-        write!(out, "    {} at {} sites:", names.register(argument.register), argument.sites)?;
+        write!(out, "    {} at {}:", names.register(argument.register), Count(argument.sites as usize, "site"))?;
         // A complete constant list already is the joined value.
         let listed = argument.nonconstant_sites == 0 && !argument.constants_truncated;
-        match &argument.value {
+        let bound = match &argument.value {
             Some(fact) if !listed => {
                 write!(out, " joined ")?;
                 write_fact(out, names, fact)?;
+                true
             }
-            Some(_) => {}
-            None => write!(out, " no joined bound")?,
-        }
+            Some(_) => false,
+            None => {
+                write!(out, " no joined bound")?;
+                true
+            }
+        };
         if !argument.constants.is_empty() {
             let values: Vec<_> = argument.constants.iter().map(|value| format!("{value:#x}")).collect();
-            write!(out, " constants {{{}{}}}", values.join(", "), if argument.constants_truncated { ", …" } else { "" })?;
+            write!(out, "{} constants {{{}{}}}", if bound { ";" } else { "" }, values.join(", "),
+                if argument.constants_truncated { ", …" } else { "" })?;
         }
         if argument.nonconstant_sites != 0 {
             write!(out, " ({} of them not one constant)", argument.nonconstant_sites)?;

@@ -3,7 +3,7 @@
 //! Nothing is relifted, and only `direct` edges between analyzed bodies are
 //! followed: every other transfer is counted as a boundary, never guessed.
 use super::{FnName, Names, lookup::flags};
-use crate::{Completeness, EdgeKind, FunctionSummary, Index, globals::Form};
+use crate::{Completeness, EdgeKind, FunctionSummary, Index, display::Count, globals::Form};
 use ir_analysis::Pc;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
@@ -96,9 +96,10 @@ impl Index {
         let tree = subtree(root, functions, depth);
         writeln!(out, "Transitive effects of {} over proved direct calls (snapshot evidence; nothing relifted)", label(entry))?;
         let deepest = tree.order.last().map_or(0, |&(.., at)| at);
-        write!(out, "  subtree: {} functions reachable below it (deepest shortest path {deepest} calls)", tree.order.len() - 1)?;
+        write!(out, "  subtree: {} reachable below it (deepest shortest path {})",
+            Count(tree.order.len() - 1, "function"), Count(deepest, "call"))?;
         match depth {
-            Some(limit) if !tree.cut.is_empty() => writeln!(out, "; depth limit {limit}: {} further callees not followed", tree.cut.len())?,
+            Some(limit) if !tree.cut.is_empty() => writeln!(out, "; depth limit {limit}: {} not followed", Count(tree.cut.len(), "further callee"))?,
             Some(limit) => writeln!(out, "; depth limit {limit} not reached")?,
             None => writeln!(out)?,
         }
@@ -142,22 +143,25 @@ impl Index {
             if items.len() > limit { write!(out, "{}{} more", if limit == 0 { " " } else { ", " }, items.len() - limit)?; }
             writeln!(out)
         };
-        writeln!(out, "  not followed: {} direct targets without an analyzed body; {} indirect sites (closed {closed}, \
-            partially evidenced {corroborated}, open {open}); {candidates} unproved call candidates",
-            external.len(), closed + corroborated + open)?;
+        writeln!(out, "  not followed: {} without an analyzed body; {} (closed {closed}, \
+            partially evidenced {corroborated}, open {open}); {}",
+            Count(external.len(), "direct target"), Count(closed + corroborated + open, "indirect site"),
+            Count(candidates, "unproved call candidate"))?;
         if uninventoried != 0 {
-            writeln!(out, "  indirect-site inventory unavailable for {uninventoried} functions of the subtree")?;
+            writeln!(out, "  indirect-site inventory unavailable for {} of the subtree", Count(uninventoried, "function"))?;
         }
         if !unresolved.is_empty() {
-            write!(out, "  unresolved local transfers in {} functions:", unresolved.len())?;
+            write!(out, "  unresolved local transfers in {}:", Count(unresolved.len(), "function"))?;
             list(out, &unresolved)?;
         }
         if !unsupported.is_empty() {
-            write!(out, "  an instruction the lifter does not model is in the body of {} functions (its effects, and execution past it, are not described):", unsupported.len())?;
+            write!(out, "  an instruction the lifter does not model is in the body of {} (its effects, and execution past it, are not described):",
+                Count(unsupported.len(), "function"))?;
             list(out, &unsupported)?;
         }
         if !legacy.is_empty() {
-            write!(out, "  unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in {} functions:", legacy.len())?;
+            write!(out, "  unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in {}:",
+                Count(legacy.len(), "function"))?;
             list(out, &legacy)?;
         }
 
@@ -185,7 +189,7 @@ impl Index {
                 has(f) && !direct_calls(f, functions, None).keys().any(|callee| has(functions[callee]))
             }).map(|&(pc, ..)| pc).collect();
             if !sources.is_empty() {
-                write!(out, "  {name} enters in {} functions:", sources.len())?;
+                write!(out, "  {name} enters in {}:", Count(sources.len(), "function"))?;
                 list(out, &sources)?;
             }
         }
@@ -241,8 +245,8 @@ impl Index {
                     Coordinate::Cell(base) => write!(out, "pointee of {}", labels.address(base))?,
                     Coordinate::Table(base, stride) => write!(out, "{} stride {stride}", labels.address(base))?,
                 }
-                writeln!(out, " R{} W{} in {} function{} (nearest at depth {})", touch.reads, touch.writes,
-                    touch.functions.len(), if touch.functions.len() == 1 { "" } else { "s" }, touch.depth)?;
+                writeln!(out, " R{} W{} in {} (nearest at depth {})", touch.reads, touch.writes,
+                    Count(touch.functions.len(), "function"), touch.depth)?;
             }
             if rows.len() > limit {
                 writeln!(out, "      {} more omitted (use --witness-limit N or --all-witnesses)", rows.len() - limit)?;
@@ -261,7 +265,7 @@ impl Index {
         let start = self.select_function(names, from, functions).map_err(io::Error::other)?;
         let goal = self.select_function(names, to, functions).map_err(io::Error::other)?;
         let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
-        writeln!(out, "Direct-call paths from {} to {} (proved direct calls only, at most {depth} calls)", label(start), label(goal))?;
+        writeln!(out, "Direct-call paths from {} to {} (proved direct calls only, at most {})", label(start), label(goal), Count(depth, "call"))?;
         if analyzed(functions, start).is_none() {
             return writeln!(out, "  the source has no analyzed body: its calls are unknown");
         }
@@ -289,8 +293,10 @@ impl Index {
         let Some(length) = length else {
             let callers = self.functions.iter().filter(|f| f.calls.iter()
                 .any(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal) && edge.target == goal)).count();
-            writeln!(out, "  no such path: {} functions are within {depth} direct calls of the source; \
-                the target has {callers} known direct callers", dist.len() - 1)?;
+            let within = dist.len() - 1;
+            writeln!(out, "  no such path: {} {} within {} of the source; \
+                the target has {}", Count(within, "function"), if within == 1 { "is" } else { "are" }, Count(depth, "direct call"),
+                Count(callers, "known direct caller"))?;
             return writeln!(out, "  indirect, unresolved and unknown transfers are not followed, so this is not a proof of unreachability");
         };
         // Count shortest paths to the goal from each function, deepest level
@@ -317,8 +323,8 @@ impl Index {
             }
         }
         let total = count[&start];
-        writeln!(out, "  shortest length {length}: {}{total} path{}{}", if total == u64::MAX { "at least " } else { "" },
-            if total == 1 { "" } else { "s" },
+        writeln!(out, "  shortest length {length}: {}{}{}", if total == u64::MAX { "at least " } else { "" },
+            Count(usize::try_from(total).unwrap_or(usize::MAX), "path"),
             if total as u128 > limit as u128 { format!(", showing {limit}") } else { String::new() })?;
         // Depth-first in callee order: deterministic, and never a dead end.
         let mut stack = vec![(vec![start], step(start, 0, &count).into_iter())];

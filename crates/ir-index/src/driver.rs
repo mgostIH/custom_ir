@@ -252,7 +252,13 @@ impl IndexOptions {
             return Err("--query-index cannot be combined with lifting or display options".into());
         }
         if result.query_index.is_none() && !result.queries.is_empty() {
-            return Err("index queries require --query-index FILE".into());
+            // `--function` is the query most often meant as a selector of what to lift.
+            let hint = result.queries.iter().find(|(flag, _)| flag == "--function").and_then(|(_, name)| name.as_deref())
+                .map(|name| format!(": --function reads one stored row (--query-index FILE --function {name}, \
+                    or `custom-ir query FILE --function {name}`); to lift and inspect a function now, \
+                    select it with --symbol {name} (or --entry HEX)"))
+                .unwrap_or_default();
+            return Err(format!("index queries require --query-index FILE{hint}"));
         }
         if result.include_local && !result.queries.iter().any(|(flag, _)| flag == "--callees") {
             return Err("--include-local requires --callees".into());

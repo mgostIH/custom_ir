@@ -1365,7 +1365,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let report = String::from_utf8(out).map_err(|e| e.to_string())?;
     assert!(report.contains("known-caller arguments (among known direct callers only; unknown callers possible; \
         some known callers were not analyzed or transfer through computed targets;"), "{report}");
-    assert!(report.contains("    r0 at 1 sites: constants {0x3000100}\n"), "{report}");
+    assert!(report.contains("    r0 at 1 site: constants {0x3000100}\n"), "{report}");
     Ok(())
 }
 

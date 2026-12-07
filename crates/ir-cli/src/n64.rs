@@ -352,10 +352,12 @@ pub fn run(
             _ => return Err(USAGE.into()),
         }
     }
+    // The discovery default, as `inspect` uses: an O32 load or store lifts to
+    // about three blocks (its alignment check), so mid-sized bodies need it.
     let limits = Limits {
         max_functions: max_functions.unwrap_or(if index.index_out.is_some() { usize::MAX } else { 16 }),
-        max_blocks_per_function: 512,
         max_indirect_targets: 32,
+        ..Limits::default()
     };
     let mut output = Output {
         format: format.unwrap_or(Format::Text),

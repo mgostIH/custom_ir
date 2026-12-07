@@ -478,3 +478,55 @@ fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestRe
     }
     Ok(())
 }
+
+/// One effects line of a brief for an O32 leaf: an alignment check on the
+/// argument, one load through it, one store to a global, a return through `$ra`.
+fn o32_leaf_effects(fault: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let entry = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_0000 };
+    let body = parse(&format!("fn @leaf() -> () {{
+        entry:
+            %a0: bv64 = read_reg[4, bv64]
+            %low: bv64 = and %a0, 3:bv64
+            %bad: bv1 = ne %low, 0:bv64
+            br_if %bad, fault, load
+        load:
+            %word: bv32 = read_mem[bv32, be, align=4] %a0
+            write_mem[bv32, be, align=4] 0xffffffff80001000:bv64, %word
+            %ra: bv64 = read_reg[31, bv64]
+            write_reg[34, bv64] %ra
+            indirect_jump 0:bv32, %ra
+        fault:
+            trap[{fault}]
+            trap_exit[{fault}]
+    }}"))?;
+    let mut discovery = Discovery::default();
+    discovery.functions.insert(entry, body);
+    let analysis = ir_analysis::analyze(&discovery.functions, &arch_mips::O32)?;
+    let input = Input { isa: "mips", abi_name: "o32", abi: &arch_mips::O32, ..input(&discovery, &analysis) };
+    let mut brief = Vec::new();
+    write(&mut brief, &input)?;
+    let brief = String::from_utf8(brief)?;
+    let effects = brief.lines().find(|line| line.contains("May effects")).ok_or("missing effects line")?;
+    for region in ["    R [entry r#4 mod bv64]:bv32", "    W [0xffffffff80001000 mod bv64]:bv32"] {
+        assert!(brief.lines().any(|line| line == region), "missing {region:?}:\n{brief}");
+    }
+    Ok(effects.to_owned())
+}
+
+#[test]
+fn a_terminating_trap_is_not_an_unknown_register_or_memory_effect() -> TestResult {
+    // The architectural alignment trap ends the modeled execution: the listed
+    // read and write are the whole footprint.
+    let aligned = o32_leaf_effects("4")?;
+    assert!(aligned.contains("; trap"), "{aligned}");
+    for spurious in ["unknown regs", "unknown memory reads", "unknown memory writes", "unmodeled"] {
+        assert!(!aligned.contains(spurious), "{spurious:?} in {aligned}");
+    }
+    // An instruction the lifter did not model is not an exit of the machine:
+    // the same body with that placeholder stays open, and says why.
+    let unmodeled = o32_leaf_effects("unimplemented")?;
+    for expected in ["; trap", "unmodeled instruction", "unknown regs", "unknown memory reads", "unknown memory writes"] {
+        assert!(unmodeled.contains(expected), "missing {expected:?} in {unmodeled}");
+    }
+    Ok(())
+}

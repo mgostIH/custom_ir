@@ -267,7 +267,7 @@ fn diff_three_optimization_indexes() -> Result<()> {
             let json = cli(&args, 0)?;
             assert_eq!(json, cli(&args, 0)?, "{left} -> {right}: nondeterministic JSON");
             let report: Value = serde_json::from_str(&json)?;
-            assert_eq!(report["format"], "custom-ir-index-diff-v1");
+            assert_eq!(report["format"], "custom-ir-index-diff-v2");
             assert_ne!(report["before"]["sha1"], report["after"]["sha1"]);
             assert!(report["matched_functions"].as_u64().expect("match count") >= workload.len() as u64);
             for key in ["added_functions", "removed_functions"] {

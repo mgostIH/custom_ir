@@ -10,7 +10,7 @@ use std::{
 };
 
 use ir_analysis::Pc;
-use ir_index::{Access, FunctionSummary, Header, Index, IndirectRecord, ObjectName};
+use ir_index::{Access, CallerArgument, FunctionSummary, Header, Index, IndirectRecord, ObjectName, OriginKind, RegisterFact};
 use serde::Serialize;
 
 pub(super) const USAGE: &str = "\
@@ -23,7 +23,10 @@ at least one label is synthetic. No fuzzy matching of relocated stripped code.
 Compare touch geometry rather than witness PCs, normalizing shared object names
 across images. Indirect sites pair by position relative to the function, then by
 kind only when unique among remaining sites. Indexed targets use function matches;
-other targets keep their raw PCs. Deltas are structural evidence, not equivalence.";
+other targets keep their raw PCs. Proved return values compare per register, with
+the link mode they are conditional on. Known-caller argument evidence compares per
+register: its constants and origin bases are named like touches, its bounds are the
+raw values of each image. Deltas are structural evidence, not equivalence.";
 
 pub(super) fn run(args: &[OsString], mut out: impl Write) -> Result<(), String> {
     let (a, b, format) = match args {
@@ -361,6 +364,19 @@ struct FunctionChange<'a> {
     /// The row's caveat that its code holds an instruction the lifter did not model.
     #[serde(skip_serializing_if = "Option::is_none")]
     unmodeled: Option<Change<bool>>,
+    /// Register values proved at every modeled return: a changed fact is one
+    /// removed and one added for the same register.
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    returns: Delta<&'a RegisterFact>,
+    /// The link-mode bit the return values are conditional on, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    returns_mode: Option<Change<Option<bool>>>,
+    /// What known direct call sites hold in each input register; evidence
+    /// about those sites, not a fact about the function.
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    caller_arguments: Delta<Argument<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_arguments_incomplete: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Delta::is_empty")]
     touches: Delta<Touch<'a>>,
     #[serde(skip_serializing_if = "Sites::is_empty")]
@@ -377,11 +393,119 @@ fn registers(a: &[u16], b: &[u16]) -> Option<Change<Vec<u16>>> {
     if a == b { None } else { changed(set(a), set(b)) }
 }
 
+struct Fact<'a>(&'a RegisterFact);
+
+impl fmt::Display for Fact<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let RegisterFact { register, bits, unsigned, signed, known_zero, known_one } = *self.0;
+        write!(out, "r{register}:bv{bits} unsigned [{:#x}, {:#x}] signed [{}, {}]", unsigned.0, unsigned.1, signed.0, signed.1)?;
+        if known_zero != 0 || known_one != 0 { write!(out, " known-zero {known_zero:#x} known-one {known_one:#x}")?; }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Origin<'a> {
+    kind: OriginKind,
+    /// The cell or sequence the origin names; absent for the caller's own registers and frame.
+    base: Option<Location<'a>>,
+    register: u16,
+    offset: i64,
+    stride: i64,
+    word: u16,
+    bounds: Option<(u64, u64)>,
+    sites: u32,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+struct Argument<'a> {
+    register: u16,
+    sites: u32,
+    value: Option<&'a RegisterFact>,
+    constants: BTreeSet<Location<'a>>,
+    constants_truncated: bool,
+    nonconstant_sites: u32,
+    origins: BTreeSet<Origin<'a>>,
+    origins_truncated: bool,
+}
+
+fn arguments<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> Vec<Argument<'a>> {
+    f.caller_arguments.iter().map(|argument| {
+        let CallerArgument { register, sites, value, constants, constants_truncated, nonconstant_sites, origins, origins_truncated } = argument;
+        Argument {
+            register: *register, sites: *sites, value: value.as_ref(),
+            constants: constants.iter().map(|&constant| locate(objects, constant)).collect(),
+            constants_truncated: *constants_truncated, nonconstant_sites: *nonconstant_sites,
+            origins: origins.iter().map(|origin| Origin {
+                kind: origin.kind,
+                base: match origin.kind {
+                    OriginKind::LoadedWord | OriginKind::GlobalElement | OriginKind::CellElement => Some(locate(objects, origin.base)),
+                    OriginKind::CallerParameter | OriginKind::CallerFrame => None,
+                },
+                register: origin.register, offset: origin.offset, stride: origin.stride, word: origin.word,
+                bounds: origin.bounds, sites: origin.sites,
+            }).collect(),
+            origins_truncated: *origins_truncated,
+        }
+    }).collect()
+}
+
+impl fmt::Display for Argument<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "r{} at {} known sites", self.register, self.sites)?;
+        match self.value {
+            Some(fact) => write!(out, "; joined {}", Fact(fact))?,
+            None => write!(out, "; no joined bound")?,
+        }
+        if !self.constants.is_empty() || self.constants_truncated {
+            write!(out, "; constants {{")?;
+            for (n, constant) in self.constants.iter().enumerate() {
+                write!(out, "{}{constant}", if n == 0 { "" } else { ", " })?;
+            }
+            write!(out, "{}}}", if self.constants_truncated { ", …" } else { "" })?;
+        }
+        if self.nonconstant_sites != 0 { write!(out, "; {} sites not one constant", self.nonconstant_sites)?; }
+        for origin in &self.origins {
+            let kind = match origin.kind {
+                OriginKind::LoadedWord => "loaded word",
+                OriginKind::CallerParameter => "caller parameter",
+                OriginKind::CallerFrame => "caller frame",
+                OriginKind::GlobalElement => "global element",
+                OriginKind::CellElement => "cell element",
+            };
+            write!(out, "; origin {kind}")?;
+            if let Some(base) = origin.base { write!(out, " {base}")?; }
+            if origin.kind == OriginKind::CallerParameter { write!(out, " r{}", origin.register)?; }
+            if origin.offset != 0 {
+                write!(out, " offset={}{:#x}", if origin.offset < 0 { '-' } else { '+' }, origin.offset.unsigned_abs())?;
+            }
+            if origin.stride != 0 { write!(out, " stride={}", origin.stride)?; }
+            if origin.word != 0 { write!(out, " word=bv{}", origin.word)?; }
+            if let Some((lo, hi)) = origin.bounds { write!(out, " index={lo}..={hi}")?; }
+            write!(out, " ({} sites)", origin.sites)?;
+        }
+        if self.origins_truncated { write!(out, "; further origins omitted")?; }
+        Ok(())
+    }
+}
+
+/// Items of one side that the other does not have.
+fn delta<T: PartialEq>(before: Vec<T>, after: Vec<T>) -> Delta<T> {
+    let (kept_before, kept_after): (Vec<bool>, Vec<bool>) = (
+        before.iter().map(|item| after.contains(item)).collect(),
+        after.iter().map(|item| before.contains(item)).collect(),
+    );
+    let only = |items: Vec<T>, kept: Vec<bool>| items.into_iter().zip(kept).filter(|(_, kept)| !kept).map(|(item, _)| item).collect();
+    Delta { removed: only(before, kept_before), added: only(after, kept_after) }
+}
+
 fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_by: FunctionMatch,
     left: &Side<'a>, right: &Side<'a>) -> Option<FunctionChange<'a>>
 {
     let known = a.failure.is_none() && b.failure.is_none();
     let (l, r) = if known { (touches(a, &left.objects), touches(b, &right.objects)) } else { Default::default() };
+    let (l_arguments, r_arguments) = if known { (arguments(a, &left.objects), arguments(b, &right.objects)) } else { Default::default() };
+    let (l_returns, r_returns) = if known { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
     let diff = FunctionChange {
         function: Change { before: a.into(), after: b.into() }, matched_by,
         blocks: known.then(|| changed(a.blocks, b.blocks)).flatten(),
@@ -391,11 +515,18 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         outputs: known.then(|| registers(&a.outputs, &b.outputs)).flatten(),
         preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
         unmodeled: known.then(|| changed(a.unmodeled, b.unmodeled)).flatten(),
+        returns: delta(l_returns, r_returns),
+        returns_mode: known.then(|| changed(a.returns_mode, b.returns_mode)).flatten(),
+        caller_arguments: delta(l_arguments, r_arguments),
+        caller_arguments_incomplete: known.then(|| changed(a.caller_arguments_incomplete, b.caller_arguments_incomplete)).flatten(),
         touches: Delta { removed: l.difference(&r).copied().collect(), added: r.difference(&l).copied().collect() },
         indirect_sites: sites(a, b, left, right),
     };
     (diff.blocks.is_some() || diff.ops.is_some() || diff.failure.is_some() || diff.inputs.is_some()
-        || diff.outputs.is_some() || diff.preserved.is_some() || diff.unmodeled.is_some() || !diff.touches.is_empty()
+        || diff.outputs.is_some() || diff.preserved.is_some() || diff.unmodeled.is_some()
+        || !diff.returns.is_empty() || diff.returns_mode.is_some()
+        || !diff.caller_arguments.is_empty() || diff.caller_arguments_incomplete.is_some()
+        || !diff.touches.is_empty()
         || !diff.indirect_sites.is_empty()).then_some(diff)
 }
 
@@ -449,7 +580,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
     left.target_keys.extend(pairs.iter().map(|(&a, &(b, _))| (a, b)));
     right.target_keys.extend(paired_right.iter().map(|&b| (b, b)));
     Ok(Diff {
-        format: "custom-ir-index-diff-v1", before: &before.header, after: &after.header,
+        format: "custom-ir-index-diff-v2", before: &before.header, after: &after.header,
         matched_functions: pairs.len(),
         removed_functions: left.entries.iter().filter(|(entry, _)| !pairs.contains_key(*entry)).map(|(_, &f)| f.into()).collect(),
         added_functions: right.entries.iter().filter(|(entry, _)| !paired_right.contains(*entry)).map(|(_, &f)| f.into()).collect(),
@@ -478,6 +609,12 @@ impl Diff<'_> {
             text_change(out, "outputs", &f.outputs)?;
             text_change(out, "preserved", &f.preserved)?;
             text_change(out, "holds an unmodeled instruction", &f.unmodeled)?;
+            for fact in &f.returns.removed { writeln!(out, "  - return value {}", Fact(fact))?; }
+            for fact in &f.returns.added { writeln!(out, "  + return value {}", Fact(fact))?; }
+            text_change(out, "return values conditional on link mode", &f.returns_mode)?;
+            for argument in &f.caller_arguments.removed { writeln!(out, "  - known-caller argument {argument}")?; }
+            for argument in &f.caller_arguments.added { writeln!(out, "  + known-caller argument {argument}")?; }
+            text_change(out, "known-caller arguments incomplete", &f.caller_arguments_incomplete)?;
             for touch in &f.touches.removed { writeln!(out, "  - touch {touch}")?; }
             for touch in &f.touches.added { writeln!(out, "  + touch {touch}")?; }
             text_change(out, "indirect sites available", &f.indirect_sites.available)?;

@@ -531,6 +531,18 @@ fn driver_applies_witness_options_to_relevant_queries_only() {
 }
 
 #[test]
+fn a_function_query_without_an_index_names_the_live_selector() {
+    let peel = |args: &[&str]| IndexOptions::peel(args.iter().map(|arg| (*arg).to_owned()));
+    let Err(function) = peel(&["--real", "--function", "Foo"]) else { panic!("a query needs an index") };
+    assert!(function.starts_with("index queries require --query-index FILE: "), "{function}");
+    for hint in ["--query-index FILE --function Foo", "custom-ir query FILE --function Foo", "--symbol Foo", "--entry HEX"] {
+        assert!(function.contains(hint), "missing {hint:?} in {function}");
+    }
+    // Other queries have no live counterpart to suggest.
+    assert_eq!(peel(&["--real", "--stats"]).err().as_deref(), Some("index queries require --query-index FILE"));
+}
+
+#[test]
 fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() -> Result<(), String> {
     let mut index = make_index();
     index.objects = vec![object(0x300_2200, 0x100, "gMain"), object(0x300_5d90, 0, "gSaveBlock2Ptr")];
@@ -1061,7 +1073,7 @@ fn call_paths_are_the_shortest_proved_direct_chains() -> Result<(), String> {
     assert!(two.contains("shortest length 2: 1 path") && two.contains("Mid@0x2000/ctx1 calls Deep@0x4000/ctx1 at 0x2008/ctx1"), "{two}");
     // The depth bound is a hop count: one call cannot reach Deep.
     let bounded = reach(&index, "--call-paths", "Top\nDeep", Some(1), None)?;
-    assert!(bounded.contains("no such path: 2 functions are within 1 direct calls"), "{bounded}");
+    assert!(bounded.contains("no such path: 2 functions are within 1 direct call of"), "{bounded}");
     assert!(bounded.contains("not a proof of unreachability"), "{bounded}");
     // A function reaches itself only around a cycle, never by the empty path.
     let cycle = reach(&index, "--call-paths", "Mid\nMid", None, None)?;
@@ -1105,16 +1117,16 @@ fn transitive_effects_separate_the_proved_summary_from_subtree_observations() ->
     let report = reach(&index, "--transitive-effects", "Top", None, None)?;
     assert!(report.contains("subtree: 3 functions reachable below it (deepest shortest path 2 calls)"), "{report}");
     // Hidden is reached only through the field: its trap, unknown write and global stay out.
-    assert!(report.contains("not followed: 1 direct targets without an analyzed body; 1 indirect sites (closed 0, partially evidenced 1, open 0)"), "{report}");
+    assert!(report.contains("not followed: 1 direct target without an analyzed body; 1 indirect site (closed 0, partially evidenced 1, open 0)"), "{report}");
     assert!(!report.contains("Hidden") && !report.contains("0x4000") && !report.contains("trap"), "{report}");
     assert!(report.contains("proved summary of the function (effect analysis, including every modeled callee): none flagged"), "{report}");
     // Deep has the device write only because Leaf does: Leaf alone is where it enters.
-    assert!(report.contains("device-write enters in 1 functions: Leaf@0x3000/ctx1\n"), "{report}");
+    assert!(report.contains("device-write enters in 1 function: Leaf@0x3000/ctx1\n"), "{report}");
     assert!(report.contains("direct globals: 1 (1 touched by the function itself, 0 only below it); R1 W1"), "{report}");
     assert!(report.contains("[local] 0x3000 (gState+0x0) R1 W1 in 2 functions (nearest at depth 0)"), "{report}");
     assert!(report.contains("[below] pointee of 0x3020 (gPointer+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
     let shallow = reach(&index, "--transitive-effects", "Top", Some(1), None)?;
-    assert!(shallow.contains("subtree: 2 functions reachable below it") && shallow.contains("depth limit 1: 1 further callees not followed"), "{shallow}");
+    assert!(shallow.contains("subtree: 2 functions reachable below it") && shallow.contains("depth limit 1: 1 further callee not followed"), "{shallow}");
     let leaf = reach(&index, "--transitive-effects", "Leaf", Some(4), None)?;
     assert!(leaf.contains("subtree: 0 functions reachable below it") && leaf.contains("depth limit 4 not reached"), "{leaf}");
     Ok(())
@@ -1157,11 +1169,11 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
         "return values (proved at every modeled return, only for calls whose link write establishes mode bit 1):",
         "    r0:bv32 unsigned [0x0, 0x3]\n",
         "known-caller arguments (among known direct callers only; unknown callers possible; some known callers were not analyzed",
-        "    r0 at 4 sites: no joined bound constants {0x3000000} (3 of them not one constant)\n",
+        "    r0 at 4 sites: no joined bound; constants {0x3000000} (3 of them not one constant)\n",
         "      the word loaded from 0x3020 (gPointer+0x0) +0x8 (1 site)\n",
         "      element of 0x3000 (gRows+0x0) +0x0 stride 12 index 0..=5 (1 site)\n",
         "      the caller's entry r2 -0x4 added in the low 16 bits and sign-extended (1 site)\n",
-        "    r1 at 4 sites: joined r1:bv32 unsigned [0x2, 0x9] constants {0x2, 0x9} (1 of them not one constant)\n",
+        "    r1 at 4 sites: joined r1:bv32 unsigned [0x2, 0x9]; constants {0x2, 0x9} (1 of them not one constant)\n",
     ] {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }
@@ -1333,8 +1345,8 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     assert!(report.contains("not followed: 2 direct targets without an analyzed body"), "{report}");
     assert!(!report.contains("Mid"), "{report}");
     assert!(report.contains("[below] 0x4 (gLow+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
-    assert!(report.contains("an instruction the lifter does not model is in the body of 1 functions (its effects, and execution past it, are not described): Leaf@0x3000/ctx1\n"), "{report}");
-    assert!(report.contains("unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in 1 functions: Deep@0x4000/ctx1\n"), "{report}");
+    assert!(report.contains("an instruction the lifter does not model is in the body of 1 function (its effects, and execution past it, are not described): Leaf@0x3000/ctx1\n"), "{report}");
+    assert!(report.contains("unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in 1 function: Deep@0x4000/ctx1\n"), "{report}");
     assert!(report.contains("reads beyond recorded regions: none among modeled instructions; the code below holds an unmodeled instruction; \
         writes beyond recorded regions: none among modeled instructions; the code below holds an unmodeled instruction"), "{report}");
     let described = query(&index, "--function", Some("Leaf"))?;
@@ -1368,7 +1380,7 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     let external = reach(&index, "--call-paths", "Top\n0x9000/ctx1", None, None)?;
     assert!(external.contains("shortest length 1: 1 path") && external.contains("calls 0x9000/ctx1 at 0x1014/ctx1"), "{external}");
     let unreached = reach(&index, "--call-paths", "Leaf\n0x9000/ctx1", None, None)?;
-    assert!(unreached.contains("the target has 1 known direct callers"), "{unreached}");
+    assert!(unreached.contains("the target has 1 known direct caller"), "{unreached}");
     Ok(())
 }
 
@@ -1383,7 +1395,7 @@ fn a_depth_limit_counts_each_unvisited_callee_once_and_a_saturated_path_count_is
     let mut diamond = make_index();
     diamond.functions = vec![node(1, &[2, 3]), node(2, &[4]), node(3, &[4]), node(4, &[])];
     let report = reach(&Index::read(wire(&diamond).as_slice())?, "--transitive-effects", "F1", Some(1), None)?;
-    assert!(report.contains("subtree: 2 functions reachable below it (deepest shortest path 1 calls); depth limit 1: 1 further callees not followed"), "{report}");
+    assert!(report.contains("subtree: 2 functions reachable below it (deepest shortest path 1 call); depth limit 1: 1 further callee not followed"), "{report}");
 
     // 64 layers of two functions, every one calling both of the next layer: 2^64 shortest paths.
     let mut layered = make_index();

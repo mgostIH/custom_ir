@@ -1,6 +1,6 @@
 use ir_analysis::Pc;
 use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, IndirectRecord, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
-use crate::display::{HexRange, ObjectLabels, Offset};
+use crate::display::{Arithmetic, HexRange, ObjectLabels, Offset};
 use arch_common::Lifter;
 use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
 use ir_core::ast::{RegId, Width};
@@ -901,7 +901,7 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         Coordinate::Table { zero, .. } => write!(out, " at {:#x}{} (zero-index {zero:#x})", a.base, Offset(i128::from(a.offset)))?,
     }
     if a.stride != 0 {
-        write!(out, "{:+}*i [{}; bv{}; {} index", a.stride, a.arithmetic, a.address_bits, a.index_kind.as_deref().unwrap_or("unknown kind"))?;
+        write!(out, "{:+}*i [{}; bv{}; {} index", a.stride, Arithmetic(&a.arithmetic), a.address_bits, a.index_kind.as_deref().unwrap_or("unknown kind"))?;
         if let Some((lo, hi)) = a.bounds {
             write!(out, " [{lo}..{hi}]")?;
         } else {

@@ -40,7 +40,7 @@ pub(super) fn write(
                 "unconditional": counts.map(|counts| counts.unconditional),
                 "guided": counts.map(|counts| counts.guided),
             },
-            "effects": present_effects(effects),
+            "effects": present_effects(effects, input.analysis.unmodeled.contains(&function)),
             "stack_web_count": frame.map(|frame| frame.scoped.len()),
         }))?;
 
@@ -122,10 +122,12 @@ fn present_node(layout: &Layout<'_>, node: Node) -> Value {
     })
 }
 
-fn present_effects(effects: &Effects) -> Value {
+fn present_effects(effects: &Effects, unmodeled: bool) -> Value {
     let unmodeled_transfer = effects.unknown_call || effects.unresolved_indirect;
     // These are may-flags for explicit operations; handlers are not analyzed.
-    let opaque = effects.device_read || effects.device_write || effects.barrier || effects.trap;
+    // A trap is not among them: it ends the modeled execution. An instruction
+    // the lifter did not model does not, and nothing after it is listed.
+    let opaque = effects.device_read || effects.device_write || effects.barrier || unmodeled;
     let extra_state = unmodeled_transfer || opaque;
     let unknown_memory_read = extra_state || effects.unknown_memory_read;
     let unknown_memory_write = extra_state || effects.unknown_memory_write;
@@ -166,6 +168,7 @@ fn present_effects(effects: &Effects) -> Value {
         "device_read": op_status(effects.device_read),
         "device_write": op_status(effects.device_write),
         "trap": op_status(effects.trap),
+        "unmodeled_instruction": unmodeled,
         "barrier": op_status(effects.barrier),
         "read_input": op_status(effects.read_input),
     })

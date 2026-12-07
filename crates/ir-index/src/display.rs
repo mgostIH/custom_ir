@@ -11,6 +11,31 @@ impl fmt::Display for Offset {
     }
 }
 
+/// A count with its noun: `1 function`, `0 functions`, `3 functions`.
+pub struct Count<'a>(pub usize, pub &'a str);
+
+impl fmt::Display for Count<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} {}{}", self.0, self.1, if self.0 == 1 { "" } else { "s" })
+    }
+}
+
+/// An access's address arithmetic as the index spells it, with the
+/// displacement added outside a sign-extended word as a signed hex offset
+/// like every other displacement (the stored form keeps it decimal).
+pub struct Arithmetic<'a>(pub &'a str);
+
+impl fmt::Display for Arithmetic<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let parsed = self.0.strip_prefix("sext_word:").and_then(|form| form.split_once(':'))
+            .and_then(|(word, outer)| Some((word, outer.parse::<i64>().ok()?)));
+        match parsed {
+            Some((word, outer)) => write!(out, "sext_word:{word}:{}", Offset(i128::from(outer))),
+            None => out.write_str(self.0),
+        }
+    }
+}
+
 fn last_byte(object: &ObjectName) -> u64 {
     object.base.saturating_add(object.size.saturating_sub(1))
 }
