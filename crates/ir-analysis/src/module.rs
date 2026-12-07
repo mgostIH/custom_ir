@@ -108,6 +108,29 @@ fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> 
     Ok(offset)
 }
 
+/// Return summaries of the callees analyzed or imported so far, checked
+/// against the link bit each call site establishes.
+struct KnownReturns<'a> {
+    values: &'a BTreeMap<Address, Arc<crate::value::ReturnValues>>,
+    tokens: &'a crate::extract::CallTokens,
+}
+
+impl crate::value::Returns for KnownReturns<'_> {
+    fn at(&self, term: &Term) -> Option<&crate::value::ReturnValues> {
+        let values = self.values.get(&destination(term)?)?;
+        values.applies(self.tokens.bit(term)).then_some(&**values)
+    }
+}
+
+/// The generic return summary a scheme exports. A guarded region's residents
+/// were analyzed under an entry constant, so they export none.
+fn exported_returns(result: &Analysis, guard: Option<Guard<'_>>, addr: Address) -> Arc<crate::value::ReturnValues> {
+    if guard.is_some() {
+        return Arc::default();
+    }
+    result.return_values.get(&addr).cloned().unwrap_or_default()
+}
+
 fn connect(g: &mut Graph, site: &Signature, callee: &Signature, offset: usize) {
     // Machine calls pass registers. IR parameters/results remain separate: a Call has
     // neither explicit argument operands nor SSA result bindings.
@@ -132,11 +155,18 @@ pub struct Scheme {
     /// The type summary was withheld (too large even without oversized callee
     /// instances): callers keep the known interface and instantiate no constraints.
     withheld: bool,
+    /// Register values proved at every return of the generic body; see
+    /// [`crate::value::ReturnValues`]. Empty when its returning paths are open.
+    returns: Arc<crate::value::ReturnValues>,
 }
 
 impl Scheme {
     pub fn mark_candidate(&mut self, candidate: bool) {
         self.candidate = candidate;
+    }
+
+    pub fn return_values(&self) -> &crate::value::ReturnValues {
+        &self.returns
     }
 
     pub(crate) fn preserves(&self, bit: Option<bool>, reg: ir_core::ast::RegId) -> bool {
@@ -484,14 +514,22 @@ fn analyze_impl(
         }
     }
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
+    let targets: BTreeSet<_> = fs.values().flat_map(|f| f.blocks.iter())
+        .filter_map(|b| destination(&b.term))
+        .collect();
+    // Return values are unconditional callee facts, usable under a guard too.
+    let imported_returns: BTreeMap<_, _> = targets.iter()
+        .filter_map(|a| Some((*a, Arc::clone(&imports?.get(a).filter(|scheme| !scheme.returns.is_empty())?.returns))))
+        .collect();
     let imported_interfaces = if let Some(imports) = imports {
-        let targets: BTreeSet<_> = fs.values().flat_map(|f| f.blocks.iter())
-            .filter_map(|b| destination(&b.term))
-            .collect();
         targets.into_iter().filter_map(|a| Some((a, imports.get(&a)?.interface.clone()))).collect()
     } else {
         BTreeMap::new()
     };
+    let dead = |addr, block: BlockId| code.is_some_and(|code| {
+        let canonical = guard.map_or(block, |g| g.canonical_blocks[block.0 as usize]);
+        (code.dead)(addr, canonical)
+    });
     let tokens: BTreeMap<_, _> = fs.iter().map(|(&addr, f)| (addr, crate::extract::CallTokens::collect(f, abi))).collect();
     let mut known = interfaces(
         fs,
@@ -503,10 +541,7 @@ fn analyze_impl(
             .map(|members| members.iter().map(|&i| addresses[i])),
         imported_interfaces,
         &stateful,
-        |addr, block| code.is_some_and(|code| {
-            let canonical = guard.map_or(block, |g| g.canonical_blocks[block.0 as usize]);
-            (code.dead)(addr, canonical)
-        }),
+        dead,
     );
     if let Some(g) = guard {
         // A guarded arm may preserve a register written by another arm.
@@ -552,6 +587,7 @@ fn analyze_impl(
         ranges: BTreeMap::new(),
         inductions: BTreeMap::new(),
         strided: BTreeMap::new(),
+        return_values: imported_returns,
         constraints: Graph::default(),
     };
     let mut local_offsets = vec![0; addresses.len()];
@@ -582,23 +618,41 @@ fn analyze_impl(
             }));
             let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
                 .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
+            let returns = KnownReturns { values: &result.return_values, tokens: &tokens[&addr] };
+            let calls = crate::value::CallFacts { preserves: Some(&preserves), returns: Some(&returns) };
             let ranges = if let Some(g) = guard {
                 let Key(reg, width, bits) = g.key;
                 let entry = Some((reg, width, bits));
                 if g.private_stack_values {
-                    crate::value::analyze_frame_registers(f, image, abi, entry, frame, Some(&preserves),
+                    crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
                         crate::value::SpillFacts::GuardValues)?
                 } else {
-                    crate::value::analyze_registers(f, image, entry, Some(&preserves))?
+                    crate::value::analyze_registers(f, image, entry, calls)?
                 }
             } else {
                 // This is the primary canonical view, regardless of optional
                 // specialization requests, builds or eviction. A range budget
                 // failure must not make a register-dependent precision loss fatal.
-                crate::value::analyze_frame_registers(f, image, abi, None, frame, Some(&preserves),
+                crate::value::analyze_frame_registers(f, image, abi, None, frame, calls,
                     crate::value::SpillFacts::Origins)
                     .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
             };
+            // A guarded body's returns hold only for its entry constant. Elsewhere
+            // export only under a closed returning-path proof: it validates the
+            // frame's return recognition against what the callees actually keep.
+            // Members analyzed later in a recursive region may use this summary; it
+            // assumed nothing about the calls that were still unknown here.
+            let closed = match &known[&addr] {
+                Interface { fixed_writes: Some((bit, _)), .. } => Some(Some(*bit)),
+                Interface { opaque: false, .. } => Some(None),
+                Interface { opaque: true, .. } => None,
+            };
+            if guard.is_none() && let Some(mode) = closed {
+                let exported = crate::value::return_values(f, &ranges, frame, abi, mode, |block| dead(addr, block));
+                if !exported.is_empty() {
+                    result.return_values.insert(addr, Arc::new(exported));
+                }
+            }
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
             let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserves));
             indexed.retain(|a| !literals.contains_key(&a.access.site));
@@ -889,6 +943,7 @@ fn analyze_impl(
                         candidate: false,
                         guarded: BTreeMap::new(),
                         withheld: false,
+                        returns: exported_returns(&result, guard, addresses[i]),
                     });
                 },
                 None => {
@@ -901,6 +956,7 @@ fn analyze_impl(
                             candidate: false,
                             guarded: BTreeMap::new(),
                             withheld: true,
+                            returns: exported_returns(&result, guard, addresses[i]),
                         });
                     }
                 }
@@ -951,6 +1007,7 @@ mod tests {
             candidate: false,
             guarded: BTreeMap::new(),
             withheld: false,
+            returns: Arc::default(),
         })]);
         let interface = Interface::default();
         let guarded = Guard {
@@ -1004,6 +1061,7 @@ mod tests {
             candidate: false,
             guarded: BTreeMap::new(),
             withheld: false,
+            returns: Arc::default(),
         })]);
         let mut previous = None;
         for with_guard in [false, true] {

@@ -201,6 +201,25 @@ pub(super) fn collect(
         })
     };
     let constant = |site: Site| analysis.constant_accesses.get(&(entry, site)).map(|a| a.address);
+    // Call terms with one target and continuation share a checked link bit
+    // or have none, so they share the return summary that applies.
+    let mut returned = BTreeMap::new();
+    for (n, block) in f.blocks.iter().enumerate() {
+        if let Term::Call { continuation, .. } = &block.term
+            && let Some(target) = ir_analysis::extract::destination(&block.term)
+        {
+            let values = analysis.returns_at(entry, BlockId(n as u32));
+            returned.entry((target, continuation.block))
+                .and_modify(|prior: &mut Option<&ir_analysis::value::ReturnValues>| {
+                    if prior.map(std::ptr::from_ref) != values.map(std::ptr::from_ref) { *prior = None; }
+                })
+                .or_insert(values);
+        }
+    }
+    let returns = |term: &Term| {
+        let Term::Call { continuation, .. } = term else { return None };
+        returned.get(&(ir_analysis::extract::destination(term)?, continuation.block)).copied().flatten()
+    };
     let cx = Context {
         abi: shared.abi,
         image: shared.image,
@@ -209,6 +228,7 @@ pub(super) fn collect(
         trampolines: shared.trampolines,
         frame: analysis.frames.get(&entry),
         closed_writes: &analysis.closed_writes,
+        returns: &returns,
         indexed: &indexed,
         constant: &constant,
     };

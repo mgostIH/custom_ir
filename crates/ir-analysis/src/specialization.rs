@@ -43,11 +43,13 @@ impl RegisterContext<'_, '_> {
         self, f: &Function, key: Option<Key>, frame: Option<&Frame>, preserves: Option<&value::Preserves<'_>>,
     ) -> Result<ValueAnalysis, String> {
         let entry = key.map(|Key(reg, width, value)| (reg, width, value));
+        // Planning precedes the callee summaries: no return value is known yet.
+        let calls = value::CallFacts { preserves, returns: None };
         if let Some(frame) = frame {
-            value::analyze_frame_registers(f, self.image, self.abi, entry, frame, preserves,
+            value::analyze_frame_registers(f, self.image, self.abi, entry, frame, calls,
                 value::SpillFacts::GuardValues)
         } else {
-            value::analyze_registers(f, self.image, entry, preserves)
+            value::analyze_registers(f, self.image, entry, calls)
         }
     }
 }

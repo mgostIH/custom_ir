@@ -49,9 +49,56 @@ struct EntryStackPointer {
 }
 
 pub(crate) type Preserves<'a> = dyn Fn(&Term, RegId) -> bool + 'a;
+/// Callee return summaries by direct call site.
+pub(crate) trait Returns {
+    /// The callee's [`ReturnValues`] that hold at this call's continuation, if any.
+    fn at(&self, term: &Term) -> Option<&ReturnValues>;
+}
 
-#[derive(Clone, Copy)]
-struct CallRegisters<'a>(Option<&'a Preserves<'a>>);
+/// Proved callee facts a direct call's continuation may use. Without either,
+/// no register version crosses a call.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CallFacts<'a> {
+    pub preserves: Option<&'a Preserves<'a>>,
+    pub returns: Option<&'a dyn Returns>,
+}
+
+/// Register values at every modeled return of one function to its caller, for
+/// any entry state. An absent register is unconstrained. These are facts of the
+/// value and frame analyses that produced them, under the same contracts; they
+/// say nothing about executions that leave through a trap or never return.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReturnValues {
+    /// Set when some return is an exit only for this incoming link-mode bit:
+    /// the values then hold only at a call site that establishes it.
+    mode: Option<bool>,
+    /// Sorted by register; never Top.
+    values: Vec<(RegId, AbsVal)>,
+}
+
+impl ReturnValues {
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn mode(&self) -> Option<bool> {
+        self.mode
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (RegId, AbsVal)> + '_ {
+        self.values.iter().copied()
+    }
+
+    pub fn get(&self, reg: RegId) -> Option<AbsVal> {
+        let at = self.values.binary_search_by_key(&reg, |&(r, _)| r).ok()?;
+        Some(self.values[at].1)
+    }
+
+    /// Whether the summary holds at a call whose link write establishes `token`.
+    pub fn applies(&self, token: Option<bool>) -> bool {
+        self.mode.is_none_or(|bit| token == Some(bit))
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Assumptions<'a, 'image> {
@@ -59,7 +106,7 @@ struct Assumptions<'a, 'image> {
     entry_sp: Option<&'a EntryStackPointer>,
     stack_reads: Option<&'a Env>,
     stack_loads: Option<&'a Env>,
-    call_registers: Option<CallRegisters<'a>>,
+    call_registers: Option<CallFacts<'a>>,
     entry_arg: Option<(RegId, Width, u64)>,
 }
 
@@ -72,7 +119,7 @@ impl<'a> Assumptions<'a, '_> {
         state
     }
 
-    fn after_call(self, f: &Function, block: usize) -> Option<(&Term, CallRegisters<'a>)> {
+    fn after_call(self, f: &Function, block: usize) -> Option<(&Term, CallFacts<'a>)> {
         let term = &f.blocks[block].term;
         if !matches!(term, Term::Call { .. }) { return None; }
         Some((term, self.call_registers?))
@@ -144,6 +191,20 @@ impl ValueAnalysis {
         let block = from.0 as usize;
         self.exits[block].as_ref().is_some_and(|env| {
             self.outgoing(f, &f.blocks[block], env).nth(index).is_some_and(|(_, guard)| guard.is_some())
+        })
+    }
+
+    /// The register's value at the block terminator, before any transfer effect.
+    /// `None` if the block is unreachable or the register version is untracked.
+    pub fn register(&self, block: BlockId, reg: RegId) -> Option<AbsVal> {
+        let state = self.exits.get(block.0 as usize)?.as_ref()?;
+        Some(self.register_value(&state.values, *state.registers.get(&reg)?, &[None; 4]))
+    }
+
+    /// Tracked registers at a reachable block terminator, in no particular order.
+    pub fn registers(&self, block: BlockId) -> impl Iterator<Item = (RegId, AbsVal)> + '_ {
+        self.exits.get(block.0 as usize).and_then(Option::as_ref).into_iter().flat_map(move |state| {
+            state.registers.iter().map(|(&reg, &value)| (reg, self.register_value(&state.values, value, &[None; 4])))
         })
     }
 
@@ -514,10 +575,17 @@ impl ValueAnalysis {
         let State { values: env, registers, relations, preserves_entry_sp } = state;
         let facts = &guard.values;
         // Only a proved unchanged register version crosses a call, including SP.
-        let edge_reg = |reg, mut current: RegisterValue| {
-            if after_call.is_some_and(|(term, policy)| !policy.0.is_some_and(|proof| proof(term, reg))) {
-                return None;
+        // A register the callee may write instead takes the value proved at
+        // every return of that callee, when it exports one.
+        let returned = after_call.and_then(|(term, policy)| policy.returns.and_then(|values| values.at(term)));
+        let preserved = |reg| after_call
+            .is_none_or(|(term, policy)| policy.preserves.is_some_and(|proof| proof(term, reg)));
+        let edge_reg = |reg: RegId| {
+            if !preserved(reg) {
+                let value = returned?.get(reg)?;
+                return Some(RegisterValue { value, alias: None });
             }
+            let mut current = *registers.get(&reg)?;
             current.value = self.register_value(env, current, facts);
             current.alias = current.alias.filter(|&id| self.live_in(id, to));
             (!is_top(current.value) || current.alias.is_some()).then_some(current)
@@ -542,7 +610,8 @@ impl ValueAnalysis {
             budget.spend(old.registers.len())?;
             let mut values_changed = false;
             old.registers.retain(|&reg, previous| {
-                let Some(next) = registers.get(&reg).and_then(|&v| edge_reg(reg, v)) else {
+                // Register widths are verified per function, not across a call.
+                let Some(next) = edge_reg(reg).filter(|next| next.value.width() == previous.value.width()) else {
                     values_changed = true;
                     return false;
                 };
@@ -614,7 +683,9 @@ impl ValueAnalysis {
             }
             *entry = Some(State {
                 values: first,
-                registers: registers.iter().filter_map(|(&reg, &v)| Some((reg, edge_reg(reg, v)?))).collect(),
+                registers: registers.keys().copied()
+                    .chain(returned.into_iter().flat_map(|values| values.iter().map(|(reg, _)| reg)))
+                    .filter_map(|reg| Some((reg, edge_reg(reg)?))).collect(),
                 relations: next_relations(work),
                 preserves_entry_sp: *preserves_entry_sp,
             });
@@ -644,7 +715,7 @@ struct Incoming<'a> {
     args: &'a [Operand],
     params: &'a [Binding],
     widen: bool,
-    after_call: Option<(&'a Term, CallRegisters<'a>)>,
+    after_call: Option<(&'a Term, CallFacts<'a>)>,
 }
 
 fn lookup(env: &Env, id: ValueId, width: Width) -> AbsVal {
@@ -902,10 +973,60 @@ pub(crate) fn analyze_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
     entry_arg: Option<(RegId, Width, u64)>,
-    preserves: Option<&Preserves<'_>>,
+    calls: CallFacts<'_>,
 ) -> Result<ValueAnalysis, String> {
-    let call_registers = Some(CallRegisters(preserves));
-    analyze_verified_with(f, Assumptions { image, call_registers, entry_arg, ..Assumptions::default() })
+    analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() })
+}
+
+/// Summarize what every modeled return of `f` to its caller leaves in the
+/// registers. `mode` is the link bit a mode-fixed exit requires, if the function's
+/// returning paths are closed only under it. Nothing is exported while a reachable
+/// transfer is neither a proved return nor proved dead: such an exit could still
+/// reach the caller's continuation with any register state. The stack pointer
+/// and program counter are never exported (a return may adjust them).
+pub(crate) fn return_values(
+    f: &Function,
+    ranges: &ValueAnalysis,
+    frame: &crate::frame::Frame,
+    abi: &Abi<'_>,
+    mode: Option<bool>,
+    dead: impl Fn(BlockId) -> bool,
+) -> ReturnValues {
+    let mut joined: Option<std::collections::BTreeMap<RegId, AbsVal>> = None;
+    for (n, body) in f.blocks.iter().enumerate() {
+        let block = BlockId(n as u32);
+        let Some(state) = ranges.exits[n].as_ref() else { continue };
+        match body.term {
+            Term::Return(_) => {}
+            Term::IndirectJump { .. } => {
+                let fixed = frame.fixed_returns.get(&block);
+                if !frame.machine_returns.contains_key(&block) && !fixed.is_some_and(|&bit| mode == Some(bit)) {
+                    if fixed.is_some() || !dead(block) {
+                        return ReturnValues::default();
+                    }
+                    continue;
+                }
+            }
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => continue,
+        }
+        let at_exit = |value: RegisterValue| ranges.register_value(&state.values, value, &[None; 4]);
+        if let Some(prior) = &mut joined {
+            prior.retain(|reg, value| {
+                let Some(next) = state.registers.get(reg).map(|&next| at_exit(next))
+                    .filter(|next| next.width() == value.width()) else { return false };
+                *value = value.join(next);
+                !is_top(*value)
+            });
+        } else {
+            joined = Some(state.registers.iter()
+                .filter(|&(&reg, _)| reg != abi.stack_pointer && Some(reg) != abi.program_counter)
+                .map(|(&reg, &value)| (reg, at_exit(value)))
+                .filter(|&(_, value)| !is_top(value) && value.width().bits() <= 64)
+                .collect());
+        }
+    }
+    // No reachable return proves nothing about a continuation: export no value.
+    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect() }
 }
 
 /// Scalar origins are witnesses under frame isolation; using private bytes
@@ -919,13 +1040,13 @@ pub(crate) fn analyze_frame_registers(
     abi: &Abi<'_>,
     entry_arg: Option<(RegId, Width, u64)>,
     frame: &crate::frame::Frame,
-    preserves: Option<&Preserves<'_>>,
+    calls: CallFacts<'_>,
     spills: SpillFacts,
 ) -> Result<ValueAnalysis, String> {
     use crate::frame::{FrameContract, SlotKind, SlotLifetime};
     use ir_core::provenance::Site;
-    let call_registers = Some(CallRegisters(preserves));
-    let assumptions = Assumptions { image, call_registers, entry_arg, ..Assumptions::default() };
+    let preserves = calls.preserves;
+    let assumptions = Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() };
     // Frame addresses can be held in SP or in an ABI-saved register across
     // calls. A proof-only guard cannot assume those frame coordinates survived.
     if frame.contract() != FrameContract::AbiPrivateLocals || frame.scoped.is_empty()

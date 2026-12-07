@@ -282,9 +282,20 @@ pub struct Context<'a, 'i> {
     /// Returning-path may-writes. Missing targets, including computed callees,
     /// have no preservation proof.
     pub closed_writes: &'a BTreeMap<Address, BTreeSet<RegId>>,
+    /// Proved callee return values on a direct call's continuation; the same
+    /// facts the primary value analysis of this function used.
+    pub returns: &'a dyn Fn(&Term) -> Option<&'a value::ReturnValues>,
     /// Indexed accesses by site, and constant effective addresses by site.
     pub indexed: &'a dyn Fn(Site) -> Option<Indexed>,
     pub constant: &'a dyn Fn(Site) -> Option<u64>,
+}
+
+struct SiteReturns<'c, 'a>(&'c (dyn Fn(&Term) -> Option<&'a value::ReturnValues> + 'a));
+
+impl value::Returns for SiteReturns<'_, '_> {
+    fn at(&self, term: &Term) -> Option<&value::ReturnValues> {
+        (self.0)(term)
+    }
 }
 
 /// Trampoline exit evaluations of a run, memoized per (trampoline, value) and metered:
@@ -429,9 +440,9 @@ pub fn catalog_parameter_facts(
     let frame = calls.any(|term| destination(term).is_none_or(|a| trampolines.get(&a).is_some()))
         .then(|| frame::recover_verified(f, abi, contract, Some(entry.context))).transpose()?;
     let image = Some(image);
-    let ranges = value::analyze_registers(f, image, None, None)?;
+    let ranges = value::analyze_registers(f, image, None, value::CallFacts::default())?;
     let cx = Context {
-        abi, image, trampolines, frame: frame.as_ref(), closed_writes: &BTreeMap::new(),
+        abi, image, trampolines, frame: frame.as_ref(), closed_writes: &BTreeMap::new(), returns: &|_| None,
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
     };
     Ok(collect_impl::<true>(f, &ranges, &cx))
@@ -712,7 +723,9 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             || abi.callee_saved.contains(&reg),
             |written| !written.contains(&reg),
         );
-        value::analyze_registers(self.f, self.cx.image, None, Some(&kept)).ok()
+        let returns = SiteReturns(self.cx.returns);
+        let calls = value::CallFacts { preserves: Some(&kept), returns: Some(&returns) };
+        value::analyze_registers(self.f, self.cx.image, None, calls).ok()
     }
 
     fn constant(&self, block: BlockId, arg: &Operand) -> Option<u64> {

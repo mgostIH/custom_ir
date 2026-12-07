@@ -75,6 +75,7 @@ fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
         trampolines: &trampolines,
         frame: Some(&frame),
         closed_writes: setup.closed_writes.unwrap_or(&no_closed),
+        returns: &|_| None,
         indexed: &|site: Site| indexed.filter(|_| matches!(site, Site::Inst(..))),
         constant: &|_: Site| None,
     };
@@ -519,7 +520,7 @@ fn a_mips_jalr_dispatch_decodes_its_pre_delay_slot_loaded_target() -> Result<(),
         let trampolines = Evaluations::new(&trampolines, 1 << 10);
         let known = |a: Address| a.context == MIPS && entries.contains(&a.pc);
         let cx = Context { abi: &O32, image: Some(&image), entry: &known, entry_pc: &|pc| entries.contains(&pc), trampolines: &trampolines,
-            frame: None, closed_writes: &BTreeMap::new(), indexed: &|_| None, constant: &|_| None };
+            frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None };
         Ok(collect(&f, &ranges, &cx))
     };
     let word = |signed: bool| Some(Extension { signed, from: Width::B32, to: Width::B64 });
@@ -564,7 +565,7 @@ fn a_raw_store_is_kept_when_its_zero_extended_value_is_an_entry() -> Result<(), 
         let known = |a: Address| a.pc == entry;
         let cx = Context {
             abi: &O32, image: None, entry: &known, entry_pc: &|pc| pc == entry,
-            trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(), indexed: &|_| None, constant: &|_| None,
+            trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None,
         };
         collect(&f, &ranges, &cx).stores.len()
     };
@@ -586,7 +587,7 @@ entry:
     let trampolines = BTreeMap::new();
     let eval = Evaluations::new(&trampolines, 8);
     let cx = Context { abi: &arch_mips::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
-        trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), indexed: &|_| None, constant: &|_| None };
+        trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None };
     assert_eq!(collect(&f, &ranges, &cx).stores, [(Site::Inst(BlockId(0), 0), Location::cell(4096, 2, true), 0x8000)]);
     Ok(())
 }
@@ -659,7 +660,7 @@ fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), St
         let ranges = analyze_verified_with_image(&f, None)?;
         let empty = BTreeMap::new();
         let trampolines = Evaluations::new(&empty, 0);
-        let cx = Context { abi: &arch_mips::O32, frame: Some(&frame), closed_writes: &BTreeMap::new(),
+        let cx = Context { abi: &arch_mips::O32, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
             image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines, indexed: &|_| None, constant: &|_| None };
         Ok(collect(&f, &ranges, &cx))
     };

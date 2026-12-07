@@ -108,6 +108,10 @@ pub struct Analysis {
     pub ranges: BTreeMap<Address, value::ValueAnalysis>,
     pub inductions: BTreeMap<Address, Vec<stride::Induction>>,
     pub strided: BTreeMap<(Address, Site), StridedAccess>,
+    /// Proved return-register values of the analyzed functions and of their
+    /// imported direct callees. Use [`Analysis::returns_at`] at a call site: a
+    /// mode-fixed summary holds only where the link write establishes its bit.
+    pub return_values: BTreeMap<Address, std::sync::Arc<value::ReturnValues>>,
     pub widths: BTreeMap<Node, Width>,
     /// Constants and non-top ranges at definitions, never path-only facts at an arbitrary use.
     pub facts: BTreeMap<Node, value::AbsVal>,
@@ -121,6 +125,13 @@ impl Analysis {
             || self.returning_preserved.get(&callee).is_some_and(|regs| regs.contains(&reg)),
             |writes| !writes.contains(&reg),
         )
+    }
+
+    /// The callee return values that hold on the continuation of this direct call.
+    pub fn returns_at(&self, caller: Address, block: BlockId) -> Option<&value::ReturnValues> {
+        let call = self.calls.get(&(caller, block))?;
+        let values = self.return_values.get(&call.target?)?;
+        values.applies(call.return_token_bit).then_some(&**values)
     }
 
     pub(crate) fn returning_writes_at(
