@@ -1,6 +1,6 @@
 use ir_analysis::{Analysis, globals::{Accesses, Globals}, project::{FieldAnnotation, FieldDirection, ObjectKind, Project, TargetKind, TargetOrigin}};
 use crate::dossier::{address, hex, write_row};
-use ir_core::ast::Width;
+use ir_core::{ast::Width, provenance::Address};
 use serde_json::json;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
@@ -80,16 +80,25 @@ fn conflicts(fields: &[FieldAnnotation], globals: &Globals, analysis: &Analysis)
     result
 }
 
-pub(crate) fn write_brief(out: &mut impl Write, project: &Project, globals: &Globals, analysis: &Analysis) -> io::Result<()> {
+/// With `related`, the entries, target hints and function names are those at
+/// an address in that set: the ones the analyzed module holds or refers to.
+/// The rest of the project is counted, not listed.
+pub(crate) fn write_brief(
+    out: &mut impl Write, project: &Project, globals: &Globals, analysis: &Analysis, related: Option<&BTreeSet<Address>>,
+) -> io::Result<()> {
     let manifest = &project.manifest;
     writeln!(out, "\nProject {} / {} SHA-1 {}; declared contracts={:?}; rule packs={:?}",
         manifest.isa, manifest.abi, manifest.sha1, manifest.contracts, manifest.rule_packs)?;
     writeln!(out, "  {} code ranges, {} memory ranges; {} summary specifications (not verified)",
         manifest.code.len(), manifest.memory.len(), project.summaries.len())?;
+    let shown = |address: &Address| related.is_none_or(|related| related.contains(address));
+    let mut elsewhere = [0usize; 3];
     for (&entry, name) in &project.entries {
+        if !shown(&entry) { elsewhere[0] += 1; continue; }
         writeln!(out, "  human entry {:#x}/{} {name:?}", entry.pc, entry.context.0)?;
     }
     for hint in &project.targets {
+        if !shown(&hint.source) && !shown(&hint.target) { elsewhere[1] += 1; continue; }
         write!(out, "  {} target hint {} {:#x}/{} -> {:#x}/{} (not exhaustive)",
             origin(hint.origin), transfer(hint.kind), hint.source.pc, hint.source.context.0,
             hint.target.pc, hint.target.context.0)?;
@@ -99,7 +108,12 @@ pub(crate) fn write_brief(out: &mut impl Write, project: &Project, globals: &Glo
     let anns = &project.annotations;
     for function in &anns.functions {
         let entry = function.address;
+        if !shown(&entry.into()) { elsewhere[2] += 1; continue; }
         writeln!(out, "  human fn {:#x}/{} {:?}", entry.1, entry.0, function.name)?;
+    }
+    if elsewhere != [0; 3] {
+        writeln!(out, "  elsewhere in the project, not shown: {} human entries, {} target hints, {} human fn names (--verbose lists them)",
+            elsewhere[0], elsewhere[1], elsewhere[2])?;
     }
     for object in &anns.objects {
         writeln!(out, "  human {} {:#x} {:?}", object_kind(object.kind), object.base, object.name)?;

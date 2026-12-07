@@ -56,7 +56,10 @@ fn loader_ties_code_and_readonly_to_independent_admission() -> Result<(), String
 
 #[test]
 fn project_edges_keep_the_fallback_and_annotations_only_label_evidence() -> Result<(), Box<dyn std::error::Error>> {
-    let project = fixture()?;
+    let mut project = fixture()?;
+    // A root the manifest names far from anything this run looks at.
+    let elsewhere = Address { pc: ENTRY.pc + 0x4000, ..ENTRY };
+    project.entries.insert(elsewhere, "far_away".into());
     let readonly = project.readonly(&[(ROM, IMAGE)]);
     let branch = Address { pc: ENTRY.pc + 4, ..ENTRY };
     let local = Address { pc: ENTRY.pc + 6, ..ENTRY };
@@ -98,6 +101,14 @@ fn project_edges_keep_the_fallback_and_annotations_only_label_evidence() -> Resu
     assert!(text.contains("\"counter\" width=16b direction=write; conflict with 32b read in analyzed IR"));
     assert!(text.contains("\"FixtureState\""));
     assert!(text.contains("reported_observation target hint independent_entry"));
+    // In full, every project root is listed; the compact brief lists what the
+    // manifest says of this module and counts the rest.
+    assert!(text.contains("\"far_away\"") && !text.contains("elsewhere in the project"));
+    let mut compact = Vec::new();
+    brief::write_with_verbosity(&mut compact, &input, false)?;
+    let compact = std::str::from_utf8(&compact)?;
+    assert!(compact.contains("\"overlay_root\"") && !compact.contains("far_away"));
+    assert!(compact.contains("elsewhere in the project, not shown: 1 human entries, 0 target hints, 0 human fn names"));
     let mut data = Vec::new();
     dossier::write(&mut data, &input)?;
     let rows = std::str::from_utf8(&data)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;

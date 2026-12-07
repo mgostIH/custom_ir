@@ -40,7 +40,10 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     discovery::write(out, input)?;
     objects::write(out, input, &layout, &globals)?;
     if let Some(project) = input.supplements.project {
-        crate::render::write_brief(out, project, &globals, input.analysis)?;
+        // What the analyzed functions are, branch from or transfer to.
+        let related: BTreeSet<Address> = input.functions.keys().copied()
+            .chain(input.discovery.edges().iter().flat_map(|edge| [edge.source, edge.target])).collect();
+        crate::render::write_brief(out, project, &globals, input.analysis, (!verbose).then_some(&related))?;
     }
     let mode = slice_only(out, input, &focus)?;
     for (&function, body) in input.functions {
