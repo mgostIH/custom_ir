@@ -851,6 +851,9 @@ fn build_cached(
     if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
         return Err("guarded private stack values require the ABI-private frame contract".into());
     }
+    if declared.is_some_and(|bodies| !bodies.is_empty()) {
+        ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
+    }
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
     let mut peaks=memory::Tracker::new(sample_memory);
@@ -1116,6 +1119,8 @@ fn build_cached(
                 }
                 for a in &wanted {
                     let mut import = effects.remove(a).expect("effect coverage").for_import();
+                    // Export loss blocks consumers, not the resident body's own effects.
+                    catalog[indices[a]].wire.unknown_causes = import.unknown_causes;
                     // What a caller takes from here it takes from the declared body.
                     import.declared |= declared_body(a).is_some();
                     imports.insert(*a, import);
@@ -1297,6 +1302,14 @@ fn build_cached(
     for (address, item) in addresses.iter().zip(&mut catalog) {
         if declared_body(address).is_some() {
             (item.wire.declared, item.wire.declared_here) = (true, true);
+            // In a declared body the only unconstrained memory addresses
+            // represent the declaration's explicit `unknown` footprint.
+            for causes in [&mut item.wire.unknown_causes.read, &mut item.wire.unknown_causes.write] {
+                if causes.contains(crate::UnknownCause::NonAffineAddress) {
+                    causes.remove(crate::UnknownCause::NonAffineAddress);
+                    causes.insert(crate::UnknownCause::DeclaredMemory);
+                }
+            }
         }
     }
     Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{cell::OnceCell, path::PathBuf};
 
 use arch_gba::{ARM, THUMB};
 use ir_analysis::discover::Limits;
@@ -32,7 +32,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --summary-only                Brief evidence and per-function signature/effect headers, no L1
                                 blocks; requires --format brief; not with --slice-only
   With --hardware, capture replay and bus correlation are separate from selected report views.
-  A project can restrict report code/readonly bytes, not replay or the choice of trace roots.";
+  A project can restrict report code/readonly bytes, not replay or the choice of trace roots.
+  The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).";
 
 
 
@@ -63,6 +64,8 @@ pub(super) struct Options {
     pub index_sat_indirect: bool,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
+    /// Built after image validation, shared by independent reports for that image.
+    pub declared: OnceCell<Result<super::Declarations, String>>,
     /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
     pub checkout: Option<PathBuf>,
     pub use_summaries: bool,

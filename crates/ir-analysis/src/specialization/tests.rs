@@ -226,7 +226,7 @@ not_taken:
     let unproved = context.analyze(&f, key, None)?;
     assert!(unproved.reachable(BlockId(3)));
     let keeps_4 = |_: &Term, reg| reg == r4;
-    let kept = context.analyze_proven(&f, key, None, Some(&keeps_4))?;
+    let kept = context.analyze_proven(&f, key, None, Some(&keeps_4), None)?;
     assert!(kept.reachable(BlockId(2)));
     assert!(!kept.reachable(BlockId(3)));
     Ok(())

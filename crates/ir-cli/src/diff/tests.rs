@@ -110,6 +110,61 @@ fn touch_and_target_matches_ignore_relocation_but_keep_structural_deltas() {
 }
 
 #[test]
+fn indirect_site_abi_conditions_are_reported_as_changes() {
+    let old = Index { version: 5, ..image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]) };
+    for (field, token, stack) in [("stack_frame", "stack-frame", true), ("open_call_preservation", "open-call-preservation", false)] {
+        let mut new = old.clone();
+        let conditions = &mut new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.conditions;
+        conditions.stack_frame = stack;
+        conditions.open_call_preservation = !stack;
+        let changed = &report(&old, &new)["changed_functions"][0]["indirect_sites"]["changed"][0];
+        assert_eq!(changed["after"][field], true, "missing indirect-site change for {field}");
+        assert!(changed["before"].get(field).is_none());
+        let mut text = Vec::new();
+        compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
+        assert!(String::from_utf8(text).expect("UTF-8").lines().any(|line| line.starts_with("  ~ indirect ") && line.contains(token)));
+    }
+}
+
+#[test]
+fn indirect_site_declared_body_requires_both_schemas_to_carry_it() {
+    let old = Index { version: 7, ..image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]) };
+    let mut new = Index { version: 8, ..old.clone() };
+    new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.conditions.declared_body = true;
+    let raw = report(&old, &new);
+    assert_eq!(raw["changed_functions"], json!([]), "a V7 schema cannot signal absence of a declared body");
+    assert_eq!(raw["declared_site_condition_available"], json!({"before": false, "after": true}));
+    let diff = compare(&old, &new).expect("compatible snapshots");
+    let mut text = Vec::new();
+    diff.text(&mut text).expect("text");
+    let mut summary = Vec::new();
+    Summary::new(&diff, &old, &new, 0).text(&mut summary).expect("summary text");
+    for rendered in [text, summary] {
+        let rendered = String::from_utf8(rendered).expect("UTF-8");
+        assert!(rendered.contains("Indirect-site declared bodies: not compared (in the snapshot's schema: false -> true)"), "{rendered}");
+    }
+    let old = Index { version: 8, ..old };
+    let raw = report(&old, &new);
+    assert_eq!(raw["changed_functions"][0]["indirect_sites"]["changed"][0]["after"]["declared_body"], true);
+    assert!(raw.get("declared_site_condition_available").is_none());
+}
+
+#[test]
+fn local_unknown_cause_changes_require_v9_on_both_sides() {
+    let mut old = Index { version: 8, ..image('a', vec![function("writer", 1, 0x10)]) };
+    old.functions[0].effects.unknown_write = true;
+    let mut new = Index { version: 9, ..old.clone() };
+    new.functions[0].unknown_causes.write.insert(ir_index::UnknownCause::NonAffineAddress);
+    let raw = report(&old, &new);
+    assert_eq!(raw["changed_functions"], json!([]));
+    assert_eq!(raw["unknown_causes_available"], json!({"before": false, "after": true}));
+    old.version = 9;
+    let raw = report(&old, &new);
+    assert_eq!(raw["changed_functions"][0]["unknown_causes"], json!({"before": {}, "after": {"write": ["non_affine_address"]}}));
+    assert!(raw.get("unknown_causes_available").is_none());
+}
+
+#[test]
 fn a_row_that_gains_an_unmodeled_instruction_is_a_changed_function() {
     let left = image('a', vec![function("wrapper", 1, 0x10), function("same", 1, 0x20)]);
     let mut right = left.clone();
@@ -230,7 +285,7 @@ fn facts_an_older_snapshot_cannot_hold_are_not_reported_as_added() {
 }
 
 fn place(root: PlaceRoot, base: u64, offset: i64) -> ReturnPlace {
-    ReturnPlace { root, base, register: 0, offset, stride: 0, word: 0, loaded_bits: 0, through: None }
+    ReturnPlace { root, base, register: 0, offset, stride: 0, word: 0, loaded_bits: 0, through: None, inner: Vec::new(), bounds: None }
 }
 
 #[test]

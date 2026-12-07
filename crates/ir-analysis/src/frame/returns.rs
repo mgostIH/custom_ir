@@ -359,7 +359,7 @@ pub(super) fn classify(
                             Rule::Other(vec![id])
                         }
                     }
-                    Op::Const(_) | Op::ReadInput(..) | Op::DeviceRead(..) => Rule::Unknown,
+                    Op::Const(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::DeviceRead(..) => Rule::Unknown,
                     Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Extract { .. }
                     | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. }
                     | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..) | Op::WriteMem(_)

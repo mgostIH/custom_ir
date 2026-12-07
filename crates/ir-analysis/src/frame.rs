@@ -18,6 +18,19 @@ pub use webs::ScopedSlot;
 pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the caller's prologue \
     return-address or callee-saved spill slots through an unrelated lower-local pointer";
 
+/// Whether a body may stand in for the code a call reaches and end in a bare
+/// `ret`: only where the ABI's machine return leaves the stack pointer where
+/// the call found it. A return that also pops (x86-64's `RET`, after `CALL`
+/// pushed) is an effect no such body has, and a proof that the body keeps
+/// the stack pointer would place the caller's continuation that much too low.
+/// Scalar receipt substitution and declared bodies both rest on this.
+pub fn bare_return(abi: &Abi<'_>) -> Result<(), String> {
+    match abi.call_return_stack_adjust {
+        0 => Ok(()),
+        adjust => Err(format!("the ABI's return moves the stack pointer by {adjust} bytes, which a body standing in for the callee does not model")),
+    }
+}
+
 /// Memory and call assumptions used to recover stack def-use webs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FrameContract {
@@ -502,6 +515,7 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
         | Op::ReadMem(_)
         | Op::WriteMem(_)
         | Op::ReadInput(..)
+        | Op::Havoc(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)
@@ -978,7 +992,7 @@ fn recover_inner(
                     // Its taint follows the result to an address or publication sink.
                     continue;
                 }
-                Op::ReadReg(..) | Op::ReadInput(..) => continue,
+                Op::ReadReg(..) | Op::ReadInput(..) | Op::Havoc(_) => continue,
             };
             let address = operand(&values, &inst.args[0]);
             // There are no recovered object bounds, so a published or unbounded stack

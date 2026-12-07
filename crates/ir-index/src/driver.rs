@@ -21,6 +21,7 @@ macro_rules! query_usage {
         SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n      \
         --top-globals N            N distinct objects; a pointer cell's storage and pointee share a row\n      \
         --stats                    Totals, including the delegation-truncated function count\n    \
+        --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
@@ -60,22 +61,30 @@ pub const USAGE: &str = concat!(
 pub const QUERY_USAGE: &str = query_usage!();
 
 /// The bodies `project` declares in place of lifted ones, for a machine
-/// whose addresses are `pointer` wide and whose registers `width` describes.
+/// whose calling convention is `abi` and whose registers `width` describes.
 /// With any, `contracts` gains the header contract their rows rest on and,
-/// per body, its entry and the evidence the project gives for it.
+/// per body, its entry and the evidence the project gives for it. Fails
+/// where a body standing in for a callee cannot model the ABI's return.
 pub fn declared_bodies(
-    project: Option<&Project>, pointer: ir_core::ast::Width,
+    project: Option<&Project>, abi: &arch_common::Abi<'_>,
     width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>, contracts: &mut Vec<String>,
 ) -> Result<std::collections::BTreeMap<ir_core::provenance::Address, ir_core::ast::Function>, String> {
     let Some(project) = project else { return Ok(Default::default()) };
-    let bodies = project.declared_bodies(pointer, width)?;
+    let bodies = project.declared_bodies(abi.pointer_width, width)?;
     if !bodies.is_empty() {
+        ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
         contracts.push(crate::whole::DECLARED_BODY_CONTRACT.to_owned());
         contracts.extend(project.contracts.iter().map(|(&entry, contract)| {
             format!("{}{}: {}", crate::whole::DECLARED_BODY_PREFIX, ir_analysis::Pc::from(entry), contract.evidence)
         }));
     }
     Ok(bodies)
+}
+
+/// Fails, before an index build, where `header` with the project's
+/// annotations could not be written.
+pub fn header_preflight(header: &super::Header, project: Option<&Project>) -> Result<(), String> {
+    Index::header_fits(header, &annotations(project), 0)
 }
 
 /// Persist entry names as project assertions even when an ELF name is also present.
@@ -191,7 +200,7 @@ impl IndexOptions {
                         return Err(format!("repeated {flag}"));
                     }
                 }
-                "--stats" | "--failures" => result.queries.push((flag.into(), None)),
+                "--stats" | "--failures" | "--unknown-causes" => result.queries.push((flag.into(), None)),
                 "--open-only" => result.witnesses.open_only = true,
                 "--indirect-tables" | "--indirect-sites" => {
                     let selector = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {

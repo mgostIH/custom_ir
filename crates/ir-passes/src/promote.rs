@@ -38,6 +38,7 @@ fn register_op(op: &Op, contract: MemoryContract) -> RegisterOp {
         | Op::ReadMem(_)
         | Op::WriteMem(_)
         | Op::ReadInput(..)
+        | Op::Havoc(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)
@@ -156,6 +157,15 @@ fn observes_incoming(b: &Block, r: RegId, contract: MemoryContract, used: &HashS
 /// it, with a used result: on the path that had not touched the register that
 /// read already observed the entry value, so the function gains no register
 /// input and no speculative read (registers are initialized, infallible cells).
+///
+/// The read sits in the entry block, so it runs on every path. Where cleanup
+/// removes the paths that needed it, [`drop_unused`] removes it too; where
+/// only a later value analysis proves those paths infeasible, it stays, and
+/// effect summaries report the register as read although no feasible path
+/// of the original body read it: an extra input, never a missing one.
+/// Reading on the incoming edges that lack the register instead would avoid
+/// that, at the cost of a different canonical body (and hash) for every
+/// function seeded here.
 fn entry_live(f: &Function, contract: MemoryContract, plain: &[Facts]) -> BTreeSet<RegId> {
     let mut dropped = BTreeSet::new();
     for (b, facts) in f.blocks.iter().zip(plain) {

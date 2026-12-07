@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, io::Write};
 
 use arch_common::{Abi, Lifted};
 use ir_report::{brief::CalleeIndex, dossier::{Image, Input, Supplements}};
-use ir_analysis::{discover::discover, view::IrView, frame::FrameContract, view::prepare_module};
-use ir_core::provenance::Address;
+use ir_analysis::{discover::{discover, discover_with_declared}, view::IrView, frame::FrameContract, project::Project, view::prepare_module};
+use ir_core::{ast::Function, provenance::Address};
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
 
@@ -52,6 +52,25 @@ fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result
     result.map(Some).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+#[derive(Default)]
+struct Declarations {
+    bodies: BTreeMap<Address, Function>,
+    contracts: Vec<String>,
+}
+
+impl Declarations {
+    fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target) -> Result<Self, String> {
+        let mut contracts = Vec::new();
+        let bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+        Ok(Self { bodies, contracts })
+    }
+}
+
+/// Byte-bound receipts do not describe the body used at a declared entry.
+pub(crate) fn keep_unshadowed_summaries(project: &mut Project) {
+    project.summaries.retain(|summary| !project.contracts.contains_key(&summary.entry.into()));
+}
+
 fn inspect(
     out: &mut impl Write,
     options: &Options,
@@ -80,15 +99,21 @@ fn inspect_static(
         restricted = project.readonly(image.readonly);
         image.readonly = &restricted;
         frame = index::project_contract(project, frame)?;
+        if options.export_ir.is_some() && roots.iter().any(|entry| project.contracts.contains_key(entry)) {
+            return Err("standalone IR export cannot encode a declared body assumption".into());
+        }
     }
+    let declared = options.declared.get_or_init(|| Declarations::new(
+        options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target))
+        .as_ref().map_err(Clone::clone)?;
     let mut resolver = PathSatResolver::default();
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let discovered = if let Some(project) = &options.project {
-        project.discover(roots, abi, image.readonly, options.limits, &mut decode, resolver)?
+        project.discover_with_declared(roots, abi, image.readonly, options.limits, |_, at| decode(at), resolver, &declared.bodies)?
     } else {
         discover(roots, abi, image.readonly, options.limits, &mut decode, resolver)?
     };
-    report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, decode, aligned)
+    report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
 }
 
 fn report_discovery(
@@ -96,6 +121,7 @@ fn report_discovery(
     options: &Options,
     module: Inspection<'_>,
     discovered: &ir_analysis::discover::Discovery,
+    declared: &Declarations,
     mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     aligned: bool,
 ) -> Result<(), String> {
@@ -109,22 +135,25 @@ fn report_discovery(
     let bound=options.bound.as_ref();
     let support=ir_analysis::view::support_inputs(discovered,abi,frame,bound,|entries,limits| {
         let project=options.project.as_ref().filter(|p| !p.manifest.code.is_empty());
-        discover(entries,abi,image.readonly,limits,|at| {
+        discover_with_declared(entries,abi,image.readonly,limits,|at| {
             if project.is_some_and(|p| !p.admits_code(at,1)) {return Ok(None);}
             Ok(decode(at)?.filter(|u| project.is_none_or(|p|p.admits_code(at,u.len as u64))))
-        },None)
+        },None,&declared.bodies)
     });
     let prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
         return crate::emit::export(path, *root, &prepared);
     }
+    let supplements = Supplements { names: Some(names), project: options.project.as_ref(),
+        index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
+        assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
-        return crate::emit::functions(out, &prepared, discovered,Some(names));
+        return crate::emit::functions(out, &prepared, discovered, &supplements);
     }
     let analysis = match prepared.analyze(abi,100_000,frame,image.readonly) {
-        Err(reason) if options.emit_ir && !options.summary_only && options.slices.is_empty() => return crate::emit::without_analysis(out,&prepared,discovered,options.format,&reason),
+        Err(reason) if options.emit_ir && !options.summary_only && options.slices.is_empty() => return crate::emit::without_analysis(out,&prepared,discovered,&supplements,options.format,&reason),
         result => result?,
     };
     emit(out, options, target, roots, Input {
@@ -141,9 +170,7 @@ fn report_discovery(
         memory: MemoryContract::Normal,
         frame,
         limits: options.limits,
-        supplements: Supplements { names: Some(names), project: options.project.as_ref(),
-            index: callee_index, summary:prepared.summary.as_ref(),
-            assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() },
+        supplements,
     })
 }
 
@@ -202,6 +229,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
     if index.run_query_with_names(out, dossier::indexed_hardware)? { return Ok(()); }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
     let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, ..Default::default() })?;
+    if options.use_summaries && let Some(project) = &mut options.project { keep_unshadowed_summaries(project); }
     if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
     }

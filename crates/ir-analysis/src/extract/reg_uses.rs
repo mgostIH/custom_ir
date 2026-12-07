@@ -167,7 +167,7 @@ fn slice_read<'a>(
             }
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
             | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..)
-            | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_)
+            | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
             | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => return None,
         }
         operand = &inst.args[0];
@@ -283,7 +283,7 @@ impl RegUses {
                 }
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..)
-                | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_)
+                | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
                 | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                     unreachable!("tracked plumbing")
                 }

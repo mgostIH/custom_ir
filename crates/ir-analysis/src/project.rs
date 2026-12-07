@@ -490,10 +490,34 @@ impl Project {
         self.discover_scoped(entries, abi, readonly, limits, |_, address| decode(address), resolver)
     }
 
-    /// Project admission with a decoder bounded by each analysis or leaf-probe entry.
+    /// Project admission with a decoder bounded by each analysis or leaf-probe
+    /// entry. A call to an entry the project declares a body for is never
+    /// expanded into its caller.
     pub fn discover_scoped(
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
+        decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+    ) -> Result<Discovery, String> {
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, None)
+    }
+
+    /// [`Self::discover_scoped`], admitting each of `bodies` (the project's
+    /// declared bodies, see [`Self::declared_bodies`]) in place of what the
+    /// image holds at its entry, as the whole-image index does: such an entry
+    /// is never lifted, and has no provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discover_with_declared(
+        &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
+        decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+        bodies: &BTreeMap<Address, ir_core::ast::Function>,
+    ) -> Result<Discovery, String> {
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, Some(bodies))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn discover_admitted(
+        &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+        bodies: Option<&BTreeMap<Address, ir_core::ast::Function>>,
     ) -> Result<Discovery, String> {
         discover::discover_with_hints(entries, abi, readonly, limits, |scope, address| {
             let restricted = !self.manifest.code.is_empty();
@@ -505,7 +529,7 @@ impl Project {
                 return Ok(None);
             }
             Ok(unit)
-        }, resolver, &self.targets)
+        }, resolver, &self.targets, discover::Declared { entry: &|entry| self.contracts.contains_key(&entry), bodies })
     }
 }
 

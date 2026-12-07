@@ -104,8 +104,8 @@ impl Cache {
             self.profile.memory_bytes += len;
             return Some(Stored::Memory(std::mem::take(&mut self.scratch).into_boxed_slice()));
         }
-        // All writes precede reads. A partial write can leave a tail, but it
-        // cannot overwrite earlier records or exceed the spool budget.
+        // A partial append can leave a tail, but it cannot overwrite
+        // earlier records or exceed the spool budget.
         match self.append() {
             Ok(record) => {
                 self.profile.spool_bytes += len;
@@ -125,6 +125,7 @@ impl Cache {
             self.spool = Some(tempfile::tempfile()?);
         }
         let file = self.spool.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        file.seek(SeekFrom::Start(offset))?;
         file.write_all(&self.scratch)?;
         Ok(Stored::Spool { offset, len: self.scratch.len(), checksum: checksum(&self.scratch) })
     }
@@ -371,6 +372,22 @@ mod tests {
         assert_eq!(restored, source);
         assert!(Arc::ptr_eq(&restored[&inst], &restored[&term]));
         assert_eq!(cache.profile.spool_hits, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn append_after_reading_earlier_spool_record_preserves_all_records() -> Result<(), String> {
+        let a = text::parse("fn @a() -> () { entry: ret }")?;
+        let b = text::parse("fn @b() -> () { entry: ret }")?;
+        let c = text::parse("fn @c() -> () { entry: ret }")?;
+        let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
+        let stored_a = cache.store(&a, None).ok_or("expected spool record A")?;
+        let stored_b = cache.store(&b, None).ok_or("expected spool record B")?;
+        assert_eq!(cache.body(&stored_a).as_ref(), Some(&a));
+        let stored_c = cache.store(&c, None).ok_or("expected spool record C")?;
+        assert_eq!(cache.take(stored_a), Some((a, None)), "corrupted spool record A");
+        assert_eq!(cache.take(stored_b), Some((b, None)), "corrupted spool record B");
+        assert_eq!(cache.take(stored_c), Some((c, None)), "corrupted spool record C");
         Ok(())
     }
 

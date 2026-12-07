@@ -36,21 +36,37 @@ pub struct RegisterContext<'a, 'image> {
 
 impl RegisterContext<'_, '_> {
     pub fn analyze(self, f: &Function, key: Option<Key>, frame: Option<&Frame>) -> Result<ValueAnalysis, String> {
-        self.analyze_proven(f, key, frame, None)
+        self.analyze_proven(f, key, frame, None, None)
     }
 
+    /// `returns` are the callees' generic return summaries, where they are
+    /// known: planning precedes them, and has none.
     fn analyze_proven(
         self, f: &Function, key: Option<Key>, frame: Option<&Frame>, preserves: Option<&value::Preserves<'_>>,
+        returns: Option<&dyn value::Returns>,
     ) -> Result<ValueAnalysis, String> {
         let entry = key.map(|Key(reg, width, value)| (reg, width, value));
-        // Planning precedes the callee summaries: no return value is known yet.
-        let calls = value::CallFacts { preserves, returns: None };
+        let calls = value::CallFacts { preserves, returns };
         if let Some(frame) = frame {
             value::analyze_frame_registers(f, self.image, self.abi, entry, frame, calls,
                 value::SpillFacts::GuardValues)
         } else {
             value::analyze_registers(f, self.image, entry, calls)
         }
+    }
+}
+
+/// The generic return summaries of retained callee schemes, each where the
+/// link bit its call establishes lets it hold.
+struct SchemeReturns<'a> {
+    imports: &'a BTreeMap<Address, Scheme>,
+    tokens: &'a crate::extract::CallTokens,
+}
+
+impl value::Returns for SchemeReturns<'_> {
+    fn at(&self, term: &Term) -> Option<&value::ReturnValues> {
+        let values = self.imports.get(&destination(term)?)?.return_values();
+        values.applies(self.tokens.bit(term)).then_some(values)
     }
 }
 
@@ -153,7 +169,7 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) -> b
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                 | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_)
-                | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+                | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
             }
         }
         flow
@@ -543,11 +559,13 @@ struct Deciding {
 /// the register versions the value analysis keeps: a write replaces a
 /// register, a call keeps only what `keeps` proves, and each of `reloads`,
 /// the loads an analysis following private spills gives a value, may return
-/// anything stored. An entry constant in a lane outside `lanes` leaves every
-/// value those decisions read as it was, so it rules out no edge and selects
-/// no other summary. Only a filter: it never admits a variant.
+/// anything stored. A remainder a callee of `returns` leaves depends on the
+/// divisor it was passed. An entry constant in a lane outside `lanes` leaves
+/// every value those decisions read as it was, so it rules out no edge and
+/// selects no other summary. Only a filter: it never admits a variant.
 fn deciding<I: Iterator<Item = RegId>>(
     f: &Function, abi: &Abi<'_>, keeps: &value::Preserves<'_>, reloads: &BTreeSet<Site>, selectors: impl Fn(Address) -> I,
+    returns: Option<&dyn value::Returns>,
 ) -> Deciding {
     type Taint = u32;
     const LOADED: Taint = 1 << Mask::BITS;
@@ -580,7 +598,7 @@ fn deciding<I: Iterator<Item = RegId>>(
                     _ if clobbers_registers(&inst.op) => regs.clear(),
                     Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                     | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
-                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..)
+                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_)
                     | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
                 for result in &inst.results {
@@ -600,7 +618,14 @@ fn deciding<I: Iterator<Item = RegId>>(
                 }
             }
             if matches!(block.term, Term::Call { .. }) {
+                let remainders: Vec<_> = returns.and_then(|returns| returns.at(&block.term)).into_iter()
+                    .flat_map(value::ReturnValues::remainders)
+                    .map(|(result, divisor)| (result, regs.get(&divisor).copied().unwrap_or_default()))
+                    .collect();
                 regs.retain(|&reg, _| keeps(&block.term, reg));
+                for (result, bits) in remainders {
+                    if bits != 0 { regs.insert(result, bits); }
+                }
             }
             for edge in block.term.edges() {
                 let to = edge.block.0 as usize;
@@ -668,13 +693,13 @@ pub fn build(
     let wanted = BTreeSet::from([addr]);
     let reloads = stack.map(|frame| value::private_reloads(f, context.abi, frame, Some(&keeps))).unwrap_or_default();
     let deciding = deciding(f, context.abi, &keeps, &reloads,
-        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.0)));
+        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.0)), None);
     if !demand.keys().any(|key| deciding.lanes & lane(context.abi, key.0) != 0) {
         return installed;
     }
     let base = {
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
-        context.analyze_proven(f, None, stack, Some(&keeps))
+        context.analyze_proven(f, None, stack, Some(&keeps), None)
     };
     let Ok(base) = base else { return installed };
     let mut built = 0;
@@ -689,7 +714,7 @@ pub fn build(
             {
                 continue;
             }
-            let Ok(values) = context.analyze_proven(f, Some(key), stack, Some(&keeps)) else { continue };
+            let Ok(values) = context.analyze_proven(f, Some(key), stack, Some(&keeps), None) else { continue };
             if !discriminates(f, &base, &values) && !f.blocks.iter().enumerate().any(|(i, b)| {
                 let id = BlockId(i as u32);
                 destination(&b.term).and_then(|a| imports.get(&a))
@@ -794,8 +819,11 @@ pub fn footprints(
     }).collect::<Vec<_>>();
     let wanted = BTreeSet::new();
     let reloads = if private_stack_values { value::private_reloads(f, context.abi, frame, Some(&keeps)) } else { BTreeSet::new() };
+    // Callee summaries are finished here: a branch on what one returns is decided as the region analysis decides it.
+    let returns = SchemeReturns { imports, tokens: &tokens };
+    let returns = Some(&returns as &dyn value::Returns);
     let deciding = deciding(f, context.abi, &keeps, &reloads,
-        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.0)));
+        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.0)), returns);
     if !demand.requests().any(|key| deciding.lanes & lane(context.abi, key.0) != 0) {
         return built;
     }
@@ -803,8 +831,8 @@ pub fn footprints(
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         // Without a spill to follow, that analysis is the canonical one.
         let spilled = (!reloads.is_empty())
-            .then(|| context.analyze_proven(f, None, Some(frame), Some(&keeps)).ok()).flatten();
-        (context.analyze_proven(f, None, None, Some(&keeps)), spilled)
+            .then(|| context.analyze_proven(f, None, Some(frame), Some(&keeps), returns).ok()).flatten();
+        (context.analyze_proven(f, None, None, Some(&keeps), returns), spilled)
     };
     let Ok(base) = base else { return built };
     // Following spills rules something out whatever the constant is.
@@ -830,13 +858,13 @@ pub fn footprints(
             {
                 continue;
             }
-            let Ok(plain) = context.analyze_proven(f, Some(key), None, Some(&keeps)) else { continue };
+            let Ok(plain) = context.analyze_proven(f, Some(key), None, Some(&keeps), returns) else { continue };
             // The private-stack contract is used only where it prunes more than
             // the constant alone. It can where spills decide something by
             // themselves, or where a decision this lane reaches takes a load.
             let follow = spills_decide || deciding.with_loads & bit != 0;
             let through_spills = spilled.as_ref().filter(|_| follow).and_then(|spilled| {
-                let values = context.analyze_proven(f, Some(key), Some(frame), Some(&keeps)).ok()?;
+                let values = context.analyze_proven(f, Some(key), Some(frame), Some(&keeps), returns).ok()?;
                 discriminates(f, &plain, &values).then_some((values, spilled))
             });
             let guarded = through_spills.is_some();

@@ -712,7 +712,7 @@ impl Engine<'_> {
                         let completes = self.s.not(trap);
                         state.path = self.s.and2(state.path, completes);
                     }
-                    Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
+                    Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         // Unmodeled: never a success here; a binary-only query treats the
                         // path as open (it may continue past the operation).
                         self.cut(&mut result, state.path);
@@ -1013,7 +1013,7 @@ fn operation_factor(s: &Terms, op: &Op, args: &[Term]) -> usize {
         Op::ByteSelect => 256.min(s.width(args[0]) as usize / 8),
         Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
         | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::Fp(_)
-        | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+        | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_)
         | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => 1,
     }
 }

@@ -49,6 +49,7 @@ pub(crate) fn transfer_into(op: &Op, args: &[AbsVal], results: &[Binding], out: 
         | Op::ReadMem(..)
         | Op::WriteMem(..)
         | Op::ReadInput(..)
+        | Op::Havoc(_)
         | Op::Trap(..)
         | Op::Barrier(..)
         | Op::DeviceRead(..)

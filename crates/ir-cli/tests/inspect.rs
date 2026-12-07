@@ -149,6 +149,131 @@ fn embedded_fixture_uses_selected_output_contract_and_focus() -> Result<(), Stri
 }
 
 #[test]
+fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), String> {
+    let dir = TestDir::new();
+    let manifest = |contracts: &[&str]| inspect::fixture::visit(Some("thumb"), |fixture, _| {
+        fs::write(dir.0.join("manifest.json"), serde_json::json!({
+            "version": 1, "sha1": fixture.image().digest, "isa": "gba", "abi": "aapcs",
+            "contracts": contracts,
+        }).to_string()).map_err(|e| e.to_string())
+    });
+    let base = ["--fixture", "thumb", "--project", dir.path(), "--max-functions", "1"];
+    let report = |extra: &[&str]| run(&[base.as_slice(), extra].concat());
+    let brief = |extra: &[&str]| String::from_utf8(report(&[&["--format", "brief"][..], extra].concat())?)
+        .map_err(|e| e.to_string());
+    manifest(&[])?;
+    let lifted = brief(&[])?;
+    assert!(lifted.contains("direct-call") && !lifted.contains("declared-contract"), "{lifted}");
+    assert!(!lifted.contains("0x2003f00"), "{lifted}");
+
+    manifest(&["declared-callee-contracts"])?;
+    fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
+    let evidence = "fixture declares one byte written and a zero return";
+    let mut entry = ir_analysis::Pc::default();
+    inspect::fixture::visit(Some("thumb"), |fixture, _| {
+        entry = fixture.roots[0].into();
+        fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+            "address": entry, "evidence": evidence, "reads": [], "writes": [0], "must_write": [0],
+            "memory_reads": "none", "memory_writes": {"ranges": [{"start": 0x0200_3f00, "end": 0x0200_3f01}]},
+            "returns": [{"register": 0, "max": 0}],
+        }).to_string()).map_err(|e| e.to_string())
+    })?;
+    let declaration = format!("declared-contract {entry}: {evidence}");
+    let contract = format!("{}{entry}: {evidence}", ir_index::whole::DECLARED_BODY_PREFIX);
+    for mode in [&[][..], &["--view", "clean", "--summary-only"]] {
+        let declared = brief(mode)?;
+        assert!(declared.lines().any(|line| line.trim_start().starts_with("W ") && line.contains("0x2003f00")),
+            "missing declared write: {declared}");
+        for expected in [declaration.as_str(), &contract, ir_index::whole::DECLARED_BODY_CONTRACT] {
+            assert!(declared.contains(expected), "missing {expected:?}: {declared}");
+        }
+        assert!(!declared.contains("direct-call"), "{declared}");
+    }
+
+    let dossier = rows(&report(&["--dossier", "--emit-ir"])?);
+    let contracts = dossier[0]["contracts"]["declared_callee_bodies"].as_array().ok_or("missing declaration contracts")?;
+    assert!(contracts.iter().any(|line| line == &contract));
+    let function = row(&dossier, "function");
+    assert_eq!(function["declared_contract"], true);
+    assert_eq!(function["declared_here"], true);
+    assert_eq!(function["declared_bodies"][0]["evidence"], evidence);
+    assert_eq!(function["effects"]["memory_write_count"], 1);
+    assert_eq!(function["effects"]["read_input"], "absent_in_modeled_ir");
+    let listing = row(&dossier, "annotated_l1")["ir"].as_str().ok_or("missing annotated IR")?;
+    assert!(listing.lines().skip(1).all(|line| !line.contains(" @0x")), "{listing}");
+    let text = String::from_utf8(report(&["--format", "text"])?).map_err(|e| e.to_string())?;
+    assert!(text.contains(&declaration) && text.contains("0x2003f00"), "{text}");
+    Ok(())
+}
+
+/// A body standing in for a callee cannot model a return that pops the
+/// stack: live inspection refuses the declaration as indexing does.
+#[test]
+fn live_inspection_refuses_declarations_the_abi_return_cannot_model() -> Result<(), String> {
+    let dir = TestDir::new();
+    fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
+    let mut entry = ir_analysis::Pc::default();
+    inspect::fixture::visit(Some("x86"), |fixture, _| {
+        entry = fixture.roots[0].into();
+        fs::write(dir.0.join("manifest.json"), serde_json::json!({
+            "version": 1, "sha1": fixture.image().digest, "isa": "x86", "abi": "sysv",
+            "contracts": ["declared-callee-contracts"],
+        }).to_string()).map_err(|e| e.to_string())
+    })?;
+    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        "address": entry, "evidence": "a helper", "reads": [], "writes": [], "must_write": [],
+        "memory_reads": "none", "memory_writes": "none", "returns": [],
+    }).to_string()).map_err(|e| e.to_string())?;
+    let error = run(&["--fixture", "x86", "--project", dir.path(), "--format", "brief", "--max-functions", "1"])
+        .expect_err("a declaration the return cannot model was inspected");
+    assert!(error.contains("declared bodies:") && error.contains("moves the stack pointer by 8 bytes"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn n64_declared_callee_is_live_or_indexed_according_to_discovery_limit() -> Result<(), String> {
+    use ir_cli::n64::{dossier::sha1_hex, fixture};
+
+    let dir = TestDir::new();
+    fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
+    fs::write(dir.0.join("manifest.json"), serde_json::json!({
+        "version": 1, "sha1": sha1_hex(arch_common::image_sha1(&fixture::image())), "isa": "mips", "abi": "o32",
+        "contracts": ["declared-callee-contracts"],
+    }).to_string()).map_err(|e| e.to_string())?;
+    let callee = ir_analysis::Pc::from(fixture::HELPER);
+    let evidence = "offline helper declaration";
+    let address = fixture::RAM + 0xff0;
+    fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        "address": callee, "evidence": evidence, "reads": [], "writes": [2], "must_write": [2],
+        "memory_reads": "none", "memory_writes": {"ranges": [{"start": address, "end": address + 1}]},
+        "returns": [{"register": 2, "max": 0}],
+    }).to_string()).map_err(|e| e.to_string())?;
+    let base = ["n64", "--fixture", "--project", dir.path()];
+    let run = |extra: &[&str]| custom_ir(&[base.as_slice(), extra].concat());
+    let index = dir.0.join("fixture.index");
+    let path = index.to_str().ok_or("non-UTF8 index path")?;
+    run(&["--index-all", "--index-out", path])?;
+    let brief = |limit| String::from_utf8(run(&["--format", "brief", "--max-functions", limit, "--index", path])?)
+        .map_err(|e| e.to_string());
+    let live = brief("2")?;
+    for expected in [format!("declared-contract via callee {callee}: {evidence}"),
+        format!("declared-contract {callee}: {evidence}"), format!("{address:#x}")] {
+        assert!(live.contains(&expected), "missing {expected:?}: {live}");
+    }
+    let indexed = brief("1")?;
+    assert!(indexed.contains("recorded effect flags: [declared-contract]"), "{indexed}");
+    assert!(!indexed.contains("declared-contract via callee"), "{indexed}");
+    assert!(!indexed.contains(&format!("  declared-contract {callee}:")), "{indexed}");
+    assert!(!indexed.lines().any(|line| line.trim_start().starts_with("W ") && line.contains(&format!("{address:#x}"))), "{indexed}");
+    let entry = format!("{:#x}", fixture::HELPER.pc);
+    let text = String::from_utf8(run(&["--entry", &entry, "--format", "text", "--max-functions", "1"])?)
+        .map_err(|e| e.to_string())?;
+    assert!(text.contains(&format!("declared-contract {callee}: {evidence}"))
+        && text.contains(&format!("{address:#x}")), "{text}");
+    Ok(())
+}
+
+#[test]
 fn brief_slice_only_preserves_reported_sites_and_handles_no_matches() -> Result<(), String> {
     let args = ["--fixture", "thumb", "--max-functions", "1", "--format", "brief", "--slice-only"];
     let render = |seed| {
@@ -681,6 +806,21 @@ fn live_project_brief_counts_actual_inline_and_retained_call_sites() -> Result<(
         assert!(description.contains(evidence), "{description}");
     }
     assert!(guarded.lines().any(|line| line.starts_with(indexed)), "{guarded}");
+
+    // A matched byte receipt no longer describes the selected body once the
+    // project declares a replacement, and an older index is still report-only.
+    let mut manifest = manifest;
+    manifest["contracts"].as_array_mut().ok_or("missing contracts")?.push("declared-callee-contracts".into());
+    save("manifest.json", &manifest.to_string())?;
+    save("facts/contracts.jsonl", &serde_json::json!({
+        "address": receipt.entry, "evidence": "overrides the byte receipt",
+        "reads": [], "writes": [], "memory_reads": "none",
+        "memory_writes": {"ranges": [{"start": 0x0200_3f00, "end": 0x0200_3f01}]},
+    }).to_string())?;
+    let declared = brief(&["2"])?;
+    assert!(declared.contains("declared-contract via callee 0x8000120/ctx1: overrides the byte receipt")
+        && declared.contains("0x2003f00"), "{declared}");
+    assert!(target(&declared)?.contains("0 inlined, 1 retained") && !declared.contains(indexed), "{declared}");
     Ok(())
 }
 

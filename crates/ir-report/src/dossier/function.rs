@@ -2,7 +2,7 @@ use super::{
     Focus, Input, SliceDirection, address, analyzed_site, frame_contract, hex,
     objects, regs, site, write_row,
 };
-use ir_analysis::{Node, Signature, effects::{Effects, MemoryRegion, RegionBase, SlotBase}, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation, SatSample, SatStatus}};
+use ir_analysis::{Node, Signature, effects::{Effects, MemoryRegion, RegionBase}, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation, SatSample, SatStatus}};
 use ir_core::{ast::{BlockId, Operand, Width}, provenance::{Address, Site}};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::{self, Write}};
@@ -26,11 +26,17 @@ pub(super) fn write(
             })
         });
         let project_name = input.supplements.project.and_then(|project| project.function_name(function));
+        let declared_bodies: Vec<_> = input.declared_dependencies(function, effects).map(|(entry, evidence)| {
+            json!({"entry": address(entry), "evidence": evidence})
+        }).collect();
         write_row(out, &json!({
             "kind": "function",
             "function": address(function),
             "name": project_name.or_else(|| input.supplements.names.and_then(|names| names.get(&function)).map(String::as_str)),
             "analyzed_ir": super::analyzed_ir(input),
+            "declared_contract": !declared_bodies.is_empty(),
+            "declared_here": input.discovery.is_declared(function),
+            "declared_bodies": declared_bodies,
             "blocks": body.blocks.len(),
             "signature": signature.map(|signature| present_signature(layout, signature)),
             "l1_ops": {
@@ -176,29 +182,7 @@ fn present_effects(effects: &Effects, unmodeled: bool) -> Value {
 }
 
 fn memory_region(region: &MemoryRegion) -> Value {
-    let base = match region.base {
-        RegionBase::Global(base) => json!({"kind": "absolute", "address": hex(base)}),
-        RegionBase::Register(reg) => json!({"kind": "entry_register", "reg": reg.0}),
-        RegionBase::Parameter(index) => json!({"kind": "ir_parameter", "index": index}),
-        RegionBase::Stack => json!({"kind": "entry_stack_pointer"}),
-        // A word some load read from the cell during the activation: not the
-        // cell's bytes and not a fixed address.
-        RegionBase::Loaded(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),
-        // As above, read from a cell that has no one constant address: at a
-        // displacement from its own base, or some cell of a sequence.
-        RegionBase::LoadedFrom(slot) => json!({
-            "kind": "loaded_pointer_slot",
-            "cell_base": match slot.base {
-                SlotBase::Global(base) => json!({"kind": "absolute", "address": hex(base)}),
-                SlotBase::Register(reg) => json!({"kind": "entry_register", "reg": reg.0}),
-                SlotBase::Cell(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),
-            },
-            "cell_byte_offset": slot.offset,
-            "cell_arithmetic": address_arithmetic(slot.arithmetic, slot.address),
-            "cell_byte_step": (slot.step != 0).then_some(slot.step),
-            "cell_width_bits": slot.width.bits(),
-        }),
-    };
+    let base = region_base(region.base);
     json!({
         "base": base,
         "byte_offset": region.offset,
@@ -210,6 +194,32 @@ fn memory_region(region: &MemoryRegion) -> Value {
             "index_unsigned_inclusive": stride.index_bounds.map(|(lo, hi)| [hex(lo), hex(hi)]),
         })),
     })
+}
+
+fn region_base(base: RegionBase) -> Value {
+    match base {
+        RegionBase::Global(base) => json!({"kind": "absolute", "address": hex(base)}),
+        RegionBase::Register(reg) => json!({"kind": "entry_register", "reg": reg.0}),
+        RegionBase::Parameter(index) => json!({"kind": "ir_parameter", "index": index}),
+        RegionBase::Stack => json!({"kind": "entry_stack_pointer"}),
+        // A word some load read from the cell during the activation: not the
+        // cell's bytes and not a fixed address.
+        RegionBase::Loaded(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),
+        // As above, read from a cell that has no one constant address: at a
+        // displacement from its own base (itself perhaps a pointer read
+        // through cells), or some cell of a sequence.
+        RegionBase::LoadedFrom(slot) => {
+            let (cell, last) = (slot.cell(), slot.last());
+            json!({
+                "kind": "loaded_pointer_slot",
+                "cell_base": region_base(cell.base),
+                "cell_byte_offset": last.offset,
+                "cell_arithmetic": address_arithmetic(last.arithmetic, last.address),
+                "cell_byte_step": (last.step != 0).then_some(last.step),
+                "cell_width_bits": last.width.bits(),
+            })
+        }
+    }
 }
 
 fn address_arithmetic(arithmetic: AddressArithmetic, address_width: Width) -> Value {

@@ -38,7 +38,9 @@ impl Drop for Scratch {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
-fn fixture() -> Result<BoundSummaries, String> {
+fn fixture() -> Result<BoundSummaries, String> { fixture_on(SummaryBus::Gba) }
+
+fn fixture_on(bus: SummaryBus) -> Result<BoundSummaries, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let scratch = loop {
         let path = std::env::temp_dir().join(format!("ir-stateful-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -54,7 +56,7 @@ fn fixture() -> Result<BoundSummaries, String> {
     let receipt = VerifiedSummary::seal(
         TARGET.into(), &image, &image, "specs/lookup.ir".into(), SPEC,
         SummaryContract {
-            domain: "ordinary memory; r1 in 2..=4; private four-byte stack window".into(),
+            domain: "the receipt's bus; r1 in 2..=4; private four-byte stack window".into(),
             test_domain: "synthetic stateful effect transfer fixture".into(),
             parameters: vec![RegisterBinding { register: 0, width: 32 }, RegisterBinding { register: 1, width: 32 }],
             results: vec![RegisterBinding { register: 0, width: 32 }],
@@ -62,7 +64,7 @@ fn fixture() -> Result<BoundSummaries, String> {
             clobbers: vec![3],
             preconditions: vec![ValuePrecondition { register: 1, width: 32, constraint: ValueConstraint::UnsignedRange { min: 2, max: 4 } }],
             stack: SummaryStack::AbiPrivate { below_sp: 4 },
-            bus: SummaryBus::OrdinaryMemory,
+            bus,
         },
         Verification::CraneliftDifferential { cases: 1, seed: 0 },
         SummaryFootprint {
@@ -198,6 +200,23 @@ fn unproved_guard_and_strict_frame_keep_baseline_effects() -> Result<(), String>
     let strict = analyze(&fs, &AAPCS, 100_000, &BTreeMap::new(), FrameContract::StrictFlatMemory, None, &bound)?;
     assert!(matches!(strict.stateful_calls().next().map(|(_, record)| &record.disposition), Some(StatefulDisposition::Retained { reason }) if reason.contains("stack")));
     assert!(summarize(&fs, &strict, &AAPCS)?[&CALLER].unknown_call);
+    Ok(())
+}
+
+/// The receipt binds to the GBA image, but its proof read flat memory: on
+/// the bus its addresses may be device registers or mirrors, so the call
+/// keeps the baseline unknown effects even with its guard proved.
+#[test]
+fn a_receipt_proved_on_another_bus_keeps_baseline_effects() -> Result<(), String> {
+    let fs = BTreeMap::from([(CALLER, parse(CALL)?)]);
+    let bound = fixture_on(SummaryBus::OrdinaryMemory)?;
+    let analysis = analyze(&fs, &AAPCS, 100_000, &BTreeMap::new(), FrameContract::AbiPrivateLocals, None, &bound)?;
+    let (_, call) = analysis.stateful_calls().next().expect("external call considered");
+    assert!(matches!(&call.disposition, StatefulDisposition::Retained { reason } if reason.contains("bus")), "{:?}", call.disposition);
+    let effect = &summarize(&fs, &analysis, &AAPCS)?[&CALLER];
+    assert!(effect.unknown_call && effect.unknown_memory_read && effect.unknown_memory_write);
+    assert!(effect.stateful_callees.is_empty());
+    assert!(!effect.memory_reads.contains(&region(RegionBase::Global(GLOBAL), 0, true)));
     Ok(())
 }
 

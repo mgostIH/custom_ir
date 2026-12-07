@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use arch_common::Abi;
-use ir_analysis::{AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses, discover::{Diagnostic, DiagnosticKind}, view::IrView, effects::{self, Effects, MemoryRegion, RegionBase, SlotBase}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{self, Accesses, Payload, Sites}, layout::{FieldGroup, Layout, LayoutField, Region}, slice::{MemoryPolicy, Seed, SliceGraph}, stride::{AddressArithmetic, IndexKind}, value::AbsVal};
+use ir_analysis::{AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses, discover::{Diagnostic, DiagnosticKind}, view::IrView, effects::{self, Effects, MemoryRegion, RegionBase}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{self, Accesses, Payload, Sites}, layout::{FieldGroup, Layout, LayoutField, Region}, slice::{MemoryPolicy, Seed, SliceGraph}, stride::{AddressArithmetic, IndexKind}, value::AbsVal};
 use ir_report::dossier::Input;
 use ir_core::{
     ast::{BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
@@ -815,26 +815,26 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
             "      {kind} ({}): {}",
             regions.len(),
             preview(regions, ITEMS, |r| {
-                let base = match r.base {
-                    RegionBase::Global(base) => format!("{base:#x}"),
-                    RegionBase::Register(r) => format!("entry {}", reg(target, r)),
-                    RegionBase::Parameter(i) => format!("param#{i}"),
-                    RegionBase::Stack => "entry SP".into(),
-                    RegionBase::Loaded(cell) => format!("*{:#x}", cell.address),
-                    RegionBase::LoadedFrom(slot) => {
-                        let root = match slot.base {
-                            SlotBase::Global(base) => format!("{base:#x}"),
-                            SlotBase::Register(r) => format!("entry {}", reg(target, r)),
-                            SlotBase::Cell(cell) => format!("*{:#x}", cell.address),
-                        };
-                        let step = if slot.step == 0 { String::new() } else { format!("+{}*k", slot.step) };
-                        let sum = format!("{root}{}{step}", off(slot.offset));
-                        match slot.arithmetic {
-                            AddressArithmetic::Native => format!("*({sum})"),
-                            AddressArithmetic::SignExtended { word, outer_offset } => format!("*(sext[{word}]({sum}){})", off(outer_offset)),
+                // A pointer read through cells shows each cell's own base first.
+                fn region_base(base: RegionBase, target: Target) -> String {
+                    match base {
+                        RegionBase::Global(base) => format!("{base:#x}"),
+                        RegionBase::Register(r) => format!("entry {}", reg(target, r)),
+                        RegionBase::Parameter(i) => format!("param#{i}"),
+                        RegionBase::Stack => "entry SP".into(),
+                        RegionBase::Loaded(cell) => format!("*{:#x}", cell.address),
+                        RegionBase::LoadedFrom(slot) => {
+                            let (root, last) = (region_base(slot.cell().base, target), slot.last());
+                            let step = if last.step == 0 { String::new() } else { format!("+{}*k", last.step) };
+                            let sum = format!("{root}{}{step}", off(last.offset));
+                            match last.arithmetic {
+                                AddressArithmetic::Native => format!("*({sum})"),
+                                AddressArithmetic::SignExtended { word, outer_offset } => format!("*(sext[{word}]({sum}){})", off(outer_offset)),
+                            }
                         }
                     }
-                };
+                }
+                let base = region_base(r.base, target);
                 let mut expression = String::new();
                 if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {
                     write!(expression, "sext[{word}](").expect("String write");
@@ -906,6 +906,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
             None => writeln!(out),
         })
         .map_err(|error| error.to_string())?;
+    input.supplements.write_declared_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
     if let Some(log)=input.supplements.summary {log.write_text(out,input.analysis).map_err(|e|e.to_string())?;}
     if let Some(contract) = match input.view {
         IrView::FactGuided => Some("core rules and definition facts from unconstrained entry"),
@@ -939,7 +940,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
             provenance: input.provenance,
             diagnostics: &input.discovery.diagnostics,
         },
-        input.analysis,
+        input,
         target,
         input.view == IrView::Canonical && input.supplements.summary.is_none(),
     )
@@ -950,10 +951,11 @@ fn show_module(
     label: &str,
     abi: &Abi<'_>,
     module: Module<'_>,
-    analysis: &Analysis,
+    input: &Input<'_>,
     target: Target,
     compare_saturation: bool,
 ) -> Result<(), String> {
+    let analysis = input.analysis;
     let report = Report {
         module,
         target,
@@ -970,6 +972,7 @@ fn show_module(
             report.function_label(function),
             body.blocks.len()
         ).map_err(io_err)?;
+        input.write_declared_dependencies(out, function, &effects[&function]).map_err(io_err)?;
         if compare_saturation {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), target.rule_packs())?;

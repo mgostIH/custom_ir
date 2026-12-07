@@ -111,6 +111,7 @@ pub fn blast(aig: &mut Aig, op: &Op, args: &[&[Lit]]) -> Result<Vec<Word>, Strin
         | Op::ReadMem(_)
         | Op::WriteMem(_)
         | Op::ReadInput(..)
+        | Op::Havoc(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

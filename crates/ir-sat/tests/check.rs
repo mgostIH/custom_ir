@@ -172,6 +172,38 @@ fn unmodeled_values_never_yield_witnesses() -> Result<(), String> {
     Ok(())
 }
 
+/// Havoc is any value no execution determines: no verdict rests on it, on a
+/// straight path or past a loop that induction covers.
+#[test]
+fn havoc_values_never_yield_verdicts() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let straight = parse("fn @straight() -> bv8 {
+      entry:
+        %h: bv8 = havoc[bv8]
+        %out: bv8 = and %h, 7:bv8
+        ret %out
+    }")?;
+    let looped = parse("fn @looped(%n: bv8) -> bv8 {
+      entry:
+        %h: bv8 = havoc[bv8]
+        jump head(0:bv8)
+      head(%i: bv8):
+        %more: bv1 = ult %i, %n
+        br_if %more, body, exit
+      body:
+        %next: bv8 = add %i, 1:bv8
+        jump head(%next)
+      exit:
+        %out: bv8 = and %h, 7:bv8
+        ret %out
+    }")?;
+    for (f, block, out) in [(&straight, 0, 1), (&looped, 3, 5)] {
+        let results = verdicts(f, &image, |scope| Ok(vec![assert(scope, BlockId(block), &value(out), Cmp::Ule, Rhs::constant(7))?]))?;
+        assert!(matches!(results[0], Verdict::Unknown(_)), "{}: {:?}", f.name, results[0]);
+    }
+    Ok(())
+}
+
 /// A callee-style spill below the entry stack pointer before the branch; nothing reads
 /// the spilled value, but the store's address decides whether the path is valid.
 const SPILL: &str = "fn @spill(%x: bv32) -> bv32 {

@@ -96,6 +96,8 @@ pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
 /// Site blocks belong to the snapshot, not to the live listing (whose view may
 /// fold or duplicate a terminator). Keep even unlocated sites as function notes.
 pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
+    // Machine sites from a different project's snapshot cannot describe this live declared body.
+    if input.discovery.is_declared(owner) { return Ok(()); }
     let Some(sites) = input.supplements.index.and_then(|index| index.summary(owner))
         .and_then(|summary| summary.indirect_sites.as_deref()).filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();

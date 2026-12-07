@@ -89,7 +89,9 @@ pub(super) fn build(
         );
     }
     let mut build = options.index.build_options(frame, &mut contracts)?;
-    let declared = ir_index::driver::declared_bodies(project, abi.pointer_width, &|reg| target.register_width(reg), &mut contracts)?;
+    let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+    let header = Header { sha1: sha1.into(), isa: isa.into(), abi: abi_name.into(), view: "canonical".into(), contracts };
+    ir_index::driver::header_preflight(&header, project)?;
     build.declared = (!declared.is_empty()).then_some(&declared);
     let load_us = start.elapsed().as_micros() as u64;
     let mut decode_time = Duration::ZERO;
@@ -136,13 +138,7 @@ pub(super) fn build(
         }
     }
     let index = Index {
-        header: Header {
-            sha1: sha1.into(),
-            isa: isa.into(),
-            abi: abi_name.into(),
-            view: "canonical".into(),
-            contracts,
-        },
+        header,
         functions,
         objects,
         annotations: ir_index::driver::annotations(project),

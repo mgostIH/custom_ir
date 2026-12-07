@@ -445,35 +445,37 @@ fn exit_payload(f: &Function, reg: RegId) -> Option<ir_core::ast::ValueId> {
 }
 
 /// The row form of one place a returned address may be. A sum with a
-/// displacement outside its word as well, or a bounded index, has none: the
-/// register then has no entry, since a list that omits a place would deny it.
+/// displacement outside its word as well has none: the register then has no
+/// entry, since a list that omits a place would deny it.
 fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
     let word = |arithmetic| match arithmetic {
         AddressArithmetic::Native => Some(0),
         AddressArithmetic::SignExtended { word, outer_offset: 0 } => Some(word.bits()),
         AddressArithmetic::SignExtended { .. } => None,
     };
-    let stride = match region.stride {
-        None => 0,
-        Some(stride) if stride.index_bounds.is_none() => stride.step,
-        Some(_) => return None,
-    };
-    let place = |root, base, register, loaded_bits, through| ReturnPlace {
-        root, base, register, offset: region.offset, stride, word: 0, loaded_bits, through,
+    let (stride, bounds) = region.stride.map_or((0, None), |stride| (stride.step, stride.index_bounds));
+    let place = |root, base, register, loaded_bits, through, inner| ReturnPlace {
+        root, base, register, offset: region.offset, stride, word: 0, loaded_bits, through, inner, bounds,
     };
     let place = match region.base {
-        RegionBase::Global(address) => place(PlaceRoot::Constant, address, 0, 0, None),
-        RegionBase::Register(reg) => place(PlaceRoot::EntryRegister, 0, reg.0, 0, None),
-        RegionBase::Loaded(cell) => place(PlaceRoot::LoadedWord, cell.address, 0, cell.width.bits(), None),
+        RegionBase::Global(address) => place(PlaceRoot::Constant, address, 0, 0, None, Vec::new()),
+        RegionBase::Register(reg) => place(PlaceRoot::EntryRegister, 0, reg.0, 0, None, Vec::new()),
+        RegionBase::Loaded(cell) => place(PlaceRoot::LoadedWord, cell.address, 0, cell.width.bits(), None, Vec::new()),
         RegionBase::LoadedFrom(slot) => {
             let (root, base, register, loaded_bits) = match slot.base {
                 SlotBase::Global(address) => (PlaceRoot::Constant, address, 0, 0),
                 SlotBase::Register(reg) => (PlaceRoot::EntryRegister, 0, reg.0, 0),
                 SlotBase::Cell(cell) => (PlaceRoot::LoadedWord, cell.address, 0, cell.width.bits()),
             };
-            place(PlaceRoot::LoadedThrough, 0, 0, 0, Some(PlaceCell {
-                root, base, register, offset: slot.offset, step: slot.step, word: word(slot.arithmetic)?, bits: slot.width.bits(), loaded_bits,
-            }))
+            // The first cell is rooted; each later one is read at the pointer before it.
+            let mut cells = slot.links().iter().enumerate().map(|(i, link)| Some(PlaceCell {
+                root: if i == 0 { root } else { PlaceRoot::LoadedThrough },
+                base: if i == 0 { base } else { 0 }, register: if i == 0 { register } else { 0 },
+                offset: link.offset, step: link.step, word: word(link.arithmetic)?, bits: link.width.bits(),
+                loaded_bits: if i == 0 { loaded_bits } else { 0 },
+            })).collect::<Option<Vec<_>>>()?;
+            let through = cells.pop();
+            place(PlaceRoot::LoadedThrough, 0, 0, 0, through, cells)
         }
         RegionBase::Parameter(_) | RegionBase::Stack => return None,
     };
@@ -582,6 +584,7 @@ pub(super) fn summarize(
             declared: local.declared,
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
+            unknown_causes: local.unknown_causes,
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,
@@ -720,7 +723,7 @@ pub(super) fn continuation_reads<'a>(
                     Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                     | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                     | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_)
-                    | Op::ReadInput(..) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
+                    | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         // Both observe and clobber are possible uses of the old value.
                         if MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve { uses = all; }
                     }

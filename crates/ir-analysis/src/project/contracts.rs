@@ -44,6 +44,11 @@ pub struct CalleeContract {
     /// Bounds on what registers of `must_write` hold at the return.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<DeclaredReturn>,
+    /// It never returns: its effects are those it has before it stops, and
+    /// a caller's code after the call never runs. Nothing is written at a
+    /// return, so `writes`, `must_write` and `returns` are empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noreturn: bool,
 }
 
 /// The memory a declared body may read, or may write.
@@ -106,6 +111,9 @@ impl CalleeContract {
         if !must.is_subset(&writes) {
             return Err("declared contract must_write names a register outside writes".into());
         }
+        if self.noreturn && !(writes.is_empty() && self.returns.is_empty()) {
+            return Err("a declared contract that never returns writes no register at a return".into());
+        }
         let mut bounded = BTreeSet::new();
         for bound in &self.returns {
             if !must.contains(&bound.register) || !bounded.insert(bound.register) {
@@ -147,8 +155,9 @@ impl CalleeContract {
     /// The body this contract declares, for a machine whose addresses are
     /// `pointer` wide and whose registers are as wide as `width` says. It
     /// reads each register of `reads`, touches the declared memory a byte at
-    /// a time, may or does give each written register a value from outside
-    /// the model, and returns.
+    /// a time, may or does give each written register a value the model
+    /// leaves open (`havoc`, never a host input), and returns, or with
+    /// `noreturn` stops there for good.
     pub fn model(&self, pointer: Width, width: &dyn Fn(RegId) -> Option<Width>) -> Result<Function, String> {
         let wide = |register: u16| width(RegId(register)).map(Width::bits)
             .ok_or_else(|| format!("declared contract at {} names unknown register {register}", self.address));
@@ -158,7 +167,7 @@ impl CalleeContract {
             Ok(_) => Err(format!("declared contract at {}: register {register} is not address-wide", self.address)),
             Err(error) => Err(error),
         };
-        let mut body = Body { text: "fn @declared() -> () {\nentry:\n".into(), inputs: 0, values: 0 };
+        let mut body = Body { text: "fn @declared() -> () {\nentry:\n".into(), values: 0 };
         for &register in &self.reads {
             let bits = wide(register)?;
             body.line(format_args!("%r{register}: bv{bits} = read_reg[{register}, bv{bits}]"));
@@ -168,7 +177,7 @@ impl CalleeContract {
             match memory {
                 DeclaredMemory::None => {}
                 DeclaredMemory::Unknown => {
-                    let anywhere = body.input(address_bits);
+                    let anywhere = body.any(address_bits);
                     body.access(&anywhere, write);
                 }
                 DeclaredMemory::Ranges(ranges) => for range in ranges {
@@ -197,45 +206,61 @@ impl CalleeContract {
             body.line(format_args!("jump walk{n}(%r{register})"));
             body.label(format_args!("walk{n}(%w{n}: bv{address_bits})"));
             body.access(&format!("%w{n}"), write);
-            let (next, more) = (body.value(), body.input(1));
+            let (next, more) = (body.value(), body.any(1));
             body.line(format_args!("{next}: bv{address_bits} = add %w{n}, 1:bv{address_bits}"));
             body.line(format_args!("br_if {more}, walk{n}({next}), walked{n}"));
             body.label(format_args!("walked{n}"));
         }
         for (n, &register) in self.writes.iter().filter(|register| !self.must_write.contains(register)).enumerate() {
             let bits = wide(register)?;
-            let written = body.input(1);
+            let written = body.any(1);
             body.line(format_args!("br_if {written}, set{n}, kept{n}"));
             body.label(format_args!("set{n}"));
-            let value = body.input(bits);
+            let value = body.any(bits);
             body.line(format_args!("write_reg[{register}, bv{bits}] {value}"));
             body.line(format_args!("jump kept{n}"));
             body.label(format_args!("kept{n}"));
         }
         for &register in &self.must_write {
             let bits = wide(register)?;
-            let mask = u64::MAX >> (64 - bits.min(64));
+            // A bound is drawn at no more than 64 bits, the width of `max`,
+            // and widened to the register: below 2^64 either way.
+            let narrow = bits.min(64);
+            let mask = u64::MAX >> (64 - narrow);
             let value = match self.returns.iter().find(|bound| bound.register == register) {
                 // At most zero is zero.
                 Some(&DeclaredReturn { max: Some(0), .. }) => format!("0:bv{bits}"),
-                Some(&DeclaredReturn { max: Some(max), .. }) if max < mask => {
-                    let (any, value) = (body.input(bits), body.value());
-                    body.line(format_args!("{value}: bv{bits} = urem {any}, {}:bv{bits}", max + 1));
-                    value
+                Some(&DeclaredReturn { max: Some(max), .. }) if max < mask || bits > 64 => {
+                    let value = if max < mask {
+                        let (any, value) = (body.any(narrow), body.value());
+                        body.line(format_args!("{value}: bv{narrow} = urem {any}, {}:bv{narrow}", max + 1));
+                        value
+                    } else {
+                        body.any(narrow)
+                    };
+                    if bits > 64 {
+                        let widened = body.value();
+                        body.line(format_args!("{widened}: bv{bits} = zext[bv{bits}] {value}"));
+                        widened
+                    } else {
+                        value
+                    }
                 }
                 Some(&DeclaredReturn { remainder_by: Some(divisor), .. }) => {
                     if wide(divisor)? != bits {
                         return Err(format!("declared contract at {}: registers {register} and {divisor} differ in width", self.address));
                     }
-                    let (any, value) = (body.input(bits), body.value());
+                    let (any, value) = (body.any(bits), body.value());
                     body.line(format_args!("{value}: bv{bits} = urem {any}, %r{divisor}"));
                     value
                 }
-                Some(_) | None => body.input(bits),
+                Some(_) | None => body.any(bits),
             };
             body.line(format_args!("write_reg[{register}, bv{bits}] {value}"));
         }
-        body.text.push_str("    ret\n}\n");
+        // Stopping for good is a block that only jumps to itself: control
+        // never leaves it, and nothing else happens there.
+        body.text.push_str(if self.noreturn { "    jump halt\nhalt:\n    jump halt\n}\n" } else { "    ret\n}\n" });
         let function = ir_core::text::parse(&body.text).map_err(|error| format!("declared contract at {}: {error}", self.address))?;
         ir_core::verify::verify(&function).map_err(|error| format!("declared contract at {}: {error}", self.address))?;
         Ok(function)
@@ -245,7 +270,6 @@ impl CalleeContract {
 /// The text of a declared body under construction.
 struct Body {
     text: String,
-    inputs: u32,
     values: u32,
 }
 
@@ -263,23 +287,55 @@ impl Body {
         format!("%v{}", self.values)
     }
 
-    /// A value from outside the model: nothing is known of it.
-    fn input(&mut self, bits: u16) -> String {
+    /// A value the model leaves open: nothing is known of it, and nothing
+    /// is read to get it.
+    fn any(&mut self, bits: u16) -> String {
         let value = self.value();
-        let id = self.inputs;
-        self.line(format_args!("{value}: bv{bits} = read_input[{id}, bv{bits}]"));
-        self.inputs += 1;
+        self.line(format_args!("{value}: bv{bits} = havoc[bv{bits}]"));
         value
     }
 
     /// One byte read at `address`, or written there with an unknown value.
     fn access(&mut self, address: &str, write: bool) {
         if write {
-            let byte = self.input(8);
+            let byte = self.any(8);
             self.line(format_args!("write_mem[bv8, le, align=1] {address}, {byte}"));
         } else {
             let byte = self.value();
             self.line(format_args!("{byte}: bv8 = read_mem[bv8, le, align=1] {address}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::ast::{Op, Operand};
+
+    /// The operation that defines what the body writes to `register`.
+    fn written(body: &Function, register: u16) -> Op {
+        let insts: Vec<_> = body.blocks.iter().flat_map(|b| &b.insts).collect();
+        let Some(Operand::Value(value)) = insts.iter().find(|i| matches!(i.op, Op::WriteReg(r, _) if r.0 == register)).map(|i| &i.args[0])
+            else { panic!("no write of r{register}") };
+        insts.iter().find(|i| i.results.iter().any(|r| r.id == *value)).expect("defined value").op.clone()
+    }
+
+    /// A bound on a register wider than 64 bits is drawn at 64 and widened:
+    /// `u64::MAX` is a bound there, not the whole register.
+    #[test]
+    fn a_bound_on_a_wide_register_is_kept() -> Result<(), String> {
+        for (max, reduced) in [(u64::MAX, false), (1000, true)] {
+            let contract = CalleeContract {
+                address: Pc(0, 0x1000), evidence: "test".into(), reads: vec![], writes: vec![0], must_write: vec![0],
+                memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None,
+                returns: vec![DeclaredReturn { register: 0, max: Some(max), remainder_by: None }], noreturn: false,
+            };
+            let wide = Width::new(128).expect("a register width");
+            let body = contract.model(Width::B64, &|_| Some(wide))?;
+            assert_eq!(written(&body, 0), Op::ZExt(wide), "max {max}");
+            let urem = body.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::Binary(ir_core::ast::Binary::URem)));
+            assert_eq!(urem.count(), usize::from(reduced), "max {max}");
+        }
+        Ok(())
     }
 }

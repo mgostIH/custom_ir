@@ -323,7 +323,8 @@ fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {
         Op::Barrier(n) => Event::Barrier(n),
         Op::DeviceRead(n, w) => Event::DeviceRead(n, w),
         Op::DeviceWrite(n, _) => Event::DeviceWrite(n, a[0]),
-        Op::Const(_)
+        Op::Havoc(_)
+        | Op::Const(_)
         | Op::Unary(_)
         | Op::Binary(_)
         | Op::Adc

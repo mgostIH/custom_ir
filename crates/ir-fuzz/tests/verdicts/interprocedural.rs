@@ -20,7 +20,7 @@ use arch_mips::O32;
 use ir_analysis::{
     Analysis, Pc,
     discover::{Limits, discover},
-    effects::{self, Effects, MemoryRegion, RegionBase, Slot, SlotBase, Stride},
+    effects::{self, Effects, Link, MemoryRegion, RegionBase, Slot, SlotBase, Stride},
     globals::CellKey,
     project::{
         ByteRange, RelativeRange,
@@ -30,20 +30,24 @@ use ir_analysis::{
     value::AbsVal,
 };
 use ir_core::{
-    ast::{Bits, BlockId, ContextId, Function, RegId, TrapReason, Width},
+    ast::{Access, Binary, Bits, BlockId, ContextId, Endian, Function, Inst, Op, Operand, RegId, TrapReason, ValueId, Width},
     provenance::{Address, Site},
     text::parse,
 };
-use ir_eval::{Executable, Exit, Step, trace::Request};
+use ir_eval::{Executable, Exit, Machine, Step, trace::Request};
 use ir_fuzz::Rng;
 use ir_index::{ArgumentOrigin, FunctionSummary, Header, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, whole};
 
-use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Tally, covers, env_number};
+use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Load, Tally, covers, env_number};
 
 const LEAF_A: u64 = 0x1000;
 const LEAF_B: u64 = 0x2000;
 const MID: u64 = 0x3000;
 const TOP: u64 = 0x4000;
+const PROBE_LEAF: u64 = 0x5000;
+const PROBE_CALLER: u64 = 0x6000;
+const PROBE_DATA: u64 = 0x0202_0000;
+const CALLER_DISPLACEMENT: u64 = 0x20;
 const MAX_DEPTH: usize = 16;
 
 /// The machine a module is generated for: its registers and the objects its
@@ -89,6 +93,146 @@ const N64: Target = Target {
     globals: 0xffff_ffff_8034_0000, cell: 0xffff_ffff_8036_1160, rows: 0xffff_ffff_8033_0000, heap: 0xffff_ffff_8020_0040,
     table: 0xffff_ffff_8038_0000, stack: 0xffff_ffff_8040_0000, words: true,
 };
+
+/// Add a focused leaf and caller without changing the existing graph's RNG.
+#[derive(Clone, Copy, Debug)]
+enum Probe {
+    Chain { constant: bool, depth: usize, fields: [u8; 4] },
+    Bytes { constant: bool, subtract: bool, shift: u8, max: u8 },
+    Rotated { low: u8 },
+}
+
+impl Probe {
+    fn generate(seed: u64, index: usize) -> Self {
+        let mut rng = Rng::new(seed ^ (index as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+        match index % 8 {
+            0 => Self::Rotated { low: rng.pick(&[1, 2, 3]) },
+            6 | 7 => Self::Bytes {
+                constant: index.is_multiple_of(2) == (index / 16).is_multiple_of(2), subtract: !(index / 8).is_multiple_of(2),
+                shift: rng.pick(&[1, 2, 3]), max: rng.pick(&[3, 7, 15]),
+            },
+            kind => Self::Chain { constant: matches!(kind, 3 | 4) || kind == 5 && rng.chance(50),
+                depth: if kind == 5 { 4 } else { 3 }, fields: std::array::from_fn(|_| rng.pick(&[4, 8, 12, 16])) },
+        }
+    }
+
+    fn sources(self, target: &Target) -> [(u64, String); 2] {
+        let bits = target.bits;
+        let mut body = String::new();
+        let result = match self {
+            Self::Chain { constant, depth, fields } => {
+                let mut ptr = "%root".to_owned();
+                if !constant { body += &target.get(&ptr, target.arg); }
+                for (i, field) in fields.into_iter().take(depth).enumerate() {
+                    let address = if i == 0 && constant {
+                        target.immediate(PROBE_DATA)
+                    } else {
+                        body += &format!("    %cell{i}: bv{bits} = add {ptr}, {field}:bv{bits}\n");
+                        format!("%cell{i}")
+                    };
+                    ptr = format!("%ptr{i}");
+                    body += &target.read_pointer(&ptr, &address);
+                }
+                ptr
+            }
+            Self::Bytes { constant, subtract, shift, max } => {
+                let base = if constant { target.immediate(PROBE_DATA) }
+                    else { body += &target.get("%base", target.arg); "%base".into() };
+                body += &target.get("%k", target.scalar);
+                let (mask, op) = (u64::from(max) << shift, if subtract { "sub" } else { "add" });
+                body += &format!("    %masked: bv{bits} = and %k, {mask}:bv{bits}\n    %i: bv{bits} = lshr %masked, {shift}:bv{bits}\n    %ptr: bv{bits} = {op} {base}, %i\n");
+                "%ptr".into()
+            }
+            Self::Rotated { .. } => {
+                body += &target.get("%a", target.arg);
+                body += &target.read("%raw", 32, "%a");
+                body += "    %low: bv32 = and %a, 3:bv32\n    %n: bv32 = shl %low, 3:bv32\n    %ptr: bv32 = ror %raw, %n\n";
+                "%ptr".into()
+            }
+        };
+        body += &target.write(8, &result, 9);
+        body += &target.set(target.result, &result);
+        let mut caller = String::new();
+        if matches!(self, Self::Chain { constant: false, .. }) {
+            caller += &target.get("%base", target.arg);
+            caller += &format!("    %shifted: bv{bits} = add %base, {CALLER_DISPLACEMENT}:bv{bits}\n");
+            caller += &target.set(target.arg, "%shifted");
+        }
+        caller += &(target.call(PROBE_LEAF, "after") + &target.get("%ptr", target.result));
+        caller += &target.read("%loaded", 8, "%ptr");
+        [(PROBE_LEAF, format!("fn @probe() -> () {{\nentry:\n{body}    ret\n}}")),
+            (PROBE_CALLER, format!("fn @probe_caller() -> () {{\nentry:\n{caller}    ret\n}}"))]
+    }
+
+    fn seed(self, target: &Target, state: &mut Entry) {
+        let width = Width::new(target.bits).expect("register width");
+        let mut word = |address, pointer: u64| {
+            let word = pointer as u32;
+            let bytes = if target.words { word.to_be_bytes() } else { word.to_le_bytes() };
+            state.ram.extend(bytes.into_iter().enumerate().map(|(i, byte)| (address + i as u64, byte)));
+        };
+        let root = match self {
+            Self::Chain { constant, depth, fields } => {
+                // The caller shifts an entry-register root before the call.
+                for displace in [0, CALLER_DISPLACEMENT].into_iter().take(if constant { 1 } else { 2 }) {
+                    let mut ptr = PROBE_DATA + displace;
+                    for (i, field) in fields.into_iter().take(depth).enumerate() {
+                        let next = ptr + 0x100;
+                        word(ptr + if i == 0 && constant { 0 } else { u64::from(field) }, next);
+                        ptr = next;
+                    }
+                }
+                (!constant).then_some(PROBE_DATA)
+            }
+            Self::Bytes { constant, .. } => (!constant).then_some(PROBE_DATA),
+            Self::Rotated { low } => {
+                let address = PROBE_DATA + u64::from(low);
+                word(address, u64::from(((PROBE_DATA + 0x300) as u32).rotate_left(u32::from(low) * 8)));
+                Some(address)
+            }
+        };
+        if let Some(root) = root { state.regs.insert(RegId(target.arg), Bits::from_u64(width, root)); }
+    }
+
+    /// Unknown is allowed in the general oracle, not as a substitute for one
+    /// of these places. The fourth load, conversely, must lose the place.
+    fn audit(self, target: &Target, published: &Published) -> Result<&'static str, String> {
+        let leaf = &published[&at(PROBE_LEAF)];
+        let origins = leaf.return_origins.iter().filter(|origin| origin.register == target.result);
+        let mut places = origins.flat_map(|origin| &origin.places);
+        let local = &published.effects[&at(PROBE_LEAF)];
+        let caller = &published.effects[&at(PROBE_CALLER)];
+        if matches!(self, Self::Chain { depth: 4, .. }) {
+            return if places.next().is_none() && local.unknown_memory_write && caller.unknown_memory_read {
+                Ok("depth-4 chain stayed unknown")
+            } else { Err(format!("a fourth load retained a place: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins)) };
+        }
+        let expected = |region: &MemoryRegion| {
+            if region.width != Width::B8 { return false; }
+            match self {
+                Self::Chain { constant, depth, .. } => matches!(region.base, RegionBase::LoadedFrom(slot) if slot.loads() == depth
+                    && matches!(slot.base, SlotBase::Cell(_)) == constant),
+                Self::Bytes { max, .. } => region.stride.is_some_and(|stride| {
+                    stride.step.unsigned_abs() == 1 && stride.index_bounds == Some((0, u64::from(max)))
+                }),
+                Self::Rotated { .. } => matches!(region.base, RegionBase::LoadedFrom(slot) if slot.loads() == 1),
+            }
+        };
+        if !places.any(|place| target.returned(place).is_some_and(|region| expected(&region)))
+            || !local.memory_writes.iter().any(expected) || !caller.memory_reads.iter().any(expected)
+            || local.unknown_memory_write || caller.unknown_memory_read
+        {
+            return Err(format!("missing probe place: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins));
+        }
+        Ok(match self {
+            Self::Chain { constant: true, .. } => "depth-3 chain from a constant cell",
+            Self::Chain { constant: false, .. } => "depth-3 chain from an entry register",
+            Self::Bytes { subtract: true, .. } => "bounded byte subtraction",
+            Self::Bytes { subtract: false, .. } => "bounded byte addition",
+            Self::Rotated { .. } => "unaligned ARM word load",
+        })
+    }
+}
 
 fn at(pc: u64) -> Address {
     Address { context: ContextId(0), pc }
@@ -234,10 +378,14 @@ impl Target {
 
     /// The pointer stored in the cell.
     fn load(&self, to: &str) -> String {
+        self.read_pointer(to, &self.immediate(self.cell))
+    }
+
+    fn read_pointer(&self, to: &str, address: &str) -> String {
         if self.words {
-            self.read(&format!("{to}w"), 32, &self.immediate(self.cell)) + &format!("    {to}: bv{} = sext[bv{}] {to}w\n", self.bits, self.bits)
+            self.read(&format!("{to}w"), 32, address) + &format!("    {to}: bv{} = sext[bv{}] {to}w\n", self.bits, self.bits)
         } else {
-            self.read(to, self.bits, &self.immediate(self.cell))
+            self.read(to, self.bits, address)
         }
     }
 
@@ -628,7 +776,7 @@ impl Target {
         }
         let contract = CalleeContract {
             address: Pc::from(at(address)), evidence: "generated host call".into(), reads: vec![self.arg, self.scalar],
-            writes, must_write, memory_reads, memory_writes, returns,
+            writes, must_write, memory_reads, memory_writes, returns, noreturn: false,
         };
         (format!("fn @host() -> () {{\nentry:\n{body}    ret\n}}"), contract)
     }
@@ -714,24 +862,34 @@ impl Target {
             word => AddressArithmetic::SignExtended { word: Width::new(word)?, outer_offset: 0 },
         });
         let address_width = Width::new(self.bits)?;
-        let base = match (place.root, place.through) {
-            (PlaceRoot::Constant, _) => RegionBase::Global(place.base),
-            (PlaceRoot::EntryRegister, _) => RegionBase::Register(RegId(place.register)),
-            (PlaceRoot::LoadedWord, _) => RegionBase::Loaded(CellKey { address: place.base, width: Width::new(place.loaded_bits)? }),
-            (PlaceRoot::LoadedThrough, cell) => {
-                let cell = cell?;
-                RegionBase::LoadedFrom(Slot {
-                    base: match cell.root {
-                        PlaceRoot::Constant => SlotBase::Global(cell.base),
-                        PlaceRoot::EntryRegister => SlotBase::Register(RegId(cell.register)),
-                        PlaceRoot::LoadedWord => SlotBase::Cell(CellKey { address: cell.base, width: Width::new(cell.loaded_bits)? }),
-                        PlaceRoot::LoadedThrough => return None,
-                    },
+        let base = match place.root {
+            PlaceRoot::Constant => RegionBase::Global(place.base),
+            PlaceRoot::EntryRegister => RegionBase::Register(RegId(place.register)),
+            PlaceRoot::LoadedWord => RegionBase::Loaded(CellKey { address: place.base, width: Width::new(place.loaded_bits)? }),
+            PlaceRoot::LoadedThrough => {
+                let mut cells = place.inner.iter().chain(std::iter::once(place.through.as_ref()?));
+                let first = cells.next()?;
+                let root = match first.root {
+                    PlaceRoot::Constant => SlotBase::Global(first.base),
+                    PlaceRoot::EntryRegister => SlotBase::Register(RegId(first.register)),
+                    PlaceRoot::LoadedWord => SlotBase::Cell(CellKey { address: first.base, width: Width::new(first.loaded_bits)? }),
+                    PlaceRoot::LoadedThrough => return None,
+                };
+                let link = |cell: &ir_index::PlaceCell| Some(Link {
                     offset: cell.offset, arithmetic: arithmetic(cell.word)?, address: address_width, width: Width::new(cell.bits)?, step: cell.step,
-                })
+                });
+                let first_link = link(first)?;
+                let mut links = [first_link; effects::MAX_LOAD_DEPTH];
+                let mut len = 1;
+                for cell in cells {
+                    if cell.root != PlaceRoot::LoadedThrough { return None; }
+                    *links.get_mut(len)? = link(cell)?;
+                    len += 1;
+                }
+                RegionBase::LoadedFrom(Slot::new(root, &links[..len])?)
             }
         };
-        let stride = (place.stride != 0).then_some(Stride { step: place.stride, index_bounds: None });
+        let stride = (place.stride != 0).then_some(Stride { step: place.stride, index_bounds: place.bounds });
         Some(MemoryRegion { base, offset: place.offset, arithmetic: arithmetic(place.word)?, address_width, width: Width::B8, stride })
     }
 }
@@ -762,6 +920,23 @@ fn kind(region: &MemoryRegion) -> &'static str {
 
 fn bounded(value: AbsVal) -> bool {
     value != AbsVal::top(value.width())
+}
+
+/// The GBA lifter emits four adjacent operations for a potentially unaligned
+/// LDR. The IR evaluator supplies the actual rotated word; never infer one
+/// for a raw read or for a different use of the low address bits.
+fn gba_word_rotation(insts: &[Inst]) -> Option<ValueId> {
+    let [.., load, mask, shift, rotate] = insts else { return None };
+    if rotate.op != Op::Binary(Binary::Ror) { return None; }
+    let three = Operand::Imm(Bits::from_u64(Width::B32, 3));
+    if load.op != Op::ReadMem(Access { width: Width::B32, endian: Endian::Little, align: 1 })
+        || mask.op != Op::Binary(Binary::And) || mask.args[0] != load.args[0] || mask.args[1] != three
+        || shift.op != Op::Binary(Binary::Shl) || shift.args.as_slice() != [Operand::Value(mask.results[0].id), three]
+        || rotate.args.as_slice() != [Operand::Value(load.results[0].id), Operand::Value(shift.results[0].id)]
+    {
+        return None;
+    }
+    Some(rotate.results[0].id)
 }
 
 /// Executes `code` while checking each activation against `facts`. The two
@@ -821,6 +996,9 @@ impl Runner<'_> {
                 self.terminator(function, block)?;
             }
             let step = machine.step(&mut self.host).map_err(|error| format!("{function:?} faulted at {site:?}: {error}"))?;
+            if !self.target.words && let Site::Inst(block, index) = site {
+                self.observe_rotation(f, &machine, block, index)?;
+            }
             self.owners.resize(self.host.effects.len(), function);
             match step {
                 Step::Advanced(_) => {}
@@ -871,6 +1049,23 @@ impl Runner<'_> {
         let fixed = (self.fixed_returns.0 != returns_before.1.0, self.fixed_returns.1 != returns_before.1.1);
         self.footprint(function, &entry, first, leave, (self.machine_returns != returns_before.0, fixed))?;
         Ok(leave)
+    }
+
+    fn observe_rotation(&mut self, f: &Function, machine: &Machine<'_>, block: BlockId, index: usize) -> Result<(), String> {
+        let Some(result) = gba_word_rotation(&f.blocks[block.0 as usize].insts[..=index]) else { return Ok(()) };
+        // The intermediate operations are pure: the read must be the last event.
+        let Some((Site::Inst(read_block, read_index), Effect::Loaded(load))) = self.host.effects.last_mut() else {
+            return Err("an executed GBA rotation has no traced load".into());
+        };
+        if *read_block != block || *read_index + 3 != index {
+            return Err("a GBA rotation did not follow its traced load".into());
+        }
+        let value = machine.value(result).ok_or("missing concrete GBA rotation")?.low_u64();
+        load.rotated = Some(value);
+        if !load.address.is_multiple_of(4) && value != load.raw {
+            self.tally.add("probe", "unaligned rotation changed the loaded word");
+        }
+        Ok(())
     }
 
     /// The innermost activation executed an instruction the lifter has no
@@ -979,9 +1174,9 @@ impl Runner<'_> {
     }
 
     /// The words loads read since event `first`: the bases of loaded-pointer regions.
-    fn loads(&self, first: usize) -> Vec<(u64, Width, u64)> {
+    fn loads(&self, first: usize) -> Vec<Load> {
         self.host.effects[first..].iter().filter_map(|(_, effect)| match effect {
-            Effect::Loaded(address, width, value) => Some((*address, *width, *value)),
+            Effect::Loaded(load) => Some(*load),
             Effect::Request(_) | Effect::Call(_) => None,
         }).collect()
     }
@@ -1098,8 +1293,8 @@ impl Runner<'_> {
         let mut loads = Vec::new();
         for (n, (site, effect)) in self.host.effects.iter().enumerate().skip(first) {
             let (regions, unknown, address, width, direction) = match effect {
-                Effect::Loaded(address, width, value) => {
-                    loads.push((*address, *width, *value));
+                Effect::Loaded(load) => {
+                    loads.push(*load);
                     continue;
                 }
                 Effect::Request(Request::ReadMem(address, access)) => (&effects.memory_reads, effects.unknown_memory_read, *address, access.width, "read"),
@@ -1162,11 +1357,18 @@ impl Runner<'_> {
 }
 
 /// Run every function of `code` as a root from `state`, checking `facts`.
-fn check(target: &Target, (facts, published): (&Facts, Option<&Published>), code: &Module, state: &Entry, tally: &mut Tally) -> Result<(), String> {
-    for &root in code.keys() {
+fn check(target: &Target, summaries: (&Facts, Option<&Published>), code: &Module, state: &Entry, tally: &mut Tally) -> Result<(), String> {
+    check_entries(target, summaries, code, code.keys().map(|&pc| (pc, state)), tally)
+}
+
+fn check_entries<'a>(
+    target: &Target, (facts, published): (&Facts, Option<&Published>), code: &Module,
+    entries: impl Iterator<Item = (Address, &'a Entry)>, tally: &mut Tally,
+) -> Result<(), String> {
+    for (root, state) in entries {
         let host = Host { state: state.clone(), replies: None, site: Site::Term(BlockId(0)), input_index: 0, peripheral_index: 0, effects: Vec::new() };
         let mut runner = Runner { facts, published, code, host, owners: Vec::new(), active: Vec::new(), steps: 0, machine_returns: 0, fixed_returns: (0, 0), target, tally: &mut *tally };
-        match runner.call(root)? {
+        match runner.call(root).map_err(|error| format!("{error}\nconcrete entry for {root:?}: {state:?}"))? {
             Leave::Return => tally.add("run", "returned"),
             Leave::Trap => tally.add("run", "trapped"),
             Leave::Open => tally.add("run", "left the module"),
@@ -1184,7 +1386,9 @@ fn interprocedural_summaries_fuzz() {
     let mut tally = Tally::default();
     for index in 0..count {
         let target = if index.is_multiple_of(2) { &GBA } else { &N64 };
-        let (sources, declared) = target.generate(seed, index);
+        let (mut sources, declared) = target.generate(seed, index);
+        let probe = Probe::generate(seed, index);
+        sources.extend(probe.sources(target));
         let describe = || sources.iter().map(|(pc, text)| format!("@{pc:#x}:\n{text}\n")).collect::<String>() + &format!("declared: {declared:?}\n");
         let mut run = || -> Result<(), String> {
             let code = module(&sources)?;
@@ -1199,8 +1403,13 @@ fn interprocedural_summaries_fuzz() {
             }
             let mut rng = Rng::new(seed ^ index as u64 ^ 0x7e57_ab1e);
             for _ in 0..8 {
-                check(target, (&facts, Some(&published)), &code, &target.entry(&mut rng), &mut tally)?;
+                let entry = target.entry(&mut rng);
+                let mut probe_entry = entry.clone();
+                probe.seed(target, &mut probe_entry);
+                let entries = code.keys().map(|&pc| (pc, if matches!(pc.pc, PROBE_LEAF | PROBE_CALLER) { &probe_entry } else { &entry }));
+                check_entries(target, (&facts, Some(&published)), &code, entries, &mut tally)?;
             }
+            tally.add("probe", probe.audit(target, &published)?);
             Ok(())
         };
         run().unwrap_or_else(|error| panic!("seed={seed:#x} case={index}: {error}\n{}", describe()));
@@ -1220,6 +1429,9 @@ fn interprocedural_summaries_fuzz() {
         // Two loads deep, and a host call analyzed as its declared body.
         ("callee access covered by", "a word loaded through a pointer"), ("indexed access", "covered by a word loaded through a pointer"),
         ("index", "a declared host body"), ("published", "declared body returned"), ("indexed access", "covered resting on a declared body"),
+        ("probe", "depth-3 chain from a constant cell"), ("probe", "depth-3 chain from an entry register"), ("probe", "depth-4 chain stayed unknown"),
+        ("probe", "bounded byte addition"), ("probe", "bounded byte subtraction"), ("probe", "unaligned ARM word load"),
+        ("probe", "unaligned rotation changed the loaded word"),
     ];
     let rare = [("callee access covered by", "an element of a loaded word"), ("callee access covered by", "the frame"),
         ("run", "trapped"), ("run", "left the module"), ("run", "machine return"),
@@ -1453,7 +1665,7 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
         (TOP, SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 }))]
     {
         let effects = &facts_untracked.effects[&at(function)];
-        let deep = effects.memory_writes.iter().any(|region| matches!(region.base, RegionBase::LoadedFrom(slot) if slot.base == base && slot.offset == 8));
+        let deep = effects.memory_writes.iter().any(|region| matches!(region.base, RegionBase::LoadedFrom(slot) if slot.base == base && slot.last().offset == 8));
         assert!(deep && !effects.unknown_memory_write, "{function:#x}: {effects:?}");
     }
     // The summaries of the original must not survive that store either.
@@ -1806,15 +2018,19 @@ fn two_load_rebasing_controls() -> Result<(), String> {
     let summaries = publish(&original, &AAPCS)?;
     assert_eq!(violation_of((&proved, Some(&summaries)), &original), None);
     let cell = CellKey { address: GBA.cell, width: Width::B32 };
-    let slot = |region: &MemoryRegion| if let RegionBase::LoadedFrom(slot) = region.base { Some((slot.base, slot.offset, region.offset)) } else { None };
+    let slot = |region: &MemoryRegion| if let RegionBase::LoadedFrom(slot) = region.base { Some((slot.base, slot.last().offset, region.offset)) } else { None };
     for function in [MID, TOP] {
         let effects = &summaries.effects[&at(function)];
         assert_eq!(effects.memory_writes.iter().filter_map(slot).collect::<Vec<_>>(), [(SlotBase::Cell(cell), 4, 8)], "{function:#x}");
         assert!(!effects.unknown_memory_write);
     }
-    let moved_slot = |region: &mut MemoryRegion| if let RegionBase::LoadedFrom(slot) = &mut region.base { slot.offset = 8 };
+    let moved_slot = |region: &mut MemoryRegion| if let RegionBase::LoadedFrom(slot) = &mut region.base {
+        *slot = Slot::new(slot.base, &[Link { offset: 8, ..slot.last() }]).expect("one cell");
+    };
     let moved_field = |region: &mut MemoryRegion| if matches!(region.base, RegionBase::LoadedFrom(_)) { region.offset = 12 };
-    let other_root = |region: &mut MemoryRegion| if let RegionBase::LoadedFrom(slot) = &mut region.base { slot.base = SlotBase::Global(GBA.cell) };
+    let other_root = |region: &mut MemoryRegion| if let RegionBase::LoadedFrom(slot) = &mut region.base {
+        *slot = Slot::new(SlotBase::Global(GBA.cell), slot.links()).expect("the same cells");
+    };
     for (what, edit) in [("another slot", &moved_slot as &dyn Fn(&mut MemoryRegion)), ("another field", &moved_field), ("another root", &other_root)] {
         let error = violation_of((&proved, Some(&rewritten(&summaries, edit))), &original).ok_or_else(|| format!("{what} survived"))?;
         assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{what}: {error}");
@@ -1893,7 +2109,7 @@ fn declared_contract_controls() -> Result<(), String> {
     let contract = CalleeContract {
         address: Pc::from(at(LEAF_A)), evidence: "control host call".into(), reads: vec![0, 1], writes: vec![0], must_write: vec![0],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::Ranges(vec![DeclaredRange::Relative(RelativeRange { register: 0, start: 8, end: 9 })]),
-        returns: vec![DeclaredReturn { register: 0, max: Some(3), remainder_by: None }],
+        returns: vec![DeclaredReturn { register: 0, max: Some(3), remainder_by: None }], noreturn: false,
     };
     let storing = CONTROL_MID.replace("after:\n", "after:\n    %sp: bv32 = read_reg[13, bv32]\n    %below: bv32 = sub %sp, 8:bv32\n    \
         write_mem[bv32, le, align=1] %below, 7:bv32\n");
@@ -1936,13 +2152,88 @@ fn declared_contract_controls() -> Result<(), String> {
 #[test]
 fn a_word_two_loads_deep_needs_its_first_load_before_the_second() {
     let (pointer, word) = (GBA.heap, GBA.globals + 0x10);
-    let slot = Slot {
-        base: SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 }), offset: 4,
-        arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
-    };
+    let slot = Slot::new(SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 }), &[Link {
+        offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
+    }]).expect("one cell");
     let region = MemoryRegion { base: RegionBase::LoadedFrom(slot), offset: 0, arithmetic: AddressArithmetic::Native,
         address_width: Width::B32, width: Width::B8, stride: None };
-    let held = |loads: &[(u64, Width, u64)]| covers(&region, &Entry::default(), AAPCS.stack_pointer, loads, word, Width::B8);
-    assert!(held(&[(GBA.cell, Width::B32, pointer), (pointer + 4, Width::B32, word)]));
-    assert!(!held(&[(pointer + 4, Width::B32, word), (GBA.cell, Width::B32, pointer)]));
+    let held = |loads: &[Load]| covers(&region, &Entry::default(), AAPCS.stack_pointer, loads, word, Width::B8);
+    let (outer, inner) = (Load::new(GBA.cell, Width::B32, pointer), Load::new(pointer + 4, Width::B32, word));
+    assert!(held(&[outer, inner]));
+    assert!(!held(&[inner, outer]));
+}
+
+/// Use fixed end-to-end runs to isolate a corrupted place in the index rows,
+/// without changing the execution, the module analysis, or the effect summary.
+#[test]
+fn interprocedural_place_mutant_controls() -> Result<(), String> {
+    let middle_cell = |place: &mut ReturnPlace| place.inner[1].offset += 4;
+    let shrink = |place: &mut ReturnPlace| {
+        let (lo, hi) = place.bounds.expect("bounded place");
+        place.bounds = Some((lo, hi - 1));
+    };
+    let unrotated = |place: &mut ReturnPlace| {
+        assert_eq!(place.root, PlaceRoot::LoadedThrough);
+        (place.root, place.base, place.loaded_bits, place.through) = (PlaceRoot::LoadedWord, PROBE_DATA + 1, 32, None);
+    };
+    type Mutant = (Probe, &'static str, fn(&mut ReturnPlace));
+    let cases: [Mutant; 3] = [
+        (Probe::Chain { constant: false, depth: 3, fields: [4, 8, 12, 16] }, "middle link offset", middle_cell),
+        (Probe::Bytes { constant: false, subtract: false, shift: 2, max: 7 }, "upper byte bound", shrink),
+        (Probe::Rotated { low: 1 }, "unrotated word", unrotated),
+    ];
+    for (probe, what, edit) in cases {
+        let code = module(&probe.sources(&GBA))?;
+        let proved = facts(&code, GBA.abi)?;
+        let published = publish(&code, GBA.abi)?;
+        let mut entry = Entry::default();
+        entry.regs.insert(RegId(GBA.scalar), Bits::from_u64(Width::B32, 7 << 2));
+        probe.seed(&GBA, &mut entry);
+        check(&GBA, (&proved, Some(&published)), &code, &entry, &mut Tally::default())?;
+        probe.audit(&GBA, &published)?;
+        let mut rewritten = published.clone();
+        let origins = &mut rewritten.rows.get_mut(&at(PROBE_LEAF)).expect("probe leaf").return_origins;
+        let origin = origins.iter_mut().find(|origin| origin.register == GBA.result).expect("probe result");
+        assert_eq!(origin.places.len(), 1);
+        edit(&mut origin.places[0]);
+        let error = check(&GBA, (&proved, Some(&rewritten)), &code, &entry, &mut Tally::default()).expect_err(what);
+        assert!(error.contains("pc: 20480") && error.contains("at none of its published origins"), "{what}: {error}");
+    }
+    Ok(())
+}
+
+/// The indexed contract leaves register 0 arbitrary. Run two concrete hosts
+/// keeping that same contract, not the non-executable havoc body itself.
+#[test]
+fn interprocedural_havoc_mutant_controls() -> Result<(), String> {
+    let code = module(&[(LEAF_A, "fn @host() -> () {
+entry:
+    %k: bv32 = read_reg[1, bv32]
+    write_reg[0, bv32] %k
+    ret
+}".into()), (MID, format!("fn @caller() -> () {{\nentry:\n{}    ret\n}}", GBA.call(LEAF_A, "after")))])?;
+    let contract = CalleeContract {
+        address: Pc::from(at(LEAF_A)), evidence: "unconstrained result".into(), reads: vec![1], writes: vec![0], must_write: vec![0],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: false,
+    };
+    let model = contract.model(Width::B32, &|_| Some(Width::B32))?;
+    assert!(model.blocks.iter().flat_map(|block| &block.insts).any(|inst| inst.op == Op::Havoc(Width::B32)));
+    let proved = facts(&code, GBA.abi)?;
+    let published = publish_declared(&code, GBA.abi, false, Some(&contract))?;
+    assert!(published[&at(LEAF_A)].declared_here && published[&at(MID)].declared);
+    assert!([LEAF_A, MID].into_iter().all(|pc| published[&at(pc)].returns.iter().all(|fact| fact.register != 0)));
+    let mut rewritten = published.clone();
+    rewritten.rows.get_mut(&at(LEAF_A)).expect("declared row").returns.push(
+        RegisterFact::new(0, AbsVal::constant(Width::B32, 0)).expect("constant fact"),
+    );
+    let run = |summaries: &Published, value| {
+        let entry = Entry { regs: BTreeMap::from([(RegId(1), Bits::from_u64(Width::B32, value))]), ..Entry::default() };
+        check(&GBA, (&proved, Some(summaries)), &code, &entry, &mut Tally::default())
+    };
+    run(&published, 0)?;
+    run(&published, 0x8000_0000)?;
+    run(&rewritten, 0)?;
+    let error = run(&rewritten, 0x8000_0000).expect_err("bound on a havoc result survived");
+    assert!(error.contains("pc: 4096") && error.contains("outside its published"), "{error}");
+    Ok(())
 }

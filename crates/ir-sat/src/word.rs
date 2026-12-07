@@ -219,6 +219,7 @@ pub(crate) fn lower(t: &mut Terms, op: &Op, args: &[Term]) -> Result<Vec<Term>, 
         | Op::ReadMem(_)
         | Op::WriteMem(_)
         | Op::ReadInput(..)
+        | Op::Havoc(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

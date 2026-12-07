@@ -875,6 +875,7 @@ impl Engine {
                         self.host_event(&mut state, kind, None);
                         state.values.insert(inst.results[0].id, value);
                     }
+                    Op::Havoc(_) => return Err("SAT equivalence compares executions; havoc leaves a value no execution determines".into()),
                     Op::DeviceWrite(id, width) => {
                         let value = state.operand(s, &inst.args[0]);
                         self.host_event(&mut state, ObservationKind::DeviceWrite(*id, *width), Some(value));

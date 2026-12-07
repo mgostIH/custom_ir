@@ -134,6 +134,10 @@ pub enum Op {
     /// Ordered host input by ID. The host cannot change CPU registers; it only observes
     /// them through a fault snapshot under the precise-fault contract.
     ReadInput(u32, Width),
+    /// Any value of the width, chosen anew each time: what a model leaves
+    /// open. Nothing observes it happen, no host supplies it and no
+    /// execution can run it; only analyses, which must assume every value.
+    Havoc(Width),
     Trap(TrapReason),
     Barrier(BarrierReason),
     DeviceRead(u32, Width),
@@ -165,6 +169,7 @@ impl Op {
             | Self::ReadMem(_)
             | Self::WriteMem(_)
             | Self::ReadInput(..)
+            | Self::Havoc(_)
             | Self::Trap(_)
             | Self::Barrier(_)
             | Self::DeviceRead(..)

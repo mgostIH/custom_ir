@@ -374,7 +374,7 @@ fn collect<'a>(
                     }
                     Op::Unary(_) | Op::Binary(_) | Op::Select | Op::Extract { .. } | Op::Concat
                     | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
-                    | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadInput(..)
+                    | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadInput(..) | Op::Havoc(_)
                     | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
             }

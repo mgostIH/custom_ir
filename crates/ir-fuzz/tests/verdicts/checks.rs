@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, collections::{BTreeMap, BTreeSet}};
 
 use arch_gba::AAPCS;
 use ir_analysis::{
-    effects::{self, Effects, MemoryRegion, RegionBase, SlotBase, Stride},
+    effects::{self, Effects, MemoryRegion, RegionBase},
     stride::AddressArithmetic,
     view::PreparedFunction,
 };
@@ -68,7 +68,23 @@ enum Effect {
     Request(Request),
     Call(Address),
     /// The word a completed read returned: the base of loaded-pointer regions.
-    Loaded(u64, Width, u64),
+    Loaded(Load),
+}
+
+/// One completed load, with the result of its instruction's ARM word rotation
+/// if that also executed. The rotation is not a second load in a pointer chain.
+#[derive(Clone, Copy, Debug)]
+struct Load {
+    address: u64,
+    width: Width,
+    raw: u64,
+    rotated: Option<u64>,
+}
+
+impl Load {
+    fn new(address: u64, width: Width, raw: u64) -> Self {
+        Self { address, width, raw, rotated: None }
+    }
 }
 
 impl Host<'_> {
@@ -110,7 +126,7 @@ impl MachineEnv for Host<'_> {
             Event::ReadMem(addr, access) => {
                 let value = self.memory(addr, access, None)?;
                 if let Some(bits) = value.as_ref().filter(|bits| bits.width().bits() <= 64) {
-                    self.effects.push((self.site, Effect::Loaded(addr, access.width, bits.low_u64())));
+                    self.effects.push((self.site, Effect::Loaded(Load::new(addr, access.width, bits.low_u64()))));
                 }
                 value
             }
@@ -438,7 +454,7 @@ fn sink_ops(f: &Function, site: Site) -> Vec<Operand> {
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                 | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..)
-                | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Barrier(_) => {
+                | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Barrier(_) => {
                     panic!("unexpected sink instruction {:?}", inst.op)
                 }
             }
@@ -488,7 +504,7 @@ fn mask(width: u16) -> u64 { u64::MAX.checked_shr(u32::from(64 - width)).unwrap_
 
 /// Does a region cover this concrete access start, under the generated entry
 /// state? Solve `step * index = delta (mod 2^width)` without enumerating indexes.
-fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[(u64, Width, u64)], address: u64, width: Width) -> bool {
+fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[Load], address: u64, width: Width) -> bool {
     if region.width != width { return false; }
     let base = match region.base {
         RegionBase::Global(base) => base,
@@ -496,26 +512,16 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[(
         RegionBase::Register(reg) => entry.regs.get(&reg).map_or(0, Bits::low_u64),
         RegionBase::Stack => entry.regs.get(&stack_pointer).map_or(0, Bits::low_u64),
         // Any word an earlier load read from the cell, sign-extended to the address width.
-        RegionBase::Loaded(cell) => return loads.iter().any(|&(at, read, value)| {
-            at == cell.address && read == cell.width && covers_from(region, pointer(region, read, value), address)
+        RegionBase::Loaded(cell) => return loads.iter().any(|load| {
+            load.address == cell.address && load.width == cell.width && covers_from(region, pointer(region, load.width, load.raw), address)
         }),
-        // As above, from any load of the slot's width at an address the slot's
-        // own form covers, given only the loads before it.
+        // A through-root can be the rotated word as well. A cell read through
+        // other cells must be addressed by earlier loads in the same trace.
         RegionBase::LoadedFrom(slot) => {
-            let cell = MemoryRegion {
-                base: match slot.base {
-                    SlotBase::Global(base) => RegionBase::Global(base),
-                    SlotBase::Register(reg) => RegionBase::Register(reg),
-                    SlotBase::Cell(cell) => RegionBase::Loaded(cell),
-                },
-                offset: slot.offset,
-                arithmetic: slot.arithmetic,
-                address_width: slot.address,
-                width: slot.width,
-                stride: (slot.step != 0).then_some(Stride { step: slot.step as i64, index_bounds: None }),
-            };
-            return loads.iter().enumerate().any(|(i, &(at, read, value))| {
-                covers(&cell, entry, stack_pointer, &loads[..i], at, read) && covers_from(region, pointer(region, read, value), address)
+            let cell = slot.cell();
+            return loads.iter().enumerate().any(|(i, load)| {
+                covers(&cell, entry, stack_pointer, &loads[..i], load.address, load.width)
+                    && std::iter::once(load.raw).chain(load.rotated).any(|value| covers_from(region, pointer(region, load.width, value), address))
             });
         }
     };
@@ -565,8 +571,8 @@ fn check_effects(
     let mut loads = Vec::new();
     for (site, effect) in &trace.effects {
         let (kind, covered, unknown) = match effect {
-            Effect::Loaded(address, width, value) => {
-                loads.push((*address, *width, *value));
+            Effect::Loaded(load) => {
+                loads.push(*load);
                 continue;
             }
             Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_read),

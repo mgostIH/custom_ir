@@ -54,14 +54,16 @@ pub enum SlotBase {
     Cell(CellKey),
 }
 
-/// The pointer cell at `base + offset`, the sum taken as `arithmetic` says
-/// modulo `address`; with a nonzero `step`, some cell of the sequence
-/// `base + offset + step * k`, with no bound on which. `width` is the width
-/// of the word read there. Two loads deep at most: no slot is addressed from
-/// a pointer that was itself read from a slot.
+/// Loads a pointer may be read through, a constant cell at the root of a
+/// [`Slot`] counting as one: a pointer read past them has no place.
+pub const MAX_LOAD_DEPTH: usize = 3;
+
+/// One cell of a [`Slot`]: at `offset` from the pointer its chain has so far,
+/// the sum taken as `arithmetic` says modulo `address`; with a nonzero
+/// `step`, some cell of the sequence `offset + step * k` from there, with no
+/// bound on which. `width` is the width of the word read there.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Slot {
-    pub base: SlotBase,
+pub struct Link {
     pub offset: i64,
     pub arithmetic: AddressArithmetic,
     pub address: Width,
@@ -69,57 +71,139 @@ pub struct Slot {
     pub step: u64,
 }
 
-impl Slot {
-    /// The cell, as the access that reads it.
-    fn cell(self) -> MemoryRegion {
+impl Link {
+    /// What fills a [`Slot`] past its chain, so equal chains compare equal.
+    const NONE: Self = Self { offset: 0, arithmetic: AddressArithmetic::Native, address: Width::B1, width: Width::B1, step: 0 };
+
+    fn of(cell: MemoryRegion) -> Self {
+        let step = cell.stride.map_or(0, |stride| step_in(cell.address_width, stride.step as u64));
+        Self { offset: cell.offset, arithmetic: cell.arithmetic, address: cell.address_width, width: cell.width, step }
+    }
+
+    /// This cell as the access that reads it, from the pointer `base`.
+    fn at(self, base: RegionBase) -> MemoryRegion {
         MemoryRegion {
-            base: match self.base {
-                SlotBase::Global(address) => RegionBase::Global(address),
-                SlotBase::Register(reg) => RegionBase::Register(reg),
-                SlotBase::Cell(cell) => RegionBase::Loaded(cell),
-            },
-            offset: self.offset,
-            arithmetic: self.arithmetic,
-            address_width: self.address,
-            width: self.width,
+            base, offset: self.offset, arithmetic: self.arithmetic, address_width: self.address, width: self.width,
             stride: (self.step != 0).then(|| Stride { step: signed(self.address, self.step), index_bounds: None }),
         }
     }
+}
 
-    /// This slot's pointer once the cell is known to be `cell`. At a constant
-    /// address that is [`RegionBase::Loaded`], the word itself: only for a
-    /// cell aligned to its width, where no ISA rotates what it loads.
-    fn moved(self, cell: MemoryRegion) -> Option<RegionBase> {
-        let bytes = u64::from(cell.width.bits() / 8).max(1);
-        match (cell.base, cell.stride) {
-            (RegionBase::Global(address), None) if !address.is_multiple_of(bytes) => None,
-            (RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_), _) => RegionBase::loaded_at(cell),
+/// A pointer read through a chain of cells: the first addressed from `base`,
+/// each later one from the pointer read at the one before, the pointer
+/// being the word read at the last. [`MAX_LOAD_DEPTH`] loads at most.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Slot {
+    pub base: SlotBase,
+    /// The cells, first first; [`Link::NONE`] past `len`.
+    links: [Link; MAX_LOAD_DEPTH],
+    len: u8,
+}
+
+impl Slot {
+    /// The chain from `base` through `links`, first first: `None` for no
+    /// cell, or past [`MAX_LOAD_DEPTH`] loads.
+    pub fn new(base: SlotBase, links: &[Link]) -> Option<Self> {
+        let mut slot = Self { base, links: [Link::NONE; MAX_LOAD_DEPTH], len: u8::try_from(links.len()).ok()? };
+        if links.is_empty() || slot.loads() > MAX_LOAD_DEPTH {
+            return None;
         }
+        slot.links[..links.len()].copy_from_slice(links);
+        Some(slot)
+    }
+
+    /// The cells the pointer is read through, first first: never empty.
+    pub fn links(&self) -> &[Link] {
+        &self.links[..usize::from(self.len)]
+    }
+
+    /// The cell the pointer is read from.
+    pub fn last(&self) -> Link {
+        self.links[usize::from(self.len) - 1]
+    }
+
+    /// Loads the pointer is read through, a constant root cell among them.
+    pub fn loads(&self) -> usize {
+        usize::from(self.len) + usize::from(matches!(self.base, SlotBase::Cell(_)))
+    }
+
+    /// The pointer the root gives, before any cell of the chain.
+    fn root(self) -> RegionBase {
+        match self.base {
+            SlotBase::Global(address) => RegionBase::Global(address),
+            SlotBase::Register(reg) => RegionBase::Register(reg),
+            SlotBase::Cell(cell) => RegionBase::Loaded(cell),
+        }
+    }
+
+    /// The last cell, as the access that reads it: from the root, or from
+    /// the pointer the chain before it reads.
+    pub fn cell(self) -> MemoryRegion {
+        let len = usize::from(self.len);
+        let before = if len == 1 { self.root() } else {
+            let mut prefix = self;
+            prefix.links[len - 1] = Link::NONE;
+            prefix.len -= 1;
+            RegionBase::LoadedFrom(prefix)
+        };
+        self.last().at(before)
+    }
+
+    /// This slot's pointer once its first cell is `first`, an access of it
+    /// placed elsewhere: each later cell read from the pointer the one
+    /// before gives there.
+    fn moved(self, first: MemoryRegion) -> Option<RegionBase> {
+        let mut base = RegionBase::reread(first)?;
+        for link in &self.links()[1..] {
+            base = RegionBase::reread(link.at(base))?;
+        }
+        Some(base)
     }
 }
 
 impl RegionBase {
     /// The pointer read by `cell`, an access of one word, as the root of its
-    /// own displacements. An index bound of the cell is dropped. `None` past
-    /// the depth a [`Slot`] has, and for a cell in a frame.
+    /// own displacements. An index bound of the cell is dropped. `None` for a
+    /// cell in a frame, and past [`MAX_LOAD_DEPTH`] (see [`Self::past_depth`]).
     fn loaded_at(cell: MemoryRegion) -> Option<Self> {
-        let step = cell.stride.map_or(0, |stride| step_in(cell.address_width, stride.step as u64));
-        let slot = |base| Self::LoadedFrom(Slot {
-            base, offset: cell.offset, arithmetic: cell.arithmetic, address: cell.address_width, width: cell.width, step,
-        });
+        let link = Link::of(cell);
+        let slot = |base| Self::LoadedFrom(Slot { base, links: [link, Link::NONE, Link::NONE], len: 1 });
         match cell.base {
-            Self::Global(address) if step == 0 => (cell.arithmetic == AddressArithmetic::Native && cell.offset == 0)
+            Self::Global(address) if link.step == 0 => (cell.arithmetic == AddressArithmetic::Native && cell.offset == 0)
                 .then_some(Self::Loaded(CellKey { address, width: cell.width })),
             Self::Global(address) => Some(slot(SlotBase::Global(address))),
             Self::Register(reg) => Some(slot(SlotBase::Register(reg))),
             Self::Loaded(key) => Some(slot(SlotBase::Cell(key))),
+            Self::LoadedFrom(mut chain) if chain.loads() < MAX_LOAD_DEPTH => {
+                chain.links[usize::from(chain.len)] = link;
+                chain.len += 1;
+                Some(Self::LoadedFrom(chain))
+            }
             Self::LoadedFrom(_) | Self::Stack | Self::Parameter(_) => None,
         }
     }
 
+    /// Whether [`Self::loaded_at`] gives `cell` no pointer only because the
+    /// chain it is read through is already [`MAX_LOAD_DEPTH`] loads long.
+    pub(crate) fn past_depth(cell: MemoryRegion) -> bool {
+        matches!(cell.base, Self::LoadedFrom(chain) if chain.loads() >= MAX_LOAD_DEPTH)
+    }
+
+    /// [`Self::loaded_at`] for a cell placed by a caller. At a constant
+    /// address that is [`Self::Loaded`], the word itself: only for a cell
+    /// aligned to its width, where no ISA rotates what it loads.
+    fn reread(cell: MemoryRegion) -> Option<Self> {
+        let bytes = u64::from(cell.width.bits() / 8).max(1);
+        match (cell.base, cell.stride) {
+            (Self::Global(address), None) if !address.is_multiple_of(bytes) => None,
+            (Self::Global(_) | Self::Register(_) | Self::Parameter(_) | Self::Stack | Self::Loaded(_) | Self::LoadedFrom(_), _) => {
+                Self::loaded_at(cell)
+            }
+        }
+    }
+
     /// The entry register this base moves with at a call: the one it is, or
-    /// the one its pointer cell is addressed from.
+    /// the one its chain of pointer cells is addressed from.
     fn register(self) -> Option<RegId> {
         match self {
             Self::Register(reg) | Self::LoadedFrom(Slot { base: SlotBase::Register(reg), .. }) => Some(reg),
@@ -149,13 +233,14 @@ pub struct MemoryRegion {
 
 impl MemoryRegion {
     /// This access of a callee, relative to one of its entry registers, where
-    /// that register holds `base`. A pointer the callee read from a cell it
-    /// addressed from the register stays the root: its cell is what moves,
-    /// and the displacement from the pointer read there does not.
+    /// that register holds `base`. A pointer the callee read through cells it
+    /// addressed from the register stays the root: its first cell is what
+    /// moves, the chain is read again from there, and the displacement from
+    /// the pointer read at the last cell does not move.
     fn at(self, base: Location) -> Option<Self> {
         match self.base {
             RegionBase::LoadedFrom(slot) => match slot.base {
-                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.cell().based(base)?)?, ..self }),
+                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.links()[0].at(slot.root()).based(base)?)?, ..self }),
                 SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
             },
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
@@ -167,7 +252,7 @@ impl MemoryRegion {
     fn at_element(self, element: Element) -> Option<Self> {
         match self.base {
             RegionBase::LoadedFrom(slot) => match slot.base {
-                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.cell().among(element)?)?, ..self }),
+                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.links()[0].at(slot.root()).among(element)?)?, ..self }),
                 SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
             },
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
@@ -393,6 +478,124 @@ pub struct FixedReturnCoverage {
     bounded: Option<(bool, bool, bool)>,
 }
 
+macro_rules! unknown_causes {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// Local reasons an effect has no precise memory region.
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+        #[repr(u8)]
+        pub enum UnknownCause { $(#[serde(rename = $name)] $variant),+ }
+
+        impl UnknownCause {
+            const ALL: [Self; 0 $(+ { let _ = Self::$variant; 1 })+] = [$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $name),+ } }
+        }
+    };
+}
+
+unknown_causes! {
+    NonAffineAddress => "non_affine_address",
+    LoadDepthLimit => "load_depth_limit",
+    OriginSetLimit => "origin_set_limit",
+    UnmodeledInstruction => "unmodeled_instruction",
+    UnknownCall => "unknown_call",
+    UnresolvedTransfer => "unresolved_transfer",
+    DeclaredMemory => "declared_memory",
+    CalleeRebase => "callee_rebase",
+    RegionLimit => "region_limit",
+    ExportTruncation => "export_truncation",
+    StatefulReceipt => "stateful_receipt",
+    LinkMode => "link_mode",
+}
+
+/// A fixed-size set, serialized in enum order without duplicating names.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CauseSet(u16);
+
+impl CauseSet {
+    pub fn is_empty(&self) -> bool { self.0 == 0 }
+
+    pub fn contains(self, cause: UnknownCause) -> bool { self.0 & (1 << cause as u8) != 0 }
+
+    pub fn insert(&mut self, cause: UnknownCause) { self.0 |= 1 << cause as u8; }
+
+    pub fn remove(&mut self, cause: UnknownCause) { self.0 &= !(1 << cause as u8); }
+
+    pub fn iter(self) -> impl Iterator<Item = UnknownCause> {
+        UnknownCause::ALL.into_iter().filter(move |&cause| self.contains(cause))
+    }
+
+    pub fn union(&mut self, other: Self) { self.0 |= other.0; }
+}
+
+const _: () = assert!(UnknownCause::ALL.len() <= u16::BITS as usize);
+
+impl serde::Serialize for CauseSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CauseSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CauseSet;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("distinct memory effect causes in enum order")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut causes: A) -> Result<CauseSet, A::Error> {
+                let mut set = CauseSet::default();
+                let mut previous = None;
+                while let Some(cause) = causes.next_element()? {
+                    if previous.is_some_and(|prev| prev >= cause) {
+                        return Err(serde::de::Error::custom("unsorted or duplicate memory effect causes"));
+                    }
+                    set.insert(cause);
+                    previous = Some(cause);
+                }
+                Ok(set)
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+/// Causes that originate at this function, never copies from its callees.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnknownCauses {
+    #[serde(default, skip_serializing_if = "CauseSet::is_empty")]
+    pub read: CauseSet,
+    #[serde(default, skip_serializing_if = "CauseSet::is_empty")]
+    pub write: CauseSet,
+}
+
+impl UnknownCauses {
+    pub fn is_empty(&self) -> bool { self.read.is_empty() && self.write.is_empty() }
+
+    fn both(&mut self, cause: UnknownCause) {
+        self.read.insert(cause);
+        self.write.insert(cause);
+    }
+}
+
+impl std::fmt::Display for UnknownCauses {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (n, (direction, causes)) in [("read", self.read), ("write", self.write)].into_iter().enumerate() {
+            if n != 0 { write!(out, "; ")?; }
+            write!(out, "{direction} [")?;
+            for (i, cause) in causes.iter().enumerate() {
+                write!(out, "{}{}", if i == 0 { "" } else { ", " }, cause.as_str())?;
+            }
+            write!(out, "]")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
@@ -453,6 +656,7 @@ pub struct Effects {
     pub unknown_memory_read: bool,
     /// There may be memory writes in addition to the reported regions.
     pub unknown_memory_write: bool,
+    pub unknown_causes: UnknownCauses,
     /// Opaque register observation in the streamed analysis, including through callees.
     pub register_observer: bool,
     /// Proof inputs include recognized frame saves, unlike the public may-input set.
@@ -540,21 +744,22 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            mut unknown_causes,
             parameter_accesses, parameter_accesses_truncated, guarded, declared, return_origins, ..
         } = self;
-        let bounded = |regions: BTreeSet<_>, unknown| {
-            if regions.len() > PROPAGATED_REGIONS {
-                (regions.into_iter().take(PROPAGATED_REGIONS).collect(), true)
-            } else {
-                (regions, unknown)
-            }
+        let cut_reads = memory_reads.len() > PROPAGATED_REGIONS;
+        let cut_writes = memory_writes.len() > PROPAGATED_REGIONS;
+        if cut_reads { unknown_causes.read.insert(UnknownCause::ExportTruncation); }
+        if cut_writes { unknown_causes.write.insert(UnknownCause::ExportTruncation); }
+        let bounded = |regions: BTreeSet<_>, cut| {
+            if cut { regions.into_iter().take(PROPAGATED_REGIONS).collect() } else { regions }
         };
         if let Some((_, read, write)) = fixed_return.as_mut().and_then(|fixed| fixed.bounded.as_mut()) {
-            *read |= memory_reads.len() > PROPAGATED_REGIONS;
-            *write |= memory_writes.len() > PROPAGATED_REGIONS;
+            *read |= cut_reads;
+            *write |= cut_writes;
         }
-        let (memory_reads, unknown_memory_read) = bounded(memory_reads, unknown_memory_read);
-        let (memory_writes, unknown_memory_write) = bounded(memory_writes, unknown_memory_write);
+        let memory_reads = bounded(memory_reads, cut_reads);
+        let memory_writes = bounded(memory_writes, cut_writes);
         Self {
             register_inputs, register_outputs, preserved_registers, nested_clobbers, nested_saved_clobber,
             returning_writes, returning_preserved,
@@ -562,7 +767,10 @@ impl Effects {
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
-            unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            unknown_memory_read: unknown_memory_read || cut_reads,
+            unknown_memory_write: unknown_memory_write || cut_writes,
+            register_observer, stateful_callees,
+            unknown_causes,
             guarded, declared, return_origins,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
@@ -589,6 +797,7 @@ impl Effects {
             memory_writes: self.memory_writes,
             unknown_memory_read: self.unknown_memory_read,
             unknown_memory_write: self.unknown_memory_write,
+            unknown_causes: self.unknown_causes,
             device_read: self.device_read,
             device_write: self.device_write,
             parameter_accesses: self.parameter_accesses,
@@ -667,11 +876,12 @@ impl Work {
 
 /// Where a value came from, as an address form. With `step == 0` it is one
 /// exact displacement from `base`. Otherwise it is some member of the
-/// progression `base + offset + step * k` over every integer `k`, the sum
-/// taken where the arithmetic takes its inner sum (natively modulo `width`,
-/// or in the low word before the sign extension): a description of every
-/// value the SSA value can hold, with no index, bound or extent. A global
-/// base keeps its displacement folded into the address, as regions do.
+/// progression `base + offset + step * k`, over every integer `k` or, with
+/// `bounds`, over the unsigned `k` they include, the sum taken where the
+/// arithmetic takes its inner sum (natively modulo `width`, or in the low
+/// word before the sign extension): a description of every value the SSA
+/// value can hold, with no extent. A global base keeps its displacement
+/// folded into the address, as regions do.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Location {
     base: RegionBase,
@@ -679,7 +889,14 @@ struct Location {
     arithmetic: AddressArithmetic,
     width: Width,
     step: u64,
+    /// Inclusive bounds on `k`; only with a nonzero `step`, counting in its
+    /// own direction.
+    bounds: Option<(u64, u64)>,
 }
+
+/// Bytes a bounded progression may span: past it a bound says too little
+/// about where an index lands to be worth keeping.
+const MAX_BOUNDED_SPAN: u64 = 1 << 16;
 
 /// A call argument whose value is one element address of a strided sequence:
 /// the address form of a [`MemoryRegion`] with an index term, without an
@@ -753,24 +970,27 @@ impl Origins {
     /// With one more possibility. A member that holds it, or that it holds,
     /// takes it in. With `widen`, so does any member one progression has in
     /// common with it: that is what ends a loop. Otherwise the two stay
-    /// apart, until there is no room; then every member widens. `None` once
-    /// that does not fit either, or for another width.
-    fn with(mut self, mut loc: Location, widen: bool) -> Option<Self> {
+    /// apart, until there is no room; then every member widens.
+    fn with(mut self, mut loc: Location, widen: bool) -> Result<Self, UnknownCause> {
         if loc.width != self.width() {
-            return None;
+            return Err(UnknownCause::NonAffineAddress);
         }
         loop {
+            // Containment is decided on bounded hulls; a widening merge drops
+            // the bounds, so a loop that moves a bounded member still ends.
             let merged = self.iter().enumerate().find_map(|(i, member)| {
-                let joined = member.join(loc)?;
-                if joined == member || loc.join(member) == Some(loc) {
+                let joined = member.join(loc, true)?;
+                if joined == member || loc.join(member, true) == Some(loc) {
                     Some((i, if joined == member { member } else { loc }))
+                } else if widen && !Self::apart(member, loc) {
+                    Some((i, member.join(loc, false)?))
                 } else {
-                    (widen && !Self::apart(member, loc)).then_some((i, joined))
+                    None
                 }
             });
             let Some((i, joined)) = merged else { break };
             if joined == self.members[i] {
-                return Some(self);
+                return Ok(self);
             }
             // The wider member may now hold or meet the others.
             let len = usize::from(self.len);
@@ -778,16 +998,16 @@ impl Origins {
             self.len -= 1;
             loc = joined;
             if self.len == 0 {
-                return Some(loc.into());
+                return Ok(loc.into());
             }
         }
         let len = usize::from(self.len);
         if len == MAX_ORIGINS {
             if widen {
-                return None;
+                return Err(UnknownCause::OriginSetLimit);
             }
             let mut members = self.iter();
-            let first: Self = members.next()?.into();
+            let first: Self = members.next().expect("full origin set").into();
             return members.try_fold(first, |set, member| set.with(member, true))?.with(loc, true);
         }
         let at = self.as_slice().partition_point(|member| *member < loc);
@@ -795,26 +1015,27 @@ impl Origins {
         self.members[at] = loc;
         self.len += 1;
         // Unused places repeat a member, so the copies stay cheap to compare.
-        Some(self)
+        Ok(self)
     }
 
-    fn join(self, other: Self, widen: bool) -> Option<Self> {
+    fn join(self, other: Self, widen: bool) -> Result<Self, UnknownCause> {
         other.iter().try_fold(self, |set, loc| set.with(loc, widen))
     }
 
-    fn collect(mut locations: impl Iterator<Item = Option<Location>>) -> Option<Self> {
-        let first: Self = locations.next()??.into();
+    fn collect(mut locations: impl Iterator<Item = Result<Location, UnknownCause>>) -> Result<Self, UnknownCause> {
+        let first: Self = locations.next().ok_or(UnknownCause::NonAffineAddress)??.into();
         locations.try_fold(first, |set, loc| set.with(loc?, false))
     }
 
-    /// Every member through `f`; `None` if one has no image.
-    fn map(self, f: impl Fn(Location) -> Option<Location>) -> Option<Self> {
-        Self::collect(self.iter().map(f))
+    /// Every member through `f`; open when one has no image.
+    fn map(self, f: impl Fn(Location) -> Option<Location>) -> Result<Self, UnknownCause> {
+        Self::collect(self.iter().map(|loc| f(loc).ok_or(UnknownCause::NonAffineAddress)))
     }
 
     /// Every pairing of a member with one of `other` through `f`.
-    fn pairs(self, other: Self, f: impl Fn(Location, Location) -> Option<Location>) -> Option<Self> {
-        Self::collect(self.iter().flat_map(|a| other.iter().map(move |b| (a, b))).map(|(a, b)| f(a, b)))
+    fn pairs(self, other: Self, f: impl Fn(Location, Location) -> Option<Location>) -> Result<Self, UnknownCause> {
+        Self::collect(self.iter().flat_map(|a| other.iter().map(move |b| (a, b)))
+            .map(|(a, b)| f(a, b).ok_or(UnknownCause::NonAffineAddress)))
     }
 
     /// Without the constants that `value`, a bound on the same value at some
@@ -824,8 +1045,16 @@ impl Origins {
         if value.width() != self.width() {
             return Some(self);
         }
-        Self::collect(self.iter().filter(|loc| loc.constant().is_none_or(|constant| value.contains(constant))).map(Some))
+        Self::collect(self.iter().filter(|loc| loc.constant().is_none_or(|constant| value.contains(constant))).map(Ok)).ok()
     }
+}
+
+/// Keep explicit provenance for a lost origin; an ordinary unsupported
+/// expression gets the fallback only if a memory access actually needs it.
+fn note_loss(result: Result<Origins, UnknownCause>, loss: &mut CauseSet) -> Option<Origins> {
+    result.map_err(|cause| {
+        if cause != UnknownCause::NonAffineAddress { loss.insert(cause); }
+    }).ok()
 }
 
 fn mask(width: Width) -> u64 {
@@ -860,6 +1089,7 @@ impl Location {
             arithmetic: AddressArithmetic::Native,
             width,
             step: 0,
+            bounds: None,
         }
     }
 
@@ -910,9 +1140,13 @@ impl Location {
         if self.arithmetic != AddressArithmetic::Native {
             return None;
         }
+        let scaled = self.step.wrapping_mul(factor) & mask(self.width);
+        let step = step_in(self.width, scaled);
         Some(Self {
             base: RegionBase::Global(address.wrapping_mul(factor) & mask(self.width)),
-            step: step_in(self.width, self.step.wrapping_mul(factor)),
+            step,
+            // An index counts in the step's direction: one that turned keeps no bound.
+            bounds: self.bounds.filter(|_| step != 0 && step == scaled),
             ..self
         })
     }
@@ -927,46 +1161,109 @@ impl Location {
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
             | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => None,
         };
-        let (pointer, amount, step) = match (absolute(other), absolute(self)) {
-            (Some(amount), _) => (self, amount, other.step),
-            (None, Some(amount)) => (other, amount, self.step),
+        let (pointer, amount, added) = match (absolute(other), absolute(self)) {
+            (Some(amount), _) => (self, amount, other),
+            (None, Some(amount)) => (other, amount, self),
             (None, None) => return None,
         };
         if pointer.width != other.width || pointer.width != self.width
-            || (step != 0 && pointer.arithmetic != AddressArithmetic::Native)
+            || (added.step != 0 && pointer.arithmetic != AddressArithmetic::Native)
         {
             return None;
         }
-        Some(Self { step: gcd(pointer.step, step), ..pointer.shift(amount as i64) })
+        // One exact side keeps the other's bound; two indexes have only the
+        // steps in common.
+        let (step, bounds) = match (pointer.step, added.step) {
+            (_, 0) => (pointer.step, pointer.bounds),
+            (0, step) => (step, added.bounds),
+            (a, b) => (gcd(a, b), None),
+        };
+        Some(Self { step, bounds, ..pointer.shift(amount as i64) })
+    }
+
+    /// The address `value`, a bounded number with no address form, takes
+    /// this location to, added or subtracted: a step-one range from here.
+    /// Only from one exact place or such a range, natively summed, within
+    /// [`MAX_BOUNDED_SPAN`].
+    fn plus_range(self, value: AbsVal, subtract: bool) -> Option<Self> {
+        if self.arithmetic != AddressArithmetic::Native || value.width() != self.width {
+            return None;
+        }
+        let (low, high) = value.unsigned()?;
+        let before = match (self.step, self.bounds) {
+            (0, _) => 0,
+            (1, Some((0, before))) => before,
+            _ => return None,
+        };
+        let span = before.checked_add(high - low).filter(|&span| span <= MAX_BOUNDED_SPAN)?;
+        // `p + x` is `p + low` and up; `p - x` is `p - high` and up.
+        let start = if subtract { (high as i64).wrapping_neg() } else { low as i64 };
+        Some(Self { step: 1, bounds: Some((0, span)), ..self.shift(start) })
     }
 
     /// The smallest progression from this location's own anchor that holds
     /// both; `None` when no one base, arithmetic and width describes both.
     /// Sound over the integers, so in any modulus: the steps and the distance
     /// between the two anchors are all multiples of the result's step.
-    fn join(self, other: Self) -> Option<Self> {
+    fn join(self, other: Self, bounded: bool) -> Option<Self> {
         if self == other {
             return Some(self);
         }
         if self.width != other.width || self.arithmetic != other.arithmetic {
             return None;
         }
-        let distance = match (self.base, other.base) {
-            (RegionBase::Global(a), RegionBase::Global(b)) => {
-                // A global's displacement is in its address: for a
-                // sign-extended sum, in the word the sum is taken in.
-                let inner = |address: u64| match self.arithmetic {
-                    AddressArithmetic::Native => address,
-                    AddressArithmetic::SignExtended { word, .. } => address & mask(word),
-                };
-                inner(a).abs_diff(inner(b))
-            }
-            (a, b) if a == b => self.offset.abs_diff(other.offset),
+        // A global's displacement is in its address: for a sign-extended sum,
+        // in the word the sum is taken in.
+        let inner = |address: u64| match self.arithmetic {
+            AddressArithmetic::Native => address,
+            AddressArithmetic::SignExtended { word, .. } => address & mask(word),
+        };
+        let (anchor, other_anchor) = match (self.base, other.base) {
+            (RegionBase::Global(a), RegionBase::Global(b)) => (i128::from(inner(a)), i128::from(inner(b))),
+            (a, b) if a == b => (i128::from(self.offset), i128::from(other.offset)),
             (RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
                 | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_), _) => return None,
         };
-        let step = gcd(gcd(self.step, other.step), distance);
-        (step != 0).then_some(Self { step, ..self })
+        if bounded && (self.bounds.is_some() || other.bounds.is_some())
+            && let Some(hull) = self.hull(other, anchor, other_anchor)
+        {
+            return Some(hull);
+        }
+        let step = gcd(gcd(self.step, other.step), anchor.abs_diff(other_anchor) as u64);
+        (step != 0).then_some(Self { step, bounds: None, ..self })
+    }
+
+    /// The bounded progression from the lower of two places that spans both,
+    /// each one exact or bounded with one shared step; natively summed, and
+    /// within [`MAX_BOUNDED_SPAN`]. Integer bounds hold in any modulus.
+    fn hull(self, other: Self, anchor: i128, other_anchor: i128) -> Option<Self> {
+        let span = |loc: Self, at: i128| match (loc.step, loc.bounds) {
+            (0, _) => Some((at, at, 0)),
+            (step, Some((low, high))) => Some((at + i128::from(step) * i128::from(low), at + i128::from(step) * i128::from(high), step)),
+            (_, None) => None,
+        };
+        let ((start, end, step), (other_start, other_end, other_step)) = (span(self, anchor)?, span(other, other_anchor)?);
+        let step = match (step, other_step) {
+            (0, 0) => return None,
+            (0, step) | (step, 0) => step,
+            (a, b) if a == b => a,
+            _ => return None,
+        };
+        let (low, high) = (start.min(other_start), end.max(other_end));
+        let step_wide = i128::from(step);
+        if self.arithmetic != AddressArithmetic::Native || (start - low) % step_wide != 0 || (other_start - low) % step_wide != 0
+            || high - low > i128::from(MAX_BOUNDED_SPAN)
+        {
+            return None;
+        }
+        let count = u64::try_from((high - low) / step_wide).ok()?;
+        let base = match self.base {
+            RegionBase::Global(_) => RegionBase::Global(low as u64 & mask(self.width)),
+            base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
+                | RegionBase::LoadedFrom(_)) => base,
+        };
+        let offset = if matches!(base, RegionBase::Global(_)) { self.offset } else { signed(self.width, low as u64) };
+        Some(Self { base, offset, step, bounds: Some((0, count)), ..self })
     }
 
     fn truncate(self, width: Width) -> Option<Self> {
@@ -977,6 +1274,7 @@ impl Location {
             return None;
         }
         let step = step_in(width, self.step);
+        let bounds = self.bounds.filter(|_| step != 0 && step == self.step & mask(width));
         if let RegionBase::Global(address) = self.base {
             // Sign-extended only as a progression: below the word it is the
             // plain sum again, above it the word and its extension are kept.
@@ -989,18 +1287,20 @@ impl Location {
                 },
                 AddressArithmetic::SignExtended { outer_offset, .. } => Self {
                     step,
+                    bounds,
                     ..Self::new(RegionBase::Global(address.wrapping_add(outer_offset as u64) & mask(width)), width)
                 },
-                AddressArithmetic::Native => Self { step, ..Self::new(RegionBase::Global(address & mask(width)), width) },
+                AddressArithmetic::Native => Self { step, bounds, ..Self::new(RegionBase::Global(address & mask(width)), width) },
             });
         }
         Some(match self.arithmetic {
-            AddressArithmetic::Native => Self { width, offset: signed(width, self.offset as u64), step, ..self },
+            AddressArithmetic::Native => Self { width, offset: signed(width, self.offset as u64), step, bounds, ..self },
             AddressArithmetic::SignExtended { word, outer_offset } if width <= word => Self {
                 width,
                 offset: signed(width, self.offset.wrapping_add(outer_offset) as u64),
                 arithmetic: AddressArithmetic::Native,
                 step,
+                bounds,
                 ..self
             },
             AddressArithmetic::SignExtended { word, outer_offset } => Self {
@@ -1033,13 +1333,14 @@ impl Location {
                 Self {
                     arithmetic: AddressArithmetic::SignExtended { word: self.width, outer_offset: 0 },
                     step: self.step,
+                    bounds: self.bounds,
                     ..extended
                 }
             });
         }
         let word = match self.base {
             RegionBase::Loaded(cell) => Some(cell.width),
-            RegionBase::LoadedFrom(slot) => Some(slot.width),
+            RegionBase::LoadedFrom(slot) => Some(slot.last().width),
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
         };
         if word == Some(self.width) && self.offset == 0 && self.step == 0
@@ -1094,21 +1395,24 @@ impl Location {
         MemoryRegion { base, offset, arithmetic, address_width, width, stride: Some(stride) }
     }
 
-    /// A progression as the element address of an unbounded strided sequence.
+    /// A progression as the element address of a strided sequence.
     fn element(self) -> Element {
         Element {
             base: self.base,
             offset: self.offset,
             arithmetic: self.arithmetic,
             width: self.width,
-            stride: Stride { step: signed(self.width, self.step), index_bounds: None },
+            stride: Stride { step: signed(self.width, self.step), index_bounds: self.bounds },
         }
     }
 
-    /// The address form of an access with no index bound: [`Self::access`] undone.
+    /// The address form of an access: [`Self::access`] undone. An index
+    /// bound is kept where the step keeps its direction.
     fn of(region: MemoryRegion) -> Self {
         let step = region.stride.map_or(0, |stride| step_in(region.address_width, stride.step as u64));
-        Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width, step }
+        let bounds = region.stride.and_then(|stride| stride.index_bounds)
+            .filter(|_| step != 0 && region.stride.is_some_and(|stride| stride.step > 0 && stride.step as u64 == step));
+        Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width, step, bounds }
     }
 
     /// This exact location, relative to a register, once that register holds
@@ -1118,7 +1422,7 @@ impl Location {
             return None;
         }
         let region = self.region(Width::B8, None).at(base)?;
-        Some(Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width, step: 0 })
+        Some(Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width, step: 0, bounds: None })
     }
 
     /// A progression whose constant anchor is below its step: a residue of
@@ -1136,6 +1440,8 @@ impl Location {
 #[derive(Default)]
 struct State {
     regs: FxHashMap<RegId, Origins>,
+    // Only the exceptional missing origins with a specific explanation.
+    losses: FxHashMap<RegId, CauseSet>,
     // Registers definitely overwritten locally before this point. Calls preserve this
     // property, but a callee's *may*-writes cannot establish it.
     overwritten: BTreeSet<RegId>,
@@ -1144,6 +1450,7 @@ struct State {
 impl State {
     fn copy_from(&mut self, other: &Self) {
         self.regs.clone_from(&other.regs);
+        self.losses.clone_from(&other.losses);
         self.overwritten.clone_from(&other.overwritten);
     }
 
@@ -1152,10 +1459,19 @@ impl State {
             self.overwritten.insert(reg);
             if let Some(loc) = operand(values, &inst.args[0]) {
                 self.regs.insert(reg, loc);
+                self.losses.remove(&reg);
             } else {
                 self.regs.remove(&reg);
+                let loss = operand_loss(values, &inst.args[0]);
+                if loss.is_empty() { self.losses.remove(&reg); } else { self.losses.insert(reg, loss); }
             }
         } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+            self.losses.clear();
+            if matches!(inst.op, Op::Trap(TrapReason::Unimplemented)) {
+                let mut loss = CauseSet::default();
+                loss.insert(UnknownCause::UnmodeledInstruction);
+                self.losses.extend(self.regs.keys().map(|&reg| (reg, loss)));
+            }
             self.regs.clear();
         }
     }
@@ -1166,7 +1482,7 @@ impl State {
         let mut result: Option<Origins> = None;
         let mut add = |loc: Location| {
             result = Some(match result {
-                Some(set) => set.with(loc, false)?,
+                Some(set) => set.with(loc, false).ok()?,
                 None => loc.into(),
             });
             Some(())
@@ -1194,10 +1510,13 @@ impl State {
         // adjustment is not an extra write on that state.
         if let Some(writes) = callee.and_then(|a| analysis.returning_writes_at(caller, block, a)) {
             self.regs.retain(|r, _| !writes.contains(r));
+            self.losses.retain(|r, _| !writes.contains(r));
         } else if let Some(kept) = callee.and_then(|a| analysis.returning_preserved.get(&a)) {
             self.regs.retain(|r, _| kept.contains(r));
+            self.losses.retain(|r, _| kept.contains(r));
         } else {
             self.regs.clear();
+            self.losses.clear();
         }
     }
 }
@@ -1211,28 +1530,32 @@ const MAX_REFINEMENTS: u8 = 6;
 
 struct Entry {
     state: State,
-    params: Vec<Option<Origins>>,
+    params: Vec<(Option<Origins>, CauseSet)>,
     /// Joins that changed each parameter, and each register, so far.
     refined: (Vec<u8>, FxHashMap<RegId, u8>),
 }
 
 impl Entry {
-    fn new(state: State, params: Vec<Option<Origins>>) -> Self {
+    fn new(state: State, params: Vec<(Option<Origins>, CauseSet)>) -> Self {
         Self { refined: (vec![0; params.len()], FxHashMap::default()), state, params }
     }
 
     /// `widen` on an edge back into a loop: there the places one progression
     /// has become that progression at once, as a loop needs to end. On any
     /// other edge they stay apart while there is room for them.
-    fn merge(&mut self, state: &State, params: impl Iterator<Item = Option<Origins>>, widen: bool) -> bool {
+    fn merge(&mut self, state: &State, params: impl Iterator<Item = (Option<Origins>, CauseSet)>, widen: bool) -> bool {
         // An origin is a proof only if it holds on every incoming edge: the
         // value is at one of its places, each an exact displacement or a
         // progression, whichever edge it came by. Do not recover it from an
         // arbitrary reaching definition or a reversed type-sketch edge.
         let mut changed = false;
         let (param_counts, register_counts) = &mut self.refined;
+        for (&reg, &loss) in &state.losses {
+            self.state.losses.entry(reg).or_default().union(loss);
+        }
         self.state.regs.retain(|reg, set| {
-            let joined = state.regs.get(reg).and_then(|&next| set.join(next, widen));
+            let mut loss = CauseSet::default();
+            let joined = state.regs.get(reg).and_then(|&next| note_loss(set.join(next, widen), &mut loss));
             if joined == Some(*set) {
                 return true;
             }
@@ -1244,7 +1567,11 @@ impl Entry {
                     *set = wider;
                     true
                 }
-                None => false,
+                None => {
+                    if *count > MAX_REFINEMENTS && joined.is_some() { loss.insert(UnknownCause::OriginSetLimit); }
+                    if !loss.is_empty() { self.state.losses.entry(*reg).or_default().union(loss); }
+                    false
+                }
             }
         });
         let overwritten = self.state.overwritten.len();
@@ -1252,12 +1579,17 @@ impl Entry {
             .overwritten
             .retain(|reg| state.overwritten.contains(reg));
         changed |= overwritten != self.state.overwritten.len();
-        for ((prior, count), next) in self.params.iter_mut().zip(param_counts).zip(params) {
-            let Some(current) = *prior else { continue };
-            let joined = next.and_then(|next| current.join(next, widen));
+        for (((prior, loss), count), (next, incoming_loss)) in self.params.iter_mut().zip(param_counts).zip(params) {
+            let Some(current) = *prior else {
+                loss.union(incoming_loss);
+                continue;
+            };
+            let joined = next.and_then(|next| note_loss(current.join(next, widen), loss));
             if joined != Some(current) {
                 *count += 1;
                 *prior = joined.filter(|_| *count <= MAX_REFINEMENTS);
+                if *count > MAX_REFINEMENTS && joined.is_some() { loss.insert(UnknownCause::OriginSetLimit); }
+                loss.union(incoming_loss);
                 changed = true;
             }
         }
@@ -1270,6 +1602,7 @@ struct Definition {
     block: Option<usize>,
     exact_constant: Option<Location>,
     current: Option<Origins>,
+    loss: CauseSet,
     users: Vec<usize>,
 }
 
@@ -1284,6 +1617,13 @@ fn operand(values: &Values, arg: &Operand) -> Option<Origins> {
     match arg {
         Operand::Imm(bits) => literal(bits).map(Origins::from),
         Operand::Value(id) => values.get(id)?.current,
+    }
+}
+
+fn operand_loss(values: &Values, arg: &Operand) -> CauseSet {
+    match arg {
+        Operand::Imm(_) => CauseSet::default(),
+        Operand::Value(id) => values.get(id).map_or_else(CauseSet::default, |def| def.loss),
     }
 }
 
@@ -1318,6 +1658,7 @@ fn result(
     state: &State,
     known: &dyn Fn(&Operand) -> Option<AbsVal>,
     scratch: &mut Vec<AbsVal>,
+    loss: &mut CauseSet,
 ) -> Option<Origins> {
     if width.bits() > 64 {
         return None;
@@ -1339,16 +1680,30 @@ fn result(
             if rhs.arithmetic != AddressArithmetic::Native {
                 return None;
             }
-            let negated = Location { base: RegionBase::Global(address.wrapping_neg() & mask(rhs.width)), ..rhs };
+            // `-(a + s*k)` for `k` in `low..=high` counts up from `-(a + s*high)`.
+            let (top, bounds) = match rhs.bounds {
+                Some((low, high)) => (address.wrapping_add(rhs.step.wrapping_mul(high)), Some((0, high.checked_sub(low)?))),
+                None => (address, None),
+            };
+            let negated = Location { base: RegionBase::Global(top.wrapping_neg() & mask(rhs.width)), bounds, ..rhs };
             Some(lhs.sum(negated)?.shift(carry.wrapping_neg()))
         } else {
             Some(lhs.sum(rhs)?.shift(carry))
         }
     };
-    let arithmetic = |subtract, carry: i64| arg(0)?.pairs(arg(1)?, |lhs, rhs| sum(lhs, rhs, subtract, carry));
+    // An operand with no address form, bounded where it is used, added to
+    // one with a form: a step-one range from there. A borrow subtracts.
+    let arithmetic = |subtract, carry: i64, loss: &mut CauseSet| match (arg(0), arg(1)) {
+        (Some(lhs), Some(rhs)) => note_loss(lhs.pairs(rhs, |lhs, rhs| sum(lhs, rhs, subtract, carry)), loss),
+        (Some(lhs), None) => lhs.map(|loc| {
+            Some(loc.plus_range(known(&inst.args[1])?, subtract)?.shift(if subtract { carry.wrapping_neg() } else { carry }))
+        }).ok(),
+        (None, Some(rhs)) if !subtract => rhs.map(|loc| loc.plus_range(known(&inst.args[0])?, false)?.shift(carry).into()).ok(),
+        (None, Some(_)) | (None, None) => None,
+    };
     // What a product with a constant can be, whatever the other operand is.
-    let product = |other: Option<Origins>, factor: u64| {
-        other.and_then(|set| set.map(|loc| loc.scale(factor)))
+    let product = |other: Option<Origins>, factor: u64, loss: &mut CauseSet| {
+        other.and_then(|set| note_loss(set.map(|loc| loc.scale(factor)), loss))
             .or_else(|| Location::multiples(width, factor).map(Origins::from))
     };
     let constant = |i: usize| arg(i).and_then(Origins::constant);
@@ -1358,10 +1713,10 @@ fn result(
             let held = state.regs.get(reg).copied().filter(|set| set.width() == width)?;
             narrowed(held, || known(&Operand::Value(inst.results[0].id)))
         }
-        Op::Binary(Binary::Add) => arithmetic(false, 0),
-        Op::Binary(Binary::Sub) => arithmetic(true, 0),
-        Op::Adc => arithmetic(false, constant(2)? as i64),
-        Op::Sbb => arithmetic(true, constant(2)? as i64),
+        Op::Binary(Binary::Add) => arithmetic(false, 0, loss),
+        Op::Binary(Binary::Sub) => arithmetic(true, 0, loss),
+        Op::Adc => arithmetic(false, constant(2)? as i64, loss),
+        Op::Sbb => arithmetic(true, constant(2)? as i64, loss),
         // A word load rotated by a multiple of its width is the loaded word.
         Op::Binary(Binary::Rol | Binary::Ror)
             if arg(0).is_some_and(|set| set.width() == width && set.iter().all(|loc| loc.constant().is_none()))
@@ -1372,10 +1727,10 @@ fn result(
         Op::Binary(Binary::Shl) if constant(0).is_none() && constant(1).is_some() => {
             // L1 shifts yield zero at counts of the width and above.
             let count = constant(1)?;
-            product(arg(0), if count < u64::from(width.bits()) { 1 << count } else { 0 })
+            product(arg(0), if count < u64::from(width.bits()) { 1 << count } else { 0 }, loss)
         }
-        Op::Binary(Binary::Mul) if constant(0).is_none() && constant(1).is_some() => product(arg(0), constant(1)?),
-        Op::Binary(Binary::Mul) if constant(1).is_none() && constant(0).is_some() => product(arg(1), constant(0)?),
+        Op::Binary(Binary::Mul) if constant(0).is_none() && constant(1).is_some() => product(arg(0), constant(1)?, loss),
+        Op::Binary(Binary::Mul) if constant(1).is_none() && constant(0).is_some() => product(arg(1), constant(0)?, loss),
         // A shift right divides the multiples of a power of two exactly.
         Op::Binary(Binary::LShr | Binary::AShr) if constant(0).is_none() && constant(1).is_some() => {
             let (loc, count) = (arg(0)?.single()?, constant(1)?);
@@ -1396,22 +1751,29 @@ fn result(
         }
         Op::Select => {
             if let Some(cond) = constant(0) {
-                arg(if cond == 0 { 2 } else { 1 })
+                let i = if cond == 0 { 2 } else { 1 };
+                let selected = arg(i);
+                if selected.is_none() { loss.union(operand_loss(values, &inst.args[i])); }
+                selected
             } else {
-                arg(1)?.join(arg(2)?, false)
+                let merged = arg(1).and_then(|a| note_loss(a.join(arg(2)?, false), loss));
+                if merged.is_none() {
+                    for arg in &inst.args[1..] { loss.union(operand_loss(values, arg)); }
+                }
+                merged
             }
         }
-        Op::Trunc(_) | Op::Extract { lo: 0, .. } => arg(0)?.map(|loc| loc.truncate(width)),
-        Op::SExt(_) => arg(0)?.map(|loc| loc.sign_extend(width)),
-        Op::ZExt(_) => arg(0)?.map(|loc| {
+        Op::Trunc(_) | Op::Extract { lo: 0, .. } => note_loss(arg(0)?.map(|loc| loc.truncate(width)), loss),
+        Op::SExt(_) => note_loss(arg(0)?.map(|loc| loc.sign_extend(width)), loss),
+        Op::ZExt(_) => note_loss(arg(0)?.map(|loc| {
             if loc.width == width {
                 Some(loc)
             } else {
                 Some(Location::new(RegionBase::Global(loc.constant()?), width))
             }
-        }),
+        }), loss),
         Op::Unary(_) | Op::Extract { .. } | Op::Concat | Op::LaneMap { .. } | Op::ByteSelect
-        | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+        | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_)
         | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => None,
     }
 }
@@ -1422,7 +1784,7 @@ fn result(
 /// pointer read at a constant address, or among the cells of a sequence from
 /// one of those. The fact is where the value came from, not what the cell
 /// holds. A cell at one of several places gives one such root for each.
-fn loaded(access: Access, width: Width, address: Option<Origins>, abi: &Abi<'_>) -> Option<Origins> {
+fn loaded(access: Access, width: Width, address: Option<Origins>, abi: &Abi<'_>, loss: &mut CauseSet) -> Option<Origins> {
     let word = match abi.pointer_displacement {
         PointerDisplacement::SignExtended(word) => word,
         PointerDisplacement::Native => abi.pointer_width,
@@ -1430,12 +1792,17 @@ fn loaded(access: Access, width: Width, address: Option<Origins>, abi: &Abi<'_>)
     if access.width != width || (width != abi.pointer_width && width != word) {
         return None;
     }
-    address?.map(|at| {
+    note_loss(Origins::collect(address?.iter().map(|at| {
         if at.residue() || (at.constant().is_none() && at.width != abi.pointer_width) {
-            return None;
+            return Err(UnknownCause::NonAffineAddress);
         }
-        Some(Location::new(RegionBase::loaded_at(at.access(width))?, width))
-    })
+        let cell = at.access(width);
+        match RegionBase::loaded_at(cell) {
+            Some(base) => Ok(Location::new(base, width)),
+            None if RegionBase::past_depth(cell) => Err(UnknownCause::LoadDepthLimit),
+            None => Err(UnknownCause::NonAffineAddress),
+        }
+    })), loss)
 }
 
 /// Instructions looked back over for the parts of one load.
@@ -1466,9 +1833,66 @@ fn rotated_load(insts: &[Inst], at: usize) -> Option<ValueId> {
         .then(|| load.results[0].id)
 }
 
-fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, work: &mut Work) {
+/// Address arithmetic on its block's own parameters, and constants, alone.
+fn merging(inst: &Inst, params: &[Binding]) -> bool {
+    let own = |arg: &Operand| match arg {
+        Operand::Value(id) => params.iter().any(|p| p.id == *id),
+        Operand::Imm(_) => true,
+    };
+    matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb)
+        && inst.args.iter().all(own) && inst.args.iter().any(|arg| matches!(arg, Operand::Value(_)))
+}
+
+/// What a [`merging`] instruction of `block` gives on each way in, from what
+/// that way passes and what its block bounds: every way's places, or none.
+/// A way the value analysis rules out passes nothing.
+fn per_way_in(
+    f: &Function,
+    (block, ways): (usize, &[usize]),
+    inst: &Inst,
+    width: Width,
+    (values, state): (&Values, &State),
+    ranges: &ValueAnalysis,
+    scratch: &mut Vec<AbsVal>,
+) -> Option<Origins> {
+    if !merging(inst, &f.blocks[block].params) {
+        return None;
+    }
+    let params = &f.blocks[block].params;
+    let mut joined: Option<Origins> = None;
+    for &from in ways {
+        let at = BlockId(from as u32);
+        if !ranges.reachable(at) {
+            continue;
+        }
+        let known = |arg: &Operand| ranges.operand(at, arg);
+        let feasible = f.blocks[from].term.edges().enumerate()
+            .filter(|&(which, edge)| edge.block.0 as usize == block && ranges.reachable_edge(f, at, which));
+        for (_, edge) in feasible {
+            let mut taken = inst.clone();
+            for arg in &mut taken.args {
+                if let Operand::Value(id) = *arg
+                    && let Some(index) = params.iter().position(|p| p.id == id)
+                {
+                    *arg = edge.args[index].clone();
+                }
+            }
+            let one = result(&taken, width, values, state, &known, scratch, &mut CauseSet::default())?;
+            joined = Some(match joined {
+                Some(set) => set.join(one, false).ok()?,
+                None => one,
+            });
+        }
+    }
+    joined
+}
+
+fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, loss: CauseSet, work: &mut Work) {
     let def = values.get_mut(&id).expect("verified SSA definition");
     let next = def.exact_constant.map(Origins::from).or(loc);
+    // Explanations ride the geometry's worklist; they never change its order
+    // or budget, and a recovered origin needs no explanation.
+    def.loss = if next.is_none() { loss } else { CauseSet::default() };
     if def.current != next {
         def.current = next;
         for &user in &def.users {
@@ -1519,6 +1943,7 @@ fn origins<'a>(
                     block: Some(block),
                     exact_constant: constant,
                     current: constant.map(Origins::from),
+                    loss: CauseSet::default(),
                     users: Vec::new(),
                 },
             );
@@ -1547,6 +1972,37 @@ fn origins<'a>(
         }
         body.term.visit_operands(watch);
     }
+    // A sum of a block's own parameters, where more than one other block
+    // enters it, is also taken on each way in: a tail-merged address whose
+    // parts are a pointer on one path and a number on another. Such a block
+    // uses what each way in passes.
+    let mut ways_in = vec![Vec::new(); f.blocks.len()];
+    for (block, body) in f.blocks.iter().enumerate() {
+        for edge in body.term.edges() {
+            let into: &mut Vec<usize> = &mut ways_in[edge.block.0 as usize];
+            if !into.contains(&block) {
+                into.push(block);
+            }
+        }
+    }
+    let merged: Vec<bool> = f.blocks.iter().enumerate().map(|(block, body)| {
+        ways_in[block].len() > 1 && !ways_in[block].contains(&block)
+            && body.insts.iter().any(|inst| merging(inst, &body.params))
+    }).collect();
+    for dest in (0..f.blocks.len()).filter(|&dest| merged[dest]) {
+        for &from in &ways_in[dest] {
+            for edge in f.blocks[from].term.edges().filter(|edge| edge.block.0 as usize == dest) {
+                for arg in &edge.args {
+                    if let Operand::Value(id) = arg
+                        && let Some(def) = values.get_mut(id)
+                        && def.users.last() != Some(&dest)
+                    {
+                        def.users.push(dest);
+                    }
+                }
+            }
+        }
+    }
 
     let mut work = Work::new(f.blocks.len());
     work.push(0);
@@ -1573,18 +2029,19 @@ fn origins<'a>(
         budget
             .spend(1 + entry.state.regs.len() + entry.state.overwritten.len() + body.insts.len())?;
         state.copy_from(&entry.state);
-        for (p, &loc) in body.params.iter().zip(&entry.params) {
+        for (p, &(loc, loss)) in body.params.iter().zip(&entry.params) {
             let loc = loc.and_then(|set| narrowed(set, || known(&Operand::Value(p.id))));
-            define(&mut values, p.id, loc, &mut work);
+            define(&mut values, p.id, loc, loss, &mut work);
         }
         for (at, inst) in body.insts.iter().enumerate() {
             if let Some(p) = inst.results.first() {
+                let mut loss = CauseSet::default();
                 let loc = if let Op::ReadMem(access) = inst.op {
                     ranges.spill_copies.get(&p.id).and_then(|source| values.get(source)?.current).or_else(|| {
                         let address = &inst.args[0];
                         let at = at_block(ranges, id, address).map(Origins::from)
                             .or_else(|| narrowed(operand(&values, address)?, || known(address)));
-                        loaded(access, p.width, at, abi)
+                        loaded(access, p.width, at, abi, &mut loss)
                     })
                 } else {
                     // What a word load through a pointer leaves is the root,
@@ -1594,9 +2051,20 @@ fn origins<'a>(
                             matches!(loc.base, RegionBase::LoadedFrom(_)) && loc.offset == 0 && loc.step == 0
                                 && loc.arithmetic == AddressArithmetic::Native
                         }))
-                        .or_else(|| result(inst, p.width, &values, &state, &known, &mut scratch))
+                        .or_else(|| result(inst, p.width, &values, &state, &known, &mut scratch, &mut loss))
+                        .or_else(|| {
+                            let ways = merged[block].then_some(&ways_in[block])?;
+                            per_way_in(f, (block, ways), inst, p.width, (&values, &state), ranges, &mut scratch)
+                        })
                 };
-                define(&mut values, p.id, loc, &mut work);
+                if loc.is_none() {
+                    if inst.op != Op::Select {
+                        for arg in &inst.args { loss.union(operand_loss(&values, arg)); }
+                    }
+                    if let Op::ReadReg(reg, _) = inst.op && let Some(&cause) = state.losses.get(&reg) { loss.union(cause); }
+                    if let Some(&spill) = ranges.spill_copies.get(&p.id) { loss.union(operand_loss(&values, &Operand::Value(spill))); }
+                }
+                define(&mut values, p.id, loc, loss, &mut work);
             }
             state.apply(inst, &values);
         }
@@ -1607,6 +2075,7 @@ fn origins<'a>(
                     .filter_map(|(&reg, origins)| Some((reg, state.returned(origins)?))).collect();
                 budget.spend(arrived.len())?;
                 state.after_call(analysis, key, id, crate::extract::destination(&body.term));
+                for (reg, _) in &arrived { state.losses.remove(reg); }
                 state.regs.extend(arrived);
                 None
             }
@@ -1617,11 +2086,11 @@ fn origins<'a>(
         };
         for (which, edge) in body.term.edges().enumerate() {
             let dest = edge.block.0 as usize;
-            if !ranges.reachable(edge.block) || taken.is_some_and(|taken| which != taken) {
+            if !ranges.reachable(edge.block) || ranges.ends(id) || taken.is_some_and(|taken| which != taken) {
                 continue;
             }
             budget.spend(1 + state.regs.len() + state.overwritten.len() + edge.args.len())?;
-            let params = edge.args.iter().map(|arg| operand(&values, arg));
+            let params = edge.args.iter().map(|arg| (operand(&values, arg), operand_loss(&values, arg)));
             let changed = if let Some(next) = &mut entries[dest] {
                 next.merge(&state, params, ranges.dominates(dest, block))
             } else {
@@ -1848,7 +2317,7 @@ fn local<'a>(
             state.apply(inst, &values);
             effects.register_observer |= MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Preserve;
             let site = Site::Inst(block, i);
-            let (access, regions, unknown) = match inst.op {
+            let (access, regions, unknown, causes) = match inst.op {
                 Op::ReadReg(reg, _) => {
                     if !state.overwritten.contains(&reg) && !frame.save_reads.contains(&site) {
                         effects.register_inputs.insert(reg);
@@ -1871,16 +2340,20 @@ fn local<'a>(
                     access,
                     &mut effects.memory_reads,
                     &mut effects.unknown_memory_read,
+                    &mut effects.unknown_causes.read,
                 ),
                 Op::WriteMem(access) => (
                     access,
                     &mut effects.memory_writes,
                     &mut effects.unknown_memory_write,
+                    &mut effects.unknown_causes.write,
                 ),
                 Op::ReadInput(..) => {
                     effects.read_input = true;
                     continue;
                 }
+                // A value the model leaves open: no input, memory or device is touched.
+                Op::Havoc(_) => continue,
                 Op::Trap(_) => {
                     effects.trap = true;
                     effects.trap_resumes |= i + 1 != body.insts.len() || !matches!(body.term, Term::TrapExit(_));
@@ -1970,7 +2443,15 @@ fn local<'a>(
                 }
             }
             for &region in &places[..count] {
-                insert_region(regions, unknown, region, usize::MAX);
+                if region.is_none() {
+                    let loss = operand_loss(&values, arg);
+                    if !loss.is_empty() {
+                        causes.union(loss);
+                        *unknown = true;
+                        continue;
+                    }
+                }
+                insert_region(regions, unknown, causes, region, usize::MAX, UnknownCause::NonAffineAddress);
             }
             let Some(sources) = sources else { continue };
             for &region in places[..count].iter().flatten() {
@@ -2011,7 +2492,7 @@ fn local<'a>(
             // What a branch on the way to this return left of each result.
             let here = abi.results.iter().map(|&reg| narrowed(*state.regs.get(&reg)?, || ranges.register(block, reg)));
             results = Some(match results {
-                Some(joined) => joined.into_iter().zip(here).map(|(joined, here)| joined?.join(here?, false)).collect(),
+                Some(joined) => joined.into_iter().zip(here).map(|(joined, here)| joined?.join(here?, false).ok()).collect(),
                 None => here.collect(),
             });
         }
@@ -2027,6 +2508,7 @@ fn local<'a>(
                 if let Some(target) = target {
                     effects.direct_callees.insert(target);
                 }
+                let mut missing = UnknownCause::UnknownCall;
                 let callee = target.and_then(|target| {
                     let callee = if let Some(&callee) = indices.get(&target) {
                         Callee::Resident(callee)
@@ -2035,7 +2517,11 @@ fn local<'a>(
                     } else {
                         let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
                         if record.callee != target { return None }
-                        Callee::Stateful(record.effects()?)
+                        let Some(receipt) = record.effects() else {
+                            missing = UnknownCause::StatefulReceipt;
+                            return None;
+                        };
+                        Callee::Stateful(receipt)
                     };
                     Some((target, callee))
                 });
@@ -2105,6 +2591,7 @@ fn local<'a>(
                     effects.unknown_call = true;
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
+                    effects.unknown_causes.both(missing);
                 }
             }
             Term::IndirectJump { .. } => {
@@ -2117,6 +2604,7 @@ fn local<'a>(
                     // Resolving an address does not model its subsequent effects.
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
+                    effects.unknown_causes.both(UnknownCause::UnresolvedTransfer);
                 }
             }
             Term::TrapExit(_) => effects.trap = true,
@@ -2184,8 +2672,10 @@ fn confined(address: AbsVal, width: Width) -> Option<MemoryRegion> {
 fn insert_region(
     regions: &mut BTreeSet<MemoryRegion>,
     unknown: &mut bool,
+    causes: &mut CauseSet,
     region: Option<MemoryRegion>,
     limit: usize,
+    unplaced: UnknownCause,
 ) -> bool {
     if let Some(region) = region {
         if regions.len() < limit {
@@ -2194,6 +2684,9 @@ fn insert_region(
         if regions.contains(&region) {
             return false;
         }
+        causes.insert(UnknownCause::RegionLimit);
+    } else {
+        causes.insert(unplaced);
     }
     !std::mem::replace(unknown, true)
 }
@@ -2289,16 +2782,24 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_call, from.unknown_call);
     changed |= add_flag(&mut into.unknown_memory_read, unknown_read);
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
+    if !from.mode_matches(call.token) {
+        into.unknown_causes.both(UnknownCause::LinkMode);
+    } else if matches!(call.callee, Callee::Stateful(_)) {
+        if unknown_read { into.unknown_causes.read.insert(UnknownCause::StatefulReceipt); }
+        if unknown_write { into.unknown_causes.write.insert(UnknownCause::StatefulReceipt); }
+    }
     changed |= add_flag(&mut into.guarded, from.guarded);
     changed |= add_flag(&mut into.declared, from.declared);
     for &read in &from.memory_reads {
         call.rebase(read, stack, |region| {
-            changed |= insert_region(&mut into.memory_reads, &mut into.unknown_memory_read, region, limits.0);
+            changed |= insert_region(&mut into.memory_reads, &mut into.unknown_memory_read, &mut into.unknown_causes.read,
+                region, limits.0, UnknownCause::CalleeRebase);
         });
     }
     for &write in &from.memory_writes {
         call.rebase(write, stack, |region| {
-            changed |= insert_region(&mut into.memory_writes, &mut into.unknown_memory_write, region, limits.1);
+            changed |= insert_region(&mut into.memory_writes, &mut into.unknown_memory_write, &mut into.unknown_causes.write,
+                region, limits.1, UnknownCause::CalleeRebase);
         });
     }
     Ok(changed)
@@ -2329,16 +2830,19 @@ fn transfer_self(
         changed |= add_flag(&mut into.unresolved_indirect, true);
         changed |= add_flag(&mut into.unknown_memory_read, true);
         changed |= add_flag(&mut into.unknown_memory_write, true);
+        into.unknown_causes.both(UnknownCause::LinkMode);
     }
-    for (regions, unknown, limit) in [
+    for (regions, unknown, causes, limit) in [
         (
             &mut into.memory_reads,
             &mut into.unknown_memory_read,
+            &mut into.unknown_causes.read,
             limits.0,
         ),
         (
             &mut into.memory_writes,
             &mut into.unknown_memory_write,
+            &mut into.unknown_causes.write,
             limits.1,
         ),
     ] {
@@ -2347,7 +2851,7 @@ fn transfer_self(
             call.rebase(region, kept.stack, |placed| scratch.push(placed));
         }
         for region in scratch.drain(..) {
-            changed |= insert_region(regions, unknown, region, limit);
+            changed |= insert_region(regions, unknown, causes, region, limit, UnknownCause::CalleeRebase);
         }
     }
     Ok(changed)
@@ -2924,6 +3428,7 @@ fn summarize_impl<'a>(
             e.unresolved_indirect = true;
             e.unknown_memory_read = true;
             e.unknown_memory_write = true;
+            e.unknown_causes.both(UnknownCause::LinkMode);
         }
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })

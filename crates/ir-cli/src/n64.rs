@@ -4,7 +4,7 @@
 use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
-use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
+use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover, discover_with_declared}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
 use ir_index::{Header, Index, driver::{self, DriverTiming, IndexOptions}, whole};
 use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
@@ -33,6 +33,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      --index FILE: annotate brief from a matched index (report only).\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
+                     The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
                      --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --rom and a project with code and immutable-boot-ranges.\n\
                      --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
@@ -83,6 +84,9 @@ fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
     (range.context == addr.context.0 && word_end <= range.end).then_some(range.end)
 }
 
+fn register_width(reg: ir_core::ast::RegId) -> Option<ir_core::ast::Width> {
+    arch_common::Lifter::register(&arch_mips::Vr4300, reg).map(|described| described.width)
+}
 
 struct Output {
     format: Format,
@@ -184,37 +188,49 @@ fn inspect(
     } else if output.format == Format::Brief && output.verbose {
         writeln!(out, "Root {:#018x}", entry.pc)?;
     }
-    let d = scan.discover(roots, limits, &mut decode)?;
+    if output.export_ir.is_some() && scan.project.is_some_and(|p| p.contracts.contains_key(&entry)) {
+        return Err("standalone IR export cannot encode a declared body assumption".into());
+    }
+    let mut declared_contracts = Vec::new();
+    let bodies = driver::declared_bodies(scan.project.filter(|_| output.export_ir.is_none()), &O32,
+        &register_width, &mut declared_contracts)?;
+    let d = if let Some(project) = scan.project {
+        project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
+            |_, at| decode(at), None, &bodies)?
+    } else { scan.discover(roots, limits, &mut decode)? };
     let frame = scan.frame;
     let view = output.view;
     let support=ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
-        |entries,limits|discover(entries,&O32,scan.image.readonly,limits,&mut decode,None));
+        |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,&mut decode,None,&bodies));
     let prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);
     }
+    let supplements = ir_report::dossier::Supplements {
+        names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
+        index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
+        summary: prepared.summary.as_ref(),
+        ..Default::default()
+    };
     if output.emit_ir && output.format == Format::Text {
         writeln!(out, "// view={view:?}; {}; aligned_loads={}", scan.image.origin, output.aligned)?;
-        return Ok(crate::emit::functions(out, &prepared, &d, scan.project.map(|p|&p.entries))?);
+        return Ok(crate::emit::functions(out, &prepared, &d, &supplements)?);
     }
     let analysis = match prepared.analyze(&O32,100_000,frame,scan.image.readonly) {
-        Err(reason) if output.emit_ir && !output.summary_only && output.slices.is_empty() => return Ok(crate::emit::without_analysis(out,&prepared,&d,output.format,&reason)?),
+        Err(reason) if output.emit_ir && !output.summary_only && output.slices.is_empty() => return Ok(crate::emit::without_analysis(out,&prepared,&d,&supplements,output.format,&reason)?),
         result => result?,
     };
+    let base = dossier::input(&d, &analysis, limits, scan.image);
     let mut input = Input {
-        functions:&prepared.functions, provenance:&prepared.provenance, view, frame, ..dossier::input(&d, &analysis, limits, scan.image)
+        functions:&prepared.functions, provenance:&prepared.provenance, view, frame,
+        supplements: ir_report::dossier::Supplements { reg_names: base.supplements.reg_names, ..supplements },
+        ..base
     };
     let compact;
     if output.format == Format::Brief && !output.verbose {
         compact = format!("{} root={:#018x} image={} contract={}", input.module, entry.pc, scan.image.digest.unwrap_or("none"), scan.image.origin);
         input.module = &compact;
     }
-    input.supplements.emit_ir = output.emit_ir;
-    input.supplements.index = scan.index;
-    input.supplements.assume_aligned_loads = output.aligned;
-    input.supplements.project = scan.project;
-    input.supplements.summary = prepared.summary.as_ref();
-    input.supplements.names = scan.project.map(|project| &project.entries);
     match output.format {
         Format::Text => {
             report::show(out, &input)?;
@@ -476,6 +492,7 @@ pub fn run(
             writeln!(err, "Ignoring project target {:#x}/ctx{} -> {:#x}/ctx{} outside admitted executable code",
                 hint.source.pc, hint.source.context.0, hint.target.pc, hint.target.context.0)?;
         }
+        if use_summaries { crate::inspect::keep_unshadowed_summaries(project); }
     }
     let project = project.as_ref();
     let frame = project.and_then(|p| p.manifest.frame_contract()).unwrap_or_default();
@@ -593,8 +610,10 @@ pub fn run(
         };
         let single = Limits { max_functions: 1, ..limits };
         let mut build = index.build_options(frame, &mut contracts)?;
-        let declared = driver::declared_bodies(project, O32.pointer_width,
-            &|reg| arch_common::Lifter::register(&arch_mips::Vr4300, reg).map(|described| described.width), &mut contracts)?;
+        let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
+        let header = Header { sha1: digest.clone().ok_or("missing index image digest")?, isa: "mips".to_owned(), abi: "o32".to_owned(),
+            view: "canonical_discovery_l1".to_owned(), contracts };
+        driver::header_preflight(&header, project)?;
         build.declared = (!declared.is_empty()).then_some(&declared);
         let load = |root| {
             let d = scan.discover(&[root], single, |addr| {
@@ -613,13 +632,7 @@ pub fn run(
             whole::build_with_options(&entries, &O32, image.readonly, limits, build, load)?
         };
         let snapshot = Index {
-            header: Header {
-                sha1: digest.ok_or("missing index image digest")?,
-                isa: "mips".to_owned(),
-                abi: "o32".to_owned(),
-                view: "canonical_discovery_l1".to_owned(),
-                contracts,
-            },
+            header,
             functions,
             objects: Vec::new(),
             annotations: driver::annotations(project),
@@ -649,12 +662,12 @@ pub fn run(
             } else if matches!(output.view, IrView::Clean { .. }) && frame == FrameContract::AbiPrivateLocals {
                 writeln!(
                     out,
-                    "Analyzing startup bytes; ABI entry SP alignment is an analysis precondition, not boot evidence. No immutable RDRAM, initial register values, DMA overlays or TLB aliases."
+                    "Boot analysis; ABI entry SP alignment is an analysis precondition, not boot evidence. No immutable RDRAM, initial register values, DMA overlays or TLB aliases."
                 )?;
             } else {
                 writeln!(
                     out,
-                    "Analyzing startup bytes, not assuming immutable RDRAM, initial registers, DMA overlays or TLB aliases."
+                    "Boot analysis does not assume immutable RDRAM, initial register values, DMA overlays or TLB aliases."
                 )?;
             }
         } else {

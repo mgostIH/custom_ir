@@ -11,6 +11,7 @@ mod query;
 pub mod whole;
 
 use ir_analysis::{Pc, project::Annotations};
+pub use ir_analysis::effects::{UnknownCause, UnknownCauses};
 use ir_core::ast::Width;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,6 +119,10 @@ pub struct FunctionSummary {
     pub shapes: Vec<String>,
     #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
     pub effects: EffectFlags,
+    /// Local roots only; empty for inherited flags. Export truncation can
+    /// block callers even when the body's own effect is fully described.
+    #[serde(default, skip_serializing_if = "UnknownCauses::is_empty")]
+    pub unknown_causes: UnknownCauses,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_dead: Vec<u16>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -192,9 +197,14 @@ pub enum PlaceRoot {
     LoadedThrough,
 }
 
-/// The pointer cell a [`PlaceRoot::LoadedThrough`] address was read from: at
-/// `offset` from its own root, or with a nonzero `step` some cell of the
-/// unbounded sequence from there. Its root is never `LoadedThrough`.
+/// Loads a returned address may have been read through, a `LoadedWord` root
+/// counting as one (schema V9; V8 has at most two).
+pub const MAX_PLACE_LOADS: usize = 3;
+
+/// One pointer cell a [`PlaceRoot::LoadedThrough`] address was read through:
+/// at `offset` from its own root, or with a nonzero `step` some cell of the
+/// unbounded sequence from there. Its root is `LoadedThrough` only for a cell
+/// addressed from the pointer read at the cell before it (schema V9).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceCell {
@@ -218,8 +228,9 @@ pub struct PlaceCell {
 }
 
 /// One place a returned address may be: `offset` from its root, or with a
-/// nonzero `stride` any element of the unbounded sequence from there.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+/// nonzero `stride` any element of the sequence from there, of an index in
+/// `bounds` when it has them.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReturnPlace {
     pub root: PlaceRoot,
@@ -238,8 +249,16 @@ pub struct ReturnPlace {
     /// Width of the word loaded at `base` when the root is `LoadedWord`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub loaded_bits: u16,
+    /// The cell the address was read from, for a `LoadedThrough` root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<PlaceCell>,
+    /// The cells read before `through`, first first, when its own root is
+    /// `LoadedThrough` (schema V9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inner: Vec<PlaceCell>,
+    /// Inclusive bounds on the index of `stride` (schema V9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<(u64, u64)>,
 }
 
 /// Places kept per returned register: more than the analysis tracks at once.
@@ -656,11 +675,22 @@ impl FunctionSummary {
                 PlaceRoot::EntryRegister => base == 0 && !through && loaded == 0,
                 PlaceRoot::LoadedThrough => base == 0 && register == 0 && through && loaded == 0,
             };
+            // The cells a place is read through, first first: the first one
+            // rooted, every later one at the pointer read before it.
+            let chain = |place: &ReturnPlace| {
+                let cells: Vec<_> = place.inner.iter().chain(&place.through).collect();
+                let loads = cells.len() + usize::from(cells.first().is_some_and(|cell| cell.root == PlaceRoot::LoadedWord));
+                (place.inner.is_empty() || place.through.is_some()) && loads <= MAX_PLACE_LOADS
+                    && (version >= PLACE_CHAINS || place.inner.is_empty())
+                    && cells.iter().enumerate().all(|(i, cell)| cell.word < 64 && (1..=64).contains(&cell.bits)
+                        && rooted(cell.root, cell.base, cell.register, i != 0, cell.loaded_bits))
+            };
+            let bounded = |place: &ReturnPlace| place.bounds.is_none_or(|(low, high)| {
+                version >= PLACE_CHAINS && place.stride != 0 && low <= high
+            });
             if origin.places.is_empty() || origin.places.len() > MAX_RETURN_PLACES || !origin.places.is_sorted_by(|a, b| a < b)
-                || origin.places.iter().any(|place| place.word >= 64
-                    || !rooted(place.root, place.base, place.register, place.through.is_some(), place.loaded_bits)
-                    || place.through.is_some_and(|cell| cell.root == PlaceRoot::LoadedThrough || cell.word >= 64
-                        || !(1..=64).contains(&cell.bits) || !rooted(cell.root, cell.base, cell.register, false, cell.loaded_bits)))
+                || origin.places.iter().any(|place| place.word >= 64 || !chain(place) || !bounded(place)
+                    || !rooted(place.root, place.base, place.register, place.through.is_some(), place.loaded_bits))
             {
                 return Err(invalid("inconsistent return origin"));
             }
@@ -833,12 +863,16 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // private-stack value contract only.
 // V8 adds what a returned address points at (`return_origins`), remainder
 // returns, and the marks of rows that rest on a declared function body.
-const VERSION: u32 = 8;
+// V9 adds local causes of unknown memory effects, return places read
+// through up to three loads, and bounded indexes of return places.
+const VERSION: u32 = 9;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
 const GUARDED_EFFECTS: u32 = 7;
 const RETURN_PLACES: u32 = 8;
+const UNKNOWN_CAUSES: u32 = 9;
+const PLACE_CHAINS: u32 = 9;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -1085,6 +1119,20 @@ impl Index {
         })
     }
 
+    /// Whether the header record [`Index::write`] writes for `header` and
+    /// `annotations` fits the per-record limit, checked before an analysis
+    /// whose index could not be written. The header's identity fields may
+    /// still grow by `slack` bytes (an image digest, a view name).
+    pub fn header_fits(header: &Header, annotations: &Annotations, slack: usize) -> Result<(), String> {
+        let row: BorrowedRecord<'_> = Record::Header { version: VERSION, header, annotations };
+        let bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?.len().saturating_add(slack);
+        if bytes >= MAX_RECORD_BYTES {
+            return Err(format!("the index header, with the project's annotations and declarations, takes {bytes} bytes: \
+                a record holds fewer than {MAX_RECORD_BYTES}"));
+        }
+        Ok(())
+    }
+
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         if self.functions.len().saturating_add(self.objects.len()) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
@@ -1127,6 +1175,11 @@ impl Index {
     /// as having none, which says nothing about the code.
     pub fn carries_return_places(&self) -> bool {
         self.version == 0 || self.version >= RETURN_PLACES
+    }
+
+    /// Older snapshots have no per-direction memory cause evidence.
+    pub fn carries_unknown_causes(&self) -> bool {
+        self.version == 0 || self.version >= UNKNOWN_CAUSES
     }
 
     /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]
@@ -1237,6 +1290,18 @@ impl Index {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
             }
             function.validate_values(version)?;
+            if !function.unknown_causes.is_empty() {
+                if version < UNKNOWN_CAUSES {
+                    return Err(format!("index version {version} cannot carry unknown memory causes"));
+                }
+                for (causes, unknown) in [(function.unknown_causes.read, function.effects.unknown_read),
+                    (function.unknown_causes.write, function.effects.unknown_write)]
+                {
+                    if function.failure.is_some() || !unknown && causes.iter().any(|cause| cause != UnknownCause::ExportTruncation) {
+                        return Err(format!("unknown memory causes of {} without a corresponding effect", function.entry));
+                    }
+                }
+            }
             if function.effects.guarded {
                 if version < GUARDED_EFFECTS {
                     return Err(format!("index version {version} cannot carry guarded effects"));

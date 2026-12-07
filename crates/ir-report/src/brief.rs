@@ -11,7 +11,7 @@ pub use indexed::CalleeIndex;
 
 use crate::dossier::{Focus, Input, RegNameFn, SliceDirection};
 use ir_analysis::view::IrView;
-use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase, SlotBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
+use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
 use arch_common::{PointerDisplacement, ReturnAddress};
 use ir_index::display::Offset;
 use ir_core::{
@@ -35,6 +35,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     header(out, input, verbose)?;
+    input.supplements.write_declared_contracts(out, "  Contract: ")?;
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     indexed::write_contracts(out, input, verbose)?;
     discovery::write(out, input)?;
@@ -51,6 +52,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         if mode == SliceOnly::Excerpts && marks.is_none() { continue; }
         writeln!(out)?;
         ir::header(out, input, function, body)?;
+        input.write_declared_dependencies(out, function, &effects[&function])?;
         function_summary(out, input, &layout, function, &effects[&function])?;
         if let Some(reason) = omitted_blocks(input, mode) {
             ir::summary(out, input, function, body, &layout, reason)?;
@@ -74,6 +76,7 @@ pub fn write_ir(out: &mut impl Write, input: &Input<'_>, function: Address) -> i
         return Ok(());
     }
     ir::header(out, input, function, body)?;
+    write_declared_body(out, input, function)?;
     if let Some(reason) = omitted_blocks(input, mode) {
         return ir::summary(out, input, function, body, &layout, reason);
     }
@@ -100,6 +103,7 @@ pub fn write_all_ir(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     for (index, (&function, body)) in input.functions.iter().enumerate() {
         if index != 0 { writeln!(out)?; }
         ir::header(out, input, function, body)?;
+        write_declared_body(out, input, function)?;
         ir::body(out, input, function, body, &layout, ir::Listing::default())?;
     }
     Ok(())
@@ -110,7 +114,15 @@ pub(crate) fn write_ir_with_layout(
 ) -> io::Result<()> {
     let body = ir_function(input, function)?;
     ir::header(out, input, function, body)?;
+    write_declared_body(out, input, function)?;
     ir::body(out, input, function, body, layout, ir::Listing::default())
+}
+
+fn write_declared_body(out: &mut impl Write, input: &Input<'_>, function: Address) -> io::Result<()> {
+    if let Some(evidence) = input.supplements.declared_evidence(input.discovery, function) {
+        writeln!(out, "  declared-contract {}: {evidence}", ir_analysis::Pc::from(function))?;
+    }
+    Ok(())
 }
 
 fn ir_function<'a>(input: &Input<'a>, function: Address) -> io::Result<&'a ir_core::ast::Function> {
@@ -378,26 +390,7 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
 fn memory_region(out: &mut impl Write, input: &Input<'_>, region: &MemoryRegion) -> io::Result<()> {
     write!(out, "[")?;
     arithmetic_start(out, region.arithmetic)?;
-    match region.base {
-        RegionBase::Global(base) => write!(out, "{base:#x}")?,
-        RegionBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg))?,
-        RegionBase::Parameter(index) => write!(out, "arg#{index}")?,
-        RegionBase::Stack => write!(out, "entry SP")?,
-        RegionBase::Loaded(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width)?,
-        RegionBase::LoadedFrom(slot) => {
-            write!(out, "pointer loaded from [")?;
-            arithmetic_start(out, slot.arithmetic)?;
-            match slot.base {
-                SlotBase::Global(base) => write!(out, "{base:#x}")?,
-                SlotBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg))?,
-                SlotBase::Cell(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width)?,
-            }
-            if slot.offset != 0 { write!(out, "{}", Offset(i128::from(slot.offset)))?; }
-            if slot.step != 0 { write!(out, "+{}*k", slot.step)?; }
-            arithmetic_end(out, slot.arithmetic, None)?;
-            write!(out, "]:{}", slot.width)?;
-        }
-    }
+    region_base(out, input, region.base)?;
     if region.offset != 0 { write!(out, "{}", Offset(i128::from(region.offset)))?; }
     if let Some(stride) = region.stride {
         write!(out, "{:+}*i", stride.step)?;
@@ -408,6 +401,27 @@ fn memory_region(out: &mut impl Write, input: &Input<'_>, region: &MemoryRegion)
         write!(out, " i={lo}..{hi}")?;
     }
     Ok(())
+}
+
+fn region_base(out: &mut impl Write, input: &Input<'_>, base: RegionBase) -> io::Result<()> {
+    match base {
+        RegionBase::Global(base) => write!(out, "{base:#x}"),
+        RegionBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg)),
+        RegionBase::Parameter(index) => write!(out, "arg#{index}"),
+        RegionBase::Stack => write!(out, "entry SP"),
+        RegionBase::Loaded(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width),
+        // The cell's own base may be a pointer read through cells before it.
+        RegionBase::LoadedFrom(slot) => {
+            let last = slot.last();
+            write!(out, "pointer loaded from [")?;
+            arithmetic_start(out, last.arithmetic)?;
+            region_base(out, input, slot.cell().base)?;
+            if last.offset != 0 { write!(out, "{}", Offset(i128::from(last.offset)))?; }
+            if last.step != 0 { write!(out, "+{}*k", last.step)?; }
+            arithmetic_end(out, last.arithmetic, None)?;
+            write!(out, "]:{}", last.width)
+        }
+    }
 }
 
 fn arithmetic_start(out: &mut impl Write, arithmetic: AddressArithmetic) -> io::Result<()> {

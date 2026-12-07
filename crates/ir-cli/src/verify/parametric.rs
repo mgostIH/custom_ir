@@ -368,7 +368,7 @@ impl Checker<'_> {
                 }
                 Vec::new()
             }
-            Op::ReadInput(..) | Op::DeviceRead(..) => vec![CLEAN; inst.results.len()],
+            Op::ReadInput(..) | Op::DeviceRead(..) | Op::Havoc(_) => vec![CLEAN; inst.results.len()],
             Op::DeviceWrite(..) | Op::Trap(_) | Op::Barrier(_) => {
                 if !args.iter().all(Abs::is_clean) {
                     return Err(format!("bb{} passes an SP- or LR-derived value to an effect", block.0));

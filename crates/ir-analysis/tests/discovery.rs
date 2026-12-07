@@ -629,3 +629,40 @@ fn computed_link_leaf_dispatches_into_its_caller_without_decoding_inline_data() 
     assert!(jump(&unbalanced).is_err());
     Ok(())
 }
+
+/// The same caller and leaf, but the project declares a body for the leaf:
+/// whatever analyzes the leaf analyzes the declared body, so its bytes are
+/// never expanded into the caller and the call stays a call.
+#[test]
+fn a_declared_leaf_is_never_expanded_into_its_caller() -> Result<(), String> {
+    use ir_analysis::project::Project;
+    const ROM: &[u8] = include_bytes!("fixtures/two-build/C.gba");
+    let entry = at(THUMB, ARM_BASE + 0x848);
+    let leaf = at(THUMB, ARM_BASE + 0x8d8);
+    let scratch = std::env::temp_dir().join(format!("ir-declared-leaf-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join("facts")).map_err(|e| e.to_string())?;
+    let manifest = serde_json::json!({"version": 1, "sha1": "ab".repeat(20), "isa": "gba", "abi": "aapcs",
+        "contracts": ["declared-callee-contracts"]});
+    let contract = serde_json::json!({"address": [THUMB.0, leaf.pc], "evidence": "test", "reads": [], "writes": [],
+        "memory_reads": "none", "memory_writes": "none"});
+    let written = std::fs::write(scratch.join("manifest.json"), manifest.to_string())
+        .and_then(|()| std::fs::write(scratch.join("facts/contracts.jsonl"), contract.to_string()));
+    let project = written.map_err(|e| e.to_string()).and_then(|()| Project::load(&scratch));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let project = project?;
+    let found = project.discover_scoped(&[entry], &AAPCS, &[(ARM_BASE, ROM)], Limits { max_functions: 1, ..Limits::default() },
+        |scope, address| {
+            let offset = (address.pc - ARM_BASE) as usize;
+            let last = if scope == entry && (0x848..0x854).contains(&offset) { 0x854 }
+                else if scope == entry && (0x85c..0x8a8).contains(&offset) { 0x8a8 }
+                else if scope == leaf && (0x8d8..0x8ea).contains(&offset) { 0x8ea }
+                else { return Ok(None) };
+            Gba.lift(Window { address, bytes: &ROM[offset..last] }).map(Some)
+        }, None)?;
+    let body = &found.functions[&entry];
+    assert!(body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })), "the call to the declared leaf stays a call");
+    assert!(!body.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().enumerate().any(|(i, _)| {
+        source(&found, entry, Site::Inst(BlockId(b as u32), i)).is_some_and(|at| (0x8d8..0x8ea).contains(&(at.pc - ARM_BASE)))
+    })), "no instruction of the declared leaf is in its caller");
+    Ok(())
+}

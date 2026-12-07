@@ -107,7 +107,7 @@ fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> 
         if word == 0 { Ok(()) } else { write!(out, " added in the low {word} bits and sign-extended") }
     });
     let offset = Offset(i128::from(place.offset));
-    match (place.root, place.through) {
+    match (place.root, &place.through) {
         (PlaceRoot::Constant, _) if place.base == 0 && place.stride == 0 => {
             write!(out, "null")?;
             if place.offset != 0 { write!(out, " {offset}")?; }
@@ -117,22 +117,31 @@ fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> 
         (PlaceRoot::Constant, _) => write!(out, "element of {} {offset}", labels.address(place.base))?,
         (PlaceRoot::EntryRegister, _) => write!(out, "entry {} {offset}", names.register(place.register))?,
         (PlaceRoot::LoadedWord, _) => write!(out, "the bv{} word loaded from {} {offset}", place.loaded_bits, labels.address(place.base))?,
-        (PlaceRoot::LoadedThrough, Some(cell)) => {
-            write!(out, "the word loaded through [")?;
-            match cell.root {
-                PlaceRoot::Constant => write!(out, "{}", labels.address(cell.base))?,
-                PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(cell.register))?,
-                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", cell.loaded_bits, labels.address(cell.base))?,
+        (PlaceRoot::LoadedThrough, Some(_)) => {
+            // The cells first first: each later one inside the one before.
+            let cells: Vec<_> = place.inner.iter().chain(&place.through).collect();
+            for _ in &cells { write!(out, "the word loaded through [")?; }
+            match cells[0].root {
+                PlaceRoot::Constant => write!(out, "{}", labels.address(cells[0].base))?,
+                PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(cells[0].register))?,
+                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", cells[0].loaded_bits, labels.address(cells[0].base))?,
                 PlaceRoot::LoadedThrough => write!(out, "an undescribed cell")?,
             }
-            write!(out, " {}{}", Offset(i128::from(cell.offset)), summed(cell.word))?;
-            if cell.step != 0 { write!(out, " step {} (some cell)", cell.step)?; }
-            write!(out, "]:bv{} {offset}", cell.bits)?;
+            for cell in &cells {
+                write!(out, " {}{}", Offset(i128::from(cell.offset)), summed(cell.word))?;
+                if cell.step != 0 { write!(out, " step {} (some cell)", cell.step)?; }
+                write!(out, "]:bv{}", cell.bits)?;
+            }
+            write!(out, " {offset}")?;
         }
         (PlaceRoot::LoadedThrough, None) => write!(out, "the word loaded through an undescribed cell {offset}")?,
     }
     write!(out, "{}", summed(place.word))?;
-    if place.stride != 0 { write!(out, " stride {} (any element)", place.stride)?; }
+    match (place.stride, place.bounds) {
+        (0, _) => {}
+        (stride, None) => write!(out, " stride {stride} (any element)")?,
+        (stride, Some((low, high))) => write!(out, " stride {stride} (element {low} to {high})")?,
+    }
     Ok(())
 }
 

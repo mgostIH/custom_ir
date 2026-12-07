@@ -427,6 +427,7 @@ impl Oracle {
                     Op::ReadReg(..)
                     | Op::WriteReg(..)
                     | Op::ReadInput(..)
+                    | Op::Havoc(_)
                     | Op::Trap(_)
                     | Op::Barrier(_)
                     | Op::DeviceRead(..)

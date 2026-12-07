@@ -169,7 +169,7 @@ fn derive(rng: &mut Lcg, checked: &mut usize) -> Option<Location> {
             }
             3 => {
                 let other = atom(rng).shift(rng.next(16) as i64).truncate(loc.width)?;
-                let joined = loc.join(other);
+                let joined = loc.join(other, true);
                 if let Some(joined) = joined {
                     // The join keeps the first operand's anchor.
                     assert_eq!((joined.base, joined.offset, joined.arithmetic, joined.width), (before.base, before.offset, before.arithmetic, before.width));
@@ -296,24 +296,24 @@ fn joins_keep_the_first_anchor_and_stop_at_a_common_step() {
     let root = width(ROOT);
     let register = |offset: i64| Location::new(REGISTER, root).shift(offset);
     // Three stages of one copy: the entry pointer, sixteen-byte and four-byte advances.
-    let sixteen = register(0).join(register(16)).expect("same base");
+    let sixteen = register(0).join(register(16), true).expect("same base");
     assert_eq!((sixteen.offset, sixteen.step), (0, 16));
-    let four = sixteen.join(register(20)).expect("same base");
+    let four = sixteen.join(register(20), true).expect("same base");
     assert_eq!((four.offset, four.step), (0, 4));
-    assert_eq!(four.join(register(64)), Some(four), "a member changes nothing");
+    assert_eq!(four.join(register(64), true), Some(four), "a member changes nothing");
     // A pointer walking down stays anchored where it started.
-    let down = register(0x40).join(register(0x30)).expect("same base");
+    let down = register(0x40).join(register(0x30), true).expect("same base");
     assert_eq!((down.offset, down.step), (0x40, 16));
-    assert_eq!(down.join(register(0x20)), Some(down));
+    assert_eq!(down.join(register(0x20), true), Some(down));
     // A ring: a scaled start from a constant, an advance, and the constant again.
     let start = Location::multiples(root, 16).expect("multiples").shift(0x10);
-    let ring = start.join(start.shift(16)).and_then(|ring| ring.join(Location::new(RegionBase::Global(0x10), root))).expect("one table");
+    let ring = start.join(start.shift(16), true).and_then(|ring| ring.join(Location::new(RegionBase::Global(0x10), root), true)).expect("one table");
     assert_eq!((ring.base, ring.step), (RegionBase::Global(0x10), 16));
     assert!(!ring.residue() && Location::multiples(root, 16).expect("multiples").shift(4).residue());
     // Nothing joins two bases, two arithmetics or two widths.
-    assert_eq!(register(0).join(Location::new(RegionBase::Global(0x10), root)), None);
-    assert_eq!(register(0).join(register(4).truncate(width(4)).and_then(|word| word.sign_extend(root)).expect("extended")), None);
-    assert_eq!(register(0).join(Location::new(REGISTER, width(4))), None);
+    assert_eq!(register(0).join(Location::new(RegionBase::Global(0x10), root), true), None);
+    assert_eq!(register(0).join(register(4).truncate(width(4)).and_then(|word| word.sign_extend(root)).expect("extended"), true), None);
+    assert_eq!(register(0).join(Location::new(REGISTER, width(4)), true), None);
     // A product is a multiple of its constant factor and nothing else is known of it.
     assert_eq!(Location::multiples(root, 1), None);
     assert_eq!(Location::multiples(root, 0x100), Some(Location::new(RegionBase::Global(0), root)));

@@ -211,6 +211,13 @@ pub fn prepare_module<'a>(
         support,
     });
     for (&entry, canonical) in &d.functions {
+        // A declared body is the project's statement, every read in it on
+        // purpose: no view rewrites it, and no receipt stands in for it.
+        if d.is_declared(entry) {
+            functions.insert(entry, canonical.clone());
+            provenance.insert(entry, Provenance::default());
+            continue;
+        }
         let canonical_source = d.provenance.get(&entry)
             .ok_or_else(|| format!("missing provenance for {entry:?}"))?;
         let (mut body, mut source) =

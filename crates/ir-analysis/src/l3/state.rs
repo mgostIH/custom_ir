@@ -194,7 +194,7 @@ pub(crate) fn prepare(
                     .filter_map(|inst| register_width(&inst.op).map(|(r, w)| (r, w.bits())))
                     .collect::<BTreeMap<_, _>>()
             });
-            let compatible = compatible(record, abi, frame).and_then(|()| {
+            let compatible = compatible(record, abi, frame).and_then(|()| bound.bus_admits()).and_then(|()| {
                 let c = &record.contract;
                 if c.parameters.iter().chain(&c.results).any(|b| {
                     widths.get(&RegId(b.register)).is_some_and(|&w| b.width != w)

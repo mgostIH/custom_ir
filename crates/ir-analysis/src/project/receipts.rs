@@ -167,6 +167,19 @@ impl BoundSummary {
     pub(crate) fn scalar_spec(&self) -> Result<&Function, String> {
         self.folded_spec.as_ref().map(|folded| folded.as_ref().unwrap_or(&self.spec)).map_err(Clone::clone)
     }
+
+    /// Whether the receipt's machine claims may stand for the call where it
+    /// is bound: proved under the image's own bus, or touching no memory at
+    /// all, its private stack included. A flat proof address can name a
+    /// device register or a mirror on the GBA bus, so a receipt proved for
+    /// ordinary memory says nothing there about what its accesses do.
+    pub(crate) fn bus_admits(&self) -> Result<(), String> {
+        let f = &self.record.footprint;
+        let touches = !matches!(self.record.contract.stack, SummaryStack::None) || f.unknown_memory_read || f.unknown_memory_write
+            || !f.memory_reads.is_empty() || !f.memory_writes.is_empty() || !f.relative_reads.is_empty() || !f.relative_writes.is_empty();
+        if self.bus_matches || !touches { return Ok(()); }
+        Err("summary memory effects were proved under a different or unbound bus; keep executable call for L2".into())
+    }
 }
 
 /// Owned and read-only; a nonempty collection can only come from checked

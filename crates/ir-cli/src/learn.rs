@@ -289,30 +289,6 @@ fn classify(f: &Function, c: &Contract) -> Result<Helper, String> {
         Helper::Disjoint
     })
 }
-fn read_result(f: &Function, entry: BlockId, reg: u16) -> bool {
-    let mut pending = vec![entry];
-    let mut seen = BTreeSet::new();
-    while let Some(at) = pending.pop() {
-        if !seen.insert(at) {
-            continue;
-        }
-        let b = &f.blocks[at.0 as usize];
-        match b.insts.iter().find_map(|i| {
-            if matches!(i.op, Op::ReadReg(r, _) if r.0 == reg) {
-                Some(true)
-            } else if matches!(i.op, Op::WriteReg(r, _) if r.0 == reg) {
-                Some(false)
-            } else {
-                None
-            }
-        }) {
-            Some(true) => return true,
-            Some(false) => {}
-            None => pending.extend(b.term.edges().map(|e| e.block)),
-        }
-    }
-    false
-}
 #[derive(Clone, Copy)]
 enum Helper {
     Execute,
@@ -428,7 +404,6 @@ impl<'a> Machine<'a> {
         let mut mode = BTreeMap::new();
         let mut predicates = BTreeMap::new();
         let mut dims = BTreeMap::new();
-        let symbolic = axes.iter().any(|(_, d)| matches!(d, Domain::Range(..)));
         let mut pending = p.handlers.clone();
         let mut seen = BTreeSet::new();
         let mut open = BTreeSet::new();
@@ -441,7 +416,7 @@ impl<'a> Machine<'a> {
                 let Term::Call {
                     context,
                     target,
-                    continuation,
+                    ..
                 } = &b.term
                 else {
                     continue;
@@ -470,7 +445,8 @@ impl<'a> Machine<'a> {
                 mode.insert(dest, kind);
                 if matches!(kind, Helper::Execute) {
                     pending.push(dest);
-                } else if symbolic || read_result(f, continuation.block, result) {
+                } else {
+                    // Executed callees may read the result even if the caller never does.
                     let j = *dims.entry(dest).or_insert_with(|| {
                         let j = axes.len();
                         axis_names.push(format!("call_ret@{dest:#x}"));
@@ -536,9 +512,7 @@ impl<'a> Machine<'a> {
                             self.invoke(dest, bus, letter, events, fuel, depth + 1)?
                         }
                         Helper::Disjoint | Helper::Private | Helper::Assumed => {
-                            if let Some(&j) = self.predicates.get(&(pc, at)) {
-                                bus.host.regs.insert(RegId(self.result), letter[j]);
-                            }
+                            bus.host.regs.insert(RegId(self.result), letter[self.predicates[&(pc, at)]]);
                         }
                     }
                 }

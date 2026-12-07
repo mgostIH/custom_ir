@@ -1,6 +1,6 @@
 use arch_common::Lifter;
 use arch_mips::{O32, Vr4300};
-use ir_analysis::{Node, view::IrView, effects::{self, MemoryRegion, RegionBase, SlotBase}, frame::{FrameContract, SlotLifetime}, globals, layout::Layout, slice::{Seed, SliceGraph}};
+use ir_analysis::{Node, view::IrView, effects::{self, MemoryRegion, RegionBase}, frame::{FrameContract, SlotLifetime}, globals, layout::Layout, slice::{Seed, SliceGraph}};
 use ir_report::dossier::Input;
 use ir_core::{
     ast::{BlockId, Function, Op, RegId},
@@ -30,26 +30,26 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
         if unknown { " + unknown" } else { "" }
     )?;
     for r in regions.iter().take(6) {
-        let root = match r.base {
-            RegionBase::Global(a) => format!("{a:#x}"),
-            RegionBase::Stack => "entry $sp".into(),
-            RegionBase::Register(r) => format!("entry {}", reg(r)),
-            RegionBase::Parameter(i) => format!("param[{i}]"),
-            RegionBase::Loaded(cell) => format!("pointer loaded from {:#x}", cell.address),
-            RegionBase::LoadedFrom(slot) => {
-                let root = match slot.base {
-                    SlotBase::Global(a) => format!("{a:#x}"),
-                    SlotBase::Register(r) => format!("entry {}", reg(r)),
-                    SlotBase::Cell(cell) => format!("pointer loaded from {:#x}", cell.address),
-                };
-                let step = if slot.step == 0 { String::new() } else { format!("+{}*k", slot.step) };
-                match slot.arithmetic {
-                    AddressArithmetic::Native => format!("pointer loaded from [{root}{:+}{step}]", slot.offset),
-                    AddressArithmetic::SignExtended { word, outer_offset } =>
-                        format!("pointer loaded from [sext[{word}]({root}{:+}{step}){outer_offset:+}]", slot.offset),
+        // A pointer read through cells shows each cell's own base first.
+        fn region_base(base: RegionBase) -> String {
+            match base {
+                RegionBase::Global(a) => format!("{a:#x}"),
+                RegionBase::Stack => "entry $sp".into(),
+                RegionBase::Register(r) => format!("entry {}", reg(r)),
+                RegionBase::Parameter(i) => format!("param[{i}]"),
+                RegionBase::Loaded(cell) => format!("pointer loaded from {:#x}", cell.address),
+                RegionBase::LoadedFrom(slot) => {
+                    let (root, last) = (region_base(slot.cell().base), slot.last());
+                    let step = if last.step == 0 { String::new() } else { format!("+{}*k", last.step) };
+                    match last.arithmetic {
+                        AddressArithmetic::Native => format!("pointer loaded from [{root}{:+}{step}]", last.offset),
+                        AddressArithmetic::SignExtended { word, outer_offset } =>
+                            format!("pointer loaded from [sext[{word}]({root}{:+}{step}){outer_offset:+}]", last.offset),
+                    }
                 }
             }
-        };
+        }
+        let root = region_base(r.base);
         write!(out, "    ")?;
         if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {
             write!(out, "sext[{word}](")?;
@@ -76,6 +76,7 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
 pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let d = input.discovery;
     let a = input.analysis;
+    input.supplements.write_declared_contracts(out, "  Contract: ")?;
     if let Some(log)=input.supplements.summary {log.write_text(out,a)?;}
     match input.view {
         IrView::FactGuided => {
@@ -107,6 +108,7 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         )?;
+        input.write_declared_dependencies(out, entry, e)?;
         if input.view == IrView::Canonical && input.supplements.summary.is_none() {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(f).map_err(io::Error::other)?)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(f.clone(),

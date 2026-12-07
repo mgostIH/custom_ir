@@ -49,8 +49,10 @@ pub type RegNameFn<'a> = dyn Fn(RegId) -> Option<&'static str> + 'a;
 #[derive(Default)]
 pub struct Supplements<'a> {
     pub names: Option<&'a BTreeMap<Address, String>>,
-    /// Validated image-bound human overlay; does not change analysis results.
+    /// Validated image-bound overlay. Declarations change analysis only when supplied in `declared_contracts`.
     pub project: Option<&'a ir_analysis::project::Project>,
+    /// Index-format contracts for the declarations enabled in this live view, not from `index`.
+    pub declared_contracts: &'a [String],
     /// Matched snapshot for report-only callee evidence in brief output.
     pub index: Option<&'a crate::brief::CalleeIndex>,
     /// Explicit L3 analysis projection. Receipt evidence is not an implicit runtime replacement.
@@ -69,6 +71,20 @@ pub struct Supplements<'a> {
     pub assume_aligned_loads: bool,
     /// Include annotated IR records in the dossier, in the same site namespace.
     pub emit_ir: bool,
+}
+
+impl Supplements<'_> {
+    /// Evidence for a live declared body, independent of any snapshot evidence.
+    pub fn declared_evidence(&self, discovery: &Discovery, entry: Address) -> Option<&str> {
+        if !discovery.is_declared(entry) { return None; }
+        self.project?.contracts.get(&entry).map(|contract| contract.evidence.as_str())
+    }
+
+    /// Write exactly the live declaration contract lines, not assumptions from a snapshot.
+    pub fn write_declared_contracts(&self, out: &mut impl Write, prefix: &str) -> io::Result<()> {
+        for line in self.declared_contracts { writeln!(out, "{prefix}{line}")?; }
+        Ok(())
+    }
 }
 
 /// All borrowed IR, sites and logical observations describe one guest address space.
@@ -93,6 +109,30 @@ pub struct Input<'a> {
     pub frame: FrameContract,
     pub limits: Limits,
     pub supplements: Supplements<'a>,
+}
+
+impl Input<'_> {
+    /// Declared bodies actually used by this function's analysis, including its own.
+    pub fn declared_dependencies<'a>(&'a self, entry: Address, effects: &'a effects::Effects)
+        -> impl Iterator<Item = (Address, &'a str)> + 'a {
+        (!self.supplements.declared_contracts.is_empty()).then_some(entry).into_iter().flat_map(move |entry| {
+            std::iter::once(entry)
+                .chain(effects.transitive_callees.iter().copied().filter(move |&callee| callee != entry))
+        })
+            .filter_map(|at| {
+                self.supplements.declared_evidence(self.discovery, at).map(|evidence| (at, evidence))
+            })
+    }
+
+    /// Mark live effects that rely on a declaration, naming the declaration and its evidence.
+    pub fn write_declared_dependencies(&self, out: &mut impl Write, entry: Address, effects: &effects::Effects)
+        -> io::Result<()> {
+        for (at, evidence) in self.declared_dependencies(entry, effects) {
+            let via = if at == entry { "" } else { " via callee" };
+            writeln!(out, "  declared-contract{via} {}: {evidence}", ir_analysis::Pc::from(at))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -234,6 +274,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
                 && input.frame == FrameContract::AbiPrivateLocals,
             "private_stack_mem2reg": matches!(input.view, IrView::Clean { private_stack: true, .. })
                 .then_some(ir_analysis::view::PRIVATE_STACK_CONTRACT),
+            "declared_callee_bodies": input.supplements.declared_contracts,
             "frame": frame_contract(input.frame),
             "frame_isolation": match input.frame {
                 FrameContract::AbiPrivateLocals => "ABI-conforming calls and unrelated ordinary stores cannot alias proved private allocated locals outside the call home area; no unmodeled call-accessible stack storage; conforming callees do not clobber the caller's prologue return-address or callee-saved spill slots through an unrelated lower-local pointer",

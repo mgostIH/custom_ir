@@ -8,6 +8,7 @@ use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, Binary
 
 mod lookup;
 mod reach;
+mod unknown;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Direction {
@@ -117,6 +118,12 @@ impl Index {
                     return Err("--stats takes no argument".into());
                 }
                 self.stats(&globals::synthesize(self)?, &mut out)
+            }
+            "--unknown-causes" => {
+                if arg.is_some() {
+                    return Err("--unknown-causes takes no argument".into());
+                }
+                unknown::render(self, &names, &mut out)
             }
             "--indirect-sites" => {
                 let focus = arg.map(|s| self.select_function(&names, s, names.indexed_functions())).transpose()?;

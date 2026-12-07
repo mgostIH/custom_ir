@@ -367,6 +367,7 @@ fn supported(op: &Op, packs: RulePacks) -> bool {
         | Op::ReadMem(_)
         | Op::WriteMem(_)
         | Op::ReadInput(..)
+        | Op::Havoc(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

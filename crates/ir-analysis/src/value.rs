@@ -78,11 +78,20 @@ pub struct ReturnValues {
     /// unsigned remainder by the value `divisor` had at entry, so one below
     /// that value wherever it is not zero.
     remainders: Vec<(RegId, RegId)>,
+    /// No path leaves the function: it has no reachable return, trap exit or
+    /// unresolved transfer, and no unmodeled instruction. A caller's
+    /// continuation after a call to it is unreachable.
+    never: bool,
 }
 
 impl ReturnValues {
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.remainders.is_empty()
+        self.values.is_empty() && self.remainders.is_empty() && !self.never
+    }
+
+    /// Whether no call of the function ever comes back (see the field).
+    pub fn never(&self) -> bool {
+        self.never
     }
 
     pub fn mode(&self) -> Option<bool> {
@@ -143,6 +152,12 @@ impl<'a> Assumptions<'a, '_> {
         if !matches!(term, Term::Call { .. }) { return None; }
         Some((term, self.call_registers?))
     }
+
+    /// Whether `block` calls code proved never to come back: its
+    /// continuation is then not reached from it.
+    fn ends_for_good(self, f: &Function, block: usize) -> bool {
+        self.after_call(f, block).and_then(|(term, facts)| facts.returns?.at(term)).is_some_and(ReturnValues::never)
+    }
 }
 
 #[derive(Default)]
@@ -186,6 +201,9 @@ pub struct ValueAnalysis {
     dominance: Vec<Range<usize>>,
     order: Vec<usize>,
     exits: Vec<Option<State>>,
+    /// Call blocks whose callee never comes back: their continuation edge
+    /// is not taken from them.
+    ended: Vec<bool>,
     /// Full scalar copies only: the store dominates the reload, the bytes are
     /// private and aligned, and neither representation nor endianness changes.
     pub(crate) spill_copies: FxHashMap<ValueId, ValueId>,
@@ -208,9 +226,15 @@ impl ValueAnalysis {
 
     pub fn reachable_edge(&self, f: &Function, from: BlockId, index: usize) -> bool {
         let block = from.0 as usize;
-        self.exits[block].as_ref().is_some_and(|env| {
+        !self.ended[block] && self.exits[block].as_ref().is_some_and(|env| {
             self.outgoing(f, &f.blocks[block], env).nth(index).is_some_and(|(_, guard)| guard.is_some())
         })
+    }
+
+    /// Whether `block` calls code that never comes back, so that its
+    /// continuation is not taken from it.
+    pub(crate) fn ends(&self, block: BlockId) -> bool {
+        self.ended.get(block.0 as usize).is_some_and(|&ended| ended)
     }
 
     /// The register's value at the block terminator, before any transfer effect.
@@ -1033,7 +1057,12 @@ pub(crate) fn return_values(
 ) -> ReturnValues {
     let mut joined: Option<std::collections::BTreeMap<RegId, AbsVal>> = None;
     let mut remainders: Option<Vec<(RegId, RegId)>> = None;
-    let divides = f.blocks.iter().flat_map(|b| &b.insts).any(|inst| inst.op == Op::Binary(Binary::URem));
+    let mut trapped = false;
+    // A call whose continuation is taken may come back, or leave through a
+    // transfer of the callee's own that is not a return. One to a callee
+    // that never comes back takes no continuation.
+    let mut called = false;
+    let divisors = remainder_divisors(f);
     for (n, body) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
         let Some(state) = ranges.exits[n].as_ref() else { continue };
@@ -1054,13 +1083,24 @@ pub(crate) fn return_values(
                     continue;
                 }
             }
-            Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => continue,
+            Term::TrapExit(_) => {
+                trapped = true;
+                continue;
+            }
+            Term::Call { .. } => {
+                called |= ranges.reachable_edge(f, block, 0);
+                continue;
+            }
+            Term::Jump(_) | Term::BranchIf { .. } => continue,
         }
-        let found = if divides { remainders_at(f, abi, state) } else { Vec::new() };
-        remainders = Some(match remainders {
-            Some(prior) => prior.into_iter().filter(|pair| found.contains(pair)).collect(),
-            None => found,
-        });
+        // Every return must agree; once two disagree, nothing is left to find.
+        if remainders.as_ref().is_none_or(|prior| !prior.is_empty()) {
+            let found = remainders_at(&divisors, abi, state);
+            remainders = Some(match remainders {
+                Some(prior) => prior.into_iter().filter(|pair| found.contains(pair)).collect(),
+                None => found,
+            });
+        }
         let at_exit = |value: RegisterValue| ranges.register_value(&state.values, value, &[None; 4]);
         if let Some(prior) = &mut joined {
             prior.retain(|reg, value| {
@@ -1077,37 +1117,61 @@ pub(crate) fn return_values(
                 .collect());
         }
     }
-    // No reachable return proves nothing about a continuation: export no value.
-    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect(), remainders: remainders.unwrap_or_default() }
+    // No reachable return proves nothing about a continuation: export no
+    // value. With no trap exit either, and no call that may come back,
+    // nothing comes back at all.
+    let never = joined.is_none() && !trapped && !called;
+    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect(), remainders: remainders.unwrap_or_default(), never }
 }
 
-/// The registers that hold, where `state` leaves a block, an unsigned
-/// remainder whose divisor is the entry value of a register: sorted
-/// `(result, divisor)` pairs.
-fn remainders_at(f: &Function, abi: &Abi<'_>, state: &State) -> Vec<(RegId, RegId)> {
-    let entry = &f.blocks[0];
+/// The unsigned remainders `f` computes by the entry value of a register:
+/// each `urem` result, with the register whose entry value is its divisor.
+/// An entry value is a read in the entry block (which nothing re-enters)
+/// before anything there writes or clobbers that register.
+fn remainder_divisors(f: &Function) -> FxHashMap<ValueId, RegId> {
+    let mut divisors = FxHashMap::default();
+    let mut urems = f.blocks.iter().flat_map(|b| &b.insts).filter(|inst| inst.op == Op::Binary(Binary::URem)).peekable();
     // The entry block runs once, before anything else: nothing transfers back to it.
-    let reentered = f.blocks.iter().any(|b| match &b.term {
+    let reentered = || f.blocks.iter().any(|b| match &b.term {
         Term::Jump(target) => target.block == BlockId(0),
         Term::BranchIf { yes, no, .. } => yes.block == BlockId(0) || no.block == BlockId(0),
         Term::Call { continuation, .. } => continuation.block == BlockId(0),
         Term::Return(_) | Term::IndirectJump { .. } | Term::TrapExit(_) => false,
     });
-    let entry_register = |operand: &Operand| {
-        let Operand::Value(id) = operand else { return None };
-        let at = entry.insts.iter().position(|inst| inst.results.first().is_some_and(|result| result.id == *id))?;
-        let Op::ReadReg(reg, _) = entry.insts[at].op else { return None };
-        let untouched = entry.insts[..at].iter().all(|inst| !matches!(inst.op, Op::WriteReg(written, _) if written == reg)
-            && MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Clobber);
-        (untouched && !reentered).then_some(reg)
-    };
+    if urems.peek().is_none() || reentered() {
+        return divisors;
+    }
+    let mut entry_reads = FxHashMap::default();
+    let mut written = std::collections::BTreeSet::new();
+    for inst in &f.blocks[0].insts {
+        if let Op::ReadReg(reg, _) = inst.op {
+            if !written.contains(&reg) { entry_reads.insert(inst.results[0].id, reg); }
+        } else if let Op::WriteReg(reg, _) = inst.op {
+            written.insert(reg);
+        } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+            break;
+        }
+    }
+    for inst in urems {
+        if let (Some(result), Operand::Value(divisor)) = (inst.results.first(), &inst.args[1])
+            && let Some(&reg) = entry_reads.get(divisor)
+        {
+            divisors.insert(result.id, reg);
+        }
+    }
+    divisors
+}
+
+/// The registers that hold, where `state` leaves a block, one of the
+/// remainders `divisors` describes: sorted `(result, divisor)` pairs.
+fn remainders_at(divisors: &FxHashMap<ValueId, RegId>, abi: &Abi<'_>, state: &State) -> Vec<(RegId, RegId)> {
+    if divisors.is_empty() {
+        return Vec::new();
+    }
     let mut found: Vec<_> = state.registers.iter()
         .filter(|&(&reg, _)| reg != abi.stack_pointer && Some(reg) != abi.program_counter)
-        .filter_map(|(&reg, value)| {
-            let id = value.alias?;
-            let inst = f.blocks.iter().flat_map(|b| &b.insts).find(|inst| inst.results.first().is_some_and(|result| result.id == id))?;
-            (inst.op == Op::Binary(Binary::URem)).then(|| entry_register(&inst.args[1])).flatten().map(|divisor| (reg, divisor))
-        }).collect();
+        .filter_map(|(&reg, value)| Some((reg, *divisors.get(&value.alias?)?)))
+        .collect();
     found.sort_unstable();
     found
 }
@@ -1286,6 +1350,7 @@ fn analyze_with_budget(
         dominance,
         order: Vec::new(),
         exits: vec![None; n],
+        ended: (0..n).map(|block| assumptions.ends_for_good(f, block)).collect(),
         spill_copies: FxHashMap::default(),
     };
     let mut entries = vec![None; n];
@@ -1309,6 +1374,7 @@ fn analyze_with_budget(
         for (edge, guard) in analysis.outgoing(f, body, &env) {
             budget.spend(1)?;
             let Some(guard) = guard else { continue };
+            if assumptions.ends_for_good(f, block) { continue; }
             let to = edge.block.0 as usize;
             // Removing edges backwards in DFS reverse postorder leaves an
             // acyclic graph. Give each target a few changing backedge joins
@@ -1389,6 +1455,7 @@ fn narrow(
         for (edge, guard) in analysis.outgoing(f, &f.blocks[block], env) {
             budget.spend(1)?;
             let Some(guard) = guard else { continue };
+            if assumptions.ends_for_good(f, block) { continue; }
             let to = edge.block.0 as usize;
             analysis.merge(
                 to,

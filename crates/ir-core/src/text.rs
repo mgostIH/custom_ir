@@ -19,7 +19,7 @@ use crate::span::Span;
 /// definition order. An undefined `bbN` denotes the raw block index `N`.
 ///
 /// Operation attributes are positional, for example `extract[8, bv16]`, `lane_map[bv8, add]`,
-/// `read_reg[4, bv32]`, `read_mem[bv32, le, align=4]`, and `read_input[4, bv1]`.
+/// `read_reg[4, bv32]`, `read_mem[bv32, le, align=4]`, `read_input[4, bv1]` and `havoc[bv8]`.
 ///
 /// `trap` and `trap_exit` accept `unimplemented`, `fp_subnormal`, or `fp_rounding_mode`;
 /// `barrier` accepts `fence`. A decimal reason always denotes an architecture-specific code.
@@ -617,6 +617,7 @@ impl<'a> Parser<'a> {
                 let (id, width) = self.brackets(Self::number_width)?;
                 Op::ReadInput(id, width)
             }
+            "havoc" => Op::Havoc(self.brackets(Self::width)?),
             "trap" => Op::Trap(self.brackets(Self::trap_reason)?),
             "barrier" => Op::Barrier(self.brackets(Self::barrier_reason)?),
             "device_read" | "device_write" => {
@@ -1104,6 +1105,7 @@ fn instruction(
             access(f, attrs)?;
         }
         Op::ReadInput(id, width) => write!(f, "read_input[{id}, {width}]")?,
+        Op::Havoc(width) => write!(f, "havoc[{width}]")?,
         Op::Trap(reason) => write!(f, "trap[{reason}]")?,
         Op::Barrier(reason) => write!(f, "barrier[{reason}]")?,
         Op::DeviceRead(device, width) => write!(f, "device_read[{device}, {width}]")?,

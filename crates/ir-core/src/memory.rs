@@ -36,7 +36,9 @@ impl MemoryContract {
             Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
                 RegisterEffect::Clobber
             }
-            Op::ReadReg(..)
+            // Nothing happens that a host could see, and nothing can fault.
+            Op::Havoc(_)
+            | Op::ReadReg(..)
             | Op::WriteReg(..)
             | Op::Const(_)
             | Op::Unary(_)

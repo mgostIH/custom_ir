@@ -79,6 +79,130 @@ fn summary(index: &[FunctionSummary], pc: u64) -> &FunctionSummary {
     index.iter().find(|f| f.entry == Pc::from(at(pc))).expect("function summary")
 }
 
+const UNKNOWN_WRITER: &str = "fn @writer() -> () {
+    entry:
+        %a: bv32 = read_input[1, bv32]
+        %b: bv32 = read_input[2, bv32]
+        %address: bv32 = mul %a, %b
+        write_mem[bv8, le, align=1] %address, 0:bv8
+        ret
+}";
+
+#[test]
+fn unknown_causes_record_a_non_affine_write() -> Result<(), String> {
+    let (functions, _) = whole::build(&BTreeMap::from([named(CALLEE, "writer")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(CALLEE, UNKNOWN_WRITER)]))?;
+    let writer = summary(&functions, CALLEE);
+    assert!(writer.effects.unknown_write);
+    assert!(writer.unknown_causes.read.is_empty());
+    assert_eq!(writer.unknown_causes.write.iter().collect::<Vec<_>>(), [ir_index::UnknownCause::NonAffineAddress]);
+    Ok(())
+}
+
+fn cause_index(functions: Vec<FunctionSummary>) -> Index {
+    Index { header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(),
+        view: "canonical".into(), contracts: vec![] }, functions, ..Index::default() }
+}
+
+#[test]
+fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), String> {
+    let caller = "fn @caller() -> () {
+        entry: call 0:bv32, 8192:bv32, another
+        another: call 0:bv32, 8192:bv32, done
+        done: ret
+    }";
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "writer")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, UNKNOWN_WRITER)]))?;
+    let index = cause_index(functions);
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let wire = String::from_utf8(bytes).expect("NDJSON");
+    let cold = Index::read(wire.as_bytes())?;
+    let caller = summary(&cold.functions, MAIN);
+    assert!(caller.effects.unknown_write && caller.unknown_causes.is_empty());
+    assert!(caller.calls.iter().any(|e| e.target == at(CALLEE).into()));
+    let mut report = Vec::new();
+    cold.query("--unknown-causes", None, &mut report)?;
+    let report = String::from_utf8(report).expect("text");
+    println!("{report}");
+    for line in ["Unknown writes: 2 blocked functions (0 unattributed)",
+        "non_affine_address: 2 distinct consumers", "writer@0x2000/ctx0: non_affine_address (2 consumers)"]
+    {
+        assert!(report.contains(line), "missing {line:?}: {report}");
+    }
+    let old_wire = wire.replacen("\"version\":9", "\"version\":8", 1);
+    assert!(Index::read(old_wire.as_bytes()).expect_err("V9 evidence in V8").contains("cannot carry unknown memory causes"));
+    let old_wire = old_wire.replace(",\"unknown_causes\":{\"write\":[\"non_affine_address\"]}", "");
+    let old = Index::read(old_wire.as_bytes())?;
+    let mut report = Vec::new();
+    old.query("--unknown-causes", None, &mut report)?;
+    assert!(String::from_utf8(report).expect("text").contains("snapshot cannot attribute unknown memory causes"));
+    Ok(())
+}
+
+#[test]
+fn unknown_causes_record_export_truncation_without_an_unknown_body() -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut writer = "fn @many() -> () {\nentry:\n".to_owned();
+    for n in 0..129 {
+        writeln!(writer, "write_mem[bv8, le, align=1] {}:bv32, 1:bv8", 0x0200_0000 + n * 4).expect("string");
+    }
+    writer.push_str("ret\n}");
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "many")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, CALLER), (CALLEE, &writer)]))?;
+    let leaf = summary(&functions, CALLEE);
+    assert!(!leaf.effects.unknown_write);
+    assert_eq!(leaf.unknown_causes.write.iter().collect::<Vec<_>>(), [ir_index::UnknownCause::ExportTruncation]);
+    let caller = summary(&functions, MAIN);
+    assert!(caller.effects.unknown_write && caller.unknown_causes.is_empty());
+    let mut report = Vec::new();
+    cause_index(functions).query("--unknown-causes", None, &mut report)?;
+    let report = String::from_utf8(report).expect("text");
+    assert!(report.contains("many@0x2000/ctx0: export_truncation (1 consumers)"), "{report}");
+    Ok(())
+}
+
+#[test]
+fn unknown_causes_distinguish_load_depth_and_origin_set_caps() -> Result<(), String> {
+    let deep = "fn @deep() -> () {
+        entry:
+            %a: bv32 = read_mem[bv32, le, align=4] 0x02000000:bv32
+            %b: bv32 = read_mem[bv32, le, align=4] %a
+            %c: bv32 = read_mem[bv32, le, align=4] %b
+            %d: bv32 = read_mem[bv32, le, align=4] %c
+            write_mem[bv8, le, align=1] %d, 0:bv8
+            ret
+    }";
+    let wide = "fn @wide() -> () {
+        entry:
+            %a: bv32 = read_reg[0, bv32]
+            %b: bv32 = read_reg[1, bv32]
+            %c: bv32 = read_reg[2, bv32]
+            %d: bv32 = read_reg[3, bv32]
+            %e: bv32 = read_reg[13, bv32]
+            %x: bv1 = read_input[1, bv1]
+            %y: bv1 = read_input[2, bv1]
+            %z: bv1 = read_input[3, bv1]
+            %t: bv1 = read_input[4, bv1]
+            %ab: bv32 = select %x, %a, %b
+            %cd: bv32 = select %y, %c, %d
+            %abcd: bv32 = select %z, %ab, %cd
+            %abcde: bv32 = select %t, %abcd, %e
+            jump after(%abcde)
+        after(%ptr: bv32):
+            write_mem[bv8, le, align=1] %ptr, 0:bv8
+            ret
+    }";
+    let (rows, _) = whole::build(&BTreeMap::from([named(MAIN, "deep"), named(CALLEE, "wide")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, deep), (CALLEE, wide)]))?;
+    for (pc, cause) in [(MAIN, ir_index::UnknownCause::LoadDepthLimit), (CALLEE, ir_index::UnknownCause::OriginSetLimit)] {
+        let row = summary(&rows, pc);
+        assert!(row.effects.unknown_write);
+        assert_eq!(row.unknown_causes.write.iter().collect::<Vec<_>>(), [cause], "{row:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(), String> {
     let leaf = "fn @fixed() -> () {
@@ -1581,7 +1705,9 @@ const SELECTOR: &str = "fn @select() -> () {
     loose:
         %inner: bv32 = read_mem[bv32, le, align=4] %p
         %deep: bv32 = read_mem[bv32, le, align=4] %inner
-        write_mem[bv8, le, align=1] %deep, 0:bv8
+        %deeper: bv32 = read_mem[bv32, le, align=4] %deep
+        %deepest: bv32 = read_mem[bv32, le, align=4] %deeper
+        write_mem[bv8, le, align=1] %deepest, 0:bv8
         ret
 }";
 
@@ -1633,8 +1759,8 @@ fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
     // Selector 1 reaches the write and the read through `r2`, which is real there.
     assert_eq!(touches(0x1100), BTreeSet::from([(OBJECT, 8, true, 16), (STALE, 16, false, 8)]));
     assert_eq!(flags(0x1100), (false, false));
-    // Selector 2 reaches the store through a pointer two loads from the
-    // argument: it stays unknown.
+    // Selector 2 reaches the store through a pointer four loads from the
+    // argument, past the load depth: it stays unknown.
     assert_eq!(touches(0x1200), BTreeSet::from([(OBJECT, 0, false, 32)]));
     assert_eq!(flags(0x1200), (false, true));
     // No constant, or a value that is one of two: the whole callee.
@@ -1707,7 +1833,9 @@ fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() ->
     write:
         %inner: bv32 = read_mem[bv32, le, align=4] %obj
         %deep: bv32 = read_mem[bv32, le, align=4] %inner
-        write_mem[bv8, le, align=1] %deep, 0:bv8
+        %deeper: bv32 = read_mem[bv32, le, align=4] %deep
+        %deepest: bv32 = read_mem[bv32, le, align=4] %deeper
+        write_mem[bv8, le, align=1] %deepest, 0:bv8
         ret
     }";
     let helper = "fn @clobber() -> () { entry:
@@ -1982,7 +2110,7 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
     let contract = CalleeContract {
         address: Pc::from(at(CALLEE)), evidence: "test firmware call".into(), reads: vec![0, 1], writes: vec![0, 1, 3],
         must_write: vec![0], memory_reads: DeclaredMemory::Ranges(vec![DeclaredRange::Walk(DeclaredWalk { walk: 0 })]),
-        memory_writes: DeclaredMemory::None, returns: vec![DeclaredReturn { register: 0, max: None, remainder_by: Some(1) }],
+        memory_writes: DeclaredMemory::None, returns: vec![DeclaredReturn { register: 0, max: None, remainder_by: Some(1) }], noreturn: false,
     };
     let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
     let programs = [(MAIN, caller), (CALLEE, trapping)];
@@ -2021,6 +2149,244 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
     Ok(())
 }
 
+/// x86-64's `RET` pops the address `CALL` pushed; a declared body returns
+/// with a bare `ret`, and its proof that it keeps the stack pointer would
+/// leave every caller's continuation eight bytes low. No such build runs.
+#[test]
+fn declared_bodies_are_refused_where_the_return_pops_the_stack() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
+    let contract = CalleeContract {
+        address: Pc::from(at(CALLEE)), evidence: "test host call".into(), reads: vec![], writes: vec![0], must_write: vec![0],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: false,
+    };
+    let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B64, &|_| Some(ir_core::ast::Width::B64))?)]);
+    let programs = [(MAIN, "fn @main() -> () {\n  entry:\n    call 0:bv64, 8192:bv64, back\n  back:\n    ret\n}")];
+    let entries = BTreeMap::from([named(MAIN, "main")]);
+    let error = whole::build_with_options(&entries, &arch_x86::SYSV, &[], Limits::default(),
+        whole::BuildOptions { declared: Some(&declared), ..Default::default() }, |entry| root(entry, &programs))
+        .err().ok_or("a declared body on an ABI whose return pops was analyzed")?;
+    assert!(error.contains("moves the stack pointer by 8 bytes"), "{error}");
+    Ok(())
+}
+
+/// A getter returns a byte of a field array: the pointer read from a cell,
+/// displaced, plus a flag number divided by eight. Its row names that as a
+/// bounded step-one place, and a caller reading through what it returns
+/// reads somewhere described.
+#[test]
+fn a_returned_byte_of_a_bounded_index_is_a_bounded_place() -> Result<(), String> {
+    let getter = format!("fn @flag_pointer() -> () {{
+    entry:
+        %id: bv32 = read_reg[0, bv32]
+        %low: bv32 = and %id, 0x3fff:bv32
+        %byte: bv32 = lshr %low, 3:bv32
+        %base: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+        %field: bv32 = add %base, 0x1270:bv32
+        %at: bv32 = add %field, %byte
+        write_reg[0, bv32] %at
+        ret
+    }}");
+    let reader = "fn @flag() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, back
+    back:
+        %p: bv32 = read_reg[0, bv32]
+        %v: bv8 = read_mem[bv8, le, align=1] %p
+        ret
+    }";
+    let programs = [(MAIN, reader), (CALLEE, getter.as_str())];
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "flag")]), &AAPCS, &[], Limits::default(),
+        |entry| root(entry, &programs))?;
+    let origin = summary(&functions, CALLEE).return_origins.iter().find(|origin| origin.register == 0).ok_or("no return place")?;
+    assert_eq!(origin.places.len(), 1, "{origin:?}");
+    let place = &origin.places[0];
+    assert_eq!((place.root, place.base, place.offset, place.stride, place.bounds),
+        (ir_index::PlaceRoot::LoadedWord, CELL, 0x1270, 1, Some((0, 2047))), "{place:?}");
+    assert!(!summary(&functions, MAIN).effects.unknown_read);
+    Ok(())
+}
+
+/// A declared body that never returns: the caller's code after the call
+/// never runs, so its unknown write is no effect of the caller. Lifted, the
+/// callee's unmodeled instruction may be what returns, and the write counts.
+#[test]
+fn a_declared_body_that_never_returns_ends_its_callers_path() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
+    let contract = CalleeContract {
+        address: Pc::from(at(CALLEE)), evidence: "test reset".into(), reads: vec![], writes: vec![], must_write: vec![],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: true,
+    };
+    let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
+    let caller = "fn @caller() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, back
+    back:
+        %x: bv32 = read_reg[2, bv32]
+        %anywhere: bv32 = mul %x, %x
+        write_mem[bv32, le, align=4] %anywhere, %x
+        ret
+    }";
+    let programs = [(MAIN, caller), (CALLEE, "fn @firmware() -> () { entry: trap_exit[unimplemented] }")];
+    let entries = BTreeMap::from([named(MAIN, "caller")]);
+    let build = |declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, &programs));
+    assert!(summary(&build(None)?.0, MAIN).effects.unknown_write);
+    let (functions, _) = build(Some(&declared))?;
+    let row = summary(&functions, MAIN);
+    assert!(row.declared && !row.effects.unknown_write, "{:?}", row.effects);
+    assert!(summary(&functions, CALLEE).declared_here);
+    Ok(())
+}
+
+/// A wrapper with no return of its own never comes back only when each call
+/// it makes is to code that never does: after a call to a declared reset,
+/// its caller's write is unreachable; after a call to code that may leave
+/// by a jump of its own (to the caller's continuation, say), it is not.
+#[test]
+fn a_wrapper_never_returns_only_through_callees_that_never_do() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
+    let contract = CalleeContract {
+        address: Pc::from(at(CALLEE)), evidence: "test reset".into(), reads: vec![], writes: vec![], must_write: vec![],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: true,
+    };
+    let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
+    let caller = "fn @caller() -> () {
+    entry:
+        call 0:bv32, 12288:bv32, back
+    back:
+        %x: bv32 = read_reg[2, bv32]
+        write_mem[bv32, le, align=4] 0x03000000:bv32, %x
+        ret
+    }";
+    let wrapper = "fn @wrapper() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, spin
+    spin:
+        jump spin
+    }";
+    let leaving = "fn @leaving() -> () {
+    entry:
+        %to: bv32 = read_reg[4, bv32]
+        indirect_jump 0:bv32, %to
+    }";
+    let entries = BTreeMap::from([named(MAIN, "caller")]);
+    let build = |programs: &[(u64, &str)], declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, programs));
+    let stores = |functions: &[FunctionSummary]| summary(functions, MAIN).accesses.iter().any(|access| access.base == 0x0300_0000);
+    let (functions, _) = build(&[(MAIN, caller), (OTHER, wrapper), (CALLEE, "fn @firmware() -> () { entry: trap_exit[unimplemented] }")], Some(&declared))?;
+    assert!(!stores(&functions), "past a wrapper of a reset");
+    let (functions, _) = build(&[(MAIN, caller), (OTHER, wrapper), (CALLEE, leaving)], None)?;
+    assert!(stores(&functions), "past a wrapper of code that may jump anywhere");
+    Ok(())
+}
+
+/// A call to a declared reset is one of three ways into a join whose sum is
+/// a pointer and a number on one way and a number and a table on another.
+/// What the call's way would pass never arrives: the pointer the join takes,
+/// and the sum taken on each way in, are those of the other ways alone.
+/// Lifted, the callee may return, and the join writes wherever that way says.
+#[test]
+fn a_join_past_a_call_that_never_returns_is_entered_the_other_way_only() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
+    let contract = CalleeContract {
+        address: Pc::from(at(CALLEE)), evidence: "test reset".into(), reads: vec![], writes: vec![], must_write: vec![],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: true,
+    };
+    let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
+    const TABLE: u64 = 0x0200_0000;
+    let caller = format!("fn @caller() -> () {{
+    entry:
+        %id: bv32 = read_reg[0, bv32]
+        %low: bv32 = and %id, 0x3fff:bv32
+        %c: bv1 = extract[14, bv1] %id
+        br_if %c, reset, flags
+    flags:
+        %base: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+        %big: bv1 = ult 0x1fff:bv32, %low
+        br_if %big, special, saved
+    saved:
+        %byte: bv32 = lshr %low, 3:bv32
+        %field: bv32 = add %byte, 0x1270:bv32
+        jump at(%base, %field, %base)
+    special:
+        %rest: bv32 = add %low, 0xffffe000:bv32
+        %index: bv32 = lshr %rest, 3:bv32
+        jump at(%index, {TABLE}:bv32, %base)
+    reset:
+        %x: bv32 = read_reg[2, bv32]
+        %wild: bv32 = mul %x, %x
+        call 0:bv32, 8192:bv32, at(%wild, 0:bv32, %wild)
+    at(%a: bv32, %b: bv32, %q: bv32):
+        %p: bv32 = add %a, %b
+        write_mem[bv8, le, align=1] %p, 0:bv8
+        write_mem[bv32, le, align=4] %q, 0:bv32
+        ret
+    }}");
+    let programs = [(MAIN, caller.as_str()), (CALLEE, "fn @firmware() -> () { entry: trap_exit[unimplemented] }")];
+    let entries = BTreeMap::from([named(MAIN, "caller")]);
+    let build = |declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, &programs));
+    assert!(summary(&build(None)?.0, MAIN).effects.unknown_write);
+    let (functions, _) = build(Some(&declared))?;
+    assert!(!summary(&functions, MAIN).effects.unknown_write);
+    Ok(())
+}
+
+/// The callee returns a remainder by its r1, then reuses r1; the wrapper
+/// branches on that remainder, and only the far arm writes somewhere
+/// unknown. Planning asks for r1 constants (the wrapper also branches on the
+/// r1 the call leaves, which planning cannot tell from its entry value). The
+/// caller's r1 = 4 bounds the remainder below 4, so the summary for that
+/// constant has no unknown write: the constant decides a branch only through
+/// what the callee returns.
+#[test]
+fn a_constant_divisor_decides_a_branch_through_a_callee_remainder() -> Result<(), String> {
+    let modulo = "fn @modulo() -> () {
+    entry:
+        %a: bv32 = read_reg[0, bv32]
+        %b: bv32 = read_reg[1, bv32]
+        %r: bv32 = urem %a, %b
+        write_reg[0, bv32] %r
+        write_reg[1, bv32] %a
+        ret
+    }";
+    let wrapper = "fn @wrapper() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, after
+    after:
+        %r: bv32 = read_reg[0, bv32]
+        %small: bv1 = ult %r, 4:bv32
+        br_if %small, near, far
+    near:
+        %q: bv32 = read_reg[1, bv32]
+        %zero: bv1 = eq %q, 0:bv32
+        br_if %zero, store, done
+    store:
+        write_mem[bv32, le, align=4] 50331648:bv32, %r
+        ret
+    done:
+        ret
+    far:
+        %x: bv32 = read_reg[2, bv32]
+        %anywhere: bv32 = mul %x, %x
+        write_mem[bv32, le, align=4] %anywhere, %r
+        ret
+    }";
+    let main = "fn @main() -> () {
+    entry:
+        write_reg[1, bv32] 4:bv32
+        call 0:bv32, 12288:bv32, back
+    back:
+        ret
+    }";
+    let programs = [(MAIN, main), (CALLEE, modulo), (OTHER, wrapper)];
+    let (functions, _) = whole::build_with_options(&BTreeMap::from([named(MAIN, "main")]), &AAPCS, &[], Limits::default(),
+        whole::BuildOptions::default(), |entry| root(entry, &programs))?;
+    assert!(summary(&functions, OTHER).effects.unknown_write);
+    assert!(!summary(&functions, MAIN).effects.unknown_write, "the constant rules out the far arm");
+    Ok(())
+}
+
 #[test]
 fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_body() -> Result<(), String> {
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory, DeclaredReturn};
@@ -2055,7 +2421,7 @@ fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_bod
     let contract = CalleeContract {
         address: Pc::from(at(CALLEE)), evidence: "test firmware call".into(), reads: vec![], writes: vec![0], must_write: vec![0],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None,
-        returns: vec![DeclaredReturn { register: 0, max: Some(0), remainder_by: None }],
+        returns: vec![DeclaredReturn { register: 0, max: Some(0), remainder_by: None }], noreturn: false,
     };
     let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
     let programs = [(MAIN, main), (CALLEE, trapping), (OTHER, wrapper)];

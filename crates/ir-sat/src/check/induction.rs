@@ -400,6 +400,8 @@ fn build(
                         Ok(words) => words,
                         Err(_) => return stopped(Unknown::Unsupported),
                     },
+                    // Any value, run by no executor: no replay could check a verdict through it.
+                    Op::Havoc(_) => return stopped(Unknown::Unsupported),
                     Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
                     Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                         if matches!(

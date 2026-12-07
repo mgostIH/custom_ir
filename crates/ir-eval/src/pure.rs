@@ -103,6 +103,7 @@ pub fn eval_pure(op: &Op, args: &[&Bits], out: &mut Vec<Bits>) -> Result<(), Pur
         | Op::Barrier(_)
         | Op::DeviceRead(..)
         | Op::DeviceWrite(..) => return Err("architectural operation is not pure".into()),
+        Op::Havoc(_) => return Err("havoc has no execution: it stands for any value, and only analyses assume it".into()),
     };
     out.push(result);
     Ok(())

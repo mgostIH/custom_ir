@@ -61,6 +61,9 @@ pub fn equivalence_with_contract(
                         "SMT exporter supports bitvector operations, not floating point".into(),
                     );
                 }
+                Op::Havoc(_) => {
+                    return Err("SMT exporter compares executions; havoc leaves a value no execution determines".into());
+                }
                 Op::ReadReg(id, width) | Op::WriteReg(id, width) => {
                     if regs.insert(id, width).is_some_and(|prior| prior != width) {
                         return Err(format!(
@@ -461,6 +464,7 @@ fn lower<'f>(
                     Op::DeviceWrite(id, width) => Tag::DeviceWrite(id, width),
                     Op::Trap(reason) => Tag::Trap(reason),
                     Op::Barrier(kind) => Tag::Barrier(kind),
+                    Op::Havoc(_) => unreachable!("havoc rejected before encoding"),
                     Op::Const(_)
                     | Op::Unary(_)
                     | Op::Binary(_)
@@ -705,6 +709,7 @@ fn pure(smt: &mut Smt, values: &Values<'_>, inst: &Inst, args: &mut [Value]) {
             byte_select(smt, &args[0], &args[1])
         }
         Op::Fp(_) => unreachable!("floating point rejected before bitvector encoding"),
+        Op::Havoc(_) => unreachable!("havoc rejected before encoding"),
         Op::ReadReg(..)
         | Op::WriteReg(..)
         | Op::ReadMem(_)

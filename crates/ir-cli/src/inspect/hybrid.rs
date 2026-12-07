@@ -638,7 +638,8 @@ pub(super) fn run(
             ..exact
         }, |address| program.decode(address, &Gba), true, false)?;
     } else {
-        report_discovery(out, options, exact, &discovered, |address| program.decode(address, &Gba), false)?;
+        report_discovery(out, options, exact, &discovered, &super::Declarations::default(),
+            |address| program.decode(address, &Gba), false)?;
     }
     match options.format {
         Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)

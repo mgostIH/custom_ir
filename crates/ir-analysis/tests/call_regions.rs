@@ -8,7 +8,7 @@ use arch_mips::{MIPS, O32};
 use ir_analysis::{
     analyze,
     effects::{
-        DelegationLimits, Effects, GroundedAccess, MemoryRegion, RegionBase, RegionEffects, Slot, SlotBase, Stride, Transfers,
+        DelegationLimits, Effects, GroundedAccess, Link, MemoryRegion, RegionBase, RegionEffects, Slot, SlotBase, Stride, Transfers,
         summarize, summarize_region,
     },
     globals::CellKey,
@@ -81,10 +81,23 @@ fn pointee_fields_of_a_loaded_cell_are_regions() -> Result<(), String> {
 
 /// The pointer a word load at `[entry reg + offset]` left, as a base.
 fn through(reg: u16, offset: i64) -> RegionBase {
-    RegionBase::LoadedFrom(Slot {
-        base: SlotBase::Register(RegId(reg)), offset, arithmetic: AddressArithmetic::Native,
-        address: Width::B32, width: Width::B32, step: 0,
-    })
+    RegionBase::LoadedFrom(cell(SlotBase::Register(RegId(reg)), offset, 0))
+}
+
+/// The pointer a native 32-bit word load at `offset` (with `step`, some cell
+/// of that sequence) from `base` left.
+fn cell(base: SlotBase, offset: i64, step: u64) -> Slot {
+    Slot::new(base, &[Link { offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step }])
+        .expect("one cell")
+}
+
+/// The pointer read through native 32-bit word cells at each of `offsets`
+/// in turn, the first from `base`.
+fn chain(base: SlotBase, offsets: &[i64]) -> RegionBase {
+    let links: Vec<_> = offsets.iter().map(|&offset| Link {
+        offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
+    }).collect();
+    RegionBase::LoadedFrom(Slot::new(base, &links).expect("a chain within the load depth"))
 }
 
 #[test]
@@ -105,7 +118,7 @@ fn a_narrow_load_is_not_a_pointer_root() -> Result<(), String> {
 }
 
 #[test]
-fn a_word_read_through_an_entry_register_is_a_root_two_loads_deep_and_no_deeper() -> Result<(), String> {
+fn a_word_read_through_an_entry_register_is_a_root_three_loads_deep_and_no_deeper() -> Result<(), String> {
     let fs = functions(ARM, [(0x1000, "fn @local() -> () {
         entry:
             %q: bv32 = read_reg[5, bv32]
@@ -116,18 +129,169 @@ fn a_word_read_through_an_entry_register_is_a_root_two_loads_deep_and_no_deeper(
             %v: bv16 = read_mem[bv16, le, align=2] %f
             %deep: bv32 = read_mem[bv32, le, align=4] %p
             write_mem[bv16, le, align=2] %deep, 0:bv16
+            %g: bv32 = add %deep, 12:bv32
+            %deeper: bv32 = read_mem[bv32, le, align=4] %g
+            write_mem[bv8, le, align=1] %deeper, 0:bv8
+            %deepest: bv32 = read_mem[bv32, le, align=4] %deeper
+            write_mem[bv16, le, align=2] %deepest, 0:bv16
             ret
     }")])?;
     let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    let r5 = SlotBase::Register(RegId(5));
     assert_eq!(summary.memory_reads, BTreeSet::from([
         native(RegionBase::Register(RegId(5)), 8, Width::B32),
         native(through(5, 8), 4, Width::B16),
         native(through(5, 8), 0, Width::B32),
+        native(chain(r5, &[8, 0]), 12, Width::B32),
+        native(chain(r5, &[8, 0, 12]), 0, Width::B32),
     ]));
     assert!(!summary.unknown_memory_read);
-    // The pointer read through the loaded one has no described origin.
-    assert_eq!(summary.memory_writes, BTreeSet::from([native(through(5, 8), 0, Width::B8)]));
+    // The pointer read through a third loaded one has no described origin.
+    assert_eq!(summary.memory_writes, BTreeSet::from([
+        native(through(5, 8), 0, Width::B8),
+        native(chain(r5, &[8, 0]), 0, Width::B16),
+        native(chain(r5, &[8, 0, 12]), 0, Width::B8),
+    ]));
     assert!(summary.unknown_memory_write);
+    Ok(())
+}
+
+/// A byte index with no address form but a bound where it is used: the
+/// access is some byte of a range from the table, of an index in that bound.
+/// An index with no useful bound stays unknown.
+#[test]
+fn a_bounded_byte_index_from_a_known_root_is_a_range_and_an_unbounded_one_is_not() -> Result<(), String> {
+    let fs = functions(ARM, [(0x1000, &format!("fn @local() -> () {{
+        entry:
+            %id: bv32 = read_reg[0, bv32]
+            %low: bv32 = and %id, 1023:bv32
+            %byte: bv32 = lshr %low, 3:bv32
+            %at: bv32 = add %byte, {TABLE}:bv32
+            %v: bv8 = read_mem[bv8, le, align=1] %at
+            %p: bv32 = read_reg[1, bv32]
+            %below: bv32 = sub %p, %byte
+            write_mem[bv8, le, align=1] %below, %v
+            %free: bv32 = lshr %id, 3:bv32
+            %anywhere: bv32 = add %free, {TABLE}:bv32
+            write_mem[bv8, le, align=1] %anywhere, %v
+            %k: bv32 = add %byte, 4:bv32
+            %scaled: bv32 = mul %k, 12:bv32
+            %object: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+            %element: bv32 = add %object, %scaled
+            %c: bv1 = extract[0, bv1] %id
+            br_if %c, left, right
+        left:
+            jump join(%element)
+        right:
+            jump join({TABLE}:bv32)
+        join(%q: bv32):
+            %h: bv16 = read_mem[bv16, le, align=2] %q
+            ret
+    }}"))])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    let range = |base, offset, high| MemoryRegion { stride: Some(Stride { step: 1, index_bounds: Some((0, high)) }), ..native(base, offset, Width::B8) };
+    // Past a join, `(x + 4) * 12` keeps the bound of `x` through the product and the sum.
+    let elements = MemoryRegion { stride: Some(Stride { step: 12, index_bounds: Some((0, 127)) }), ..native(loaded(CELL), 48, Width::B16) };
+    assert_eq!(summary.memory_reads, BTreeSet::from([range(RegionBase::Global(TABLE), 0, 127),
+        native(RegionBase::Global(CELL), 0, Width::B32), native(RegionBase::Global(TABLE), 0, Width::B16), elements]));
+    assert!(!summary.unknown_memory_read);
+    // `p - x` for `x` in 0..=127: the elements of a descending byte sequence from `p`.
+    let down = MemoryRegion { stride: Some(Stride { step: -1, index_bounds: Some((0, 127)) }), ..native(RegionBase::Register(RegId(1)), 0, Width::B8) };
+    assert_eq!(summary.memory_writes, BTreeSet::from([down]));
+    assert!(summary.unknown_memory_write, "the unbounded index");
+    Ok(())
+}
+
+/// One sum at a join, of a pointer and a byte index on one way in and of an
+/// index and a table on the other: on each way, a byte of a bounded range.
+#[test]
+fn a_tail_merged_sum_is_taken_on_each_way_in() -> Result<(), String> {
+    let fs = functions(ARM, [(0x1000, &format!("fn @local() -> () {{
+        entry:
+            %id: bv32 = read_reg[0, bv32]
+            %low: bv32 = and %id, 0x3fff:bv32
+            %big: bv1 = ult 0x1fff:bv32, %low
+            br_if %big, special, saved
+        saved:
+            %byte: bv32 = lshr %low, 3:bv32
+            %base: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+            %field: bv32 = add %byte, 0x1270:bv32
+            jump at(%base, %field)
+        special:
+            %rest: bv32 = add %low, 0xffffe000:bv32
+            %index: bv32 = lshr %rest, 3:bv32
+            jump at(%index, {TABLE}:bv32)
+        at(%a: bv32, %b: bv32):
+            %p: bv32 = add %a, %b
+            %v: bv8 = read_mem[bv8, le, align=1] %p
+            write_mem[bv8, le, align=1] %p, %v
+            ret
+    }}"))])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    let range = |base, offset| MemoryRegion { stride: Some(Stride { step: 1, index_bounds: Some((0, 1023)) }), ..native(base, offset, Width::B8) };
+    let bytes = [range(loaded(CELL), 0x1270), range(RegionBase::Global(TABLE), 0)];
+    assert_eq!(summary.memory_reads, BTreeSet::from([native(RegionBase::Global(CELL), 0, Width::B32), bytes[0], bytes[1]]));
+    assert_eq!(summary.memory_writes, BTreeSet::from(bytes));
+    assert!(!summary.unknown_memory_read && !summary.unknown_memory_write);
+    Ok(())
+}
+
+/// A way into the join that a loop feeds: once the loop moves the pointer it
+/// passes, the sum at the join is taken again, though the join's own
+/// parameters, unknown on the other way, stay as they were.
+#[test]
+fn a_tail_merged_sum_follows_a_loop_on_one_way_in() -> Result<(), String> {
+    let fs = functions(ARM, [(0x1000, "fn @local() -> () {
+        entry:
+            %p: bv32 = read_reg[1, bv32]
+            %id: bv32 = read_reg[0, bv32]
+            %small: bv32 = and %id, 15:bv32
+            %c: bv1 = extract[0, bv1] %id
+            br_if %c, number, walk(%p)
+        number:
+            jump at(%small, %p)
+        walk(%q: bv32):
+            %next: bv32 = add %q, 4:bv32
+            %more: bv1 = extract[1, bv1] %id
+            br_if %more, walk(%next), at(%q, 0:bv32)
+        at(%a: bv32, %b: bv32):
+            %x: bv32 = add %a, %b
+            write_mem[bv8, le, align=1] %x, 0:bv8
+            ret
+    }")])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    // The walk reaches `p + 16` and on: no bounded range from `p` holds it.
+    assert!(summary.unknown_memory_write || summary.memory_writes.iter().any(|region|
+        region.base == RegionBase::Register(RegId(1)) && region.stride.is_some_and(|stride| stride.index_bounds.is_none())),
+        "{:?}", summary.memory_writes);
+    Ok(())
+}
+
+/// What a function returns below a pointer: the pointer less a bounded
+/// range counts up from the range's far end, and a borrow takes one more.
+#[test]
+fn a_bounded_range_subtracted_or_borrowed_counts_up_from_its_far_end() -> Result<(), String> {
+    let fs = functions(ARM, [(0x1000, "fn @local() -> () {
+        entry:
+            %p: bv32 = read_reg[1, bv32]
+            %x: bv32 = read_reg[0, bv32]
+            %i: bv32 = and %x, 7:bv32
+            %d: bv32 = add 0x10000:bv32, %i
+            %r: bv32 = sub %p, %d
+            write_reg[0, bv32] %r
+            %s: bv32, %borrow: bv1, %overflow: bv1 = sbb %p, %i, 1:bv1
+            write_reg[1, bv32] %s
+            ret
+    }")])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    let below = |offset| MemoryRegion { stride: Some(Stride { step: 1, index_bounds: Some((0, 7)) }), ..native(RegionBase::Register(RegId(1)), offset, Width::B8) };
+    let returned = |reg| summary.return_origins.get(&RegId(reg)).map(|places| places.iter().map(|place| (place.base, place.offset, place.stride)).collect::<Vec<_>>());
+    // `p - (0x10000 + i)` for `i` in 0..=7: `p - 0x10007` and up.
+    let r = below(-0x10007);
+    assert_eq!(returned(0), Some(vec![(r.base, r.offset, r.stride)]));
+    // `p - i - 1`: `p - 8` and up.
+    let s = below(-8);
+    assert_eq!(returned(1), Some(vec![(s.base, s.offset, s.stride)]));
     Ok(())
 }
 
@@ -173,14 +337,13 @@ fn a_scaled_index_shifted_back_down_still_steps_through_a_table() -> Result<(), 
             ret
     }}"))])?;
     let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
-    let table = RegionBase::LoadedFrom(Slot {
-        base: SlotBase::Global(TABLE), offset: 0, arithmetic: AddressArithmetic::Native,
-        address: Width::B32, width: Width::B32, step: 4,
-    });
+    let table = RegionBase::LoadedFrom(cell(SlotBase::Global(TABLE), 0, 4));
     assert_eq!(summary.memory_writes, BTreeSet::from([native(table, 0, Width::B16)]));
     assert!(!summary.unknown_memory_write);
-    // Shifted all the way down, the index is any number: no sequence of cells.
-    assert!(summary.unknown_memory_read);
+    // Shifted all the way down, the index is the low half of `i`: some byte of
+    // the table up to 0xffff, a range of bytes and not of words.
+    let bytes = MemoryRegion { stride: Some(Stride { step: 1, index_bounds: Some((0, 0xffff)) }), ..native(RegionBase::Global(TABLE), 0, Width::B32) };
+    assert!(summary.memory_reads.contains(&bytes), "{:?}", summary.memory_reads);
     Ok(())
 }
 
@@ -202,9 +365,7 @@ fn a_word_read_through_a_loaded_cell_or_a_table_is_a_root() -> Result<(), String
             ret
     }}"))])?;
     let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
-    let slot = |base, offset, step| RegionBase::LoadedFrom(Slot {
-        base, offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step,
-    });
+    let slot = |base, offset, step| RegionBase::LoadedFrom(cell(base, offset, step));
     assert_eq!(summary.memory_writes, BTreeSet::from([
         native(slot(SlotBase::Cell(CellKey { address: CELL, width: Width::B32 }), 12, 0), 0, Width::B8),
         native(slot(SlotBase::Global(TABLE), 0, 4), 6, Width::B16),
@@ -389,19 +550,20 @@ fn a_callee_store_through_a_field_is_placed_by_where_the_caller_says_the_field_i
     assert_eq!(writes("%a: bv32 = read_reg[1, bv32]\n            %b: bv32 = add %a, 16:bv32\n            write_reg[0, bv32] %b")?,
         (BTreeSet::from([native(through(1, 20), 2, Width::B8)]), false));
     // A pointer read from a constant cell: two loads from that cell.
-    let cell = RegionBase::LoadedFrom(Slot {
-        base: SlotBase::Cell(CellKey { address: CELL, width: Width::B32 }), offset: 4,
-        arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
-    });
+    let cell = RegionBase::LoadedFrom(cell(SlotBase::Cell(CellKey { address: CELL, width: Width::B32 }), 4, 0));
     assert_eq!(writes(&format!("%s: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32\n            write_reg[0, bv32] %s"))?,
         (BTreeSet::from([native(cell, 2, Width::B8)]), false));
     // A cell off its alignment: an ISA may rotate what it loads there, which
     // is not the word the cell holds.
     assert_eq!(writes(&format!("write_reg[0, bv32] {}:bv32", OBJECT + 1))?, (BTreeSet::new(), true));
-    // One load deeper there is no form: a pointer read through the caller's
-    // own argument, and an address in the caller's frame.
+    // A pointer read through the caller's own argument: the callee's cell is
+    // read through it, a chain of two cells from that register.
+    assert_eq!(writes("%a: bv32 = read_reg[1, bv32]\n            %s: bv32 = read_mem[bv32, le, align=4] %a\n            write_reg[0, bv32] %s")?,
+        (BTreeSet::from([native(chain(SlotBase::Register(RegId(1)), &[0, 4]), 2, Width::B8)]), false));
+    // Past three loads there is no form, nor for an address in the caller's frame.
     for unplaced in [
-        "%a: bv32 = read_reg[1, bv32]\n            %s: bv32 = read_mem[bv32, le, align=4] %a\n            write_reg[0, bv32] %s",
+        "%a: bv32 = read_reg[1, bv32]\n            %s: bv32 = read_mem[bv32, le, align=4] %a\n            \
+            %t: bv32 = read_mem[bv32, le, align=4] %s\n            %u: bv32 = read_mem[bv32, le, align=4] %t\n            write_reg[0, bv32] %u",
         "%sp: bv32 = read_reg[13, bv32]\n            %l: bv32 = sub %sp, 16:bv32\n            write_reg[0, bv32] %l",
         "%x: bv32 = read_input[1, bv32]\n            write_reg[0, bv32] %x",
     ] {

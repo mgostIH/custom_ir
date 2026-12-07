@@ -246,6 +246,8 @@ pub struct Discovery {
     indirect_jumps: BTreeMap<Address, Vec<DiscoveredJump>>,
     folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
     edges: BTreeSet<DiscoveredEdge>,
+    /// Entries admitted as a declared body, never decoded.
+    declared: BTreeSet<Address>,
 }
 
 impl Discovery {
@@ -261,6 +263,12 @@ impl Discovery {
     /// Canonical call blocks whose original transfer used a computed operand.
     pub fn folded_computed_calls(&self, function: Address) -> &[(BlockId, Address)] {
         self.folded_calls.get(&function).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `entry`'s function is a body the project declares, admitted
+    /// in place of what the image holds there.
+    pub fn is_declared(&self, entry: Address) -> bool {
+        self.declared.contains(&entry)
     }
 }
 
@@ -294,6 +302,23 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     resolver: Option<&'r mut dyn IndirectResolver>,
     observed: &'o ObservedTargets,
     hints: &'o [TargetHint],
+    declared: Declared<'o>,
+}
+
+/// The entries a project declares a body for.
+#[derive(Clone, Copy)]
+pub(crate) struct Declared<'a> {
+    /// A call to one is never expanded into its caller: whatever analyzes
+    /// that entry analyzes a declared body, so no caller may see the bytes
+    /// it replaces.
+    pub entry: &'a dyn Fn(Address) -> bool,
+    /// Bodies admitted in place of decoding, where the caller built them:
+    /// such an entry is never lifted, and has no provenance.
+    pub bodies: Option<&'a BTreeMap<Address, Function>>,
+}
+
+impl Declared<'_> {
+    const NONE: Declared<'static> = Declared { entry: &|_| false, bodies: None };
 }
 
 /// Decode only reachable, explicitly targeted windows. `None` means that the
@@ -327,7 +352,7 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[])
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE)
 }
 
 /// Like [`discover`], but the decoder receives the function entry whose code
@@ -341,9 +366,28 @@ pub fn discover_scoped(
     decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[])
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE)
 }
 
+/// Like [`discover`], without project hints, admitting each of `bodies` in
+/// place of what the image holds at its entry (see [`Declared`]): such an
+/// entry is never lifted, has no provenance, and no call to it is expanded.
+pub fn discover_with_declared(
+    entries: &[Address],
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    resolver: Option<&mut dyn IndirectResolver>,
+    bodies: &BTreeMap<Address, Function>,
+) -> Result<Discovery, String> {
+    let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, &ObservedTargets::default(), &[], declared)
+}
+
+/// Discovery with project hints and the entries the project declares
+/// bodies for (see [`Declared`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_with_hints(
     entries: &[Address],
     abi: &Abi<'_>,
@@ -352,8 +396,9 @@ pub(crate) fn discover_with_hints(
     decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     hints: &[TargetHint],
+    declared: Declared<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared)
 }
 
 fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {
@@ -372,10 +417,11 @@ fn discover_inner(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
     hints: &[TargetHint],
+    declared: Declared<'_>,
 ) -> Result<Discovery, String> {
     let mut input = Inputs {
         abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode,
-        thunk_leaves: BTreeMap::new(), resolver, observed, hints,
+        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared,
     };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
@@ -400,6 +446,12 @@ fn discover_inner(
         }
         if result.functions.len() >= limits.max_functions {
             diagnostics.insert(site(DiagnosticKind::FunctionLimit));
+            continue;
+        }
+        if let Some(body) = declared.bodies.and_then(|bodies| bodies.get(&entry)) {
+            result.functions.insert(entry, body.clone());
+            result.provenance.insert(entry, Provenance::default());
+            result.declared.insert(entry);
             continue;
         }
         let mut local = Local::new(entry);
@@ -634,6 +686,7 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     }
     if let Some(call) = call
         && call.target != entry
+        && !(input.declared.entry)(call.target)
         && thunk::can_probe(&input.abi, &input.image, call.resume)
     {
         let source = view::source_address(&unit.provenance, Site::Term(call.block), address);

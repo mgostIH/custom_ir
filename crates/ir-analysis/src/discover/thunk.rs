@@ -213,7 +213,7 @@ fn recognized(f: &mut Function, exit: BlockId, abi: &Abi<'_>, lr: RegId) -> bool
                     }
                     fact
                 }
-                Op::ReadMem(_) | Op::WriteMem(_) | Op::Fp(_) | Op::ReadInput(..)
+                Op::ReadMem(_) | Op::WriteMem(_) | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_)
                 | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => return false,
             };
             for b in &inst.results {

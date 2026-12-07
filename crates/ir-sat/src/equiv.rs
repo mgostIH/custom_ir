@@ -157,6 +157,9 @@ fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>) -> Result<P
                 Instruction::Fp => {
                     return Err("SAT equivalence does not support floating point".into());
                 }
+                Instruction::Havoc => {
+                    return Err("SAT equivalence compares executions; havoc leaves a value no execution determines".into());
+                }
                 Instruction::ReadReg(id, width) | Instruction::WriteReg(id, width) => {
                     if registers
                         .insert(id, width)
@@ -192,6 +195,7 @@ fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>) -> Result<P
 enum Instruction {
     Pure,
     Fp,
+    Havoc,
     ReadReg(RegId, Width),
     WriteReg(RegId, Width),
     Host(ObservationKind),
@@ -210,6 +214,7 @@ fn classify(op: &Op) -> Instruction {
         Op::Trap(reason) => Kind::Trap(reason),
         Op::Barrier(reason) => Kind::Barrier(reason),
         Op::Fp(_) => return Instruction::Fp,
+        Op::Havoc(_) => return Instruction::Havoc,
         Op::Const(_)
         | Op::Unary(_)
         | Op::Binary(_)
@@ -526,7 +531,7 @@ impl<'f> Encoding<'f> {
             for inst in &block.insts {
                 let mut arg = |operand| self.operand(&values, operand);
                 match classify(&inst.op) {
-                    Instruction::Fp => unreachable!("floating point rejected during planning"),
+                    Instruction::Fp | Instruction::Havoc => unreachable!("floating point and havoc rejected during planning"),
                     Instruction::ReadReg(id, _) => {
                         values.insert(inst.results[0].id, state.registers[reg_index(id)]);
                     }

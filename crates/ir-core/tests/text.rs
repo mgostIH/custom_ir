@@ -293,6 +293,7 @@ fn every_operation(name: String, width: Width, high: u64, low: u64, initial_id: 
     emit(Op::Barrier(BarrierReason::Arch(!initial_id)), &[], vec![]);
     emit(Op::DeviceRead(initial_id, width), &[width], vec![]);
     emit(Op::ReadInput(initial_id, width), &[width], vec![]);
+    emit(Op::Havoc(width), &[width], vec![]);
     emit(Op::DeviceWrite(!initial_id, width), &[], vec![rhs]);
 
     if width.bits().is_multiple_of(8) {
