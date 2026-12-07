@@ -517,6 +517,7 @@ pub(super) fn summarize(
                 values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
             }),
             returns_mode: returned.and_then(|values| values.mode()),
+            unmodeled: analysis.unmodeled.contains(&entry),
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,

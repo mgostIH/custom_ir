@@ -1191,6 +1191,18 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     rejected(&|f| f.caller_arguments[1].constants = vec![2, 10], "inconsistent caller argument summary");
     rejected(&|f| f.caller_arguments[0].origins[0].sites = 3, "inconsistent caller argument summary");
     rejected(&|f| f.caller_arguments[0].origins[1].word = 64, "inconsistent caller argument summary");
+    // An exact site with no constant listed, a cut list that kept every constant,
+    // and a constant outside the signed bound alone.
+    rejected(&|f| f.caller_arguments[1].constants.clear(), "inconsistent caller argument summary");
+    rejected(&|f| {
+        let argument = &mut f.caller_arguments[1];
+        (argument.sites, argument.nonconstant_sites, argument.value) = (16, 0, None);
+        (argument.constants, argument.constants_truncated) = ((0..16).collect(), true);
+    }, "inconsistent caller argument summary");
+    rejected(&|f| {
+        let fact = RegisterFact { register: 1, bits: 8, unsigned: (0, 255), signed: (-2, 1), known_zero: 0, known_one: 0 };
+        (f.caller_arguments[1].value, f.caller_arguments[1].constants) = (Some(fact), vec![1, 2]);
+    }, "inconsistent caller argument summary");
     // Bounds that are each well formed but share no value.
     rejected(&|f| (f.returns[0].unsigned, f.returns[0].signed) = ((0, 0), (1, 1)), "register bounds admit no value");
     rejected(&|f| (f.returns[0].known_one, f.returns[0].known_zero) = (4, 0), "register bounds admit no value");
@@ -1290,8 +1302,9 @@ fn stats_scope_mode_fixed_returns_and_partial_caller_inventories() -> Result<(),
     let stats = query(&Index::read(wire(&index).as_slice())?, "--stats", None)?;
     assert!(stats.contains("proved return values: 2 functions, 2 register facts at modeled returns (1 functions for any caller, \
         1 only at calls that establish their link mode)"), "{stats}");
-    assert!(stats.contains("known-caller argument evidence: 1 functions, 1 registers (1 one constant at every analyzed site); \
-        1 functions also have known callers that were not analyzed; not a proof about unknown callers"), "{stats}");
+    assert!(stats.contains("known-caller argument evidence: 1 functions, 1 registers (1 one constant at every included direct site); \
+        1 functions also have known call sites the evidence leaves out (a caller that failed analysis, or a computed call); \
+        not a proof about unknown callers"), "{stats}");
     Ok(())
 }
 
@@ -1304,7 +1317,8 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     index.functions[1].accesses.clear();
     // Deep reaches a wrapped address: 0xfffffffc + 8 is 4 in its 32-bit space.
     index.functions[3].accesses = vec![access(0xffff_fffc, 8, 32, true, None)];
-    index.functions[3].diagnostics = vec!["UnsupportedInstruction at 1:0x4004".into()];
+    // Leaf holds an unmodeled instruction; Deep carries the mark only because it calls Leaf.
+    (index.functions[2].unmodeled, index.functions[3].unmodeled, index.functions[0].unmodeled) = (true, true, true);
     index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None });
     index.objects.push(object(4, 4, "gLow"));
     let index = Index::read(wire(&index).as_slice())?;
@@ -1315,7 +1329,20 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     assert!(report.contains("not followed: 2 direct targets without an analyzed body"), "{report}");
     assert!(!report.contains("Mid"), "{report}");
     assert!(report.contains("[below] 0x4 (gLow+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
-    assert!(report.contains("instructions the lifter does not model in 1 functions (their effects, and execution past them, are not described): Deep@0x4000/ctx1"), "{report}");
+    assert!(report.contains("an instruction the lifter does not model enters in 1 functions (its effects, and execution past it, are not described): Leaf@0x3000/ctx1\n"), "{report}");
+    assert!(report.contains("reads beyond recorded regions: none among modeled instructions; an unmodeled instruction is reached; \
+        writes beyond recorded regions: none among modeled instructions; an unmodeled instruction is reached"), "{report}");
+    let described = query(&index, "--function", Some("Leaf"))?;
+    assert!(described.contains("unmodeled-instruction") && described.contains("an instruction the lifter does not model is reached in this body or below it"), "{described}");
+    let stats = query(&index, "--stats", None)?;
+    assert!(stats.contains("functions that reach an instruction the lifter does not model: 3 (their rows describe modeled instructions only)"), "{stats}");
+    // The mark is a V6 fact, and a row that carries it exports no return value.
+    let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
+    assert!(Index::read(Cursor::new(text.replacen("\"version\":6", "\"version\":5", 1))).expect_err("mark in V5").contains("cannot carry interprocedural register values"));
+    let mut claimed = index.clone();
+    claimed.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").returns =
+        vec![RegisterFact { register: 0, bits: 32, unsigned: (0, 1), signed: (0, 1), known_zero: 0xffff_fffe, known_one: 0 }];
+    assert!(claimed.write(Vec::new()).expect_err("returns past an unmodeled instruction").contains("returns are not one fact per register"));
     let failed = reach(&index, "--transitive-effects", "Mid", None, None)?;
     assert_eq!(failed, "Transitive effects of Mid@0x2000/ctx1: its analysis failed (region budget); no summary and no call list is proved for it\n");
     // No path starts at or passes through the failed row, though it is a recorded caller.

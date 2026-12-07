@@ -509,6 +509,10 @@ impl Index {
         }
         let returning = self.functions.iter().filter(|f| !f.returns.is_empty()).count();
         let evidenced = self.functions.iter().filter(|f| !f.caller_arguments.is_empty()).count();
+        let unmodeled = self.functions.iter().filter(|f| f.unmodeled).count();
+        if unmodeled != 0 {
+            writeln!(out, "functions that reach an instruction the lifter does not model: {unmodeled} (their rows describe modeled instructions only)")?;
+        }
         if returning + evidenced != 0 {
             let facts: usize = self.functions.iter().map(|f| f.returns.len()).sum();
             let fixed = self.functions.iter().filter(|f| f.returns_mode.is_some()).count();
@@ -519,7 +523,8 @@ impl Index {
             writeln!(out, "proved return values: {returning} functions, {facts} register facts at modeled returns \
                 ({} functions for any caller, {fixed} only at calls that establish their link mode)", returning - fixed)?;
             writeln!(out, "known-caller argument evidence: {evidenced} functions, {registers} registers ({constant} one constant at \
-                every analyzed site); {partial} functions also have known callers that were not analyzed; not a proof about unknown callers")?;
+                every included direct site); {partial} functions also have known call sites the evidence leaves out \
+                (a caller that failed analysis, or a computed call); not a proof about unknown callers")?;
         }
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
     }

@@ -12,9 +12,6 @@ use std::{
 
 /// Default hop bound of `--call-paths`.
 pub(super) const CALL_PATH_DEPTH: usize = 8;
-/// How discovery records an instruction the lifter does not model.
-const UNSUPPORTED: &str = "UnsupportedInstruction";
-
 type Functions<'a> = BTreeMap<Pc, &'a FunctionSummary>;
 
 /// A row whose analysis succeeded: the only kind the walks enter or leave.
@@ -131,7 +128,10 @@ impl Index {
                 None => uninventoried += 1,
             }
             if f.local_unresolved { unresolved.push(pc); }
-            if f.diagnostics.iter().any(|d| d.starts_with(UNSUPPORTED)) { unsupported.push(pc); }
+            // Where the mark enters: no followed callee carries it.
+            if f.unmodeled && !direct_calls(f, functions, None).keys().any(|callee| functions[callee].unmodeled) {
+                unsupported.push(pc);
+            }
         }
         let list = |out: &mut dyn Write, items: &[Pc]| -> io::Result<()> {
             for (n, &pc) in items.iter().take(limit).enumerate() {
@@ -151,14 +151,18 @@ impl Index {
             list(out, &unresolved)?;
         }
         if !unsupported.is_empty() {
-            write!(out, "  instructions the lifter does not model in {} functions (their effects, and execution past them, are not described):", unsupported.len())?;
+            write!(out, "  an instruction the lifter does not model enters in {} functions (its effects, and execution past it, are not described):", unsupported.len())?;
             list(out, &unsupported)?;
         }
 
         let summary: Vec<_> = flags(root).collect();
         writeln!(out, "  proved summary of the function (effect analysis, including every modeled callee): {}",
             if summary.is_empty() { "none flagged".into() } else { summary.join(", ") })?;
-        let beyond = |unknown: bool| if unknown { "possible" } else { "none: every modeled access has a region" };
+        let beyond = |unknown: bool| match (unknown, root.unmodeled) {
+            (true, _) => "possible",
+            (false, false) => "none: every modeled access has a region",
+            (false, true) => "none among modeled instructions; an unmodeled instruction is reached",
+        };
         writeln!(out, "    reads beyond recorded regions: {}; writes beyond recorded regions: {}",
             beyond(root.effects.unknown_read), beyond(root.effects.unknown_write))?;
 

@@ -136,6 +136,11 @@ pub struct FunctionSummary {
     /// target, so `caller_arguments` omits its sites even among known callers.
     #[serde(default, skip_serializing_if = "is_false")]
     pub caller_arguments_incomplete: bool,
+    /// This body, or one it calls directly or below, holds an instruction the
+    /// lifter did not model. The row describes the modeled instructions only:
+    /// what that instruction reads, writes and transfers to is not in it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unmodeled: bool,
 }
 
 /// One register's abstract value: inclusive unsigned and two's-complement
@@ -196,9 +201,12 @@ impl RegisterFact {
         (carry != 0).then(|| from & !(carry - 1) | carry | self.known_one & (carry - 1))
     }
 
-    /// Whether `value` satisfies the unsigned bounds and the known bits.
+    /// Whether `value` satisfies all three bounds.
     fn admits(&self, value: u64) -> bool {
-        (self.unsigned.0..=self.unsigned.1).contains(&value) && value & self.known_zero == 0 && value & self.known_one == self.known_one
+        let shift = 64 - self.bits;
+        let signed = ((value << shift) as i64) >> shift;
+        (self.unsigned.0..=self.unsigned.1).contains(&value) && (self.signed.0..=self.signed.1).contains(&signed)
+            && value & self.known_zero == 0 && value & self.known_one == self.known_one
     }
 }
 
@@ -240,7 +248,8 @@ pub enum OriginKind {
     LoadedWord,
     /// The caller's own entry value of `register`, plus `offset`: a forwarded parameter.
     CallerParameter,
-    /// An address in the caller's stack frame.
+    /// A constant distance from the caller's entry stack pointer: an address in
+    /// its frame, live or already released, or in its own caller's.
     CallerFrame,
     /// An element address of a strided sequence whose zero-index address is
     /// `base`. Kept only for registers the callee's types use as a pointer:
@@ -422,19 +431,21 @@ impl FunctionSummary {
     /// Return values and caller argument evidence are well formed, and only a
     /// snapshot new enough to define them, of an analyzed function, has any.
     fn validate_values(&self, version: u32) -> Result<(), String> {
-        let any = !self.returns.is_empty() || self.returns_mode.is_some()
+        let facts = !self.returns.is_empty() || self.returns_mode.is_some()
             || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
-        if !any {
+        if !facts && !self.unmodeled {
             return Ok(());
         }
         if version < GENERAL_DELEGATION {
             return Err(format!("index version {version} cannot carry interprocedural register values"));
         }
         let invalid = |what: &str| format!("register values of {}: {what}", self.entry);
-        if self.failure.is_some() {
+        if facts && self.failure.is_some() {
             return Err(invalid("a failed function certifies none"));
         }
-        if !self.returns.is_sorted_by(|a, b| a.register < b.register) || (self.returns.is_empty() && self.returns_mode.is_some()) {
+        if !self.returns.is_sorted_by(|a, b| a.register < b.register) || (self.returns.is_empty() && self.returns_mode.is_some())
+            || (self.unmodeled && !self.returns.is_empty())
+        {
             return Err(invalid("returns are not one fact per register"));
         }
         if !self.caller_arguments.is_sorted_by(|a, b| a.register < b.register)
@@ -449,18 +460,24 @@ impl FunctionSummary {
             let constants = &argument.constants;
             // Each kept constant and each kept origin stands for at least one
             // site of its own kind, cut list or not.
-            let exact = u32::try_from(constants.len()).unwrap_or(u32::MAX);
+            let listed = u32::try_from(constants.len()).unwrap_or(u32::MAX);
             let traced = argument.origins.iter().fold(0u32, |sum, origin| sum.saturating_add(origin.sites));
             if argument.sites == 0 || argument.nonconstant_sites > argument.sites
                 || argument.value.is_some_and(|value| value.register != argument.register
                     || !constants.iter().all(|&constant| value.admits(constant)))
                 || constants.len() > MAX_ARGUMENT_CONSTANTS || !constants.is_sorted_by(|a, b| a < b)
-                || exact > argument.sites - argument.nonconstant_sites
-                || (argument.constants_truncated && constants.len() != MAX_ARGUMENT_CONSTANTS)
                 || argument.origins.len() > MAX_ARGUMENT_ORIGINS || !argument.origins.is_sorted_by(|a, b| a < b)
                 || traced > argument.nonconstant_sites
-                || argument.origins.iter().any(|origin| origin.sites == 0 || !(origin.word == 0 || (8..64).contains(&origin.word))
+                || argument.origins.iter().any(|origin| origin.sites == 0 || origin.word >= 64
                     || origin.bounds.is_some_and(|(lo, hi)| lo > hi || origin.stride == 0))
+            {
+                return Err(invalid("inconsistent caller argument summary"));
+            }
+            // Every exact site lists its constant unless the list was cut,
+            // which takes more distinct constants than it keeps.
+            let exact = argument.sites - argument.nonconstant_sites;
+            if listed > exact || (listed == 0) != (exact == 0)
+                || argument.constants_truncated && (constants.len() != MAX_ARGUMENT_CONSTANTS || exact <= listed)
             {
                 return Err(invalid("inconsistent caller argument summary"));
             }

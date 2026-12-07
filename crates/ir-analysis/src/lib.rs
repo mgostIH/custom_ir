@@ -115,6 +115,11 @@ pub struct Analysis {
     /// imported direct callees. Use [`Analysis::returns_at`] at a call site: a
     /// mode-fixed summary holds only where the link write establishes its bit.
     pub return_values: BTreeMap<Address, std::sync::Arc<value::ReturnValues>>,
+    /// Analyzed functions whose body, or a body they call, holds an instruction
+    /// the lifter did not model. The IR stops there; the machine does not, so
+    /// their calls are open: no register is proved kept across them and they
+    /// export no return values.
+    pub unmodeled: std::collections::BTreeSet<Address>,
     pub widths: BTreeMap<Node, Width>,
     /// Constants and non-top ranges at definitions, never path-only facts at an arbitrary use.
     pub facts: BTreeMap<Node, value::AbsVal>,

@@ -258,6 +258,18 @@ fn an_unmodeled_instruction_exports_nothing_up_the_call_chain() -> Result<(), St
     assert_eq!(continuation_index(&analysis), Some((0, u64::from(u32::MAX))));
     assert_eq!(table_bound(&analysis), None);
 
+    // A body that is nothing but the placeholder, as a host-call wrapper is: the
+    // machine comes back from it, with registers the model never saw written.
+    let setter = parse(&INDEXING_CALLER.replace("        call 0:bv32", "        write_reg[0, bv32] 1:bv32\n        write_reg[4, bv32] 2:bv32\n        call 0:bv32"))?;
+    let wrapper = parse("fn @host_call() -> () { entry: trap_exit[unimplemented] }")?;
+    let analysis = analyze(&BTreeMap::from([(at(CALLER), setter), (at(CALLEE), wrapper)]), &AAPCS)?;
+    assert!(analysis.unmodeled.contains(&at(CALLEE)) && analysis.unmodeled.contains(&at(CALLER)));
+    assert!(!analysis.closed_writes.contains_key(&at(CALLEE)), "an unmodeled body has no closed write set");
+    assert_eq!(continuation_index(&analysis), Some((0, u64::from(u32::MAX))), "r0 is not proved kept across the host call");
+    let kept = analysis.ranges[&at(CALLER)].register(BlockId(1), RegId(4)).and_then(|value| value.unsigned());
+    assert!(matches!(kept, None | Some((0, 0xffff_ffff))), "nor is a callee-saved register: {kept:?}");
+    assert_eq!(table_bound(&analysis), None);
+
     // The same helper with an architectural trap in that arm keeps its bound.
     let analysis = run("fn @helper(%which: bv1) -> () {
         entry:

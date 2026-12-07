@@ -589,6 +589,7 @@ fn analyze_impl(
         strided: BTreeMap::new(),
         strided_arguments: BTreeMap::new(),
         return_values: imported_returns,
+        unmodeled: BTreeSet::new(),
         constraints: Graph::default(),
     };
     let mut local_offsets = vec![0; addresses.len()];
@@ -649,6 +650,9 @@ fn analyze_impl(
                 Interface { opaque: false, .. } => Some(None),
                 Interface { opaque: true, .. } => None,
             };
+            if known[&addr].unmodeled {
+                result.unmodeled.insert(addr);
+            }
             if guard.is_none() && let Some(mode) = closed {
                 let exported = crate::value::return_values(f, &ranges, frame, abi, mode, |block| dead(addr, block));
                 if !exported.is_empty() {

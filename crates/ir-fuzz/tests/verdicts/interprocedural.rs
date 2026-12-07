@@ -14,18 +14,19 @@ use arch_mips::O32;
 use ir_analysis::{
     Analysis,
     discover::{Limits, discover},
-    effects::{self, Effects, MemoryRegion, RegionBase},
+    effects::{self, Effects, MemoryRegion, RegionBase, Stride},
+    globals::CellKey,
     stride::AddressArithmetic,
     value::AbsVal,
 };
 use ir_core::{
-    ast::{Bits, BlockId, ContextId, Function, RegId, Width},
+    ast::{Bits, BlockId, ContextId, Function, RegId, TrapReason, Width},
     provenance::{Address, Site},
     text::parse,
 };
 use ir_eval::{Executable, Exit, Step, trace::Request};
 use ir_fuzz::Rng;
-use ir_index::{FunctionSummary, Header, Index, RegisterFact, whole};
+use ir_index::{ArgumentOrigin, FunctionSummary, Header, Index, OriginKind, RegisterFact, whole};
 
 use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Tally, covers, env_number};
 
@@ -189,7 +190,7 @@ impl Target {
             let width = rng.pick(&[8, 16, 32]);
             let field = 4 * rng.below(6);
             let global = self.immediate(self.globals + 4 * rng.below(12) as u64);
-            let constant = rng.below(200);
+            let constant = rng.below(63);
             let a = format!("%a{n}");
             body += &match rng.below(8) {
                 0 | 1 => self.offset(rng, &a, "%p", field) + &self.read(&format!("%v{n}"), width, &a),
@@ -223,7 +224,9 @@ impl Target {
         };
         let threshold = self.immediate(rng.below(5) as u64);
         let (small, large) = (self.set(self.result, &self.immediate(rng.below(9) as u64)), self.set(self.result, &self.immediate(16 + rng.below(9) as u64)));
-        let exit = match rng.below(11) {
+        let exit = match rng.below(12) {
+            // An instruction the lifter has no model for: the IR stops, the machine does not.
+            11 => format!("    %c: bv1 = ult %k, {threshold}\n    br_if %c, alien, good\nalien:\n    trap_exit[unimplemented]\ngood:\n    ret\n"),
             0..=3 => "    ret\n".into(),
             // The machine's own return: a jump to the unchanged entry link value.
             4 => self.get("%lr", self.link) + "    indirect_jump 0:bv32, %lr\n",
@@ -359,8 +362,9 @@ impl Target {
     /// pointer cell and the objects hold arbitrary bytes. On a word-pointer
     /// machine every register is a sign-extended word, some of them one small
     /// displacement below the word's sign boundary. No register but the stack
-    /// pointer refers to the stack, and none but the link register holds the
-    /// return address.
+    /// pointer refers to the stack, none but the link register holds the
+    /// return address, and no bytes in memory spell a stack address: the frame
+    /// contract the analysis works under holds for every generated store.
     fn entry(&self, rng: &mut Rng) -> Entry {
         let width = Width::new(self.bits).expect("register width");
         let canonical = |value: u64| if self.words { value as u32 as i32 as i64 as u64 } else { value & 0xffff_ffff };
@@ -383,7 +387,9 @@ impl Target {
         state.regs.insert(RegId(self.link), Bits::from_u64(width, self.return_address()));
         for (base, len) in [(self.globals, 64), (self.rows, 160), (self.heap, 256), (self.table, 128)] {
             for i in 0..len {
-                state.ram.insert(base + i, rng.next_u64() as u8);
+                // Neither target's stack addresses can be read without one of these bytes.
+                let byte = rng.next_u64() as u8;
+                state.ram.insert(base + i, if matches!(byte, 0x03 | 0x80) { 0 } else { byte });
             }
         }
         let target = (self.heap + 4 * rng.below(24) as u64) as u32;
@@ -399,6 +405,32 @@ impl Target {
     fn return_address(&self) -> u64 {
         self.table - 0x100
     }
+
+    /// An arbitrary register content that keeps the entry state's promises.
+    fn scrambled(&self, rng: &mut Rng) -> Bits {
+        let raw = rng.next_u64();
+        let value = if self.words { raw as u32 as i32 as i64 as u64 } else { raw & 0xffff_ffff };
+        let reserved = value == self.return_address() || (self.stack - 4096..self.stack + 4096).contains(&value);
+        Bits::from_u64(Width::new(self.bits).expect("register width"), if reserved { 0 } else { value })
+    }
+
+    /// The address form a published origin names, as a region whose "accesses"
+    /// are the values it explains.
+    fn place(&self, origin: &ArgumentOrigin) -> Option<MemoryRegion> {
+        let cell = CellKey { address: origin.base, width: Width::B32 };
+        let base = match origin.kind {
+            OriginKind::LoadedWord | OriginKind::CellElement => RegionBase::Loaded(cell),
+            OriginKind::GlobalElement => RegionBase::Global(origin.base),
+            OriginKind::CallerParameter => RegionBase::Register(RegId(origin.register)),
+            OriginKind::CallerFrame => return None,
+        };
+        let arithmetic = match origin.word {
+            0 => AddressArithmetic::Native,
+            word => AddressArithmetic::SignExtended { word: Width::new(word)?, outer_offset: 0 },
+        };
+        let stride = (origin.stride != 0).then_some(Stride { step: origin.stride, index_bounds: origin.bounds });
+        Some(MemoryRegion { base, offset: origin.offset, arithmetic, address_width: Width::new(self.bits)?, width: Width::B8, stride })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,6 +439,8 @@ enum Leave {
     Trap,
     /// A transfer out of the module: nothing returns to any caller.
     Open,
+    /// The root itself executed an instruction the lifter has no model for.
+    Unmodeled,
 }
 
 fn kind(region: &MemoryRegion) -> &'static str {
@@ -437,6 +471,8 @@ struct Runner<'a> {
     owners: Vec<Address>,
     active: Vec<Address>,
     steps: usize,
+    /// Returns made through a jump to the link value rather than a `ret`.
+    machine_returns: usize,
     target: &'a Target,
     tally: &'a mut Tally,
 }
@@ -463,6 +499,7 @@ impl Runner<'_> {
         let entry = self.host.state.clone();
         let link = entry.regs.get(&RegId(self.target.link)).map(Bits::low_u64);
         let first = self.host.effects.len();
+        let returns_before = self.machine_returns;
         self.active.push(function);
         let leave = loop {
             self.steps += 1;
@@ -490,7 +527,7 @@ impl Runner<'_> {
                     if facts.analysis.returns_at(function, block).is_some_and(|values| values.iter().any(|(_, value)| bounded(value))) {
                         self.tally.add("continuation", "seeded by the callee's return values");
                     }
-                    self.passed(function, target)?;
+                    self.passed(function, target, &entry, first)?;
                     let nested = self.call(target)?;
                     if nested != Leave::Return {
                         break nested;
@@ -500,10 +537,12 @@ impl Runner<'_> {
                     self.returned(function)?;
                     break Leave::Return;
                 }
+                Step::Exit(Exit::Trap(TrapReason::Unimplemented)) => break self.unmodeled()?,
                 Step::Exit(Exit::Trap(_)) => break Leave::Trap,
                 // A jump to the address the activation was entered with returns to its caller.
                 Step::Exit(Exit::IndirectJump(to)) if Some(to.pc) == link => {
                     self.returned(function)?;
+                    self.machine_returns += 1;
                     self.tally.add("run", "machine return");
                     break Leave::Return;
                 }
@@ -511,33 +550,84 @@ impl Runner<'_> {
             }
         };
         self.active.pop();
-        self.footprint(function, &entry, first, leave)?;
+        self.footprint(function, &entry, first, leave, self.machine_returns != returns_before)?;
         Ok(leave)
     }
 
+    /// The innermost activation executed an instruction the lifter has no
+    /// model for. Every summary on the stack must carry the mark. In a callee
+    /// the machine is taken to come back to the caller the way a host call
+    /// does, with every data register rewritten; memory and the stack pointer
+    /// are left alone, since no summary describes what such an instruction
+    /// touches.
+    fn unmodeled(&mut self) -> Result<Leave, String> {
+        for function in &self.active {
+            if !self.facts.analysis.unmodeled.contains(function) {
+                return Err(format!("{function:?} reached an unmodeled instruction its analysis does not mark"));
+            }
+            if self.facts.analysis.return_values.contains_key(function) {
+                return Err(format!("{function:?} exports return values past an unmodeled instruction"));
+            }
+            if self.published.is_some_and(|published| !published[function].unmodeled && published[function].failure.is_none()) {
+                return Err(format!("{function:?} reached an unmodeled instruction its published row does not mark"));
+            }
+        }
+        if self.active.len() == 1 {
+            return Ok(Leave::Unmodeled);
+        }
+        let mut rng = Rng::new(self.steps as u64 ^ 0xa11e_17e5);
+        for reg in self.target.registers.clone() {
+            self.host.state.regs.insert(RegId(reg), self.target.scrambled(&mut rng));
+        }
+        self.tally.add("run", "came back from an unmodeled instruction");
+        Ok(Leave::Return)
+    }
+
     /// The published argument evidence of `callee` against this executed call
-    /// from `caller`: a known direct site of an analyzed function.
-    fn passed(&mut self, caller: Address, callee: Address) -> Result<(), String> {
+    /// from `caller`: a known direct site of an analyzed function. `entry` and
+    /// `first` are the calling activation's entry state and first event.
+    fn passed(&mut self, caller: Address, callee: Address, entry: &Entry, first: usize) -> Result<(), String> {
         let Some(published) = self.published else { return Ok(()) };
         if published[&caller].failure.is_some() {
             self.tally.add("published", "call from a failed row");
             return Ok(());
         }
+        let loads: Vec<_> = self.host.effects[first..].iter().filter_map(|(_, effect)| match effect {
+            Effect::Loaded(address, width, value) => Some((*address, *width, *value)),
+            Effect::Request(_) | Effect::Call(_) => None,
+        }).collect();
+        let stack = self.target.abi.stack_pointer;
         for argument in &published[&callee].caller_arguments {
             let Some(bits) = self.host.state.regs.get(&RegId(argument.register)) else { continue };
             let value = bits.low_u64();
             let wrong = |what: &str| format!("{callee:?} was called by {caller:?} with register {}={value:#x}, {what} of its published evidence {argument:?}",
                 argument.register);
-            if let Some(fact) = &argument.value && !admits(fact, bits)? {
-                return Err(wrong("outside the joined bound"));
-            }
-            if argument.nonconstant_sites == 0 {
-                if !argument.constants_truncated && !argument.constants.contains(&value) {
-                    return Err(wrong("not among the constants"));
+            if let Some(fact) = &argument.value {
+                if !admits(fact, bits)? {
+                    return Err(wrong("outside the joined bound"));
                 }
-                self.tally.add("published", "constant argument held");
-            } else if argument.value.is_some() {
                 self.tally.add("published", "argument bound held");
+            }
+            // With no list cut and every non-constant site traced, the value is
+            // one of the constants or has one of the origins.
+            let traced: u32 = argument.origins.iter().map(|origin| origin.sites).sum();
+            if argument.constants_truncated || argument.origins_truncated || traced != argument.nonconstant_sites {
+                self.tally.add("published", "argument only partly described");
+                continue;
+            }
+            // A frame origin is a constant distance from the caller's entry stack
+            // pointer; the generated frames stay within a page of it.
+            let frame = entry.regs.get(&stack).map_or(0, Bits::low_u64);
+            let explained = argument.origins.iter().any(|origin| match self.target.place(origin) {
+                Some(place) => covers(&place, entry, stack, &loads, value, Width::B8),
+                None => value.wrapping_sub(frame).wrapping_add(4096) < 8192,
+            });
+            if argument.constants.contains(&value) {
+                self.tally.add("published", "constant argument held");
+            } else if explained {
+                self.tally.add("published", "argument origin held");
+            } else {
+                return Err(wrong("neither a constant nor at an origin"));
             }
         }
         Ok(())
@@ -565,7 +655,10 @@ impl Runner<'_> {
     fn returned(&mut self, function: Address) -> Result<(), String> {
         let facts = self.facts;
         if let Some(row) = self.published.map(|published| &published[&function]) {
-            for fact in row.returns.iter().filter(|_| row.returns_mode.is_none()) {
+            if row.returns_mode.is_some() {
+                return Err(format!("{function:?} returns plainly but its published row is fixed to a link mode"));
+            }
+            for fact in &row.returns {
                 let Some(bits) = self.host.state.regs.get(&RegId(fact.register)) else { continue };
                 if !admits(fact, bits)? {
                     return Err(format!("{function:?} returned register {}={:#x} outside its published {fact:?}", fact.register, bits.low_u64()));
@@ -594,7 +687,7 @@ impl Runner<'_> {
 
     /// Every memory access of the activation, its callees' included, against
     /// the function's own summary resolved at the activation's entry state.
-    fn footprint(&mut self, function: Address, entry: &Entry, first: usize, leave: Leave) -> Result<(), String> {
+    fn footprint(&mut self, function: Address, entry: &Entry, first: usize, leave: Leave, machine: bool) -> Result<(), String> {
         let facts = self.facts;
         let effects = &facts.effects[&function];
         let mut loads = Vec::new();
@@ -627,11 +720,16 @@ impl Runner<'_> {
             Leave::Trap if !effects.trap => Err(format!("{function:?} omits the executed trap")),
             Leave::Open if !effects.unresolved_indirect => Err(format!("{function:?} omits the executed open transfer")),
             // A machine return the frame analysis did not recognize is an open
-            // transfer to it, in this function or below: it may lead anywhere.
-            Leave::Return if !effects.can_return && !effects.unresolved_indirect => {
+            // transfer to it: only a run that made one, here or below, may
+            // return from a function whose summary has no return. Coming back
+            // from an unmodeled instruction is likewise outside the summary.
+            Leave::Return if !effects.can_return && !(machine && effects.unresolved_indirect)
+                && !facts.analysis.unmodeled.contains(&function) =>
+            {
                 Err(format!("{function:?} returned, which its summary excludes"))
             }
-            Leave::Return | Leave::Trap | Leave::Open => Ok(()),
+            Leave::Unmodeled if !effects.trap => Err(format!("{function:?} omits the placeholder trap of its unmodeled instruction")),
+            Leave::Return | Leave::Trap | Leave::Open | Leave::Unmodeled => Ok(()),
         }
     }
 }
@@ -640,11 +738,12 @@ impl Runner<'_> {
 fn check(target: &Target, (facts, published): (&Facts, Option<&Published>), code: &Module, state: &Entry, tally: &mut Tally) -> Result<(), String> {
     for &root in code.keys() {
         let host = Host { state: state.clone(), replies: None, site: Site::Term(BlockId(0)), input_index: 0, peripheral_index: 0, effects: Vec::new() };
-        let mut runner = Runner { facts, published, code, host, owners: Vec::new(), active: Vec::new(), steps: 0, target, tally: &mut *tally };
+        let mut runner = Runner { facts, published, code, host, owners: Vec::new(), active: Vec::new(), steps: 0, machine_returns: 0, target, tally: &mut *tally };
         match runner.call(root)? {
             Leave::Return => tally.add("run", "returned"),
             Leave::Trap => tally.add("run", "trapped"),
             Leave::Open => tally.add("run", "left the module"),
+            Leave::Unmodeled => tally.add("run", "stopped at an unmodeled instruction"),
         }
     }
     Ok(())
@@ -680,9 +779,11 @@ fn interprocedural_summaries_fuzz() {
         ("callee access covered by", "an entry register"), ("callee access covered by", "a sign-extended word sum"),
         ("callee access", "flagged unknown"), ("run", "returned"),
         ("published", "return fact held"), ("published", "constant argument held"), ("published", "argument bound held"),
+        ("published", "argument origin held"),
     ];
     let rare = [("callee access covered by", "an element of a loaded word"), ("callee access covered by", "the frame"),
-        ("run", "trapped"), ("run", "left the module"), ("run", "machine return")];
+        ("run", "trapped"), ("run", "left the module"), ("run", "machine return"),
+        ("run", "came back from an unmodeled instruction"), ("run", "stopped at an unmodeled instruction")];
     for needed in common.iter().take(if count >= 32 { common.len() } else { 0 }).chain(rare.iter().take(if count >= 256 { rare.len() } else { 0 })) {
         assert!(tally.0.contains_key(needed), "no check of kind {needed:?}");
     }
@@ -825,6 +926,33 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     assert_eq!(returned(&facts_open, MID), None);
     assert_eq!(table(&facts_open), None);
     assert!(facts_open.effects[&at(TOP)].unresolved_indirect);
+
+    // An arm the lifter has no model for is no trap: the mark goes up the call
+    // chain, nothing is exported, and no register is proved kept across the
+    // call. Summaries computed as if the arm trapped claim all of that.
+    let arm = |exit: &str| CONTROL_LEAF.replace("    ret", &format!("    %c: bv1 = ult %k, 300:bv32\n    br_if %c, alien, good\nalien:\n    {exit}\ngood:\n    ret"));
+    let alien = control(&arm("trap_exit[unimplemented]"), CONTROL_MID)?;
+    let facts_alien = facts(&alien, &AAPCS)?;
+    assert_eq!(violation(&facts_alien, &alien), None);
+    for function in [LEAF_A, MID, TOP] {
+        assert!(facts_alien.analysis.unmodeled.contains(&at(function)), "{function:#x}");
+        assert_eq!(returned(&facts_alien, function), None);
+    }
+    assert!(!facts_alien.analysis.unmodeled.contains(&at(LEAF_B)));
+    assert_eq!(table(&facts_alien), None);
+    let rows = publish(&alien, &AAPCS)?;
+    assert!(rows[&at(TOP)].unmodeled && rows[&at(TOP)].returns.is_empty() && !rows[&at(LEAF_B)].unmodeled);
+    assert_eq!(violation_of((&facts_alien, Some(&rows)), &alien), None);
+    let mut facts_trap = facts(&control(&arm("trap_exit[1]"), CONTROL_MID)?, &AAPCS)?;
+    assert_eq!(returned(&facts_trap, MID), Some((5, 8)));
+    let error = violation(&facts_trap, &alien).ok_or("summaries that take an unmodeled arm for a trap survived")?;
+    assert!(error.contains("reached an unmodeled instruction its analysis does not mark"), "{error}");
+    // The mark is not the whole oracle: with it in place, the wrapper's register
+    // facts from the trapping model fail on what the machine brings back.
+    let mut stale = facts(&alien, &AAPCS)?;
+    stale.analysis.ranges.insert(at(MID), facts_trap.analysis.ranges.remove(&at(MID)).expect("wrapper ranges"));
+    let error = violation(&stale, &alien).ok_or("register facts kept across an unmodeled call survived")?;
+    assert!(error.contains("pc: 12288") && error.contains("outside"), "{error}");
 
     // A trapping path is no return: the bound survives, and the trap is reported upward.
     let trapping = control(&CONTROL_LEAF.replace("    ret", "    %c: bv1 = eq %k, 9:bv32\n    br_if %c, bad, good\nbad:\n    write_reg[0, bv32] 57005:bv32\n    \

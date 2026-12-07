@@ -485,7 +485,12 @@ pub(crate) fn interfaces(
                 let restores = paths.permits_restores(f, &calls, abi);
                 let restoration = if let Some(frame) = &rechecked { &frame.preserved_registers }
                     else if restores { &frames[&a].preserved_registers } else { &empty };
-                let closed = !paths.opaque && (!paths.machine_return || restores || rechecked.is_some())
+                // Every call counts, on a returning path or not: the callee's
+                // unmodeled instruction may itself be what returns.
+                let unmodeled = f.blocks.iter().enumerate().any(|(n, block)| unmodeled(block)
+                    || matches!(block.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &block.term).unmodeled);
+                // Past such an instruction nothing is known to be kept or written.
+                let closed = !paths.opaque && !unmodeled && (!paths.machine_return || restores || rechecked.is_some())
                     && children.clone().all(|writes| writes.is_some());
                 let opaque = !closed || paths.fixed.is_some();
                 let mut clobbers = Regs::new();
@@ -503,11 +508,7 @@ pub(crate) fn interfaces(
                         clobbers.retain(|r| !restoration.contains(r));
                     }
                 }
-                let positive = if opaque && paths.fixed.is_none() && rechecked.is_some() { restoration } else { &empty };
-                // Every call counts, on a returning path or not: the callee's
-                // unmodeled instruction may itself be what returns.
-                let unmodeled = f.blocks.iter().enumerate().any(|(n, block)| unmodeled(block)
-                    || matches!(block.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &block.term).unmodeled);
+                let positive = if opaque && !unmodeled && paths.fixed.is_none() && rechecked.is_some() { restoration } else { &empty };
                 let prior = known.get_mut(&a).expect("resident interface");
                 if prior.opaque != opaque || prior.clobbers != clobbers || prior.unmodeled != unmodeled
                     || prior.returning_preserved != *positive || prior.fixed_writes != fixed_writes

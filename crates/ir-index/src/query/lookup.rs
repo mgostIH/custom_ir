@@ -22,6 +22,7 @@ pub(super) fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
         (e.barrier, "barrier"),
         (e.trap, "trap"),
         (e.read_input, "read-input"),
+        (f.unmodeled, "unmodeled-instruction"),
         (f.via_call_truncated(), "via_call-truncated"),
     ]
     .into_iter()
@@ -118,6 +119,10 @@ fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> i
 /// The bottom-up return values and the top-down caller argument evidence,
 /// each under its own scope.
 fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
+    if f.unmodeled {
+        writeln!(out, "  an instruction the lifter does not model is reached in this body or below it: its effects and \
+            what follows it are not in this row, no return value is exported, and no register is proved kept across a call to it")?;
+    }
     if !f.returns.is_empty() {
         // A mode-fixed return is closed only for calls that establish its bit.
         let scope = f.returns_mode.map_or_else(|| "for any caller".to_owned(), |bit| {
@@ -172,7 +177,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
                 OriginKind::CellElement => write!(out, "element of the pointee loaded from {} {offset} stride {}",
                     labels.address(origin.base), origin.stride)?,
                 OriginKind::CallerParameter => write!(out, "the caller's entry {} {offset}", names.register(origin.register))?,
-                OriginKind::CallerFrame => write!(out, "an address in the caller's frame")?,
+                OriginKind::CallerFrame => write!(out, "a constant distance from the caller's entry stack pointer")?,
             }
             if let Some((lo, hi)) = origin.bounds {
                 write!(out, " index {lo}..={hi}")?;
