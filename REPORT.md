@@ -9,6 +9,342 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 15: one decision per rule, causes for unknowns, three loads and byte ranges
+
+Rust freeze `960142c74f920dcab2a6d734fc1adf09415e4063`. Full workspace
+Clippy (`--locked --workspace --all-targets -- -D warnings`) passed. Unfiltered
+`cargo test --locked --workspace`: **1,359 passed, 0 failed, 28 ignored**. Lean and Z3 gates
+(including the rewrite rules and the 17 translation cases), native x86
+(87,147 compared cases), MIPS QEMU (706), the two external
+`emerald-save` tests, the real receipt and `rewrite_corpus` passed separately.
+No new unsafe site or Lean proof escape, and no line added under
+`crates/*/src` names a symbol or address of a measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls; the interprocedural fuzzer also ran 4,096 cases at each of
+four more seeds. The release CLI smoke gate passed **67/67**. Each of the four
+indexes (SM64 and Emerald, default and with declared contracts) was built
+twice and was byte-identical both times. [PROFILE.md §17](PROFILE.md#17-round-15-frozen-whole-image-measurements)
+has the gate commands, wall/RSS, query latencies and the checksum-verified
+evidence archive. The sibling `sat_solver` checkout these gates built against
+is still one documentation-only commit past the revision in `sat_solver.rev`.
+
+A static review of the whole tree after round 14 found one kind of defect in
+several places: a rule about what may be admitted was enforced by one
+consumer and missing in another. This round fixes those first. It then
+replaces the input reads that declared bodies used for "any value", shows
+declared bodies in live reports, records why a row's memory effects are
+unknown, and extends places to three loads and to bounded ranges of bytes.
+
+### One decision per rule
+
+Each fix has a regression test that fails with the fix reverted.
+
+- **A return that pops the stack.** A declared body ends in a bare IR return.
+  On x86-64 SysV the machine return pops the return address, so a caller's
+  continuation would be placed eight bytes low. `frame::bare_return` now
+  decides whether an ABI's return can stand for a declared body, and
+  `driver::declared_bodies` applies it for every consumer: index builds and
+  live `inspect` and `n64` reports refuse such a project
+  (`declared_bodies_are_refused_where_the_return_pops_the_stack`,
+  `live_inspection_refuses_declarations_the_abi_return_cannot_model`).
+- **Bus match in stateful L2.** `BoundSummary::bus_admits` is the one check
+  both L3 paths use. A stateful footprint from a receipt proved on another
+  bus is no longer applied; the baseline unknown effects stay
+  (`a_receipt_proved_on_another_bus_keeps_baseline_effects`).
+- **Finite `learn`.** The finite learner always carries the predicate's
+  result register, as the symbolic learner does. It used to drop the axis
+  when the handler's own blocks never read the register, which missed a
+  helper executed afterwards that stores it
+  (`finite_predicate_result_drives_state_through_an_executed_helper`).
+- **Thunks and declared callees.** Index discovery takes the set of declared
+  entries and never expands a computed-link thunk into one. A caller can no
+  longer analyze the original leaf while the leaf's row describes the
+  declared body (`a_declared_leaf_is_never_expanded_into_its_caller`).
+- **`max` on a wide register.** A declared `max` of `u64::MAX` on a register
+  wider than 64 bits was silently dropped. The bound is now kept at the
+  register's width (`a_bound_on_a_wide_register_is_kept`).
+- **Spool cache.** `Cache::append` seeks to the end before it writes. Reading
+  an earlier record used to leave the cursor there, and the next store
+  overwrote spool bytes
+  (`append_after_reading_earlier_spool_record_preserves_all_records`).
+- **`diff` and site conditions.** An indirect site's `stack_frame` and
+  `open_call_preservation` conditions are compared and printed with
+  `declared_body`, which is compared only where both snapshots' schemas
+  record it (`indirect_site_abi_conditions_are_reported_as_changes`,
+  `indirect_site_declared_body_requires_both_schemas_to_carry_it`).
+- **Remainders.** The return scan computes the eligible entry reads once per
+  function and stops when no remainder is left. The may-depend pass follows
+  a divisor into the result of a callee that exports a remainder, so a
+  constant that decides a branch only through that remainder is analyzed
+  (`a_constant_divisor_decides_a_branch_through_a_callee_remainder`).
+
+The synthetic entry read that register promotion adds was evaluated and left
+as it is. Where only a later value analysis proves the paths that needed it
+infeasible, the summary lists the register as read although no feasible path
+reads it: an extra input, never a missing one. Placing the read on the
+incoming edges instead would change the canonical body, and so the hash, of
+every function seeded that way. `promote.rs` documents the trade-off.
+
+### Declarations
+
+**Havoc instead of input.** A declared body gave its unconstrained results
+by reading input, which marked 5,392 Emerald rows `read-input`. The IR has a
+new operation, `havoc[bvN]`: any value of that width, determined by no
+execution. The value analysis treats it as unconstrained and no rewrite
+merges two of them. Nothing runs it or proves through it: the interpreter
+and the JIT refuse it, Lean emission rejects a function that holds one, and
+the SAT path projection, the inductive check and the equivalence checkers
+stop as unsupported. In the declared Emerald index `read-input` went from
+5,392 rows to 0; on SM64 from 544 to the 500 the default index has.
+
+**A callee that never returns.** A declaration may say `"noreturn": true`
+(it then declares no written register and no return bound). Its body ends in
+a loop, and the value analysis ends the caller's path at the call. A lifted
+function also exports "never returns" when it has no return and takes no
+call continuation, so a wrapper never returns only through callees that
+never do. Emerald's `SoftReset` is now declared this way: the `trap` flag
+left the last 14 rows, and `unmodeled-instruction` went from 86 rows to 73.
+Device reads and writes were not added as declaration options: the device
+operations clobber registers in a way a declared body cannot state.
+
+**The header is checked first.** Both index writers build the final header
+before the analysis and refuse a project whose header record would exceed
+the limit, with the same serializer and byte limit the writer uses.
+
+**Declared bodies in live reports.** With a project that declares callee
+contracts, `inspect` and `n64` reports of a single function now analyze the
+declared body wherever the index would, and label it `declared-contract`.
+Round 14 showed the lifted body there and so contradicted the index.
+
+### Why a row is unknown (schema V9)
+
+A row now records the local reasons its memory effects have no region,
+separately for reads and writes (`unknown_causes`):
+
+| Cause | Meaning |
+|---|---|
+| `non_affine_address` | an address with no place form |
+| `load_depth_limit` | a chain past three loads |
+| `origin_set_limit` | more than four places, or too many refinements |
+| `unmodeled_instruction` | an instruction the lifter does not model |
+| `unknown_call` | a call with no summary |
+| `unresolved_transfer` | an indirect transfer with unresolved targets |
+| `declared_memory` | a declared body with unknown memory |
+| `callee_rebase` | a callee's region the call site cannot place |
+| `region_limit` | more regions than a summary keeps |
+| `export_truncation` | the per-summary export cap |
+| `stateful_receipt` | unknown effects at a call to a stateful receipt |
+| `link_mode` | a summary that holds only in one link mode |
+
+`query INDEX --unknown-causes` ranks each cause by distinct blocked
+consumers: the rows flagged unknown that reach a row with that cause
+through recorded direct calls, each counted once per cause. It also lists
+the roots with the most consumers and the reasons indirect sites are
+unresolved. This is reachability, not a per-call proof. `diff` compares the
+causes where both snapshots are V9; V2 to V8 snapshots still load.
+
+| Distinct consumers, default index | Emerald R | Emerald W | SM64 R | SM64 W |
+|---|---:|---:|---:|---:|
+| Rows flagged unknown | 7,742 | 7,576 | 1,620 | 1,574 |
+| `non_affine_address` | 6,706 | 5,861 | 1,521 | 1,347 |
+| `callee_rebase` | 5,372 | 5,480 | 1,145 | 1,133 |
+| `unresolved_transfer` | 4,800 | 4,800 | 1,016 | 1,016 |
+| `unknown_call` | – | – | 1,007 | 1,007 |
+| `link_mode` | 2,676 | 2,073 | – | – |
+| `region_limit` | 1,925 | 2,117 | 222 | 219 |
+| `export_truncation` | 1,638 | 2,187 | 214 | 209 |
+| `load_depth_limit` | 1,344 | 1,341 | 423 | 418 |
+| `origin_set_limit` | 1 | – | – | – |
+
+Every flagged Emerald row is attributed. On SM64, 55 are not: they are the
+failed records. The largest Emerald roots are `_call_via_r1`
+(`unresolved_transfer`, 2,461 consumers), `__div0`, `__umodsi3` and
+`__divsi3` (`link_mode`, 1,937, 1,708 and 1,622), `RenderFont`,
+`CalculateBoxMonChecksum`, `GetBoxMonData2` and `AddTextPrinter`
+(`non_affine_address`, 1,528 to 1,580 each); for writes also
+`AllocInternal` (`load_depth_limit`, 1,339). On SM64 the largest is
+`jal_80327d10` (`load_depth_limit`, 416). Counted by the rows that record a
+cause themselves, Emerald has 4,788 rows with a non-affine read, 3,452 with
+a read a call site could not place, and 844 at the region limit.
+
+### Places
+
+**Three loads deep.** A word loaded through a pointer that was itself loaded
+through a pointer is now a root, three loads from an entry register, a
+constant cell or a table cell, and no deeper. Return places carry the inner
+link (`ReturnPlace.inner`, V9). Two loaded roots are still never assumed
+equal or apart, and the rotation check before a rotated ARM load becomes a
+constant cell is unchanged. `SetSpriteSheetFrameTileNum` has no flag now.
+Measured on an intermediate build with this change alone (its indexes are in
+the archive under `stages/`), 424 Emerald rows lost their unknown read and
+132 their unknown write; on SM64, 13 and 5.
+
+**A bounded range of bytes.** A number with a bound and no address form,
+added to or subtracted from one exact place, gives a step-one range from
+that place: `base + [0, n]`, up to 64 KiB. The bound comes from the value
+analysis where the address is formed and is never guessed. A sum keeps the
+bound when its other side is exact, a product by a constant keeps it
+(`(x + 4) * 12`), and a range subtracted from a pointer counts up from its
+far end. Regions, return places (`ReturnPlace.bounds`) and call-site
+rebasing carry the bound. `GetFlagPointer` now returns null, one of 6,144
+bytes from `sSpecialFlags`, or one of 8,192 bytes at `+0x1270` from the word
+in `gSaveBlock1Ptr`. `FlagGet`, `FlagSet`, `FlagClear` and
+`GetSetPokedexFlag` have no flag. The second range is wider than the flag
+array: the relation between the flag number and the branch that selects the
+array is lost through the shift.
+
+**A sum taken on each way in.** `GetFlagPointer` merges its two address
+computations into one addition at a join: pointer plus index on one path,
+index plus table on the other. Neither joined operand has a place. Such an
+addition of a block's own parameters is now also evaluated on each feasible
+way in, and the results joined. An edge the value analysis rules out, or
+one that leaves a call that never returns, passes nothing.
+
+After depth three, these two changes removed the unknown read from 312 more
+Emerald rows and the unknown write from 181; on SM64, one unknown write.
+
+The proved `__umodsi3` receipt the handoff listed as a stretch is deferred
+to round 16. `CalculateBoxMonChecksum` therefore keeps its unknown read in
+the default index and loses it only with the declaration.
+
+### Whole-image counts against round 14
+
+| Emerald | R14 default | R15 default | R14 declared | R15 declared |
+|---|---:|---:|---:|---:|
+| Functions with unknown reads / writes | 8,478 / 7,888 | 7,742 / 7,576 | 7,270 / 7,066 | 6,390 / 6,739 |
+| Same, among functions with closed control | 3,628 / 3,038 of 11,047 | 2,892 / 2,726 of 11,047 | 2,422 / 2,218 of 11,064 | 1,542 / 1,891 of 11,065 |
+| `via_call` reads / writes | 56,724 / 21,401 | 57,621 / 21,858 | 65,606 / 25,470 | 66,517 / 25,931 |
+| Rows whose `via_call` witnesses were truncated | 6 | 6 | 10 | 10 |
+| Rows marked `read-input` | 0 | 0 | 5,392 | 0 |
+| Rows marked `trap` | 4,044 | 4,044 | 14 | 0 |
+| Rows marked `unmodeled-instruction` | 4,081 | 4,081 | 86 | 73 |
+| Functions with return origins / registers / places | 1,573 / 1,638 / 2,294 | 1,689 / 1,762 / 2,461 | 1,707 / 1,772 / 2,471 | 1,827 / 1,900 / 2,645 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 5,600 / 16 / 5,692 | 5,602 / 17 / 5,693 |
+| Index bytes | 3,641,478 | 3,706,783 | 3,848,630 | 3,907,864 |
+
+| SM64 (default boot project) | R14 default | R15 default | R14 declared | R15 declared |
+|---|---:|---:|---:|---:|
+| Functions with unknown reads / writes | 1,633 / 1,580 | 1,620 / 1,574 | 1,619 / 1,573 | 1,606 / 1,567 |
+| Same, among analyzed functions with closed control | 312 / 259 of 1,018 | 299 / 253 of 1,018 | 298 / 252 of 1,030 | 285 / 246 of 1,030 |
+| `via_call` reads / writes | 859 / 546 | 859 / 576 | 859 / 546 | 859 / 576 |
+| Rows marked `read-input` | 500 | 500 | 544 | 500 |
+| Rows marked `unmodeled-instruction` | 475 | 475 | 430 | 430 |
+| Functions with return origins / registers / places | 69 / 76 / 96 | 69 / 80 / 102 | 69 / 76 / 96 | 70 / 81 / 103 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 464 / 12 / 586 | 464 / 12 / 586 |
+| Index bytes | 491,269 | 501,717 | 499,068 | 509,636 |
+
+`diff --summary` from round 14 to round 15, default indexes: 1,090 of 15,913
+Emerald rows changed; 736 lost their unknown read and 313 their unknown
+write. One row gained an unknown write: `MultiMove_MoveMons`, whose callees'
+newly placed writes now exceed the region limit (`region_limit` and
+`export_truncation` in its row). On SM64, 20 of 2,356 rows changed; 13 lost
+their unknown read and 6 their unknown write, and none gained one. The
+Emerald wall time and peak memory are in PROFILE §17: about 1% and 5% above
+round 14 when the two executables are run alternately.
+
+Declared indexes, round 14 to round 15: 880 Emerald rows lost their unknown
+read and 332 their unknown write. Five gained an unknown write
+(`DoSoftReset`, `Task_CreditsSoftReset`, `CB2_ReturnToTitleScreen`,
+`DoSoftReset_`, `SoftResetInBattlePyramid`). `SoftReset` is declared to
+clear 512 bytes, a declared absolute range becomes one region per byte, and
+those callers then exceed the region limit. Against the round 15 default
+index, the declarations add an unknown write to five rows (`ReleaseMon`,
+`Task_CreditsSoftReset`, and the declared `MultiBoot`, `RegisterRamReset`
+and `VBlankIntrWait`) and an unknown read to two (`MultiBoot`,
+`VBlankIntrWait`). On SM64 the declared thread yield still gains both.
+
+Six Emerald return places changed their anchor without changing the set of
+addresses they name. An unbounded sequence is anchored where the analysis
+first placed it, and a bounded range is anchored at its low end. Five string
+functions return a stride-1 sequence anchored one byte higher than in round
+14 (`StringCopyPadded` at `entry r0 + 1`, where round 14 said `entry r0`).
+`GetVarPointer`'s table slot is anchored 0x10000 below the table constant,
+at the lowest index the value analysis admits there; the slot of a loaded
+word keeps no bound, so the low end is all that remains of the range.
+
+### Fuzzing, controls and review
+
+The interprocedural fuzzer adds four kinds of probe module. A leaf stores
+through a chain three loads deep, from an entry register or from a constant
+cell, and a chain four loads deep must stay unknown. A leaf returns and
+accesses a pointer plus or minus a bounded byte index. A GBA leaf loads a
+word at an unaligned address, so the rotation the lifter emits changes the
+loaded word: this is the dynamic check round 14 lacked. At 256 cases at
+the canonical seed the rows covered 72,367 executed accesses (52,111 in
+round 14), 14,140 of them by a word loaded through a pointer, 2,159 resting
+on a declared body, and 3,552 flagged unknown. The runs held 16,847
+published return origins (490 of them null), 271 remainders and 587 returns
+from a declared host body in 33 modules. The probes ran 128 depth-three
+chains, 32 depth-four chains that stayed unknown, 64 bounded additions and
+subtractions, and 32 unaligned-load modules with 512 loads whose rotation
+changed the word. Each of the four further seeds covered 1.13 to 1.15
+million accesses.
+
+New controls, each caught at the leaf's return: the middle link of a
+three-load chain moved to another field, a byte bound shrunk by one, and a
+rotated load's root replaced by the unrotated word. A fourth runs two
+concrete hosts under a declaration that leaves a register arbitrary, and a
+row that claims a value for that register is caught. The admissibility
+fixes have the regression tests named above; each was checked to fail with
+its fix reverted.
+
+One independent read-only reviewer made three passes; the record is in the
+archive (`review.md`). The first found eight items. Seven are fixed:
+
+- a bounded range subtracted from a pointer kept its index direction, so the
+  published place excluded the real address;
+- the borrow of a subtract-with-borrow was not applied to a bounded range;
+- "never returns" was exported for a wrapper whose callee could leave by a
+  jump of its own, which pruned a reachable store in the caller;
+- live inspection admitted declarations on an ABI whose return pops the
+  stack, although indexing refused them;
+- the SAT path projection treated a havoc value as exact;
+- a sum on each way in also tried ways the value analysis had ruled out,
+  and gave up;
+- the header check ran for live inspection, which writes no header.
+
+The eighth is declined and listed below: a cause that arrives at a join
+without changing any origin does not revisit the join. The second pass
+confirmed the fixes and found three more, all fixed: the inductive check
+still proved through a havoc value; an edge leaving a call that never
+returns still fed the sums and origins at a join; and the header check
+reserved space for a view name it already knew. The third pass found no
+defect. One regression test was added after it, with no change to code
+outside tests. The reviewer traced the code and ran no test.
+
+### Limitations
+
+- Declarations are assumptions, checked against nothing. A declared
+  absolute range becomes one region per byte, so a wide range can push a
+  caller past the region limit, as `SoftReset`'s 512 bytes do. A
+  declaration cannot say that a function touches device registers.
+- Origins stop at four places per value and three loads. A bounded range
+  holds at most 64 KiB and steps by one byte or by a constant factor of an
+  index. The slot of a word loaded from a bounded range keeps no bound. A
+  relation between an index and the branch that selects its table is not
+  kept, so a range can be wider than the array (`GetFlagPointer`). List
+  walks have no place (`AllocInternal`).
+- The anchor of an unbounded sequence is not canonical. It names the same
+  addresses wherever it sits, but reports show it as the base.
+- Unknown causes are explanations. A cause that reaches a join without
+  changing any origin is not propagated, so a row can name fewer causes than
+  reach it. Consumers are counted by reachability over recorded direct
+  calls, not by proof that a given call imports the effect.
+- "Never returns" requires that the function takes no call continuation at
+  all. A wrapper that calls an ordinary function and then a reset is not
+  recognized.
+- The may-depend pass sees a remainder only through a callee's exported
+  remainder. Planning of entry constants still cannot tell a register the
+  call leaves from the entry value.
+- Register promotion's synthetic entry read can add an input on a path that
+  is infeasible; see above.
+- Remainders come from `urem` only. A division routine is recognized only
+  when declared, not proved from its body.
+- `diff` decides what two snapshots can be compared on by schema version
+  alone. The indirect-site ABI conditions arrived with V5, so a V5 snapshot
+  written before them cannot be told from a later one.
+
 ## Round 14: where a pointer may be, two loads deep, and what a project declares
 
 Rust freeze `9ea1b052af7796b8184ff6c84bbf131844942419`. Full workspace

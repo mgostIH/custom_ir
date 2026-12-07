@@ -1417,3 +1417,156 @@ for f in 0x803274d0 0x80327c80 0x80246000; do
   "$B" query "$D/sm64-contract.index" --function "$f"
 done
 ```
+
+## 17. Round 15: frozen whole-image measurements
+
+Rust freeze `960142c74f920dcab2a6d734fc1adf09415e4063`. The workloads are
+§16's: the 2,301-root SM64 boot project and the Emerald ELF/GBA pair with
+`--index-private-stack-values`, each also indexed with the declared-contract
+project of REPORT rounds 14 and 15 (`contracts/` in the archive; Emerald now
+also declares `SoftReset`, as a body that never returns). One process per
+image, serial, measured with `/usr/bin/time` after the other gates.
+
+| Index | R14 wall s | R15 wall s | R14 peak KiB | R15 peak KiB | R14 index bytes | R15 index bytes | Records / failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 30.26 | 30.70 | 387,720 | 400,128 | 491,269 | 501,717 | 2,356 / 55 |
+| SM64 declared | 33.33 | 37.50 | 404,608 | 412,404 | 499,068 | 509,636 | 2,356 / 55 |
+| Emerald default | 86.20 | 96.32 | 565,860 | 591,320 | 3,641,478 | 3,706,783 | 15,913 / 0 |
+| Emerald declared | 87.04 | 94.17 | 576,120 | 605,756 | 3,848,630 | 3,907,864 | 15,913 / 0 |
+
+These are individual measurements, not medians; the second builds took 30.58,
+33.74, 93.02 and 90.04 s. Every second build was byte-identical to the first
+(`determinism.log`). The indexes are schema V9.
+
+The Emerald wall times above were taken on a loaded machine (load average
+2.5 to 5 from other work) and overstate the round's cost. In the same processes
+the retypd phase, which this round did not change, took 49.9 s against 44.1 s
+in round 14. To separate the two, the round 14 executable was rebuilt from
+`9ea1b05` (its index is byte-identical to the archived round 14 index) and
+run alternately with the frozen one on the Emerald default workload
+(`ab-timing.txt`):
+
+| Run | R14 wall s | R15 wall s | R14 peak KiB | R15 peak KiB |
+|---|---:|---:|---:|---:|
+| 1 | 87.47 | 98.45 | 567,124 | 594,120 |
+| 2 | 82.94 | 84.30 | 566,908 | 595,620 |
+| 3 | 82.59 | 83.30 | 566,908 | 595,344 |
+
+The first pair ran while the load was still falling. The other two put the
+round at 0.7 to 1.4 s (1 to 2%) slower and 28 MB (5%) larger at peak. The
+indexer is single-threaded: user time is within a second of wall time in
+every run.
+
+Emerald phases in the gate's processes, default and declared: discovery and
+lifting 11.36 / 11.44 s, abstract analysis 19.28 / 19.85 s, retypd
+49.86 / 47.64 s, aggregation 10.73 / 10.41 s. Both builds analyze about the
+same number of summaries per entry constant as in round 14 (6,450 and 6,585).
+SM64's abstract phase is 3.03 s.
+
+Stored counts:
+
+| Emerald | R14 default | R15 default | R14 declared | R15 declared |
+|---|---:|---:|---:|---:|
+| Functions with unknown reads / writes | 8,478 / 7,888 | 7,742 / 7,576 | 7,270 / 7,066 | 6,390 / 6,739 |
+| Same, among functions with closed control | 3,628 / 3,038 of 11,047 | 2,892 / 2,726 of 11,047 | 2,422 / 2,218 of 11,064 | 1,542 / 1,891 of 11,065 |
+| `via_call` reads / writes | 56,724 / 21,401 | 57,621 / 21,858 | 65,606 / 25,470 | 66,517 / 25,931 |
+| Rows with truncated `via_call` witnesses | 6 | 6 | 10 | 10 |
+| Observations: direct / pointer-cell / strided | 37,160 / 17,093 / 26,729 | 37,160 / 17,093 / 26,729 | 38,601 / 17,861 / 27,656 | 39,114 / 17,861 / 27,656 |
+| Observed global layouts / pointer-cell layouts / strided tables | 3,799 / 153 / 4,043 | 3,801 / 153 / 4,092 | 4,353 / 161 / 4,966 | 4,353 / 161 / 5,015 |
+| Indirect sites closed / partial / open | 707 / 315 / 848 | 707 / 315 / 848 | 707 / 316 / 843 | 707 / 316 / 843 |
+| Functions with return values / register facts | 8,794 / 30,035 | 8,794 / 30,035 | 10,361 / 35,615 | 10,362 / 35,619 |
+| Functions with return origins / registers / places | 1,573 / 1,638 / 2,294 | 1,689 / 1,762 / 2,461 | 1,707 / 1,772 / 2,471 | 1,827 / 1,900 / 2,645 |
+| Functions with known-caller argument evidence / registers | 6,616 / 17,848 | 6,616 / 17,848 | 6,622 / 17,838 | 6,622 / 17,838 |
+| Rows marked `unmodeled-instruction` / `guarded-effects` | 4,081 / 1,491 | 4,081 / 1,491 | 86 / 1,490 | 73 / 1,490 |
+| Rows marked `read-input` / `trap` | 0 / 4,044 | 0 / 4,044 | 5,392 / 14 | 0 / 0 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 5,600 / 16 / 5,692 | 5,602 / 17 / 5,693 |
+
+| SM64 | R14 default | R15 default | R14 declared | R15 declared |
+|---|---:|---:|---:|---:|
+| Functions with unknown reads / writes | 1,633 / 1,580 | 1,620 / 1,574 | 1,619 / 1,573 | 1,606 / 1,567 |
+| Same, among analyzed functions with closed control | 312 / 259 of 1,018 | 299 / 253 of 1,018 | 298 / 252 of 1,030 | 285 / 246 of 1,030 |
+| `via_call` reads / writes | 859 / 546 | 859 / 576 | 859 / 546 | 859 / 576 |
+| Observations: direct / pointer-cell / strided | 9,796 / 5,769 / 828 | 9,796 / 5,769 / 828 | 9,795 / 5,769 / 828 | 9,795 / 5,769 / 828 |
+| Observed global layouts / pointer-cell layouts / strided tables | 670 / 52 / 500 | 670 / 52 / 503 | 670 / 52 / 500 | 670 / 52 / 503 |
+| Functions with return values / register facts | 876 / 6,458 | 876 / 6,458 | 891 / 6,583 | 891 / 6,583 |
+| Functions with return origins / registers / places | 69 / 76 / 96 | 69 / 80 / 102 | 69 / 76 / 96 | 70 / 81 / 103 |
+| Rows marked `unmodeled-instruction` / `read-input` | 475 / 500 | 475 / 500 | 430 / 544 | 430 / 500 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 464 / 12 / 586 | 464 / 12 / 586 |
+| Blocks / unresolved functions | 155,617 / 1,338 | 155,617 / 1,338 | 155,707 / 1,326 | 155,707 / 1,326 |
+
+All 55 SM64 failures are still "no canonical function body"; none is a block
+limit (`sm64-blocklimit.txt`). The archive holds the four round 14 indexes
+and `diff` output from them to this round's, as `--summary --top 20`
+(`diff-r14-r15-*.log`) and in full for the defaults (`diff-r14-r15-*.txt`).
+Round 14 to round 15, default: 1,090 of 15,913 Emerald rows and 20 of 2,356
+SM64 rows changed. Default to declared: 8,752 and 797. `stages/` holds the
+two default indexes of an intermediate build with three-load chains alone,
+and the summaries from round 14 to it and from it to the freeze; that build
+is not a commit.
+
+`query --unknown-causes` output for all four indexes is in
+`*-unknown-causes.log`; REPORT round 15 has the default table. On the
+Emerald default index it takes 0.20 s and 143,148 KiB.
+
+Fresh-process query times on the frozen Emerald default index, three runs each:
+
+| Query | Wall s | Peak KiB |
+|---|---:|---:|
+| `--function Random` | 0.20 to 0.21 | 142,136 to 143,740 |
+| `--transitive-effects CB2_InitBattle` | 0.20 | 142,380 to 143,772 |
+| `--call-paths CB2_InitBattle Random` | 0.21 | 142,604 to 143,632 |
+| `--stats` | 0.25 | 143,504 to 144,304 |
+
+Each is 0.01 to 0.02 s slower than in round 14 and holds 1 to 2 MB less;
+the memory difference was not attributed.
+
+Evidence archive: `~/.cache/custom_ir-round15-960142c74f-evidence.tar.gz`,
+SHA-256 `6b20468aff38ec87113e44fbc3e780c45b273ddeb9c9b9531bc4fa1f310b8b33`.
+After extraction, all 342 manifest entries passed `sha256sum -c`. It
+holds the four indexes and their release profiles, every gate log and timing,
+the query outputs named in the report, the declared-contract projects and
+their generator, the review record, the round 14 indexes, the index-to-index
+diffs, the determinism record, the alternating timing record, the
+intermediate-stage indexes and the additional fuzz seeds. It holds no
+commercial binaries. Input digests and the release executable's digest are
+in `inputs.sha256` and `outputs.sha256`.
+
+### Reproduction
+
+From the repository root at the freeze, with `POKEEMERALD_DIR` naming a
+directory that holds just the paired `pokeemerald.elf` and `pokeemerald.gba`,
+and `ROM` the `.n64` image:
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round15-960142c74f-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d)
+cp -r "$E"/{sm64-default,sm64-machine,contracts,first.json,second.json,second-open.json,census.py,frozen.sh,smoke.sh} "$E"/r14-*.index "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64'
+for gate in clippy workspace external seeds release live indexes contracts determinism; do bash "$D/frozen.sh" "$gate" || exit; done
+for n in sm64-default emerald sm64-contract emerald-contract; do cmp "$E/$n.index" "$D/$n.index"; done
+```
+
+The gates are those of §16, against the round 14 indexes. The `workspace`
+gate writes the two-build fixture evidence into `$D/two-build`, which must
+not exist yet. `sweep.sh` in the archive is the driver the freeze used: it
+runs the gates in that order from an empty target directory and removes the
+debug artifacts before the release and index gates.
+
+The round's queries alone, with the frozen executable `B=$D/custom-ir`:
+
+```sh
+"$B" diff "$E/r14-emerald.index" "$D/emerald.index" --summary --top 20
+"$B" diff "$D/emerald.index" "$D/emerald-contract.index" --summary --top 20
+for n in emerald sm64-default emerald-contract sm64-contract; do
+  "$B" query "$D/$n.index" --unknown-causes
+done
+for f in FlagGet FlagSet FlagClear GetSetPokedexFlag GetFlagPointer \
+    SetSpriteSheetFrameTileNum; do
+  "$B" query "$D/emerald.index" --function "$f"
+done
+for f in SoftReset DoSoftReset; do
+  "$B" query "$D/emerald-contract.index" --function "$f"
+done
+```

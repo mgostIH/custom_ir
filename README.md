@@ -135,12 +135,20 @@ modeled instructions only and proves nothing kept across a call to it.
 what it did not follow, and the globals touched locally and below;
 `--call-paths FROM TO` lists the shortest proved direct call chains, and a
 missing path is not a proof of unreachability. `--max-depth N` bounds both.
+`query INDEX --unknown-causes` says why rows have unknown memory effects:
+per recorded cause (an address with no place form, a chain past three
+loads, a region or export limit, an unresolved transfer, and so on), the
+number of distinct flagged rows that reach a row with that cause through
+recorded direct calls, and the roots with the most such rows. It is
+reachability over the call graph, not a proof about any one call.
 
 *Return origins* in the same record say where a returned address points,
 relative to the function's entry state: null, a global or an element of a
 table, an entry register, or a word loaded from a cell or through a pointer
-(two loads deep at most); a register that only ever returns constants is left
-to its return values. *Return remainders* name a result that is an unsigned
+(three loads deep at most). An element may be bounded: a step-one range of
+at most 64 KiB from its place, where the value analysis bounds the index.
+A register that only ever returns constants is left to its return values.
+*Return remainders* name a result that is an unsigned
 remainder by an entry register, so a caller passing a nonzero divisor learns
 the bound. `custom-ir diff A.index B.index --summary` totals what changed
 between two snapshots: rows gaining or losing each flag, facts, and `via_call`
@@ -154,10 +162,16 @@ objects), the registers it `reads`, `writes` and `must_write`,
 `memory_reads` and `memory_writes` (`"none"`, `"unknown"`, or `{"ranges": [...]}`
 of `{"register", "start", "end"}` offsets, `{"walk": register}` or absolute
 `{"start", "end"}` bytes), and `returns` bounds (`{"register", "max"}` or
-`{"register", "remainder_by"}`). Every register not in `writes`, the stack
-pointer included, comes back as passed. The index analyzes that body in place
-of the lifted one and marks every row resting on it `declared-contract`: an
-assumption of the project, checked against nothing in the image.
+`{"register", "remainder_by"}`). `"noreturn": true` declares a function that
+never comes back; it then names no written register and no return bound, and
+a caller's path ends at the call. Every register not in `writes`, the stack
+pointer included, comes back as passed; a written register without a bound
+holds `havoc`, any value, which nothing executes or proves through. The
+index, and live `inspect` and `n64` reports given the same project, analyze
+that body in place of the lifted one and mark every row resting on it
+`declared-contract`: an assumption of the project, checked against nothing
+in the image. An ABI whose return pops the stack (x86-64 SysV) cannot use
+declared bodies, and a declared absolute range costs one region per byte.
 
 ### Real Emerald ROM
 
