@@ -9,6 +9,286 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 14: where a pointer may be, two loads deep, and what a project declares
+
+Rust freeze `9ea1b052af7796b8184ff6c84bbf131844942419`. Full workspace
+Clippy (`--locked --workspace --all-targets -- -D warnings`) passed. Unfiltered
+`cargo test --locked --workspace`: **1,329 passed, 0 failed, 28 ignored**. Lean and Z3 gates
+(including the rewrite rules and the translation cases), native x86
+(87,147 compared cases), MIPS QEMU (706), the two external
+`emerald-save` tests, the real receipt and `rewrite_corpus` passed separately.
+No new unsafe site or Lean proof escape, and no line added under
+`crates/*/src` names a symbol or address of a measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls; the interprocedural fuzzer also ran 4,096 cases at each of
+four more seeds. The release CLI smoke gate passed **64/64**. Each default
+index, and each index built with the declared contracts below, was built twice
+and was byte-identical both times. [PROFILE.md §16](PROFILE.md#16-round-14-frozen-whole-image-measurements)
+has the gate commands, wall/RSS, query latencies and the checksum-verified
+evidence archive. The sibling `sat_solver` checkout these gates built against
+is still one documentation-only commit past the revision in `sat_solver.rev`.
+
+Round 13 left four gaps. A returned pointer that may be null exported no
+place. A load through a pointer that was itself loaded through an argument
+had no region. Every instruction the lifter does not model made the
+functions above it opaque. A remainder by a value the caller passes bounded
+nothing. This round closes the first two under the generic contracts. For the
+other two it adds an opt-in, labeled project declaration. Three smaller items
+came first.
+
+**A brief shows its own module.** A brief with `--project` printed every
+human entry of the manifest; for the SM64 boot project that was 116,548 bytes
+of stdout for one function. It now lists the project facts about the analyzed
+module and names how many it leaves out (`--verbose` lists them all): 1,745
+bytes for the same brief.
+
+**`custom-ir diff --summary`.** It prints totals only: for each flag, the rows
+of each snapshot that have it and the matched rows that gained or lost it; per
+kind of fact (return values, origins, remainders, known-caller arguments,
+local and `via_call` touches, indirect sites, failures, register interface,
+scope of facts), the rows that changed and the items added or removed; the
+`via_call` witness totals; and, with `--top N`, the most changed functions.
+`--format json` emits `custom-ir-index-diff-summary-v1`. The full diff now
+also compares effect flags. It never did before, so a row that gained
+`unknown-read` was not reported as changed. The full diff also compares
+return origins and remainders (format `custom-ir-index-diff-v3`), prints the
+header contracts only one snapshot states, and does not compare a flag that
+one snapshot's schema cannot record.
+
+**Entry constants that decide nothing are skipped.** A requested entry
+constant refines a callee summary only where its value reaches a branch
+condition or a selector the callee forwards. A may-depend pass now decides
+that once per function. Memory flow counts only through private spill
+reloads. No constant of a register the pass rules out is analyzed. The Emerald
+index is byte-identical to one built without the pass, and the
+abstract-analysis phase went from 21.8 s to 17.7 s.
+
+**A place that may be one of a few.** The effect analysis kept one location
+per value; a join of two different bases gave up. A value now holds a set of
+up to four places, null among them as an ordinary member. A forward join keeps
+the places of its predecessors apart. A back edge, or a set that would grow
+past four, joins the places of each root into one unbounded sequence, as
+round 13's progressions did, or gives up. On the branch where a test proves a
+value nonzero, the null member is dropped, and so is any constant the value
+analysis excludes there. An access through such a value gets one region per
+place. A caller rebases each place a callee returns onto what it passed.
+`GetSubstruct` now returns one of null and an element of the box structure
+(stride 12 from its argument).
+
+**Two loads deep.** A word loaded through an entry register, through a word
+read from a constant cell, or from a cell of a constant table is now a root of
+its own (`LoadedFrom`): "what that load left", two loads deep and no deeper.
+A caller moves the slot of such a root onto what it passes. If it passes a
+constant object, the access becomes the existing pointer-cell form and gets a
+`via_call` witness; that rebasing requires the cell to be aligned. Two details
+the handoff did not anticipate were needed on GBA. An ARMv4 word load from a
+register-relative address is followed by a rotation by `(address & 3) * 8`,
+which the lifter emits as separate operations; the root passes through that
+rotation unchanged, because it names what the load left. And a right shift of
+a multiple of a power of two keeps the rest of the factor, so `(i << 16) >> 14`
+still steps through a table (`Overworld_GetMapHeaderByGroupAndId` loses its
+unknown read).
+
+**Return origins and remainders in the index (schema V8).** A row now records,
+per result register, the places the returned address is at every modeled
+return. Each place is null, a constant address or an element of a table from
+one, the function's entry value of a register, the word loaded from a cell, or
+the word loaded through a cell described the same way. A load records its
+width. A register that only ever returns constants keeps just its return
+values, since those already say everything; round 14's first build listed
+4,771 origins on Emerald, 3,133 of them booleans and small counts. A row also
+records a result that is an unsigned remainder by the entry value of another
+register. Any analyzed body yields this, where the result is a `urem` by an
+untouched entry register. At a call whose divisor is proved nonzero, the
+caller learns `[0, divisor - 1]`; `urem x, 0` is `x`, so a divisor that may be
+zero bounds nothing. `query --function` shows both, `--stats` counts them, and
+`diff` compares them.
+
+**What a project declares.** Under the new manifest contract
+`declared-callee-contracts`, a project declares in `facts/contracts.jsonl`
+what a function does:
+
+- the registers it reads, may write and must write (every other register,
+  the stack pointer included, comes back as passed);
+- the memory it may read and write: none, unknown, or up to 16 byte ranges
+  relative to a register, absolute ranges, or a walk from a register;
+- bounds on what it returns: `max`, or a remainder by an entry register.
+
+The index analyzes a body generated from that declaration in place of the
+lifted one; it is plain L1 that the existing analyses treat like any other.
+Nothing checks a declaration against the image. Every row whose facts cross
+a call to a declared body is marked `declared-contract` (`FunctionSummary`
+`declared`, `declared_here` on the body's own row, `declared_callers` on
+known-caller evidence observed in such rows). The marks also reach:
+
+- summaries selected for an entry constant, since their callers still use
+  the generic return values;
+- indirect-call candidates joined from a store, an argument value or a table
+  base that such a row produced;
+- every view that prints those facts.
+
+The header states the contract and, per declared body, its entry and the
+evidence label the project gives. A snapshot with a mark but without that
+contract is rejected. The default index is unaffected; a project without
+the contract cannot load such a file.
+
+Measured, with project files kept only in the evidence archive:
+
+- **Emerald.** 15 GBA BIOS call wrappers (the SWI instruction the lifter does
+  not model) are declared from the published BIOS calling convention: CpuSet,
+  CpuFastSet, the four decompressors, the two affine setups, ArcTan2, Div,
+  Sqrt, RegisterRamReset, MultiBoot, VBlankIntrWait, SoundGetJumpList. The
+  runtime routine `__umodsi3` is declared as a remainder by `r1`. SoftReset
+  (it does not return) and `RunScriptCommand` (an SWI in the middle of a
+  body) are left undeclared.
+- **SM64.** 12 bodies are declared from their own disassembly: seven COP0
+  accessors, four cache-maintenance loops, and the thread-yield routine,
+  whose memory effects are declared unknown. The dispatcher (`eret`) and four
+  TLB helpers are left undeclared.
+
+### Whole-image counts against round 13
+
+| Emerald | R13 | R14 default | R14 declared |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes | 9,898 / 8,953 | 8,478 / 7,888 | 7,270 / 7,066 |
+| Same, among functions with closed control | 5,048 / 4,103 of 11,047 | 3,628 / 3,038 of 11,047 | 2,422 / 2,218 of 11,064 |
+| `via_call` reads / writes | 36,496 / 18,655 | 56,724 / 21,401 | 65,606 / 25,470 |
+| Rows whose `via_call` witnesses were truncated | 0 | 6 | 10 |
+| Rows marked `unmodeled-instruction` | 4,081 | 4,081 | 86 |
+| Functions with return origins / registers / places | – | 1,573 / 1,638 / 2,294 | 1,707 / 1,772 / 2,471 |
+| Functions with a remainder return | – | 0 | 1 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 5,600 / 16 / 5,692 |
+| Index bytes | 3,381,973 | 3,641,478 | 3,848,630 |
+
+| SM64 (default boot project) | R13 | R14 default | R14 declared |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes | 1,696 / 1,626 | 1,633 / 1,580 | 1,619 / 1,573 |
+| Same, among analyzed functions with closed control | 375 / 305 of 1,018 | 312 / 259 of 1,018 | 298 / 252 of 1,030 |
+| `via_call` reads / writes | 701 / 413 | 859 / 546 | 859 / 546 |
+| Rows marked `unmodeled-instruction` | 475 | 475 | 430 |
+| Functions with return origins / registers / places | – | 69 / 76 / 96 | 69 / 76 / 96 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 464 / 12 / 586 |
+| Index bytes | 485,735 | 491,269 | 499,068 |
+
+`diff --summary` from round 13 to the default index: 3,058 of 15,913 Emerald rows
+changed; 1,420 lost their unknown read and 1,065 their unknown write, and none
+gained either. On SM64, 63 lost their unknown read and 46 their unknown write.
+Emerald `via_call` witnesses grew from 55,151 to 78,125, in 1,190 rows: a
+callee access that now has a region is listed at the caller, where round 13
+only flagged it. The growth was not split by kind of place. Six rows hit the
+witness budget and say so (`via_call-truncated`); none did in round 13.
+
+Individual functions, Emerald default: `CalculateBoxMonChecksum` keeps its
+unknown read, and the handoff's premise for it was wrong. It does not
+null-check what `GetSubstruct` returns: it walks the returned pointer by two
+bytes per step. The null member therefore becomes a progression from address
+zero, and the access has no region. What removes it is the remainder:
+`GetSubstruct` switches on `personality % 24`. With `__umodsi3` declared as a
+remainder by `r1`, the fall-through of that switch is infeasible. The summary
+for the constant substructure each caller passes then returns no null; the
+generic summary, for an unknown substructure, still does. In the declared
+index `CalculateBoxMonChecksum` and `LoadPalette` have no flag;
+`GetNatureFromPersonality` returns `[0, 24]`. `GetBoxMonData2` keeps an
+unknown read for other reasons. `SetSpriteSheetFrameTileNum` reads three loads
+deep (`*(*(sprite + 8) + 4i) + 4j`), past the cap. `FlagGet` keeps its unknown
+read: `GetFlagPointer` returns a byte of an array indexed by `id >> 3`, an
+element without a step, which no place describes. `AllocInternal` walks a heap
+list.
+
+On SM64 the declarations remove the unmodeled mark from 45 rows; 15 rows lose
+an unknown read and one gains one. The 430 rows still marked reach the
+dispatcher or a TLB helper. Those below the declared thread yield have the
+unknown memory it was declared with.
+
+A declaration can also add a flag. In the Emerald declared index, two rows
+gain an unknown read and four an unknown write. MultiBoot, RegisterRamReset
+and VBlankIntrWait are declared with unknown memory, where the lifted body
+stopped at its trap. `MultiMove_MoveMons` gains an unknown write below a
+declared body; that was not attributed further. On SM64 the thread yield
+gains both flags, for the same reason. A declared body havocs what it may
+write by reading input, so 5,392 Emerald rows and 44 SM64 rows also gain
+`read-input`.
+
+### Fuzzing, controls and review
+
+The interprocedural fuzzer adds leaves that return null or a field address
+by their scalar, a word two loads deep, or a remainder by their scalar.
+Wrappers use a returned address behind a null check. Some modules hold a host
+call: the indexer analyzes it as a generated contract's body while code that
+keeps the contract runs. Every published return place and remainder is now
+held against the run. A place is reconstructed from the row's wire form, and
+a word two loads deep counts only when its first load came before the second.
+At 256 cases at the canonical seed, the indexer's rows covered 52,111
+executed accesses: 2,540 by a word two loads deep, 2,159 resting on a declared
+body, and 2,560 flagged unknown. The runs held 10,239 published return
+origins (460 of them null), 271 published remainders and 587 returns from a
+declared host body in 33 modules. Mode-fixed leaves became
+twice as frequent, so the canonical seed still reaches every rare check.
+
+New controls, each catching a summary or a host that is wrong:
+
+- a null check that kept null and dropped the field it had to keep (caught
+  at the wrapper's store), and an origin list without null (caught at the
+  leaf's null return);
+- a store two loads deep rebased onto another slot, another field or another
+  root;
+- an origin set that lost one of its four places; past four, the places of
+  each root join into one sequence, which the runs confirm;
+- host code that breaks its declared contract: a kept register written, the
+  stack pointer moved (caught at the wrapper's store below it), a global
+  written, the return bound exceeded;
+- the oracle itself: a word two loads deep whose "first" load came after it.
+
+Two existing control tests asserted round 13's contract and were updated: a
+store through a word loaded through the argument, and a leaf that returns
+one of two places. Both are now placed rather than unknown. The new return
+place oracle catches three existing mutants before the store check does. The
+controls still assert the store check with the rows' origins removed.
+
+One independent read-only review of the round found two blockers and five
+further items, all fixed:
+
+- a summary selected for an entry constant dropped the declaration mark
+  although its callers use the generic return values (regression fails
+  without the fix);
+- briefs and `--callers` showed facts resting on a declared body without
+  saying so;
+- indirect-call candidates joined from declared rows carried no mark;
+- return places did not record the width of a loaded root;
+- the summary counted a flag an older schema cannot record as gained;
+- the summary did not count changes of fact scope;
+- the fuzz oracle matched nested loads out of order.
+
+A second pass found that sites a declared row resolved itself were still
+unmarked, and that sourced indirect edges dropped the site's condition. Both
+are fixed. The pass also asked for per-value rather than per-register
+provenance and a bound on declaration evidence; both are done. A third pass
+found no blocker. It left two reporting refinements, listed below. The
+reviews traced the code; they ran no test.
+
+### Limitations
+
+- Declarations are assumptions. The 15 BIOS contracts follow the published
+  calling convention, not a BIOS image. A declaration cannot say a function
+  does not return, or that it touches device registers.
+- Origins stop at four places per value and two loads. Byte arrays indexed
+  without a step (`FlagGet`), three-load chains and list walks have no place.
+- A row's `declared-contract` mark says that some fact in it rests on a
+  declaration, not which. An indirect site's condition covers all of its
+  candidates even when only one came from a declared row. `diff` compares
+  the site condition also against a round 13 snapshot, which cannot record it.
+- The fuzzer runs GBA word loads at aligned addresses only, so the rotation
+  pass-through has no dynamic check; it rests on the rule tests and on review.
+- Declared bodies apply to index builds. `inspect` and `n64` reports of a
+  single function analyze the lifted body and show its unmodeled instruction.
+- Declaration evidence is limited to 1 KiB per declaration and a project to
+  4,096 declarations. A project whose annotations already come close to the
+  16 MiB record limit can still fail when the index header is written, after
+  the analysis rather than before it.
+- Remainders come from `urem` only. A division routine is recognized only
+  when declared, not proved from its body.
+
 ## Round 13: pointers that move, constants that select, and what a call hands back
 
 Rust freeze `95b41988557dd8a99b2304e9cf9ab059a3f65d0d`. Full workspace

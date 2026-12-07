@@ -149,7 +149,8 @@ witnesses, with the most changed functions.
 A project whose manifest lists `"declared-callee-contracts"` may declare in
 `facts/contracts.jsonl` what a function does, for a host or firmware call the
 lifter cannot model: one object per function with `address` `[context, pc]`,
-an `evidence` label, the registers it `reads`, `writes` and `must_write`,
+an `evidence` label (at most 1 KiB; a project holds at most 4,096 of these
+objects), the registers it `reads`, `writes` and `must_write`,
 `memory_reads` and `memory_writes` (`"none"`, `"unknown"`, or `{"ranges": [...]}`
 of `{"register", "start", "end"}` offsets, `{"walk": register}` or absolute
 `{"start", "end"}` bytes), and `returns` bounds (`{"register", "max"}` or

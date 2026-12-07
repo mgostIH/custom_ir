@@ -1276,3 +1276,144 @@ for seed in 0x1234 0xfeedbeef 2 3; do
   IR_FUZZ_SEED=$seed IR_FUZZ_CASES=4096 cargo test --locked --release -p ir-fuzz --test oracles interprocedural -- --nocapture
 done
 ```
+
+## 16. Round 14: frozen whole-image measurements
+
+Rust freeze `9ea1b052af7796b8184ff6c84bbf131844942419`. The default workloads
+are §15's: the 2,301-root SM64 boot project and the Emerald ELF/GBA pair with
+`--index-private-stack-values`. Each image was also indexed with a project
+that adds the declared contracts REPORT round 14 describes (`contracts/` in
+the archive; `contracts/make.py` writes them). One process per image, serial,
+measured with `/usr/bin/time` after the other gates.
+
+| Index | R13 wall s | R14 wall s | R13 peak KiB | R14 peak KiB | R13 index bytes | R14 index bytes | Records / failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SM64 default | 30.21 | 30.26 | 380,392 | 387,720 | 485,735 | 491,269 | 2,356 / 55 |
+| SM64 declared | – | 33.33 | – | 404,608 | – | 499,068 | 2,356 / 55 |
+| Emerald default | 87.28 | 86.20 | 544,680 | 565,860 | 3,381,973 | 3,641,478 | 15,913 / 0 |
+| Emerald declared | – | 87.04 | – | 576,120 | – | 3,848,630 | 15,913 / 0 |
+
+These are individual measurements, not medians; the second builds took 28.87,
+32.71, 85.35 and 88.15 s. Every second build was byte-identical to the first
+(`determinism.log`). The indexes are schema V8. Emerald phases, default and
+declared: discovery and lifting 11.10 / 10.84 s, abstract analysis
+17.73 / 18.60 s, retypd 44.06 / 44.13 s, aggregation 8.96 / 9.16 s. The
+abstract phase was 21.8 s in round 13. Skipping entry constants that decide
+nothing brought it to 17.7 s, and the sets of places and two-load roots added
+almost nothing after that. Both builds analyze about the same number of summaries per
+entry constant (6,449 and 6,583). SM64's abstract phase is 3.00 s, and its
+wall time is unchanged.
+
+Stored counts:
+
+| Emerald | R13 frozen | R14 default | R14 declared |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes | 9,898 / 8,953 | 8,478 / 7,888 | 7,270 / 7,066 |
+| Same, among functions with closed control | 5,048 / 4,103 of 11,047 | 3,628 / 3,038 of 11,047 | 2,422 / 2,218 of 11,064 |
+| `via_call` reads / writes | 36,496 / 18,655 | 56,724 / 21,401 | 65,606 / 25,470 |
+| Rows with truncated `via_call` witnesses | 0 | 6 | 10 |
+| Observations: direct / pointer-cell / strided | 37,160 / 17,093 / 26,729 | 37,160 / 17,093 / 26,729 | 38,601 / 17,861 / 27,656 |
+| Observed global layouts / pointer-cell layouts / strided tables | 3,811 / 153 / 3,962 | 3,799 / 153 / 4,043 | 4,353 / 161 / 4,966 |
+| Indirect sites closed / partial / open | 707 / 315 / 848 | 707 / 315 / 848 | 707 / 316 / 843 |
+| Functions with return values / register facts | 8,794 / 30,035 | 8,794 / 30,035 | 10,361 / 35,615 |
+| Functions with return origins / registers / places | – | 1,573 / 1,638 / 2,294 | 1,707 / 1,772 / 2,471 |
+| Functions with known-caller argument evidence / registers | 6,616 / 17,848 | 6,616 / 17,848 | 6,622 / 17,838 |
+| Rows marked `unmodeled-instruction` / `guarded-effects` | 4,081 / 1,491 | 4,081 / 1,491 | 86 / 1,490 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 5,600 / 16 / 5,692 |
+
+| SM64 | R13 frozen | R14 default | R14 declared |
+|---|---:|---:|---:|
+| Functions with unknown reads / writes | 1,696 / 1,626 | 1,633 / 1,580 | 1,619 / 1,573 |
+| Same, among analyzed functions with closed control | 375 / 305 of 1,018 | 312 / 259 of 1,018 | 298 / 252 of 1,030 |
+| `via_call` reads / writes | 701 / 413 | 859 / 546 | 859 / 546 |
+| Observations: direct / pointer-cell / strided | 9,796 / 5,769 / 828 | 9,796 / 5,769 / 828 | 9,795 / 5,769 / 828 |
+| Observed global layouts / pointer-cell layouts / strided tables | 664 / 52 / 387 | 670 / 52 / 500 | 670 / 52 / 500 |
+| Functions with return values / register facts | 876 / 6,458 | 876 / 6,458 | 891 / 6,583 |
+| Functions with return origins / registers / places | – | 69 / 76 / 96 | 69 / 76 / 96 |
+| Rows marked `unmodeled-instruction` | 475 | 475 | 430 |
+| Rows marked `declared-contract` / own declared body / declared callers | – | – | 464 / 12 / 586 |
+| Blocks / unresolved functions | 155,617 / 1,338 | 155,617 / 1,338 | 155,707 / 1,326 |
+
+All 55 SM64 failures are still "no canonical function body"; none is a block
+limit (`sm64-blocklimit.txt`). The archive holds both round 13 indexes, and
+`diff` output from them to the defaults and from the defaults to the declared
+indexes, as `--summary --top 20` (`diff-*.log`) and in full
+(`diff-r13-r14-*.txt`). Round 13 to the default: 3,058 of 15,913 Emerald rows
+and 112 of 2,356 SM64 rows changed. Default to declared: 8,749 and 797.
+
+Fresh-process query times on the frozen Emerald default index, three runs each:
+
+| Query | Wall s | Peak KiB |
+|---|---:|---:|
+| `--function Random` | 0.19 | 144,336 to 145,328 |
+| `--transitive-effects CB2_InitBattle` | 0.18 to 0.19 | 144,484 to 144,892 |
+| `--call-paths CB2_InitBattle Random` | 0.19 | 144,212 to 145,216 |
+| `--stats` | 0.23 to 0.24 | 144,188 to 145,008 |
+
+Each is 0.02 to 0.03 s slower and holds about 20 MB more than in round 13.
+The index is 8% larger; the rest of the memory growth was not attributed.
+
+Evidence archive: `~/.cache/custom_ir-round14-9ea1b052af-evidence.tar.gz`,
+SHA-256 `acec9ba78859d40fe3dc2cf673a1e8a6d4dfc4bf0f77071b77068da05bb7f562`.
+After extraction, all 309 manifest entries passed `sha256sum -c`. It
+holds the four indexes and their release profiles, every gate log and timing,
+the query outputs named in the report, the declared-contract projects and
+their generator, the review record, the round 13 indexes, the index-to-index
+diffs, the determinism record and the additional fuzz seeds. It holds no
+commercial binaries. Input digests and the release executable's digest are
+in `inputs.sha256` and `outputs.sha256`.
+
+### Reproduction
+
+From the repository root at the freeze, with `POKEEMERALD_DIR` naming a
+directory that holds just the paired `pokeemerald.elf` and `pokeemerald.gba`,
+and `ROM` the `.n64` image:
+
+```sh
+export D=$(mktemp -d)
+tar -xzf ~/.cache/custom_ir-round14-9ea1b052af-evidence.tar.gz -C "$D"
+(cd "$D"; sha256sum --quiet -c contents.sha256)
+E=$D; export D=$(mktemp -d)
+cp -r "$E"/{sm64-default,sm64-machine,contracts,first.json,second.json,second-open.json,census.py,frozen.sh,smoke.sh} "$E"/r13-*.index "$D/"
+export POKEEMERALD_DIR=/path/to/paired-images ROM='/path/to/Super Mario 64 (USA).n64'
+for gate in clippy workspace external seeds release live indexes contracts determinism; do bash "$D/frozen.sh" "$gate" || exit; done
+for n in sm64-default emerald sm64-contract emerald-contract; do cmp "$E/$n.index" "$D/$n.index"; done
+```
+
+The `workspace` gate is `cargo test --locked --workspace` without a test-name
+or target filter; it writes the two-build fixture evidence into `$D/two-build`,
+which must not exist yet. The `seeds` gate runs the interprocedural fuzzer at
+4,096 cases for each of four more seeds (`fuzz-seed-*.log`):
+
+```sh
+for seed in 0x1234 0xfeedbeef 2 3; do
+  IR_FUZZ_SEED=$seed IR_FUZZ_CASES=4096 cargo test --locked --release -p ir-fuzz --test oracles interprocedural -- --nocapture
+done
+```
+
+The `contracts` gate builds the declared indexes:
+
+```sh
+"$D/custom-ir" n64 --rom "$ROM" --project "$D/contracts/sm64" --max-functions 4096 \
+  --index-all --index-out "$D/sm64-contract.index" --profile-out "$D/sm64-contract.profile.json"
+"$D/custom-ir" inspect --real --checkout "$POKEEMERALD_DIR" --project "$D/contracts/emerald" \
+  --index-private-stack-values --index-all --index-out "$D/emerald-contract.index" \
+  --profile-out "$D/emerald-contract.profile.json"
+```
+
+The round's queries alone, with the frozen executable `B=$D/custom-ir`:
+
+```sh
+"$B" diff "$E/r13-emerald.index" "$D/emerald.index" --summary --top 20
+"$B" diff "$D/emerald.index" "$D/emerald-contract.index" --summary --top 20
+for f in GetSubstruct CalculateBoxMonChecksum SetSpriteSheetFrameTileNum FlagGet \
+    GetFlagPointer Overworld_GetMapHeaderByGroupAndId; do
+  "$B" query "$D/emerald.index" --function "$f"
+done
+for f in CalculateBoxMonChecksum __umodsi3 GetNatureFromPersonality CpuSet VBlankIntrWait; do
+  "$B" query "$D/emerald-contract.index" --function "$f"
+done
+for f in 0x803274d0 0x80327c80 0x80246000; do
+  "$B" query "$D/sm64-contract.index" --function "$f"
+done
+```
