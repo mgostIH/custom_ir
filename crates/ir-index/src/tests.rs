@@ -81,6 +81,46 @@ fn unknown_causes_deduplicate_cycles_diamonds_and_overlapping_roots() -> Result<
     Ok(())
 }
 
+/// Round 16: a link-mode-fixed callee blocks only the calls that do not
+/// establish its mode (which record `link_mode` themselves); a caller that
+/// establishes it imports the mode's coverage, and a real cause under the
+/// callee still reaches it.
+#[test]
+fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
+    let pcs = [Pc(1, 0x100), Pc(1, 0x200), Pc(1, 0x300), Pc(1, 0x400), Pc(1, 0x500)];
+    let mut index = make_index();
+    index.functions = pcs.into_iter().zip(["fixed", "matched", "mismatched", "above", "leaky"]).map(|(entry, name)| {
+        let mut row = function(entry, name, Vec::new());
+        row.effects.unknown_write = true;
+        row
+    }).collect();
+    // `fixed` is closed at a call that establishes link bit 1.
+    index.functions[0].effects_mode = Some(LinkModeEffects { bit: true, ..LinkModeEffects::default() });
+    index.functions[0].unknown_causes.write.insert(UnknownCause::LinkMode);
+    // `matched` is unknown for its own reason; `mismatched` records the cause.
+    index.functions[1].unknown_causes.write.insert(UnknownCause::NonAffineAddress);
+    index.functions[2].unknown_causes.write.insert(UnknownCause::LinkMode);
+    // `leaky` returns in one mode too, and stays unknown when the mode is established.
+    index.functions[4].effects_mode = Some(LinkModeEffects { bit: true, unknown_write: true, ..LinkModeEffects::default() });
+    index.functions[4].unknown_causes.write.insert(UnknownCause::LinkMode);
+    index.functions[4].unknown_causes.write.insert(UnknownCause::UnresolvedTransfer);
+    for (from, to) in [(1, 0), (2, 0), (3, 2), (1, 4)] {
+        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None });
+    }
+    let report = query(&index, "--unknown-causes", None)?;
+    for line in ["Unknown writes: 5 blocked functions (0 whose analysis failed, 0 unattributed)",
+        "link_mode: 4 distinct consumers", "fixed@0x100/ctx1: link_mode (1 consumers)", "mismatched@0x300/ctx1: link_mode (2 consumers)",
+        "leaky@0x500/ctx1: unresolved_transfer (2 consumers)", "leaky@0x500/ctx1: link_mode (1 consumers)"]
+    {
+        assert!(report.contains(line), "missing {line:?}: {report}");
+    }
+    let fixed = query(&index, "--function", Some("fixed"))?;
+    assert!(fixed.contains("at a call that establishes link bit 1: no unresolved transfer or unknown memory"), "{fixed}");
+    let stats = query(&index, "--stats", None)?;
+    assert!(stats.contains("of them returning in one link mode only: 2 (1 with no unresolved transfer"), "{stats}");
+    Ok(())
+}
+
 #[test]
 fn cold_snapshot_merges_site_fields_and_keeps_real_witnesses() -> Result<(), String> {
     let mut index = make_index();

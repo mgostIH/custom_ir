@@ -52,6 +52,12 @@ pub(super) fn render(index: &Index, names: &Names<'_>, out: &mut impl Write) -> 
 fn memory(index: &Index, names: &Names<'_>, callers: &[Vec<usize>], write: bool, out: &mut impl Write) -> io::Result<()> {
     let rows = &index.functions;
     let flags: Vec<_> = rows.iter().map(|row| if write { row.effects.unknown_write } else { row.effects.unknown_read }).collect();
+    // What a caller imports: a link-mode-fixed row's own flags hold only for a
+    // call that does not establish its mode, and such a caller records
+    // `link_mode` itself. A call that does imports the mode's coverage.
+    let imported: Vec<_> = rows.iter().zip(&flags).map(|(row, &flag)| row.effects_mode.map_or(flag, |mode| {
+        if write { mode.unknown_write } else { mode.unknown_read }
+    })).collect();
     let mut covered = vec![CauseSet::default(); rows.len()];
     let mut seen = vec![0; rows.len()];
     let mut pending = Vec::new();
@@ -69,22 +75,27 @@ fn memory(index: &Index, names: &Names<'_>, callers: &[Vec<usize>], write: bool,
             here.remove(UnknownCause::ExportTruncation);
             covered[root].union(here);
         }
-        pending.extend(callers[root].iter().copied().filter(|&caller| {
-            flags[caller] && std::mem::replace(&mut seen[caller], mark) != mark
-        }));
+        let mut inherited = causes;
+        if row.effects_mode.is_some() { inherited.remove(UnknownCause::LinkMode); }
+        if !inherited.is_empty() {
+            pending.extend(callers[root].iter().copied().filter(|&caller| {
+                imported[caller] && std::mem::replace(&mut seen[caller], mark) != mark
+            }));
+        }
         let mut ancestors = 0;
         while let Some(node) = pending.pop() {
             ancestors += 1;
-            covered[node].union(causes);
+            covered[node].union(inherited);
             for &caller in &callers[node] {
-                if flags[caller] && seen[caller] != mark {
+                if imported[caller] && seen[caller] != mark {
                     seen[caller] = mark;
                     pending.push(caller);
                 }
             }
         }
         for cause in causes.iter() {
-            let count = ancestors + usize::from(flags[root] && cause != UnknownCause::ExportTruncation);
+            let count = usize::from(inherited.contains(cause)) * ancestors
+                + usize::from(flags[root] && cause != UnknownCause::ExportTruncation);
             if count != 0 {
                 root_count += 1;
                 roots.push((Reverse(count), row.entry, cause, root));

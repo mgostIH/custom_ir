@@ -553,6 +553,12 @@ impl Index {
                 (a caller that failed analysis, or a computed call); not a proof about unknown callers")?;
         }
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")?;
+        let moded: Vec<_> = self.functions.iter().filter_map(|f| f.effects_mode).collect();
+        if !moded.is_empty() {
+            let closed = moded.iter().filter(|m| !m.unknown_read && !m.unknown_write && !m.unresolved_indirect).count();
+            writeln!(out, "  of them returning in one link mode only: {} ({closed} with no unresolved transfer or unknown memory \
+                at a call that establishes that mode; the flags count them for any caller)", moded.len())?;
+        }
         let guarded = self.functions.iter().filter(|f| f.effects.guarded).count();
         if guarded != 0 {
             writeln!(out, "functions whose memory effects use a callee summary under the private-stack value contract \

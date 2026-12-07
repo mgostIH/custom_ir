@@ -200,9 +200,12 @@ impl Index {
             ] {
                 if !unknown { continue; }
                 // Where the unknown effect enters: functions of the subtree that record a local cause.
+                // A call that does not establish a callee's link mode records the cause itself.
                 let mut by_cause = BTreeMap::<UnknownCause, Vec<Pc>>::new();
                 for &(pc, f, _) in &tree.order {
-                    for cause in pick(f).iter().filter(|&cause| cause != UnknownCause::ExportTruncation || pc != root.entry) {
+                    for cause in pick(f).iter().filter(|&cause| pc == root.entry
+                        || cause != UnknownCause::ExportTruncation && (cause != UnknownCause::LinkMode || f.effects_mode.is_none()))
+                    {
                         by_cause.entry(cause).or_default().push(pc);
                     }
                 }

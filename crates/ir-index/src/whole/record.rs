@@ -12,7 +12,7 @@ use ir_core::{
 
 use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::Accesses;
-use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
+use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
 /// Whether the body itself holds a lifter placeholder for an instruction it
@@ -612,6 +612,9 @@ pub(super) fn summarize(
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
             unknown_causes: local.unknown_causes,
+            effects_mode: local.link_mode_coverage().map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
+                LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write }
+            }),
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,

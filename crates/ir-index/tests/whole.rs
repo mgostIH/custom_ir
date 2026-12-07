@@ -156,11 +156,23 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
 #[test]
 fn unknown_causes_record_export_truncation_without_an_unknown_body() -> Result<(), String> {
     use std::fmt::Write as _;
-    let mut writer = "fn @many() -> () {\nentry:\n".to_owned();
-    for n in 0..129 {
-        writeln!(writer, "write_mem[bv8, le, align=1] {}:bv32, 1:bv8", 0x0200_0000 + n * 4).expect("string");
-    }
-    writer.push_str("ret\n}");
+    let writes = |spacing: u32| {
+        let mut writer = "fn @many() -> () {\nentry:\n".to_owned();
+        for n in 0..129 {
+            writeln!(writer, "write_mem[bv8, le, align=1] {}:bv32, 1:bv8", 0x0200_0000 + n * spacing).expect("string");
+        }
+        writer.push_str("ret\n}");
+        writer
+    };
+    // Round 16: nearby regions past the export cap merge into one hull of
+    // their bytes, so the caller imports them all and nothing is cut.
+    let near = writes(4);
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "many")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, CALLER), (CALLEE, &near)]))?;
+    assert!(summary(&functions, CALLEE).unknown_causes.is_empty());
+    assert!(!summary(&functions, MAIN).effects.unknown_write);
+    // Regions farther apart than a hull may span are still cut.
+    let writer = writes(0x2_0000);
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "many")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, CALLER), (CALLEE, &writer)]))?;
     let leaf = summary(&functions, CALLEE);
@@ -286,7 +298,10 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let (index, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry|
             root(entry, &[(MAIN, &body), (CALLEE, leaf)]))?;
         assert_eq!(profile.failed_functions, 0);
-        assert!(summary(&index, CALLEE).effects.unresolved_indirect);
+        let callee = summary(&index, CALLEE);
+        assert!(callee.effects.unresolved_indirect);
+        // Closed at a call that establishes the even link bit, and only there.
+        assert_eq!(callee.effects_mode, Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }));
         let caller = summary(&index, MAIN);
         assert_eq!(caller.effects.unresolved_indirect, !matched);
         assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);

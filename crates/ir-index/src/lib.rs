@@ -116,6 +116,11 @@ pub struct FunctionSummary {
     /// or a chain of cells. Reads first in each pair.
     #[serde(default, skip_serializing_if = "RelativePlaces::is_empty")]
     pub unlisted: RelativePlaces,
+    /// Present when some return is an exit only in one incoming link mode:
+    /// the coverage a call establishing that mode imports. `effects` and
+    /// `unknown_causes` then hold for any other caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects_mode: Option<LinkModeEffects>,
     /// `delegated_accesses` is a subset: a dedicated walk budget, an incomplete
     /// callee export, an export or per-function witness cap, or record fitting cut
     /// it. The reasons stay in `diagnostics`; older snapshots have only those notes.
@@ -767,6 +772,19 @@ pub struct EffectFlags {
     pub guarded: bool,
 }
 
+/// What a call that establishes incoming link bit `bit` imports from a
+/// function whose return is an exit in that mode only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkModeEffects {
+    pub bit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unresolved_indirect: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unknown_read: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unknown_write: bool,
+}
+
 impl EffectFlags {
     fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -1309,6 +1327,9 @@ impl Index {
                 if access.places != 0 && (version < PLACED_ACCESSES || access.places > MAX_ACCESS_PLACES) {
                     return Err(format!("access in {}: invalid placed access", function.entry));
                 }
+            }
+            if function.effects_mode.is_some() && (version < PLACED_ACCESSES || function.failure.is_some()) {
+                return Err(format!("link-mode effects of {} in index version {version} or a failed row", function.entry));
             }
             if !function.unlisted.is_empty() && (version < PLACED_ACCESSES || function.failure.is_some()) {
                 return Err(format!("unlisted places of {} in index version {version} or a failed row", function.entry));

@@ -83,6 +83,12 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
 /// What a row says of why its memory effects are unknown, where the
 /// snapshot records causes, and of the local places it lists no coordinate for.
 fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool) -> io::Result<()> {
+    if let Some(mode) = f.effects_mode {
+        let open: Vec<_> = [(mode.unresolved_indirect, "unresolved-indirect"), (mode.unknown_read, "unknown-read"),
+            (mode.unknown_write, "unknown-write")].into_iter().filter(|&(open, _)| open).map(|(_, name)| name).collect();
+        writeln!(out, "  at a call that establishes link bit {}: {} (the flags above hold for any other caller)", u8::from(mode.bit),
+            if open.is_empty() { "no unresolved transfer or unknown memory".to_owned() } else { open.join(", ") })?;
+    }
     for (direction, unknown, causes) in [("reads", f.effects.unknown_read, f.unknown_causes.read),
         ("writes", f.effects.unknown_write, f.unknown_causes.write)]
     {
