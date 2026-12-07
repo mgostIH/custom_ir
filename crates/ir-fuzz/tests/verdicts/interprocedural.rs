@@ -602,6 +602,8 @@ fn kind(region: &MemoryRegion) -> &'static str {
     match (region.base, region.stride.is_some()) {
         (RegionBase::Loaded(_), false) => "a loaded word",
         (RegionBase::Loaded(_), true) => "an element of a loaded word",
+        (RegionBase::LoadedFrom(_), false) => "a word loaded through a pointer",
+        (RegionBase::LoadedFrom(_), true) => "an element of a word loaded through a pointer",
         (RegionBase::Global(_), false) => "a global",
         (RegionBase::Global(_), true) => "a global element",
         (RegionBase::Stack, _) => "the frame",

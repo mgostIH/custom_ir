@@ -1580,7 +1580,8 @@ const SELECTOR: &str = "fn @select() -> () {
         ret
     loose:
         %inner: bv32 = read_mem[bv32, le, align=4] %p
-        write_mem[bv8, le, align=1] %inner, 0:bv8
+        %deep: bv32 = read_mem[bv32, le, align=4] %inner
+        write_mem[bv8, le, align=1] %deep, 0:bv8
         ret
 }";
 
@@ -1632,7 +1633,8 @@ fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
     // Selector 1 reaches the write and the read through `r2`, which is real there.
     assert_eq!(touches(0x1100), BTreeSet::from([(OBJECT, 8, true, 16), (STALE, 16, false, 8)]));
     assert_eq!(flags(0x1100), (false, false));
-    // Selector 2 reaches the store through a loaded pointer: it stays unknown.
+    // Selector 2 reaches the store through a pointer two loads from the
+    // argument: it stays unknown.
     assert_eq!(touches(0x1200), BTreeSet::from([(OBJECT, 0, false, 32)]));
     assert_eq!(flags(0x1200), (false, true));
     // No constant, or a value that is one of two: the whole callee.
@@ -1704,7 +1706,8 @@ fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() ->
         ret
     write:
         %inner: bv32 = read_mem[bv32, le, align=4] %obj
-        write_mem[bv8, le, align=1] %inner, 0:bv8
+        %deep: bv32 = read_mem[bv32, le, align=4] %inner
+        write_mem[bv8, le, align=1] %deep, 0:bv8
         ret
     }";
     let helper = "fn @clobber() -> () { entry:
@@ -1798,8 +1801,9 @@ fn a_returned_pointer_keeps_its_origin_in_the_caller() -> Result<(), String> {
         write_mem[bv8, le, align=1] %s, 0:bv8
         ret
     }";
-    // The row's flags, and the regions of the effect summary it was recorded from.
-    type Touched = (Vec<(u64, i64, Option<i64>, u16)>, bool);
+    // The row's flags, and the regions of the effect summary it was recorded
+    // from: at a constant address, or from the pointer read at one.
+    type Touched = (Vec<(&'static str, u64, i64, u16)>, bool);
     let build = |tail: &str| -> Result<(Touched, Touched), String> {
         let callee = element(tail);
         let programs = [(MAIN, reader), (CALLEE, callee.as_str())];
@@ -1812,24 +1816,40 @@ fn a_returned_pointer_keeps_its_origin_in_the_caller() -> Result<(), String> {
             }, |entry| root(entry, &programs))?;
         assert_eq!(profile.failed_functions, 0);
         let (reads, writes) = recorded.ok_or("no audited summary of the reader")?;
+        use ir_analysis::effects::RegionBase;
         let regions = |regions: &BTreeSet<ir_analysis::effects::MemoryRegion>| regions.iter().map(|region| {
-            let ir_analysis::effects::RegionBase::Global(base) = region.base else { return (0, 0, None, 0) };
-            // The sequence has no first element: any one of its addresses names it.
-            ((base - OBJECT) % 12, region.offset, region.stride.map(|stride| stride.step), region.width.bits())
+            assert_eq!(region.stride, None, "{region:?}");
+            match region.base {
+                RegionBase::Global(base) => ("at", base, region.offset, region.width.bits()),
+                RegionBase::Loaded(cell) => ("through", cell.address, region.offset, region.width.bits()),
+                other @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::LoadedFrom(_)) => {
+                    panic!("unexpected base {other:?}")
+                }
+            }
         }).collect();
         let flags = &summary(&functions, MAIN).effects;
         Ok(((regions(&reads), flags.unknown_read), (regions(&writes), flags.unknown_write)))
     };
 
-    // Offsets 32, 44 and 56: the elements of a twelve-byte sequence, which one unknown.
-    assert_eq!(build(third)?, ((vec![(34 % 12, 0, Some(12), 16)], false), (vec![(32 % 12, 0, Some(12), 8)], false)));
-    // A null result on one path is no element of that sequence: nothing is placed.
-    assert_eq!(build("write_reg[0, bv32] 0:bv32\n        ret")?, ((vec![], true), (vec![], true)));
-    // Nor is anything placed for a callee that may leave some other way.
+    // Offsets 32, 44 and 56: one of three places, each exact.
+    assert_eq!(build(third)?, (
+        (vec![("at", OBJECT + 34, 0, 16), ("at", OBJECT + 46, 0, 16), ("at", OBJECT + 58, 0, 16)], false),
+        (vec![("at", OBJECT + 32, 0, 8), ("at", OBJECT + 44, 0, 8), ("at", OBJECT + 56, 0, 8)], false),
+    ));
+    // A null result on one path is one more place: the reader, which does
+    // not test for it, may touch what is at address zero.
+    assert_eq!(build("write_reg[0, bv32] 0:bv32\n        ret")?, (
+        (vec![("at", 2, 0, 16), ("at", OBJECT + 34, 0, 16), ("at", OBJECT + 46, 0, 16)], false),
+        (vec![("at", 0, 0, 8), ("at", OBJECT + 32, 0, 8), ("at", OBJECT + 44, 0, 8)], false),
+    ));
+    // Nothing is placed for a callee that may leave some other way.
     assert_eq!(build("%t: bv32 = read_reg[3, bv32]\n        indirect_jump 0:bv32, %t")?, ((vec![], true), (vec![], true)));
-    // Or for one whose third path does not return what the others do.
-    let loaded = build("%q: bv32 = read_mem[bv32, le, align=4] %p\n        write_reg[0, bv32] %q\n        ret")?;
-    assert_eq!((loaded.0.1, loaded.1), (true, (vec![], true)));
+    // A third path that returns a pointer it read from the object: the
+    // reader's accesses are also through the pointer in that cell.
+    assert_eq!(build("%q: bv32 = read_mem[bv32, le, align=4] %p\n        write_reg[0, bv32] %q\n        ret")?, (
+        (vec![("at", OBJECT, 0, 32), ("at", OBJECT + 34, 0, 16), ("at", OBJECT + 46, 0, 16), ("through", OBJECT, 2, 16)], false),
+        (vec![("at", OBJECT + 32, 0, 8), ("at", OBJECT + 44, 0, 8), ("through", OBJECT, 0, 8)], false),
+    ));
     Ok(())
 }
 

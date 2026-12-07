@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, collections::{BTreeMap, BTreeSet}};
 
 use arch_gba::AAPCS;
 use ir_analysis::{
-    effects::{self, Effects, MemoryRegion, RegionBase},
+    effects::{self, Effects, MemoryRegion, RegionBase, SlotBase, Stride},
     stride::AddressArithmetic,
     view::PreparedFunction,
 };
@@ -497,12 +497,34 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[(
         RegionBase::Stack => entry.regs.get(&stack_pointer).map_or(0, Bits::low_u64),
         // Any word an earlier load read from the cell, sign-extended to the address width.
         RegionBase::Loaded(cell) => return loads.iter().any(|&(at, read, value)| {
-            let shift = 64 - read.bits();
-            let pointer = (((value << shift) as i64) >> shift) as u64 & mask(region.address_width.bits().min(64));
-            at == cell.address && read == cell.width && covers_from(region, pointer, address)
+            at == cell.address && read == cell.width && covers_from(region, pointer(region, read, value), address)
         }),
+        // As above, from any load of the slot's width at an address the slot's own form covers.
+        RegionBase::LoadedFrom(slot) => {
+            let cell = MemoryRegion {
+                base: match slot.base {
+                    SlotBase::Global(base) => RegionBase::Global(base),
+                    SlotBase::Register(reg) => RegionBase::Register(reg),
+                    SlotBase::Cell(cell) => RegionBase::Loaded(cell),
+                },
+                offset: slot.offset,
+                arithmetic: slot.arithmetic,
+                address_width: slot.address,
+                width: slot.width,
+                stride: (slot.step != 0).then_some(Stride { step: slot.step as i64, index_bounds: None }),
+            };
+            return loads.iter().any(|&(at, read, value)| {
+                covers(&cell, entry, stack_pointer, loads, at, read) && covers_from(region, pointer(region, read, value), address)
+            });
+        }
     };
     covers_from(region, base, address)
+}
+
+/// The word a load read, sign-extended to the address width of `region`.
+fn pointer(region: &MemoryRegion, read: Width, value: u64) -> u64 {
+    let shift = 64 - read.bits();
+    (((value << shift) as i64) >> shift) as u64 & mask(region.address_width.bits().min(64))
 }
 
 fn covers_from(region: &MemoryRegion, base: u64, address: u64) -> bool {

@@ -2,8 +2,8 @@ use super::{
     Focus, Input, SliceDirection, address, analyzed_site, frame_contract, hex,
     objects, regs, site, write_row,
 };
-use ir_analysis::{Node, Signature, effects::{Effects, MemoryRegion, RegionBase}, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation, SatSample, SatStatus}};
-use ir_core::{ast::{BlockId, Operand}, provenance::{Address, Site}};
+use ir_analysis::{Node, Signature, effects::{Effects, MemoryRegion, RegionBase, SlotBase}, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation, SatSample, SatStatus}};
+use ir_core::{ast::{BlockId, Operand, Width}, provenance::{Address, Site}};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::{self, Write}};
 
@@ -184,17 +184,19 @@ fn memory_region(region: &MemoryRegion) -> Value {
         // A word some load read from the cell during the activation: not the
         // cell's bytes and not a fixed address.
         RegionBase::Loaded(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),
-    };
-    let arithmetic = match region.arithmetic {
-        AddressArithmetic::Native => json!({
-            "kind": "native_modulo",
-            "modulus_bits": region.address_width.bits(),
-        }),
-        AddressArithmetic::SignExtended { word, outer_offset } => json!({
-            "kind": "sign_extended_word_modulo",
-            "word_bits": word.bits(),
-            "outer_byte_offset": outer_offset,
-            "outer_modulus_bits": region.address_width.bits(),
+        // As above, read from a cell that has no one constant address: at a
+        // displacement from its own base, or some cell of a sequence.
+        RegionBase::LoadedFrom(slot) => json!({
+            "kind": "loaded_pointer_slot",
+            "cell_base": match slot.base {
+                SlotBase::Global(base) => json!({"kind": "absolute", "address": hex(base)}),
+                SlotBase::Register(reg) => json!({"kind": "entry_register", "reg": reg.0}),
+                SlotBase::Cell(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),
+            },
+            "cell_byte_offset": slot.offset,
+            "cell_arithmetic": address_arithmetic(slot.arithmetic, slot.address),
+            "cell_byte_step": (slot.step != 0).then_some(slot.step),
+            "cell_width_bits": slot.width.bits(),
         }),
     };
     json!({
@@ -202,12 +204,27 @@ fn memory_region(region: &MemoryRegion) -> Value {
         "byte_offset": region.offset,
         "address_width_bits": region.address_width.bits(),
         "access_width_bits": region.width.bits(),
-        "arithmetic": arithmetic,
+        "arithmetic": address_arithmetic(region.arithmetic, region.address_width),
         "stride": region.stride.map(|stride| json!({
             "byte_step": stride.step,
             "index_unsigned_inclusive": stride.index_bounds.map(|(lo, hi)| [hex(lo), hex(hi)]),
         })),
     })
+}
+
+fn address_arithmetic(arithmetic: AddressArithmetic, address_width: Width) -> Value {
+    match arithmetic {
+        AddressArithmetic::Native => json!({
+            "kind": "native_modulo",
+            "modulus_bits": address_width.bits(),
+        }),
+        AddressArithmetic::SignExtended { word, outer_offset } => json!({
+            "kind": "sign_extended_word_modulo",
+            "word_bits": word.bits(),
+            "outer_byte_offset": outer_offset,
+            "outer_modulus_bits": address_width.bits(),
+        }),
+    }
 }
 
 fn relation_name(relation: Relation) -> &'static str {

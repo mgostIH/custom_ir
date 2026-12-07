@@ -1,7 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use arch_common::Abi;
-use ir_analysis::{AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses, discover::{Diagnostic, DiagnosticKind}, view::IrView, effects::{self, Effects, MemoryRegion, RegionBase}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{self, Accesses, Payload, Sites}, layout::{FieldGroup, Layout, LayoutField, Region}, slice::{MemoryPolicy, Seed, SliceGraph}, stride::{AddressArithmetic, IndexKind}, value::AbsVal};
+use ir_analysis::{AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses, discover::{Diagnostic, DiagnosticKind}, view::IrView, effects::{self, Effects, MemoryRegion, RegionBase, SlotBase}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{self, Accesses, Payload, Sites}, layout::{FieldGroup, Layout, LayoutField, Region}, slice::{MemoryPolicy, Seed, SliceGraph}, stride::{AddressArithmetic, IndexKind}, value::AbsVal};
 use ir_report::dossier::Input;
 use ir_core::{
     ast::{BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
@@ -804,6 +804,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
         RegionBase::Register(_) => "register-relative",
         RegionBase::Parameter(_) => "parameter-relative",
         RegionBase::Loaded(_) => "loaded-pointer-relative (pointee of a pointer cell; address not fixed)",
+        RegionBase::LoadedFrom(_) => "loaded-pointer-relative (pointee of a pointer read through another base; address not fixed)",
     };
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
     for r in regions {
@@ -820,6 +821,19 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
                     RegionBase::Parameter(i) => format!("param#{i}"),
                     RegionBase::Stack => "entry SP".into(),
                     RegionBase::Loaded(cell) => format!("*{:#x}", cell.address),
+                    RegionBase::LoadedFrom(slot) => {
+                        let root = match slot.base {
+                            SlotBase::Global(base) => format!("{base:#x}"),
+                            SlotBase::Register(r) => format!("entry {}", reg(target, r)),
+                            SlotBase::Cell(cell) => format!("*{:#x}", cell.address),
+                        };
+                        let step = if slot.step == 0 { String::new() } else { format!("+{}*k", slot.step) };
+                        let sum = format!("{root}{}{step}", off(slot.offset));
+                        match slot.arithmetic {
+                            AddressArithmetic::Native => format!("*({sum})"),
+                            AddressArithmetic::SignExtended { word, outer_offset } => format!("*(sext[{word}]({sum}){})", off(outer_offset)),
+                        }
+                    }
                 };
                 let mut expression = String::new();
                 if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {

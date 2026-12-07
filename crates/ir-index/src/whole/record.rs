@@ -140,7 +140,7 @@ fn origin(place: Place) -> Option<(ArgumentOrigin, Option<(u64, u64)>)> {
         (RegionBase::Register(reg), None) => key(OriginKind::CallerParameter, 0, reg.0),
         (RegionBase::Stack, None) => ArgumentOrigin { offset: 0, word: 0, ..key(OriginKind::CallerFrame, 0, 0) },
         (RegionBase::Global(_), None) | (RegionBase::Register(_) | RegionBase::Stack, Some(_))
-        | (RegionBase::Parameter(_), _) => return None,
+        | (RegionBase::Parameter(_) | RegionBase::LoadedFrom(_), _) => return None,
     }, bounds))
 }
 
@@ -248,7 +248,7 @@ fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
             let sum = address.wrapping_add(region.offset as u64);
             Some(Access { base, offset: signed_offset(inner.bits(), sum.wrapping_sub(base)), ..access })
         }
-        RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
+        RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::LoadedFrom(_) => None,
     }
 }
 

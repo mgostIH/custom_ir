@@ -460,7 +460,9 @@ fn ambiguous_memory_and_opaque_calls_do_not_invent_regions() -> Result<(), Strin
     let open = &effects[&at(4096)];
     assert!(open.unresolved_indirect && open.unknown_memory_read && open.unknown_memory_write);
     assert!(!open.trap && !open.unknown_call);
-    assert!(open.memory_reads.is_empty());
+    // The read is at one of the two registers, which one is not known.
+    assert_eq!(open.memory_reads.iter().map(|region| region.base).collect::<Vec<_>>(),
+        [RegionBase::Register(RegId(0)), RegionBase::Register(RegId(1))]);
     let missing = &effects[&at(8192)];
     let dynamic = &effects[&at(12288)];
     assert_eq!(missing.direct_callees, BTreeSet::from([at(32768)]));

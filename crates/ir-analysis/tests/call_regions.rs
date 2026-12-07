@@ -8,7 +8,7 @@ use arch_mips::{MIPS, O32};
 use ir_analysis::{
     analyze,
     effects::{
-        DelegationLimits, Effects, GroundedAccess, MemoryRegion, RegionBase, RegionEffects, Stride, Transfers,
+        DelegationLimits, Effects, GroundedAccess, MemoryRegion, RegionBase, RegionEffects, Slot, SlotBase, Stride, Transfers,
         summarize, summarize_region,
     },
     globals::CellKey,
@@ -79,23 +79,137 @@ fn pointee_fields_of_a_loaded_cell_are_regions() -> Result<(), String> {
     Ok(())
 }
 
+/// The pointer a word load at `[entry reg + offset]` left, as a base.
+fn through(reg: u16, offset: i64) -> RegionBase {
+    RegionBase::LoadedFrom(Slot {
+        base: SlotBase::Register(RegId(reg)), offset, arithmetic: AddressArithmetic::Native,
+        address: Width::B32, width: Width::B32, step: 0,
+    })
+}
+
 #[test]
-fn a_narrow_or_computed_load_is_not_a_pointer_root() -> Result<(), String> {
-    // A byte from the cell, zero-extended, and a word loaded through an
-    // unknown register: neither names where a pointer came from.
+fn a_narrow_load_is_not_a_pointer_root() -> Result<(), String> {
+    // A byte from the cell, zero-extended, does not name where a pointer came from.
     let fs = functions(ARM, [(0x1000, &format!("fn @local() -> () {{
         entry:
             %n: bv8 = read_mem[bv8, le, align=1] {CELL}:bv32
             %wide: bv32 = zext[bv32] %n
             %v: bv8 = read_mem[bv8, le, align=1] %wide
-            %q: bv32 = read_reg[5, bv32]
-            %p: bv32 = read_mem[bv32, le, align=4] %q
-            write_mem[bv8, le, align=1] %p, 0:bv8
+            write_mem[bv8, le, align=1] %wide, 0:bv8
             ret
     }}"))])?;
     let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
     assert!(summary.unknown_memory_read && summary.unknown_memory_write);
-    assert!(summary.memory_reads.iter().chain(&summary.memory_writes).all(|r| r.cell().is_none()));
+    assert!(summary.memory_reads.iter().chain(&summary.memory_writes).all(|r| !matches!(r.base, RegionBase::Loaded(_) | RegionBase::LoadedFrom(_))));
+    Ok(())
+}
+
+#[test]
+fn a_word_read_through_an_entry_register_is_a_root_two_loads_deep_and_no_deeper() -> Result<(), String> {
+    let fs = functions(ARM, [(0x1000, "fn @local() -> () {
+        entry:
+            %q: bv32 = read_reg[5, bv32]
+            %c: bv32 = add %q, 8:bv32
+            %p: bv32 = read_mem[bv32, le, align=4] %c
+            write_mem[bv8, le, align=1] %p, 0:bv8
+            %f: bv32 = add %p, 4:bv32
+            %v: bv16 = read_mem[bv16, le, align=2] %f
+            %deep: bv32 = read_mem[bv32, le, align=4] %p
+            write_mem[bv16, le, align=2] %deep, 0:bv16
+            ret
+    }")])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    assert_eq!(summary.memory_reads, BTreeSet::from([
+        native(RegionBase::Register(RegId(5)), 8, Width::B32),
+        native(through(5, 8), 4, Width::B16),
+        native(through(5, 8), 0, Width::B32),
+    ]));
+    assert!(!summary.unknown_memory_read);
+    // The pointer read through the loaded one has no described origin.
+    assert_eq!(summary.memory_writes, BTreeSet::from([native(through(5, 8), 0, Width::B8)]));
+    assert!(summary.unknown_memory_write);
+    Ok(())
+}
+
+#[test]
+fn the_rotation_of_an_armv4_word_load_keeps_the_root_and_no_other_rotation_does() -> Result<(), String> {
+    // The lifted load turns the word by eight times the low bits of its own address.
+    let store = |masked: &str| -> Result<(BTreeSet<MemoryRegion>, bool), String> {
+        let fs = functions(ARM, [(0x1000, &format!("fn @local() -> () {{
+            entry:
+                %q: bv32 = read_reg[0, bv32]
+                %c: bv32 = add %q, 8:bv32
+                %l: bv32 = read_mem[bv32, le, align=1] %c
+                %m: bv32 = and {masked}, 3:bv32
+                %s: bv32 = shl %m, 3:bv32
+                %p: bv32 = ror %l, %s
+                write_mem[bv8, le, align=1] %p, 0:bv8
+                ret
+        }}"))])?;
+        let summary = effects(ARM, &AAPCS, &fs)?.remove(&0x1000).ok_or("no summary")?;
+        Ok((summary.memory_writes, summary.unknown_memory_write))
+    };
+    assert_eq!(store("%c")?, (BTreeSet::from([native(through(0, 8), 0, Width::B8)]), false));
+    // Turned by the bits of another address, the word is some other value.
+    assert_eq!(store("%q")?, (BTreeSet::new(), true));
+    Ok(())
+}
+
+#[test]
+fn a_scaled_index_shifted_back_down_still_steps_through_a_table() -> Result<(), String> {
+    // `TABLE[(u16) i]`, compiled as `(i << 16) >> 14`.
+    let fs = functions(ARM, [(0x1000, &format!("fn @local() -> () {{
+        entry:
+            %i: bv32 = read_reg[1, bv32]
+            %high: bv32 = shl %i, 16:bv32
+            %scaled: bv32 = lshr %high, 14:bv32
+            %slot: bv32 = add %scaled, {TABLE}:bv32
+            %row: bv32 = read_mem[bv32, le, align=4] %slot
+            write_mem[bv16, le, align=2] %row, 0:bv16
+            %byte: bv32 = lshr %high, 16:bv32
+            %other: bv32 = add %byte, {TABLE}:bv32
+            %lost: bv32 = read_mem[bv32, le, align=4] %other
+            %v: bv8 = read_mem[bv8, le, align=1] %lost
+            ret
+    }}"))])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    let table = RegionBase::LoadedFrom(Slot {
+        base: SlotBase::Global(TABLE), offset: 0, arithmetic: AddressArithmetic::Native,
+        address: Width::B32, width: Width::B32, step: 4,
+    });
+    assert_eq!(summary.memory_writes, BTreeSet::from([native(table, 0, Width::B16)]));
+    assert!(!summary.unknown_memory_write);
+    // Shifted all the way down, the index is any number: no sequence of cells.
+    assert!(summary.unknown_memory_read);
+    Ok(())
+}
+
+#[test]
+fn a_word_read_through_a_loaded_cell_or_a_table_is_a_root() -> Result<(), String> {
+    // `*(*CELL + 12)`, and `*(TABLE + 4 * i)` for an index nothing bounds.
+    let fs = functions(ARM, [(0x1000, &format!("fn @local() -> () {{
+        entry:
+            %s: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32
+            %c: bv32 = add %s, 12:bv32
+            %p: bv32 = read_mem[bv32, le, align=4] %c
+            write_mem[bv8, le, align=1] %p, 0:bv8
+            %i: bv32 = read_reg[1, bv32]
+            %scaled: bv32 = shl %i, 2:bv32
+            %slot: bv32 = add %scaled, {TABLE}:bv32
+            %row: bv32 = read_mem[bv32, le, align=4] %slot
+            %g: bv32 = add %row, 6:bv32
+            write_mem[bv16, le, align=2] %g, 0:bv16
+            ret
+    }}"))])?;
+    let summary = &effects(ARM, &AAPCS, &fs)?[&0x1000];
+    let slot = |base, offset, step| RegionBase::LoadedFrom(Slot {
+        base, offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step,
+    });
+    assert_eq!(summary.memory_writes, BTreeSet::from([
+        native(slot(SlotBase::Cell(CellKey { address: CELL, width: Width::B32 }), 12, 0), 0, Width::B8),
+        native(slot(SlotBase::Global(TABLE), 0, 4), 6, Width::B16),
+    ]));
+    assert!(!summary.unknown_memory_read && !summary.unknown_memory_write);
     Ok(())
 }
 
@@ -244,27 +358,71 @@ fn descending_elements_compose_in_their_own_direction() -> Result<(), String> {
     Ok(())
 }
 
+/// Stores a byte through the pointer at `[r0 + 4]`.
+const SCRIBBLE: &str = "fn @scribble() -> () {
+    entry:
+        %p: bv32 = read_reg[0, bv32]
+        %c: bv32 = add %p, 4:bv32
+        %q: bv32 = read_mem[bv32, le, align=4] %c
+        %f: bv32 = add %q, 2:bv32
+        write_mem[bv8, le, align=1] %f, 0:bv8
+        ret
+}";
+
 #[test]
-fn an_unknown_callee_store_stays_unknown_whatever_the_argument() -> Result<(), String> {
-    let fs = functions(ARM, [
-        (0x1000, "fn @scribble() -> () {
-            entry:
-                %p: bv32 = read_reg[0, bv32]
-                %q: bv32 = read_mem[bv32, le, align=4] %p
-                write_mem[bv8, le, align=1] %q, 0:bv8
-                ret
-        }"),
-        (0x2000, &format!("fn @caller() -> () {{
-            entry:
-                write_reg[0, bv32] {OBJECT}:bv32
-                call 0:bv32, 0x1000:bv32, done
-            done: ret
-        }}")),
-    ])?;
-    let summaries = effects(ARM, &AAPCS, &fs)?;
-    let caller = &summaries[&0x2000];
-    assert!(caller.unknown_memory_write, "the store through the loaded field has no region");
-    assert!(caller.memory_reads.contains(&native(RegionBase::Global(OBJECT), 0, Width::B32)));
+fn a_callee_store_through_a_field_is_placed_by_where_the_caller_says_the_field_is() -> Result<(), String> {
+    let caller = |argument: &str| format!("fn @caller() -> () {{
+        entry:
+            {argument}
+            call 0:bv32, 0x1000:bv32, done
+        done: ret
+    }}");
+    let writes = |argument: &str| -> Result<(BTreeSet<MemoryRegion>, bool), String> {
+        let fs = functions(ARM, [(0x1000, SCRIBBLE), (0x2000, &caller(argument))])?;
+        let summary = effects(ARM, &AAPCS, &fs)?.remove(&0x2000).ok_or("no caller")?;
+        Ok((summary.memory_writes, summary.unknown_memory_write))
+    };
+    // A constant object: the field is a pointer cell at a constant address.
+    assert_eq!(writes(&format!("write_reg[0, bv32] {OBJECT}:bv32"))?,
+        (BTreeSet::from([native(loaded(OBJECT + 4), 2, Width::B8)]), false));
+    // The caller's own argument, displaced: the cell moves with it.
+    assert_eq!(writes("%a: bv32 = read_reg[1, bv32]\n            %b: bv32 = add %a, 16:bv32\n            write_reg[0, bv32] %b")?,
+        (BTreeSet::from([native(through(1, 20), 2, Width::B8)]), false));
+    // A pointer read from a constant cell: two loads from that cell.
+    let cell = RegionBase::LoadedFrom(Slot {
+        base: SlotBase::Cell(CellKey { address: CELL, width: Width::B32 }), offset: 4,
+        arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
+    });
+    assert_eq!(writes(&format!("%s: bv32 = read_mem[bv32, le, align=4] {CELL}:bv32\n            write_reg[0, bv32] %s"))?,
+        (BTreeSet::from([native(cell, 2, Width::B8)]), false));
+    // A cell off its alignment: an ISA may rotate what it loads there, which
+    // is not the word the cell holds.
+    assert_eq!(writes(&format!("write_reg[0, bv32] {}:bv32", OBJECT + 1))?, (BTreeSet::new(), true));
+    // One load deeper there is no form: a pointer read through the caller's
+    // own argument, and an address in the caller's frame.
+    for unplaced in [
+        "%a: bv32 = read_reg[1, bv32]\n            %s: bv32 = read_mem[bv32, le, align=4] %a\n            write_reg[0, bv32] %s",
+        "%sp: bv32 = read_reg[13, bv32]\n            %l: bv32 = sub %sp, 16:bv32\n            write_reg[0, bv32] %l",
+        "%x: bv32 = read_input[1, bv32]\n            write_reg[0, bv32] %x",
+    ] {
+        assert_eq!(writes(unplaced)?, (BTreeSet::new(), true), "{unplaced}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_field_witness_is_grounded_at_the_cell_the_caller_names() -> Result<(), String> {
+    let fs = functions(ARM, [(0x1000, SCRIBBLE), (0x2000, &format!("fn @caller() -> () {{
+        entry:
+            write_reg[0, bv32] {OBJECT}:bv32
+            call 0:bv32, 0x1000:bv32, done
+        done: ret
+    }}"))])?;
+    let effects = region(&fs, &AAPCS)?;
+    let caller = Address { context: ARM, pc: 0x2000 };
+    let witnesses: Vec<_> = effects.delegated.get(&caller).into_iter().flatten()
+        .filter(|witness| witness.leaf.write).map(|witness| witness.region).collect();
+    assert_eq!(witnesses, [native(loaded(OBJECT + 4), 2, Width::B8)]);
     Ok(())
 }
 

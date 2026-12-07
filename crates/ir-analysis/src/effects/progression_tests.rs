@@ -72,7 +72,7 @@ fn anchor(base: RegionBase, register: u64) -> u64 {
     match base {
         RegionBase::Global(address) => address,
         RegionBase::Register(_) => register,
-        RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) => unreachable!("not generated"),
+        RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => unreachable!("not generated"),
     }
 }
 

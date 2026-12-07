@@ -11,7 +11,7 @@ pub use indexed::CalleeIndex;
 
 use crate::dossier::{Focus, Input, RegNameFn, SliceDirection};
 use ir_analysis::view::IrView;
-use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
+use ir_analysis::{effects::{self, Effects, MemoryRegion, RegionBase, SlotBase}, frame::FrameContract, globals, layout::Layout, slice::{MemoryPolicy, Seed, Slice, SliceGraph}, stride::AddressArithmetic, value::{AbsVal, Relation}};
 use arch_common::{PointerDisplacement, ReturnAddress};
 use ir_index::display::Offset;
 use ir_core::{
@@ -384,6 +384,19 @@ fn memory_region(out: &mut impl Write, input: &Input<'_>, region: &MemoryRegion)
         RegionBase::Parameter(index) => write!(out, "arg#{index}")?,
         RegionBase::Stack => write!(out, "entry SP")?,
         RegionBase::Loaded(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width)?,
+        RegionBase::LoadedFrom(slot) => {
+            write!(out, "pointer loaded from [")?;
+            arithmetic_start(out, slot.arithmetic)?;
+            match slot.base {
+                SlotBase::Global(base) => write!(out, "{base:#x}")?,
+                SlotBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg))?,
+                SlotBase::Cell(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width)?,
+            }
+            if slot.offset != 0 { write!(out, "{}", Offset(i128::from(slot.offset)))?; }
+            if slot.step != 0 { write!(out, "+{}*k", slot.step)?; }
+            arithmetic_end(out, slot.arithmetic, None)?;
+            write!(out, "]:{}", slot.width)?;
+        }
     }
     if region.offset != 0 { write!(out, "{}", Offset(i128::from(region.offset)))?; }
     if let Some(stride) = region.stride {

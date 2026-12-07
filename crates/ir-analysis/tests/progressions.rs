@@ -156,8 +156,8 @@ fn a_ring_of_slots_is_the_progression_from_its_table() -> Result<(), String> {
 
 #[test]
 fn values_no_progression_holds_stay_unknown() -> Result<(), String> {
-    // A cursor that follows a link, one that is either of two arguments, and
-    // an address that is only a scaled number: none has a described origin.
+    // A cursor that follows a link, and an address that is only a scaled
+    // number: neither has a described origin.
     let cases = [
         ("link", "fn @link() -> () {
             entry:
@@ -168,17 +168,6 @@ fn values_no_progression_holds_stay_unknown() -> Result<(), String> {
                 %end: bv1 = eq %next, 0:bv32
                 br_if %end, done, walk(%next)
             done: ret
-        }", BTreeSet::new()),
-        ("either", "fn @either() -> () {
-            entry:
-                %a: bv32 = read_reg[0, bv32]
-                %b: bv32 = read_reg[1, bv32]
-                %pick: bv32 = read_reg[2, bv32]
-                %first: bv1 = eq %pick, 0:bv32
-                br_if %first, read(%a), read(%b)
-            read(%p: bv32):
-                %v: bv32 = read_mem[bv32, le, align=1] %p
-                ret
         }", BTreeSet::new()),
         ("scaled", "fn @scaled() -> () {
             entry:
@@ -193,6 +182,68 @@ fn values_no_progression_holds_stay_unknown() -> Result<(), String> {
         assert!(summary.unknown_memory_read, "{name}");
         assert_eq!(summary.memory_reads, reads, "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_value_at_one_of_several_places_is_an_access_at_each() -> Result<(), String> {
+    // Either of two arguments; and either of two fields of one, which no
+    // loop walks: the two stay apart rather than become a sequence.
+    let either = "fn @either() -> () {
+        entry:
+            %a: bv32 = read_reg[0, bv32]
+            %b: bv32 = read_reg[1, bv32]
+            %pick: bv32 = read_reg[2, bv32]
+            %first: bv1 = eq %pick, 0:bv32
+            br_if %first, read(%a), read(%b)
+        read(%p: bv32):
+            %v: bv32 = read_mem[bv32, le, align=1] %p
+            %near: bv32 = add %a, 4:bv32
+            %far: bv32 = add %a, 20:bv32
+            %field: bv32 = select %first, %near, %far
+            write_mem[bv8, le, align=1] %field, 0:bv8
+            ret
+    }";
+    let summary = &effects(ARM, &AAPCS, &[(0x1000, either)])?[&0x1000];
+    let exact = |reg: u16, offset: i64, width: Width| MemoryRegion {
+        base: RegionBase::Register(RegId(reg)), offset, arithmetic: AddressArithmetic::Native, address_width: Width::B32, width, stride: None,
+    };
+    assert_eq!(summary.memory_reads, BTreeSet::from([exact(0, 0, Width::B32), exact(1, 0, Width::B32)]));
+    assert_eq!(summary.memory_writes, BTreeSet::from([exact(0, 4, Width::B8), exact(0, 20, Width::B8)]));
+    assert!(!summary.unknown_memory_read && !summary.unknown_memory_write);
+    Ok(())
+}
+
+#[test]
+fn a_null_is_one_place_until_a_branch_rules_it_out() -> Result<(), String> {
+    // A pointer that is null on one path is read past a test for it, and
+    // written without one: the write may be at the null too.
+    let nullable = "fn @nullable() -> () {
+        entry:
+            %a: bv32 = read_reg[0, bv32]
+            %pick: bv32 = read_reg[1, bv32]
+            %none: bv1 = eq %pick, 0:bv32
+            br_if %none, join(0:bv32), join(%a)
+        join(%p: bv32):
+            %f: bv32 = add %p, 8:bv32
+            write_mem[bv8, le, align=1] %f, 0:bv8
+            %null: bv1 = eq %p, 0:bv32
+            br_if %null, done, read
+        read:
+            %g: bv32 = add %p, 12:bv32
+            %v: bv16 = read_mem[bv16, le, align=1] %g
+            ret
+        done: ret
+    }";
+    let summary = &effects(ARM, &AAPCS, &[(0x1000, nullable)])?[&0x1000];
+    let native = |base, offset, width| MemoryRegion {
+        base, offset, arithmetic: AddressArithmetic::Native, address_width: Width::B32, width, stride: None,
+    };
+    assert_eq!(summary.memory_reads, BTreeSet::from([native(RegionBase::Register(RegId(0)), 12, Width::B16)]));
+    assert_eq!(summary.memory_writes, BTreeSet::from([
+        native(RegionBase::Global(8), 0, Width::B8), native(RegionBase::Register(RegId(0)), 8, Width::B8),
+    ]));
+    assert!(!summary.unknown_memory_read && !summary.unknown_memory_write);
     Ok(())
 }
 
@@ -269,9 +320,17 @@ fn a_sign_extended_pointer_loop_keeps_its_word_and_refuses_what_it_cannot_say() 
     }), "{:?}", summary.memory_reads);
     assert!(!summary.unknown_memory_read);
 
+    // From an entry register nothing says the first value is itself an
+    // extended word: it stays one place, and the extended sums another.
     let register = walk("%p: bv64 = read_reg[4, bv64]");
     let summary = &effects(MIPS, &O32, &[(0x1000, &register)])?[&0x1000];
-    assert!(summary.unknown_memory_read, "{:?}", summary.memory_reads);
+    let entry = RegionBase::Register(RegId(4));
+    assert_eq!(summary.memory_reads, BTreeSet::from([
+        MemoryRegion { base: entry, offset: 0, arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B8, stride: None },
+        MemoryRegion { base: entry, offset: 1, arithmetic: word, address_width: Width::B64, width: Width::B8,
+            stride: Some(Stride { step: 1, index_bounds: None }) },
+    ]));
+    assert!(!summary.unknown_memory_read);
     Ok(())
 }
 

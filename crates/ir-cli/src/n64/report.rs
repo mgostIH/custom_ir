@@ -1,6 +1,6 @@
 use arch_common::Lifter;
 use arch_mips::{O32, Vr4300};
-use ir_analysis::{Node, view::IrView, effects::{self, MemoryRegion, RegionBase}, frame::{FrameContract, SlotLifetime}, globals, layout::Layout, slice::{Seed, SliceGraph}};
+use ir_analysis::{Node, view::IrView, effects::{self, MemoryRegion, RegionBase, SlotBase}, frame::{FrameContract, SlotLifetime}, globals, layout::Layout, slice::{Seed, SliceGraph}};
 use ir_report::dossier::Input;
 use ir_core::{
     ast::{BlockId, Function, Op, RegId},
@@ -36,6 +36,19 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
             RegionBase::Register(r) => format!("entry {}", reg(r)),
             RegionBase::Parameter(i) => format!("param[{i}]"),
             RegionBase::Loaded(cell) => format!("pointer loaded from {:#x}", cell.address),
+            RegionBase::LoadedFrom(slot) => {
+                let root = match slot.base {
+                    SlotBase::Global(a) => format!("{a:#x}"),
+                    SlotBase::Register(r) => format!("entry {}", reg(r)),
+                    SlotBase::Cell(cell) => format!("pointer loaded from {:#x}", cell.address),
+                };
+                let step = if slot.step == 0 { String::new() } else { format!("+{}*k", slot.step) };
+                match slot.arithmetic {
+                    AddressArithmetic::Native => format!("pointer loaded from [{root}{:+}{step}]", slot.offset),
+                    AddressArithmetic::SignExtended { word, outer_offset } =>
+                        format!("pointer loaded from [sext[{word}]({root}{:+}{step}){outer_offset:+}]", slot.offset),
+                }
+            }
         };
         write!(out, "    ")?;
         if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {

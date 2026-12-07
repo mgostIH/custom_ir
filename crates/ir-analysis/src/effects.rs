@@ -7,6 +7,7 @@ use crate::{
     module::components::callee_first,
     specialization::Key,
     stride::AddressArithmetic,
+    fx::FxHashMap,
     value::{AbsVal, ValueAnalysis, transfer_into},
 };
 use arch_common::{Abi, PointerDisplacement};
@@ -33,6 +34,99 @@ pub enum RegionBase {
     /// the cell may be rewritten between loads, so two such regions are neither
     /// known equal nor known disjoint from each other or from any other region.
     Loaded(CellKey),
+    /// What a word load left, during the summarized activation, from a
+    /// pointer cell that has no one constant address ([`Slot`]): the word
+    /// there, or on an ISA that rotates the word of an unaligned load, the
+    /// rotated one. As with [`Self::Loaded`] this names where a pointer was
+    /// read, not which read or what the cell holds: two such regions are
+    /// neither known equal nor known disjoint.
+    LoadedFrom(Slot),
+}
+
+/// What the address of a pointer cell is relative to.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SlotBase {
+    /// A constant address, of a sequence of cells: one cell is [`RegionBase::Loaded`].
+    Global(u64),
+    /// The value of an ABI argument register at function entry.
+    Register(RegId),
+    /// A word read from this exact pointer cell during the activation.
+    Cell(CellKey),
+}
+
+/// The pointer cell at `base + offset`, the sum taken as `arithmetic` says
+/// modulo `address`; with a nonzero `step`, some cell of the sequence
+/// `base + offset + step * k`, with no bound on which. `width` is the width
+/// of the word read there. Two loads deep at most: no slot is addressed from
+/// a pointer that was itself read from a slot.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Slot {
+    pub base: SlotBase,
+    pub offset: i64,
+    pub arithmetic: AddressArithmetic,
+    pub address: Width,
+    pub width: Width,
+    pub step: u64,
+}
+
+impl Slot {
+    /// The cell, as the access that reads it.
+    fn cell(self) -> MemoryRegion {
+        MemoryRegion {
+            base: match self.base {
+                SlotBase::Global(address) => RegionBase::Global(address),
+                SlotBase::Register(reg) => RegionBase::Register(reg),
+                SlotBase::Cell(cell) => RegionBase::Loaded(cell),
+            },
+            offset: self.offset,
+            arithmetic: self.arithmetic,
+            address_width: self.address,
+            width: self.width,
+            stride: (self.step != 0).then(|| Stride { step: signed(self.address, self.step), index_bounds: None }),
+        }
+    }
+
+    /// This slot's pointer once the cell is known to be `cell`. At a constant
+    /// address that is [`RegionBase::Loaded`], the word itself: only for a
+    /// cell aligned to its width, where no ISA rotates what it loads.
+    fn moved(self, cell: MemoryRegion) -> Option<RegionBase> {
+        let bytes = u64::from(cell.width.bits() / 8).max(1);
+        match (cell.base, cell.stride) {
+            (RegionBase::Global(address), None) if !address.is_multiple_of(bytes) => None,
+            (RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_), _) => RegionBase::loaded_at(cell),
+        }
+    }
+}
+
+impl RegionBase {
+    /// The pointer read by `cell`, an access of one word, as the root of its
+    /// own displacements. An index bound of the cell is dropped. `None` past
+    /// the depth a [`Slot`] has, and for a cell in a frame.
+    fn loaded_at(cell: MemoryRegion) -> Option<Self> {
+        let step = cell.stride.map_or(0, |stride| step_in(cell.address_width, stride.step as u64));
+        let slot = |base| Self::LoadedFrom(Slot {
+            base, offset: cell.offset, arithmetic: cell.arithmetic, address: cell.address_width, width: cell.width, step,
+        });
+        match cell.base {
+            Self::Global(address) if step == 0 => (cell.arithmetic == AddressArithmetic::Native && cell.offset == 0)
+                .then_some(Self::Loaded(CellKey { address, width: cell.width })),
+            Self::Global(address) => Some(slot(SlotBase::Global(address))),
+            Self::Register(reg) => Some(slot(SlotBase::Register(reg))),
+            Self::Loaded(key) => Some(slot(SlotBase::Cell(key))),
+            Self::LoadedFrom(_) | Self::Stack | Self::Parameter(_) => None,
+        }
+    }
+
+    /// The entry register this base moves with at a call: the one it is, or
+    /// the one its pointer cell is addressed from.
+    fn register(self) -> Option<RegId> {
+        match self {
+            Self::Register(reg) | Self::LoadedFrom(Slot { base: SlotBase::Register(reg), .. }) => Some(reg),
+            Self::Global(_) | Self::Parameter(_) | Self::Stack | Self::Loaded(_)
+            | Self::LoadedFrom(Slot { base: SlotBase::Global(_) | SlotBase::Cell(_), .. }) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -54,9 +148,38 @@ pub struct MemoryRegion {
 }
 
 impl MemoryRegion {
+    /// This access of a callee, relative to one of its entry registers, where
+    /// that register holds `base`. A pointer the callee read from a cell it
+    /// addressed from the register stays the root: its cell is what moves,
+    /// and the displacement from the pointer read there does not.
     fn at(self, base: Location) -> Option<Self> {
+        match self.base {
+            RegionBase::LoadedFrom(slot) => match slot.base {
+                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.cell().based(base)?)?, ..self }),
+                SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
+            },
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+            | RegionBase::Loaded(_) => self.based(base),
+        }
+    }
+
+    /// As [`Self::at`], where the register holds an element of a sequence.
+    fn at_element(self, element: Element) -> Option<Self> {
+        match self.base {
+            RegionBase::LoadedFrom(slot) => match slot.base {
+                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.cell().among(element)?)?, ..self }),
+                SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
+            },
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+            | RegionBase::Loaded(_) => self.among(element),
+        }
+    }
+
+    /// The access at this one's displacement and index from `base`, whatever
+    /// this one's own base is.
+    fn based(self, base: Location) -> Option<Self> {
         if base.step != 0 {
-            return self.at_element(base.element());
+            return self.among(base.element());
         }
         let location = match self.arithmetic {
             AddressArithmetic::Native => {
@@ -78,7 +201,7 @@ impl MemoryRegion {
                         base: match base.base {
                             RegionBase::Global(_) => base.sign_extend(self.address_width)?.base,
                             root @ (RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Register(_)
-                                | RegionBase::Loaded(_)) => root,
+                                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) => root,
                         },
                         offset: base.offset,
                         ..self
@@ -102,7 +225,7 @@ impl MemoryRegion {
     /// the same signed step, which it then keeps, by the sums of the bounds.
     /// A native index term added to a sign-extended element is outside the
     /// extension and does not compose.
-    fn at_element(self, element: Element) -> Option<Self> {
+    fn among(self, element: Element) -> Option<Self> {
         if self.address_width != element.width {
             return None;
         }
@@ -163,7 +286,8 @@ impl MemoryRegion {
     pub fn cell(&self) -> Option<CellKey> {
         match self.base {
             RegionBase::Loaded(cell) => Some(cell),
-            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+            | RegionBase::LoadedFrom(_) => None,
         }
     }
 }
@@ -344,13 +468,14 @@ pub struct Effects {
     /// `parameter_accesses` omits witnesses: a delegated walk stopped at its
     /// dedicated budget here or in an observed callee, or the export cap applied.
     pub parameter_accesses_truncated: bool,
-    /// What each ABI result register holds at every modeled return, as the
-    /// address of a one-byte access relative to this function's entry state:
-    /// one address, or any element of an unbounded sequence. Only for a
+    /// What each ABI result register holds at every modeled return: the
+    /// address of one of these one-byte accesses, relative to this function's
+    /// entry state, each one address or any element of an unbounded sequence.
+    /// A null pointer is the address zero. Sorted; never empty. Only for a
     /// function whose returning paths are closed and fixed to no link mode,
-    /// and never an address in its own frame. A caller's location for the
+    /// and never an address in its own frame. A caller's origins for the
     /// register after the call, not an effect.
-    pub return_origins: BTreeMap<RegId, MemoryRegion>,
+    pub return_origins: BTreeMap<RegId, Vec<MemoryRegion>>,
     /// A memory effect here (a region, an unknown or device flag, a delegated
     /// witness) comes from a callee summary restricted to an entry constant
     /// whose branch decision was followed through a private frame spill: it
@@ -543,7 +668,7 @@ impl Work {
 /// or in the low word before the sign extension): a description of every
 /// value the SSA value can hold, with no index, bound or extent. A global
 /// base keeps its displacement folded into the address, as regions do.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Location {
     base: RegionBase,
     offset: i64,
@@ -562,6 +687,141 @@ struct Element {
     arithmetic: AddressArithmetic,
     width: Width,
     stride: Stride,
+}
+
+/// Members an [`Origins`] holds before it is given up.
+const MAX_ORIGINS: usize = 4;
+/// From here up a constant is the size of an address. Zero is kept apart
+/// from one: the two as one progression would be the multiples of that
+/// address, a residue no access is at.
+const ADDRESS_SIZED: u64 = 1 << 16;
+
+/// Where a value came from when no one [`Location`] holds every case: it is
+/// at one of these, with no claim which. Sorted, of one width, at most
+/// [`MAX_ORIGINS`], and no member holds another.
+#[derive(Clone, Copy, Debug)]
+struct Origins {
+    members: [Location; MAX_ORIGINS],
+    len: u8,
+}
+
+impl PartialEq for Origins {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Location> for Origins {
+    fn from(loc: Location) -> Self {
+        Self { members: [loc; MAX_ORIGINS], len: 1 }
+    }
+}
+
+impl Origins {
+    fn as_slice(&self) -> &[Location] {
+        &self.members[..usize::from(self.len)]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Location> + '_ {
+        self.as_slice().iter().copied()
+    }
+
+    fn width(&self) -> Width {
+        self.members[0].width
+    }
+
+    /// The location, when there is only one.
+    fn single(self) -> Option<Location> {
+        (self.len == 1).then_some(self.members[0])
+    }
+
+    fn constant(self) -> Option<u64> {
+        self.single()?.constant()
+    }
+
+    /// Zero and an address-sized constant: never widened into one progression.
+    fn apart(a: Location, b: Location) -> bool {
+        let null = |loc: Location| loc.constant() == Some(0);
+        let address = |loc: Location| matches!(loc.base, RegionBase::Global(at) if at >= ADDRESS_SIZED);
+        (null(a) && address(b)) || (null(b) && address(a))
+    }
+
+    /// With one more possibility. A member that holds it, or that it holds,
+    /// takes it in. With `widen`, so does any member one progression has in
+    /// common with it: that is what ends a loop. Otherwise the two stay
+    /// apart, until there is no room; then every member widens. `None` once
+    /// that does not fit either, or for another width.
+    fn with(mut self, mut loc: Location, widen: bool) -> Option<Self> {
+        if loc.width != self.width() {
+            return None;
+        }
+        loop {
+            let merged = self.iter().enumerate().find_map(|(i, member)| {
+                let joined = member.join(loc)?;
+                if joined == member || loc.join(member) == Some(loc) {
+                    Some((i, if joined == member { member } else { loc }))
+                } else {
+                    (widen && !Self::apart(member, loc)).then_some((i, joined))
+                }
+            });
+            let Some((i, joined)) = merged else { break };
+            if joined == self.members[i] {
+                return Some(self);
+            }
+            // The wider member may now hold or meet the others.
+            let len = usize::from(self.len);
+            self.members.copy_within(i + 1..len, i);
+            self.len -= 1;
+            loc = joined;
+            if self.len == 0 {
+                return Some(loc.into());
+            }
+        }
+        let len = usize::from(self.len);
+        if len == MAX_ORIGINS {
+            if widen {
+                return None;
+            }
+            let mut members = self.iter();
+            let first: Self = members.next()?.into();
+            return members.try_fold(first, |set, member| set.with(member, true))?.with(loc, true);
+        }
+        let at = self.as_slice().partition_point(|member| *member < loc);
+        self.members.copy_within(at..len, at + 1);
+        self.members[at] = loc;
+        self.len += 1;
+        // Unused places repeat a member, so the copies stay cheap to compare.
+        Some(self)
+    }
+
+    fn join(self, other: Self, widen: bool) -> Option<Self> {
+        other.iter().try_fold(self, |set, loc| set.with(loc, widen))
+    }
+
+    fn collect(mut locations: impl Iterator<Item = Option<Location>>) -> Option<Self> {
+        let first: Self = locations.next()??.into();
+        locations.try_fold(first, |set, loc| set.with(loc?, false))
+    }
+
+    /// Every member through `f`; `None` if one has no image.
+    fn map(self, f: impl Fn(Location) -> Option<Location>) -> Option<Self> {
+        Self::collect(self.iter().map(f))
+    }
+
+    /// Every pairing of a member with one of `other` through `f`.
+    fn pairs(self, other: Self, f: impl Fn(Location, Location) -> Option<Location>) -> Option<Self> {
+        Self::collect(self.iter().flat_map(|a| other.iter().map(move |b| (a, b))).map(|(a, b)| f(a, b)))
+    }
+
+    /// Without the constants that `value`, a bound on the same value at some
+    /// point, rules out there. `None` when nothing is left: the point is
+    /// unreachable, or these were never the origins of that value.
+    fn within(self, value: AbsVal) -> Option<Self> {
+        if value.width() != self.width() {
+            return Some(self);
+        }
+        Self::collect(self.iter().filter(|loc| loc.constant().is_none_or(|constant| value.contains(constant))).map(Some))
+    }
 }
 
 fn mask(width: Width) -> u64 {
@@ -614,7 +874,7 @@ impl Location {
         match self.base {
             RegionBase::Global(address) if self.step == 0 => Some(address),
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::Loaded(_) => None,
+            | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => None,
         }
     }
 
@@ -661,7 +921,7 @@ impl Location {
         let absolute = |loc: Self| match loc.base {
             RegionBase::Global(address) if loc.arithmetic == AddressArithmetic::Native => Some(address),
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-            | RegionBase::Loaded(_) => None,
+            | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => None,
         };
         let (pointer, amount, step) = match (absolute(other), absolute(self)) {
             (Some(amount), _) => (self, amount, other.step),
@@ -699,7 +959,7 @@ impl Location {
             }
             (a, b) if a == b => self.offset.abs_diff(other.offset),
             (RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
-                | RegionBase::Loaded(_), _) => return None,
+                | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_), _) => return None,
         };
         let step = gcd(gcd(self.step, other.step), distance);
         (step != 0).then_some(Self { step, ..self })
@@ -773,8 +1033,12 @@ impl Location {
                 }
             });
         }
-        if let RegionBase::Loaded(cell) = self.base
-            && cell.width == self.width && self.offset == 0 && self.step == 0
+        let word = match self.base {
+            RegionBase::Loaded(cell) => Some(cell.width),
+            RegionBase::LoadedFrom(slot) => Some(slot.width),
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
+        };
+        if word == Some(self.width) && self.offset == 0 && self.step == 0
             && self.arithmetic == AddressArithmetic::Native
         {
             // The extended word is the loaded pointer itself (see `RegionBase::Loaded`).
@@ -837,6 +1101,12 @@ impl Location {
         }
     }
 
+    /// The address form of an access with no index bound: [`Self::access`] undone.
+    fn of(region: MemoryRegion) -> Self {
+        let step = region.stride.map_or(0, |stride| step_in(region.address_width, stride.step as u64));
+        Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width, step }
+    }
+
     /// This exact location, relative to a register, once that register holds
     /// the exact location `base`.
     fn at(self, base: Self) -> Option<Self> {
@@ -853,14 +1123,15 @@ impl Location {
         match (self.base, self.arithmetic) {
             (RegionBase::Global(address), AddressArithmetic::Native) => address < self.step,
             (RegionBase::Global(address), AddressArithmetic::SignExtended { word, .. }) => address & mask(word) < self.step,
-            (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_), _) => false,
+            (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
+                | RegionBase::LoadedFrom(_), _) => false,
         }
     }
 }
 
 #[derive(Default)]
 struct State {
-    regs: HashMap<RegId, Location>,
+    regs: FxHashMap<RegId, Origins>,
     // Registers definitely overwritten locally before this point. Calls preserve this
     // property, but a callee's *may*-writes cannot establish it.
     overwritten: BTreeSet<RegId>,
@@ -885,16 +1156,33 @@ impl State {
         }
     }
 
-    /// Where a callee's return origin lies for a call made in this state.
-    fn returned(&self, origin: MemoryRegion) -> Option<Location> {
-        let placed = match origin.base {
-            // The callee's activation, and so each of its loads, is part of the caller's.
-            RegionBase::Global(_) | RegionBase::Loaded(_) => origin,
-            RegionBase::Register(reg) => origin.at(*self.regs.get(&reg)?)?,
-            RegionBase::Stack | RegionBase::Parameter(_) => return None,
+    /// Where a callee's return origins lie for a call made in this state:
+    /// each of them, at each place the register it moves with may hold.
+    fn returned(&self, origins: &[MemoryRegion]) -> Option<Origins> {
+        let mut result: Option<Origins> = None;
+        let mut add = |loc: Location| {
+            result = Some(match result {
+                Some(set) => set.with(loc, false)?,
+                None => loc.into(),
+            });
+            Some(())
         };
-        let step = placed.stride.map_or(0, |stride| step_in(placed.address_width, stride.step as u64));
-        Some(Location { base: placed.base, offset: placed.offset, arithmetic: placed.arithmetic, width: placed.address_width, step })
+        for &origin in origins {
+            match origin.base {
+                RegionBase::Stack | RegionBase::Parameter(_) => return None,
+                RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => {}
+            }
+            match origin.base.register() {
+                Some(reg) => {
+                    for loc in self.regs.get(&reg)?.iter() {
+                        add(Location::of(origin.at(loc)?))?;
+                    }
+                }
+                // The callee's activation, and so each of its loads, is part of the caller's.
+                None => add(Location::of(origin))?,
+            }
+        }
+        result
     }
 
     fn after_call(&mut self, analysis: &Analysis, caller: Address, block: BlockId, callee: Option<Address>) {
@@ -911,33 +1199,37 @@ impl State {
 }
 
 /// Changes one block parameter or register may go through at one block entry
-/// before its origin is given up. A progression's step only ever shrinks to a
-/// proper divisor, so the joins end on their own; this keeps the revisits of
-/// a block few whatever the constants are.
-const MAX_REFINEMENTS: u8 = 4;
+/// before its origin is given up. The members of a set are few, and a
+/// progression's step only ever shrinks to a proper divisor, so the joins end
+/// on their own; this keeps the revisits of a block few whatever the
+/// constants are.
+const MAX_REFINEMENTS: u8 = 6;
 
 struct Entry {
     state: State,
-    params: Vec<Option<Location>>,
+    params: Vec<Option<Origins>>,
     /// Joins that changed each parameter, and each register, so far.
-    refined: (Vec<u8>, HashMap<RegId, u8>),
+    refined: (Vec<u8>, FxHashMap<RegId, u8>),
 }
 
 impl Entry {
-    fn new(state: State, params: Vec<Option<Location>>) -> Self {
-        Self { refined: (vec![0; params.len()], HashMap::new()), state, params }
+    fn new(state: State, params: Vec<Option<Origins>>) -> Self {
+        Self { refined: (vec![0; params.len()], FxHashMap::default()), state, params }
     }
 
-    fn merge(&mut self, state: &State, params: impl Iterator<Item = Option<Location>>) -> bool {
-        // A location is a proof only if it holds on every incoming edge: the
-        // same exact displacement, or a progression that has every incoming
-        // value. Do not recover it from an arbitrary reaching definition or a
-        // reversed type-sketch edge.
+    /// `widen` on an edge back into a loop: there the places one progression
+    /// has become that progression at once, as a loop needs to end. On any
+    /// other edge they stay apart while there is room for them.
+    fn merge(&mut self, state: &State, params: impl Iterator<Item = Option<Origins>>, widen: bool) -> bool {
+        // An origin is a proof only if it holds on every incoming edge: the
+        // value is at one of its places, each an exact displacement or a
+        // progression, whichever edge it came by. Do not recover it from an
+        // arbitrary reaching definition or a reversed type-sketch edge.
         let mut changed = false;
         let (param_counts, register_counts) = &mut self.refined;
-        self.state.regs.retain(|reg, loc| {
-            let joined = state.regs.get(reg).and_then(|&next| loc.join(next));
-            if joined == Some(*loc) {
+        self.state.regs.retain(|reg, set| {
+            let joined = state.regs.get(reg).and_then(|&next| set.join(next, widen));
+            if joined == Some(*set) {
                 return true;
             }
             changed = true;
@@ -945,7 +1237,7 @@ impl Entry {
             *count += 1;
             match joined.filter(|_| *count <= MAX_REFINEMENTS) {
                 Some(wider) => {
-                    *loc = wider;
+                    *set = wider;
                     true
                 }
                 None => false,
@@ -958,7 +1250,7 @@ impl Entry {
         changed |= overwritten != self.state.overwritten.len();
         for ((prior, count), next) in self.params.iter_mut().zip(param_counts).zip(params) {
             let Some(current) = *prior else { continue };
-            let joined = next.and_then(|next| current.join(next));
+            let joined = next.and_then(|next| current.join(next, widen));
             if joined != Some(current) {
                 *count += 1;
                 *prior = joined.filter(|_| *count <= MAX_REFINEMENTS);
@@ -973,20 +1265,20 @@ impl Entry {
 struct Definition {
     block: Option<usize>,
     exact_constant: Option<Location>,
-    current: Option<Location>,
+    current: Option<Origins>,
     users: Vec<usize>,
 }
 
-type Values = HashMap<ValueId, Definition>;
+type Values = FxHashMap<ValueId, Definition>;
 
 fn literal(bits: &Bits) -> Option<Location> {
     (bits.width().bits() <= 64)
         .then(|| Location::new(RegionBase::Global(bits.low_u64()), bits.width()))
 }
 
-fn operand(values: &Values, arg: &Operand) -> Option<Location> {
+fn operand(values: &Values, arg: &Operand) -> Option<Origins> {
     match arg {
-        Operand::Imm(bits) => literal(bits),
+        Operand::Imm(bits) => literal(bits).map(Origins::from),
         Operand::Value(id) => values.get(id)?.current,
     }
 }
@@ -1000,19 +1292,34 @@ fn at_block(ranges: &ValueAnalysis, block: BlockId, arg: &Operand) -> Option<Loc
     singleton(ranges.operand(block, arg)?)
 }
 
+/// `origins` without the constant places that a bound on the same value
+/// rules out, where the value has several places: a null pointer, past the
+/// test for it. The bound is looked up only for such a set.
+fn narrowed(origins: Origins, value: impl FnOnce() -> Option<AbsVal>) -> Option<Origins> {
+    if origins.len == 1 || origins.iter().all(|loc| loc.constant().is_none()) {
+        return Some(origins);
+    }
+    match value() {
+        Some(value) => origins.within(value),
+        None => Some(origins),
+    }
+}
+
+/// `known` bounds an operand, or the result, at the end of the block the
+/// instruction is in: what a branch on the way there left of it.
 fn result(
     inst: &Inst,
     width: Width,
     values: &Values,
     state: &State,
+    known: &dyn Fn(&Operand) -> Option<AbsVal>,
     scratch: &mut Vec<AbsVal>,
-) -> Option<Location> {
+) -> Option<Origins> {
     if width.bits() > 64 {
         return None;
     }
-    let arg = |i: usize| operand(values, &inst.args[i]);
-    let arithmetic = |subtract, carry: i64| {
-        let (lhs, rhs) = (arg(0)?, arg(1)?);
+    let arg = |i: usize| narrowed(operand(values, &inst.args[i])?, || known(&inst.args[i]));
+    let sum = |lhs: Location, rhs: Location, subtract: bool, carry: i64| {
         if let Some(delta) = rhs.constant() {
             let amount = (delta as i64).wrapping_add(carry);
             Some(lhs.shift(if subtract {
@@ -1034,22 +1341,27 @@ fn result(
             Some(lhs.sum(rhs)?.shift(carry))
         }
     };
+    let arithmetic = |subtract, carry: i64| arg(0)?.pairs(arg(1)?, |lhs, rhs| sum(lhs, rhs, subtract, carry));
     // What a product with a constant can be, whatever the other operand is.
-    let product = |other: Option<Location>, factor: u64| {
-        other.and_then(|loc| loc.scale(factor)).or_else(|| Location::multiples(width, factor))
+    let product = |other: Option<Origins>, factor: u64| {
+        other.and_then(|set| set.map(|loc| loc.scale(factor)))
+            .or_else(|| Location::multiples(width, factor).map(Origins::from))
     };
-    let constant = |i: usize| arg(i).and_then(Location::constant);
+    let constant = |i: usize| arg(i).and_then(Origins::constant);
     match &inst.op {
-        Op::Const(bits) => literal(bits),
-        Op::ReadReg(reg, _) => state.regs.get(reg).copied().filter(|loc| loc.width == width),
+        Op::Const(bits) => literal(bits).map(Origins::from),
+        Op::ReadReg(reg, _) => {
+            let held = state.regs.get(reg).copied().filter(|set| set.width() == width)?;
+            narrowed(held, || known(&Operand::Value(inst.results[0].id)))
+        }
         Op::Binary(Binary::Add) => arithmetic(false, 0),
         Op::Binary(Binary::Sub) => arithmetic(true, 0),
-        Op::Adc => arithmetic(false, arg(2)?.constant()? as i64),
-        Op::Sbb => arithmetic(true, arg(2)?.constant()? as i64),
+        Op::Adc => arithmetic(false, constant(2)? as i64),
+        Op::Sbb => arithmetic(true, constant(2)? as i64),
         // A word load rotated by a multiple of its width is the loaded word.
         Op::Binary(Binary::Rol | Binary::Ror)
-            if arg(0).is_some_and(|loc| loc.constant().is_none() && loc.width == width)
-                && arg(1).and_then(Location::constant).is_some_and(|n| n.is_multiple_of(u64::from(width.bits()))) =>
+            if arg(0).is_some_and(|set| set.width() == width && set.iter().all(|loc| loc.constant().is_none()))
+                && constant(1).is_some_and(|n| n.is_multiple_of(u64::from(width.bits()))) =>
         {
             arg(0)
         }
@@ -1060,55 +1372,99 @@ fn result(
         }
         Op::Binary(Binary::Mul) if constant(0).is_none() && constant(1).is_some() => product(arg(0), constant(1)?),
         Op::Binary(Binary::Mul) if constant(1).is_none() && constant(0).is_some() => product(arg(1), constant(0)?),
+        // A shift right divides the multiples of a power of two exactly.
+        Op::Binary(Binary::LShr | Binary::AShr) if constant(0).is_none() && constant(1).is_some() => {
+            let (loc, count) = (arg(0)?.single()?, constant(1)?);
+            let twos = u64::from(loc.step.trailing_zeros());
+            let multiples = loc.base == RegionBase::Global(0) && loc.arithmetic == AddressArithmetic::Native
+                && loc.width == width && loc.step != 0 && count <= twos;
+            multiples.then(|| Location::multiples(width, 1 << (twos - count))).flatten().map(Origins::from)
+        }
         Op::Binary(_) => {
             let fact = |i| {
-                let loc = arg(i)?;
+                let loc = arg(i)?.single()?;
                 Some(AbsVal::constant(loc.width, loc.constant()?))
             };
             // Reuse the numeric transfer for constants newly grounded through registers,
             // including the mask and shift that compute a lifted word-load rotation.
             transfer_into(&inst.op, &[fact(0)?, fact(1)?], &inst.results, scratch);
-            singleton(scratch[0])
+            singleton(scratch[0]).map(Origins::from)
         }
         Op::Select => {
-            if let Some(cond) = arg(0).and_then(Location::constant) {
+            if let Some(cond) = constant(0) {
                 arg(if cond == 0 { 2 } else { 1 })
             } else {
-                let (yes, no) = (arg(1)?, arg(2)?);
-                yes.join(no)
+                arg(1)?.join(arg(2)?, false)
             }
         }
-        Op::Trunc(_) | Op::Extract { lo: 0, .. } => arg(0)?.truncate(width),
-        Op::SExt(_) => arg(0)?.sign_extend(width),
-        Op::ZExt(_) => {
-            let loc = arg(0)?;
+        Op::Trunc(_) | Op::Extract { lo: 0, .. } => arg(0)?.map(|loc| loc.truncate(width)),
+        Op::SExt(_) => arg(0)?.map(|loc| loc.sign_extend(width)),
+        Op::ZExt(_) => arg(0)?.map(|loc| {
             if loc.width == width {
                 Some(loc)
             } else {
                 Some(Location::new(RegionBase::Global(loc.constant()?), width))
             }
-        }
+        }),
         Op::Unary(_) | Op::Extract { .. } | Op::Concat | Op::LaneMap { .. } | Op::ByteSelect
         | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
         | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => None,
     }
 }
 
-/// A pointer-sized word read from a constant address is the root of its own
-/// displacements. The fact is where the value came from, not what the cell holds.
-fn loaded(access: Access, width: Width, address: Option<Location>, abi: &Abi<'_>) -> Option<Location> {
+/// A pointer-sized word read from memory is the root of its own
+/// displacements, wherever a [`RegionBase`] can say the cell is: at a
+/// constant address, at a displacement from an entry register or from a
+/// pointer read at a constant address, or among the cells of a sequence from
+/// one of those. The fact is where the value came from, not what the cell
+/// holds. A cell at one of several places gives one such root for each.
+fn loaded(access: Access, width: Width, address: Option<Origins>, abi: &Abi<'_>) -> Option<Origins> {
     let word = match abi.pointer_displacement {
         PointerDisplacement::SignExtended(word) => word,
         PointerDisplacement::Native => abi.pointer_width,
     };
-    let cell = CellKey { address: address?.constant()?, width };
-    (access.width == width && (width == abi.pointer_width || width == word))
-        .then(|| Location::new(RegionBase::Loaded(cell), width))
+    if access.width != width || (width != abi.pointer_width && width != word) {
+        return None;
+    }
+    address?.map(|at| {
+        if at.residue() || (at.constant().is_none() && at.width != abi.pointer_width) {
+            return None;
+        }
+        Some(Location::new(RegionBase::loaded_at(at.access(width))?, width))
+    })
 }
 
-fn define(values: &mut Values, id: ValueId, loc: Option<Location>, work: &mut Work) {
+/// Instructions looked back over for the parts of one load.
+const LOAD_SPAN: usize = 16;
+
+/// The word `insts[at]` rotates, if that is the rotation an ARMv4 word load
+/// applies to what it read: right by eight times the low two bits of the
+/// load's own address, as the lifter spells a load that may be unaligned.
+fn rotated_load(insts: &[Inst], at: usize) -> Option<ValueId> {
+    let rotation = &insts[at];
+    if rotation.op != Op::Binary(Binary::Ror) {
+        return None;
+    }
+    let defined = |operand: &Operand| {
+        let Operand::Value(id) = operand else { return None };
+        insts[..at].iter().rev().take(LOAD_SPAN).find(|inst| inst.results.first().is_some_and(|result| result.id == *id))
+    };
+    let three = |operand: &Operand| matches!(operand, Operand::Imm(bits) if bits.width() == Width::B32 && bits.low_u64() == 3);
+    let (load, shift) = (defined(&rotation.args[0])?, defined(&rotation.args[1])?);
+    if load.op != Op::ReadMem(Access { width: Width::B32, endian: Endian::Little, align: 1 })
+        || shift.op != Op::Binary(Binary::Shl) || !three(&shift.args[1])
+    {
+        return None;
+    }
+    let mask = defined(&shift.args[0])?;
+    (mask.op == Op::Binary(Binary::And)
+        && ((mask.args[0] == load.args[0] && three(&mask.args[1])) || (mask.args[1] == load.args[0] && three(&mask.args[0]))))
+        .then(|| load.results[0].id)
+}
+
+fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, work: &mut Work) {
     let def = values.get_mut(&id).expect("verified SSA definition");
-    let next = def.exact_constant.or(loc);
+    let next = def.exact_constant.map(Origins::from).or(loc);
     if def.current != next {
         def.current = next;
         for &user in &def.users {
@@ -1118,7 +1474,8 @@ fn define(values: &mut Values, id: ValueId, loc: Option<Location>, work: &mut Wo
 }
 
 // Track directional value origins across actual SSA and register versions. The value
-// analysis supplies numeric constants; other facts are exact single-base displacements.
+// analysis supplies numeric constants, and what a branch rules out of several
+// places; the other facts are displacements from a base, exact or stepped.
 /// `returned` gives the return origins of the callee summarized for the call
 /// ending a block, if it has a finished summary.
 fn origins<'a>(
@@ -1127,16 +1484,16 @@ fn origins<'a>(
     analysis: &Analysis,
     ranges: &ValueAnalysis,
     abi: &Abi<'_>,
-    returned: &dyn Fn(BlockId) -> Option<&'a BTreeMap<RegId, MemoryRegion>>,
+    returned: &dyn Fn(BlockId) -> Option<&'a BTreeMap<RegId, Vec<MemoryRegion>>>,
     budget: &mut Budget,
 ) -> Result<(Values, Vec<Option<Entry>>), String> {
-    let mut values = Values::new();
+    let mut values = Values::default();
     for (index, p) in f.params.iter().enumerate() {
         values.insert(
             p.id,
             Definition {
                 current: (p.width.bits() <= 64)
-                    .then(|| Location::new(RegionBase::Parameter(index), p.width)),
+                    .then(|| Location::new(RegionBase::Parameter(index), p.width).into()),
                 ..Definition::default()
             },
         );
@@ -1157,7 +1514,7 @@ fn origins<'a>(
                 Definition {
                     block: Some(block),
                     exact_constant: constant,
-                    current: constant,
+                    current: constant.map(Origins::from),
                     users: Vec::new(),
                 },
             );
@@ -1194,11 +1551,11 @@ fn origins<'a>(
     let mut state = State::default();
     state.regs.extend(
         analysis.signatures[&key].inputs.keys()
-            .map(|&r| (r, Location::new(RegionBase::Register(r), width))),
+            .map(|&r| (r, Location::new(RegionBase::Register(r), width).into())),
     );
     state
         .regs
-        .insert(abi.stack_pointer, Location::new(RegionBase::Stack, width));
+        .insert(abi.stack_pointer, Location::new(RegionBase::Stack, width).into());
     entries[0] = Some(Entry::new(state, Vec::new()));
     let mut state = State::default();
     let mut scratch = Vec::new();
@@ -1207,22 +1564,33 @@ fn origins<'a>(
             continue;
         };
         let body = &f.blocks[block];
+        let id = BlockId(block as u32);
+        let known = |arg: &Operand| ranges.operand(id, arg);
         budget
             .spend(1 + entry.state.regs.len() + entry.state.overwritten.len() + body.insts.len())?;
         state.copy_from(&entry.state);
         for (p, &loc) in body.params.iter().zip(&entry.params) {
+            let loc = loc.and_then(|set| narrowed(set, || known(&Operand::Value(p.id))));
             define(&mut values, p.id, loc, &mut work);
         }
-        for inst in &body.insts {
+        for (at, inst) in body.insts.iter().enumerate() {
             if let Some(p) = inst.results.first() {
                 let loc = if let Op::ReadMem(access) = inst.op {
                     ranges.spill_copies.get(&p.id).and_then(|source| values.get(source)?.current).or_else(|| {
                         let address = &inst.args[0];
-                        let at = at_block(ranges, BlockId(block as u32), address).or_else(|| operand(&values, address));
+                        let at = at_block(ranges, id, address).map(Origins::from)
+                            .or_else(|| narrowed(operand(&values, address)?, || known(address)));
                         loaded(access, p.width, at, abi)
                     })
                 } else {
-                    result(inst, p.width, &values, &state, &mut scratch)
+                    // What a word load through a pointer leaves is the root,
+                    // whichever way the ISA turned the word it read.
+                    rotated_load(&body.insts, at).and_then(|load| values.get(&load)?.current)
+                        .filter(|set| set.width() == p.width && set.iter().all(|loc| {
+                            matches!(loc.base, RegionBase::LoadedFrom(_)) && loc.offset == 0 && loc.step == 0
+                                && loc.arithmetic == AddressArithmetic::Native
+                        }))
+                        .or_else(|| result(inst, p.width, &values, &state, &known, &mut scratch))
                 };
                 define(&mut values, p.id, loc, &mut work);
             }
@@ -1230,16 +1598,15 @@ fn origins<'a>(
         }
         let taken = match &body.term {
             Term::Call { .. } => {
-                let id = BlockId(block as u32);
                 // Placed in the state the call is made in, before it is forgotten.
                 let arrived: Vec<_> = returned(id).into_iter().flatten()
-                    .filter_map(|(&reg, &origin)| Some((reg, state.returned(origin)?))).collect();
+                    .filter_map(|(&reg, origins)| Some((reg, state.returned(origins)?))).collect();
                 budget.spend(arrived.len())?;
                 state.after_call(analysis, key, id, crate::extract::destination(&body.term));
                 state.regs.extend(arrived);
                 None
             }
-            Term::BranchIf { cond, .. } => at_block(ranges, BlockId(block as u32), cond)
+            Term::BranchIf { cond, .. } => at_block(ranges, id, cond)
                 .and_then(Location::constant)
                 .map(|bit| usize::from(bit == 0)),
             Term::Jump(_) | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => None,
@@ -1252,7 +1619,7 @@ fn origins<'a>(
             budget.spend(1 + state.regs.len() + state.overwritten.len() + edge.args.len())?;
             let params = edge.args.iter().map(|arg| operand(&values, arg));
             let changed = if let Some(next) = &mut entries[dest] {
-                next.merge(&state, params)
+                next.merge(&state, params, ranges.dominates(dest, block))
             } else {
                 let mut next = Entry::new(State::default(), params.collect());
                 next.state.copy_from(&state);
@@ -1322,10 +1689,17 @@ struct Call<'a> {
     block: BlockId,
     target: Address,
     callee: Callee<'a>,
-    state: State,
+    /// Registers that hold one exact location at the call.
+    regs: FxHashMap<RegId, Location>,
+    /// The caller's [`State::overwritten`] at the call.
+    overwritten: BTreeSet<RegId>,
     /// Argument registers without an exact location whose value is one
     /// element address of a strided sequence.
-    elements: HashMap<RegId, Element>,
+    elements: FxHashMap<RegId, Element>,
+    /// Argument registers that hold one of several places, each an exact
+    /// location or a progression. Only memory effects are placed at these;
+    /// the delegated witnesses follow a register with one location.
+    alternatives: FxHashMap<RegId, Origins>,
     token: Option<bool>,
     returning_writes: Option<&'a BTreeSet<RegId>>,
 }
@@ -1339,30 +1713,37 @@ impl Call<'_> {
 impl Call<'_> {
     /// A callee region based on one of its entry registers, at this call site.
     fn place(&self, reg: RegId, effect: MemoryRegion) -> Option<MemoryRegion> {
-        match self.state.regs.get(&reg) {
+        match self.regs.get(&reg) {
             Some(&loc) => effect.at(loc),
             None => effect.at_element(*self.elements.get(&reg)?),
         }
     }
 
-    fn rebase(&self, effect: MemoryRegion, stack: RegId) -> Option<MemoryRegion> {
+    /// A callee's `effect` at this call site: `each` gets it once, or once
+    /// for every place the register it moves with may hold, and `None` for a
+    /// place that gives it no form.
+    fn rebase(&self, effect: MemoryRegion, stack: RegId, mut each: impl FnMut(Option<MemoryRegion>)) {
         let reg = match effect.base {
-            // The callee's activation, and so each of its loads, is part of the caller's.
-            RegionBase::Global(_) | RegionBase::Loaded(_) => return Some(effect),
             RegionBase::Stack => stack,
-            RegionBase::Register(reg) => reg,
             // A Term::Call carries a destination and continuation, not SSA arguments.
-            RegionBase::Parameter(_) => return None,
+            RegionBase::Parameter(_) => return each(None),
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_) => {
+                // The callee's activation, and so each of its loads, is part of the caller's.
+                let Some(reg) = effect.base.register() else { return each(Some(effect)) };
+                reg
+            }
         };
-        self.place(reg, effect)
+        match self.alternatives.get(&reg) {
+            Some(places) => places.iter().for_each(|loc| each(effect.at(loc))),
+            None => each(self.place(reg, effect)),
+        }
     }
 
     /// The callee's parameter access in the caller's own entry frame, if the
     /// argument is still relative to one of the caller's entry registers.
     fn parameter(&self, access: ParameterAccess) -> Option<ParameterAccess> {
-        let RegionBase::Register(reg) = access.region.base else { return None };
-        let region = self.place(reg, access.region)?;
-        matches!(region.base, RegionBase::Register(_)).then_some(ParameterAccess { region, ..access })
+        let region = self.place(access.region.base.register()?, access.region)?;
+        region.base.register().map(|_| ParameterAccess { region, ..access })
     }
 }
 
@@ -1415,8 +1796,8 @@ fn local<'a>(
         .filter(|(_, a)| a.constant_base.is_none())
         .map(|(_, a)| a.base)
         .collect();
-    let by_node: HashMap<_, _> = if bases.is_empty() {
-        HashMap::new()
+    let by_node: FxHashMap<_, Origins> = if bases.is_empty() {
+        FxHashMap::default()
     } else {
         analysis
             .values
@@ -1449,7 +1830,7 @@ fn local<'a>(
     }
     let mut calls = Vec::new();
     // What the result registers hold at each modeled return: the join so far.
-    let mut results: Option<Vec<Option<Location>>> = None;
+    let mut results: Option<Vec<Option<Origins>>> = None;
     // An indirect exit this frame does not recognize as a return. The proof
     // that closes the returning paths may recognize it under what the callees
     // keep; the join above did not see what it returns.
@@ -1532,23 +1913,25 @@ fn local<'a>(
                 .ok_or("missing operand in effect value analysis")?;
             // One exact address first; then the indexed form of the access,
             // which may bound its index; then any progression the address is
-            // confined to, which bounds nothing.
-            let described = operand(&values, arg);
+            // confined to, which bounds nothing. An address at one of several
+            // places is an access at each of them, indexed where it is.
+            let described = operand(&values, arg).and_then(|set| narrowed(set, || Some(input)));
+            let one = described.and_then(Origins::single);
             let addr = singleton(input)
-                .or_else(|| described.filter(|loc| loc.step == 0))
+                .or_else(|| one.filter(|loc| loc.step == 0))
                 .or_else(|| {
                     let offset = *stack.get(&site).filter(|_| !adrift[n])?;
                     (input.width() == abi.pointer_width).then(|| {
                         Location::new(RegionBase::Stack, input.width()).shift(offset)
                     })
                 });
-            let region = addr.map(|loc| loc.region(access.width, None)).or_else(|| {
-                let a = analysis.strided.get(&(key, site))?;
-                let base = if let Some(pc) = a.constant_base {
-                    Location::new(RegionBase::Global(pc), input.width())
-                } else {
-                    *by_node.get(&a.base)?
-                };
+            let strided = analysis.strided.get(&(key, site));
+            let bases = strided.and_then(|a| match a.constant_base {
+                Some(pc) => Some(Location::new(RegionBase::Global(pc), input.width()).into()),
+                None => by_node.get(&a.base).copied(),
+            });
+            let indexed = |base: Location| {
+                let a = strided?;
                 MemoryRegion {
                     base: base.base,
                     offset: a.offset,
@@ -1560,15 +1943,36 @@ fn local<'a>(
                         index_bounds: a.count_bound,
                     }),
                 }
-                .at(base)
-            }).or_else(|| confined(input, access.width))
-                .or_else(|| described.filter(|loc| !loc.residue()).map(|loc| loc.access(access.width)));
-            insert_region(regions, unknown, region, usize::MAX);
-            if let Some(sources) = sources
-                && let Some(region) = region
-                && matches!(region.base, RegionBase::Register(_))
-                && region.address_width == abi.pointer_width
-            {
+                .based(base)
+            };
+            let mut places = [None; MAX_ORIGINS];
+            let mut count = 1;
+            places[0] = addr.map(|loc| loc.region(access.width, None))
+                .or_else(|| indexed(bases?.single()?))
+                .or_else(|| confined(input, access.width))
+                .or_else(|| one.filter(|loc| !loc.residue()).map(|loc| loc.access(access.width)));
+            if places[0].is_none() {
+                let from = bases.filter(|set| set.len > 1);
+                if let Some(set) = from.or(described).filter(|set| set.len > 1) {
+                    count = 0;
+                    for loc in set.iter() {
+                        places[count] = if from.is_some() {
+                            indexed(loc)
+                        } else {
+                            (!loc.residue()).then(|| loc.access(access.width))
+                        };
+                        count += 1;
+                    }
+                }
+            }
+            for &region in &places[..count] {
+                insert_region(regions, unknown, region, usize::MAX);
+            }
+            let Some(sources) = sources else { continue };
+            for &region in places[..count].iter().flatten() {
+                if region.base.register().is_none() || region.address_width != abi.pointer_width {
+                    continue;
+                }
                 let source = sources.get(&key).and_then(|p| p.get(&site)).and_then(|bundle| {
                     if let [inst] = bundle.as_ref() { Some(inst.address) } else { None }
                 });
@@ -1588,7 +1992,7 @@ fn local<'a>(
         }
         let constant = |arg| {
             at_block(ranges, block, arg)
-                .or_else(|| operand(&values, arg))
+                .or_else(|| operand(&values, arg)?.single())
                 .and_then(Location::constant)
         };
         let destination = |context, target| {
@@ -1600,9 +2004,10 @@ fn local<'a>(
         if matches!(body.term, Term::Return(_))
             || matches!(body.term, Term::IndirectJump { .. }) && frame.machine_returns.contains_key(&block)
         {
-            let here = abi.results.iter().map(|reg| state.regs.get(reg).copied());
+            // What a branch on the way to this return left of each result.
+            let here = abi.results.iter().map(|&reg| narrowed(*state.regs.get(&reg)?, || ranges.register(block, reg)));
             results = Some(match results {
-                Some(joined) => joined.into_iter().zip(here).map(|(joined, here)| joined?.join(here?)).collect(),
+                Some(joined) => joined.into_iter().zip(here).map(|(joined, here)| joined?.join(here?, false)).collect(),
                 None => here.collect(),
             });
         }
@@ -1635,15 +2040,18 @@ fn local<'a>(
                     state.regs.retain(|reg, _| *reg == abi.stack_pointer || inputs.contains_key(reg));
                     let arguments = analysis.strided_arguments.get(&(key, block)).map_or(&[][..], Vec::as_slice);
                     budget.spend(arguments.len())?;
-                    let mut elements: HashMap<RegId, Element> = arguments.iter().filter_map(|argument| {
-                        if state.regs.get(&argument.register).is_some_and(|loc| loc.step == 0)
+                    // What each register holds at the call, without a null a
+                    // branch on the way ruled out.
+                    let held = |reg: RegId| narrowed(*state.regs.get(&reg)?, || ranges.register(block, reg));
+                    let mut elements: FxHashMap<RegId, Element> = arguments.iter().filter_map(|argument| {
+                        if held(argument.register).and_then(Origins::single).is_some_and(|loc| loc.step == 0)
                             || !inputs.contains_key(&argument.register)
                         {
                             return None;
                         }
                         let base = match argument.constant_base {
                             Some(address) => Location::new(RegionBase::Global(address), abi.pointer_width),
-                            None => operand(&values, &argument.base)?,
+                            None => operand(&values, &argument.base)?.single()?,
                         };
                         let element = MemoryRegion {
                             base: base.base,
@@ -1652,7 +2060,7 @@ fn local<'a>(
                             address_width: abi.pointer_width,
                             width: Width::B8,
                             stride: Some(Stride { step: argument.stride, index_bounds: argument.count_bound }),
-                        }.at(base)?;
+                        }.based(base)?;
                         Some((argument.register, Element {
                             base: element.base,
                             offset: element.offset,
@@ -1661,17 +2069,31 @@ fn local<'a>(
                             stride: element.stride?,
                         }))
                     }).collect();
-                    // A register confined to a progression passes an element of
-                    // an unbounded sequence, where no indexed form says more.
-                    // The call keeps exact locations only.
-                    state.regs.retain(|&reg, loc| {
-                        if loc.step != 0 && !loc.residue() {
-                            elements.entry(reg).or_insert_with(|| loc.element());
+                    let mut regs = FxHashMap::default();
+                    let mut alternatives = FxHashMap::default();
+                    for &reg in state.regs.keys() {
+                        let Some(places) = held(reg) else { continue };
+                        match places.single() {
+                            Some(loc) if loc.step == 0 => {
+                                regs.insert(reg, loc);
+                            }
+                            // A register confined to a progression passes an element of
+                            // an unbounded sequence, where no indexed form says more.
+                            Some(loc) => {
+                                if !loc.residue() {
+                                    elements.entry(reg).or_insert_with(|| loc.element());
+                                }
+                            }
+                            None => {
+                                if !elements.contains_key(&reg) && places.iter().all(|loc| !loc.residue()) {
+                                    alternatives.insert(reg, places);
+                                }
+                            }
                         }
-                        loc.step == 0
-                    });
+                    }
                     calls.push(Call {
-                        block, target, callee, state, elements,
+                        block, target, callee, regs, elements, alternatives,
+                        overwritten: state.overwritten,
                         token: analysis.calls[&(key, block)].return_token_bit,
                         returning_writes: analysis.returning_writes_at(key, block, target),
                     });
@@ -1700,7 +2122,11 @@ fn local<'a>(
     // Closed returning paths: every way back to a caller is one of the returns joined above.
     if effects.returning_writes.is_some() && effects.fixed_return.is_none() && !unjoined && !analysis.unmodeled.contains(&key) {
         effects.return_origins = abi.results.iter().zip(results.unwrap_or_default())
-            .filter_map(|(&reg, origin)| Some((reg, origin.filter(|loc| loc.base != RegionBase::Stack && !loc.residue())?.access(Width::B8))))
+            .filter_map(|(&reg, places)| {
+                let places = places?;
+                places.iter().all(|loc| loc.base != RegionBase::Stack && !loc.residue())
+                    .then(|| (reg, places.iter().map(|loc| loc.access(Width::B8)).collect()))
+            })
             .collect();
     }
     effects.transitive_callees.extend(&effects.direct_callees);
@@ -1824,7 +2250,7 @@ fn transfer(
     );
     if legacy_register_inputs {
         into.register_inputs.extend(
-            from.register_inputs.iter().filter(|&r| !call.state.overwritten.contains(r)),
+            from.register_inputs.iter().filter(|&r| !call.overwritten.contains(r)),
         );
     }
     into.register_outputs.extend(&from.register_outputs);
@@ -1861,20 +2287,14 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
     changed |= add_flag(&mut into.guarded, from.guarded);
     for &read in &from.memory_reads {
-        changed |= insert_region(
-            &mut into.memory_reads,
-            &mut into.unknown_memory_read,
-            call.rebase(read, stack),
-            limits.0,
-        );
+        call.rebase(read, stack, |region| {
+            changed |= insert_region(&mut into.memory_reads, &mut into.unknown_memory_read, region, limits.0);
+        });
     }
     for &write in &from.memory_writes {
-        changed |= insert_region(
-            &mut into.memory_writes,
-            &mut into.unknown_memory_write,
-            call.rebase(write, stack),
-            limits.1,
-        );
+        call.rebase(write, stack, |region| {
+            changed |= insert_region(&mut into.memory_writes, &mut into.unknown_memory_write, region, limits.1);
+        });
     }
     Ok(changed)
 }
@@ -1918,7 +2338,9 @@ fn transfer_self(
         ),
     ] {
         budget.spend(1 + regions.len())?;
-        scratch.extend(regions.iter().map(|&region| call.rebase(region, kept.stack)));
+        for &region in regions.iter() {
+            call.rebase(region, kept.stack, |placed| scratch.push(placed));
+        }
         for region in scratch.drain(..) {
             changed |= insert_region(regions, unknown, region, limit);
         }
@@ -2090,7 +2512,7 @@ fn region(
         }
     }
     let arguments = addresses.iter().zip(&calls).flat_map(|(&caller, sites)| sites.iter().map(move |call| {
-        let exact = call.state.regs.iter().map(|(&reg, loc)| (reg, Place {
+        let exact = call.regs.iter().map(|(&reg, loc)| (reg, Place {
             base: loc.base, offset: loc.offset, arithmetic: loc.arithmetic, width: loc.width, stride: None,
         }));
         let elements = call.elements.iter().map(|(&reg, element)| (reg, Place {
@@ -2271,8 +2693,8 @@ impl Delegation<'_, '_> {
     /// Forwarding from `call`'s callee to the first callee, as [`Call::parameter`]
     /// followed by `projection`; `None` if no register survives.
     fn compose(&mut self, projection: &Projection, call: &Call<'_>) -> Result<Option<Forwarding>, String> {
-        self.budget.spend(1 + call.state.regs.len())?;
-        let mut next: Vec<_> = call.state.regs.iter().filter_map(|(&reg, &loc)| {
+        self.budget.spend(1 + call.regs.len())?;
+        let mut next: Vec<_> = call.regs.iter().filter_map(|(&reg, &loc)| {
             let RegionBase::Register(from) = loc.base else { return None };
             if loc.width != self.width {
                 return None;
@@ -2294,7 +2716,7 @@ impl Delegation<'_, '_> {
             }
             let mut access = access;
             if let Some(projection) = projection {
-                let RegionBase::Register(reg) = access.region.base else { continue };
+                let Some(reg) = access.region.base.register() else { continue };
                 let Some(&(_, outer)) = projection.iter().find(|&&(r, _)| r == reg) else { continue };
                 let Some(region) = access.region.at(outer) else { continue };
                 access.region = region;
@@ -2311,9 +2733,11 @@ impl Delegation<'_, '_> {
     /// are; otherwise by the exact argument location: a global address, a
     /// loaded cell, or an element of a strided sequence based on either.
     fn forward(&mut self, first: &Call<'_>, access: ParameterAccess, distance: u8) {
-        let RegionBase::Register(reg) = access.region.base else { return };
+        let Some(reg) = access.region.base.register() else { return };
         let placed = first.place(reg, access.region);
-        let exact = access.region.arithmetic == AddressArithmetic::Native && access.region.stride.is_none()
+        // Only an access at the argument itself is a field of what the argument points to.
+        let exact = matches!(access.region.base, RegionBase::Register(_))
+            && access.region.arithmetic == AddressArithmetic::Native && access.region.stride.is_none()
             && access.region.address_width == self.width;
         let node = self.analysis.calls.get(&(self.addresses[self.root], first.block))
             .and_then(|call| call.signature.inputs.get(&reg)).filter(|_| exact);
@@ -2323,13 +2747,15 @@ impl Delegation<'_, '_> {
             ..access.region
         }).or_else(|| placed.filter(|region| matches!(region.base, RegionBase::Global(_) | RegionBase::Loaded(_))));
         if let Some(region) = grounded {
-            let anchor = match (region.base, first.state.regs.get(&reg)) {
+            let anchor = match (region.base, first.regs.get(&reg)) {
                 (RegionBase::Global(_), Some(loc)) => loc.constant(),
                 (RegionBase::Global(_), None) => first.elements.get(&reg).and_then(|element| match element.base {
                     RegionBase::Global(base) => Some(base),
-                    RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) => None,
+                    RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
+                    | RegionBase::LoadedFrom(_) => None,
                 }),
-                (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_), _) => None,
+                (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
+                    | RegionBase::LoadedFrom(_), _) => None,
             };
             self.concrete.insert(GroundedAccess { region, anchor, block: first.block, callee: first.target, leaf: access.leaf });
         }
