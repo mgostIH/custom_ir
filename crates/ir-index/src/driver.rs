@@ -47,7 +47,8 @@ macro_rules! query_usage {
 pub const USAGE: &str = concat!(
     "--project DIR                 Matched image manifest, entries, hints and annotations\n  \
     --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  \
-    --index-private-stack-values  Assume aligned byte RAM for private stack selector loads in guarded L2 only\n  \
+    --index-private-stack-values  Assume aligned byte RAM for private stack selector loads: in guarded L2, and in\n  \
+                                  callee effect summaries for call-site constants (their users: guarded-effects)\n  \
     --profile-out FILE            Separate timing profile, never part of index identity\n  \
     --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n",
     query_usage!(),
