@@ -93,7 +93,7 @@ fn field(summary: &FunctionSummary, offset: usize) -> bool {
 }
 
 #[test]
-fn guarded_table_residual_and_forwarding_preserve_generic_effects() -> Result<(), String> {
+fn guarded_table_residual_and_forwarding_keep_unproved_effects_generic() -> Result<(), String> {
     let table = table();
     let readonly = [(TABLE, table.as_slice())];
     let getter = root(GETTER, &readonly)?;
@@ -155,13 +155,17 @@ fn guarded_table_residual_and_forwarding_preserve_generic_effects() -> Result<()
                 && w.arg == SELECTOR.0 && w.width == 32 && w.value == selector
         }));
         assert!(summary.accesses.is_empty(), "child sites must not become caller-local access sites");
-        // Types may be conditional, but effects and continuation reads must
-        // still describe the generic function, including the default write.
-        assert!(summary.effects.unresolved_indirect && summary.effects.unknown_write);
+        // The memory effects are those of the arm the proved selector reaches,
+        // under the contracts of the generic ones: neither the residual jump
+        // nor the default arm's write is this caller's.
+        let effects = &summary.effects;
+        assert!(!effects.unresolved_indirect && !effects.unknown_write && !effects.guarded, "{effects:?}");
     }
     for addr in [GETTER, WRAPPER, REJECTED, UNKNOWN] {
         let summary = get(addr);
         assert!(field(summary, 4) && field(summary, 8), "{summary:#?}");
+        // No proved selector, or one whose arm the table does not resolve: the whole callee.
+        assert!(summary.effects.unresolved_indirect && summary.effects.unknown_write, "{summary:#?}");
     }
     assert!(get(GETTER).local_unresolved);
     Ok(())

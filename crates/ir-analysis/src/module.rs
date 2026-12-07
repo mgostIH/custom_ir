@@ -361,6 +361,8 @@ struct Context<'a> {
     /// summaries (see [`MAX_SUMMARY_NODES`]) and record it in [`AnalysisTimes`].
     /// Elsewhere, and in guarded variants, a budget error stays an error.
     fallbacks: bool,
+    /// See [`Region::footprint_only`].
+    footprint_only: bool,
 }
 
 pub(super) fn analyze(
@@ -437,6 +439,10 @@ pub struct Region<'a> {
     /// Values that are code pointers to known entries: their immutable literals get
     /// the `CodePointer` tag. `None` tags no literal.
     pub code: Option<&'a crate::extract::CodeFacts<'a>>,
+    /// Extract only what an effect summary reads (value ranges, frames, call
+    /// interfaces, indexed accesses): no callee constraints are instantiated
+    /// and no types are solved or exported. For one guarded function.
+    pub footprint_only: bool,
 }
 
 pub fn analyze_region(
@@ -456,6 +462,7 @@ pub fn analyze_region(
         counts: Some(region.counts),
         code: region.code,
         fallbacks: region.guard.is_none(),
+        footprint_only: region.footprint_only,
     };
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
 }
@@ -467,7 +474,7 @@ fn analyze_impl(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks }: Context<'_>,
+    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, footprint_only }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     for (a, f) in fs {
@@ -590,6 +597,7 @@ fn analyze_impl(
         strided_arguments: BTreeMap::new(),
         return_values: imported_returns,
         unmodeled: BTreeSet::new(),
+        unmodeled_calls: BTreeSet::new(),
         constraints: Graph::default(),
     };
     let mut local_offsets = vec![0; addresses.len()];
@@ -628,6 +636,10 @@ fn analyze_impl(
                 if g.private_stack_values {
                     crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
                         crate::value::SpillFacts::GuardValues)?
+                } else if footprint_only {
+                    // An effect summary places a reloaded pointer where the generic one does.
+                    crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
+                        crate::value::SpillFacts::Origins)?
                 } else {
                     crate::value::analyze_registers(f, image, entry, calls)?
                 }
@@ -652,6 +664,9 @@ fn analyze_impl(
             };
             if known[&addr].unmodeled {
                 result.unmodeled.insert(addr);
+                result.unmodeled_calls.extend(f.blocks.iter().enumerate()
+                    .filter(|(_, block)| destination(&block.term).and_then(|callee| known.get(&callee)).is_some_and(|callee| callee.unmodeled))
+                    .map(|(n, _)| (addr, BlockId(n as u32))));
             }
             if guard.is_none() && let Some(mode) = closed {
                 let exported = crate::value::return_values(f, &ranges, frame, abi, mode, |block| dead(addr, block));
@@ -746,7 +761,9 @@ fn analyze_impl(
             for (&block, call) in calls {
                 let site = remap_signature(&call.signature, |n| rebase(n, offset));
                 let stateful_call = stateful.get_mut(&addr).and_then(|sites| sites.remove(&block));
-                if let Some(&j) = call.target.as_ref().and_then(|a| index.get(a)) {
+                if footprint_only {
+                    // The call keeps its interface; nothing is typed.
+                } else if let Some(&j) = call.target.as_ref().and_then(|a| index.get(a)) {
                     if component[j] == id {
                         connect(
                             &mut region,
@@ -845,6 +862,9 @@ fn analyze_impl(
                     },
                 );
             }
+        }
+        if footprint_only {
+            continue;
         }
         if guard.is_some() && let Some(counts) = counts.as_deref_mut() {
             counts.solver_nodes += region.count;
@@ -1036,7 +1056,7 @@ mod tests {
             analyze_region(&fs, &arch_gba::AAPCS, 1000, &BTreeMap::new(), None, Region {
                 imports: &imports, wanted: &BTreeSet::from([caller]),
                 exports: &mut exports, times: &mut times, frame_contract: frame::FrameContract::default(),
-                guard, counts: &mut Counts::default(), code: None,
+                guard, counts: &mut Counts::default(), code: None, footprint_only: false,
             })?;
             let diagnostics = if guard.is_some() { &[][..] } else { std::slice::from_ref(&caller) };
             assert_eq!(times.partial_regions, diagnostics);
@@ -1088,7 +1108,7 @@ mod tests {
             let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {
                 imports: &imports, wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
                 times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
-                guard: None, counts: &mut counts, code: None,
+                guard: None, counts: &mut counts, code: None, footprint_only: false,
             })?;
             assert_eq!(counts.used, usize::from(with_guard));
             let summary = effects::summarize_region(&fs, &analysis, abi,

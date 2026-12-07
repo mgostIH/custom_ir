@@ -1,8 +1,10 @@
 //! Promote an architectural register only when every incoming path supplies its value.
 //! Ordinary memory is never a register clobber. Commit dirty values only at observation points.
+//! A register a join would drop because one path has not touched it since entry is read
+//! once at entry where a block then observes it (see [`entry_live`]).
 use ir_core::ast::*;
 use ir_core::memory::{MemoryContract, RegisterEffect};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 // Only available cells are present. A true bit means at least one path has an uncommitted write.
 type Facts = BTreeMap<RegId, bool>;
@@ -70,7 +72,8 @@ fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
 }
 /// A missing predecessor has not been visited yet (not bottom). Meet known cells by intersection,
 /// dirty bits by union. Entry always has an additional incoming edge from the external caller.
-fn incoming(f: &Function, contract: MemoryContract, limit: usize) -> Result<Vec<Facts>, String> {
+/// `entry` lists registers the entry block reads before anything else.
+fn carried(f: &Function, contract: MemoryContract, limit: usize, entry: &BTreeSet<RegId>) -> Result<Vec<Facts>, String> {
     // Each carried cell needs one parameter and an argument on every incoming edge.
     let mut row_cost = vec![1usize; f.blocks.len()];
     for edge in f.blocks.iter().flat_map(|b| b.term.edges()) {
@@ -84,6 +87,9 @@ fn incoming(f: &Function, contract: MemoryContract, limit: usize) -> Result<Vec<
     while let Some(i) = work.pop_front() {
         queued[i] = false;
         let mut out = ins[i].as_ref().expect("reachable block").clone();
+        if i == 0 {
+            out.extend(entry.iter().map(|&r| (r, false)));
+        }
         transfer(&f.blocks[i], &mut out, contract);
         for edge in f.blocks[i].term.edges() {
             let dest = edge.block.0 as usize;
@@ -125,6 +131,69 @@ fn incoming(f: &Function, contract: MemoryContract, limit: usize) -> Result<Vec<
         .map(|s| s.expect("verified CFG is reachable"))
         .collect())
 }
+
+/// Whether the first register operation of `b` that decides `r` is a read
+/// whose result something uses: the block observes the value `r` enters with.
+fn observes_incoming(b: &Block, r: RegId, contract: MemoryContract, used: &HashSet<ValueId>) -> bool {
+    for i in &b.insts {
+        match register_op(&i.op, contract) {
+            RegisterOp::Read(read, _) if read == r => return used.contains(&i.results[0].id),
+            RegisterOp::Write(written, _) if written == r => return false,
+            RegisterOp::Other(RegisterEffect::Clobber) => return false,
+            RegisterOp::Read(..) | RegisterOp::Write(..)
+            | RegisterOp::Other(RegisterEffect::Preserve | RegisterEffect::Observe) => {}
+        }
+    }
+    false
+}
+
+/// Registers worth reading once at entry. A register no path has touched yet
+/// is not available, so a join drops it even when another incoming path
+/// carries a value: a loop header then rereads on every iteration a register
+/// its backedge writes, and nothing sees the recurrence. Reading the register
+/// at entry supplies the missing incoming value. That is done only where a
+/// block then receives a register it did not, and reads it before deciding
+/// it, with a used result: on the path that had not touched the register that
+/// read already observed the entry value, so the function gains no register
+/// input and no speculative read (registers are initialized, infallible cells).
+fn entry_live(f: &Function, contract: MemoryContract, plain: &[Facts]) -> BTreeSet<RegId> {
+    let mut dropped = BTreeSet::new();
+    for (b, facts) in f.blocks.iter().zip(plain) {
+        if b.term.edges().next().is_none() {
+            continue;
+        }
+        let mut out = facts.clone();
+        transfer(b, &mut out, contract);
+        for edge in b.term.edges().filter(|edge| edge.block.0 != 0) {
+            let target = &plain[edge.block.0 as usize];
+            dropped.extend(out.keys().filter(|r| !target.contains_key(r)));
+        }
+    }
+    if dropped.is_empty() {
+        return dropped;
+    }
+    // Over the row budget the function keeps its unseeded promotion.
+    let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &dropped) else {
+        return BTreeSet::new();
+    };
+    let mut used = HashSet::new();
+    for b in &f.blocks {
+        let mut note = |arg: &Operand| {
+            if let Operand::Value(id) = arg {
+                used.insert(*id);
+            }
+        };
+        b.insts.iter().flat_map(|i| &i.args).for_each(&mut note);
+        b.term.visit_operands(note);
+    }
+    dropped.retain(|&r| {
+        f.blocks.iter().enumerate().skip(1).any(|(i, b)| {
+            seeded[i].contains_key(&r) && !plain[i].contains_key(&r) && observes_incoming(b, r, contract, &used)
+        })
+    });
+    dropped
+}
+
 #[derive(Clone)]
 struct Cell {
     value: Operand,
@@ -158,7 +227,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
     if widths.is_empty() {
         return Ok(());
     }
-    let incoming = incoming(f, contract, MAX_PROMOTED_ROWS)?;
+    let mut incoming = carried(f, contract, MAX_PROMOTED_ROWS, &BTreeSet::new())?;
     let used: HashSet<_> = f
         .params
         .iter()
@@ -170,6 +239,23 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         .map(|p| p.id)
         .collect();
     let mut candidate = 0u64;
+    let seeds = entry_live(f, contract, &incoming);
+    if !seeds.is_empty() && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds) {
+        let mut reads = Vec::with_capacity(seeds.len());
+        for &r in &seeds {
+            let id = loop {
+                let id = ValueId(u32::try_from(candidate).map_err(|_| "SSA identifier space exhausted")?);
+                candidate += 1;
+                if !used.contains(&id) {
+                    break id;
+                }
+            };
+            let width = widths[&r];
+            reads.push(Inst { results: vec![Binding { id, width }], op: Op::ReadReg(r, width), args: vec![] });
+        }
+        f.blocks[0].insts.splice(0..0, reads);
+        incoming = seeded;
+    }
     let mut aliases = HashMap::new();
     for (idx, b) in f.blocks.iter_mut().enumerate() {
         let mut cache = Cache::new();
@@ -318,9 +404,9 @@ mod tests {
                 %out: bv8 = read_reg[0, bv8]
                 ret %out
         }")?;
-        let err = incoming(&f, MemoryContract::Normal, 6).expect_err("a join parameter needs two arguments");
+        let err = carried(&f, MemoryContract::Normal, 6, &BTreeSet::new()).expect_err("a join parameter needs two arguments");
         assert!(err.contains("block parameter and edge argument budget"));
-        let bounded = incoming(&f, MemoryContract::Normal, 7)?;
+        let bounded = carried(&f, MemoryContract::Normal, 7, &BTreeSet::new())?;
         assert!(bounded[1..].iter().all(|cells| cells.len() == 1));
         Ok(())
     }

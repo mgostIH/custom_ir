@@ -22,6 +22,7 @@ pub(super) fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
         (e.barrier, "barrier"),
         (e.trap, "trap"),
         (e.read_input, "read-input"),
+        (e.guarded, "guarded-effects"),
         (f.unmodeled, "unmodeled-instruction"),
         (f.via_call_truncated(), "via_call-truncated"),
     ]
@@ -276,6 +277,10 @@ impl Index {
         write_values(out, names, f)?;
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
+        if f.effects.guarded {
+            writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site constant \
+                           under the private-stack value contract; registers and return values do not")?;
+        }
         if !f.shapes.is_empty() {
             writeln!(out, "  shapes ({}):", f.shapes.len())?;
             for shape in &f.shapes {

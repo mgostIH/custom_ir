@@ -56,7 +56,7 @@ impl RegisterContext<'_, '_> {
 
 /// One exact bitvector at the callee's external entry, not a path predicate that
 /// can be reused at another call, or naming metadata that implies a parameter.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Key(pub RegId, pub Width, pub u64);
 
 impl Key {
@@ -355,9 +355,15 @@ impl Demand {
     pub fn requested(&self) -> bool { !self.counts.is_empty() }
 
     pub fn keys(&self) -> impl Iterator<Item = Key> {
+        self.requests().take(MAX_KEYS)
+    }
+
+    /// Every requested key, most requested first: the admitted ones, then
+    /// those the type variants' key bound leaves out.
+    pub fn requests(&self) -> impl Iterator<Item = Key> {
         let mut keys: Vec<_> = self.counts.iter().map(|(&key, &n)| (std::cmp::Reverse(n), key)).collect();
         keys.sort_unstable();
-        keys.into_iter().take(MAX_KEYS).map(|(_, key)| key)
+        keys.into_iter().map(|(_, key)| key)
     }
 
     /// The callers that requested an admitted key: the planner's register analysis
@@ -530,6 +536,7 @@ pub fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis
     })
 }
 
+#[derive(Clone, Copy)]
 pub struct Build<'a, 'image> {
     pub addr: Address,
     pub function: &'a Function,
@@ -607,7 +614,7 @@ pub fn build(
             module::Region {
                 imports, wanted: &wanted, exports: &mut variants, times, frame_contract: frame.contract(),
                 guard: Some(export.guard(key, &slice.canonical_blocks, private_stack_values)), counts,
-                code,
+                code, footprint_only: false,
             });
         counts.kernel_solve += times.kernel_solve - kernel_before;
         if result.is_ok() && let Some(scheme) = variants.remove(&addr) {
@@ -624,6 +631,133 @@ pub fn build(
         }
     }
     installed
+}
+
+/// Extraction nodes one footprint-only variant may use: its own body, with no
+/// callee constraints.
+const MAX_FOOTPRINT_NODES: usize = 100_000;
+/// Effect summaries kept per function. They are small, so every requested
+/// constant that prunes the body may have one; the type variants' key bound
+/// mostly admits the constants of registers that select nothing.
+const MAX_FOOTPRINTS: usize = 128;
+/// Requested constants of one register tried without any ruling out a branch
+/// before the rest are skipped. A register a branch reads decides it for
+/// nearly every constant; one that is only dereferenced decides it for none.
+const MAX_IDLE_CONSTANTS: usize = 8;
+
+/// What a footprint variant is summarized against.
+#[derive(Clone, Copy)]
+pub struct Footprints<'a> {
+    /// Generic effect summaries of the callees in earlier regions.
+    pub imports: &'a BTreeMap<Address, crate::effects::Effects>,
+    /// Their summaries for exact entry constants.
+    pub variants: &'a crate::effects::Variants,
+    pub limits: crate::effects::DelegationLimits,
+}
+
+/// Effect summaries of one function for the entry constants its callers
+/// requested: each of the part of its body that an activation entered with
+/// that register value can reach. A branch is dropped only where the value
+/// analysis proves the constant decides it; both arms of any other stay. A
+/// caller uses a summary only at a call site whose own canonical analysis
+/// proves the same constant.
+///
+/// The body is first sliced under the canonical register analysis, the
+/// contracts the generic effects rest on plus the constant. With
+/// `private_stack_values`, a selector that only reaches its branch through a
+/// private frame spill is followed there too, under that opt-in contract;
+/// a summary sliced that way says so ([`crate::effects::Effects::guarded`]),
+/// and so does every summary that uses it.
+///
+/// No summary is built for a constant that rules out no branch and selects no
+/// narrower callee summary, for a body that reaches an unresolved transfer,
+/// an unmodeled instruction or a call inside its own recursive region, or
+/// when a budget runs out: callers then keep the generic summary.
+pub fn footprints(
+    Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, code }: Build<'_, '_>,
+    export: &Scheme,
+    Footprints { imports: effects, variants, limits }: Footprints<'_>,
+    times: &mut AnalysisTimes,
+) -> BTreeMap<Key, crate::effects::Effects> {
+    let mut built = BTreeMap::new();
+    if !demand.requested() {
+        return built;
+    }
+    let tokens = crate::extract::CallTokens::collect(f, context.abi);
+    let keeps = |term: &Term, reg| destination(term)
+        .and_then(|callee| imports.get(&callee)).is_some_and(|callee| callee.preserves(tokens.bit(term), reg));
+    let selects = |ranges: &ValueAnalysis| f.blocks.iter().enumerate().filter_map(|(i, block)| {
+        let id = BlockId(i as u32);
+        Some((id, crate::effects::proved_variant(variants, destination(&block.term)?, ranges, id)?))
+    }).collect::<Vec<_>>();
+    let wanted = BTreeSet::new();
+    let (base, spilled) = {
+        let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
+        let spilled = private_stack_values.then(|| context.analyze_proven(f, None, Some(frame), Some(&keeps)).ok()).flatten();
+        (context.analyze_proven(f, None, None, Some(&keeps)), spilled)
+    };
+    let Ok(base) = base else { return built };
+    // Per register: constants that pruned something, and those that did not.
+    let mut tried = BTreeMap::<RegId, (usize, usize)>::new();
+    for key in demand.requests() {
+        if built.len() >= MAX_FOOTPRINTS {
+            break;
+        }
+        let lane = tried.entry(key.0).or_default();
+        if *lane == (0, MAX_IDLE_CONSTANTS) {
+            continue;
+        }
+        let (slice, guarded) = {
+            let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
+            if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
+                Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.0 && width != key.1))
+            {
+                continue;
+            }
+            let Ok(plain) = context.analyze_proven(f, Some(key), None, Some(&keeps)) else { continue };
+            // The private-stack contract is used only where it prunes more than the constant alone.
+            let through_spills = spilled.as_ref().and_then(|spilled| {
+                let values = context.analyze_proven(f, Some(key), Some(frame), Some(&keeps)).ok()?;
+                discriminates(f, &plain, &values).then_some((values, spilled))
+            });
+            let guarded = through_spills.is_some();
+            let (values, reference) = through_spills.unwrap_or((plain, &base));
+            if !discriminates(f, reference, &values) && selects(&values) == selects(reference) {
+                if lane.0 == 0 {
+                    lane.1 += 1;
+                }
+                continue;
+            }
+            lane.0 += 1;
+            let Some(slice) = slice(f, &values, source) else { continue };
+            // A call inside the recursive region has no finished summary to import.
+            if slice.function.blocks.iter().any(|block| destination(&block.term)
+                .is_some_and(|target| !imports.contains_key(&target) || !effects.contains_key(&target)))
+            {
+                continue;
+            }
+            (slice, guarded)
+        };
+        let fs = BTreeMap::from([(addr, slice.function)]);
+        let provenance = BTreeMap::from([(addr, slice.provenance)]);
+        let analysis = module::analyze_region(&fs, context.abi, MAX_FOOTPRINT_NODES, &provenance, context.image,
+            module::Region {
+                imports, wanted: &wanted, exports: &mut BTreeMap::new(), times, frame_contract: frame.contract(),
+                guard: Some(export.guard(key, &slice.canonical_blocks, guarded)), counts: &mut Counts::default(),
+                code, footprint_only: true,
+            });
+        let Ok(analysis) = analysis else { continue };
+        let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
+        if let Ok(mut summary) = crate::effects::summarize_variant(&fs, &analysis, context.abi, effects, Some(variants), &provenance, limits) {
+            summary.relabel_leaf_blocks(addr, &slice.canonical_blocks);
+            if guarded {
+                let Some(generic) = effects.get(&addr) else { continue };
+                summary = summary.memory_over(generic);
+            }
+            built.insert(key, summary);
+        }
+    }
+    built
 }
 
 #[cfg(test)]

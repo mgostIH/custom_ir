@@ -120,6 +120,9 @@ pub struct Analysis {
     /// their calls are open: no register is proved kept across them and they
     /// export no return values.
     pub unmodeled: std::collections::BTreeSet<Address>,
+    /// Their calls to such a body, by caller and call block. Past one, the
+    /// stack pointer is not known to be the one frame recovery assumes.
+    pub unmodeled_calls: std::collections::BTreeSet<(Address, BlockId)>,
     pub widths: BTreeMap<Node, Width>,
     /// Constants and non-top ranges at definitions, never path-only facts at an arbitrary use.
     pub facts: BTreeMap<Node, value::AbsVal>,

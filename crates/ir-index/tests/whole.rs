@@ -1544,3 +1544,219 @@ fn rows_over_an_unmodeled_instruction_list_nothing_kept_and_no_dead_output() -> 
     snapshot(functions)?;
     Ok(())
 }
+
+/// A callee that selects one of three arms by `r1`. The first reads a field
+/// (at one of two offsets, by a register no caller fixes), the second writes
+/// a field and reads through `r2`, the third writes through a loaded pointer.
+const SELECTOR: &str = "fn @select() -> () {
+    entry:
+        %p: bv32 = read_reg[0, bv32]
+        %which: bv32 = read_reg[1, bv32]
+        %first: bv1 = eq %which, 0:bv32
+        br_if %first, read, other
+    read:
+        %mode: bv32 = read_reg[3, bv32]
+        %plain: bv1 = eq %mode, 0:bv32
+        br_if %plain, near, far
+    near:
+        %fa: bv32 = add %p, 4:bv32
+        %va: bv32 = read_mem[bv32, le, align=4] %fa
+        write_reg[0, bv32] %va
+        ret
+    far:
+        %fc: bv32 = add %p, 12:bv32
+        %vc: bv32 = read_mem[bv32, le, align=4] %fc
+        write_reg[0, bv32] %vc
+        ret
+    other:
+        %second: bv1 = eq %which, 1:bv32
+        br_if %second, write, loose
+    write:
+        %fb: bv32 = add %p, 8:bv32
+        write_mem[bv16, le, align=2] %fb, 7:bv16
+        %q: bv32 = read_reg[2, bv32]
+        %fq: bv32 = add %q, 16:bv32
+        %vq: bv8 = read_mem[bv8, le, align=1] %fq
+        ret
+    loose:
+        %inner: bv32 = read_mem[bv32, le, align=4] %p
+        write_mem[bv8, le, align=1] %inner, 0:bv8
+        ret
+}";
+
+/// A caller that passes one object and one stale global in `r2`, with `r1` as given.
+fn selecting(name: &str, selector: &str) -> String {
+    format!("fn @{name}() -> () {{
+        entry:
+            write_reg[0, bv32] 0x02000100:bv32
+            {selector}
+            write_reg[2, bv32] 0x03000400:bv32
+            call 0:bv32, 8192:bv32, done
+        done: ret
+    }}")
+}
+
+#[test]
+fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
+    const OBJECT: u64 = 0x0200_0100;
+    const STALE: u64 = 0x0300_0400;
+    let callers = [
+        (0x1000, selecting("reads", "write_reg[1, bv32] 0:bv32")),
+        (0x1100, selecting("writes", "write_reg[1, bv32] 1:bv32")),
+        (0x1200, selecting("loose", "write_reg[1, bv32] 2:bv32")),
+        (0x1300, selecting("unknown", "%any: bv32 = read_reg[5, bv32]\n            write_reg[1, bv32] %any")),
+        (0x1400, selecting("masked", "%any: bv32 = read_reg[5, bv32]\n            %low: bv32 = and %any, 1:bv32\n            write_reg[1, bv32] %low")),
+    ];
+    let mut programs: Vec<(u64, &str)> = callers.iter().map(|(pc, text)| (*pc, text.as_str())).collect();
+    programs.push((CALLEE, SELECTOR));
+    let entries: BTreeMap<_, _> = callers.iter().map(|(pc, _)| named(*pc, "caller")).collect();
+    let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+    // One summary per constant a call site proves: 0, 1 and 2.
+    assert_eq!(profile.specialization_footprints, 3);
+    let touches = |pc: u64| -> BTreeSet<(u64, i64, bool, u16)> {
+        summary(&functions, pc).delegated_accesses.iter()
+            .map(|w| (w.access.base, w.access.offset, w.access.write, w.access.width)).collect()
+    };
+    let flags = |pc: u64| {
+        let effects = &summary(&functions, pc).effects;
+        (effects.unknown_read, effects.unknown_write)
+    };
+    // The generic callee may do anything any arm does.
+    assert_eq!(flags(CALLEE), (false, true));
+
+    // Selector 0 reaches only the reads. The branch on `r3` is not decided by
+    // the constant, so both of its arms stay; `r2` is not read there, so the
+    // stale global gets no witness and the loose write is not this caller's.
+    assert_eq!(touches(0x1000), BTreeSet::from([(OBJECT, 4, false, 32), (OBJECT, 12, false, 32)]));
+    assert_eq!(flags(0x1000), (false, false));
+    // Selector 1 reaches the write and the read through `r2`, which is real there.
+    assert_eq!(touches(0x1100), BTreeSet::from([(OBJECT, 8, true, 16), (STALE, 16, false, 8)]));
+    assert_eq!(flags(0x1100), (false, false));
+    // Selector 2 reaches the store through a loaded pointer: it stays unknown.
+    assert_eq!(touches(0x1200), BTreeSet::from([(OBJECT, 0, false, 32)]));
+    assert_eq!(flags(0x1200), (false, true));
+    // No constant, or a value that is one of two: the whole callee.
+    let all = BTreeSet::from([
+        (OBJECT, 0, false, 32), (OBJECT, 4, false, 32), (OBJECT, 12, false, 32), (OBJECT, 8, true, 16), (STALE, 16, false, 8),
+    ]);
+    for pc in [0x1300, 0x1400] {
+        assert_eq!(touches(pc), all, "{pc:#x}");
+        assert_eq!(flags(pc), (false, true), "{pc:#x}");
+    }
+    // The witnesses name the callee's own blocks, not those of a sliced body.
+    let sites = |pc: u64| -> BTreeSet<_> {
+        summary(&functions, pc).delegated_accesses.iter().filter(|w| !w.access.write && w.access.width == 32 && w.access.offset != 0)
+            .map(|w| (w.access.offset, w.leaf_site, w.leaf)).collect()
+    };
+    assert_eq!(sites(0x1000).len(), 2);
+    assert_eq!(sites(0x1000), sites(0x1300));
+
+    // The same build without the callers that prove a constant changes
+    // nothing proved about the callee or the callers that do not.
+    let open: BTreeMap<_, _> = [named(0x1300, "caller"), named(0x1400, "caller")].into();
+    let (generic, profile) = whole::build(&open, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+    assert_eq!(profile.specialization_footprints, 0);
+    for pc in [0x1300, 0x1400, CALLEE] {
+        // What the known call sites hold is evidence about those sites, not about the callee.
+        let proved = |functions: &[FunctionSummary]| FunctionSummary {
+            caller_arguments: Vec::new(), caller_arguments_incomplete: false, caller_dead: Vec::new(), ..summary(functions, pc).clone()
+        };
+        assert_eq!(proved(&generic), proved(&functions), "{pc:#x}");
+    }
+    Ok(())
+}
+
+/// A callee that checks its selector, spills it and its object around a call
+/// that overwrites both registers, then selects an arm by the reloaded selector.
+#[test]
+fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() -> Result<(), String> {
+    const OBJECT: u64 = 0x0200_0100;
+    const HELPER: u64 = 0x3000;
+    let spilled = "fn @spilled() -> () {
+    entry:
+        %p: bv32 = read_reg[0, bv32]
+        %which: bv32 = read_reg[1, bv32]
+        %valid: bv1 = ule %which, 1:bv32
+        br_if %valid, body, bail
+    bail:
+        ret
+    body:
+        %sp: bv32 = read_reg[13, bv32]
+        %frame: bv32 = sub %sp, 16:bv32
+        write_reg[13, bv32] %frame
+        write_mem[bv32, le, align=4] %frame, %which
+        %slot: bv32 = add %frame, 4:bv32
+        write_mem[bv32, le, align=4] %slot, %p
+        call 0:bv32, 12288:bv32, back
+    back:
+        %now: bv32 = read_reg[13, bv32]
+        %sel: bv32 = read_mem[bv32, le, align=4] %now
+        %at: bv32 = add %now, 4:bv32
+        %obj: bv32 = read_mem[bv32, le, align=4] %at
+        %up: bv32 = add %now, 16:bv32
+        write_reg[13, bv32] %up
+        %first: bv1 = eq %sel, 0:bv32
+        br_if %first, read, write
+    read:
+        %fa: bv32 = add %obj, 4:bv32
+        %va: bv32 = read_mem[bv32, le, align=4] %fa
+        write_reg[3, bv32] %va
+        ret
+    write:
+        %inner: bv32 = read_mem[bv32, le, align=4] %obj
+        write_mem[bv8, le, align=1] %inner, 0:bv8
+        ret
+    }";
+    let helper = "fn @clobber() -> () { entry:
+        write_reg[0, bv32] 0:bv32
+        write_reg[1, bv32] 0:bv32
+        ret }";
+    let callers = [
+        (0x1000, selecting("reads", "write_reg[1, bv32] 0:bv32")),
+        (0x1100, selecting("writes", "write_reg[1, bv32] 1:bv32")),
+        (0x1300, selecting("unknown", "%any: bv32 = read_reg[5, bv32]\n            write_reg[1, bv32] %any")),
+    ];
+    let mut programs: Vec<(u64, &str)> = callers.iter().map(|(pc, text)| (*pc, text.as_str())).collect();
+    programs.extend([(CALLEE, spilled), (HELPER, helper)]);
+    let entries: BTreeMap<_, _> = callers.iter().map(|(pc, _)| named(*pc, "caller")).collect();
+    let build = |private_stack_values| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { private_stack_values, ..Default::default() }, |entry| root(entry, &programs));
+    let touches = |functions: &[FunctionSummary], pc: u64| -> BTreeSet<(u64, i64, bool, u16)> {
+        summary(functions, pc).delegated_accesses.iter()
+            .map(|w| (w.access.base, w.access.offset, w.access.write, w.access.width)).collect()
+    };
+    let memory = |functions: &[FunctionSummary], pc: u64| {
+        let effects = &summary(functions, pc).effects;
+        (effects.unknown_read, effects.unknown_write, effects.guarded)
+    };
+    let both = BTreeSet::from([(OBJECT, 0, false, 32), (OBJECT, 4, false, 32)]);
+
+    // The canonical analysis does not follow the selector through memory: a
+    // constant rules out the early return alone, and every caller keeps both arms.
+    let (plain, profile) = build(false)?;
+    assert_eq!(profile.specialization_footprints, 2);
+    for pc in [0x1000, 0x1100, 0x1300] {
+        assert_eq!((touches(&plain, pc), memory(&plain, pc)), (both.clone(), (false, true, false)), "{pc:#x}");
+    }
+
+    // Under the opt-in contract the reloaded selector is the stored one.
+    let (guarded, profile) = build(true)?;
+    assert_eq!(profile.specialization_footprints, 2);
+    assert_eq!((touches(&guarded, 0x1000), memory(&guarded, 0x1000)), (BTreeSet::from([(OBJECT, 4, false, 32)]), (false, false, true)));
+    assert_eq!((touches(&guarded, 0x1100), memory(&guarded, 0x1100)), (BTreeSet::from([(OBJECT, 0, false, 32)]), (false, true, true)));
+    // A site that proves no constant, the callee and its helper rest on nothing new.
+    for pc in [0x1300, CALLEE, HELPER] {
+        assert_eq!(summary(&guarded, pc), summary(&plain, pc), "{pc:#x}");
+    }
+    // Only the memory effects of a pruned caller differ: the read arm alone
+    // writes r3, and the row still lists it, as proved for every activation.
+    for pc in [0x1000, 0x1100] {
+        let registers = |functions: &[FunctionSummary]| {
+            let row = summary(functions, pc);
+            (row.inputs.clone(), row.outputs.clone(), row.preserved.clone(), row.must_write_regs.clone(), row.returns.clone(), row.calls.clone())
+        };
+        assert_eq!(registers(&guarded), registers(&plain), "{pc:#x}");
+        assert!(summary(&guarded, pc).outputs.contains(&3), "{pc:#x}");
+    }
+    Ok(())
+}

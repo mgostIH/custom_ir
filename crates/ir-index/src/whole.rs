@@ -137,6 +137,8 @@ pub struct RunProfile {
     pub scalar_evidence_us: u64,
     pub scheme_projection_us: u64,
     pub specialization_built: usize,
+    /// Callee effect summaries built for an exact entry constant.
+    pub specialization_footprints: usize,
     pub specialization_used: usize,
     pub specialization_fallback: usize,
     /// Region nodes presented to guarded solves, including failed solves.
@@ -734,13 +736,15 @@ pub fn build_profiled(
 }
 
 pub const PRIVATE_STACK_VALUE_CONTRACT: &str =
-    "guarded ABI schemes assume ABI entry stack alignment and value-preserving plain RAM for proven private frame spills";
+    "guarded ABI schemes, and the memory effects of rows marked guarded, assume ABI entry stack alignment and value-preserving plain RAM for proven private frame spills";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions {
     pub frame_contract: FrameContract,
     /// Permit guarded L2 proofs through proven ABI-private, naturally aligned
-    /// plain RAM spills. Canonical code and generic effects are not rewritten.
+    /// plain RAM spills, and callee effect summaries for a proved call-site
+    /// constant whose branch is reached through one (their users are marked
+    /// `guarded`). Canonical code and generic effects are not rewritten.
     pub private_stack_values: bool,
     pub sample_memory: bool,
     pub cache: CacheLimits,
@@ -758,7 +762,26 @@ pub fn build_with_options(
     options: BuildOptions,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, load)
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, load)
+}
+
+/// Receives an analyzed function and the effect summary its row is recorded from.
+pub type Audit<'a> = dyn FnMut(Address, &effects::Effects) + 'a;
+
+/// [`build_with_options`], showing `audit` the effect summary each row was
+/// recorded from: every region, where the row keeps flags and witnesses. A
+/// function analyzed again after a failed attempt is shown again; one whose
+/// row ends up failed may have been shown before the failure.
+pub fn build_audited(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions,
+    audit: &mut Audit<'_>,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, Some(audit), load)
 }
 
 /// Opt in to one bounded wave of independent roots from immutable table words
@@ -777,7 +800,7 @@ pub fn build_with_parameter_table_seeds(
     if readonly.is_empty() {
         return Err("parameter-table seeding requires admitted immutable data".into());
     }
-    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), load)
+    build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), Some(in_code), None, load)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -789,6 +812,7 @@ fn build_cached(
     options: BuildOptions,
     mut cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
+    mut audit: Option<&mut Audit<'_>>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, cache: _ } = options;
@@ -927,6 +951,9 @@ fn build_cached(
         }
     }
     let mut imports = BTreeMap::<Address, Effects>::new();
+    // Summaries of imported callees for one exact entry constant each; see
+    // `specialization::footprints`.
+    let mut footprint_variants = effects::Variants::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
     let mut caller_arguments = BTreeMap::<Address, BTreeMap<u16, record::ArgumentUse>>::new();
     for item in &catalog {
@@ -963,7 +990,7 @@ fn build_cached(
             let analysis = module::analyze_region(&fs, abi, MAX_REGION_NODES, &sources, image,
                 module::Region {
                     imports: &schemes, wanted: &wanted, exports: &mut exports, times: &mut analysis_times,
-                    frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts),
+                    frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts), footprint_only: false,
                 });
             for (callee, key) in specialization.uses.drain(..) {
                 variants.touch(callee, key);
@@ -980,7 +1007,8 @@ fn build_cached(
                     catalog[i].dead.iter().map(move |&b| (a, b))
                 }).collect(),
             };
-            let records = effects::summarize_region(&fs, &analysis, abi, &imports, &transfers, &sources, delegation)
+            let records = effects::summarize_region_with_variants(&fs, &analysis, abi, &imports, Some(&footprint_variants),
+                &transfers, &sources, delegation)
                 .and_then(|mut region| {
                 let mut records = record::summarize(&fs, &sources, &analysis, &region)?;
                 let effects = &mut region.effects;
@@ -1048,6 +1076,11 @@ fn build_cached(
                     item.code = Some(codeptr::collect(a, &fs[&a], &analysis, &sources, &shared, std::mem::take(&mut item.code_discovery)));
                     item.times.aggregation += start.elapsed();
                 }
+                if let Some(audit) = audit.as_deref_mut() {
+                    for (a, summary) in effects.iter() {
+                        audit(*a, summary);
+                    }
+                }
                 for a in &wanted {
                     imports.insert(*a, effects.remove(a).expect("effect coverage").for_import());
                 }
@@ -1061,6 +1094,7 @@ fn build_cached(
             // New variants count against the same resident bound as those already
             // attached to retained schemes; the least recently used make room.
             let empty_sources = Provenance::new();
+            let mut footprints = Vec::new();
             for &i in &members {
                 let addr = addresses[i];
                 if let Some(export) = exports.get_mut(&addr) {
@@ -1077,7 +1111,23 @@ fn build_cached(
                     }
                     variants.fit(&mut [&mut schemes, &mut exports]);
                 }
+                // Effect summaries for the same requested constants. They are
+                // small, live exactly as long as the generic summary they
+                // refine, and take no part in the type variants' resident bound.
+                if let Some(export) = exports.get(&addr) && imports.contains_key(&addr) {
+                    let against = specialization::Footprints { imports: &imports, variants: &footprint_variants, limits: delegation };
+                    let built = specialization::footprints(specialization::Build {
+                        addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
+                        context: guarded, frame: &frames[&addr], private_stack_values,
+                        demand: &demands[i], imports: &schemes, code: Some(&code_facts),
+                    }, export, against, &mut analysis_times);
+                    if !built.is_empty() {
+                        footprints.push((addr, built));
+                    }
+                }
             }
+            profile.specialization_footprints += footprints.iter().map(|(_, built)| built.len()).sum::<usize>();
+            footprint_variants.extend(footprints);
             Ok(())
         })();
         peaks.sample("record_region",Some(addresses[members[0]]),members.len());
@@ -1170,6 +1220,7 @@ fn build_cached(
                             }
                         }
                         imports.remove(&addresses[j]);
+                        footprint_variants.remove(&addresses[j]);
                     }
                 }
             }

@@ -2,7 +2,7 @@
 use crate::value::ValueAnalysis;
 use arch_common::{Abi, PointerDisplacement};
 use ir_core::{MemoryContract, ast::*, memory::RegisterEffect, provenance::Site, verify::verify};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum IndexKind {
@@ -763,6 +763,9 @@ struct Recovery<'a> {
     recurrences: HashMap<ValueId, Recurrence>,
     sign_extensions: HashMap<ValueId, Affine>,
     narrow_bases: HashMap<ValueId, ValueId>,
+    /// Values some memory access uses as its address at a constant
+    /// displacement: evidence that the value is a pointer, not a selector.
+    dereferenced: HashSet<ValueId>,
 }
 
 impl<'a> Recovery<'a> {
@@ -872,11 +875,18 @@ impl<'a> Recovery<'a> {
                 }
             }
         }
+        let mut dereferenced = HashSet::new();
+        for (_, _, address) in memory_operands(f) {
+            if let Some(Affine { terms: [Some(TermValue { id, coeff: 1 }), None], .. }) = values.affine(address) {
+                dereferenced.insert(values.root(id));
+            }
+        }
         Self {
             function: f,
             values,
             sign_extensions,
             narrow_bases,
+            dereferenced,
             ranges,
             recurrences,
         }
@@ -938,6 +948,24 @@ impl<'a> Recovery<'a> {
         if !matches!(load.op, Op::ReadMem(m) if m.width == width) { return None; }
         self.constant_at(BlockId(def.block? as u32), &load.args[0])?;
         Some(range)
+    }
+
+    /// A pointer plus a selector confined to the low half of the address
+    /// width is an exact byte-stride decomposition. The base must be a value
+    /// the function did not compute in a register (its entry value or what a
+    /// call left there) or one an access dereferences at a constant
+    /// displacement, and must not itself be confined to that half: when both
+    /// operands fit, neither is singled out. Not an array extent.
+    fn narrow_unit_bound(&self, block: BlockId, base: ValueId, index: ValueId, width: Width) -> Option<(u64, u64)> {
+        let narrow = mask(width) >> (width.bits() / 2);
+        let (lo, hi) = self.numeric_bound(block, index, width)?;
+        if lo == hi || hi > narrow { return None; }
+        let (_, reach) = self.ranges.operand(block, &Operand::Value(base))?.unsigned()?;
+        if reach <= narrow { return None; }
+        let root = self.values.root(base);
+        let register = || self.values.0.get(&root).and_then(|def| def.inst)
+            .is_some_and(|(_, inst)| matches!(inst.op, Op::ReadReg(_, w) if w == width));
+        (self.dereferenced.contains(&root) || register()).then_some((lo, hi))
     }
 
     fn invariant_limit(&self, header: usize, rhs: ValueId) -> bool {
@@ -1064,6 +1092,7 @@ impl<'a> Recovery<'a> {
                         self.absolute_unit_bound(block, index.id, width, address, affine.constant)
                     } else {
                         self.loaded_unit_bound(block, base.id, index.id, width)
+                            .or_else(|| self.narrow_unit_bound(block, base.id, index.id, width))
                     }
                 };
                 let (bound_a, bound_b) = if a.coeff == 1 && b.coeff == 1 {

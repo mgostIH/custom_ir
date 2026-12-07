@@ -334,3 +334,37 @@ fn an_unmodeled_callee_still_passes_registers_on_its_modeled_paths() -> Result<(
     assert_eq!(after, Some((0, u64::from(u32::MAX))));
     Ok(())
 }
+
+#[test]
+fn a_frame_slot_past_an_unmodeled_call_has_no_place() -> Result<(), String> {
+    // The caller stores into a slot before the call and, through the stack
+    // pointer it reads back, into another after it. An instruction the lifter
+    // does not model may have moved that pointer: only the first store keeps
+    // its distance from the entry stack pointer.
+    use ir_analysis::effects::RegionBase;
+    let caller = parse("fn @caller() -> () {
+        entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %frame: bv32 = sub %sp, 16:bv32
+            write_reg[13, bv32] %frame
+            write_mem[bv32, le, align=4] %frame, 1:bv32
+            call 0:bv32, 8192:bv32, next
+        next:
+            %now: bv32 = read_reg[13, bv32]
+            %slot: bv32 = add %now, 4:bv32
+            write_mem[bv32, le, align=4] %slot, 2:bv32
+            %up: bv32 = add %now, 16:bv32
+            write_reg[13, bv32] %up
+            ret
+    }")?;
+    let frame_writes = |callee: &str| -> Result<(Vec<i64>, bool), String> {
+        let functions = BTreeMap::from([(at(CALLER), caller.clone()), (at(CALLEE), parse(callee)?)]);
+        let analysis = analyze(&functions, &AAPCS)?;
+        let effects = &summarize(&functions, &analysis, &AAPCS)?[&at(CALLER)];
+        let offsets = effects.memory_writes.iter().filter(|region| region.base == RegionBase::Stack).map(|region| region.offset).collect();
+        Ok((offsets, effects.unknown_memory_write))
+    };
+    assert_eq!(frame_writes("fn @helper() -> () { entry: ret }")?, (vec![-16, -12], false));
+    assert_eq!(frame_writes("fn @helper() -> () { entry: trap_exit[unimplemented] }")?, (vec![-16], true));
+    Ok(())
+}

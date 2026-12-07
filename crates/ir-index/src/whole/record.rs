@@ -539,6 +539,7 @@ pub(super) fn summarize(
                 barrier: local.barrier,
                 trap: local.trap,
                 read_input: local.read_input,
+                guarded: local.guarded,
             },
             ..FunctionSummary::default()
         });

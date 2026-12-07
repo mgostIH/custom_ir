@@ -159,7 +159,7 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
     };
     let mut wire = Vec::new();
     snapshot.write(&mut wire)?;
-    let v4 = String::from_utf8(wire)?.replacen("\"version\":6", "\"version\":4", 1);
+    let v4 = String::from_utf8(wire)?.replacen("\"version\":7", "\"version\":4", 1);
     let index = CalleeIndex::read(v4.as_bytes(), digest, "gba", "aapcs")?;
     let names = BTreeMap::from([(at(0x24), "_call_via_r0".into())]);
     let mut live = input(&discovery, &analysis);

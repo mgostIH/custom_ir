@@ -25,7 +25,7 @@ use std::{
 pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
 
 /// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
-pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return values are proved for every caller; caller argument values describe known direct call sites only";
+pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant, and so does a callee effect summary restricted to what that entry constant reaches; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return values are proved for every caller; caller argument values describe known direct call sites only";
 
 /// Prefix of diagnostics that mark a function's `via_call` evidence as truncated:
 /// a dedicated budget or the per-function witness cap omitted some witnesses.
@@ -524,6 +524,13 @@ pub struct EffectFlags {
     pub trap: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub read_input: bool,
+    /// A memory effect of this row (an absent `unknown_*` or device flag, a
+    /// `via_call` witness) uses a callee summary restricted to a proved
+    /// call-site constant whose branch was followed through a private frame
+    /// spill. It holds under the private-stack value contract of the header;
+    /// register facts, transfers and return values never rest on it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub guarded: bool,
 }
 
 impl EffectFlags {
@@ -624,10 +631,13 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // V6 admits delegated accesses based at global addresses, with strides or
 // sign-extended word arithmetic, and adds the interprocedural value evidence
 // (`returns`, `caller_arguments`). Older snapshots carry none of them.
-const VERSION: u32 = 6;
+// V7 adds the `guarded` effect flag: memory effects that hold under the
+// private-stack value contract only.
+const VERSION: u32 = 7;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
+const GUARDED_EFFECTS: u32 = 7;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -999,6 +1009,14 @@ impl Index {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
             }
             function.validate_values(version)?;
+            if function.effects.guarded {
+                if version < GUARDED_EFFECTS {
+                    return Err(format!("index version {version} cannot carry guarded effects"));
+                }
+                if !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
+                    return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
+                }
+            }
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
             let mut seen = BTreeSet::new();

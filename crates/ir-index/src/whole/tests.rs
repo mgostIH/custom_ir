@@ -72,7 +72,7 @@ fn build(faults: usize, load: impl FnMut(Address) -> Result<Discovery, String>) 
     let mut cache = cache::Cache::new(CacheLimits::default());
     cache.planner_faults = faults;
     let entries = BTreeMap::from([(CALLER, "caller".to_owned())]);
-    build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions::default(), cache, None, load)
+    build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions::default(), cache, None, None, load)
 }
 
 fn without(diagnostic: &str, mut functions: Vec<FunctionSummary>) -> Vec<FunctionSummary> {
@@ -173,7 +173,7 @@ fn variant_cache_releases_on_last_requester_and_evicts_least_recently_used() {
 fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Result<(), String> {
     let entries = BTreeMap::from([(CALLER, "caller".to_owned()), (BIG, "big".to_owned())]);
     let (functions, profile) = build_cached(&entries, &AAPCS, &[], Limits::default(), BuildOptions::default(),
-        cache::Cache::new(CacheLimits::default()), None, root)?;
+        cache::Cache::new(CacheLimits::default()), None, None, root)?;
     assert!(functions.iter().all(|f| f.failure.is_none()), "{functions:?}");
     // `CALLER` requested the key and finishes first; `BIG` still selects the variant.
     assert_eq!(profile.specialization_built, 1);

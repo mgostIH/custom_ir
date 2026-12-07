@@ -15,7 +15,7 @@ use ir_analysis::{
     stride::AddressArithmetic,
 };
 use ir_core::{
-    ast::{ContextId, Function, Width},
+    ast::{ContextId, Function, RegId, Width},
     provenance::Address,
     text::parse,
 };
@@ -151,36 +151,46 @@ fn parameter_regions_rebase_onto_loaded_pointers_and_elements() -> Result<(), St
 }
 
 #[test]
-fn an_indexed_callee_region_does_not_compose_with_an_element_argument() -> Result<(), String> {
-    // Two independent indexes have no single-stride description.
-    let fs = functions(ARM, [
-        (0x1000, "fn @lookup() -> () {
-            entry:
-                %base: bv32 = read_reg[0, bv32]
-                %j: bv32 = read_reg[2, bv32]
-                %ok: bv1 = ult %j, 4:bv32
-                br_if %ok, read, done
-            read:
-                %scaled: bv32 = shl %j, 2:bv32
-                %a: bv32 = add %base, %scaled
-                %v: bv32 = read_mem[bv32, le, align=4] %a
-                jump done
-            done: ret
-        }"),
-        (0x2000, &format!("fn @caller() -> () {{
-            entry:
-                %i: bv32 = read_reg[1, bv32]
-                %scaled: bv32 = mul %i, 0x58:bv32
-                %e: bv32 = add {TABLE}:bv32, %scaled
-                write_reg[0, bv32] %e
-                call 0:bv32, 0x1000:bv32, done
-            done: ret
-        }}")),
-    ])?;
+fn an_indexed_callee_region_composes_with_an_element_argument_by_the_common_step() -> Result<(), String> {
+    // Two index terms in one native sum step by their common divisor; the
+    // callee's bound says nothing about the caller's index, so none is kept.
+    let lookup = "fn @lookup() -> () {
+        entry:
+            %base: bv32 = read_reg[0, bv32]
+            %j: bv32 = read_reg[2, bv32]
+            %ok: bv1 = ult %j, 4:bv32
+            br_if %ok, read, done
+        read:
+            %scaled: bv32 = shl %j, 2:bv32
+            %a: bv32 = add %base, %scaled
+            %v: bv32 = read_mem[bv32, le, align=4] %a
+            jump done
+        done: ret
+    }";
+    let caller = |index: &str| format!("fn @caller() -> () {{
+        entry:
+            %i: bv32 = read_reg[1, bv32]
+            {index}
+            %e: bv32 = add {TABLE}:bv32, %scaled
+            write_reg[0, bv32] %e
+            call 0:bv32, 0x1000:bv32, done
+        done: ret
+    }}");
+    let fs = functions(ARM, [(0x1000, lookup), (0x2000, &caller("%scaled: bv32 = mul %i, 0x58:bv32"))])?;
     let summaries = effects(ARM, &AAPCS, &fs)?;
-    assert!(!summaries[&0x1000].unknown_memory_read);
-    assert!(summaries[&0x2000].unknown_memory_read);
-    assert!(summaries[&0x2000].memory_reads.is_empty());
+    let indexed = |step, index_bounds| MemoryRegion { stride: Some(Stride { step, index_bounds }), ..native(RegionBase::Global(TABLE), 0, Width::B32) };
+    assert_eq!(summaries[&0x1000].memory_reads, BTreeSet::from([
+        MemoryRegion { stride: Some(Stride { step: 4, index_bounds: Some((0, 3)) }), ..native(RegionBase::Register(RegId(0)), 0, Width::B32) },
+    ]));
+    assert_eq!(summaries[&0x2000].memory_reads, BTreeSet::from([indexed(4, None)]));
+    assert!(!summaries[&0x2000].unknown_memory_read);
+
+    // With one step and both indexes bounded, the sums of the bounds bound the sum.
+    let bounded = caller("%masked: bv32 = and %i, 7:bv32\n            %scaled: bv32 = shl %masked, 2:bv32");
+    let fs = functions(ARM, [(0x1000, lookup), (0x2000, &bounded)])?;
+    let summaries = effects(ARM, &AAPCS, &fs)?;
+    assert_eq!(summaries[&0x2000].memory_reads, BTreeSet::from([indexed(4, Some((0, 10)))]));
+    assert!(!summaries[&0x2000].unknown_memory_read);
     Ok(())
 }
 

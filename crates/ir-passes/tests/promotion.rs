@@ -148,3 +148,101 @@ fn partial_join_does_not_invent_or_drop_a_register_value() -> Result<(), String>
     }
     Ok(())
 }
+
+fn reads(f: &Function, block: usize, reg: u16) -> usize {
+    f.blocks[block].insts.iter().filter(|i| matches!(i.op, Op::ReadReg(RegId(r), _) if r == reg)).count()
+}
+
+/// A copy loop that advances a source pointer in a register the entry block
+/// never touches: the header reads it, the backedge writes it.
+#[test]
+fn a_register_only_the_loop_touches_is_read_at_entry_and_carried() -> Result<(), String> {
+    let f = parse(
+        "fn @copy() -> () {
+     entry:
+        %dst: bv32 = read_reg[0, bv32]
+        jump head
+     head:
+        %src: bv32 = read_reg[1, bv32]
+        %byte: bv8 = read_mem[bv8, le, align=1] %src
+        %wide: bv32 = zext[bv32] %byte
+        %end: bv1 = eq %wide, 255:bv32
+        br_if %end, done, body
+     body:
+        %to: bv32 = read_reg[0, bv32]
+        write_mem[bv8, le, align=1] %to, %byte
+        %to2: bv32 = add %to, 1:bv32
+        write_reg[0, bv32] %to2
+        %src2: bv32 = add %src, 1:bv32
+        write_reg[1, bv32] %src2
+        write_reg[2, bv32] %wide
+        jump head
+     done:
+        ret
+    }",
+    )?;
+    let l1 = canonicalize(&f)?;
+    // Both pointers are header parameters: one entry read each, none in the loop.
+    assert_eq!((reads(&l1, 0, 0), reads(&l1, 0, 1)), (1, 1), "{l1}");
+    assert!(l1.blocks[1..].iter().flat_map(|b| &b.insts).all(|i| !matches!(i.op, Op::ReadReg(..))), "{l1}");
+    assert_eq!(l1.blocks[1].params.len(), 2, "{l1}");
+    // r2 is only written: nothing observes its entry value, so it is not read.
+    assert!(l1.blocks.iter().flat_map(|b| &b.insts).all(|i| !matches!(i.op, Op::ReadReg(RegId(2), _))), "{l1}");
+    for (dst, src, text) in [(0x100u64, 0x200u64, &b"abc\xff"[..]), (0x100, 0x200, b"\xff"), (0x180, 0x101, b"0123456789\xff")] {
+        let run = |f: &Function| -> Result<_, String> {
+            let mut ram = Ram { base: 0, bytes: vec![0; 0x400], ..Ram::default() };
+            ram.bytes[src as usize..][..text.len()].copy_from_slice(text);
+            ram.regs.extend([(RegId(0), val(dst)), (RegId(1), val(src)), (RegId(2), val(77))]);
+            let exit = Executable::new(f)?.start(&[])?.run(&mut ram, 10_000);
+            Ok((exit, ram.regs, ram.bytes))
+        };
+        let before = run(&f)?;
+        assert_eq!(before.0, Ok(Exit::Return(vec![])));
+        assert_eq!(run(&l1)?, before);
+    }
+    Ok(())
+}
+
+/// Entry reads are added only for a register some block then observes on a
+/// path that had not touched it: never for one that is only written, whose
+/// read result is unused, or that a call sits in front of.
+#[test]
+fn entry_reads_are_not_speculated_for_unobserved_or_clobbered_registers() -> Result<(), String> {
+    let written = parse(
+        "fn @written(%pred: bv1) -> () {
+      entry:
+        br_if %pred, changed, join
+      changed:
+        write_reg[5, bv32] 17:bv32
+        jump join
+      join:
+        %dead: bv32 = read_reg[5, bv32]
+        ret
+    }",
+    )?;
+    let l1 = canonicalize(&written)?;
+    assert_eq!((reads(&l1, 0, 5), reads(&l1, 1, 5), reads(&l1, 2, 5)), (0, 0, 1), "{l1}");
+    assert!(l1.blocks[2].params.is_empty(), "{l1}");
+    assert_eq!(l1.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::WriteReg(..))).count(), 1, "{l1}");
+
+    // After a call nothing is known about the register: an entry read would
+    // not reach the join, so none is added and the read stays where it was.
+    let called = parse(
+        "fn @called(%pred: bv1) -> bv32 {
+      entry:
+        br_if %pred, changed, call
+      changed:
+        write_reg[5, bv32] 17:bv32
+        jump join
+      call:
+        call 0:bv32, 64:bv32, join
+      join:
+        %live: bv32 = read_reg[5, bv32]
+        ret %live
+    }",
+    )?;
+    let l1 = canonicalize(&called)?;
+    assert_eq!(l1.blocks[0].insts.len(), 0, "{l1}");
+    assert_eq!(l1.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadReg(RegId(5), _))).count(), 1, "{l1}");
+    Ok(())
+}

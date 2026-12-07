@@ -75,6 +75,7 @@ fn from_graph(graph: Graph) -> Result<Analysis, String> {
         strided_arguments: BTreeMap::new(),
         return_values: BTreeMap::new(),
         unmodeled: Default::default(),
+        unmodeled_calls: Default::default(),
         constraints: graph,
     })
 }

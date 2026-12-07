@@ -5,6 +5,7 @@ use crate::{
     Analysis,
     globals::{self, CellGround, CellKey, Globals},
     module::components::callee_first,
+    specialization::Key,
     stride::AddressArithmetic,
     value::{AbsVal, ValueAnalysis, transfer_into},
 };
@@ -54,6 +55,9 @@ pub struct MemoryRegion {
 
 impl MemoryRegion {
     fn at(self, base: Location) -> Option<Self> {
+        if base.step != 0 {
+            return self.at_element(base.element());
+        }
         let location = match self.arithmetic {
             AddressArithmetic::Native => {
                 let base = base.truncate(self.address_width)?;
@@ -90,9 +94,15 @@ impl MemoryRegion {
     /// `element`. Every case is an identity of modular arithmetic: truncation
     /// to a word commutes with the sum inside it, and a native displacement
     /// added to a sign-extended sum stays outside the extension.
+    ///
+    /// When the access has an index term of its own, both terms are inside
+    /// one sum (natively, or in the same word), where `s1*i + s2*j` is a
+    /// multiple of `gcd(s1, s2)`: the result steps by that. Its index is
+    /// bounded only when both are and the steps are equal, by the sums of
+    /// the bounds. A native index term added to a sign-extended element is
+    /// outside the extension and does not compose.
     fn at_element(self, element: Element) -> Option<Self> {
-        // Two index terms would need a relation between the indexes.
-        if self.stride.is_some() || self.address_width != element.width {
+        if self.address_width != element.width {
             return None;
         }
         let wrap = |width: Width, value: i64| signed(width, value as u64);
@@ -100,10 +110,13 @@ impl MemoryRegion {
             (AddressArithmetic::Native, AddressArithmetic::Native) => {
                 (wrap(element.width, element.offset.wrapping_add(self.offset)), AddressArithmetic::Native)
             }
-            (AddressArithmetic::Native, AddressArithmetic::SignExtended { word, outer_offset }) => (
-                element.offset,
-                AddressArithmetic::SignExtended { word, outer_offset: wrap(element.width, outer_offset.wrapping_add(self.offset)) },
-            ),
+            (AddressArithmetic::Native, AddressArithmetic::SignExtended { word, outer_offset }) => {
+                if self.stride.is_some() {
+                    return None;
+                }
+                (element.offset,
+                    AddressArithmetic::SignExtended { word, outer_offset: wrap(element.width, outer_offset.wrapping_add(self.offset)) })
+            }
             (AddressArithmetic::SignExtended { word, .. }, AddressArithmetic::Native) => {
                 (wrap(word, element.offset.wrapping_add(self.offset)), self.arithmetic)
             }
@@ -114,7 +127,18 @@ impl MemoryRegion {
             }
             (AddressArithmetic::SignExtended { .. }, AddressArithmetic::SignExtended { .. }) => return None,
         };
-        Some(Self { base: element.base, offset, arithmetic, stride: Some(element.stride), ..self }.folded())
+        let stride = match self.stride {
+            None => element.stride,
+            Some(own) => {
+                let step = gcd(own.step.unsigned_abs(), element.stride.step.unsigned_abs());
+                let index_bounds = match (own.index_bounds, element.stride.index_bounds) {
+                    (Some((a, b)), Some((c, d))) if own.step == element.stride.step => a.checked_add(c).zip(b.checked_add(d)),
+                    (Some(_) | None, Some(_) | None) => None,
+                };
+                Stride { step: i64::try_from(step).ok()?, index_bounds }
+            }
+        };
+        Some(Self { base: element.base, offset, arithmetic, stride: Some(stride), ..self }.folded())
     }
 
     /// Fold a strided global's inner displacement into its base constant, as
@@ -240,7 +264,7 @@ pub struct FixedReturnCoverage {
     bounded: Option<(bool, bool, bool)>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
     pub register_inputs: BTreeSet<RegId>,
@@ -310,6 +334,12 @@ pub struct Effects {
     /// `parameter_accesses` omits witnesses: a delegated walk stopped at its
     /// dedicated budget here or in an observed callee, or the export cap applied.
     pub parameter_accesses_truncated: bool,
+    /// A memory effect here (a region, an unknown or device flag, a delegated
+    /// witness) comes from a callee summary restricted to an entry constant
+    /// whose branch decision was followed through a private frame spill: it
+    /// holds under the opt-in private-stack value contract. The register
+    /// facts never do ([`Self::memory_over`]).
+    pub guarded: bool,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -364,7 +394,7 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            parameter_accesses, parameter_accesses_truncated, ..
+            parameter_accesses, parameter_accesses_truncated, guarded, ..
         } = self;
         let bounded = |regions: BTreeSet<_>, unknown| {
             if regions.len() > PROPAGATED_REGIONS {
@@ -387,11 +417,51 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            guarded,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
             ..Self::default()
         }
+    }
+
+    /// This summary's memory effects with every other fact of `generic`, the
+    /// summary of the whole body this one covers a part of. A restriction
+    /// made under a contract the generic summary does not rest on may narrow
+    /// only what [`Self::guarded`] marks; registers, control transfers and
+    /// return closure stay those proved for every activation.
+    pub fn memory_over(self, generic: &Self) -> Self {
+        let fixed_return = generic.fixed_return.map(|fixed| FixedReturnCoverage {
+            bounded: fixed.bounded.map(|(indirect, ..)| {
+                let (_, read, write) = self.coverage_for(Some(fixed.bit));
+                (indirect, read, write)
+            }),
+            ..fixed
+        });
+        Self {
+            memory_reads: self.memory_reads,
+            memory_writes: self.memory_writes,
+            unknown_memory_read: self.unknown_memory_read,
+            unknown_memory_write: self.unknown_memory_write,
+            device_read: self.device_read,
+            device_write: self.device_write,
+            parameter_accesses: self.parameter_accesses,
+            parameter_accesses_truncated: self.parameter_accesses_truncated,
+            guarded: true,
+            fixed_return,
+            ..generic.clone()
+        }
+    }
+
+    /// Name this function's own witness sites by `blocks[n]` instead of block
+    /// `n`: a summary of a sliced body, in the numbering of the whole one.
+    pub fn relabel_leaf_blocks(&mut self, function: Address, blocks: &[BlockId]) {
+        self.parameter_accesses = std::mem::take(&mut self.parameter_accesses).into_iter().map(|(mut access, distance)| {
+            if access.leaf.function == function && let Some(block) = blocks.get(access.leaf.site.0 as usize) {
+                access.leaf.site.0 = block.0;
+            }
+            (access, distance)
+        }).collect();
     }
 
     /// Parameter-access witnesses [`Self::for_import`] omits under the
@@ -449,12 +519,20 @@ impl Work {
     }
 }
 
+/// Where a value came from, as an address form. With `step == 0` it is one
+/// exact displacement from `base`. Otherwise it is some member of the
+/// progression `base + offset + step * k` over every integer `k`, the sum
+/// taken where the arithmetic takes its inner sum (natively modulo `width`,
+/// or in the low word before the sign extension): a description of every
+/// value the SSA value can hold, with no index, bound or extent. A global
+/// base keeps its displacement folded into the address, as regions do.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Location {
     base: RegionBase,
     offset: i64,
     arithmetic: AddressArithmetic,
     width: Width,
+    step: u64,
 }
 
 /// A call argument whose value is one element address of a strided sequence:
@@ -478,6 +556,21 @@ fn signed(width: Width, value: u64) -> i64 {
     ((value << shift) as i64) >> shift
 }
 
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// A progression's step in `width`: the multiples of a step and of its
+/// negation are the same set, so the smaller magnitude names it. Zero if the
+/// step vanishes in that width.
+fn step_in(width: Width, step: u64) -> u64 {
+    let step = step & mask(width);
+    step.min(step.wrapping_neg() & mask(width))
+}
+
 impl Location {
     fn new(base: RegionBase, width: Width) -> Self {
         Self {
@@ -485,31 +578,41 @@ impl Location {
             offset: 0,
             arithmetic: AddressArithmetic::Native,
             width,
+            step: 0,
+        }
+    }
+
+    /// The multiples of `factor` modulo `width`: all that is known of a
+    /// product whose other operand is not. A unit factor says nothing.
+    fn multiples(width: Width, factor: u64) -> Option<Self> {
+        let step = step_in(width, factor);
+        match step {
+            0 => Some(Self::new(RegionBase::Global(0), width)),
+            1 => None,
+            _ => Some(Self { step, ..Self::new(RegionBase::Global(0), width) }),
         }
     }
 
     fn constant(self) -> Option<u64> {
-        if let RegionBase::Global(address) = self.base {
-            Some(address)
-        } else {
-            None
+        match self.base {
+            RegionBase::Global(address) if self.step == 0 => Some(address),
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+            | RegionBase::Loaded(_) => None,
         }
     }
 
     fn shift(self, amount: i64) -> Self {
-        if let RegionBase::Global(address) = self.base {
-            return Self::new(
-                RegionBase::Global(address.wrapping_add(amount as u64) & mask(self.width)),
-                self.width,
-            );
-        }
         let add = |offset: i64| signed(self.width, offset.wrapping_add(amount) as u64);
-        match self.arithmetic {
-            AddressArithmetic::Native => Self {
+        match (self.base, self.arithmetic) {
+            (RegionBase::Global(address), AddressArithmetic::Native) => Self {
+                base: RegionBase::Global(address.wrapping_add(amount as u64) & mask(self.width)),
+                ..self
+            },
+            (_, AddressArithmetic::Native) => Self {
                 offset: add(self.offset),
                 ..self
             },
-            AddressArithmetic::SignExtended { word, outer_offset } => Self {
+            (_, AddressArithmetic::SignExtended { word, outer_offset }) => Self {
                 arithmetic: AddressArithmetic::SignExtended {
                     word,
                     outer_offset: add(outer_offset),
@@ -519,6 +622,72 @@ impl Location {
         }
     }
 
+    /// The product with a constant, where the form allows it: a progression
+    /// from a constant scales termwise.
+    fn scale(self, factor: u64) -> Option<Self> {
+        let RegionBase::Global(address) = self.base else { return None };
+        if self.arithmetic != AddressArithmetic::Native {
+            return None;
+        }
+        Some(Self {
+            base: RegionBase::Global(address.wrapping_mul(factor) & mask(self.width)),
+            step: step_in(self.width, self.step.wrapping_mul(factor)),
+            ..self
+        })
+    }
+
+    /// The sum with `other`, when one of the two is a progression from a
+    /// constant: its members move the other's displacement, and its step
+    /// joins the other's. A step added to a sign-extended value would be
+    /// outside the extension, where no form puts one.
+    fn sum(self, other: Self) -> Option<Self> {
+        let absolute = |loc: Self| match loc.base {
+            RegionBase::Global(address) if loc.arithmetic == AddressArithmetic::Native => Some(address),
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+            | RegionBase::Loaded(_) => None,
+        };
+        let (pointer, amount, step) = match (absolute(other), absolute(self)) {
+            (Some(amount), _) => (self, amount, other.step),
+            (None, Some(amount)) => (other, amount, self.step),
+            (None, None) => return None,
+        };
+        if pointer.width != other.width || pointer.width != self.width
+            || (step != 0 && pointer.arithmetic != AddressArithmetic::Native)
+        {
+            return None;
+        }
+        Some(Self { step: gcd(pointer.step, step), ..pointer.shift(amount as i64) })
+    }
+
+    /// The smallest progression from this location's own anchor that holds
+    /// both; `None` when no one base, arithmetic and width describes both.
+    /// Sound over the integers, so in any modulus: the steps and the distance
+    /// between the two anchors are all multiples of the result's step.
+    fn join(self, other: Self) -> Option<Self> {
+        if self == other {
+            return Some(self);
+        }
+        if self.width != other.width || self.arithmetic != other.arithmetic {
+            return None;
+        }
+        let distance = match (self.base, other.base) {
+            (RegionBase::Global(a), RegionBase::Global(b)) => {
+                // A global's displacement is in its address: for a
+                // sign-extended sum, in the word the sum is taken in.
+                let inner = |address: u64| match self.arithmetic {
+                    AddressArithmetic::Native => address,
+                    AddressArithmetic::SignExtended { word, .. } => address & mask(word),
+                };
+                inner(a).abs_diff(inner(b))
+            }
+            (a, b) if a == b => self.offset.abs_diff(other.offset),
+            (RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
+                | RegionBase::Loaded(_), _) => return None,
+        };
+        let step = gcd(gcd(self.step, other.step), distance);
+        (step != 0).then_some(Self { step, ..self })
+    }
+
     fn truncate(self, width: Width) -> Option<Self> {
         if width == self.width {
             return Some(self);
@@ -526,28 +695,41 @@ impl Location {
         if width > self.width {
             return None;
         }
+        let step = step_in(width, self.step);
         if let RegionBase::Global(address) = self.base {
-            return Some(Self::new(RegionBase::Global(address & mask(width)), width));
+            // Sign-extended only as a progression: below the word it is the
+            // plain sum again, above it the word and its extension are kept.
+            return Some(match self.arithmetic {
+                AddressArithmetic::SignExtended { word, outer_offset } if width > word => Self {
+                    base: RegionBase::Global(address & mask(width)),
+                    arithmetic: AddressArithmetic::SignExtended { word, outer_offset: signed(width, outer_offset as u64) },
+                    width,
+                    ..self
+                },
+                AddressArithmetic::SignExtended { outer_offset, .. } => Self {
+                    step,
+                    ..Self::new(RegionBase::Global(address.wrapping_add(outer_offset as u64) & mask(width)), width)
+                },
+                AddressArithmetic::Native => Self { step, ..Self::new(RegionBase::Global(address & mask(width)), width) },
+            });
         }
-        let (offset, arithmetic) = match self.arithmetic {
-            AddressArithmetic::Native => (signed(width, self.offset as u64), self.arithmetic),
-            AddressArithmetic::SignExtended { word, outer_offset } if width <= word => (
-                signed(width, self.offset.wrapping_add(outer_offset) as u64),
-                AddressArithmetic::Native,
-            ),
-            AddressArithmetic::SignExtended { word, outer_offset } => (
-                self.offset,
-                AddressArithmetic::SignExtended {
+        Some(match self.arithmetic {
+            AddressArithmetic::Native => Self { width, offset: signed(width, self.offset as u64), step, ..self },
+            AddressArithmetic::SignExtended { word, outer_offset } if width <= word => Self {
+                width,
+                offset: signed(width, self.offset.wrapping_add(outer_offset) as u64),
+                arithmetic: AddressArithmetic::Native,
+                step,
+                ..self
+            },
+            AddressArithmetic::SignExtended { word, outer_offset } => Self {
+                width,
+                arithmetic: AddressArithmetic::SignExtended {
                     word,
                     outer_offset: signed(width, outer_offset as u64),
                 },
-            ),
-        };
-        Some(Self {
-            width,
-            offset,
-            arithmetic,
-            ..self
+                ..self
+            },
         })
     }
 
@@ -558,14 +740,25 @@ impl Location {
         if width < self.width || width.bits() > 64 {
             return None;
         }
-        if let RegionBase::Global(address) = self.base {
-            return Some(Self::new(
-                RegionBase::Global(signed(self.width, address) as u64 & mask(width)),
-                width,
-            ));
+        if let RegionBase::Global(address) = self.base
+            && self.arithmetic == AddressArithmetic::Native
+        {
+            // One constant extends to one constant. A progression wraps in
+            // the word it is summed in, so the extension stays around the sum.
+            let extended = Self::new(RegionBase::Global(signed(self.width, address) as u64 & mask(width)), width);
+            return Some(if self.step == 0 {
+                extended
+            } else {
+                Self {
+                    arithmetic: AddressArithmetic::SignExtended { word: self.width, outer_offset: 0 },
+                    step: self.step,
+                    ..extended
+                }
+            });
         }
         if let RegionBase::Loaded(cell) = self.base
-            && cell.width == self.width && self.offset == 0 && self.arithmetic == AddressArithmetic::Native
+            && cell.width == self.width && self.offset == 0 && self.step == 0
+            && self.arithmetic == AddressArithmetic::Native
         {
             // The extended word is the loaded pointer itself (see `RegionBase::Loaded`).
             return Some(Self { width, ..self });
@@ -578,14 +771,24 @@ impl Location {
             AddressArithmetic::SignExtended { outer_offset: 0, .. } => self.arithmetic,
             AddressArithmetic::SignExtended { .. } => return None,
         };
+        // A global is spelled at the address width, extended from its word.
+        let base = match (self.base, arithmetic) {
+            (RegionBase::Global(address), AddressArithmetic::SignExtended { word, .. }) => {
+                RegionBase::Global(signed(word, address) as u64 & mask(width))
+            }
+            (base, AddressArithmetic::Native | AddressArithmetic::SignExtended { .. }) => base,
+        };
         Some(Self {
+            base,
             width,
             arithmetic,
             ..self
         })
     }
 
+    /// The region an exact location names, with the index term of the access.
     fn region(self, width: Width, stride: Option<Stride>) -> MemoryRegion {
+        debug_assert_eq!(self.step, 0, "a progression is not one address");
         MemoryRegion {
             base: self.base,
             offset: self.offset,
@@ -596,10 +799,45 @@ impl Location {
         }
     }
 
-    /// This location, relative to a register, once that register holds `base`.
+    /// The region an access at this address touches: one address, or any
+    /// member of the progression, with no bound on which.
+    fn access(self, width: Width) -> MemoryRegion {
+        if self.step == 0 {
+            return self.region(width, None);
+        }
+        let Element { base, offset, arithmetic, width: address_width, stride } = self.element();
+        MemoryRegion { base, offset, arithmetic, address_width, width, stride: Some(stride) }
+    }
+
+    /// A progression as the element address of an unbounded strided sequence.
+    fn element(self) -> Element {
+        Element {
+            base: self.base,
+            offset: self.offset,
+            arithmetic: self.arithmetic,
+            width: self.width,
+            stride: Stride { step: signed(self.width, self.step), index_bounds: None },
+        }
+    }
+
+    /// This exact location, relative to a register, once that register holds
+    /// the exact location `base`.
     fn at(self, base: Self) -> Option<Self> {
+        if self.step != 0 || base.step != 0 {
+            return None;
+        }
         let region = self.region(Width::B8, None).at(base)?;
-        Some(Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width })
+        Some(Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width, step: 0 })
+    }
+
+    /// A progression whose constant anchor is below its step: a residue of
+    /// scaling, not an address anything was based at.
+    fn residue(self) -> bool {
+        match (self.base, self.arithmetic) {
+            (RegionBase::Global(address), AddressArithmetic::Native) => address < self.step,
+            (RegionBase::Global(address), AddressArithmetic::SignExtended { word, .. }) => address & mask(word) < self.step,
+            (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_), _) => false,
+        }
     }
 }
 
@@ -643,26 +881,58 @@ impl State {
     }
 }
 
+/// Changes one block parameter or register may go through at one block entry
+/// before its origin is given up. A progression's step only ever shrinks to a
+/// proper divisor, so the joins end on their own; this keeps the revisits of
+/// a block few whatever the constants are.
+const MAX_REFINEMENTS: u8 = 4;
+
 struct Entry {
     state: State,
     params: Vec<Option<Location>>,
+    /// Joins that changed each parameter, and each register, so far.
+    refined: (Vec<u8>, HashMap<RegId, u8>),
 }
 
 impl Entry {
+    fn new(state: State, params: Vec<Option<Location>>) -> Self {
+        Self { refined: (vec![0; params.len()], HashMap::new()), state, params }
+    }
+
     fn merge(&mut self, state: &State, params: impl Iterator<Item = Option<Location>>) -> bool {
-        // A location is a proof only if all incoming values agree. Do not recover
-        // it from an arbitrary reaching definition or a reversed type-sketch edge.
-        let old = (self.state.regs.len(), self.state.overwritten.len());
-        self.state
-            .regs
-            .retain(|reg, loc| state.regs.get(reg) == Some(loc));
+        // A location is a proof only if it holds on every incoming edge: the
+        // same exact displacement, or a progression that has every incoming
+        // value. Do not recover it from an arbitrary reaching definition or a
+        // reversed type-sketch edge.
+        let mut changed = false;
+        let (param_counts, register_counts) = &mut self.refined;
+        self.state.regs.retain(|reg, loc| {
+            let joined = state.regs.get(reg).and_then(|&next| loc.join(next));
+            if joined == Some(*loc) {
+                return true;
+            }
+            changed = true;
+            let count = register_counts.entry(*reg).or_default();
+            *count += 1;
+            match joined.filter(|_| *count <= MAX_REFINEMENTS) {
+                Some(wider) => {
+                    *loc = wider;
+                    true
+                }
+                None => false,
+            }
+        });
+        let overwritten = self.state.overwritten.len();
         self.state
             .overwritten
             .retain(|reg| state.overwritten.contains(reg));
-        let mut changed = old != (self.state.regs.len(), self.state.overwritten.len());
-        for (prior, next) in self.params.iter_mut().zip(params) {
-            if prior.is_some() && *prior != next {
-                *prior = None;
+        changed |= overwritten != self.state.overwritten.len();
+        for ((prior, count), next) in self.params.iter_mut().zip(param_counts).zip(params) {
+            let Some(current) = *prior else { continue };
+            let joined = next.and_then(|next| current.join(next));
+            if joined != Some(current) {
+                *count += 1;
+                *prior = joined.filter(|_| *count <= MAX_REFINEMENTS);
                 changed = true;
             }
         }
@@ -721,12 +991,25 @@ fn result(
             } else {
                 amount
             }))
-        } else if !subtract {
-            Some(rhs.shift((lhs.constant()? as i64).wrapping_add(carry)))
+        } else if let Some(amount) = lhs.constant().filter(|_| !subtract) {
+            Some(rhs.shift((amount as i64).wrapping_add(carry)))
+        } else if subtract {
+            // Only a progression from a constant has a negation of its own form.
+            let RegionBase::Global(address) = rhs.base else { return None };
+            if rhs.arithmetic != AddressArithmetic::Native {
+                return None;
+            }
+            let negated = Location { base: RegionBase::Global(address.wrapping_neg() & mask(rhs.width)), ..rhs };
+            Some(lhs.sum(negated)?.shift(carry.wrapping_neg()))
         } else {
-            None
+            Some(lhs.sum(rhs)?.shift(carry))
         }
     };
+    // What a product with a constant can be, whatever the other operand is.
+    let product = |other: Option<Location>, factor: u64| {
+        other.and_then(|loc| loc.scale(factor)).or_else(|| Location::multiples(width, factor))
+    };
+    let constant = |i: usize| arg(i).and_then(Location::constant);
     match &inst.op {
         Op::Const(bits) => literal(bits),
         Op::ReadReg(reg, _) => state.regs.get(reg).copied().filter(|loc| loc.width == width),
@@ -741,6 +1024,13 @@ fn result(
         {
             arg(0)
         }
+        Op::Binary(Binary::Shl) if constant(0).is_none() && constant(1).is_some() => {
+            // L1 shifts yield zero at counts of the width and above.
+            let count = constant(1)?;
+            product(arg(0), if count < u64::from(width.bits()) { 1 << count } else { 0 })
+        }
+        Op::Binary(Binary::Mul) if constant(0).is_none() && constant(1).is_some() => product(arg(0), constant(1)?),
+        Op::Binary(Binary::Mul) if constant(1).is_none() && constant(0).is_some() => product(arg(1), constant(0)?),
         Op::Binary(_) => {
             let fact = |i| {
                 let loc = arg(i)?;
@@ -756,7 +1046,7 @@ fn result(
                 arg(if cond == 0 { 2 } else { 1 })
             } else {
                 let (yes, no) = (arg(1)?, arg(2)?);
-                (yes == no).then_some(yes)
+                yes.join(no)
             }
         }
         Op::Trunc(_) | Op::Extract { lo: 0, .. } => arg(0)?.truncate(width),
@@ -877,10 +1167,7 @@ fn origins(
     state
         .regs
         .insert(abi.stack_pointer, Location::new(RegionBase::Stack, width));
-    entries[0] = Some(Entry {
-        state,
-        params: Vec::new(),
-    });
+    entries[0] = Some(Entry::new(state, Vec::new()));
     let mut state = State::default();
     let mut scratch = Vec::new();
     while let Some(block) = work.pop() {
@@ -929,10 +1216,7 @@ fn origins(
             let changed = if let Some(next) = &mut entries[dest] {
                 next.merge(&state, params)
             } else {
-                let mut next = Entry {
-                    state: State::default(),
-                    params: params.collect(),
-                };
+                let mut next = Entry::new(State::default(), params.collect());
                 next.state.copy_from(&state);
                 entries[dest] = Some(next);
                 true
@@ -947,8 +1231,53 @@ fn origins(
 
 enum Callee<'a> {
     Resident(usize),
-    Imported(Address),
+    /// A callee summarized in an earlier region, with the entry constant this
+    /// site proves when the callee has a summary for exactly that constant.
+    Imported(Address, Option<Key>),
     Stateful(&'a Effects),
+}
+
+/// Summaries of one callee each for one exact entry constant: the effects of
+/// the part of its body an activation entered with that register value can
+/// reach. Sound only at a call site that proves the constant.
+pub type Variants = BTreeMap<Address, BTreeMap<Key, Effects>>;
+
+/// The summaries a region imports: one per callee for any entry state, and
+/// the [`Variants`] a call site may select instead.
+#[derive(Clone, Copy)]
+struct Imports<'a> {
+    generic: &'a BTreeMap<Address, Effects>,
+    variants: Option<&'a Variants>,
+}
+
+impl<'a> Imports<'a> {
+    fn get(self, callee: Address, key: Option<Key>) -> Option<&'a Effects> {
+        key.and_then(|key| self.variants?.get(&callee)?.get(&key)).or_else(|| self.generic.get(&callee))
+    }
+
+    /// The summary of an imported call; the call was built against these imports.
+    fn of(self, callee: Address, key: Option<Key>) -> &'a Effects {
+        self.get(callee, key).expect("an imported call has a summary")
+    }
+
+    fn proved(self, callee: Address, ranges: &ValueAnalysis, block: BlockId) -> Option<Key> {
+        proved_variant(self.variants?, callee, ranges, block)
+    }
+}
+
+/// The entry constant the call ending `block` proves in `ranges`, among those
+/// `callee` has a summary for: the first such register in key order. The
+/// constant is the register's value at the call terminator, which is the
+/// callee's entry value.
+pub fn proved_variant(variants: &Variants, callee: Address, ranges: &ValueAnalysis, block: BlockId) -> Option<Key> {
+    let keys = variants.get(&callee)?;
+    let mut last = None;
+    keys.keys().find_map(|&Key(reg, ..)| {
+        if last.replace(reg) == Some(reg) {
+            return None;
+        }
+        Key::at(ranges, block, reg).filter(|key| keys.contains_key(key))
+    })
 }
 
 struct Call<'a> {
@@ -1005,7 +1334,7 @@ fn local<'a>(
     analysis: &'a Analysis,
     abi: &Abi<'_>,
     indices: &BTreeMap<Address, usize>,
-    imports: Option<&BTreeMap<Address, Effects>>,
+    imports: Option<Imports<'_>>,
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
     dead: &BTreeSet<(Address, BlockId)>,
@@ -1060,6 +1389,20 @@ fn local<'a>(
         ..Effects::default()
     };
     effects.preserved_registers.clone_from(&frame.preserved_registers);
+    // An unmodeled instruction below a call may come back with another stack
+    // pointer: in the blocks past such a call, the offset frame recovery
+    // recorded for a slot access places nothing.
+    let mut adrift = vec![false; f.blocks.len()];
+    let mut pending: Vec<_> = f.blocks.iter().enumerate()
+        .filter(|&(n, _)| analysis.unmodeled_calls.contains(&(key, BlockId(n as u32)))).map(|(n, _)| n).collect();
+    while let Some(n) = pending.pop() {
+        for edge in f.blocks[n].term.edges() {
+            let next = edge.block.0 as usize;
+            if !std::mem::replace(&mut adrift[next], true) {
+                pending.push(next);
+            }
+        }
+    }
     let mut calls = Vec::new();
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
         let Some(Entry { mut state, .. }) = entry else {
@@ -1136,10 +1479,14 @@ fn local<'a>(
             let input = ranges
                 .operand(block, arg)
                 .ok_or("missing operand in effect value analysis")?;
+            // One exact address first; then the indexed form of the access,
+            // which may bound its index; then any progression the address is
+            // confined to, which bounds nothing.
+            let described = operand(&values, arg);
             let addr = singleton(input)
-                .or_else(|| operand(&values, arg))
+                .or_else(|| described.filter(|loc| loc.step == 0))
                 .or_else(|| {
-                    let offset = *stack.get(&site)?;
+                    let offset = *stack.get(&site).filter(|_| !adrift[n])?;
                     (input.width() == abi.pointer_width).then(|| {
                         Location::new(RegionBase::Stack, input.width()).shift(offset)
                     })
@@ -1163,7 +1510,8 @@ fn local<'a>(
                     }),
                 }
                 .at(base)
-            });
+            }).or_else(|| confined(input, access.width))
+                .or_else(|| described.filter(|loc| !loc.residue()).map(|loc| loc.access(access.width)));
             insert_region(regions, unknown, region, usize::MAX);
             if let Some(sources) = sources
                 && let Some(region) = region
@@ -1213,8 +1561,8 @@ fn local<'a>(
                 let callee = target.and_then(|target| {
                     let callee = if let Some(&callee) = indices.get(&target) {
                         Callee::Resident(callee)
-                    } else if imports.is_some_and(|imports| imports.contains_key(&target)) {
-                        Callee::Imported(target)
+                    } else if let Some(imports) = imports.filter(|imports| imports.generic.contains_key(&target)) {
+                        Callee::Imported(target, imports.proved(target, ranges, block))
                     } else {
                         let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
                         if record.callee != target { return None }
@@ -1227,31 +1575,41 @@ fn local<'a>(
                     state.regs.retain(|reg, _| *reg == abi.stack_pointer || inputs.contains_key(reg));
                     let arguments = analysis.strided_arguments.get(&(key, block)).map_or(&[][..], Vec::as_slice);
                     budget.spend(arguments.len())?;
-                    let elements = arguments.iter().filter_map(|argument| {
-                        if state.regs.contains_key(&argument.register) || !inputs.contains_key(&argument.register) {
+                    let mut elements: HashMap<RegId, Element> = arguments.iter().filter_map(|argument| {
+                        if state.regs.get(&argument.register).is_some_and(|loc| loc.step == 0)
+                            || !inputs.contains_key(&argument.register)
+                        {
                             return None;
                         }
                         let base = match argument.constant_base {
                             Some(address) => Location::new(RegionBase::Global(address), abi.pointer_width),
                             None => operand(&values, &argument.base)?,
                         };
-                        let stride = Stride { step: argument.stride, index_bounds: argument.count_bound };
                         let element = MemoryRegion {
                             base: base.base,
                             offset: argument.offset,
                             arithmetic: argument.arithmetic,
                             address_width: abi.pointer_width,
                             width: Width::B8,
-                            stride: Some(stride),
+                            stride: Some(Stride { step: argument.stride, index_bounds: argument.count_bound }),
                         }.at(base)?;
                         Some((argument.register, Element {
                             base: element.base,
                             offset: element.offset,
                             arithmetic: element.arithmetic,
                             width: element.address_width,
-                            stride,
+                            stride: element.stride?,
                         }))
                     }).collect();
+                    // A register confined to a progression passes an element of
+                    // an unbounded sequence, where no indexed form says more.
+                    // The call keeps exact locations only.
+                    state.regs.retain(|&reg, loc| {
+                        if loc.step != 0 && !loc.residue() {
+                            elements.entry(reg).or_insert_with(|| loc.element());
+                        }
+                        loc.step == 0
+                    });
                     calls.push(Call {
                         block, target, callee, state, elements,
                         token: analysis.calls[&(key, block)].return_token_bit,
@@ -1285,6 +1643,45 @@ fn local<'a>(
         .filter_map(|(id, def)| Some((id, def.current?.constant()?)))
         .collect();
     Ok((effects, calls))
+}
+
+/// Low address bits a range-confined region may treat as one residue.
+const MAX_RESIDUE_BITS: u32 = 16;
+
+/// The region of an access whose address the value analysis confines to a
+/// short unsigned range, with whatever low bits it knows: the members of that
+/// range in their residue class, as elements from the first one. A proved
+/// fact about the address, whatever computed it, so a signed or masked
+/// selector into a table needs no index of its own. The range must be shorter
+/// than its own start and than 1/256 of the address space, the size of an
+/// object rather than a statement about high address bits.
+fn confined(address: AbsVal, width: Width) -> Option<MemoryRegion> {
+    let bits = address.width();
+    let (lo, hi) = address.unsigned()?;
+    let (zero, one) = address.known_bits()?;
+    let known = (zero | one).trailing_ones().min(MAX_RESIDUE_BITS);
+    if known >= u32::from(bits.bits()) {
+        return None;
+    }
+    let step = 1u64 << known;
+    let residue = one & (step - 1);
+    // The first and last members of the class inside the range.
+    let first = lo.checked_add(residue.wrapping_sub(lo) & (step - 1))?;
+    let last = hi.checked_sub(hi.wrapping_sub(residue) & (step - 1))?;
+    let span = last.checked_sub(first)?;
+    if span >= first || span > mask(bits) >> 8 {
+        return None;
+    }
+    // One member is one address.
+    let stride = if span == 0 { None } else { Some(Stride { step: i64::try_from(step).ok()?, index_bounds: Some((0, span >> known)) }) };
+    Some(MemoryRegion {
+        base: RegionBase::Global(first),
+        offset: 0,
+        arithmetic: AddressArithmetic::Native,
+        address_width: bits,
+        width,
+        stride,
+    })
 }
 
 fn insert_region(
@@ -1394,6 +1791,7 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_call, from.unknown_call);
     changed |= add_flag(&mut into.unknown_memory_read, unknown_read);
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
+    changed |= add_flag(&mut into.guarded, from.guarded);
     for &read in &from.memory_reads {
         changed |= insert_region(
             &mut into.memory_reads,
@@ -1493,10 +1891,64 @@ pub fn summarize_region(
     sources: &BTreeMap<Address, Provenance>,
     limits: DelegationLimits,
 ) -> Result<RegionEffects, String> {
+    summarize_region_with_variants(functions, analysis, abi, imports, None, transfers, sources, limits)
+}
+
+/// As [`summarize_region`]. A direct call whose site proves an entry constant
+/// its callee has a summary for in `variants` uses that summary in place of
+/// the callee's generic one: its footprint, flags, register effects and
+/// parameter-access witnesses are those of the callee's reachable part.
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_region_with_variants(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    imports: &BTreeMap<Address, Effects>,
+    variants: Option<&Variants>,
+    transfers: &Transfers,
+    sources: &BTreeMap<Address, Provenance>,
+    limits: DelegationLimits,
+) -> Result<RegionEffects, String> {
+    region(functions, analysis, abi, Imports { generic: imports, variants }, transfers, sources, limits, true)
+}
+
+/// The summary of the one function in `functions` as later regions import it:
+/// a callee sliced to what one exact entry constant reaches, analyzed alone
+/// under that constant, every call in it to an import. Its delegated walk
+/// forwards the callees' parameter accesses into its own entry frame and
+/// grounds nothing: a variant is exported, never recorded as a row.
+pub fn summarize_variant(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    imports: &BTreeMap<Address, Effects>,
+    variants: Option<&Variants>,
+    sources: &BTreeMap<Address, Provenance>,
+    limits: DelegationLimits,
+) -> Result<Effects, String> {
+    let imports = Imports { generic: imports, variants };
+    let mut summarized = region(functions, analysis, abi, imports, &Transfers::default(), sources, limits, false)?.effects;
+    match (summarized.pop_first(), summarized.is_empty()) {
+        (Some((_, effects)), true) => Ok(effects.for_import()),
+        (Some(_) | None, _) => Err("a variant summarizes exactly one function".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn region(
+    functions: &BTreeMap<Address, Function>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    imports: Imports<'_>,
+    transfers: &Transfers,
+    sources: &BTreeMap<Address, Provenance>,
+    limits: DelegationLimits,
+    grounded: bool,
+) -> Result<RegionEffects, String> {
     let Run { mut effects, calls, components, component } =
         summarize_impl(functions, analysis, abi, Some(imports), transfers, Some(sources), MemoryContract::Normal)?;
     let imported = |predicate: fn(&Effects) -> bool| calls.iter().flatten()
-        .any(|call| matches!(call.callee, Callee::Imported(addr) if predicate(&imports[&addr])));
+        .any(|call| matches!(call.callee, Callee::Imported(addr, key) if predicate(imports.of(addr, key))));
     let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())
         || imported(|e| !e.parameter_accesses.is_empty());
     // A truncated import must be walked even when empty, so callers inherit its
@@ -1505,10 +1957,14 @@ pub fn summarize_region(
     let addresses: Vec<_> = functions.keys().copied().collect();
     // Grounding and walks spend only this pool: delegated evidence is optional.
     let mut pool = Budget(limits.region_work);
-    let (globals, ground) = globals::aggregate_with_call_cells(
-        analysis, functions, &effects,
-        (has_leaf && calls.iter().any(|c| !c.is_empty())).then_some(&mut pool),
-    );
+    let (globals, ground) = if grounded {
+        globals::aggregate_with_call_cells(
+            analysis, functions, &effects,
+            (has_leaf && calls.iter().any(|c| !c.is_empty())).then_some(&mut pool),
+        )
+    } else {
+        (Globals::default(), Some(CellGround::default()))
+    };
     let mut delegation_truncated = BTreeMap::new();
     let ground = ground.unwrap_or_else(|| {
         // Without grounding no delegated witness can name its pointer cell.
@@ -1583,7 +2039,7 @@ pub fn summarize_region(
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Node {
     Resident(usize),
-    Imported(Address),
+    Imported(Address, Option<Key>),
 }
 
 /// Composed forwarding from a walked function's entry registers to the entry
@@ -1612,7 +2068,7 @@ type Expansion = (usize, Box<[usize]>);
 /// one at no greater distance, so the witnesses are exactly those of the paths.
 struct Delegation<'a, 'call> {
     analysis: &'a Analysis,
-    imports: &'a BTreeMap<Address, Effects>,
+    imports: Imports<'a>,
     calls: &'a [Vec<Call<'call>>],
     addresses: &'a [Address],
     effects: &'a BTreeMap<Address, Effects>,
@@ -1672,8 +2128,8 @@ impl Delegation<'_, '_> {
         match call.callee {
             Callee::Resident(callee) if self.eligible[callee] && !seen[callee]
                 && self.effects[&self.addresses[callee]].mode_matches(call.token) => Some(Node::Resident(callee)),
-            Callee::Imported(addr) if self.imports[&addr].mode_matches(call.token) => Some(Node::Imported(addr)),
-            Callee::Resident(_) | Callee::Imported(_) | Callee::Stateful(_) => None,
+            Callee::Imported(addr, key) if self.imports.of(addr, key).mode_matches(call.token) => Some(Node::Imported(addr, key)),
+            Callee::Resident(_) | Callee::Imported(..) | Callee::Stateful(_) => None,
         }
     }
 
@@ -1683,7 +2139,7 @@ impl Delegation<'_, '_> {
         self.budget.spend(1)?;
         let member = match node {
             Node::Resident(callee) if self.component[callee] == self.component[self.root] => Some(callee),
-            Node::Resident(_) | Node::Imported(_) => None,
+            Node::Resident(_) | Node::Imported(..) => None,
         };
         // Only members of the root's SCC can be blocked below; other callees just
         // contribute their export, which no path state changes.
@@ -1718,9 +2174,10 @@ impl Delegation<'_, '_> {
                 self.tainted |= callee.parameter_accesses_truncated;
                 self.observe(callee, &projection, depth, false)
             }
-            Node::Imported(addr) => {
-                self.tainted |= imports[&addr].parameter_accesses_truncated;
-                self.observe(&imports[&addr], &projection, depth, false)
+            Node::Imported(addr, key) => {
+                let callee = imports.of(addr, key);
+                self.tainted |= callee.parameter_accesses_truncated;
+                self.observe(callee, &projection, depth, false)
             }
         }
     }
@@ -1825,7 +2282,7 @@ fn summarize_impl<'a>(
     functions: &BTreeMap<Address, Function>,
     analysis: &'a Analysis,
     abi: &Abi<'_>,
-    imports: Option<&BTreeMap<Address, Effects>>,
+    imports: Option<Imports<'_>>,
     transfers: &Transfers,
     sources: Option<&BTreeMap<Address, Provenance>>,
     memory: MemoryContract,
@@ -1852,7 +2309,7 @@ fn summarize_impl<'a>(
         register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory, exits, |block| {
                 match sites.next_if(|call| call.block == block).map(|call| &call.callee) {
                     Some(Callee::Resident(i)) => registers::Target::Resident(*i),
-                    Some(Callee::Imported(a)) => registers::Target::Imported(&imports.expect("imported call")[a]),
+                    Some(&Callee::Imported(a, key)) => registers::Target::Imported(imports.expect("imported call").of(a, key)),
                     Some(Callee::Stateful(e)) => registers::Target::Footprint(e),
                     None => registers::Target::Unknown,
                 }
@@ -1889,7 +2346,7 @@ fn summarize_impl<'a>(
         .iter()
         .map(|sites| sites.iter().filter_map(|site| match site.callee {
             Callee::Resident(i) => Some(i),
-            Callee::Imported(_) | Callee::Stateful(_) => None,
+            Callee::Imported(..) | Callee::Stateful(_) => None,
         }).collect())
         .collect();
     let components = callee_first(&edges);
@@ -1918,8 +2375,8 @@ fn summarize_impl<'a>(
             let mut changed = false;
             for call in &calls[caller] {
                 match call.callee {
-                    Callee::Imported(addr) => {
-                        let from = imports.and_then(|m| m.get(&addr)).ok_or("missing callee effects")?;
+                    Callee::Imported(addr, key) => {
+                        let from = imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?;
                         changed |= transfer(
                             &mut effects[caller], from, call, kept,
                             limits[caller], policy, &mut budget,
@@ -1972,6 +2429,9 @@ fn summarize_impl<'a>(
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
 }
+
+#[cfg(test)]
+mod progression_tests;
 
 #[cfg(test)]
 mod tests {
