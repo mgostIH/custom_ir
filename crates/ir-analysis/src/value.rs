@@ -1072,6 +1072,17 @@ pub(crate) fn has_private_spills(f: &Function, abi: &Abi<'_>, frame: &crate::fra
                 .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg)))))
 }
 
+/// The loads [`analyze_frame_registers`] may give the value stored in a spill
+/// slot of `f`; none where it has no spill to follow.
+pub(crate) fn private_reloads(
+    f: &Function, abi: &Abi<'_>, frame: &crate::frame::Frame, preserves: Option<&Preserves<'_>>,
+) -> std::collections::BTreeSet<ir_core::provenance::Site> {
+    if !has_private_spills(f, abi, frame, preserves) {
+        return Default::default();
+    }
+    frame.scoped.iter().filter(|web| private_spill(frame, web)).flat_map(|web| web.reads.iter().copied()).collect()
+}
+
 pub(crate) fn analyze_frame_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,

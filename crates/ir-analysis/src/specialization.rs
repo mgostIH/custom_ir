@@ -528,6 +528,101 @@ pub fn slice(f: &Function, values: &ValueAnalysis, source: &Provenance) -> Optio
     Some(Slice { function, provenance, canonical_blocks })
 }
 
+/// What the entry values of the argument registers can decide in `f`.
+#[derive(Clone, Copy)]
+struct Deciding {
+    /// Lanes a branch condition, or a register selecting a callee's summary,
+    /// may be computed from.
+    lanes: Mask,
+    /// Of those, the lanes whose decision also takes a value read from memory.
+    with_loads: Mask,
+}
+
+/// A may-depend flow from the entry value of each argument lane to the
+/// branch conditions of `f` and to the `selectors` of its direct calls, with
+/// the register versions the value analysis keeps: a write replaces a
+/// register, a call keeps only what `keeps` proves, and each of `reloads`,
+/// the loads an analysis following private spills gives a value, may return
+/// anything stored. An entry constant in a lane outside `lanes` leaves every
+/// value those decisions read as it was, so it rules out no edge and selects
+/// no other summary. Only a filter: it never admits a variant.
+fn deciding<I: Iterator<Item = RegId>>(
+    f: &Function, abi: &Abi<'_>, keeps: &value::Preserves<'_>, reloads: &BTreeSet<Site>, selectors: impl Fn(Address) -> I,
+) -> Deciding {
+    type Taint = u32;
+    const LOADED: Taint = 1 << Mask::BITS;
+    let add = |value: &mut Taint, bits: Taint| {
+        let appended = bits & !*value != 0;
+        *value |= bits;
+        appended
+    };
+    let deps = |defs: &HashMap<ValueId, Taint>, arg: &Operand| match arg {
+        Operand::Imm(_) => 0,
+        Operand::Value(id) => defs.get(id).copied().unwrap_or_default(),
+    };
+    let mut entries: Vec<Option<HashMap<RegId, Taint>>> = vec![None; f.blocks.len()];
+    entries[0] = Some(abi.args.iter().take(Mask::BITS as usize).enumerate().map(|(n, &reg)| (reg, 1 << n)).collect());
+    let mut defs = HashMap::<ValueId, Taint>::new();
+    let (mut stored, mut decided, mut loaded): (Taint, Taint, Taint) = (0, 0, 0);
+    // Every set only grows, each within the lanes: the sweeps end.
+    loop {
+        let mut changed = false;
+        for (i, block) in f.blocks.iter().enumerate() {
+            let Some(mut regs) = entries[i].clone() else { continue };
+            for (at, inst) in block.insts.iter().enumerate() {
+                let mut bits = inst.args.iter().fold(0, |bits, arg| bits | deps(&defs, arg));
+                match inst.op {
+                    Op::ReadReg(reg, _) => bits |= regs.get(&reg).copied().unwrap_or_default(),
+                    Op::WriteReg(reg, _) => { regs.insert(reg, bits); }
+                    Op::ReadMem(_) if reloads.contains(&Site::Inst(BlockId(i as u32), at)) => bits |= stored | LOADED,
+                    Op::ReadMem(_) => {}
+                    Op::WriteMem(_) => changed |= add(&mut stored, bits),
+                    _ if clobbers_registers(&inst.op) => regs.clear(),
+                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+                    | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..)
+                    | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+                }
+                for result in &inst.results {
+                    changed |= add(defs.entry(result.id).or_default(), bits);
+                }
+            }
+            let mut decide = |bits: Taint| {
+                decided |= bits;
+                if bits & LOADED != 0 { loaded |= bits; }
+            };
+            if let Term::BranchIf { cond, .. } = &block.term {
+                decide(deps(&defs, cond));
+            }
+            if let Some(target) = destination(&block.term) {
+                for reg in selectors(target) {
+                    decide(regs.get(&reg).copied().unwrap_or_default());
+                }
+            }
+            if matches!(block.term, Term::Call { .. }) {
+                regs.retain(|&reg, _| keeps(&block.term, reg));
+            }
+            for edge in block.term.edges() {
+                let to = edge.block.0 as usize;
+                for (param, arg) in f.blocks[to].params.iter().zip(&edge.args) {
+                    let bits = deps(&defs, arg);
+                    changed |= add(defs.entry(param.id).or_default(), bits);
+                }
+                if let Some(next) = &mut entries[to] {
+                    for (&reg, &bits) in &regs {
+                        changed |= add(next.entry(reg).or_default(), bits);
+                    }
+                } else {
+                    entries[to] = Some(regs.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    Deciding { lanes: decided as Mask, with_loads: loaded as Mask }
+}
+
 pub fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis) -> bool {
     f.blocks.iter().enumerate().any(|(i, block)| {
         let id = BlockId(i as u32);
@@ -571,6 +666,12 @@ pub fn build(
     let keeps = |term: &Term, reg| destination(term)
         .and_then(|callee| imports.get(&callee)).is_some_and(|callee| callee.preserves(tokens.bit(term), reg));
     let wanted = BTreeSet::from([addr]);
+    let reloads = stack.map(|frame| value::private_reloads(f, context.abi, frame, Some(&keeps))).unwrap_or_default();
+    let deciding = deciding(f, context.abi, &keeps, &reloads,
+        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.0)));
+    if !demand.keys().any(|key| deciding.lanes & lane(context.abi, key.0) != 0) {
+        return installed;
+    }
     let base = {
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         context.analyze_proven(f, None, stack, Some(&keeps))
@@ -580,6 +681,7 @@ pub fn build(
     for key in demand.keys() {
         let limit = MAX_SOLVE_NODES.min(MAX_HELD_NODES - built);
         if limit == 0 { break; }
+        if deciding.lanes & lane(context.abi, key.0) == 0 { continue; }
         let slice = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
             if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
@@ -691,19 +793,31 @@ pub fn footprints(
         Some((id, crate::effects::proved_variant(variants, destination(&block.term)?, ranges, id)?))
     }).collect::<Vec<_>>();
     let wanted = BTreeSet::new();
+    let reloads = if private_stack_values { value::private_reloads(f, context.abi, frame, Some(&keeps)) } else { BTreeSet::new() };
+    let deciding = deciding(f, context.abi, &keeps, &reloads,
+        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.0)));
+    if !demand.requests().any(|key| deciding.lanes & lane(context.abi, key.0) != 0) {
+        return built;
+    }
     let (base, spilled) = {
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         // Without a spill to follow, that analysis is the canonical one.
-        let spilled = (private_stack_values && value::has_private_spills(f, context.abi, frame, Some(&keeps)))
+        let spilled = (!reloads.is_empty())
             .then(|| context.analyze_proven(f, None, Some(frame), Some(&keeps)).ok()).flatten();
         (context.analyze_proven(f, None, None, Some(&keeps)), spilled)
     };
     let Ok(base) = base else { return built };
+    // Following spills rules something out whatever the constant is.
+    let spills_decide = spilled.as_ref().is_some_and(|spilled| discriminates(f, &base, spilled) || selects(spilled) != selects(&base));
     // Per register: constants that pruned something, and those that did not.
     let mut tried = BTreeMap::<RegId, (usize, usize)>::new();
     for key in demand.requests() {
         if built.len() >= MAX_FOOTPRINTS {
             break;
+        }
+        let bit = lane(context.abi, key.0);
+        if deciding.lanes & bit == 0 {
+            continue;
         }
         let lane = tried.entry(key.0).or_default();
         if *lane == (0, MAX_IDLE_CONSTANTS) {
@@ -717,8 +831,11 @@ pub fn footprints(
                 continue;
             }
             let Ok(plain) = context.analyze_proven(f, Some(key), None, Some(&keeps)) else { continue };
-            // The private-stack contract is used only where it prunes more than the constant alone.
-            let through_spills = spilled.as_ref().and_then(|spilled| {
+            // The private-stack contract is used only where it prunes more than
+            // the constant alone. It can where spills decide something by
+            // themselves, or where a decision this lane reaches takes a load.
+            let follow = spills_decide || deciding.with_loads & bit != 0;
+            let through_spills = spilled.as_ref().filter(|_| follow).and_then(|spilled| {
                 let values = context.analyze_proven(f, Some(key), Some(frame), Some(&keeps)).ok()?;
                 discriminates(f, &plain, &values).then_some((values, spilled))
             });
