@@ -499,13 +499,15 @@ fn delta<T: PartialEq>(before: Vec<T>, after: Vec<T>) -> Delta<T> {
     Delta { removed: only(before, kept_before), added: only(after, kept_after) }
 }
 
+/// `values`: both snapshots' schemas have return values and caller arguments.
 fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_by: FunctionMatch,
-    left: &Side<'a>, right: &Side<'a>) -> Option<FunctionChange<'a>>
+    left: &Side<'a>, right: &Side<'a>, values: bool) -> Option<FunctionChange<'a>>
 {
     let known = a.failure.is_none() && b.failure.is_none();
     let (l, r) = if known { (touches(a, &left.objects), touches(b, &right.objects)) } else { Default::default() };
-    let (l_arguments, r_arguments) = if known { (arguments(a, &left.objects), arguments(b, &right.objects)) } else { Default::default() };
-    let (l_returns, r_returns) = if known { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
+    let valued = known && values;
+    let (l_arguments, r_arguments) = if valued { (arguments(a, &left.objects), arguments(b, &right.objects)) } else { Default::default() };
+    let (l_returns, r_returns) = if valued { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
     let diff = FunctionChange {
         function: Change { before: a.into(), after: b.into() }, matched_by,
         blocks: known.then(|| changed(a.blocks, b.blocks)).flatten(),
@@ -516,9 +518,9 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
         unmodeled: known.then(|| changed(a.unmodeled, b.unmodeled)).flatten(),
         returns: delta(l_returns, r_returns),
-        returns_mode: known.then(|| changed(a.returns_mode, b.returns_mode)).flatten(),
+        returns_mode: valued.then(|| changed(a.returns_mode, b.returns_mode)).flatten(),
         caller_arguments: delta(l_arguments, r_arguments),
-        caller_arguments_incomplete: known.then(|| changed(a.caller_arguments_incomplete, b.caller_arguments_incomplete)).flatten(),
+        caller_arguments_incomplete: valued.then(|| changed(a.caller_arguments_incomplete, b.caller_arguments_incomplete)).flatten(),
         touches: Delta { removed: l.difference(&r).copied().collect(), added: r.difference(&l).copied().collect() },
         indirect_sites: sites(a, b, left, right),
     };
@@ -535,6 +537,10 @@ struct Diff<'a> {
     format: &'static str,
     before: &'a Header,
     after: &'a Header,
+    /// Whether each snapshot's schema has return values and known-caller
+    /// arguments, when only one does: those facts are then not compared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    register_values_available: Option<Change<bool>>,
     matched_functions: usize,
     removed_functions: Vec<FunctionId<'a>>,
     added_functions: Vec<FunctionId<'a>>,
@@ -579,13 +585,16 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
     }
     left.target_keys.extend(pairs.iter().map(|(&a, &(b, _))| (a, b)));
     right.target_keys.extend(paired_right.iter().map(|&b| (b, b)));
+    // A snapshot older than those facts reads as having none: no evidence of a change.
+    let values = before.carries_register_values() && after.carries_register_values();
     Ok(Diff {
         format: "custom-ir-index-diff-v2", before: &before.header, after: &after.header,
+        register_values_available: changed(before.carries_register_values(), after.carries_register_values()),
         matched_functions: pairs.len(),
         removed_functions: left.entries.iter().filter(|(entry, _)| !pairs.contains_key(*entry)).map(|(_, &f)| f.into()).collect(),
         added_functions: right.entries.iter().filter(|(entry, _)| !paired_right.contains(*entry)).map(|(_, &f)| f.into()).collect(),
         changed_functions: pairs.into_iter().filter_map(|(a, (b, method))| {
-            function_change(left.entries[&a], right.entries[&b], method, &left, &right)
+            function_change(left.entries[&a], right.entries[&b], method, &left, &right, values)
         }).collect(),
     })
 }
@@ -594,6 +603,10 @@ impl Diff<'_> {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "Index diff {} ({}/{}/{}) -> {} ({}/{}/{})", self.before.sha1, self.before.isa,
             self.before.abi, self.before.view, self.after.sha1, self.after.isa, self.after.abi, self.after.view)?;
+        if let Some(available) = &self.register_values_available {
+            writeln!(out, "Return values and known-caller arguments: not compared (in the snapshot's schema: {} -> {})",
+                available.before, available.after)?;
+        }
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
             self.added_functions.len(), self.removed_functions.len(), self.changed_functions.len())?;
         for f in &self.removed_functions { writeln!(out, "- {f}")?; }

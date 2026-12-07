@@ -125,9 +125,10 @@ fn present_node(layout: &Layout<'_>, node: Node) -> Value {
 fn present_effects(effects: &Effects, unmodeled: bool) -> Value {
     let unmodeled_transfer = effects.unknown_call || effects.unresolved_indirect;
     // These are may-flags for explicit operations; handlers are not analyzed.
-    // A trap is not among them: it ends the modeled execution. An instruction
-    // the lifter did not model does not, and nothing after it is listed.
-    let opaque = effects.device_read || effects.device_write || effects.barrier || unmodeled;
+    // A trap that ends the modeled execution is not among them; one the code
+    // runs on from is. An instruction the lifter did not model does not end
+    // it either, and nothing after it is listed.
+    let opaque = effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes || unmodeled;
     let extra_state = unmodeled_transfer || opaque;
     let unknown_memory_read = extra_state || effects.unknown_memory_read;
     let unknown_memory_write = extra_state || effects.unknown_memory_write;

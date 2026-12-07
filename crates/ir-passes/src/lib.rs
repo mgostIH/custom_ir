@@ -28,8 +28,9 @@ pub fn canonicalize_with_contract(
 ) -> Result<Function, String> {
     verify(l0)?;
     let mut l1 = l0.clone();
-    promote::registers(&mut l1, contract)?;
+    let seeds = promote::registers(&mut l1, contract)?;
     simplify::simplify(&mut l1)?;
+    promote::drop_unused(&mut l1, &seeds);
     verify(&l1)?;
     Ok(l1)
 }

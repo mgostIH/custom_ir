@@ -482,6 +482,11 @@ fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestRe
 /// One effects line of a brief for an O32 leaf: an alignment check on the
 /// argument, one load through it, one store to a global, a return through `$ra`.
 fn o32_leaf_effects(fault: &str) -> Result<String, Box<dyn std::error::Error>> {
+    o32_leaf_effects_ending(fault, &format!("trap_exit[{fault}]"))
+}
+
+/// The same leaf with `exit` after the fault block's trap notification.
+fn o32_leaf_effects_ending(fault: &str, exit: &str) -> Result<String, Box<dyn std::error::Error>> {
     let entry = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_0000 };
     let body = parse(&format!("fn @leaf() -> () {{
         entry:
@@ -497,7 +502,7 @@ fn o32_leaf_effects(fault: &str) -> Result<String, Box<dyn std::error::Error>> {
             indirect_jump 0:bv32, %ra
         fault:
             trap[{fault}]
-            trap_exit[{fault}]
+            {exit}
     }}"))?;
     let mut discovery = Discovery::default();
     discovery.functions.insert(entry, body);
@@ -528,5 +533,12 @@ fn a_terminating_trap_is_not_an_unknown_register_or_memory_effect() -> TestResul
     for expected in ["; trap", "unmodeled instruction", "unknown regs", "unknown memory reads", "unknown memory writes"] {
         assert!(unmodeled.contains(expected), "missing {expected:?} in {unmodeled}");
     }
+    // Nor is a notification the code runs on from: its handler came back,
+    // with whatever it did to the registers and to memory.
+    let resumed = o32_leaf_effects_ending("4", "jump load")?;
+    for expected in ["; trap", "trap handler that returns", "unknown regs", "unknown memory reads", "unknown memory writes"] {
+        assert!(resumed.contains(expected), "missing {expected:?} in {resumed}");
+    }
+    assert!(!resumed.contains("unmodeled"), "{resumed}");
     Ok(())
 }

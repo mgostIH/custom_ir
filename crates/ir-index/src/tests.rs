@@ -1425,7 +1425,9 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     assert!(index.write(Vec::new()).expect_err("no contract").contains("guarded effects of 0x100/ctx1 without the private-stack value contract"));
     index.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
-    assert_eq!(Index::read(Cursor::new(text.as_bytes()))?.functions, index.functions);
+    let read = Index::read(Cursor::new(text.as_bytes()))?;
+    assert_eq!((&read.functions, read.version, index.version), (&index.functions, 7, 0));
+    assert!(read.carries_register_values() && index.carries_register_values());
     assert!(Index::read(Cursor::new(text.replacen("\"version\":7", "\"version\":6", 1))).expect_err("mark in V6").contains("index version 6 cannot carry guarded effects"));
     // The mark is a row tag, and the row says what it qualifies.
     let found = query(&index, "--find", Some("a"))?;
@@ -1434,5 +1436,23 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     assert!(described.contains("  effects: guarded-effects\n    guarded-effects: the memory effects use a callee summary for a proved call-site constant \
         under the private-stack value contract; registers and return values do not\n"), "{described}");
     assert!(!query(&index, "--function", Some("Plain"))?.contains("guarded"));
+    let stats = query(&index, "--stats", None)?;
+    assert!(stats.contains("(guarded-effects; their registers and return values do not): 1\n"), "{stats}");
+
+    // A witness a guarded row took from a callee carries the caveat wherever it is listed.
+    let mut delegated = delegation_fixture();
+    for option in ["--global-struct", "--who-touches"] {
+        let plain = witnesses(&delegated, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
+        assert!(plain.contains("via_call caller=Caller") && !plain.contains("guarded"), "{plain}");
+    }
+    delegated.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
+    delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller").effects.guarded = true;
+    for option in ["--global-struct", "--who-touches"] {
+        let marked = witnesses(&delegated, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
+        let lines: Vec<_> = marked.lines().filter(|line| line.contains("via_call caller=Caller")).collect();
+        assert!(!lines.is_empty() && lines.iter().all(|line| line.ends_with(" [guarded-effects: under the private-stack value contract]")), "{marked}");
+        // The caller's own load is no callee's operation.
+        assert!(marked.lines().any(|line| line.contains("witness=0x104/ctx0") && !line.contains("guarded")), "{marked}");
+    }
     Ok(())
 }

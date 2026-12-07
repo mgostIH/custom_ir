@@ -213,9 +213,32 @@ fn flush(cache: &Cache, out: &mut Vec<Inst>, need: impl Fn(RegId) -> bool) {
     }
 }
 
+/// Remove the entry reads among `seeds` that nothing uses. Cleanup after
+/// [`registers`] can prove the path that needed one infeasible; a read left
+/// behind would be a register input the function never had.
+pub(crate) fn drop_unused(f: &mut Function, seeds: &[ValueId]) {
+    if seeds.is_empty() {
+        return;
+    }
+    let mut used = HashSet::new();
+    let mut note = |operand: &Operand| {
+        if let Operand::Value(id) = operand {
+            used.insert(*id);
+        }
+    };
+    for b in &f.blocks {
+        b.insts.iter().flat_map(|i| &i.args).for_each(&mut note);
+        b.term.visit_operands(&mut note);
+    }
+    f.blocks[0].insts.retain(|i| {
+        !matches!(i.op, Op::ReadReg(..)) || i.results.iter().any(|r| used.contains(&r.id) || !seeds.contains(&r.id))
+    });
+}
+
 /// The caller has verified the SSA namespace. Allocate in the gaps rather than trusting a
-/// possibly huge `max_id+1`; `%4294967295` is legal text.
-pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<(), String> {
+/// possibly huge `max_id+1`; `%4294967295` is legal text. Returns the entry
+/// reads added for registers a loop carries, for [`drop_unused`] after cleanup.
+pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<Vec<ValueId>, String> {
     let mut widths = BTreeMap::new();
     for b in &f.blocks {
         for i in &b.insts {
@@ -225,7 +248,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         }
     }
     if widths.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut incoming = carried(f, contract, MAX_PROMOTED_ROWS, &BTreeSet::new())?;
     let used: HashSet<_> = f
@@ -239,6 +262,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         .map(|p| p.id)
         .collect();
     let mut candidate = 0u64;
+    let mut seeded_reads = Vec::new();
     let seeds = entry_live(f, contract, &incoming);
     if !seeds.is_empty() && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds) {
         let mut reads = Vec::with_capacity(seeds.len());
@@ -253,6 +277,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
             let width = widths[&r];
             reads.push(Inst { results: vec![Binding { id, width }], op: Op::ReadReg(r, width), args: vec![] });
         }
+        seeded_reads.extend(reads.iter().map(|read| read.results[0].id));
         f.blocks[0].insts.splice(0..0, reads);
         incoming = seeded;
     }
@@ -383,7 +408,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<()
         }
         b.term.visit_operands_mut(replace);
     }
-    Ok(())
+    Ok(seeded_reads)
 }
 
 #[cfg(test)]

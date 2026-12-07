@@ -620,6 +620,7 @@ pub fn run(
             functions,
             objects: Vec::new(),
             annotations: driver::annotations(project),
+            version: 0,
         };
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());

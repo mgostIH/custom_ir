@@ -144,6 +144,7 @@ pub(super) fn build(
         functions,
         objects,
         annotations: ir_index::driver::annotations(project),
+        version: 0,
     };
     options.index.publish(
         &index,

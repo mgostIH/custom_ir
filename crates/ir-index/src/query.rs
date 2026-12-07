@@ -528,7 +528,13 @@ impl Index {
                 every included direct site); {partial} functions also have known call sites the evidence leaves out \
                 (a caller that failed analysis, or a computed call); not a proof about unknown callers")?;
         }
-        writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
+        writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")?;
+        let guarded = self.functions.iter().filter(|f| f.effects.guarded).count();
+        if guarded != 0 {
+            writeln!(out, "functions whose memory effects use a callee summary under the private-stack value contract \
+                (guarded-effects; their registers and return values do not): {guarded}")?;
+        }
+        Ok(())
     }
 
     /// Read-only code-pointer tables and writable code-pointer locations that indirect
@@ -921,7 +927,9 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         write!(out, " via_call caller={caller} callee={}", label(delegated.callee))?;
         write!(out, " (caller block {}; call witness={})", delegated.block, Source(a.source))?;
         let (block, op) = delegated.leaf_site;
-        writeln!(out, " leaf={} (block {block}, op {op}; leaf witness={})", label(delegated.leaf), Source(delegated.leaf_source))
+        write!(out, " leaf={} (block {block}, op {op}; leaf witness={})", label(delegated.leaf), Source(delegated.leaf_source))?;
+        // The caller's row may have taken the callee's operations from a summary under that contract.
+        writeln!(out, "{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" })
     } else {
         writeln!(out, " in {caller} witness={}", Source(a.source))
     }

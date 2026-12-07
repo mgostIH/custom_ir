@@ -195,6 +195,56 @@ fn an_indexed_callee_region_composes_with_an_element_argument_by_the_common_step
 }
 
 #[test]
+fn descending_elements_compose_in_their_own_direction() -> Result<(), String> {
+    // Both the caller's element and the callee's index count downward by
+    // four. The sum of the two bounded indexes counts downward too: a write
+    // one element below the argument of a caller one element below the table
+    // is two elements below the table, not above it.
+    let store = "fn @store() -> () {
+        entry:
+            %base: bv32 = read_reg[0, bv32]
+            %j: bv32 = read_reg[2, bv32]
+            %ok: bv1 = ult %j, 4:bv32
+            br_if %ok, write, done
+        write:
+            %scaled: bv32 = shl %j, 2:bv32
+            %a: bv32 = sub %base, %scaled
+            write_mem[bv32, le, align=4] %a, 0:bv32
+            jump done
+        done: ret
+    }";
+    let caller = format!("fn @caller() -> () {{
+        entry:
+            %i: bv32 = read_reg[1, bv32]
+            %masked: bv32 = and %i, 3:bv32
+            %scaled: bv32 = shl %masked, 2:bv32
+            %e: bv32 = sub {TABLE}:bv32, %scaled
+            write_reg[0, bv32] %e
+            call 0:bv32, 0x1000:bv32, done
+        done: ret
+    }}");
+    let fs = functions(ARM, [(0x1000, store), (0x2000, &caller)])?;
+    let summaries = effects(ARM, &AAPCS, &fs)?;
+    let writes = &summaries[&0x2000].memory_writes;
+    assert!(!summaries[&0x2000].unknown_memory_write, "{writes:?}");
+    // Every address the pair can reach: the table and the six words below it.
+    let reaches = |address: u64| writes.iter().any(|region| {
+        let RegionBase::Global(base) = region.base else { return false };
+        let Some(stride) = region.stride else { return base == address };
+        let distance = (address as i64 - base as i64 - region.offset) / stride.step;
+        (address as i64 - base as i64 - region.offset) % stride.step == 0
+            && stride.index_bounds.is_none_or(|(lo, hi)| distance >= 0 && (lo..=hi).contains(&(distance as u64)))
+    });
+    for below in 0..=6 {
+        assert!(reaches(TABLE - 4 * below), "{below} words below the table: {writes:?}");
+    }
+    // A bound is kept only in that direction: nothing above the table is claimed with one.
+    assert_eq!(writes.iter().filter_map(|region| region.stride).map(|stride| (stride.step, stride.index_bounds)).collect::<Vec<_>>(),
+        [(-4, Some((0, 6)))], "{writes:?}");
+    Ok(())
+}
+
+#[test]
 fn an_unknown_callee_store_stays_unknown_whatever_the_argument() -> Result<(), String> {
     let fs = functions(ARM, [
         (0x1000, "fn @scribble() -> () {

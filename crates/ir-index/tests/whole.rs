@@ -1872,3 +1872,59 @@ fn a_returned_place_its_own_bound_excludes_names_no_constant() -> Result<(), Str
     snapshot(functions)?;
     Ok(())
 }
+
+/// One path returns one address by `ret`; the other parks the link value in
+/// a scratch register across a call that keeps it, and returns another
+/// address through that register. The frame alone does not recognize the
+/// second return; the proof that closes the function, which knows what the
+/// callee keeps, does. No single address is what the function returns.
+#[test]
+fn a_return_only_the_closure_proof_recognizes_withholds_the_returned_place() -> Result<(), String> {
+    const LEAF: u64 = 0x3000;
+    let two_ways = "fn @two_ways() -> () {
+    entry:
+        %which: bv32 = read_reg[2, bv32]
+        write_reg[4, bv32] 0:bv32
+        %plain: bv1 = eq %which, 0:bv32
+        br_if %plain, direct, parked
+    direct:
+        write_reg[0, bv32] 0x03000000:bv32
+        ret
+    parked:
+        %lr: bv32 = read_reg[14, bv32]
+        write_reg[1, bv32] %lr
+        call 0:bv32, 12288:bv32, back
+    back:
+        write_reg[0, bv32] 0x03000040:bv32
+        %link: bv32 = read_reg[1, bv32]
+        %thumb: bv1 = extract[0, bv1] %link
+        %mask: bv32 = select %thumb, 0xfffffffe:bv32, 0xfffffffc:bv32
+        %target: bv32 = and %link, %mask
+        %mode: bv32 = zext[bv32] %thumb
+        indirect_jump %mode, %target
+    }";
+    let leaf = "fn @leaf() -> () { entry: ret }";
+    let reader = "fn @reader() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, back
+    back:
+        %s: bv32 = read_reg[0, bv32]
+        %v: bv32 = read_mem[bv32, le, align=4] %s
+        ret
+    }";
+    let programs = [(MAIN, reader), (CALLEE, two_ways), (LEAF, leaf)];
+    let mut recorded = BTreeMap::new();
+    let (functions, profile) = whole::build_audited(&BTreeMap::from([named(MAIN, "reader")]), &AAPCS, &[], Limits::default(),
+        whole::BuildOptions::default(), &mut |function, effects: &ir_analysis::effects::Effects| {
+            recorded.insert(function.pc, (effects.memory_reads.clone(), effects.unknown_memory_read, effects.return_origins.clone()));
+        }, |entry| root(entry, &programs))?;
+    assert_eq!(profile.failed_functions, 0);
+    let (reads, unknown, _) = &recorded[&MAIN];
+    let global = |address: u64| reads.iter().any(|region| region.base == ir_analysis::effects::RegionBase::Global(address));
+    // Whatever the proofs recognize, the reader's load is at one of two
+    // addresses: a summary that lists one of them alone is wrong.
+    assert!(*unknown || (global(0x0300_0000) && global(0x0300_0040)), "{reads:?}");
+    assert!(recorded[&CALLEE].2.is_empty(), "{:?}", recorded[&CALLEE].2);
+    assert_eq!(summary(&functions, MAIN).effects.unknown_read, *unknown);
+    Ok(())
+}

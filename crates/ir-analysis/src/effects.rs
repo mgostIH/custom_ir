@@ -97,10 +97,11 @@ impl MemoryRegion {
     ///
     /// When the access has an index term of its own, both terms are inside
     /// one sum (natively, or in the same word), where `s1*i + s2*j` is a
-    /// multiple of `gcd(s1, s2)`: the result steps by that. Its index is
-    /// bounded only when both are and the steps are equal, by the sums of
-    /// the bounds. A native index term added to a sign-extended element is
-    /// outside the extension and does not compose.
+    /// multiple of `gcd(s1, s2)`: the result steps by that, in either
+    /// direction. Its index is bounded only when both are and the steps are
+    /// the same signed step, which it then keeps, by the sums of the bounds.
+    /// A native index term added to a sign-extended element is outside the
+    /// extension and does not compose.
     fn at_element(self, element: Element) -> Option<Self> {
         if self.address_width != element.width {
             return None;
@@ -130,12 +131,16 @@ impl MemoryRegion {
         let stride = match self.stride {
             None => element.stride,
             Some(own) => {
-                let step = gcd(own.step.unsigned_abs(), element.stride.step.unsigned_abs());
                 let index_bounds = match (own.index_bounds, element.stride.index_bounds) {
                     (Some((a, b)), Some((c, d))) if own.step == element.stride.step => a.checked_add(c).zip(b.checked_add(d)),
                     (Some(_) | None, Some(_) | None) => None,
                 };
-                Stride { step: i64::try_from(step).ok()?, index_bounds }
+                // Bounded indexes count in the direction of the one step both share.
+                let step = match index_bounds {
+                    Some(_) => own.step,
+                    None => i64::try_from(gcd(own.step.unsigned_abs(), element.stride.step.unsigned_abs())).ok()?,
+                };
+                Stride { step, index_bounds }
             }
         };
         Some(Self { base: element.base, offset, arithmetic, stride: Some(stride), ..self }.folded())
@@ -312,6 +317,10 @@ pub struct Effects {
     pub trap: bool,
     pub barrier: bool,
     pub read_input: bool,
+    /// A trap notification that execution continues past, here or in a
+    /// callee: one not followed by a trap exit in its block. Its handler is
+    /// not analyzed and may come back with other registers.
+    pub trap_resumes: bool,
     /// A reachable call has neither a modeled body nor an admitted summary.
     /// Its other effects are unknown, even when not reported above.
     pub unknown_call: bool,
@@ -399,7 +408,7 @@ impl Effects {
             mut fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
-            device_read, device_write, trap, barrier, read_input, unknown_call,
+            device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             parameter_accesses, parameter_accesses_truncated, guarded, return_origins, ..
         } = self;
@@ -422,7 +431,7 @@ impl Effects {
             fixed_return,
             memory_reads, memory_writes, unresolved_indirect,
             must_write_regs, raw_register_inputs, can_return,
-            device_read, device_write, trap, barrier, read_input, unknown_call,
+            device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             guarded, return_origins,
             parameter_accesses_truncated: parameter_accesses_truncated
@@ -1440,6 +1449,10 @@ fn local<'a>(
     let mut calls = Vec::new();
     // What the result registers hold at each modeled return: the join so far.
     let mut results: Option<Vec<Option<Location>>> = None;
+    // An indirect exit this frame does not recognize as a return. The proof
+    // that closes the returning paths may recognize it under what the callees
+    // keep; the join above did not see what it returns.
+    let mut unjoined = false;
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
         let Some(Entry { mut state, .. }) = entry else {
             continue;
@@ -1484,6 +1497,7 @@ fn local<'a>(
                 }
                 Op::Trap(_) => {
                     effects.trap = true;
+                    effects.trap_resumes |= !matches!(body.term, Term::TrapExit(_));
                     continue;
                 }
                 Op::Barrier(_) => {
@@ -1671,6 +1685,7 @@ fn local<'a>(
                     && !dead.contains(&(key, block))
                     && !(effects.fixed_return.is_some() && frame.fixed_returns.contains_key(&block));
                 effects.unresolved_indirect |= unresolved;
+                unjoined |= !frame.machine_returns.contains_key(&block) && !dead.contains(&(key, block));
                 if unresolved {
                     // Resolving an address does not model its subsequent effects.
                     effects.unknown_memory_read = true;
@@ -1682,7 +1697,7 @@ fn local<'a>(
         }
     }
     // Closed returning paths: every way back to a caller is one of the returns joined above.
-    if effects.returning_writes.is_some() && effects.fixed_return.is_none() && !analysis.unmodeled.contains(&key) {
+    if effects.returning_writes.is_some() && effects.fixed_return.is_none() && !unjoined && !analysis.unmodeled.contains(&key) {
         effects.return_origins = abi.results.iter().zip(results.unwrap_or_default())
             .filter_map(|(&reg, origin)| Some((reg, origin.filter(|loc| loc.base != RegionBase::Stack && !loc.residue())?.access(Width::B8))))
             .collect();
@@ -1837,6 +1852,7 @@ fn transfer(
     changed |= add_flag(&mut into.device_write, from.device_write);
     changed |= add_flag(&mut into.trap, from.trap);
     changed |= add_flag(&mut into.barrier, from.barrier);
+    changed |= add_flag(&mut into.trap_resumes, from.trap_resumes);
     changed |= add_flag(&mut into.read_input, from.read_input);
     changed |= add_flag(&mut into.register_observer, from.register_observer);
     changed |= add_flag(&mut into.unknown_call, from.unknown_call);

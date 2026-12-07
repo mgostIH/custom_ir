@@ -174,7 +174,7 @@ pub fn saturate_with_pack_sources(
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
     transform_with_sources(f, source, |op| !op.is_total_pure(),
-        |f| super::saturate::saturate_with_packs(f, facts, packs).map(|_| ()), |_, _| None)
+        |f| super::saturate::saturate_with_packs(f, facts, packs).map(|_| Vec::new()), |_, _| None)
 }
 
 /// Opt-in compiler/ISA presentation pass. Local value numbering after extraction
@@ -188,7 +188,7 @@ pub fn clean_with_pack_sources(
     transform_with_sources(f, source, |op| !op.is_total_pure(), |f| {
         super::saturate::saturate_with_packs(f, facts, packs)?;
         super::cse::local(f);
-        Ok(())
+        Ok(Vec::new())
     }, |_, _| None)
 }
 
@@ -196,14 +196,14 @@ pub fn clean_with_pack_sources(
 /// caller already remapped the surviving events. No further axioms or rewrites.
 pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<ViewSources, String> {
     transform_with_sources(f, source, |op| !op.is_total_pure(),
-        |f| { super::cse::local(f); Ok(()) }, |_, _| None)
+        |f| { super::cse::local(f); Ok(Vec::new()) }, |_, _| None)
 }
 
 fn transform_with_sources(
     f: &mut Function,
     source: &Provenance,
     keep: impl Fn(&Op) -> bool,
-    transform: impl FnOnce(&mut Function) -> Result<(), String>,
+    transform: impl FnOnce(&mut Function) -> Result<Vec<ir_core::ast::ValueId>, String>,
     read: impl Fn(u64, Access) -> Option<Bits>,
 ) -> Result<ViewSources, String> {
     verify(f)?;
@@ -215,13 +215,15 @@ fn transform_with_sources(
             .collect();
         BlockOrigin { term, events }
     }).collect();
-    transform(f)?;
+    // Entry reads a promotion added, to drop again where cleanup left them unused.
+    let seeds = transform(f)?;
     super::simplify::simplify_tracked(
         f,
         read,
         |_| {},
         Some(&mut origins),
     )?;
+    super::promote::drop_unused(f, &seeds);
     verify(f)?;
     if origins.len() != f.blocks.len() {
         return Err("analysis view lost block origins".into());

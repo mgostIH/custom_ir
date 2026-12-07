@@ -47,6 +47,9 @@ pub struct Index {
     pub functions: Vec<FunctionSummary>,
     pub objects: Vec<ObjectName>,
     pub annotations: Annotations,
+    /// The schema version of the snapshot this was read from; zero for one
+    /// built in memory, which has every field of the current schema.
+    pub version: u32,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -880,6 +883,7 @@ impl Index {
             functions,
             objects: self.objects.clone(),
             annotations: self.annotations.clone(),
+            version: self.version,
         })
     }
 
@@ -914,6 +918,13 @@ impl Index {
         out.flush().map_err(|e| e.to_string())
     }
 
+    /// Whether the snapshot's schema has return values and known-caller
+    /// argument evidence. An older one reads as having none of either, which
+    /// says nothing about the code.
+    pub fn carries_register_values(&self) -> bool {
+        self.version == 0 || self.version >= GENERAL_DELEGATION
+    }
+
     pub fn read(mut input: impl BufRead) -> Result<Self, String> {
         // Even a one-byte BufRead window suffices: 0x1f cannot begin JSON.
         // Check the decoded trailer and gzip CRC before accepting the index.
@@ -936,7 +947,7 @@ impl Index {
         if !(OLDEST_READABLE..=VERSION).contains(&version) {
             return Err(format!("unsupported index version {version} (expected {OLDEST_READABLE} to {VERSION})"));
         }
-        let mut index = Self { header, annotations, ..Self::default() };
+        let mut index = Self { header, annotations, version, ..Self::default() };
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
                 return Err("missing index trailer".into());

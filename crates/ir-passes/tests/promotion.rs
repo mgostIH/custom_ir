@@ -246,3 +246,33 @@ fn entry_reads_are_not_speculated_for_unobserved_or_clobbered_registers() -> Res
     assert_eq!(l1.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadReg(RegId(5), _))).count(), 1, "{l1}");
     Ok(())
 }
+
+/// A branch that cleanup proves one-sided needs no entry read: the read the
+/// promotion added for the other side goes when nothing uses it, and the
+/// function keeps the register inputs it had.
+#[test]
+fn an_entry_read_for_an_infeasible_path_is_removed_again() -> Result<(), String> {
+    let decided = parse(
+        "fn @decided() -> bv32 {
+      entry:
+        br_if 1:bv1, changed, join
+      changed:
+        write_reg[4, bv32] 17:bv32
+        jump join
+      join:
+        %live: bv32 = read_reg[4, bv32]
+        ret %live
+    }",
+    )?;
+    let l1 = canonicalize(&decided)?;
+    let count = |f: &Function| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadReg(RegId(4), _))).count();
+    assert_eq!(count(&l1), 0, "{l1}");
+    assert_eq!(eval(&l1, &[], false)?, eval(&decided, &[], false)?);
+
+    // The same shape with an undecided branch keeps its entry read: there the
+    // incoming value is what one path returns.
+    let open = parse(&decided.to_string().replace("br_if 1:bv1", "br_if %pred").replace("fn @decided()", "fn @open(%pred: bv1)"))?;
+    let l1 = canonicalize(&open)?;
+    assert_eq!((reads(&l1, 0, 4), count(&l1)), (1, 1), "{l1}");
+    Ok(())
+}

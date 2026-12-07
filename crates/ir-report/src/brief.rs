@@ -297,16 +297,18 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
     write!(out, "]; preserved at normal exits [")?;
     regs(out, input, e.preserved_registers.iter().copied())?;
     write!(out, "]")?;
-    // A trap ends the modeled execution: every lifter follows its notification
-    // with a trap exit, so it is neither a register nor a memory effect on a
-    // path that continues. Device accesses and barriers are opaque host steps,
-    // and so is an instruction the lifter did not model: the machine goes on
-    // past it, and nothing after it is in these effects.
+    // A trap that ends the modeled execution is neither a register nor a
+    // memory effect on a path that continues; one whose notification the
+    // code runs on from is a handler nothing here analyzed. Device accesses
+    // and barriers are opaque host steps, and so is an instruction the lifter
+    // did not model: the machine goes on past it, and nothing after it is in
+    // these effects.
     let unmodeled = input.analysis.unmodeled.contains(&function);
-    let opaque = e.device_read || e.device_write || e.barrier || unmodeled;
+    let opaque = e.device_read || e.device_write || e.barrier || e.trap_resumes || unmodeled;
     let unknown = e.unknown_call || e.unresolved_indirect || opaque;
     for (text, present) in [("device-read", e.device_read), ("device-write", e.device_write),
-        ("trap", e.trap), ("barrier", e.barrier), ("input", e.read_input), ("unknown-call", e.unknown_call),
+        ("trap", e.trap), ("trap handler that returns", e.trap_resumes), ("barrier", e.barrier), ("input", e.read_input),
+        ("unknown-call", e.unknown_call),
         ("unresolved-indirect", e.unresolved_indirect),
         ("unmodeled instruction here or below a call (the row lists modeled instructions only)", unmodeled),
         ("unknown regs", unknown),

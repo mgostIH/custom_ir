@@ -628,7 +628,8 @@ struct Runner<'a> {
     steps: usize,
     /// Returns made through a jump to the link value rather than a `ret`.
     machine_returns: usize,
-    /// Those of them the function's summary recognizes for one link mode only.
+    /// Those of them the function's summary recognizes for one link mode
+    /// only, and counts as no returning path of the function.
     fixed_returns: usize,
     target: &'a Target,
     tally: &'a mut Tally,
@@ -701,9 +702,13 @@ impl Runner<'_> {
                     self.returned(function, link)?;
                     self.machine_returns += 1;
                     self.tally.add("run", "machine return");
+                    // Only a function whose summary has no returning path of its
+                    // own was left through a return the summary does not count.
                     if facts.effects[&function].fixed_return.is_some() {
-                        self.fixed_returns += 1;
                         self.tally.add("run", "mode-fixed return");
+                        if !facts.effects[&function].can_return {
+                            self.fixed_returns += 1;
+                        }
                     }
                     break Leave::Return;
                 }
@@ -875,15 +880,16 @@ impl Runner<'_> {
         self.covered(function, &facts.effects[&function], false, facts.analysis.unmodeled.contains(&function), (entry, first), leave, returns)?;
         let Some(published) = self.published else { return Ok(()) };
         let row = &published[&function];
-        match published.effects.get(&function) {
-            Some(effects) if row.failure.is_none() => {
-                if row.effects.guarded {
-                    self.tally.add("index", "activation of a guarded row");
-                }
-                self.covered(function, effects, true, row.unmodeled, (entry, first), leave, returns)
-            }
-            _ => Ok(()),
+        if row.failure.is_some() {
+            self.tally.add("index", "activation of a failed row");
+            return Ok(());
         }
+        // Every analyzed row was recorded from a summary: one that is missing is not a pass.
+        let effects = published.effects.get(&function).ok_or_else(|| format!("{function:?} has an analyzed row and no audited summary"))?;
+        if row.effects.guarded {
+            self.tally.add("index", "activation of a guarded row");
+        }
+        self.covered(function, effects, true, row.unmodeled, (entry, first), leave, returns)
     }
 
     /// [`Self::footprint`] against one summary of the function, the indexer's if `indexed`.
@@ -1112,6 +1118,24 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     root.memory_writes.clear();
     let error = violation(&dropped, &original).ok_or("a summary without the callee's write survived")?;
     assert!(error.contains("pc: 16384") && error.contains("omits the write of"), "{error}");
+
+    // A summary that denies the wrapper a returning path is caught by its
+    // return, also below a leaf that came back through a return fixed to a
+    // link mode: that leaf has a plain return too, so its summary has one.
+    let mut denied = facts(&original, &AAPCS)?;
+    denied.effects.get_mut(&at(MID)).expect("wrapper summary").can_return = false;
+    let error = violation(&denied, &original).ok_or("a summary without a returning path survived")?;
+    assert!(error.contains("pc: 12288") && error.contains("returned, which its analysis summary excludes"), "{error}");
+    let either = control(&CONTROL_LEAF.replace("    ret", "    %c: bv1 = ult %k, 4:bv32\n    br_if %c, plain, fixed\nplain:\n    ret\nfixed:\n    \
+        %lr: bv32 = read_reg[14, bv32]\n    %back: bv32 = and %lr, 4294967292:bv32\n    indirect_jump 0:bv32, %back"),
+        &CONTROL_MID.replace("    call 0:bv32, 4096:bv32, after", "    write_reg[14, bv32] 134217216:bv32\n    call 0:bv32, 4096:bv32, after"))?;
+    let mut facts_either = facts(&either, &AAPCS)?;
+    assert_eq!(violation(&facts_either, &either), None);
+    let leaf = &facts_either.effects[&at(LEAF_A)];
+    assert!(leaf.fixed_return.is_some() && leaf.can_return && facts_either.effects[&at(MID)].can_return);
+    facts_either.effects.get_mut(&at(MID)).expect("wrapper summary").can_return = false;
+    let error = violation(&facts_either, &either).ok_or("a denied return above a mode-fixed return survived")?;
+    assert!(error.contains("pc: 12288") && error.contains("returned, which its analysis summary excludes"), "{error}");
 
     // The indexer's rows for the unmutated code hold; a mutant violates them
     // through the row alone, and so does a row that claims too much.

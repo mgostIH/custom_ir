@@ -208,3 +208,23 @@ fn known_caller_arguments_compare_by_named_objects_across_images() {
     moved.functions[0].caller_arguments = vec![argument(0x200)];
     assert_eq!(report(&a, &moved)["changed_functions"].as_array().map(Vec::len), Some(1));
 }
+
+#[test]
+fn facts_an_older_snapshot_cannot_hold_are_not_reported_as_added() {
+    let old = Index { version: 5, ..image('a', vec![function("f", 1, 0x10)]) };
+    let mut new = image('a', vec![function("f", 1, 0x10)]);
+    new.functions[0].returns = vec![fact(0, 0xff)];
+    assert!(!old.carries_register_values() && new.carries_register_values());
+    let raw = report(&old, &new);
+    assert_eq!(raw["register_values_available"], json!({"before": false, "after": true}));
+    assert_eq!(raw["changed_functions"], json!([]));
+    let mut text = Vec::new();
+    compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
+    let text = String::from_utf8(text).expect("UTF-8");
+    assert!(text.contains("Return values and known-caller arguments: not compared (in the snapshot's schema: false -> true)"), "{text}");
+    // Two snapshots that both have them compare them, and say nothing of availability.
+    let current = Index { version: 6, ..image('a', vec![function("f", 1, 0x10)]) };
+    let raw = report(&current, &new);
+    assert!(raw.get("register_values_available").is_none(), "{raw}");
+    assert_eq!(raw["changed_functions"][0]["returns"]["added"][0]["register"], 0);
+}
