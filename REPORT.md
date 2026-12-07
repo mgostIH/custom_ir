@@ -9,6 +9,293 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 13: pointers that move, constants that select, and what a call hands back
+
+Rust freeze `95b41988557dd8a99b2304e9cf9ab059a3f65d0d`. Full workspace
+Clippy (`--locked --workspace --all-targets -- -D warnings`) passed. Unfiltered
+`cargo test --locked --workspace`: **1,309 passed, 0 failed, 28 ignored**. Lean and Z3 gates
+(including the rewrite rules and 17 translation cases), native x86
+(87,147 compared cases), MIPS QEMU (706), the two external
+`emerald-save` tests, the real receipt and `rewrite_corpus` passed separately.
+No new unsafe site or Lean proof escape, and no line added under
+`crates/*/src` names a symbol or address of a measured image.
+
+All three external fuzzers ran 256 cases at seed `0xdee95eed` with their
+mutant controls. The release CLI smoke gate passed **58/58**. The full
+Emerald index has 15,913 functions and zero failures; a second build of each
+index was byte-identical. [PROFILE.md §15](PROFILE.md#15-round-13-frozen-whole-image-measurements)
+has the gate commands, wall/RSS, the query latencies and the checksum-verified
+evidence archive. The sibling `sat_solver` checkout these gates built against
+is still one documentation-only commit past the revision in `sat_solver.rev`.
+
+Round 12 left three kinds of access without a region: one through a pointer a
+loop advances, one a callee makes only for other callers' selectors, and one
+through a pointer a callee returned. This round gives each a region where a
+proof exists, and says under which contract each proof holds.
+
+**A pointer a loop advances.** Two changes. Promotion to block parameters
+used to give up on a register that a loop reads before any block has written
+it, because no definition reaches the loop header from the entry. It now
+reads such a register once at entry and carries the value as a block
+parameter. The read is added only for a register some block observes, with a
+used result, on a path that has not written it, so the function gains no
+register input it did not have; a read that later cleanup leaves unused is
+removed again, and above the row budget the function keeps its previous form.
+The effect analysis then joins the values a register or block parameter takes
+around a loop instead of discarding them. Its locations were exact
+displacements from a base; they are now *progressions*: a base, a
+displacement and a step, meaning every value the name can hold is
+`base + displacement + k·step` for some integer `k`, in the stated address
+arithmetic. Two exact displacements from one base join to the progression
+through both; scaling by a constant, sums and differences with constants or
+other progressions, truncation, sign extension and `select` have their own
+rules; a join that changes a location more than four times at one block entry
+gives it up. An access through a progression is a strided region with **no
+index bound**: a statement about provenance (it touches some element of that
+sequence), not about extent. Where the value analysis instead confines an
+address to a short range above a constant, with whatever low bits it knows,
+the access gets the elements of that range; that is how a signed or masked
+selector into a table is placed without an index of its own. The thresholds
+there (the range shorter than its own start and than 1/256 of the address
+space) decide whether the range is worth calling an object; they are not
+soundness conditions.
+
+A callee's indexed region now composes with an element argument: the two index
+terms step by their greatest common divisor, and the result keeps a bound only
+when both are bounded and have the same signed step, which it keeps. These
+facts rest on the contracts the generic effects already had. The lattice
+operations are tested exhaustively against an enumerated model at small
+widths, and those tests were checked by mutating the operations.
+
+**A constant that selects.** A function that switches on an argument used to
+give every caller the union of its arms: `GetMonData2` alone stood for 30,988
+`via_call` witnesses, most of them fields a given caller never touches, and a
+stale constant in an unused argument register produced witnesses at address
+zero. The indexer already planned, per callee, the entry constants its known
+callers pass (the type specialization of round 6 uses them). For each such
+constant it now also summarizes the effects of *the part of the body that
+constant reaches*, and a caller uses that summary only at a call site where
+its own canonical analysis proves the register holds that constant. A branch
+is removed only where the value analysis proves the constant decides it;
+every other branch keeps both arms. No such summary is built for a body that
+reaches an unresolved transfer, an unmodeled instruction or a call inside its
+own recursive region, and at most 128 are kept per function.
+
+There are two strengths, and the index keeps them apart:
+
+- **Proved under the generic contracts.** The selector reaches its branch in
+  registers. The summary is a fact about activations entered with that
+  constant, under the same contracts as every other effect summary.
+- **Conditional on the private-stack value contract.** Compilers usually
+  spill a selector to the frame across the calls that precede the switch
+  (`GetBoxMonData2` does). Following it there needs the assumption that a
+  proved private frame slot returns what was stored in it, which is the
+  opt-in `--index-private-stack-values` contract the Emerald index is already
+  built under for its type evidence. A summary made this way narrows **memory
+  effects only** (regions, the unknown and device flags, `via_call`
+  witnesses); every register fact, the control-transfer flags and the return
+  places are those of the generic summary. It is marked, the mark propagates
+  to every summary that uses it, and the row carries it as
+  `effects.guarded` (shown as `guarded-effects`, on each `via_call` witness
+  of such a row in the global queries, and counted by `--stats`). This is
+  index schema V7; a row with the mark is rejected in a snapshot whose header
+  does not declare the contract. Without the option, as in the SM64 build,
+  no summary is conditional.
+
+On Emerald 6,449 such summaries are built and 1,491 of 15,913
+rows are marked. `GetMonData2`'s witnesses fall to 14,867, the index is
+smaller than round 12's although it describes more, and a caller such as
+`ScriptGetPartyMonSpecies` lists 22 callee fields, all in the party
+structure, where it listed 49 (round 12) including the string copies of
+other selectors. An existing test asserted the opposite contract for the
+round 6 dispatcher fixture (types may specialize, effects must not); it now
+asserts that a proved selector sees the reached arm, and that an unproved or
+unresolved one sees the whole callee.
+
+**What a call hands back.** A function whose returning paths are closed, are
+not fixed to a link mode, reach no unmodeled instruction, and whose every
+indirect exit its own frame recognizes as a return, exports for each ABI
+result register the location that register holds at every modeled return:
+the join, by the rules above, over all of them, and never an address in its
+own frame. A caller in a later region places it in its own state at the call,
+so an access through a returned pointer has a region. A callee in the same
+recursive region has no finished summary and exports nothing. These are
+proofs under the generic contracts; summaries for an entry constant keep what
+their part of the body proves, except the conditional ones, which keep the
+generic places.
+
+Between two builds that differ in this, 212 Emerald rows lost their unknown
+read and 120 their unknown write. What it does not reach is the most common
+case in Emerald: a function that
+returns *null or* a pointer. `GetSubstruct` initializes its result to null and
+assigns one of four element addresses in the 24 arms of a switch on
+`personality % 24`; the path around the switch is infeasible only because a
+remainder by 24 is below 24, which the value analysis does not know of a
+library division routine. Its callers' unknown accesses
+(`CalculateBoxMonChecksum`, `GetBoxMonData2`, about a thousand functions
+above them) therefore remain.
+
+**An unmodeled instruction may have moved the stack pointer.** Round 12
+stopped carrying register facts across a call that reaches an instruction the
+lifter does not model, but the effect summary still placed a frame-slot
+access after such a call at the offset frame recovery recorded, which assumes
+the stack pointer came back. The extended fuzzer (below) made that
+instruction move the stack pointer, and the first run of the control caught
+it. Blocks reachable past such a call no longer get a frame region from that
+fallback. On Emerald this is a cost: functions that call a BIOS wrapper
+(`CpuSet`, `CpuFastSet`, `LZ77UnCompWram`) and then reload saved registers
+now have an unknown read. Between two builds that differ in this and in a
+cutoff for registers whose constants select nothing, 167 rows gained an
+unknown read and 10 an unknown write. Modeling the BIOS calls would remove
+both the mark and this cost.
+
+### Confirmed defects fixed first
+
+- `brief` and the dossier treated any trap as an unknown register and memory
+  effect. A trap that ends the modeled execution is neither; an instruction
+  the lifter did not model is, and is now named. Review then found the
+  converse: a trap notification the code runs on from, in another block or
+  later in its own, is a handler nothing analyzed, and stays opaque.
+- The N64 driver built its limits by hand and so kept a lower block limit
+  than every other entry point; it now takes the defaults (4,096 blocks).
+- `custom-ir diff` did not compare return values, their link mode or
+  known-caller argument evidence (format `custom-ir-index-diff-v2`). It does
+  not compare them against a snapshot whose schema predates them, and says
+  so, instead of reporting each as added.
+- Query output: singular and plural counts, a separator in the lookup line,
+  hexadecimal outer offsets of sign-extended sums, and a hint when
+  `--function` is given to `inspect` without an index.
+
+### Whole-image counts against round 12
+
+| Emerald | R12 | R13 |
+|---|---:|---:|
+| Functions with unknown reads / writes | 10,952 / 10,620 | 9,898 / 8,953 |
+| Same, among functions with closed control | 6,098 / 5,766 of 11,043 | 5,048 / 4,103 of 11,047 |
+| `via_call` reads / writes | 64,513 / 16,619 | 36,496 / 18,655 |
+| `via_call` witnesses whose first callee is `GetMonData2` | 30,988 | 14,867 |
+| Rows marked `guarded-effects` | – | 1,491 |
+| Index bytes | 3,605,501 | 3,381,973 |
+
+| SM64 (default boot project) | R12 | R13 |
+|---|---:|---:|
+| Functions with unknown reads / writes | 1,732 / 1,652 | 1,696 / 1,626 |
+| Same, among analyzed functions with closed control | 394 / 314 of 1,002 | 375 / 305 of 1,018 |
+| `via_call` reads / writes | 722 / 640 | 701 / 413 |
+| Unresolved functions | 1,354 | 1,338 |
+| Index bytes | 479,067 | 485,735 |
+
+The SM64 build does not opt in to the private-stack contract, so none of its
+rows is conditional. One reason its unknown counts move less: a loop that
+walks a pointer held in a register as a sign-extended word starts from a
+native 64-bit entry register and continues with a sum made in the 32-bit
+word, and locations of different arithmetic do not join. Loops over a loaded
+word do. Its rows also hold more code than round 12's (155,617 blocks, 7,090
+proved direct calls and 328 indirect sites, against 147,444, 6,894 and 305),
+with the same 55 failures: discovery runs on the promoted form and so
+resolves more of it. That was not attributed further.
+
+Individual functions, Emerald: `StringCopy`, `StringLength` and
+`RequestDma3Copy` had an unknown read (the last also an unknown write) and
+now have no flag. `CopyPlayerPartyMonToBattleData` lists 753 `via_call`
+witnesses where it listed 1,278. `VarGet`, `FlagGet` and `VarSet` keep their
+unknown access: `GetVarPointer` returns null, a pointer into the save block
+or a word loaded from a table. `memcpy` is unchanged (its computed jumps are
+unresolved). SM64 `0x80327d58`: the row and the live brief now agree on
+`unknown-read, trap`; round 12's brief added unknown registers and writes
+for the trap.
+
+### Fuzzing, controls and review
+
+The interprocedural fuzzer generates, besides the round 12 leaves, leaves
+that walk a pointer in one or two counted loops (from the argument, a row or
+a loaded pointer, by different steps, or as a wrapping cursor), leaves that
+select one of three arms by a scalar (directly, or after a range check and a
+round trip through a frame slot), leaves that return a field address or an
+element address per arm, wrappers that access memory through what the leaf
+returned, callers that set the link register (mostly to the mode a
+mode-fixed return comes back in, sometimes to the other), and leaves whose
+return is fixed to a link mode. An unmodeled instruction now also rewrites
+bytes of the generated objects and moves the stack pointer by two pages.
+
+Every activation is held, as before, against the module analysis's summary,
+and now also against **the effect summary the indexer recorded the function's
+row from**, taken from the real pipeline through an audit hook
+(`whole::build_audited`), with and without the private-stack contract. That
+is the oracle that sees promotion, the summaries per entry constant and the
+returned places, none of which exist when four functions are summarized as
+one region. An analyzed row without such a summary, or a failed row, is an
+error. At 256 cases: the indexer's summaries covered 48,617 executed accesses (1,400 of
+them under a conditional summary, 5,884 callee accesses by an unbounded
+element) and flagged 6,873 unknown; 92 of the modules had summaries for
+entry constants; 2,266 accesses of a function's own went through an entry
+register it walks; 160 returns were fixed to a link mode.
+
+Mutant controls, each a module executed against summaries computed for
+another:
+
+- a caller that passes another selector than its pruned summary was computed
+  for (caught through the indexer's summary, with the argument evidence and
+  return facts that would also catch it removed), for the direct and the
+  spilled selector, with and without the contract; an unproved selector must
+  keep both arms, and does; the spilled selector prunes only under the
+  contract and marks the rows that use it;
+- a walk by another step, a second store per element and a second stage,
+  each against the analysis's and against the indexer's summaries;
+- a returned field moved, and a second return value on one path (whose own
+  summary must place nothing);
+- a frame region kept across a call into an unmodeled instruction;
+- a summary that denies a returning path, also above a mode-fixed return.
+
+Three defects surfaced while extending the fuzzer and were fixed: the frame
+region above; an index validation failure when a call site's place (a
+returned constant) and its own value bound exclude each other, which happens
+exactly at a site no run reaches; and, in the harness, the treatment of a
+summary without a proved returning path above a mode-fixed return.
+
+One independent read-only review of the whole round, then a pass by the same
+reviewer over each later Rust commit. The first pass found two soundness defects, both in code of
+this round and both fixed with a regression that fails without the fix:
+composing two bounded *descending* strides reversed their direction, and a
+returned place was exported from the returns the frame recognizes although
+the closure proof can accept one more. It also found the unused entry read
+that a later-decided branch leaves behind, the resumable trap, the missing
+conditional label on global witness queries, the diff against an older
+schema, and two weaknesses of the fuzz oracle; the second pass found the trap
+followed inside its own block, the per-oracle excuse for mode-fixed returns
+and the entry read surviving `optimize`. The third pass found nothing further and
+accepted as documented the two items it leaves open, which are listed under
+limitations (the presentation views and the rewritten older snapshot). A
+last pass confirmed that the final commit changes only the help text of
+`--index-private-stack-values`, which had still said the option concerns
+type evidence alone. The reviews traced the code; they ran no test.
+
+### Limitations
+
+- A progression has no bound. Rows list the flags and the `via_call`
+  witnesses; a local access placed by a progression or a returned place
+  removes the unknown flag but is not itself listed as an access.
+- Locations of different address arithmetic do not join (the SM64 register
+  loops above), and a pointer advanced by a non-constant amount has none.
+- A function that returns null or a pointer exports no place; neither does
+  one in the caller's own recursive region. Loads through a pointer that was
+  itself loaded through an argument are not followed further than before.
+- Summaries per entry constant exist only for single-register constants the
+  planner requested, where the constant removes a branch; a register whose
+  first eight requested constants remove none is not tried further.
+- A row's `guarded-effects` mark says that some memory effect in it is
+  conditional, not which one.
+- The presentation views (`--view guided|clean`) saturate an already
+  canonical function without knowing which entry reads promotion added, so
+  one that saturation leaves unused can remain there, and a brief or dossier
+  of such a view then lists that register as read. The index and its
+  summaries use canonical L1.
+- Writing an index always produces the current schema, so a copy of an
+  older snapshot no longer tells `diff` which facts the original could not
+  hold. No command rewrites a snapshot.
+- `can_return` is not aware of link modes: above a call that matches a
+  mode-fixed callee the caller exports no must-write set.
+
 ## Round 12: what a call returns, what it is handed, and what follows it
 
 Rust freeze `7ece3d0075220a86ea5df17c140e4deeecbe793f`. Full workspace
