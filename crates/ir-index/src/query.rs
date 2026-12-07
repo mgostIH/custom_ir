@@ -511,7 +511,9 @@ impl Index {
         let evidenced = self.functions.iter().filter(|f| !f.caller_arguments.is_empty()).count();
         let unmodeled = self.functions.iter().filter(|f| f.unmodeled).count();
         if unmodeled != 0 {
-            writeln!(out, "functions that reach an instruction the lifter does not model: {unmodeled} (their rows describe modeled instructions only)")?;
+            let here = self.functions.iter().filter(|f| f.unmodeled_here).count();
+            writeln!(out, "functions holding an instruction the lifter does not model: {here} in their own body, {unmodeled} counting \
+                the bodies they call (presence in analyzed code; their rows describe modeled instructions only)")?;
         }
         if returning + evidenced != 0 {
             let facts: usize = self.functions.iter().map(|f| f.returns.len()).sum();

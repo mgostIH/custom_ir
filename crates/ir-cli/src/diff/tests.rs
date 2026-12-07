@@ -108,3 +108,17 @@ fn touch_and_target_matches_ignore_relocation_but_keep_structural_deltas() {
     let unavailable = &report(&a, &b)["changed_functions"][0]["indirect_sites"];
     assert_eq!(unavailable, &json!({"available":{"before":true,"after":false},"removed":[],"added":[],"changed":[]}));
 }
+
+#[test]
+fn a_row_that_gains_an_unmodeled_instruction_is_a_changed_function() {
+    let left = image('a', vec![function("wrapper", 1, 0x10), function("same", 1, 0x20)]);
+    let mut right = left.clone();
+    right.functions[0].unmodeled = true;
+    let raw = report(&left, &right);
+    assert_eq!(raw["changed_functions"].as_array().map(Vec::len), Some(1), "{raw}");
+    assert_eq!(raw["changed_functions"][0]["unmodeled"], json!({"before": false, "after": true}));
+    let mut text = Vec::new();
+    compare(&left, &right).expect("compatible snapshots").text(&mut text).expect("rendered diff");
+    let text = String::from_utf8(text).expect("UTF-8 diff");
+    assert!(text.contains("Functions: 2 matched, 0 added, 0 removed, 1 changed") && text.contains("  holds an unmodeled instruction: false -> true"), "{text}");
+}

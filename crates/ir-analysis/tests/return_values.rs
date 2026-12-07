@@ -302,3 +302,35 @@ fn a_kept_register_also_takes_what_the_callee_proves_at_its_returns() -> Result<
     assert_eq!(table_bound(&analysis), Some((0, 3)));
     Ok(())
 }
+
+#[test]
+fn an_unmodeled_callee_still_passes_registers_on_its_modeled_paths() -> Result<(), String> {
+    // The helper returns without writing r0 on one arm; the other arm is not
+    // modeled. The caller's entry r0 may reach its own read after the call,
+    // so r0 stays one of its inputs, though no value is proved kept.
+    let helper = parse("fn @helper() -> () {
+        entry:
+            %which: bv32 = read_reg[1, bv32]
+            %plain: bv1 = eq %which, 0:bv32
+            br_if %plain, modeled, unmodeled
+        modeled:
+            ret
+        unmodeled:
+            trap_exit[unimplemented]
+    }")?;
+    let caller = parse("fn @caller() -> () {
+        entry:
+            call 0:bv32, 8192:bv32, next
+        next:
+            %kept: bv32 = read_reg[0, bv32]
+            write_mem[bv32, le, align=4] 0x03000000:bv32, %kept
+            ret
+    }")?;
+    let analysis = analyze(&BTreeMap::from([(at(CALLER), caller), (at(CALLEE), helper)]), &AAPCS)?;
+    assert!(analysis.unmodeled.contains(&at(CALLER)) && analysis.unmodeled.contains(&at(CALLEE)));
+    assert!(analysis.signatures[&at(CALLER)].inputs.contains_key(&RegId(0)), "{:?}", analysis.signatures[&at(CALLER)].inputs.keys());
+    assert!(analysis.return_values.is_empty() && analysis.closed_writes.is_empty() && analysis.returning_preserved.is_empty());
+    let after = analysis.ranges[&at(CALLER)].operand(BlockId(1), &Operand::Value(ValueId(0))).and_then(|value| value.unsigned());
+    assert_eq!(after, Some((0, u64::from(u32::MAX))));
+    Ok(())
+}

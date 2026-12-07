@@ -5,7 +5,7 @@ use std::{
 
 use arch_common::Abi;
 use ir_core::{
-    ast::{BlockId, Function, Op, RegId, Term},
+    ast::{BlockId, Function, Op, RegId, Term, TrapReason},
     memory::{MemoryContract, RegisterEffect},
     provenance::{Address, Provenance, Site},
 };
@@ -472,6 +472,11 @@ pub(super) fn summarize(
             None => {}
         }
         let returned = analysis.return_values.get(&entry);
+        // With an unmodeled instruction in the body or below it, the frame's
+        // restorations rest on a stack pointer nothing proves kept.
+        let unmodeled = analysis.unmodeled.contains(&entry);
+        let unmodeled_here = f.blocks.iter().any(|block| matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+            || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented))));
         let exported = local.export_omits();
         if exported != 0 {
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: callers see {} of {} parameter witnesses \
@@ -504,7 +509,7 @@ pub(super) fn summarize(
             outputs: sig.outputs.keys().map(|r| r.0).collect(),
             input_types,
             output_types,
-            preserved: local.preserved_registers.iter().map(|r| r.0).collect(),
+            preserved: local.preserved_registers.iter().filter(|_| !unmodeled).map(|r| r.0).collect(),
             must_write_regs: local.must_write_regs.iter().map(|r| r.0).collect(),
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
@@ -517,7 +522,8 @@ pub(super) fn summarize(
                 values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
             }),
             returns_mode: returned.and_then(|values| values.mode()),
-            unmodeled: analysis.unmodeled.contains(&entry),
+            unmodeled,
+            unmodeled_here: unmodeled && unmodeled_here,
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,

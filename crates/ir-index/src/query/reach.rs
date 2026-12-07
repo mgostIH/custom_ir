@@ -12,6 +12,8 @@ use std::{
 
 /// Default hop bound of `--call-paths`.
 pub(super) const CALL_PATH_DEPTH: usize = 8;
+/// How discovery spells an instruction it could not lift, in a row's diagnostics.
+const UNSUPPORTED: &str = "UnsupportedInstruction";
 type Functions<'a> = BTreeMap<Pc, &'a FunctionSummary>;
 
 /// A row whose analysis succeeded: the only kind the walks enter or leave.
@@ -107,6 +109,7 @@ impl Index {
         let (mut closed, mut corroborated, mut open) = (0, 0, 0);
         let mut unresolved = Vec::new();
         let mut unsupported = Vec::new();
+        let mut legacy = Vec::new();
         let mut uninventoried = 0;
         for &(pc, f, _) in &tree.order {
             for edge in &f.calls {
@@ -128,10 +131,9 @@ impl Index {
                 None => uninventoried += 1,
             }
             if f.local_unresolved { unresolved.push(pc); }
-            // Where the mark enters: no followed callee carries it.
-            if f.unmodeled && !direct_calls(f, functions, None).keys().any(|callee| functions[callee].unmodeled) {
-                unsupported.push(pc);
-            }
+            if f.unmodeled_here { unsupported.push(pc); }
+            // A snapshot from before the typed mark has only discovery's note.
+            if !f.unmodeled && f.diagnostics.iter().any(|d| d.starts_with(UNSUPPORTED)) { legacy.push(pc); }
         }
         let list = |out: &mut dyn Write, items: &[Pc]| -> io::Result<()> {
             for (n, &pc) in items.iter().take(limit).enumerate() {
@@ -151,8 +153,12 @@ impl Index {
             list(out, &unresolved)?;
         }
         if !unsupported.is_empty() {
-            write!(out, "  an instruction the lifter does not model enters in {} functions (its effects, and execution past it, are not described):", unsupported.len())?;
+            write!(out, "  an instruction the lifter does not model is in the body of {} functions (its effects, and execution past it, are not described):", unsupported.len())?;
             list(out, &unsupported)?;
+        }
+        if !legacy.is_empty() {
+            write!(out, "  unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in {} functions:", legacy.len())?;
+            list(out, &legacy)?;
         }
 
         let summary: Vec<_> = flags(root).collect();
@@ -161,7 +167,7 @@ impl Index {
         let beyond = |unknown: bool| match (unknown, root.unmodeled) {
             (true, _) => "possible",
             (false, false) => "none: every modeled access has a region",
-            (false, true) => "none among modeled instructions; an unmodeled instruction is reached",
+            (false, true) => "none among modeled instructions; the code below holds an unmodeled instruction",
         };
         writeln!(out, "    reads beyond recorded regions: {}; writes beyond recorded regions: {}",
             beyond(root.effects.unknown_read), beyond(root.effects.unknown_write))?;

@@ -984,6 +984,11 @@ fn analyze_impl(
         result.types.append(&mut types);
     }
     for (addr, interface) in known {
+        // These maps are proofs about returning paths; a body with an
+        // unmodeled instruction has returns the model does not see.
+        if interface.unmodeled {
+            continue;
+        }
         if !interface.opaque {
             result.closed_writes.insert(addr, interface.clobbers);
         } else if !interface.returning_preserved.is_empty() {

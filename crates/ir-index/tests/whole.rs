@@ -1483,3 +1483,60 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     snapshot(functions)?;
     Ok(())
 }
+
+/// A wrapper that spills r4 around a host call the lifter has no model for,
+/// and a caller that takes a producer's r0 into that host call.
+#[test]
+fn rows_over_an_unmodeled_instruction_list_nothing_kept_and_no_dead_output() -> Result<(), String> {
+    const WRAPPER: u64 = 0x4000;
+    const PRODUCER: u64 = 0x5000;
+    const USER: u64 = 0x6000;
+    let host = "fn @host_call() -> () { entry: trap_exit[unimplemented] }";
+    let wrapper = "fn @wrapper() -> () { entry:
+        %old: bv32 = read_reg[4, bv32]
+        %sp: bv32 = read_reg[13, bv32]
+        %frame: bv32 = sub %sp, 32:bv32
+        write_reg[13, bv32] %frame
+        write_mem[bv32, le, align=4] %frame, %old
+        call 0:bv32, 8192:bv32, back
+    back:
+        %now: bv32 = read_reg[13, bv32]
+        %saved: bv32 = read_mem[bv32, le, align=4] %now
+        write_reg[4, bv32] %saved
+        %up: bv32 = add %now, 32:bv32
+        write_reg[13, bv32] %up
+        ret }";
+    let producer = "fn @producer() -> () { entry:
+        write_reg[0, bv32] 7:bv32
+        ret }";
+    // Without the host call the same shape proves r0 dead after the producer.
+    let user = |tail: &str| format!("fn @user() -> () {{ entry:
+        call 0:bv32, 20480:bv32, after
+    after:
+        {tail} }}");
+    let build = |user: &str, host: &str| -> Result<Vec<FunctionSummary>, String> {
+        let programs = [(MAIN, "fn @plain() -> () { entry: ret }"), (CALLEE, host), (WRAPPER, wrapper), (PRODUCER, producer), (USER, user)];
+        let entries: BTreeMap<_, _> = [named(MAIN, "plain"), named(CALLEE, "host_call"), named(WRAPPER, "wrapper"),
+            named(PRODUCER, "producer"), named(USER, "user")].into();
+        let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+        assert_eq!(profile.failed_functions, 0);
+        Ok(functions)
+    };
+    let modeled = build(&user("write_reg[0, bv32] 0:bv32\n        ret"), "fn @host_call() -> () { entry: ret }")?;
+    assert!(modeled.iter().all(|f| !f.unmodeled));
+    assert!(summary(&modeled, WRAPPER).preserved.contains(&4), "{:?}", summary(&modeled, WRAPPER).preserved);
+    assert!(summary(&modeled, PRODUCER).caller_dead.contains(&0), "{:?}", summary(&modeled, PRODUCER).caller_dead);
+
+    let functions = build(&user("trap_exit[unimplemented]"), host)?;
+    let marks = |pc: u64| (summary(&functions, pc).unmodeled, summary(&functions, pc).unmodeled_here);
+    assert_eq!([marks(MAIN), marks(CALLEE), marks(WRAPPER), marks(PRODUCER), marks(USER)],
+        [(false, false), (true, true), (true, false), (false, false), (true, true)]);
+    // The reload and the frame release use a stack pointer nothing proves kept.
+    let row = summary(&functions, WRAPPER);
+    assert!(row.preserved.is_empty() && row.returns.is_empty(), "{row:?}");
+    // What the host instruction reads is unknown: r0 is not dead for this caller.
+    assert!(summary(&functions, PRODUCER).caller_dead.is_empty(), "{:?}", summary(&functions, PRODUCER).caller_dead);
+    assert_eq!(summary(&functions, PRODUCER).returns.iter().map(|fact| (fact.register, fact.unsigned)).collect::<Vec<_>>(), [(0, (7, 7))]);
+    snapshot(functions)?;
+    Ok(())
+}

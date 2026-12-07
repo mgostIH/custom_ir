@@ -138,9 +138,14 @@ pub struct FunctionSummary {
     pub caller_arguments_incomplete: bool,
     /// This body, or one it calls directly or below, holds an instruction the
     /// lifter did not model. The row describes the modeled instructions only:
-    /// what that instruction reads, writes and transfers to is not in it.
+    /// what that instruction reads, writes and transfers to is not in it, and
+    /// it lists no register as preserved. Presence in the analyzed code, not a
+    /// proof that an execution reaches it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unmodeled: bool,
+    /// Such an instruction is in this body itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unmodeled_here: bool,
 }
 
 /// One register's abstract value: inclusive unsigned and two's-complement
@@ -433,7 +438,7 @@ impl FunctionSummary {
     fn validate_values(&self, version: u32) -> Result<(), String> {
         let facts = !self.returns.is_empty() || self.returns_mode.is_some()
             || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
-        if !facts && !self.unmodeled {
+        if !facts && !self.unmodeled && !self.unmodeled_here {
             return Ok(());
         }
         if version < GENERAL_DELEGATION {
@@ -442,6 +447,9 @@ impl FunctionSummary {
         let invalid = |what: &str| format!("register values of {}: {what}", self.entry);
         if facts && self.failure.is_some() {
             return Err(invalid("a failed function certifies none"));
+        }
+        if self.unmodeled_here && !self.unmodeled || self.unmodeled && !self.preserved.is_empty() {
+            return Err(invalid("an unmodeled instruction is marked inconsistently"));
         }
         if !self.returns.is_sorted_by(|a, b| a.register < b.register) || (self.returns.is_empty() && self.returns_mode.is_some())
             || (self.unmodeled && !self.returns.is_empty())
@@ -474,10 +482,12 @@ impl FunctionSummary {
                 return Err(invalid("inconsistent caller argument summary"));
             }
             // Every exact site lists its constant unless the list was cut,
-            // which takes more distinct constants than it keeps.
+            // which takes more distinct constants than it keeps. A saturated
+            // site count no longer gives the number of exact sites.
             let exact = argument.sites - argument.nonconstant_sites;
-            if listed > exact || (listed == 0) != (exact == 0)
-                || argument.constants_truncated && (constants.len() != MAX_ARGUMENT_CONSTANTS || exact <= listed)
+            if argument.constants_truncated && constants.len() != MAX_ARGUMENT_CONSTANTS
+                || argument.sites != u32::MAX && (listed > exact || (listed == 0) != (exact == 0)
+                    || argument.constants_truncated && exact <= listed)
             {
                 return Err(invalid("inconsistent caller argument summary"));
             }

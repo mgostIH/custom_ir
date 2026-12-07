@@ -75,7 +75,9 @@ pub(crate) struct Interface {
     pub opaque: bool,
     /// This body, or a body it calls, holds an instruction the lifter did not
     /// model. The IR stops there; the machine goes on in a way it does not
-    /// describe, so no fact about a return of this function is exported.
+    /// describe. The other fields then describe the modeled paths only: they
+    /// still say which registers may flow through a call, but prove no
+    /// register kept across one and no value at a return.
     pub unmodeled: bool,
 }
 pub fn destination(term: &Term) -> Option<Address> {
@@ -188,7 +190,8 @@ impl Interface {
     }
 
     pub(crate) fn preserves(&self, bit: Option<bool>, reg: RegId) -> bool {
-        self.writes(bit).map_or_else(|| self.returning_preserved.contains(&reg), |writes| !writes.contains(&reg))
+        !self.unmodeled
+            && self.writes(bit).map_or_else(|| self.returning_preserved.contains(&reg), |writes| !writes.contains(&reg))
     }
 
     fn forwards(&self, abi: &Abi<'_>, r: RegId) -> bool {
@@ -486,11 +489,12 @@ pub(crate) fn interfaces(
                 let restoration = if let Some(frame) = &rechecked { &frame.preserved_registers }
                     else if restores { &frames[&a].preserved_registers } else { &empty };
                 // Every call counts, on a returning path or not: the callee's
-                // unmodeled instruction may itself be what returns.
+                // unmodeled instruction may itself be what returns. The write
+                // sets below stay those of the modeled paths, which liveness
+                // needs; `preserves` is what refuses to prove anything kept.
                 let unmodeled = f.blocks.iter().enumerate().any(|(n, block)| unmodeled(block)
                     || matches!(block.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &block.term).unmodeled);
-                // Past such an instruction nothing is known to be kept or written.
-                let closed = !paths.opaque && !unmodeled && (!paths.machine_return || restores || rechecked.is_some())
+                let closed = !paths.opaque && (!paths.machine_return || restores || rechecked.is_some())
                     && children.clone().all(|writes| writes.is_some());
                 let opaque = !closed || paths.fixed.is_some();
                 let mut clobbers = Regs::new();

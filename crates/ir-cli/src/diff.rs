@@ -358,6 +358,9 @@ struct FunctionChange<'a> {
     outputs: Option<Change<Vec<u16>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preserved: Option<Change<Vec<u16>>>,
+    /// The row's caveat that its code holds an instruction the lifter did not model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmodeled: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Delta::is_empty")]
     touches: Delta<Touch<'a>>,
     #[serde(skip_serializing_if = "Sites::is_empty")]
@@ -387,11 +390,12 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         inputs: known.then(|| registers(&a.inputs, &b.inputs)).flatten(),
         outputs: known.then(|| registers(&a.outputs, &b.outputs)).flatten(),
         preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
+        unmodeled: known.then(|| changed(a.unmodeled, b.unmodeled)).flatten(),
         touches: Delta { removed: l.difference(&r).copied().collect(), added: r.difference(&l).copied().collect() },
         indirect_sites: sites(a, b, left, right),
     };
     (diff.blocks.is_some() || diff.ops.is_some() || diff.failure.is_some() || diff.inputs.is_some()
-        || diff.outputs.is_some() || diff.preserved.is_some() || !diff.touches.is_empty()
+        || diff.outputs.is_some() || diff.preserved.is_some() || diff.unmodeled.is_some() || !diff.touches.is_empty()
         || !diff.indirect_sites.is_empty()).then_some(diff)
 }
 
@@ -473,6 +477,7 @@ impl Diff<'_> {
             text_change(out, "inputs", &f.inputs)?;
             text_change(out, "outputs", &f.outputs)?;
             text_change(out, "preserved", &f.preserved)?;
+            text_change(out, "holds an unmodeled instruction", &f.unmodeled)?;
             for touch in &f.touches.removed { writeln!(out, "  - touch {touch}")?; }
             for touch in &f.touches.added { writeln!(out, "  + touch {touch}")?; }
             text_change(out, "indirect sites available", &f.indirect_sites.available)?;

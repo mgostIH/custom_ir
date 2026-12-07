@@ -190,7 +190,8 @@ impl Target {
             let width = rng.pick(&[8, 16, 32]);
             let field = 4 * rng.below(6);
             let global = self.immediate(self.globals + 4 * rng.below(12) as u64);
-            let constant = rng.below(63);
+            // No stored byte can complete a stack address: see `entry`.
+            let constant = 4 + rng.below(59);
             let a = format!("%a{n}");
             body += &match rng.below(8) {
                 0 | 1 => self.offset(rng, &a, "%p", field) + &self.read(&format!("%v{n}"), width, &a),

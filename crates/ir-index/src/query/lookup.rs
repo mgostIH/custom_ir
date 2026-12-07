@@ -120,8 +120,10 @@ fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> i
 /// each under its own scope.
 fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
     if f.unmodeled {
-        writeln!(out, "  an instruction the lifter does not model is reached in this body or below it: its effects and \
-            what follows it are not in this row, no return value is exported, and no register is proved kept across a call to it")?;
+        let place = if f.unmodeled_here { "this body holds" } else { "a body this one calls, directly or below, holds" };
+        writeln!(out, "  {place} an instruction the lifter does not model (present in the analyzed code; not a proof that it executes): \
+            its effects and what follows it are not in this row, which lists no preserved register and no return value, \
+            and no register is proved kept across a call to this function")?;
     }
     if !f.returns.is_empty() {
         // A mode-fixed return is closed only for calls that establish its bit.

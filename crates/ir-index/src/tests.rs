@@ -1319,6 +1319,10 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     index.functions[3].accesses = vec![access(0xffff_fffc, 8, 32, true, None)];
     // Leaf holds an unmodeled instruction; Deep carries the mark only because it calls Leaf.
     (index.functions[2].unmodeled, index.functions[3].unmodeled, index.functions[0].unmodeled) = (true, true, true);
+    index.functions[2].unmodeled_here = true;
+    // Hidden is outside the walk; an older snapshot's note there is not the typed mark.
+    index.functions[3].diagnostics = vec!["UnsupportedInstruction at 1:0x4004".into()];
+    index.functions[3].unmodeled = false;
     index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None });
     index.objects.push(object(4, 4, "gLow"));
     let index = Index::read(wire(&index).as_slice())?;
@@ -1329,13 +1333,23 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     assert!(report.contains("not followed: 2 direct targets without an analyzed body"), "{report}");
     assert!(!report.contains("Mid"), "{report}");
     assert!(report.contains("[below] 0x4 (gLow+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
-    assert!(report.contains("an instruction the lifter does not model enters in 1 functions (its effects, and execution past it, are not described): Leaf@0x3000/ctx1\n"), "{report}");
-    assert!(report.contains("reads beyond recorded regions: none among modeled instructions; an unmodeled instruction is reached; \
-        writes beyond recorded regions: none among modeled instructions; an unmodeled instruction is reached"), "{report}");
+    assert!(report.contains("an instruction the lifter does not model is in the body of 1 functions (its effects, and execution past it, are not described): Leaf@0x3000/ctx1\n"), "{report}");
+    assert!(report.contains("unsupported-instruction diagnostics without the typed mark (discovery evidence of an older snapshot) in 1 functions: Deep@0x4000/ctx1\n"), "{report}");
+    assert!(report.contains("reads beyond recorded regions: none among modeled instructions; the code below holds an unmodeled instruction; \
+        writes beyond recorded regions: none among modeled instructions; the code below holds an unmodeled instruction"), "{report}");
     let described = query(&index, "--function", Some("Leaf"))?;
-    assert!(described.contains("unmodeled-instruction") && described.contains("an instruction the lifter does not model is reached in this body or below it"), "{described}");
+    assert!(described.contains("unmodeled-instruction") && described.contains("  this body holds an instruction the lifter does not model (present in the analyzed code; not a proof that it executes)"), "{described}");
+    let above = query(&index, "--function", Some("Top"))?;
+    assert!(above.contains("  a body this one calls, directly or below, holds an instruction the lifter does not model"), "{above}");
     let stats = query(&index, "--stats", None)?;
-    assert!(stats.contains("functions that reach an instruction the lifter does not model: 3 (their rows describe modeled instructions only)"), "{stats}");
+    assert!(stats.contains("functions holding an instruction the lifter does not model: 1 in their own body, 2 counting the bodies they call"), "{stats}");
+    // The local mark implies the transitive one, and a marked row lists nothing preserved.
+    let mut lone = index.clone();
+    lone.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").unmodeled = false;
+    assert!(lone.write(Vec::new()).expect_err("local mark alone").contains("an unmodeled instruction is marked inconsistently"));
+    let mut kept = index.clone();
+    kept.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").preserved = vec![4];
+    assert!(kept.write(Vec::new()).expect_err("preserved on a marked row").contains("an unmodeled instruction is marked inconsistently"));
     // The mark is a V6 fact, and a row that carries it exports no return value.
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     assert!(Index::read(Cursor::new(text.replacen("\"version\":6", "\"version\":5", 1))).expect_err("mark in V5").contains("cannot carry interprocedural register values"));

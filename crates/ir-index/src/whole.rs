@@ -359,9 +359,10 @@ impl CatalogEntry {
 
     fn failed(&mut self, why: String) {
         self.wire.failure = Some(why);
-        // A failed function certifies no register value.
+        // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
         self.wire.returns_mode = None;
+        (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
         self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;
         self.wire.effects.unknown_read = true;
@@ -563,6 +564,9 @@ struct CallerUse {
     observed: BTreeSet<u16>,
     known: bool,
     incomplete: bool,
+    /// A known caller holds an instruction the lifter did not model: what its
+    /// continuation reads is not all in `observed`.
+    unobserved: bool,
 }
 
 type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
@@ -636,7 +640,7 @@ fn finalize(
                 item.wire.diagnostics.push(format!("direct call target {} not analyzed", address(target)));
             }
         }
-        if let Some(uses) = caller_use.get(&item.wire.entry.into()) && uses.known && !uses.incomplete {
+        if let Some(uses) = caller_use.get(&item.wire.entry.into()) && uses.known && !uses.incomplete && !uses.unobserved {
             item.wire.caller_dead = item.wire.outputs.iter().copied()
                 .filter(|r| !uses.observed.contains(r)).collect();
         }
@@ -993,6 +997,7 @@ fn build_cached(
                     for &(block, callee) in &item.direct {
                         let uses = caller_use.entry(callee).or_default();
                         uses.known = true;
+                        uses.unobserved |= analysis.unmodeled.contains(&a);
                         if let Some(reads) = reads.get(&block) {
                             uses.observed.extend(reads);
                         } else {
