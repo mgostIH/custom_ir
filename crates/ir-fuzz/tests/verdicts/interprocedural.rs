@@ -4,7 +4,9 @@
 //! values, register facts at each executed terminator, and the memory
 //! footprint including everything its callees touched. The same runs are held
 //! against the rows the whole-image indexer publishes for the module: return
-//! facts, and the argument evidence of every executed call site.
+//! facts, and the argument evidence of every executed call site; and against
+//! the effect summaries those rows are recorded from, which use a callee
+//! summary restricted to an entry constant wherever a call site proves one.
 
 use std::collections::BTreeMap;
 
@@ -101,18 +103,42 @@ fn facts(code: &Module, abi: &Abi<'_>) -> Result<Facts, String> {
     Ok(Facts { analysis, effects })
 }
 
-type Published = BTreeMap<Address, FunctionSummary>;
+/// What the whole-image indexer makes of the module.
+#[derive(Clone)]
+struct Published {
+    rows: BTreeMap<Address, FunctionSummary>,
+    /// The effect summary each row was recorded from.
+    effects: BTreeMap<Address, Effects>,
+    /// Callee effect summaries built for entry constants.
+    footprints: usize,
+}
+
+impl std::ops::Index<&Address> for Published {
+    type Output = FunctionSummary;
+
+    fn index(&self, function: &Address) -> &FunctionSummary {
+        &self.rows[function]
+    }
+}
+
+fn publish(code: &Module, abi: &Abi<'_>) -> Result<Published, String> {
+    publish_with(code, abi, false)
+}
 
 /// The module's rows as the whole-image indexer builds them from one root per
-/// function, after a round trip through the index's own bytes.
-fn publish(code: &Module, abi: &Abi<'_>) -> Result<Published, String> {
+/// function, after a round trip through the index's own bytes, with or
+/// without the opt-in private-stack value contract.
+fn publish_with(code: &Module, abi: &Abi<'_>, private_stack_values: bool) -> Result<Published, String> {
     let entries: BTreeMap<_, _> = code.keys().map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let (mut functions, _) = whole::build(&entries, abi, &[], Limits::default(), |entry| {
-        discover(&[entry], abi, &[], limits, |a| Ok(code.get(&a).map(|f| Lifted::new(f.clone(), BTreeMap::new(), 4))), None)
-    })?;
+    let options = whole::BuildOptions { private_stack_values, ..Default::default() };
+    let mut effects = BTreeMap::new();
+    let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
+        &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
+        |entry| discover(&[entry], abi, &[], limits, |a| Ok(code.get(&a).map(|f| Lifted::new(f.clone(), BTreeMap::new(), 4))), None))?;
     functions.sort_unstable_by_key(|f| f.entry);
-    let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: vec![] };
+    let contracts = if private_stack_values { vec![whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned()] } else { vec![] };
+    let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts };
     let index = Index { header, functions, ..Index::default() };
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
@@ -120,7 +146,8 @@ fn publish(code: &Module, abi: &Abi<'_>) -> Result<Published, String> {
     if read.functions != index.functions {
         return Err("the published rows changed in a round trip through their index".into());
     }
-    Ok(read.functions.into_iter().map(|f| (f.entry.into(), f)).collect())
+    let rows = read.functions.into_iter().map(|f| (f.entry.into(), f)).collect();
+    Ok(Published { rows, effects, footprints: profile.specialization_footprints })
 }
 
 /// Whether the register's concrete content satisfies every bound of the fact.
@@ -160,6 +187,17 @@ impl Target {
         format!("    call 0:bv32, {}, {next}\n{next}:\n", self.immediate(target))
     }
 
+    /// A call that, on the interworking machine, sometimes sets the link
+    /// register first: to a word-aligned address, the mode a mode-fixed
+    /// return of the callee comes back in, or now and then to the other mode.
+    fn linked(&self, rng: &mut Rng, target: u64, next: &str) -> String {
+        if self.words || !rng.chance(45) {
+            return self.call(target, next);
+        }
+        let address = self.table - 0x200 + 4 * rng.below(8) as u64 + u64::from(rng.chance(15));
+        self.set(self.link, &self.immediate(address)) + &self.call(target, next)
+    }
+
     /// `to = from + by`, in the address width or, on a word-pointer machine,
     /// sometimes in the 32-bit word and sign-extended back.
     fn offset(&self, rng: &mut Rng, to: &str, from: &str, by: usize) -> String {
@@ -183,33 +221,131 @@ impl Target {
     /// A leaf over a pointer and a scalar argument: field, global, strided and
     /// untracked accesses, then one of several ways to leave the result
     /// register and to exit.
+    /// One access over the pointer `%p` and the scalar `%k`: a field, a
+    /// global, a row element or a store through a pointer loaded from a
+    /// field. `n` names its values.
+    fn access(&self, rng: &mut Rng, n: &str) -> String {
+        let bits = self.bits;
+        let width = rng.pick(&[8, 16, 32]);
+        let field = 4 * rng.below(6);
+        let global = self.immediate(self.globals + 4 * rng.below(12) as u64);
+        // No stored byte can complete a stack address: see `entry`.
+        let constant = 4 + rng.below(59);
+        let a = format!("%a{n}");
+        match rng.below(8) {
+            0 | 1 => self.offset(rng, &a, "%p", field) + &self.read(&format!("%v{n}"), width, &a),
+            2 | 3 => self.offset(rng, &a, "%p", field) + &self.write(width, &a, constant),
+            4 => self.read(&format!("%v{n}"), width, &global),
+            5 => self.write(width, &global, constant),
+            6 => format!("    %i{n}: bv{bits} = and %k, {}:bv{bits}\n    %o{n}: bv{bits} = shl %i{n}, {}:bv{bits}\n    {a}: bv{bits} = add {}, %o{n}\n",
+                rng.pick(&[1, 3, 7]), rng.pick(&[1, 2, 3]), self.immediate(self.rows)) + &self.read(&format!("%v{n}"), width, &a),
+            // A pointer loaded through the argument: no region names its target.
+            _ => {
+                let loaded = if self.words {
+                    self.read(&format!("%w{n}"), 32, &a) + &format!("    %q{n}: bv{bits} = sext[bv{bits}] %w{n}\n")
+                } else {
+                    self.read(&format!("%q{n}"), bits, &a)
+                };
+                self.offset(rng, &a, "%p", field) + &loaded + &format!("    %b{n}: bv{bits} = add %q{n}, 8:bv{bits}\n") + &self.write(8, &format!("%b{n}"), 1)
+            }
+        }
+    }
+
+    /// A leaf that walks a pointer held in its argument register: one or two
+    /// counted loops, each advancing the register by its own constant, from
+    /// the argument as passed, a row or the loaded pointer. The register is
+    /// first read inside the loop. Some loops use it as a wrapping cursor
+    /// into the rows instead.
+    fn walker(&self, rng: &mut Rng, name: &str) -> String {
+        let bits = self.bits;
+        let mut body = self.get("%k", self.scalar) + &format!("    %trips: bv{bits} = and %k, {}:bv{bits}\n", rng.pick(&[1, 3, 7]))
+            + &self.set(self.scalar, "%trips");
+        body += &match rng.below(4) {
+            0 | 1 => String::new(),
+            2 => self.set(self.arg, &self.immediate(self.rows + 4 * rng.below(4) as u64)),
+            _ => self.load("%from") + &self.set(self.arg, "%from"),
+        };
+        body += "    jump first\n";
+        let stages = 1 + rng.below(2);
+        for (stage, label) in ["first", "second"].into_iter().take(stages).enumerate() {
+            let next = if stage + 1 == stages { "done" } else { "between" };
+            let (p, a, q) = (format!("%p{stage}"), format!("%a{stage}"), format!("%q{stage}"));
+            body += &(format!("{label}:\n") + &self.get(&p, self.arg));
+            body += &if rng.chance(25) {
+                format!("    %w{stage}: bv{bits} = and {p}, {}:bv{bits}\n    %o{stage}: bv{bits} = shl %w{stage}, {}:bv{bits}\n    {a}: bv{bits} = add {}, %o{stage}\n",
+                    rng.pick(&[3, 7, 15]), rng.pick(&[1, 2, 3]), self.immediate(self.rows))
+            } else {
+                let field = 4 * rng.below(3);
+                self.offset(rng, &a, &p, field)
+            };
+            let width = rng.pick(&[8, 16, 32]);
+            body += &if rng.chance(50) { self.read(&format!("%v{stage}"), width, &a) } else { self.write(width, &a, 4 + rng.below(59)) };
+            let step = rng.pick(&[1, 2, 4, 8, 12]);
+            body += &(self.offset(rng, &q, &p, step) + &self.set(self.arg, &q) + &self.get(&format!("%n{stage}"), self.scalar));
+            body += &(format!("    %m{stage}: bv{bits} = sub %n{stage}, 1:bv{bits}\n") + &self.set(self.scalar, &format!("%m{stage}")));
+            body += &format!("    %stop{stage}: bv1 = eq %n{stage}, 0:bv{bits}\n    br_if %stop{stage}, {next}, {label}\n");
+            if next == "between" {
+                body += &format!("between:\n{}    jump second\n", self.set(self.scalar, &self.immediate(1 + rng.below(3) as u64)));
+            }
+        }
+        body += "done:\n";
+        if rng.chance(50) {
+            body += &self.set(self.result, &self.immediate(rng.below(9) as u64));
+        }
+        format!("fn @{name}() -> () {{\nentry:\n{body}    ret\n}}")
+    }
+
+    /// A leaf that selects one of three arms by its scalar argument: directly,
+    /// or after a range check and a round trip through a private frame slot,
+    /// which only the opt-in private-stack value contract follows.
+    fn selector(&self, rng: &mut Rng, name: &str) -> String {
+        let bits = self.bits;
+        let sp = self.abi.stack_pointer.0;
+        let (zero, one) = (rng.below(3), 3 + rng.below(3));
+        let mut body = self.get("%p", self.arg) + &self.get("%k", self.scalar);
+        let chosen = if rng.chance(50) {
+            body += &format!("    %inside: bv1 = ule %k, 7:bv{bits}\n    br_if %inside, body, bail\nbail:\n    ret\nbody:\n");
+            body += &(self.get("%sp", sp) + &format!("    %slot: bv{bits} = sub %sp, 32:bv{bits}\n") + &self.set(sp, "%slot"));
+            body += &if self.words {
+                format!("    %kw: bv32 = trunc[bv32] %k\n    write_mem[bv32, {}, align=1] %slot, %kw\n", self.endian)
+                    + &self.read("%sw", 32, "%slot") + &format!("    %s: bv{bits} = sext[bv{bits}] %sw\n")
+            } else {
+                format!("    write_mem[bv{bits}, {}, align=1] %slot, %k\n", self.endian) + &self.read("%s", bits, "%slot")
+            };
+            body += &self.set(sp, "%sp");
+            "%s"
+        } else {
+            "%k"
+        };
+        body += &format!("    %is0: bv1 = eq {chosen}, {zero}:bv{bits}\n    br_if %is0, zero, other\nother:\n    \
+            %is1: bv1 = eq {chosen}, {one}:bv{bits}\n    br_if %is1, one, rest\n");
+        for (label, tag) in [("zero", "z"), ("one", "o"), ("rest", "r")] {
+            body += &format!("{label}:\n");
+            for n in 0..1 + rng.below(2) {
+                body += &self.access(rng, &format!("{tag}{n}"));
+            }
+            if rng.chance(40) {
+                body += &self.set(self.result, &self.immediate(rng.below(9) as u64));
+            }
+            body += if label == "rest" && rng.chance(15) { "    trap_exit[1]\n" } else { "    ret\n" };
+        }
+        format!("fn @{name}() -> () {{\nentry:\n{body}}}")
+    }
+
+    /// One of the three kinds of leaf.
+    fn any_leaf(&self, rng: &mut Rng, name: &str) -> String {
+        match rng.below(10) {
+            0 | 1 => self.walker(rng, name),
+            2..=4 => self.selector(rng, name),
+            _ => self.leaf(rng, name),
+        }
+    }
+
     fn leaf(&self, rng: &mut Rng, name: &str) -> String {
         let bits = self.bits;
         let mut body = self.get("%p", self.arg) + &self.get("%k", self.scalar);
         for n in 0..rng.below(4) {
-            let width = rng.pick(&[8, 16, 32]);
-            let field = 4 * rng.below(6);
-            let global = self.immediate(self.globals + 4 * rng.below(12) as u64);
-            // No stored byte can complete a stack address: see `entry`.
-            let constant = 4 + rng.below(59);
-            let a = format!("%a{n}");
-            body += &match rng.below(8) {
-                0 | 1 => self.offset(rng, &a, "%p", field) + &self.read(&format!("%v{n}"), width, &a),
-                2 | 3 => self.offset(rng, &a, "%p", field) + &self.write(width, &a, constant),
-                4 => self.read(&format!("%v{n}"), width, &global),
-                5 => self.write(width, &global, constant),
-                6 => format!("    %i{n}: bv{bits} = and %k, {}:bv{bits}\n    %o{n}: bv{bits} = shl %i{n}, {}:bv{bits}\n    {a}: bv{bits} = add {}, %o{n}\n",
-                    rng.pick(&[1, 3, 7]), rng.pick(&[1, 2, 3]), self.immediate(self.rows)) + &self.read(&format!("%v{n}"), width, &a),
-                // A pointer loaded through the argument: no region names its target.
-                _ => {
-                    let loaded = if self.words {
-                        self.read(&format!("%w{n}"), 32, &a) + &format!("    %q{n}: bv{bits} = sext[bv{bits}] %w{n}\n")
-                    } else {
-                        self.read(&format!("%q{n}"), bits, &a)
-                    };
-                    self.offset(rng, &a, "%p", field) + &loaded + &format!("    %b{n}: bv{bits} = add %q{n}, 8:bv{bits}\n") + &self.write(8, &format!("%b{n}"), 1)
-                }
-            };
+            body += &self.access(rng, &n.to_string());
         }
         if rng.chance(12) {
             body += &self.set(self.saved, &self.immediate(77));
@@ -225,7 +361,10 @@ impl Target {
         };
         let threshold = self.immediate(rng.below(5) as u64);
         let (small, large) = (self.set(self.result, &self.immediate(rng.below(9) as u64)), self.set(self.result, &self.immediate(16 + rng.below(9) as u64)));
-        let exit = match rng.below(12) {
+        let exit = match rng.below(13) {
+            // A return fixed to one mode: the link value with its mode bits cleared.
+            12 if !self.words => self.get("%lr", self.link) + "    %back: bv32 = and %lr, 4294967292:bv32\n    indirect_jump 0:bv32, %back\n",
+            12 => "    ret\n".into(),
             // An instruction the lifter has no model for: the IR stops, the machine does not.
             11 => format!("    %c: bv1 = ult %k, {threshold}\n    br_if %c, alien, good\nalien:\n    trap_exit[unimplemented]\ngood:\n    ret\n"),
             0..=3 => "    ret\n".into(),
@@ -313,7 +452,7 @@ impl Target {
         if kept {
             body += &self.set(self.saved, &self.immediate(5));
         }
-        body += &(self.call(LEAF_A, "after") + &after + &self.get("%r", self.result));
+        body += &(self.linked(rng, LEAF_A, "after") + &after + &self.get("%r", self.result));
         body += &match rng.below(4) {
             0 => format!("    %m: bv{bits} = and %r, {}:bv{bits}\n", rng.pick(&[3, 7, 31])) + &self.set(self.result, "%m"),
             1 => format!("    %m: bv{bits} = add %r, 1:bv{bits}\n") + &self.set(self.result, "%m"),
@@ -322,7 +461,7 @@ impl Target {
         };
         if rng.chance(40) {
             let (before, after) = self.pointer(rng, "b");
-            body += &(self.get("%held", self.result) + &before + &self.call(LEAF_B, "last") + &after);
+            body += &(self.get("%held", self.result) + &before + &self.linked(rng, LEAF_B, "last") + &after);
             if rng.chance(50) {
                 body += &self.set(self.result, "%held");
             }
@@ -343,18 +482,18 @@ impl Target {
             + &self.read("%w", 32, "%t"));
         if rng.chance(50) {
             let (before, after) = self.pointer(rng, "b");
-            body += &(before + &self.call(LEAF_B, "done") + &after);
+            body += &(before + &self.linked(rng, LEAF_B, "done") + &after);
         }
         format!("fn @top() -> () {{\nentry:\n{body}    ret\n}}")
     }
 
     fn generate(&self, seed: u64, index: usize) -> Vec<(u64, String)> {
         let mut rng = Rng::new(seed ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1c9a_11ed);
-        let first = self.leaf(&mut rng, "leaf_a");
+        let first = self.any_leaf(&mut rng, "leaf_a");
         let (second, wrapper) = if rng.chance(8) {
             (self.bounce(), self.mid(&mut rng, Some(LEAF_B)))
         } else {
-            (self.leaf(&mut rng, "leaf_b"), self.mid(&mut rng, None))
+            (self.any_leaf(&mut rng, "leaf_b"), self.mid(&mut rng, None))
         };
         vec![(LEAF_A, first), (LEAF_B, second), (MID, wrapper), (TOP, self.top(&mut rng))]
     }
@@ -474,6 +613,8 @@ struct Runner<'a> {
     steps: usize,
     /// Returns made through a jump to the link value rather than a `ret`.
     machine_returns: usize,
+    /// Those of them the function's summary recognizes for one link mode only.
+    fixed_returns: usize,
     target: &'a Target,
     tally: &'a mut Tally,
 }
@@ -500,7 +641,7 @@ impl Runner<'_> {
         let entry = self.host.state.clone();
         let link = entry.regs.get(&RegId(self.target.link)).map(Bits::low_u64);
         let first = self.host.effects.len();
-        let returns_before = self.machine_returns;
+        let returns_before = (self.machine_returns, self.fixed_returns);
         self.active.push(function);
         let leave = loop {
             self.steps += 1;
@@ -535,32 +676,38 @@ impl Runner<'_> {
                     }
                 }
                 Step::Exit(Exit::Return(_)) => {
-                    self.returned(function)?;
+                    self.returned(function, link)?;
                     break Leave::Return;
                 }
                 Step::Exit(Exit::Trap(TrapReason::Unimplemented)) => break self.unmodeled()?,
                 Step::Exit(Exit::Trap(_)) => break Leave::Trap,
                 // A jump to the address the activation was entered with returns to its caller.
                 Step::Exit(Exit::IndirectJump(to)) if Some(to.pc) == link => {
-                    self.returned(function)?;
+                    self.returned(function, link)?;
                     self.machine_returns += 1;
                     self.tally.add("run", "machine return");
+                    if facts.effects[&function].fixed_return.is_some() {
+                        self.fixed_returns += 1;
+                        self.tally.add("run", "mode-fixed return");
+                    }
                     break Leave::Return;
                 }
                 Step::Exit(Exit::IndirectJump(_)) => break Leave::Open,
             }
         };
         self.active.pop();
-        self.footprint(function, &entry, first, leave, self.machine_returns != returns_before)?;
+        let returns = (self.machine_returns != returns_before.0, self.fixed_returns != returns_before.1);
+        self.footprint(function, &entry, first, leave, returns)?;
         Ok(leave)
     }
 
     /// The innermost activation executed an instruction the lifter has no
     /// model for. Every summary on the stack must carry the mark. In a callee
     /// the machine is taken to come back to the caller the way a host call
-    /// does, with every data register rewritten; memory and the stack pointer
-    /// are left alone, since no summary describes what such an instruction
-    /// touches.
+    /// does, with every data register rewritten, some bytes of the generated
+    /// objects changed and the stack pointer two pages lower: no summary
+    /// describes what such an instruction touches, so none may rely on
+    /// anything it could have changed.
     fn unmodeled(&mut self) -> Result<Leave, String> {
         for function in &self.active {
             if !self.facts.analysis.unmodeled.contains(function) {
@@ -580,6 +727,15 @@ impl Runner<'_> {
         for reg in self.target.registers.clone() {
             self.host.state.regs.insert(RegId(reg), self.target.scrambled(&mut rng));
         }
+        for _ in 0..8 {
+            let (base, len) = rng.pick(&[(self.target.globals, 64), (self.target.rows, 160), (self.target.heap, 256)]);
+            let byte = rng.next_u64() as u8;
+            // As in `entry`: no stored byte completes a stack address.
+            self.host.state.ram.insert(base + rng.below(len) as u64, if matches!(byte, 0x03 | 0x80) { 0 } else { byte });
+        }
+        let width = Width::new(self.target.bits).expect("register width");
+        let moved = self.target.stack - 0x2000 - 16 * rng.below(8) as u64;
+        self.host.state.regs.insert(self.target.abi.stack_pointer, Bits::from_u64(width, moved));
         self.tally.add("run", "came back from an unmodeled instruction");
         Ok(Leave::Return)
     }
@@ -653,26 +809,34 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn returned(&mut self, function: Address) -> Result<(), String> {
+    /// A return of `function`, entered with `link` in the link register. Facts
+    /// fixed to a link mode describe only an activation entered in that mode.
+    fn returned(&mut self, function: Address, link: Option<u64>) -> Result<(), String> {
         let facts = self.facts;
+        let entered = |bit: bool| link.is_some_and(|value| if bit { value & 1 == 1 } else { value & 3 == 0 });
         if let Some(row) = self.published.map(|published| &published[&function]) {
-            if row.returns_mode.is_some() {
-                return Err(format!("{function:?} returns plainly but its published row is fixed to a link mode"));
-            }
-            for fact in &row.returns {
-                let Some(bits) = self.host.state.regs.get(&RegId(fact.register)) else { continue };
-                if !admits(fact, bits)? {
-                    return Err(format!("{function:?} returned register {}={:#x} outside its published {fact:?}", fact.register, bits.low_u64()));
+            if row.returns_mode.is_some_and(|bit| !entered(bit)) {
+                self.tally.add("published", "return facts of another link mode");
+            } else {
+                for fact in &row.returns {
+                    let Some(bits) = self.host.state.regs.get(&RegId(fact.register)) else { continue };
+                    if !admits(fact, bits)? {
+                        return Err(format!("{function:?} returned register {}={:#x} outside its published {fact:?}", fact.register, bits.low_u64()));
+                    }
+                    self.tally.add("published", if row.returns_mode.is_some() { "mode-fixed return fact held" } else { "return fact held" });
                 }
-                self.tally.add("published", "return fact held");
             }
         }
         let Some(values) = facts.analysis.return_values.get(&function) else {
             self.tally.add("return values", "none exported");
             return Ok(());
         };
+        if values.mode().is_some_and(|bit| !entered(bit)) {
+            self.tally.add("return values", "of another link mode");
+            return Ok(());
+        }
         if values.mode().is_some() {
-            return Err(format!("{function:?} returns plainly but its summary is fixed to a link mode"));
+            self.tally.add("return values", "mode-fixed and entered in that mode");
         }
         let mut result = false;
         for (reg, value) in values.iter() {
@@ -687,10 +851,33 @@ impl Runner<'_> {
     }
 
     /// Every memory access of the activation, its callees' included, against
-    /// the function's own summary resolved at the activation's entry state.
-    fn footprint(&mut self, function: Address, entry: &Entry, first: usize, leave: Leave, machine: bool) -> Result<(), String> {
+    /// the function's own summary resolved at the activation's entry state:
+    /// the module analysis's, and the one the indexer recorded its row from.
+    /// `returns` tells whether the activation, or one below it, returned by a
+    /// jump to its link value, and whether by one fixed to a link mode.
+    fn footprint(&mut self, function: Address, entry: &Entry, first: usize, leave: Leave, returns: (bool, bool)) -> Result<(), String> {
         let facts = self.facts;
-        let effects = &facts.effects[&function];
+        self.covered(function, &facts.effects[&function], false, facts.analysis.unmodeled.contains(&function), (entry, first), leave, returns)?;
+        let Some(published) = self.published else { return Ok(()) };
+        let row = &published[&function];
+        match published.effects.get(&function) {
+            Some(effects) if row.failure.is_none() => {
+                if row.effects.guarded {
+                    self.tally.add("index", "activation of a guarded row");
+                }
+                self.covered(function, effects, true, row.unmodeled, (entry, first), leave, returns)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::footprint`] against one summary of the function, the indexer's if `indexed`.
+    #[allow(clippy::too_many_arguments)]
+    fn covered(
+        &mut self, function: Address, effects: &Effects, indexed: bool, unmodeled: bool,
+        (entry, first): (&Entry, usize), leave: Leave, (machine, fixed): (bool, bool),
+    ) -> Result<(), String> {
+        let which = if indexed { "index" } else { "analysis" };
         let mut loads = Vec::new();
         for (n, (site, effect)) in self.host.effects.iter().enumerate().skip(first) {
             let (regions, unknown, address, width, direction) = match effect {
@@ -706,28 +893,39 @@ impl Runner<'_> {
             let covering = regions.iter().find(|region| covers(region, entry, self.target.abi.stack_pointer, &loads, address, width));
             let Some(region) = covering else {
                 if unknown {
-                    self.tally.add(if nested { "callee access" } else { "own access" }, "flagged unknown");
+                    self.tally.add(match (indexed, nested) {
+                        (true, _) => "indexed access",
+                        (false, true) => "callee access",
+                        (false, false) => "own access",
+                    }, "flagged unknown");
                     continue;
                 }
-                return Err(format!("{function:?} omits the {direction} of {address:#x} executed by {:?} at {site:?}\nentry: {:?}\nsummary: {effects:?}",
+                return Err(format!("{function:?} omits the {direction} of {address:#x} executed by {:?} at {site:?} ({which} summary)\nentry: {:?}\nsummary: {effects:?}",
                     self.owners[n], entry.regs));
             };
+            if indexed {
+                self.tally.add("indexed access", if effects.guarded { "covered under a guarded summary" } else { "covered" });
+                if nested && region.stride.is_some_and(|stride| stride.index_bounds.is_none()) {
+                    self.tally.add("indexed access", "of a callee, covered by an unbounded element");
+                }
+                continue;
+            }
             self.tally.add(if nested { "callee access covered by" } else { "own access covered by" }, kind(region));
             if nested && matches!(region.arithmetic, AddressArithmetic::SignExtended { .. }) {
                 self.tally.add("callee access covered by", "a sign-extended word sum");
             }
         }
         match leave {
-            Leave::Trap if !effects.trap => Err(format!("{function:?} omits the executed trap")),
-            Leave::Open if !effects.unresolved_indirect => Err(format!("{function:?} omits the executed open transfer")),
+            Leave::Trap if !effects.trap => Err(format!("{function:?} omits the executed trap ({which} summary)")),
+            Leave::Open if !effects.unresolved_indirect => Err(format!("{function:?} omits the executed open transfer ({which} summary)")),
             // A machine return the frame analysis did not recognize is an open
             // transfer to it: only a run that made one, here or below, may
             // return from a function whose summary has no return. Coming back
-            // from an unmodeled instruction is likewise outside the summary.
-            Leave::Return if !effects.can_return && !(machine && effects.unresolved_indirect)
-                && !facts.analysis.unmodeled.contains(&function) =>
-            {
-                Err(format!("{function:?} returned, which its summary excludes"))
+            // from an unmodeled instruction is likewise outside the summary,
+            // and so is a return fixed to a link mode: the summary proves a
+            // returning path for no mode, also above a call that matches it.
+            Leave::Return if !effects.can_return && !(machine && effects.unresolved_indirect) && !fixed && !unmodeled => {
+                Err(format!("{function:?} returned, which its {which} summary excludes"))
             }
             Leave::Unmodeled if !effects.trap => Err(format!("{function:?} omits the placeholder trap of its unmodeled instruction")),
             Leave::Return | Leave::Trap | Leave::Open | Leave::Unmodeled => Ok(()),
@@ -739,7 +937,7 @@ impl Runner<'_> {
 fn check(target: &Target, (facts, published): (&Facts, Option<&Published>), code: &Module, state: &Entry, tally: &mut Tally) -> Result<(), String> {
     for &root in code.keys() {
         let host = Host { state: state.clone(), replies: None, site: Site::Term(BlockId(0)), input_index: 0, peripheral_index: 0, effects: Vec::new() };
-        let mut runner = Runner { facts, published, code, host, owners: Vec::new(), active: Vec::new(), steps: 0, machine_returns: 0, target, tally: &mut *tally };
+        let mut runner = Runner { facts, published, code, host, owners: Vec::new(), active: Vec::new(), steps: 0, machine_returns: 0, fixed_returns: 0, target, tally: &mut *tally };
         match runner.call(root)? {
             Leave::Return => tally.add("run", "returned"),
             Leave::Trap => tally.add("run", "trapped"),
@@ -763,7 +961,11 @@ fn interprocedural_summaries_fuzz() {
         let mut run = || -> Result<(), String> {
             let code = module(&sources)?;
             let facts = facts(&code, target.abi)?;
-            let published = publish(&code, target.abi)?;
+            // Both targets are indexed with and without the private-stack value contract.
+            let published = publish_with(&code, target.abi, index % 4 >= 2)?;
+            if published.footprints != 0 {
+                tally.add("index", "callee summaries for entry constants");
+            }
             let mut rng = Rng::new(seed ^ index as u64 ^ 0x7e57_ab1e);
             for _ in 0..8 {
                 check(target, (&facts, Some(&published)), &code, &target.entry(&mut rng), &mut tally)?;
@@ -781,10 +983,16 @@ fn interprocedural_summaries_fuzz() {
         ("callee access", "flagged unknown"), ("run", "returned"),
         ("published", "return fact held"), ("published", "constant argument held"), ("published", "argument bound held"),
         ("published", "argument origin held"),
+        // A pointer walked by a loop, the indexer's own summaries, and those it prunes by a proved constant.
+        ("own access covered by", "an entry register element"), ("indexed access", "covered"), ("indexed access", "flagged unknown"),
+        ("indexed access", "of a callee, covered by an unbounded element"), ("index", "callee summaries for entry constants"),
     ];
     let rare = [("callee access covered by", "an element of a loaded word"), ("callee access covered by", "the frame"),
         ("run", "trapped"), ("run", "left the module"), ("run", "machine return"),
-        ("run", "came back from an unmodeled instruction"), ("run", "stopped at an unmodeled instruction")];
+        ("run", "came back from an unmodeled instruction"), ("run", "stopped at an unmodeled instruction"),
+        ("callee access covered by", "an entry register element"),
+        ("index", "activation of a guarded row"), ("indexed access", "covered under a guarded summary"),
+        ("run", "mode-fixed return"), ("published", "mode-fixed return fact held"), ("return values", "mode-fixed and entered in that mode")];
     for needed in common.iter().take(if count >= 32 { common.len() } else { 0 }).chain(rare.iter().take(if count >= 256 { rare.len() } else { 0 })) {
         assert!(tally.0.contains_key(needed), "no check of kind {needed:?}");
     }
@@ -904,7 +1112,7 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     let error = violation_of((&rows_only, Some(&published)), &unmasked).ok_or("a mutant survived the published rows")?;
     assert!(error.contains("outside its published"), "{error}");
     let mut narrowed = published.clone();
-    narrowed.get_mut(&at(MID)).expect("wrapper row").returns.iter_mut().for_each(|fact| (fact.unsigned, fact.signed) = ((5, 5), (5, 5)));
+    narrowed.rows.get_mut(&at(MID)).expect("wrapper row").returns.iter_mut().for_each(|fact| (fact.unsigned, fact.signed) = ((5, 5), (5, 5)));
     let error = violation_of((&proved, Some(&narrowed)), &original).ok_or("a narrowed published return survived")?;
     assert!(error.contains("pc: 12288") && error.contains("outside its published"), "{error}");
     // The root is the wrapper's only known caller; a wrapper that sets a
@@ -955,6 +1163,22 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     let error = violation(&stale, &alien).ok_or("register facts kept across an unmodeled call survived")?;
     assert!(error.contains("pc: 12288") && error.contains("outside"), "{error}");
 
+    // The machine comes back from that arm with another stack pointer. A wrapper
+    // that stores below the pointer it reads back has no region for the store;
+    // the trapping model's frame region for it fails on the moved pointer.
+    let storing = CONTROL_MID.replace("after:\n", "after:\n    %sp: bv32 = read_reg[13, bv32]\n    %below: bv32 = sub %sp, 8:bv32\n    \
+        write_mem[bv32, le, align=1] %below, 7:bv32\n");
+    let moved = control(&arm("trap_exit[unimplemented]"), &storing)?;
+    let mut facts_moved = facts(&moved, &AAPCS)?;
+    assert_eq!(violation(&facts_moved, &moved), None);
+    assert!(facts_moved.effects[&at(MID)].unknown_memory_write);
+    let mut kept = facts(&control(&arm("trap_exit[1]"), &storing)?, &AAPCS)?;
+    let framed = kept.effects.remove(&at(MID)).expect("wrapper summary");
+    assert!(!framed.unknown_memory_write && framed.memory_writes.iter().any(|region| region.base == RegionBase::Stack), "{framed:?}");
+    facts_moved.effects.insert(at(MID), framed);
+    let error = violation(&facts_moved, &moved).ok_or("a frame region kept across an unmodeled call survived")?;
+    assert!(error.contains("pc: 12288") && error.contains("omits the write of"), "{error}");
+
     // A trapping path is no return: the bound survives, and the trap is reported upward.
     let trapping = control(&CONTROL_LEAF.replace("    ret", "    %c: bv1 = eq %k, 9:bv32\n    br_if %c, bad, good\nbad:\n    write_reg[0, bv32] 57005:bv32\n    \
         trap_exit[1]\ngood:\n    ret"), CONTROL_MID)?;
@@ -974,5 +1198,189 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     // The summaries of the original must not survive that store either.
     let error = violation(&proved, &untracked).ok_or("untracked store survived the original summaries")?;
     assert!(error.contains("omits the"), "{error}");
+    Ok(())
+}
+
+/// Reads a field for selector 0 and writes another for any other selector.
+const SELECT_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %k: bv32 = read_reg[1, bv32]
+    %first: bv1 = eq %k, 0:bv32
+    br_if %first, zero, one
+zero:
+    %a: bv32 = add %p, 4:bv32
+    %v: bv32 = read_mem[bv32, le, align=1] %a
+    ret
+one:
+    %b: bv32 = add %p, 8:bv32
+    write_mem[bv16, le, align=1] %b, 9:bv16
+    ret
+}";
+
+/// The same arms, selected after a range check by a selector that went
+/// through a private frame slot.
+const SPILL_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %k: bv32 = read_reg[1, bv32]
+    %inside: bv1 = ule %k, 7:bv32
+    br_if %inside, body, bail
+bail:
+    ret
+body:
+    %sp: bv32 = read_reg[13, bv32]
+    %slot: bv32 = sub %sp, 32:bv32
+    write_reg[13, bv32] %slot
+    write_mem[bv32, le, align=1] %slot, %k
+    %s: bv32 = read_mem[bv32, le, align=1] %slot
+    write_reg[13, bv32] %sp
+    %first: bv1 = eq %s, 0:bv32
+    br_if %first, zero, one
+zero:
+    %a: bv32 = add %p, 4:bv32
+    %v: bv32 = read_mem[bv32, le, align=1] %a
+    ret
+one:
+    %b: bv32 = add %p, 8:bv32
+    write_mem[bv16, le, align=1] %b, 9:bv16
+    ret
+}";
+
+/// Passes one object and the selector the text sets.
+fn selecting(selector: &str) -> String {
+    format!("fn @mid() -> () {{\nentry:\n    write_reg[0, bv32] 33554496:bv32\n{selector}    call 0:bv32, 4096:bv32, after\nafter:\n    ret\n}}")
+}
+
+/// A caller's summary may leave out what its callee does on another selector
+/// only where the call site proves the selector: the checker must notice a
+/// pruned summary held against a run that takes the other arm, and an
+/// unproved selector must keep both arms.
+#[test]
+fn call_site_constant_controls() -> Result<(), String> {
+    const OBJECT: u64 = 0x0200_0040;
+    let zero = selecting("    write_reg[1, bv32] 0:bv32\n");
+    let one = selecting("    write_reg[1, bv32] 1:bv32\n");
+    let either = selecting("    %x: bv32 = read_reg[5, bv32]\n    %low: bv32 = and %x, 1:bv32\n    write_reg[1, bv32] %low\n");
+    let lists = |regions: &std::collections::BTreeSet<MemoryRegion>, address: u64, width: Width| regions.iter()
+        .any(|region| matches!(region.base, RegionBase::Global(_)) && covers(region, &Entry::default(), AAPCS.stack_pointer, &[], address, width));
+    let writes = |published: &Published, pc: u64| {
+        let effects = &published.effects[&at(pc)];
+        (lists(&effects.memory_writes, OBJECT + 8, Width::B16), effects.unknown_memory_write)
+    };
+    let reads = |published: &Published, pc: u64| lists(&published.effects[&at(pc)].memory_reads, OBJECT + 4, Width::B32);
+    let outcome = |summaries: &Published, code: &Module| -> Result<Option<String>, String> {
+        Ok(violation_of((&facts(code, &AAPCS)?, Some(summaries)), code))
+    };
+
+    for (leaf, private, pruned) in [(SELECT_LEAF, false, true), (SELECT_LEAF, true, true), (SPILL_LEAF, false, false), (SPILL_LEAF, true, true)] {
+        let build = |mid: &str| -> Result<(Module, Published), String> {
+            let code = control(leaf, mid)?;
+            let published = publish_with(&code, &AAPCS, private)?;
+            Ok((code, published))
+        };
+        let (proved, mut summaries) = build(&zero)?;
+        assert_eq!(outcome(&summaries, &proved)?, None);
+        // The leaf's argument evidence and the wrapper's return facts name the
+        // constant too, and would catch the runs below first: here the effect
+        // summaries alone are on trial.
+        summaries.rows.values_mut().for_each(|row| (row.caller_arguments.clear(), row.returns.clear()).0);
+        // The generic callee and the root above the wrapper list both arms' accesses.
+        assert_eq!((reads(&summaries, MID), writes(&summaries, LEAF_A).1), (true, false));
+        // Only a selector the analysis follows to its branch prunes the write
+        // away; a pruned summary through the frame slot says what it rests on.
+        assert_eq!(writes(&summaries, MID), (!pruned, false), "{leaf} private={private}");
+        assert_eq!(writes(&summaries, TOP), (!pruned, false), "{leaf} private={private}");
+        let guarded = leaf == SPILL_LEAF && private;
+        for function in [MID, TOP] {
+            assert_eq!((summaries[&at(function)].effects.guarded, summaries.effects[&at(function)].guarded), (guarded, guarded));
+        }
+        assert!(!summaries[&at(LEAF_A)].effects.guarded && !summaries[&at(LEAF_B)].effects.guarded);
+        assert_eq!(summaries.footprints != 0, pruned || leaf == SPILL_LEAF);
+
+        // The other selector takes the arm a pruned summary left out. Held
+        // against its own summaries the run passes; against the pruned ones
+        // of the first module, the checker notices the write.
+        let (other, own) = build(&one)?;
+        assert_eq!(outcome(&own, &other)?, None);
+        assert_eq!((reads(&own, MID), writes(&own, MID)), (!pruned, (true, false)));
+        let error = outcome(&summaries, &other)?;
+        if pruned {
+            let error = error.ok_or("a run of the other arm survived a pruned summary")?;
+            assert!(error.contains("omits the write of 0x2000048") && error.contains("(index summary)"), "{error}");
+        } else {
+            assert_eq!(error, None);
+        }
+
+        // A selector that is one of two values proves nothing: both arms stay,
+        // every run passes, and the pruned summaries again do not cover it.
+        let (open, unproved) = build(&either)?;
+        assert_eq!((reads(&unproved, MID), writes(&unproved, MID)), (true, (true, false)));
+        assert!(!unproved[&at(MID)].effects.guarded);
+        assert_eq!(outcome(&unproved, &open)?, None);
+        assert_eq!(outcome(&summaries, &open)?.is_some(), pruned);
+    }
+    Ok(())
+}
+
+/// Stores a byte at its pointer and every eighth byte after it, as often as
+/// the low bits of its scalar say. The pointer is first read inside the loop.
+const WALK_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %k: bv32 = read_reg[1, bv32]
+    %trips: bv32 = and %k, 3:bv32
+    write_reg[1, bv32] %trips
+    jump walk
+walk:
+    %p: bv32 = read_reg[0, bv32]
+    write_mem[bv8, le, align=1] %p, 9:bv8
+    %q: bv32 = add %p, 8:bv32
+    write_reg[0, bv32] %q
+    %n: bv32 = read_reg[1, bv32]
+    %m: bv32 = sub %n, 1:bv32
+    write_reg[1, bv32] %m
+    %stop: bv1 = eq %n, 0:bv32
+    br_if %stop, done, walk
+done:
+    ret
+}";
+
+/// A pointer advanced around a loop is an element sequence of its entry
+/// value, in the module analysis and in the indexer's promoted code alike;
+/// a walk by another step, or a second stage the summary never saw, is caught.
+#[test]
+fn walked_pointer_controls() -> Result<(), String> {
+    let original = control(WALK_LEAF, CONTROL_MID)?;
+    let proved = facts(&original, &AAPCS)?;
+    let summaries = publish(&original, &AAPCS)?;
+    assert_eq!(violation_of((&proved, Some(&summaries)), &original), None);
+    let walked = |effects: &Effects, base: fn(&RegionBase) -> bool| {
+        let steps: Vec<_> = effects.memory_writes.iter().filter(|region| base(&region.base) && region.width == Width::B8)
+            .map(|region| region.stride.map(|stride| (stride.step, stride.index_bounds))).collect();
+        (steps, effects.unknown_memory_write)
+    };
+    for effects in [&proved.effects, &summaries.effects] {
+        // The leaf walks its entry register; the wrapper and the root, the word the wrapper loads.
+        assert_eq!(walked(&effects[&at(LEAF_A)], |base| *base == RegionBase::Register(RegId(0))), (vec![Some((8, None))], false));
+        for function in [MID, TOP] {
+            assert_eq!(walked(&effects[&at(function)], |base| matches!(base, RegionBase::Loaded(_))), (vec![Some((8, None))], false), "{function:#x}");
+        }
+    }
+    for (mutant, what) in [
+        // Every fourth byte instead of every eighth.
+        (WALK_LEAF.replace("add %p, 8:bv32", "add %p, 4:bv32"), "a walk by another step"),
+        // A second store, one byte into each element.
+        (WALK_LEAF.replace("    %q: bv32", "    %odd: bv32 = add %p, 1:bv32\n    write_mem[bv8, le, align=1] %odd, 9:bv8\n    %q: bv32"), "a second store per element"),
+        // A second stage that goes on bytewise from where the first stopped.
+        (WALK_LEAF.replace("done:\n    ret", "done:\n    %r: bv32 = read_reg[0, bv32]\n    %last: bv32 = add %r, 1:bv32\n    \
+            write_mem[bv8, le, align=1] %last, 9:bv8\n    ret"), "a second stage"),
+    ] {
+        let mutant = control(&mutant, CONTROL_MID)?;
+        // Against the module analysis of the original, and against the indexer's summaries alone.
+        let error = violation(&proved, &mutant).ok_or_else(|| format!("{what} survived the analysis summaries"))?;
+        assert!(error.contains("omits the write of") && error.contains("(analysis summary)"), "{what}: {error}");
+        let error = violation_of((&facts(&mutant, &AAPCS)?, Some(&summaries)), &mutant).ok_or_else(|| format!("{what} survived the index summaries"))?;
+        assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{what}: {error}");
+    }
     Ok(())
 }
