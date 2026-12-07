@@ -564,8 +564,9 @@ struct CallerUse {
     observed: BTreeSet<u16>,
     known: bool,
     incomplete: bool,
-    /// A known caller holds an instruction the lifter did not model: what its
-    /// continuation reads is not all in `observed`.
+    /// A known caller's own body holds an instruction the lifter did not
+    /// model: what that instruction reads is not in `observed`. A call into
+    /// such a body is already an open observer of every register.
     unobserved: bool,
 }
 
@@ -997,7 +998,7 @@ fn build_cached(
                     for &(block, callee) in &item.direct {
                         let uses = caller_use.entry(callee).or_default();
                         uses.known = true;
-                        uses.unobserved |= analysis.unmodeled.contains(&a);
+                        uses.unobserved |= record::holds_unmodeled(&fs[&a]);
                         if let Some(reads) = reads.get(&block) {
                             uses.observed.extend(reads);
                         } else {

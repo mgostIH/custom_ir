@@ -1534,9 +1534,13 @@ fn rows_over_an_unmodeled_instruction_list_nothing_kept_and_no_dead_output() -> 
     // The reload and the frame release use a stack pointer nothing proves kept.
     let row = summary(&functions, WRAPPER);
     assert!(row.preserved.is_empty() && row.returns.is_empty(), "{row:?}");
+    assert_eq!(summary(&functions, PRODUCER).returns.iter().map(|fact| (fact.register, fact.unsigned)).collect::<Vec<_>>(), [(0, (7, 7))]);
     // What the host instruction reads is unknown: r0 is not dead for this caller.
     assert!(summary(&functions, PRODUCER).caller_dead.is_empty(), "{:?}", summary(&functions, PRODUCER).caller_dead);
-    assert_eq!(summary(&functions, PRODUCER).returns.iter().map(|fact| (fact.register, fact.unsigned)).collect::<Vec<_>>(), [(0, (7, 7))]);
+    // Nor when the caller reaches that instruction through a call instead.
+    let functions = build(&user("call 0:bv32, 8192:bv32, done\n    done:\n        write_reg[0, bv32] 0:bv32\n        ret"), host)?;
+    assert_eq!((summary(&functions, USER).unmodeled, summary(&functions, USER).unmodeled_here), (true, false));
+    assert!(!summary(&functions, PRODUCER).caller_dead.contains(&0), "{:?}", summary(&functions, PRODUCER).caller_dead);
     snapshot(functions)?;
     Ok(())
 }

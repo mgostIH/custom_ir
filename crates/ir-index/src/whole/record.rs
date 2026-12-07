@@ -15,6 +15,13 @@ use ir_analysis::globals::{Accesses, Globals};
 use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, OriginKind, RegisterFact, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
+/// Whether the body itself holds a lifter placeholder for an instruction it
+/// does not model.
+pub(super) fn holds_unmodeled(f: &Function) -> bool {
+    f.blocks.iter().any(|block| matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+        || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented))))
+}
+
 /// Delegated witnesses kept per function. Each is a few hundred JSON bytes, so
 /// optional evidence alone keeps a record far below the index record limit.
 pub(super) const MAX_DELEGATED_WITNESSES: usize = 4096;
@@ -475,8 +482,6 @@ pub(super) fn summarize(
         // With an unmodeled instruction in the body or below it, the frame's
         // restorations rest on a stack pointer nothing proves kept.
         let unmodeled = analysis.unmodeled.contains(&entry);
-        let unmodeled_here = f.blocks.iter().any(|block| matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
-            || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented))));
         let exported = local.export_omits();
         if exported != 0 {
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: callers see {} of {} parameter witnesses \
@@ -523,7 +528,7 @@ pub(super) fn summarize(
             }),
             returns_mode: returned.and_then(|values| values.mode()),
             unmodeled,
-            unmodeled_here: unmodeled && unmodeled_here,
+            unmodeled_here: unmodeled && holds_unmodeled(f),
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,
                 unknown_call: local.unknown_call,
