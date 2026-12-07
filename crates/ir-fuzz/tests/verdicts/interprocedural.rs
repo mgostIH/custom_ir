@@ -4,9 +4,13 @@
 //! values, register facts at each executed terminator, and the memory
 //! footprint including everything its callees touched. The same runs are held
 //! against the rows the whole-image indexer publishes for the module: return
-//! facts, and the argument evidence of every executed call site; and against
-//! the effect summaries those rows are recorded from, which use a callee
-//! summary restricted to an entry constant wherever a call site proves one.
+//! facts, the places returned addresses point at, remainder returns, and the
+//! argument evidence of every executed call site; and against the effect
+//! summaries those rows are recorded from, which use a callee summary
+//! restricted to an entry constant wherever a call site proves one. Some
+//! modules hold a host call the lifter cannot model, which the indexer
+//! analyzes as the body a generated contract declares: the code that runs
+//! keeps that contract, so every row resting on it must hold too.
 
 use std::collections::BTreeMap;
 
@@ -14,10 +18,14 @@ use arch_common::{Abi, Lifted};
 use arch_gba::AAPCS;
 use arch_mips::O32;
 use ir_analysis::{
-    Analysis,
+    Analysis, Pc,
     discover::{Limits, discover},
-    effects::{self, Effects, MemoryRegion, RegionBase, Stride},
+    effects::{self, Effects, MemoryRegion, RegionBase, Slot, SlotBase, Stride},
     globals::CellKey,
+    project::{
+        ByteRange, RelativeRange,
+        contracts::{CalleeContract, DeclaredMemory, DeclaredRange, DeclaredReturn, DeclaredWalk},
+    },
     stride::AddressArithmetic,
     value::AbsVal,
 };
@@ -28,7 +36,7 @@ use ir_core::{
 };
 use ir_eval::{Executable, Exit, Step, trace::Request};
 use ir_fuzz::Rng;
-use ir_index::{ArgumentOrigin, FunctionSummary, Header, Index, OriginKind, RegisterFact, whole};
+use ir_index::{ArgumentOrigin, FunctionSummary, Header, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, whole};
 
 use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Tally, covers, env_number};
 
@@ -125,19 +133,34 @@ fn publish(code: &Module, abi: &Abi<'_>) -> Result<Published, String> {
     publish_with(code, abi, false)
 }
 
+fn publish_with(code: &Module, abi: &Abi<'_>, private_stack_values: bool) -> Result<Published, String> {
+    publish_declared(code, abi, private_stack_values, None)
+}
+
 /// The module's rows as the whole-image indexer builds them from one root per
 /// function, after a round trip through the index's own bytes, with or
-/// without the opt-in private-stack value contract.
-fn publish_with(code: &Module, abi: &Abi<'_>, private_stack_values: bool) -> Result<Published, String> {
+/// without the opt-in private-stack value contract. The function `declared`
+/// names is lifted as an instruction the lifter has no model for and
+/// analyzed as the body its contract declares; the code that runs is still
+/// `code`'s.
+fn publish_declared(code: &Module, abi: &Abi<'_>, private_stack_values: bool, declared: Option<&CalleeContract>) -> Result<Published, String> {
     let entries: BTreeMap<_, _> = code.keys().map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let options = whole::BuildOptions { private_stack_values, ..Default::default() };
+    let width = abi.pointer_width;
+    let bodies = declared.map(|contract| Ok::<_, String>((Address::from(contract.address), contract.model(width, &|_| Some(width))?)))
+        .transpose()?.into_iter().collect::<BTreeMap<_, _>>();
+    let host = parse("fn @host() -> () {\nentry:\n    trap_exit[unimplemented]\n}")?;
+    let lifted = |a: Address| if bodies.contains_key(&a) { Some(host.clone()) } else { code.get(&a).cloned() };
+    let options = whole::BuildOptions { private_stack_values, declared: (!bodies.is_empty()).then_some(&bodies), ..Default::default() };
     let mut effects = BTreeMap::new();
     let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
         &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
-        |entry| discover(&[entry], abi, &[], limits, |a| Ok(code.get(&a).map(|f| Lifted::new(f.clone(), BTreeMap::new(), 4))), None))?;
+        |entry| discover(&[entry], abi, &[], limits, |a| Ok(lifted(a).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None))?;
     functions.sort_unstable_by_key(|f| f.entry);
-    let contracts = if private_stack_values { vec![whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned()] } else { vec![] };
+    let mut contracts = if private_stack_values { vec![whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned()] } else { vec![] };
+    if !bodies.is_empty() {
+        contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
+    }
     let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts };
     let index = Index { header, functions, ..Index::default() };
     let mut bytes = Vec::new();
@@ -239,7 +262,7 @@ impl Target {
             5 => self.write(width, &global, constant),
             6 => format!("    %i{n}: bv{bits} = and %k, {}:bv{bits}\n    %o{n}: bv{bits} = shl %i{n}, {}:bv{bits}\n    {a}: bv{bits} = add {}, %o{n}\n",
                 rng.pick(&[1, 3, 7]), rng.pick(&[1, 2, 3]), self.immediate(self.rows)) + &self.read(&format!("%v{n}"), width, &a),
-            // A pointer loaded through the argument: no region names its target.
+            // A pointer loaded through the argument: a word loaded through a pointer, two loads deep.
             _ => {
                 let loaded = if self.words {
                     self.read(&format!("%w{n}"), 32, &a) + &format!("    %q{n}: bv{bits} = sext[bv{bits}] %w{n}\n")
@@ -356,12 +379,25 @@ impl Target {
         }
         let mask = rng.pick(&[1, 3, 7, 15, 255]);
         let constant = rng.below(40) as u64;
-        body += &match rng.below(7) {
+        body += &match rng.below(10) {
             // The address of one of the pointee's fields.
             6 => {
                 let field = 4 * rng.below(4);
                 self.offset(rng, "%r", "%p", field) + &self.set(self.result, "%r")
             }
+            // Null for small scalars, else the address of a field.
+            7 => {
+                let (field, below) = (4 * rng.below(4), self.immediate(1 + rng.below(4) as u64));
+                format!("    %nz: bv1 = ult %k, {below}\n    br_if %nz, rnull, rptr\nrnull:\n{}    jump rjoin\nrptr:\n", self.set(self.result, &self.immediate(0)))
+                    + &self.offset(rng, "%nf", "%p", field) + &self.set(self.result, "%nf") + "    jump rjoin\nrjoin:\n"
+            }
+            // The word at a field of the pointee: an address two loads deep.
+            8 => {
+                let field = 4 * rng.below(3);
+                let loaded = if self.words { self.read("%lw", 32, "%la") + &format!("    %lq: bv{bits} = sext[bv{bits}] %lw\n") } else { self.read("%lq", bits, "%la") };
+                self.offset(rng, "%la", "%p", field) + &loaded + &self.set(self.result, "%lq")
+            }
+            9 => format!("    %r: bv{bits} = urem %p, %k\n") + &self.set(self.result, "%r"),
             0 | 1 => format!("    %r: bv{bits} = and %k, {mask}:bv{bits}\n") + &self.set(self.result, "%r"),
             2 => format!("    %low: bv{bits} = and %k, {mask}:bv{bits}\n    %r: bv{bits} = add %low, {constant}:bv{bits}\n") + &self.set(self.result, "%r"),
             3 => self.set(self.result, &self.immediate(constant)),
@@ -370,10 +406,10 @@ impl Target {
         };
         let threshold = self.immediate(rng.below(5) as u64);
         let (small, large) = (self.set(self.result, &self.immediate(rng.below(9) as u64)), self.set(self.result, &self.immediate(16 + rng.below(9) as u64)));
-        let exit = match rng.below(13) {
+        let exit = match rng.below(14) {
             // A return fixed to one mode: the link value with its mode bits cleared.
-            12 if !self.words => self.get("%lr", self.link) + "    %back: bv32 = and %lr, 4294967292:bv32\n    indirect_jump 0:bv32, %back\n",
-            12 => "    ret\n".into(),
+            12 | 13 if !self.words => self.get("%lr", self.link) + "    %back: bv32 = and %lr, 4294967292:bv32\n    indirect_jump 0:bv32, %back\n",
+            12 | 13 => "    ret\n".into(),
             // An instruction the lifter has no model for: the IR stops, the machine does not.
             11 => format!("    %c: bv1 = ult %k, {threshold}\n    br_if %c, alien, good\nalien:\n    trap_exit[unimplemented]\ngood:\n    ret\n"),
             0..=3 => "    ret\n".into(),
@@ -462,11 +498,19 @@ impl Target {
             body += &self.set(self.saved, &self.immediate(5));
         }
         body += &(self.linked(rng, LEAF_A, "after") + &after + &self.get("%r", self.result));
-        // What the leaf returned may be an address: use it as one.
+        // What the leaf returned may be an address: use it as one, through a
+        // field only where it is not null.
         if rng.chance(30) {
             let (field, width) = (4 * rng.below(3), rng.pick(&[8, 16, 32]));
+            let checked = field != 0;
+            if checked {
+                body += &format!("    %isnull: bv1 = eq %r, {}\n    br_if %isnull, unused, used\nused:\n", self.immediate(0));
+            }
             body += &self.offset(rng, "%through", "%r", field);
             body += &if rng.chance(50) { self.read("%got", width, "%through") } else { self.write(width, "%through", 4 + rng.below(59)) };
+            if checked {
+                body += "    jump unused\nunused:\n";
+            }
         }
         body += &match rng.below(4) {
             0 => format!("    %m: bv{bits} = and %r, {}:bv{bits}\n", rng.pick(&[3, 7, 31])) + &self.set(self.result, "%m"),
@@ -502,15 +546,91 @@ impl Target {
         format!("fn @top() -> () {{\nentry:\n{body}    ret\n}}")
     }
 
-    fn generate(&self, seed: u64, index: usize) -> Vec<(u64, String)> {
+    /// The module, and the contract of its host call if the second leaf is one.
+    fn generate(&self, seed: u64, index: usize) -> (Vec<(u64, String)>, Option<CalleeContract>) {
         let mut rng = Rng::new(seed ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1c9a_11ed);
+        let mut side = Rng::new(seed ^ (index as u64).wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0xdec1_a7ed);
         let first = self.any_leaf(&mut rng, "leaf_a");
-        let (second, wrapper) = if rng.chance(8) {
-            (self.bounce(), self.mid(&mut rng, Some(LEAF_B)))
+        let (second, wrapper, declared) = if rng.chance(8) {
+            (self.bounce(), self.mid(&mut rng, Some(LEAF_B)), None)
+        } else if side.chance(12) {
+            let (host, contract) = self.host(&mut side, LEAF_B);
+            (host, self.mid(&mut rng, None), Some(contract))
         } else {
-            (self.any_leaf(&mut rng, "leaf_b"), self.mid(&mut rng, None))
+            (self.any_leaf(&mut rng, "leaf_b"), self.mid(&mut rng, None), None)
         };
-        vec![(LEAF_A, first), (LEAF_B, second), (MID, wrapper), (TOP, self.top(&mut rng))]
+        (vec![(LEAF_A, first), (LEAF_B, second), (MID, wrapper), (TOP, self.top(&mut rng))], declared)
+    }
+
+    /// A leaf the lifter cannot model (a host call), as the code that runs
+    /// and the contract a project declares for it: byte accesses at fields
+    /// of its pointer and at globals, a result bounded by a mask, a remainder
+    /// by its scalar or the scalar itself, and a scratch register. The
+    /// contract claims all the code does, and sometimes more; addresses are
+    /// native sums, as a declared range is.
+    fn host(&self, rng: &mut Rng, address: u64) -> (String, CalleeContract) {
+        let bits = self.bits;
+        let mut body = self.get("%p", self.arg) + &self.get("%k", self.scalar);
+        // Fields and globals, each read and written.
+        let mut touched = [[false; 2]; 2];
+        for n in 0..rng.below(4) {
+            let (global, write) = (rng.chance(40), rng.chance(50));
+            let at = if global {
+                self.immediate(self.globals + rng.below(48) as u64)
+            } else {
+                body += &format!("    %a{n}: bv{bits} = add %p, {}:bv{bits}\n", rng.below(24));
+                format!("%a{n}")
+            };
+            body += &if write { self.write(8, &at, 4 + rng.below(59)) } else { self.read(&format!("%v{n}"), 8, &at) };
+            touched[usize::from(write)][usize::from(global)] = true;
+        }
+        let mut declare = |[fields, globals]: [bool; 2]| {
+            let mut ranges = Vec::new();
+            if fields {
+                ranges.push(if rng.chance(50) {
+                    DeclaredRange::Relative(RelativeRange { register: self.arg, start: 0, end: 24 })
+                } else {
+                    DeclaredRange::Walk(DeclaredWalk { walk: self.arg })
+                });
+            }
+            if globals {
+                ranges.push(DeclaredRange::Absolute(ByteRange { start: self.globals, end: self.globals + 48 }));
+            }
+            if rng.chance(15) { DeclaredMemory::Unknown } else if ranges.is_empty() { DeclaredMemory::None } else { DeclaredMemory::Ranges(ranges) }
+        };
+        let (memory_reads, memory_writes) = (declare(touched[0]), declare(touched[1]));
+        let (mut writes, mut must_write, mut returns) = (Vec::new(), Vec::new(), Vec::new());
+        let result = match rng.below(4) {
+            0 => {
+                let mask = rng.pick(&[1, 3, 7, 255]);
+                returns.push(DeclaredReturn { register: self.result, max: Some(mask), remainder_by: None });
+                Some(format!("    %r: bv{bits} = and %k, {mask}:bv{bits}\n"))
+            }
+            1 => {
+                returns.push(DeclaredReturn { register: self.result, max: None, remainder_by: Some(self.scalar) });
+                Some(format!("    %r: bv{bits} = urem %p, %k\n"))
+            }
+            2 => Some(format!("    %r: bv{bits} = add %k, 0:bv{bits}\n")),
+            _ => None,
+        };
+        if let Some(result) = result {
+            body += &(result + &self.set(self.result, "%r"));
+            writes.push(self.result);
+            must_write.push(self.result);
+        }
+        if rng.chance(40) {
+            body += &self.set(self.index, "%k");
+            writes.push(self.index);
+        }
+        // A scratch register the code leaves alone may still be declared written.
+        if rng.chance(30) {
+            writes.push(if self.words { 8 } else { 3 });
+        }
+        let contract = CalleeContract {
+            address: Pc::from(at(address)), evidence: "generated host call".into(), reads: vec![self.arg, self.scalar],
+            writes, must_write, memory_reads, memory_writes, returns,
+        };
+        (format!("fn @host() -> () {{\nentry:\n{body}    ret\n}}"), contract)
     }
 
     /// Entry registers from small scalars and the generated objects; the
@@ -585,6 +705,35 @@ impl Target {
         };
         let stride = (origin.stride != 0).then_some(Stride { step: origin.stride, index_bounds: origin.bounds });
         Some(MemoryRegion { base, offset: origin.offset, arithmetic, address_width: Width::new(self.bits)?, width: Width::B8, stride })
+    }
+
+    /// The address form of a published return place, as [`Self::place`].
+    /// Every cell the generated code loads a pointer from is a 32-bit word.
+    fn returned(&self, place: &ReturnPlace) -> Option<MemoryRegion> {
+        let arithmetic = |word: u16| Some(match word {
+            0 => AddressArithmetic::Native,
+            word => AddressArithmetic::SignExtended { word: Width::new(word)?, outer_offset: 0 },
+        });
+        let address_width = Width::new(self.bits)?;
+        let base = match (place.root, place.through) {
+            (PlaceRoot::Constant, _) => RegionBase::Global(place.base),
+            (PlaceRoot::EntryRegister, _) => RegionBase::Register(RegId(place.register)),
+            (PlaceRoot::LoadedWord, _) => RegionBase::Loaded(CellKey { address: place.base, width: Width::B32 }),
+            (PlaceRoot::LoadedThrough, cell) => {
+                let cell = cell?;
+                RegionBase::LoadedFrom(Slot {
+                    base: match cell.root {
+                        PlaceRoot::Constant => SlotBase::Global(cell.base),
+                        PlaceRoot::EntryRegister => SlotBase::Register(RegId(cell.register)),
+                        PlaceRoot::LoadedWord => SlotBase::Cell(CellKey { address: cell.base, width: Width::B32 }),
+                        PlaceRoot::LoadedThrough => return None,
+                    },
+                    offset: cell.offset, arithmetic: arithmetic(cell.word)?, address: address_width, width: Width::new(cell.bits)?, step: cell.step,
+                })
+            }
+        };
+        let stride = (place.stride != 0).then_some(Stride { step: place.stride, index_bounds: None });
+        Some(MemoryRegion { base, offset: place.offset, arithmetic: arithmetic(place.word)?, address_width, width: Width::B8, stride })
     }
 }
 
@@ -695,14 +844,14 @@ impl Runner<'_> {
                     }
                 }
                 Step::Exit(Exit::Return(_)) => {
-                    self.returned(function, link)?;
+                    self.returned(function, link, &entry, first)?;
                     break Leave::Return;
                 }
                 Step::Exit(Exit::Trap(TrapReason::Unimplemented)) => break self.unmodeled()?,
                 Step::Exit(Exit::Trap(_)) => break Leave::Trap,
                 // A jump to the address the activation was entered with returns to its caller.
                 Step::Exit(Exit::IndirectJump(to)) if Some(to.pc) == link => {
-                    self.returned(function, link)?;
+                    self.returned(function, link, &entry, first)?;
                     self.machine_returns += 1;
                     self.tally.add("run", "machine return");
                     // Only a function whose summary has no returning path of its
@@ -773,10 +922,7 @@ impl Runner<'_> {
             self.tally.add("published", "call from a failed row");
             return Ok(());
         }
-        let loads: Vec<_> = self.host.effects[first..].iter().filter_map(|(_, effect)| match effect {
-            Effect::Loaded(address, width, value) => Some((*address, *width, *value)),
-            Effect::Request(_) | Effect::Call(_) => None,
-        }).collect();
+        let loads = self.loads(first);
         let stack = self.target.abi.stack_pointer;
         for argument in &published[&callee].caller_arguments {
             let Some(bits) = self.host.state.regs.get(&RegId(argument.register)) else { continue };
@@ -833,12 +979,34 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// A return of `function`, entered with `link` in the link register. Facts
-    /// fixed to a link mode describe only an activation entered in that mode.
-    fn returned(&mut self, function: Address, link: Option<u64>) -> Result<(), String> {
+    /// The words loads read since event `first`: the bases of loaded-pointer regions.
+    fn loads(&self, first: usize) -> Vec<(u64, Width, u64)> {
+        self.host.effects[first..].iter().filter_map(|(_, effect)| match effect {
+            Effect::Loaded(address, width, value) => Some((*address, *width, *value)),
+            Effect::Request(_) | Effect::Call(_) => None,
+        }).collect()
+    }
+
+    /// A return of `function`, entered with `link` in the link register and
+    /// in the state `entry`; its first event was `first`. Facts fixed to a
+    /// link mode describe only an activation entered in that mode.
+    fn returned(&mut self, function: Address, link: Option<u64>, entry: &Entry, first: usize) -> Result<(), String> {
         let facts = self.facts;
         let entered = |bit: bool| link.is_some_and(|value| if bit { value & 1 == 1 } else { value & 3 == 0 });
-        if let Some(row) = self.published.map(|published| &published[&function]) {
+        // A remainder by an entry register is below that register's entry value unless it was zero.
+        let remainder = |state: &Entry, (reg, divisor): (RegId, RegId)| -> Result<bool, String> {
+            let (Some(value), Some(by)) = (state.regs.get(&reg), entry.regs.get(&divisor)) else { return Ok(false) };
+            match (value.low_u64(), by.low_u64()) {
+                (_, 0) => Ok(false),
+                (value, by) if value < by => Ok(true),
+                (value, by) => Err(format!("{function:?} returned {reg:?}={value:#x}, not below the entry {divisor:?}={by:#x} it is a remainder by")),
+            }
+        };
+        if let Some(published) = self.published {
+            let row = &published[&function];
+            if row.declared_here {
+                self.tally.add("published", "declared body returned");
+            }
             if row.returns_mode.is_some_and(|bit| !entered(bit)) {
                 self.tally.add("published", "return facts of another link mode");
             } else {
@@ -848,6 +1016,25 @@ impl Runner<'_> {
                         return Err(format!("{function:?} returned register {}={:#x} outside its published {fact:?}", fact.register, bits.low_u64()));
                     }
                     self.tally.add("published", if row.returns_mode.is_some() { "mode-fixed return fact held" } else { "return fact held" });
+                }
+                // The returned address is at one of the published places.
+                let loads = self.loads(first);
+                let stack = self.target.abi.stack_pointer;
+                for origin in &row.return_origins {
+                    let reg = RegId(origin.register);
+                    let Some(bits) = self.host.state.regs.get(&reg) else { continue };
+                    let value = bits.low_u64();
+                    let places = origin.places.iter().map(|place| self.target.returned(place)).collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| format!("{function:?} publishes an origin of {reg:?} with no address form: {origin:?}"))?;
+                    if !places.iter().any(|place| covers(place, entry, stack, &loads, value, Width::B8)) {
+                        return Err(format!("{function:?} returned {reg:?}={value:#x} at none of its published origins {:?}", origin.places));
+                    }
+                    self.tally.add("published", if value == 0 { "null return origin held" } else { "return origin held" });
+                }
+                for pair in &row.return_remainders {
+                    if remainder(&self.host.state, (RegId(pair.register), RegId(pair.divisor)))? {
+                        self.tally.add("published", "return remainder held");
+                    }
                 }
             }
         }
@@ -869,6 +1056,11 @@ impl Runner<'_> {
                 return Err(format!("{function:?} returned {reg:?}={concrete:#x} outside its exported {value:?}"));
             }
             result |= reg.0 == self.target.result;
+        }
+        for pair in values.remainders() {
+            if remainder(&self.host.state, pair)? {
+                self.tally.add("return values", "remainder held");
+            }
         }
         self.tally.add("return values", if result { "result bounded and held" } else { "held" });
         Ok(())
@@ -934,11 +1126,22 @@ impl Runner<'_> {
                 if nested && region.stride.is_some_and(|stride| stride.index_bounds.is_none()) {
                     self.tally.add("indexed access", "of a callee, covered by an unbounded element");
                 }
+                if effects.declared {
+                    self.tally.add("indexed access", "covered resting on a declared body");
+                }
+                if matches!(region.base, RegionBase::LoadedFrom(_)) {
+                    self.tally.add("indexed access", "covered by a word loaded through a pointer");
+                }
                 continue;
             }
             self.tally.add(if nested { "callee access covered by" } else { "own access covered by" }, kind(region));
-            if nested && matches!(region.arithmetic, AddressArithmetic::SignExtended { .. }) {
-                self.tally.add("callee access covered by", "a sign-extended word sum");
+            if matches!(region.arithmetic, AddressArithmetic::SignExtended { .. }) {
+                if nested {
+                    self.tally.add("callee access covered by", "a sign-extended word sum");
+                }
+                if region.stride.is_some() {
+                    self.tally.add("access covered by", "a sign-extended element sequence");
+                }
             }
         }
         match leave {
@@ -982,13 +1185,16 @@ fn interprocedural_summaries_fuzz() {
     let mut tally = Tally::default();
     for index in 0..count {
         let target = if index.is_multiple_of(2) { &GBA } else { &N64 };
-        let sources = target.generate(seed, index);
-        let describe = || sources.iter().map(|(pc, text)| format!("@{pc:#x}:\n{text}\n")).collect::<String>();
+        let (sources, declared) = target.generate(seed, index);
+        let describe = || sources.iter().map(|(pc, text)| format!("@{pc:#x}:\n{text}\n")).collect::<String>() + &format!("declared: {declared:?}\n");
         let mut run = || -> Result<(), String> {
             let code = module(&sources)?;
             let facts = facts(&code, target.abi)?;
             // Both targets are indexed with and without the private-stack value contract.
-            let published = publish_with(&code, target.abi, index % 4 >= 2)?;
+            let published = publish_declared(&code, target.abi, index % 4 >= 2, declared.as_ref())?;
+            if declared.is_some() {
+                tally.add("index", "a declared host body");
+            }
             if published.footprints != 0 {
                 tally.add("index", "callee summaries for entry constants");
             }
@@ -1008,17 +1214,22 @@ fn interprocedural_summaries_fuzz() {
         ("callee access covered by", "an entry register"), ("callee access covered by", "a sign-extended word sum"),
         ("callee access", "flagged unknown"), ("run", "returned"),
         ("published", "return fact held"), ("published", "constant argument held"), ("published", "argument bound held"),
-        ("published", "argument origin held"),
+        ("published", "argument origin held"), ("published", "return origin held"),
         // A pointer walked by a loop, the indexer's own summaries, and those it prunes by a proved constant.
         ("own access covered by", "an entry register element"), ("indexed access", "covered"), ("indexed access", "flagged unknown"),
         ("indexed access", "of a callee, covered by an unbounded element"), ("index", "callee summaries for entry constants"),
+        // Two loads deep, and a host call analyzed as its declared body.
+        ("callee access covered by", "a word loaded through a pointer"), ("indexed access", "covered by a word loaded through a pointer"),
+        ("index", "a declared host body"), ("published", "declared body returned"), ("indexed access", "covered resting on a declared body"),
     ];
     let rare = [("callee access covered by", "an element of a loaded word"), ("callee access covered by", "the frame"),
         ("run", "trapped"), ("run", "left the module"), ("run", "machine return"),
         ("run", "came back from an unmodeled instruction"), ("run", "stopped at an unmodeled instruction"),
         ("callee access covered by", "an entry register element"),
         ("index", "activation of a guarded row"), ("indexed access", "covered under a guarded summary"),
-        ("run", "mode-fixed return"), ("published", "mode-fixed return fact held"), ("return values", "mode-fixed and entered in that mode")];
+        ("run", "mode-fixed return"), ("published", "mode-fixed return fact held"), ("return values", "mode-fixed and entered in that mode"),
+        ("published", "null return origin held"), ("published", "return remainder held"), ("return values", "remainder held"),
+        ("access covered by", "a sign-extended element sequence")];
     for needed in common.iter().take(if count >= 32 { common.len() } else { 0 }).chain(rare.iter().take(if count >= 256 { rare.len() } else { 0 })) {
         assert!(tally.0.contains_key(needed), "no check of kind {needed:?}");
     }
@@ -1233,13 +1444,18 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     assert_eq!(returned(&facts_trapping, LEAF_A), Some((0, 3)));
     assert!(facts_trapping.effects[&at(TOP)].trap);
 
-    // A store through a pointer loaded from the argument has no region anywhere up the chain.
+    // A store through a pointer loaded from the argument is two loads deep: a
+    // word loaded through the leaf's argument, then through the cell up the chain.
     let untracked = control(&CONTROL_LEAF.replace("    write_mem[bv16, le, align=1] %a, 9:bv16",
         "    %q: bv32 = read_mem[bv32, le, align=1] %a\n    write_mem[bv16, le, align=1] %q, 9:bv16"), CONTROL_MID)?;
     let facts_untracked = facts(&untracked, &AAPCS)?;
     assert_eq!(violation(&facts_untracked, &untracked), None);
-    for function in [LEAF_A, MID, TOP] {
-        assert!(facts_untracked.effects[&at(function)].unknown_memory_write, "{function:#x}");
+    for (function, base) in [(LEAF_A, SlotBase::Register(RegId(0))), (MID, SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 })),
+        (TOP, SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 }))]
+    {
+        let effects = &facts_untracked.effects[&at(function)];
+        let deep = effects.memory_writes.iter().any(|region| matches!(region.base, RegionBase::LoadedFrom(slot) if slot.base == base && slot.offset == 8));
+        assert!(deep && !effects.unknown_memory_write, "{function:#x}: {effects:?}");
     }
     // The summaries of the original must not survive that store either.
     let error = violation(&proved, &untracked).ok_or("untracked store survived the original summaries")?;
@@ -1425,8 +1641,9 @@ fn walked_pointer_controls() -> Result<(), String> {
         // Against the module analysis of the original, and against the indexer's summaries alone.
         let error = violation(&proved, &mutant).ok_or_else(|| format!("{what} survived the analysis summaries"))?;
         assert!(error.contains("omits the write of") && error.contains("(analysis summary)"), "{what}: {error}");
+        // The leaf's published return place catches the mutant first, where the run returns.
         let error = violation_of((&facts(&mutant, &AAPCS)?, Some(&summaries)), &mutant).ok_or_else(|| format!("{what} survived the index summaries"))?;
-        assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{what}: {error}");
+        assert!(error.contains("at none of its published origins") || (error.contains("omits the write of") && error.contains("(index summary)")), "{what}: {error}");
     }
     Ok(())
 }
@@ -1475,15 +1692,241 @@ fn returned_pointer_controls() -> Result<(), String> {
     // Another field than the summaries say.
     let moved = control(&FIELD_LEAF.replace("add %p, 8:bv32", "add %p, 12:bv32"), THROUGH_MID)?;
     let error = violation_of((&facts(&moved, &AAPCS)?, Some(&summaries)), &moved).ok_or("a moved return survived")?;
+    assert!(error.contains("pc: 4096") && error.contains("at none of its published origins"), "{error}");
+    // Without the leaf's own row on trial, the wrapper's store is caught.
+    let mut stores_only = summaries.clone();
+    stores_only.rows.values_mut().for_each(|row| row.return_origins.clear());
+    let error = violation_of((&facts(&moved, &AAPCS)?, Some(&stores_only)), &moved).ok_or("a moved return survived the stores")?;
     assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
     // A leaf that returns a global instead for some scalars: its own summaries
-    // place nothing, and those of the original do not cover its run.
+    // place the store at either address, and those of the original do not
+    // cover its run.
     let sometimes = control(&FIELD_LEAF.replace("    write_reg[0, bv32] %f\n    ret", "    %k: bv32 = read_reg[1, bv32]\n    %odd: bv32 = and %k, 1:bv32\n    \
         %c: bv1 = eq %odd, 0:bv32\n    br_if %c, field, other\nfield:\n    write_reg[0, bv32] %f\n    ret\nother:\n    write_reg[0, bv32] 50331680:bv32\n    ret"), THROUGH_MID)?;
     let own = publish(&sometimes, &AAPCS)?;
-    assert_eq!(stored(&own, MID), (vec![], true));
+    assert_eq!(stored(&own, MID), (vec![(8, Width::B16, None)], false));
+    assert!(own.effects[&at(MID)].memory_writes.iter().any(|region| region.base == RegionBase::Global(0x0300_0020) && region.width == Width::B16));
     assert_eq!(violation_of((&facts(&sometimes, &AAPCS)?, Some(&own)), &sometimes), None);
     let error = violation_of((&facts(&sometimes, &AAPCS)?, Some(&summaries)), &sometimes).ok_or("a second return value survived")?;
+    assert!(error.contains("returned RegId(0)=0x3000020 at none of its published origins"), "{error}");
+    let mut stores_only = summaries.clone();
+    stores_only.rows.values_mut().for_each(|row| row.return_origins.clear());
+    let error = violation_of((&facts(&sometimes, &AAPCS)?, Some(&stores_only)), &sometimes).ok_or("a second return value survived the stores")?;
     assert!(error.contains("omits the write of 0x3000020") && error.contains("(index summary)"), "{error}");
+    Ok(())
+}
+
+/// `published` with `edit` applied to every write region of the wrapper's and the root's summaries.
+fn rewritten(published: &Published, edit: impl Fn(&mut MemoryRegion)) -> Published {
+    let mut copy = published.clone();
+    for function in [MID, TOP] {
+        let effects = copy.effects.get_mut(&at(function)).expect("wrapper and root summaries");
+        effects.memory_writes = effects.memory_writes.iter().map(|&region| { let mut region = region; edit(&mut region); region }).collect();
+    }
+    copy
+}
+
+/// Returns null for small scalars, else the address of field 8 of its pointee.
+const NULLABLE_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %k: bv32 = read_reg[1, bv32]
+    %small: bv1 = ult %k, 4:bv32
+    br_if %small, null, field
+null:
+    write_reg[0, bv32] 0:bv32
+    ret
+field:
+    %f: bv32 = add %p, 8:bv32
+    write_reg[0, bv32] %f
+    ret
+}";
+
+/// Passes the cell's pointer and stores through what the leaf returns where it is not null.
+const CHECKED_MID: &str = "fn @mid() -> () {
+entry:
+    %p: bv32 = read_mem[bv32, le, align=1] 50331904:bv32
+    write_reg[0, bv32] %p
+    call 0:bv32, 4096:bv32, after
+after:
+    %r: bv32 = read_reg[0, bv32]
+    %null: bv1 = eq %r, 0:bv32
+    br_if %null, done, store
+store:
+    write_mem[bv16, le, align=1] %r, 9:bv16
+    jump done
+done:
+    ret
+}";
+
+/// A null check leaves only the other places of a nullable return: a
+/// pruning that kept null and dropped the field instead is caught.
+#[test]
+fn nullable_return_controls() -> Result<(), String> {
+    let original = control(NULLABLE_LEAF, CHECKED_MID)?;
+    let summaries = publish(&original, &AAPCS)?;
+    assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&summaries)), &original), None);
+    let places: Vec<_> = summaries[&at(LEAF_A)].return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
+        .map(|place| (place.root, place.base, place.offset)).collect();
+    assert_eq!(places, [(PlaceRoot::Constant, 0, 0), (PlaceRoot::EntryRegister, 0, 8)]);
+    let cell = CellKey { address: GBA.cell, width: Width::B32 };
+    for function in [MID, TOP] {
+        let effects = &summaries.effects[&at(function)];
+        let stores: Vec<_> = effects.memory_writes.iter().filter(|region| region.width == Width::B16).map(|region| (region.base, region.offset)).collect();
+        assert_eq!((stores, effects.unknown_memory_write), (vec![(RegionBase::Loaded(cell), 8)], false), "{function:#x}");
+    }
+    // The null member's store is at address 0 itself.
+    let kept_null = rewritten(&summaries, |region| if region.base == RegionBase::Loaded(cell) { (region.base, region.offset) = (RegionBase::Global(0), 0) });
+    let error = violation_of((&facts(&original, &AAPCS)?, Some(&kept_null)), &original).ok_or("a pruning that dropped the field survived")?;
+    assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
+    // A published origin list without null is caught at the leaf's null return.
+    let mut no_null = summaries.clone();
+    no_null.rows.get_mut(&at(LEAF_A)).expect("leaf row").return_origins[0].places.remove(0);
+    let error = violation_of((&facts(&original, &AAPCS)?, Some(&no_null)), &original).ok_or("an origin list without null survived")?;
+    assert!(error.contains("returned RegId(0)=0x0 at none of its published origins"), "{error}");
+    Ok(())
+}
+
+/// Stores through the word at field 4 of its pointee.
+const DEEP_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %a: bv32 = add %p, 4:bv32
+    %q: bv32 = read_mem[bv32, le, align=1] %a
+    %b: bv32 = add %q, 8:bv32
+    write_mem[bv16, le, align=1] %b, 9:bv16
+    ret
+}";
+
+/// Callers rebase a store two loads deep onto what they pass: another slot,
+/// another displacement or another root is caught.
+#[test]
+fn two_load_rebasing_controls() -> Result<(), String> {
+    let original = control(DEEP_LEAF, CONTROL_MID)?;
+    let proved = facts(&original, &AAPCS)?;
+    let summaries = publish(&original, &AAPCS)?;
+    assert_eq!(violation_of((&proved, Some(&summaries)), &original), None);
+    let cell = CellKey { address: GBA.cell, width: Width::B32 };
+    let slot = |region: &MemoryRegion| if let RegionBase::LoadedFrom(slot) = region.base { Some((slot.base, slot.offset, region.offset)) } else { None };
+    for function in [MID, TOP] {
+        let effects = &summaries.effects[&at(function)];
+        assert_eq!(effects.memory_writes.iter().filter_map(slot).collect::<Vec<_>>(), [(SlotBase::Cell(cell), 4, 8)], "{function:#x}");
+        assert!(!effects.unknown_memory_write);
+    }
+    let moved_slot = |region: &mut MemoryRegion| if let RegionBase::LoadedFrom(slot) = &mut region.base { slot.offset = 8 };
+    let moved_field = |region: &mut MemoryRegion| if matches!(region.base, RegionBase::LoadedFrom(_)) { region.offset = 12 };
+    let other_root = |region: &mut MemoryRegion| if let RegionBase::LoadedFrom(slot) = &mut region.base { slot.base = SlotBase::Global(GBA.cell) };
+    for (what, edit) in [("another slot", &moved_slot as &dyn Fn(&mut MemoryRegion)), ("another field", &moved_field), ("another root", &other_root)] {
+        let error = violation_of((&proved, Some(&rewritten(&summaries, edit))), &original).ok_or_else(|| format!("{what} survived"))?;
+        assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{what}: {error}");
+    }
+    Ok(())
+}
+
+/// Returns one of `places` addresses by its scalar: null, fields 8 and 16
+/// of its pointee, and globals.
+fn choosing(places: usize) -> String {
+    let targets = ["0:bv32", "%f8", "%f16", "50331680:bv32", "50331712:bv32", "50331744:bv32"];
+    let mut body = String::from("fn @leaf() -> () {\nentry:\n    %p: bv32 = read_reg[0, bv32]\n    %k: bv32 = read_reg[1, bv32]\n    \
+        %f8: bv32 = add %p, 8:bv32\n    %f16: bv32 = add %p, 16:bv32\n    %s: bv32 = and %k, 7:bv32\n    jump arm0\n");
+    for (n, target) in targets.iter().take(places).enumerate() {
+        let last = n + 1 == places;
+        body += &format!("arm{n}:\n");
+        if !last {
+            body += &format!("    %is{n}: bv1 = eq %s, {n}:bv32\n    br_if %is{n}, take{n}, arm{}\ntake{n}:\n", n + 1);
+        }
+        body += &format!("    write_reg[0, bv32] {target}\n    ret\n");
+    }
+    body + "}"
+}
+
+/// Every place a return may be stays in its set up to the cap, past which
+/// the places of each root join into one unbounded sequence (here null lies
+/// on the globals' one): a set that loses a member is caught.
+#[test]
+fn origin_set_controls() -> Result<(), String> {
+    let original = control(&choosing(4), THROUGH_MID)?;
+    let proved = facts(&original, &AAPCS)?;
+    let summaries = publish(&original, &AAPCS)?;
+    assert_eq!(violation_of((&proved, Some(&summaries)), &original), None);
+    let counts = |published: &Published| published[&at(LEAF_A)].return_origins.iter().filter(|origin| origin.register == 0).map(|origin| origin.places.len()).collect::<Vec<_>>();
+    assert_eq!(counts(&summaries), [4]);
+    let stores = |published: &Published| {
+        let effects = &published.effects[&at(MID)];
+        (effects.memory_writes.iter().filter(|region| region.width == Width::B16).count(), effects.unknown_memory_write)
+    };
+    assert_eq!(stores(&summaries), (4, false));
+    // One place more than the sets hold.
+    let over = control(&choosing(5), THROUGH_MID)?;
+    let wide = publish(&over, &AAPCS)?;
+    assert_eq!(violation_of((&facts(&over, &AAPCS)?, Some(&wide)), &over), None);
+    let strides: Vec<_> = wide[&at(LEAF_A)].return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
+        .map(|place| (place.root, place.stride)).collect();
+    assert_eq!(strides, [(PlaceRoot::Constant, 32), (PlaceRoot::EntryRegister, 8)]);
+    assert_eq!(stores(&wide), (2, false));
+    // A set that dropped the second field instead.
+    let cell = CellKey { address: GBA.cell, width: Width::B32 };
+    let mut dropped = summaries.clone();
+    for function in [MID, TOP] {
+        dropped.effects.get_mut(&at(function)).expect("summary").memory_writes.retain(|region| !(region.base == RegionBase::Loaded(cell) && region.offset == 16));
+    }
+    let error = violation_of((&proved, Some(&dropped)), &original).ok_or("a set without a member survived")?;
+    assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
+    Ok(())
+}
+
+/// Writes the byte at field 8 of its pointee and returns its scalar's low two bits.
+const HOST_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %k: bv32 = read_reg[1, bv32]
+    %a: bv32 = add %p, 8:bv32
+    write_mem[bv8, le, align=1] %a, 9:bv8
+    %r: bv32 = and %k, 3:bv32
+    write_reg[0, bv32] %r
+    ret
+}";
+
+/// The rows of a module whose first leaf is a host call: what the project
+/// declares of it, against code that keeps that contract or breaks it.
+#[test]
+fn declared_contract_controls() -> Result<(), String> {
+    let contract = CalleeContract {
+        address: Pc::from(at(LEAF_A)), evidence: "control host call".into(), reads: vec![0, 1], writes: vec![0], must_write: vec![0],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::Ranges(vec![DeclaredRange::Relative(RelativeRange { register: 0, start: 8, end: 9 })]),
+        returns: vec![DeclaredReturn { register: 0, max: Some(3), remainder_by: None }],
+    };
+    let storing = CONTROL_MID.replace("after:\n", "after:\n    %sp: bv32 = read_reg[13, bv32]\n    %below: bv32 = sub %sp, 8:bv32\n    \
+        write_mem[bv32, le, align=1] %below, 7:bv32\n");
+    for mid in [CONTROL_MID, storing.as_str()] {
+        let original = control(HOST_LEAF, mid)?;
+        let rows = publish_declared(&original, &AAPCS, false, Some(&contract))?;
+        // The code keeps the contract: every row holds, and rests on it.
+        assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&rows)), &original), None);
+        assert!(rows[&at(LEAF_A)].declared_here && rows[&at(MID)].declared && rows[&at(TOP)].declared && !rows[&at(LEAF_B)].declared);
+        assert_eq!(rows[&at(MID)].returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((5, 8)));
+        let lie = |leaf: &str| -> Result<Option<String>, String> {
+            let code = control(leaf, mid)?;
+            Ok(violation_of((&facts(&code, &AAPCS)?, Some(&rows)), &code))
+        };
+        let lies = [
+            // A callee-saved register the contract says it keeps.
+            (HOST_LEAF.replace("    ret", "    write_reg[4, bv32] 77:bv32\n    ret"), "outside its published"),
+            // A global the contract says it leaves alone.
+            (HOST_LEAF.replace("    ret", "    write_mem[bv8, le, align=1] 50331700:bv32, 1:bv8\n    ret"), "omits the write of 0x3000034"),
+            // A result past the declared bound.
+            (HOST_LEAF.replace("and %k, 3:bv32", "and %k, 7:bv32"), "outside its published"),
+        ];
+        for (leaf, fact) in lies {
+            let error = lie(&leaf)?.ok_or_else(|| format!("a host breaking the contract survived: {fact}"))?;
+            assert!(error.contains(fact), "expected {fact:?}; got {error}");
+        }
+        // A stack pointer the contract says it keeps: the store below it lands elsewhere.
+        let moved = lie(&HOST_LEAF.replace("    ret", "    %sp: bv32 = read_reg[13, bv32]\n    %down: bv32 = sub %sp, 64:bv32\n    write_reg[13, bv32] %down\n    ret"))?;
+        if mid == storing {
+            let error = moved.ok_or("a host that moves the stack pointer survived")?;
+            assert!(error.contains("pc: 12288") && error.contains("omits the write of"), "{error}");
+        }
+    }
     Ok(())
 }
