@@ -1760,3 +1760,115 @@ fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() ->
     }
     Ok(())
 }
+
+/// A callee that returns one of three element addresses inside the object
+/// its first argument points to, and a caller that reads through the result.
+#[test]
+fn a_returned_pointer_keeps_its_origin_in_the_caller() -> Result<(), String> {
+    const OBJECT: u64 = 0x0200_0100;
+    let element = |tail: &str| format!("fn @element() -> () {{
+    entry:
+        %p: bv32 = read_reg[0, bv32]
+        %which: bv32 = read_reg[1, bv32]
+        %first: bv1 = eq %which, 0:bv32
+        br_if %first, zero, other
+    zero:
+        %a: bv32 = add %p, 32:bv32
+        write_reg[0, bv32] %a
+        ret
+    other:
+        %second: bv1 = eq %which, 1:bv32
+        br_if %second, one, two
+    one:
+        %b: bv32 = add %p, 44:bv32
+        write_reg[0, bv32] %b
+        ret
+    two:
+        {tail}
+    }}");
+    let third = "%c: bv32 = add %p, 56:bv32\n        write_reg[0, bv32] %c\n        ret";
+    let reader = "fn @reader() -> () {
+    entry:
+        write_reg[0, bv32] 0x02000100:bv32
+        call 0:bv32, 8192:bv32, back
+    back:
+        %s: bv32 = read_reg[0, bv32]
+        %f: bv32 = add %s, 2:bv32
+        %v: bv16 = read_mem[bv16, le, align=2] %f
+        write_mem[bv8, le, align=1] %s, 0:bv8
+        ret
+    }";
+    // The row's flags, and the regions of the effect summary it was recorded from.
+    type Touched = (Vec<(u64, i64, Option<i64>, u16)>, bool);
+    let build = |tail: &str| -> Result<(Touched, Touched), String> {
+        let callee = element(tail);
+        let programs = [(MAIN, reader), (CALLEE, callee.as_str())];
+        let mut recorded = None;
+        let (functions, profile) = whole::build_audited(&BTreeMap::from([named(MAIN, "reader")]), &AAPCS, &[], Limits::default(),
+            whole::BuildOptions::default(), &mut |function, effects: &ir_analysis::effects::Effects| {
+                if function.pc == MAIN {
+                    recorded = Some((effects.memory_reads.clone(), effects.memory_writes.clone()));
+                }
+            }, |entry| root(entry, &programs))?;
+        assert_eq!(profile.failed_functions, 0);
+        let (reads, writes) = recorded.ok_or("no audited summary of the reader")?;
+        let regions = |regions: &BTreeSet<ir_analysis::effects::MemoryRegion>| regions.iter().map(|region| {
+            let ir_analysis::effects::RegionBase::Global(base) = region.base else { return (0, 0, None, 0) };
+            // The sequence has no first element: any one of its addresses names it.
+            ((base - OBJECT) % 12, region.offset, region.stride.map(|stride| stride.step), region.width.bits())
+        }).collect();
+        let flags = &summary(&functions, MAIN).effects;
+        Ok(((regions(&reads), flags.unknown_read), (regions(&writes), flags.unknown_write)))
+    };
+
+    // Offsets 32, 44 and 56: the elements of a twelve-byte sequence, which one unknown.
+    assert_eq!(build(third)?, ((vec![(34 % 12, 0, Some(12), 16)], false), (vec![(32 % 12, 0, Some(12), 8)], false)));
+    // A null result on one path is no element of that sequence: nothing is placed.
+    assert_eq!(build("write_reg[0, bv32] 0:bv32\n        ret")?, ((vec![], true), (vec![], true)));
+    // Nor is anything placed for a callee that may leave some other way.
+    assert_eq!(build("%t: bv32 = read_reg[3, bv32]\n        indirect_jump 0:bv32, %t")?, ((vec![], true), (vec![], true)));
+    // Or for one whose third path does not return what the others do.
+    let loaded = build("%q: bv32 = read_mem[bv32, le, align=4] %p\n        write_reg[0, bv32] %q\n        ret")?;
+    assert_eq!((loaded.0.1, loaded.1), (true, (vec![], true)));
+    Ok(())
+}
+
+/// A callee returns its `r1` unless that is zero, where it traps; the caller
+/// passes zero and hands the result on. The result is placed at the constant
+/// the caller passed and bounded away from it: no run reaches the second call.
+#[test]
+fn a_returned_place_its_own_bound_excludes_names_no_constant() -> Result<(), String> {
+    const SECOND: u64 = 0x3000;
+    let first = "fn @first() -> () {
+    entry:
+        %k: bv32 = read_reg[1, bv32]
+        write_reg[0, bv32] %k
+        %none: bv1 = ult %k, 1:bv32
+        br_if %none, bad, good
+    bad:
+        trap_exit[1]
+    good:
+        ret
+    }";
+    let second = "fn @second() -> () { entry:
+        %p: bv32 = read_reg[0, bv32]
+        %v: bv8 = read_mem[bv8, le, align=1] %p
+        ret }";
+    let caller = "fn @caller() -> () {
+    entry:
+        write_reg[1, bv32] 0:bv32
+        call 0:bv32, 8192:bv32, after
+    after:
+        call 0:bv32, 12288:bv32, last
+    last:
+        ret
+    }";
+    let programs = [(MAIN, caller), (CALLEE, first), (SECOND, second)];
+    let (functions, profile) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
+    assert_eq!(profile.failed_functions, 0);
+    let passed = summary(&functions, SECOND).caller_arguments.iter().find(|argument| argument.register == 0).expect("argument evidence");
+    assert_eq!((passed.sites, passed.nonconstant_sites, passed.constants.as_slice()), (1, 1, [].as_slice()));
+    assert_eq!(passed.value.as_ref().map(|fact| fact.unsigned), Some((1, u64::from(u32::MAX))));
+    snapshot(functions)?;
+    Ok(())
+}

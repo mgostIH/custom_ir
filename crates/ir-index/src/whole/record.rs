@@ -71,9 +71,11 @@ impl ArgumentUse {
             (Some(Some(prior)), Some(next)) if prior.width() == next.width() => Some(prior.join(next)),
             (Some(_), _) => None,
         });
+        // A place and a bound that exclude each other are both proved, of a
+        // site no run reaches: such a place names no constant of the register.
         let exact = value.and_then(AbsVal::unsigned).filter(|(lo, hi)| lo == hi).map(|(lo, _)| lo)
             .or_else(|| place.and_then(|place| match (place.base, place.stride) {
-                (RegionBase::Global(address), None) => Some(address),
+                (RegionBase::Global(address), None) => Some(address).filter(|&address| value.is_none_or(|value| value.contains(address))),
                 _ => None,
             }));
         if let Some(constant) = exact {

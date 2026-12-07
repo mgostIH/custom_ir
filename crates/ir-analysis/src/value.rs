@@ -1052,6 +1052,26 @@ pub(crate) fn return_values(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpillFacts { Origins, GuardValues }
 
+/// A non-escaping local written once and read back: a spill slot.
+fn private_spill(frame: &crate::frame::Frame, web: &crate::frame::ScopedSlot) -> bool {
+    use crate::frame::{SlotKind, SlotLifetime};
+    let slot = &frame.slots[&(web.offset, web.width)];
+    slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
+        && !web.has_entry && web.writes.len() == 1 && !web.reads.is_empty()
+}
+
+/// Whether [`analyze_frame_registers`] has a spill to follow in `f`: without
+/// one it is the plain register analysis. Frame addresses can be held in SP
+/// or in an ABI-saved register across calls; a proof-only guard cannot assume
+/// those frame coordinates survived a call that does not prove it keeps them.
+pub(crate) fn has_private_spills(f: &Function, abi: &Abi<'_>, frame: &crate::frame::Frame, preserves: Option<&Preserves<'_>>) -> bool {
+    frame.contract() == crate::frame::FrameContract::AbiPrivateLocals
+        && frame.scoped.iter().any(|web| private_spill(frame, web))
+        && !f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })
+            && (abi.call_return_stack_adjust != 0 || abi.callee_saved.iter().copied().chain([abi.stack_pointer])
+                .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg)))))
+}
+
 pub(crate) fn analyze_frame_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
@@ -1061,28 +1081,12 @@ pub(crate) fn analyze_frame_registers(
     calls: CallFacts<'_>,
     spills: SpillFacts,
 ) -> Result<ValueAnalysis, String> {
-    use crate::frame::{FrameContract, SlotKind, SlotLifetime};
     use ir_core::provenance::Site;
-    let preserves = calls.preserves;
     let assumptions = Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() };
-    // Frame addresses can be held in SP or in an ABI-saved register across
-    // calls. A proof-only guard cannot assume those frame coordinates survived.
-    if frame.contract() != FrameContract::AbiPrivateLocals || frame.scoped.is_empty()
-        || f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) &&
-            (abi.call_return_stack_adjust != 0 || abi.callee_saved.iter().copied().chain([abi.stack_pointer])
-                .any(|reg| !preserves.is_some_and(|proof| proof(&b.term, reg)))))
-    {
+    if !has_private_spills(f, abi, frame, calls.preserves) {
         return analyze_verified_with(f, assumptions);
     }
-    let webs = frame.scoped.iter().filter(|web| {
-        let slot = &frame.slots[&(web.offset, web.width)];
-        slot.kind == SlotKind::Local && slot.lifetime == SlotLifetime::NonEscaping
-            && !web.has_entry && web.writes.len() == 1 && !web.reads.is_empty()
-    });
-    let mut webs = webs.peekable();
-    if webs.peek().is_none() {
-        return analyze_verified_with(f, assumptions);
-    }
+    let webs = frame.scoped.iter().filter(|web| private_spill(frame, web));
     let stack_reads = (spills == SpillFacts::GuardValues).then(|| stack_read_facts(f, abi)).transpose()?;
     let assumptions = Assumptions { stack_reads: stack_reads.as_ref(), ..assumptions };
     let base = analyze_verified_with(f, assumptions)?;

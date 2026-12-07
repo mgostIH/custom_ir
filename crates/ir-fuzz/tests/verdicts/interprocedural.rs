@@ -319,12 +319,16 @@ impl Target {
         };
         body += &format!("    %is0: bv1 = eq {chosen}, {zero}:bv{bits}\n    br_if %is0, zero, other\nother:\n    \
             %is1: bv1 = eq {chosen}, {one}:bv{bits}\n    br_if %is1, one, rest\n");
-        for (label, tag) in [("zero", "z"), ("one", "o"), ("rest", "r")] {
+        // Every arm may return its own element of a sequence in the pointee.
+        let (elements, first, size) = (rng.chance(40), 4 * rng.below(3), rng.pick(&[4, 12]));
+        for (arm, (label, tag)) in [("zero", "z"), ("one", "o"), ("rest", "r")].into_iter().enumerate() {
             body += &format!("{label}:\n");
             for n in 0..1 + rng.below(2) {
                 body += &self.access(rng, &format!("{tag}{n}"));
             }
-            if rng.chance(40) {
+            if elements {
+                body += &(self.offset(rng, &format!("%e{tag}"), "%p", first + size * arm) + &self.set(self.result, &format!("%e{tag}")));
+            } else if rng.chance(40) {
                 body += &self.set(self.result, &self.immediate(rng.below(9) as u64));
             }
             body += if label == "rest" && rng.chance(15) { "    trap_exit[1]\n" } else { "    ret\n" };
@@ -352,7 +356,12 @@ impl Target {
         }
         let mask = rng.pick(&[1, 3, 7, 15, 255]);
         let constant = rng.below(40) as u64;
-        body += &match rng.below(6) {
+        body += &match rng.below(7) {
+            // The address of one of the pointee's fields.
+            6 => {
+                let field = 4 * rng.below(4);
+                self.offset(rng, "%r", "%p", field) + &self.set(self.result, "%r")
+            }
             0 | 1 => format!("    %r: bv{bits} = and %k, {mask}:bv{bits}\n") + &self.set(self.result, "%r"),
             2 => format!("    %low: bv{bits} = and %k, {mask}:bv{bits}\n    %r: bv{bits} = add %low, {constant}:bv{bits}\n") + &self.set(self.result, "%r"),
             3 => self.set(self.result, &self.immediate(constant)),
@@ -453,6 +462,12 @@ impl Target {
             body += &self.set(self.saved, &self.immediate(5));
         }
         body += &(self.linked(rng, LEAF_A, "after") + &after + &self.get("%r", self.result));
+        // What the leaf returned may be an address: use it as one.
+        if rng.chance(30) {
+            let (field, width) = (4 * rng.below(3), rng.pick(&[8, 16, 32]));
+            body += &self.offset(rng, "%through", "%r", field);
+            body += &if rng.chance(50) { self.read("%got", width, "%through") } else { self.write(width, "%through", 4 + rng.below(59)) };
+        }
         body += &match rng.below(4) {
             0 => format!("    %m: bv{bits} = and %r, {}:bv{bits}\n", rng.pick(&[3, 7, 31])) + &self.set(self.result, "%m"),
             1 => format!("    %m: bv{bits} = add %r, 1:bv{bits}\n") + &self.set(self.result, "%m"),
@@ -1382,5 +1397,62 @@ fn walked_pointer_controls() -> Result<(), String> {
         let error = violation_of((&facts(&mutant, &AAPCS)?, Some(&summaries)), &mutant).ok_or_else(|| format!("{what} survived the index summaries"))?;
         assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{what}: {error}");
     }
+    Ok(())
+}
+
+/// Returns the address of the field at offset 8 of its pointee.
+const FIELD_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %p: bv32 = read_reg[0, bv32]
+    %f: bv32 = add %p, 8:bv32
+    write_reg[0, bv32] %f
+    ret
+}";
+
+/// Passes the cell's pointer and stores through what the leaf returns.
+const THROUGH_MID: &str = "fn @mid() -> () {
+entry:
+    %p: bv32 = read_mem[bv32, le, align=1] 50331904:bv32
+    write_reg[0, bv32] %p
+    call 0:bv32, 4096:bv32, after
+after:
+    %r: bv32 = read_reg[0, bv32]
+    write_mem[bv16, le, align=1] %r, 9:bv16
+    ret
+}";
+
+/// The indexer places an access through a returned pointer where the callee
+/// proves every return leaves it; a callee that returns something else on one
+/// path proves nothing, and a run of one is caught by the other's summaries.
+#[test]
+fn returned_pointer_controls() -> Result<(), String> {
+    let original = control(FIELD_LEAF, THROUGH_MID)?;
+    let summaries = publish(&original, &AAPCS)?;
+    assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&summaries)), &original), None);
+    let stored = |published: &Published, pc: u64| {
+        let effects = &published.effects[&at(pc)];
+        let through: Vec<_> = effects.memory_writes.iter().filter(|region| matches!(region.base, RegionBase::Loaded(_)))
+            .map(|region| (region.offset, region.width, region.stride)).collect();
+        (through, effects.unknown_memory_write)
+    };
+    for function in [MID, TOP] {
+        assert_eq!(stored(&summaries, function), (vec![(8, Width::B16, None)], false), "{function:#x}");
+    }
+    // The module analysis summarizes all four functions at once and places nothing.
+    assert!(facts(&original, &AAPCS)?.effects[&at(MID)].unknown_memory_write);
+
+    // Another field than the summaries say.
+    let moved = control(&FIELD_LEAF.replace("add %p, 8:bv32", "add %p, 12:bv32"), THROUGH_MID)?;
+    let error = violation_of((&facts(&moved, &AAPCS)?, Some(&summaries)), &moved).ok_or("a moved return survived")?;
+    assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
+    // A leaf that returns a global instead for some scalars: its own summaries
+    // place nothing, and those of the original do not cover its run.
+    let sometimes = control(&FIELD_LEAF.replace("    write_reg[0, bv32] %f\n    ret", "    %k: bv32 = read_reg[1, bv32]\n    %odd: bv32 = and %k, 1:bv32\n    \
+        %c: bv1 = eq %odd, 0:bv32\n    br_if %c, field, other\nfield:\n    write_reg[0, bv32] %f\n    ret\nother:\n    write_reg[0, bv32] 50331680:bv32\n    ret"), THROUGH_MID)?;
+    let own = publish(&sometimes, &AAPCS)?;
+    assert_eq!(stored(&own, MID), (vec![], true));
+    assert_eq!(violation_of((&facts(&sometimes, &AAPCS)?, Some(&own)), &sometimes), None);
+    let error = violation_of((&facts(&sometimes, &AAPCS)?, Some(&summaries)), &sometimes).ok_or("a second return value survived")?;
+    assert!(error.contains("omits the write of 0x3000020") && error.contains("(index summary)"), "{error}");
     Ok(())
 }

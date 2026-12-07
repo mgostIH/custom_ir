@@ -334,6 +334,13 @@ pub struct Effects {
     /// `parameter_accesses` omits witnesses: a delegated walk stopped at its
     /// dedicated budget here or in an observed callee, or the export cap applied.
     pub parameter_accesses_truncated: bool,
+    /// What each ABI result register holds at every modeled return, as the
+    /// address of a one-byte access relative to this function's entry state:
+    /// one address, or any element of an unbounded sequence. Only for a
+    /// function whose returning paths are closed and fixed to no link mode,
+    /// and never an address in its own frame. A caller's location for the
+    /// register after the call, not an effect.
+    pub return_origins: BTreeMap<RegId, MemoryRegion>,
     /// A memory effect here (a region, an unknown or device flag, a delegated
     /// witness) comes from a callee summary restricted to an entry constant
     /// whose branch decision was followed through a private frame spill: it
@@ -394,7 +401,7 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            parameter_accesses, parameter_accesses_truncated, guarded, ..
+            parameter_accesses, parameter_accesses_truncated, guarded, return_origins, ..
         } = self;
         let bounded = |regions: BTreeSet<_>, unknown| {
             if regions.len() > PROPAGATED_REGIONS {
@@ -417,7 +424,7 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            guarded,
+            guarded, return_origins,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
@@ -868,6 +875,18 @@ impl State {
         }
     }
 
+    /// Where a callee's return origin lies for a call made in this state.
+    fn returned(&self, origin: MemoryRegion) -> Option<Location> {
+        let placed = match origin.base {
+            // The callee's activation, and so each of its loads, is part of the caller's.
+            RegionBase::Global(_) | RegionBase::Loaded(_) => origin,
+            RegionBase::Register(reg) => origin.at(*self.regs.get(&reg)?)?,
+            RegionBase::Stack | RegionBase::Parameter(_) => return None,
+        };
+        let step = placed.stride.map_or(0, |stride| step_in(placed.address_width, stride.step as u64));
+        Some(Location { base: placed.base, offset: placed.offset, arithmetic: placed.arithmetic, width: placed.address_width, step })
+    }
+
     fn after_call(&mut self, analysis: &Analysis, caller: Address, block: BlockId, callee: Option<Address>) {
         // These are facts about the actual returning state; an ABI stack
         // adjustment is not an extra write on that state.
@@ -1090,12 +1109,15 @@ fn define(values: &mut Values, id: ValueId, loc: Option<Location>, work: &mut Wo
 
 // Track directional value origins across actual SSA and register versions. The value
 // analysis supplies numeric constants; other facts are exact single-base displacements.
-fn origins(
+/// `returned` gives the return origins of the callee summarized for the call
+/// ending a block, if it has a finished summary.
+fn origins<'a>(
     key: Address,
     f: &Function,
     analysis: &Analysis,
     ranges: &ValueAnalysis,
     abi: &Abi<'_>,
+    returned: &dyn Fn(BlockId) -> Option<&'a BTreeMap<RegId, MemoryRegion>>,
     budget: &mut Budget,
 ) -> Result<(Values, Vec<Option<Entry>>), String> {
     let mut values = Values::new();
@@ -1198,7 +1220,13 @@ fn origins(
         }
         let taken = match &body.term {
             Term::Call { .. } => {
-                state.after_call(analysis, key, BlockId(block as u32), crate::extract::destination(&body.term));
+                let id = BlockId(block as u32);
+                // Placed in the state the call is made in, before it is forgotten.
+                let arrived: Vec<_> = returned(id).into_iter().flatten()
+                    .filter_map(|(&reg, &origin)| Some((reg, state.returned(origin)?))).collect();
+                budget.spend(arrived.len())?;
+                state.after_call(analysis, key, id, crate::extract::destination(&body.term));
+                state.regs.extend(arrived);
                 None
             }
             Term::BranchIf { cond, .. } => at_block(ranges, BlockId(block as u32), cond)
@@ -1347,7 +1375,13 @@ fn local<'a>(
         .frames
         .get(&key)
         .ok_or("missing frame analysis for effect summary")?;
-    let (values, entries) = origins(key, f, analysis, ranges, abi, budget)?;
+    let returned = |block: BlockId| {
+        let target = crate::extract::destination(&f.blocks[block.0 as usize].term)?;
+        // A callee in this region has no finished summary to read.
+        let imports = imports.filter(|_| !indices.contains_key(&target))?;
+        Some(&imports.get(target, imports.proved(target, ranges, block))?.return_origins)
+    };
+    let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, budget)?;
     let stack: BTreeMap<_, _> = if abi.pointer_displacement == PointerDisplacement::Native {
         frame
             .slots
@@ -1404,6 +1438,8 @@ fn local<'a>(
         }
     }
     let mut calls = Vec::new();
+    // What the result registers hold at each modeled return: the join so far.
+    let mut results: Option<Vec<Option<Location>>> = None;
     for (n, (body, entry)) in f.blocks.iter().zip(entries).enumerate() {
         let Some(Entry { mut state, .. }) = entry else {
             continue;
@@ -1546,6 +1582,15 @@ fn local<'a>(
                 pc: constant(target)?,
             })
         };
+        if matches!(body.term, Term::Return(_))
+            || matches!(body.term, Term::IndirectJump { .. }) && frame.machine_returns.contains_key(&block)
+        {
+            let here = abi.results.iter().map(|reg| state.regs.get(reg).copied());
+            results = Some(match results {
+                Some(joined) => joined.into_iter().zip(here).map(|(joined, here)| joined?.join(here?)).collect(),
+                None => here.collect(),
+            });
+        }
         match &body.term {
             Term::Call {
                 context, target, ..
@@ -1635,6 +1680,12 @@ fn local<'a>(
             Term::TrapExit(_) => effects.trap = true,
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => {}
         }
+    }
+    // Closed returning paths: every way back to a caller is one of the returns joined above.
+    if effects.returning_writes.is_some() && effects.fixed_return.is_none() && !analysis.unmodeled.contains(&key) {
+        effects.return_origins = abi.results.iter().zip(results.unwrap_or_default())
+            .filter_map(|(&reg, origin)| Some((reg, origin.filter(|loc| loc.base != RegionBase::Stack && !loc.residue())?.access(Width::B8))))
+            .collect();
     }
     effects.transitive_callees.extend(&effects.direct_callees);
     effects.exact_values = values

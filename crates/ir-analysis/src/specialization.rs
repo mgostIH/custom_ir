@@ -693,7 +693,9 @@ pub fn footprints(
     let wanted = BTreeSet::new();
     let (base, spilled) = {
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
-        let spilled = private_stack_values.then(|| context.analyze_proven(f, None, Some(frame), Some(&keeps)).ok()).flatten();
+        // Without a spill to follow, that analysis is the canonical one.
+        let spilled = (private_stack_values && value::has_private_spills(f, context.abi, frame, Some(&keeps)))
+            .then(|| context.analyze_proven(f, None, Some(frame), Some(&keeps)).ok()).flatten();
         (context.analyze_proven(f, None, None, Some(&keeps)), spilled)
     };
     let Ok(base) = base else { return built };
@@ -750,9 +752,13 @@ pub fn footprints(
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         if let Ok(mut summary) = crate::effects::summarize_variant(&fs, &analysis, context.abi, effects, Some(variants), &provenance, limits) {
             summary.relabel_leaf_blocks(addr, &slice.canonical_blocks);
+            let Some(generic) = effects.get(&addr) else { continue };
             if guarded {
-                let Some(generic) = effects.get(&addr) else { continue };
                 summary = summary.memory_over(generic);
+            } else if summary.return_origins.is_empty() {
+                // What every activation returns, this one does. The part of
+                // the body the constant reaches may prove more: it keeps that.
+                summary.return_origins.clone_from(&generic.return_origins);
             }
             built.insert(key, summary);
         }
