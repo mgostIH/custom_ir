@@ -1948,3 +1948,75 @@ fn a_return_only_the_closure_proof_recognizes_withholds_the_returned_place() -> 
     assert_eq!(summary(&functions, MAIN).effects.unknown_read, *unknown);
     Ok(())
 }
+
+#[test]
+fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory, DeclaredRange, DeclaredReturn, DeclaredWalk};
+    // The lifted callee is what an unmodeled instruction leaves: no return.
+    let trapping = "fn @firmware() -> () {
+    entry:
+        trap[unimplemented]
+        trap_exit[unimplemented]
+    }";
+    // The caller keeps r4 in its frame across the call: restoring it needs a
+    // stack pointer the callee is proved to keep.
+    let caller = "fn @caller() -> () {
+    entry:
+        %old: bv32 = read_reg[4, bv32]
+        %sp: bv32 = read_reg[13, bv32]
+        %frame: bv32 = sub %sp, 32:bv32
+        write_reg[13, bv32] %frame
+        write_mem[bv32, le, align=4] %frame, %old
+        write_reg[1, bv32] 10:bv32
+        call 0:bv32, 8192:bv32, back
+    back:
+        %r: bv32 = read_reg[0, bv32]
+        write_reg[2, bv32] %r
+        %now: bv32 = read_reg[13, bv32]
+        %saved: bv32 = read_mem[bv32, le, align=4] %now
+        write_reg[4, bv32] %saved
+        %up: bv32 = add %now, 32:bv32
+        write_reg[13, bv32] %up
+        ret
+    }";
+    let contract = CalleeContract {
+        address: Pc::from(at(CALLEE)), evidence: "test firmware call".into(), reads: vec![0, 1], writes: vec![0, 1, 3],
+        must_write: vec![0], memory_reads: DeclaredMemory::Ranges(vec![DeclaredRange::Walk(DeclaredWalk { walk: 0 })]),
+        memory_writes: DeclaredMemory::None, returns: vec![DeclaredReturn { register: 0, max: None, remainder_by: Some(1) }],
+    };
+    let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
+    let programs = [(MAIN, caller), (CALLEE, trapping)];
+    let entries = BTreeMap::from([named(MAIN, "caller")]);
+    let build = |declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, &programs));
+
+    let (plain, _) = build(None)?;
+    let row = summary(&plain, MAIN);
+    assert!(row.preserved.is_empty() && row.returns.is_empty());
+    assert!(plain.iter().all(|f| !f.declared && !f.declared_here && !f.declared_callers));
+
+    let (functions, profile) = build(Some(&declared))?;
+    assert_eq!(profile.failed_functions, 0);
+    let callee = summary(&functions, CALLEE);
+    assert!(callee.declared && callee.declared_here && callee.declared_callers);
+    assert_eq!(callee.return_remainders, [ir_index::ReturnRemainder { register: 0, divisor: 1 }]);
+    let row = summary(&functions, MAIN);
+    assert!(row.declared && !row.declared_here && !row.declared_callers);
+    // The callee keeps the stack pointer, so the caller restores r4, and
+    // the remainder by the constant divisor bounds the result.
+    assert!(row.preserved.contains(&4), "{:?}", row.preserved);
+    let result = row.returns.iter().find(|fact| fact.register == 2).expect("result bound");
+    assert_eq!(result.unsigned, (0, 9));
+    assert!(!row.effects.unknown_read && !row.effects.unknown_write);
+
+    // The marks need the contract that says what they rest on.
+    assert!(snapshot(functions.clone()).expect_err("unmarked header").contains("declared-body contract"));
+    let mut index = Index { functions, ..Index::default() };
+    index.functions.sort_unstable_by_key(|f| f.entry);
+    index.header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(),
+        contracts: vec![whole::DECLARED_BODY_CONTRACT.into()] };
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    assert_eq!(Index::read(bytes.as_slice())?.functions, index.functions);
+    Ok(())
+}

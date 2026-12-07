@@ -482,6 +482,10 @@ pub struct Effects {
     /// holds under the opt-in private-stack value contract. The register
     /// facts never do ([`Self::memory_over`]).
     pub guarded: bool,
+    /// A callee here or below is analyzed as a body its project declares in
+    /// place of the lifted one: every fact of this summary that crosses such
+    /// a call holds only if the declared body describes that callee.
+    pub declared: bool,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -536,7 +540,7 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            parameter_accesses, parameter_accesses_truncated, guarded, return_origins, ..
+            parameter_accesses, parameter_accesses_truncated, guarded, declared, return_origins, ..
         } = self;
         let bounded = |regions: BTreeSet<_>, unknown| {
             if regions.len() > PROPAGATED_REGIONS {
@@ -559,7 +563,7 @@ impl Effects {
             must_write_regs, raw_register_inputs, can_return,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
-            guarded, return_origins,
+            guarded, declared, return_origins,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
@@ -2286,6 +2290,7 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_memory_read, unknown_read);
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
     changed |= add_flag(&mut into.guarded, from.guarded);
+    changed |= add_flag(&mut into.declared, from.declared);
     for &read in &from.memory_reads {
         call.rebase(read, stack, |region| {
             changed |= insert_region(&mut into.memory_reads, &mut into.unknown_memory_read, region, limits.0);

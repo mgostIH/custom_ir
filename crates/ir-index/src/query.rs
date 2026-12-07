@@ -534,6 +534,27 @@ impl Index {
             writeln!(out, "functions whose memory effects use a callee summary under the private-stack value contract \
                 (guarded-effects; their registers and return values do not): {guarded}")?;
         }
+        let origins = self.functions.iter().filter(|f| !f.return_origins.is_empty()).count();
+        if origins != 0 {
+            let registers: usize = self.functions.iter().map(|f| f.return_origins.len()).sum();
+            let places: usize = self.functions.iter().flat_map(|f| &f.return_origins).map(|origin| origin.places.len()).sum();
+            writeln!(out, "proved return origins: {origins} functions, {registers} registers holding an address at one of \
+                {places} described places at every modeled return")?;
+        }
+        let remainders = self.functions.iter().filter(|f| !f.return_remainders.is_empty()).count();
+        if remainders != 0 {
+            let registers: usize = self.functions.iter().map(|f| f.return_remainders.len()).sum();
+            writeln!(out, "proved return remainders: {remainders} functions, {registers} registers holding an unsigned \
+                remainder by an entry register at every modeled return")?;
+        }
+        let declared = self.functions.iter().filter(|f| f.declared).count();
+        if declared != 0 {
+            let here = self.functions.iter().filter(|f| f.declared_here).count();
+            let callers = self.functions.iter().filter(|f| f.declared_callers).count();
+            writeln!(out, "functions resting on a declared body (declared-contract; an assumption of the project, checked \
+                against nothing): {declared}, of them {here} analyzed as their own declared body; {callers} functions have \
+                known-caller evidence observed in such rows")?;
+        }
         Ok(())
     }
 
@@ -897,6 +918,9 @@ fn write_hardware(names: &Names<'_>, address: u64, bits: u16, out: &mut impl Wri
     Ok(())
 }
 
+/// Suffix of a witness in a row that rests on a declared body.
+const DECLARED_MARK: &str = " [declared-contract: rests on a function body the project declares]";
+
 fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &mut impl Write) -> io::Result<()> {
     let a = site.access;
     let function = site.function;
@@ -929,9 +953,10 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         let (block, op) = delegated.leaf_site;
         write!(out, " leaf={} (block {block}, op {op}; leaf witness={})", label(delegated.leaf), Source(delegated.leaf_source))?;
         // The caller's row may have taken the callee's operations from a summary under that contract.
-        writeln!(out, "{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" })
+        writeln!(out, "{}{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
+            if function.declared { DECLARED_MARK } else { "" })
     } else {
-        writeln!(out, " in {caller} witness={}", Source(a.source))
+        writeln!(out, " in {caller} witness={}{}", Source(a.source), if function.declared { DECLARED_MARK } else { "" })
     }
 }
 

@@ -341,3 +341,52 @@ fn sealing_checks_the_interface_and_exact_artifact_digests_are_checked_on_load()
     assert_eq!(bound.get(&TARGET).expect("bound exact receipt").record, receipt);
     Ok(())
 }
+
+#[test]
+fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() -> Result<(), String> {
+    let dir = Scratch::new();
+    let contract = json!({"address": [1, TARGET.pc], "evidence": "firmware call", "reads": [0, 1], "writes": [0, 1, 3],
+        "must_write": [0], "memory_reads": {"ranges": [{"walk": 0}, {"register": 1, "start": -4, "end": 0}]},
+        "memory_writes": "none", "returns": [{"register": 0, "remainder_by": 1}]});
+    dir.write("manifest.json", MANIFEST);
+    dir.write("facts/contracts.jsonl", contract.to_string());
+    dir.load_error("declared bodies need the \"declared-callee-contracts\" contract");
+    let mut manifest: Value = serde_json::from_str(MANIFEST).expect("valid fixture manifest");
+    manifest["contracts"].as_array_mut().expect("fixture contracts").push(json!("declared-callee-contracts"));
+    dir.write("manifest.json", manifest.to_string());
+    let width = |id| Gba.register(id).map(|register| register.width);
+    let project = Project::load(&dir.0)?;
+    let bodies = project.declared_bodies(ir_core::ast::Width::B32, &width)?;
+    assert_eq!(bodies.keys().copied().collect::<Vec<_>>(), [TARGET]);
+    assert!(matches!(bodies[&TARGET].blocks.last().expect("declared body").term, Term::Return(_)));
+
+    let rejected = |edit: &dyn Fn(&mut Value), expected: &str| {
+        let mut bad = contract.clone();
+        edit(&mut bad);
+        dir.write("facts/contracts.jsonl", bad.to_string());
+        dir.load_error(expected);
+    };
+    rejected(&|c| c["must_write"] = json!([2]), "must_write names a register outside writes");
+    rejected(&|c| c["returns"] = json!([{"register": 0, "remainder_by": 2}]), "not in reads");
+    rejected(&|c| c["returns"] = json!([{"register": 0, "max": 9, "remainder_by": 1}]), "exactly one of max and remainder_by");
+    rejected(&|c| c["returns"] = json!([{"register": 3, "max": 9}]), "on a must_write register");
+    rejected(&|c| c["memory_reads"] = json!({"ranges": [{"register": 0, "start": 0, "end": 65}]}), "is not 1 to 64 bytes");
+    rejected(&|c| c["memory_reads"] = json!({"ranges": [{"walk": 2}]}), "not in reads");
+    rejected(&|c| c["memory_writes"] = json!({"ranges": []}), "use \"none\" for no access");
+    rejected(&|c| c["address"] = json!([1, TARGET.pc + 1]), "unaligned code address");
+    rejected(&|c| c["preserves"] = json!([4]), "unknown field `preserves`");
+    dir.write("facts/contracts.jsonl", format!("{contract}\n{contract}"));
+    dir.load_error("duplicate declared contract address");
+
+    // What only the machine can check fails when the bodies are built.
+    for (edit, expected) in [(json!({"reads": [0, 1, 99]}), "unknown register 99"),
+        (json!({"reads": [0, 1, 16], "memory_writes": {"ranges": [{"walk": 16}]}}), "register 16 is not address-wide")]
+    {
+        let mut bad = contract.clone();
+        for (key, value) in edit.as_object().expect("edit") { bad[key] = value.clone(); }
+        dir.write("facts/contracts.jsonl", bad.to_string());
+        let error = Project::load(&dir.0)?.declared_bodies(ir_core::ast::Width::B32, &width).expect_err("unbuildable body");
+        assert!(error.contains(expected), "{error}");
+    }
+    Ok(())
+}

@@ -151,6 +151,110 @@ pub struct FunctionSummary {
     /// Such an instruction is in this body itself.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unmodeled_here: bool,
+    /// Bottom-up: where the address in a result register points at every
+    /// modeled return, for any caller, relative to this function's entry
+    /// state. One entry per register, sorted; a register without one is not
+    /// known to hold an address of a described place. A register whose every
+    /// place is a constant address has none: `returns` describes such values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_origins: Vec<ReturnOrigin>,
+    /// Bottom-up: registers that hold, at every modeled return, an unsigned
+    /// remainder by the entry value of another register. Sorted by register.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_remainders: Vec<ReturnRemainder>,
+    /// A function this one calls, directly or below, was analyzed as the
+    /// body its project declares in place of the lifted one, or this one was.
+    /// Every fact of the row that crosses such a call holds only if the
+    /// declared bodies describe those functions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub declared: bool,
+    /// This function itself was analyzed as its declared body: the row
+    /// describes that body, not the instructions at the entry.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub declared_here: bool,
+    /// A known call site behind `caller_arguments` or `caller_dead` is in a
+    /// function marked `declared`: that evidence may rest on a declared body.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub declared_callers: bool,
+}
+
+/// What a returned address is measured from.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceRoot {
+    /// The constant address `base`. Address zero is the null pointer.
+    Constant,
+    /// The function's own entry value of `register`.
+    EntryRegister,
+    /// What a word load left from the pointer cell at the constant address `base`.
+    LoadedWord,
+    /// What a word load left from the pointer cell `through` describes.
+    LoadedThrough,
+}
+
+/// The pointer cell a [`PlaceRoot::LoadedThrough`] address was read from: at
+/// `offset` from its own root, or with a nonzero `step` some cell of the
+/// unbounded sequence from there. Its root is never `LoadedThrough`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceCell {
+    pub root: PlaceRoot,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub base: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub register: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub step: u64,
+    /// As [`ReturnPlace::word`], for the address of the cell.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub word: u16,
+    /// Width of the word read there.
+    pub bits: u16,
+}
+
+/// One place a returned address may be: `offset` from its root, or with a
+/// nonzero `stride` any element of the unbounded sequence from there.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnPlace {
+    pub root: PlaceRoot,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub base: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub register: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stride: i64,
+    /// Nonzero when the displacement and index are added in this many low
+    /// bits of the root and the sum is sign-extended.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub word: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<PlaceCell>,
+}
+
+/// Places kept per returned register: more than the analysis tracks at once.
+pub const MAX_RETURN_PLACES: usize = 8;
+
+/// The address `register` holds at every modeled return is at one of
+/// `places`: sorted, distinct, never empty.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnOrigin {
+    pub register: u16,
+    pub places: Vec<ReturnPlace>,
+}
+
+/// At every modeled return `register` holds an unsigned remainder by the
+/// value `divisor` had at entry: below that value wherever it is not zero.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnRemainder {
+    pub register: u16,
+    pub divisor: u16,
 }
 
 /// One register's abstract value: inclusive unsigned and two's-complement
@@ -443,6 +547,7 @@ impl FunctionSummary {
     fn validate_values(&self, version: u32) -> Result<(), String> {
         let facts = !self.returns.is_empty() || self.returns_mode.is_some()
             || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
+        self.validate_places(version)?;
         if !facts && !self.unmodeled && !self.unmodeled_here {
             return Ok(());
         }
@@ -500,10 +605,75 @@ impl FunctionSummary {
         Ok(())
     }
 
+    /// Return origins, remainders and declared-body marks are well formed,
+    /// and only a snapshot new enough to define them has any.
+    fn validate_places(&self, version: u32) -> Result<(), String> {
+        let marked = self.declared || self.declared_here || self.declared_callers;
+        if self.return_origins.is_empty() && self.return_remainders.is_empty() && !marked {
+            return Ok(());
+        }
+        if version < RETURN_PLACES {
+            return Err(format!("index version {version} cannot carry return origins or declared-body marks"));
+        }
+        let invalid = |what: &str| format!("return places of {}: {what}", self.entry);
+        if self.failure.is_some() && (!self.return_origins.is_empty() || !self.return_remainders.is_empty()) {
+            return Err(invalid("a failed function certifies none"));
+        }
+        if self.declared_here && !self.declared {
+            return Err(invalid("a declared body is marked inconsistently"));
+        }
+        if self.unmodeled && !(self.return_origins.is_empty() && self.return_remainders.is_empty()) {
+            return Err(invalid("an unmodeled instruction leaves no proved return"));
+        }
+        if !self.return_origins.is_sorted_by(|a, b| a.register < b.register)
+            || !self.return_remainders.is_sorted_by(|a, b| a.register < b.register)
+        {
+            return Err(invalid("not one entry per register"));
+        }
+        for origin in &self.return_origins {
+            let rooted = |root, base: u64, register: u16, through: bool| match root {
+                PlaceRoot::Constant | PlaceRoot::LoadedWord => register == 0 && !through,
+                PlaceRoot::EntryRegister => base == 0 && !through,
+                PlaceRoot::LoadedThrough => base == 0 && register == 0 && through,
+            };
+            if origin.places.is_empty() || origin.places.len() > MAX_RETURN_PLACES || !origin.places.is_sorted_by(|a, b| a < b)
+                || origin.places.iter().any(|place| place.word >= 64
+                    || !rooted(place.root, place.base, place.register, place.through.is_some())
+                    || place.through.is_some_and(|cell| cell.root == PlaceRoot::LoadedThrough || cell.word >= 64
+                        || !(1..=64).contains(&cell.bits) || !rooted(cell.root, cell.base, cell.register, false)))
+            {
+                return Err(invalid("inconsistent return origin"));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `via_call` evidence is a subset, from the typed field or, for a
     /// snapshot written before it existed, a [`VIA_CALL_TRUNCATED`] diagnostic.
     pub fn via_call_truncated(&self) -> bool {
         self.delegation_truncated || self.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED))
+    }
+
+    /// Every effect and completeness flag of a row, by its display name, with
+    /// whether this row has it.
+    pub fn flags(&self) -> [(&'static str, bool); 14] {
+        let e = &self.effects;
+        [
+            ("unresolved-local", self.local_unresolved),
+            ("unresolved-indirect", e.unresolved_indirect),
+            ("unknown-call", e.unknown_call),
+            ("unknown-read", e.unknown_read),
+            ("unknown-write", e.unknown_write),
+            ("device-read", e.device_read),
+            ("device-write", e.device_write),
+            ("barrier", e.barrier),
+            ("trap", e.trap),
+            ("read-input", e.read_input),
+            ("guarded-effects", e.guarded),
+            ("declared-contract", self.declared),
+            ("unmodeled-instruction", self.unmodeled),
+            ("via_call-truncated", self.via_call_truncated()),
+        ]
     }
 }
 
@@ -638,11 +808,14 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // (`returns`, `caller_arguments`). Older snapshots carry none of them.
 // V7 adds the `guarded` effect flag: memory effects that hold under the
 // private-stack value contract only.
-const VERSION: u32 = 7;
+// V8 adds what a returned address points at (`return_origins`), remainder
+// returns, and the marks of rows that rest on a declared function body.
+const VERSION: u32 = 8;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
 const GUARDED_EFFECTS: u32 = 7;
+const RETURN_PLACES: u32 = 8;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -927,6 +1100,12 @@ impl Index {
         self.version == 0 || self.version >= GENERAL_DELEGATION
     }
 
+    /// Whether the snapshot's schema has return origins. An older one reads
+    /// as having none, which says nothing about the code.
+    pub fn carries_return_places(&self) -> bool {
+        self.version == 0 || self.version >= RETURN_PLACES
+    }
+
     pub fn read(mut input: impl BufRead) -> Result<Self, String> {
         // Even a one-byte BufRead window suffices: 0x1f cannot begin JSON.
         // Check the decoded trailer and gzip CRC before accepting the index.
@@ -1029,6 +1208,11 @@ impl Index {
                 if !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
                     return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
                 }
+            }
+            if (function.declared || function.declared_callers)
+                && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
+            {
+                return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
             }
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {

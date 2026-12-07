@@ -368,3 +368,42 @@ fn a_frame_slot_past_an_unmodeled_call_has_no_place() -> Result<(), String> {
     assert_eq!(frame_writes("fn @helper() -> () { entry: trap_exit[unimplemented] }")?, (vec![-16], true));
     Ok(())
 }
+
+#[test]
+fn a_remainder_by_an_entry_register_bounds_the_result_where_the_divisor_is_not_zero() -> Result<(), String> {
+    let umod = "fn @umod() -> () {
+        entry:
+            %x: bv32 = read_reg[0, bv32]
+            %d: bv32 = read_reg[1, bv32]
+            %r: bv32 = urem %x, %d
+            write_reg[0, bv32] %r
+            ret
+    }";
+    // A divisor of zero leaves the dividend (`urem x, 0 = x`), so only a
+    // caller whose divisor is never zero learns a bound.
+    for (divisor, bound) in [("10:bv32", (0, 9)), ("%small", (0, 15)), ("%maybe", (0, u64::from(u32::MAX)))] {
+        let caller = parse(&format!("fn @caller() -> () {{
+            entry:
+                %any: bv32 = read_reg[2, bv32]
+                %low: bv32 = and %any, 15:bv32
+                %small: bv32 = add %low, 1:bv32
+                %maybe: bv32 = and %any, 7:bv32
+                write_reg[1, bv32] {divisor}
+                call 0:bv32, 8192:bv32, next
+            next:
+                %result: bv32 = read_reg[0, bv32]
+                write_reg[3, bv32] %result
+                ret
+        }}"))?;
+        let analysis = analyze(&BTreeMap::from([(at(CALLER), caller), (at(CALLEE), parse(umod)?)]), &AAPCS)?;
+        assert_eq!(analysis.return_values[&at(CALLEE)].remainders().collect::<Vec<_>>(), [(RegId(0), RegId(1))]);
+        // `%result` is the fifth definition of the caller.
+        let result = analysis.ranges[&at(CALLER)].operand(BlockId(1), &Operand::Value(ValueId(4))).and_then(|value| value.unsigned());
+        assert_eq!(result, Some(bound), "{divisor}");
+    }
+    // A divisor register written before it is read is not the entry value.
+    let rewritten = umod.replace("%d: bv32 = read_reg[1, bv32]", "write_reg[1, bv32] 3:bv32\n            %d: bv32 = read_reg[1, bv32]");
+    let analysis = analyze(&BTreeMap::from([(at(CALLEE), parse(&rewritten)?)]), &AAPCS)?;
+    assert_eq!(analysis.return_values.get(&at(CALLEE)).map_or(0, |values| values.remainders().len()), 0);
+    Ok(())
+}

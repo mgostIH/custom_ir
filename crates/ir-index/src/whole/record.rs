@@ -10,9 +10,9 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, Place, RegionBase, RegionEffects, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, MemoryRegion, Place, RegionBase, RegionEffects, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::{Accesses, Globals};
-use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, OriginKind, RegisterFact, VIA_CALL_TRUNCATED};
+use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
 /// Whether the body itself holds a lifter placeholder for an instruction it
@@ -444,6 +444,40 @@ fn exit_payload(f: &Function, reg: RegId) -> Option<ir_core::ast::ValueId> {
     payload
 }
 
+/// The row form of one place a returned address may be. A sum with a
+/// displacement outside its word as well, or a bounded index, has none: the
+/// register then has no entry, since a list that omits a place would deny it.
+fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
+    let word = |arithmetic| match arithmetic {
+        AddressArithmetic::Native => Some(0),
+        AddressArithmetic::SignExtended { word, outer_offset: 0 } => Some(word.bits()),
+        AddressArithmetic::SignExtended { .. } => None,
+    };
+    let stride = match region.stride {
+        None => 0,
+        Some(stride) if stride.index_bounds.is_none() => stride.step,
+        Some(_) => return None,
+    };
+    let place = |root, base, register, through| ReturnPlace { root, base, register, offset: region.offset, stride, word: 0, through };
+    let place = match region.base {
+        RegionBase::Global(address) => place(PlaceRoot::Constant, address, 0, None),
+        RegionBase::Register(reg) => place(PlaceRoot::EntryRegister, 0, reg.0, None),
+        RegionBase::Loaded(cell) => place(PlaceRoot::LoadedWord, cell.address, 0, None),
+        RegionBase::LoadedFrom(slot) => {
+            let (root, base, register) = match slot.base {
+                SlotBase::Global(address) => (PlaceRoot::Constant, address, 0),
+                SlotBase::Register(reg) => (PlaceRoot::EntryRegister, 0, reg.0),
+                SlotBase::Cell(cell) => (PlaceRoot::LoadedWord, cell.address, 0),
+            };
+            place(PlaceRoot::LoadedThrough, 0, 0, Some(PlaceCell {
+                root, base, register, offset: slot.offset, step: slot.step, word: word(slot.arithmetic)?, bits: slot.width.bits(),
+            }))
+        }
+        RegionBase::Parameter(_) | RegionBase::Stack => return None,
+    };
+    Some(ReturnPlace { word: word(region.arithmetic)?, ..place })
+}
+
 pub(super) fn summarize(
     fs: &BTreeMap<Address, Function>,
     sources: &BTreeMap<Address, Provenance>,
@@ -528,7 +562,22 @@ pub(super) fn summarize(
             returns: returned.map_or_else(Vec::new, |values| {
                 values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
             }),
-            returns_mode: returned.and_then(|values| values.mode()),
+            returns_mode: returned.filter(|values| values.iter().len() != 0).and_then(|values| values.mode()),
+            // A remainder under a link mode has no row form of its own.
+            return_remainders: returned.filter(|values| values.mode().is_none()).map_or_else(Vec::new, |values| {
+                values.remainders().map(|(reg, divisor)| ReturnRemainder { register: reg.0, divisor: divisor.0 }).collect()
+            }),
+            return_origins: local.return_origins.iter().filter_map(|(reg, places)| {
+                let mut places = places.iter().map(return_place).collect::<Option<Vec<_>>>()?;
+                // Constants alone are values (often flags or counts), which `returns` describes.
+                if places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
+                    return None;
+                }
+                places.sort_unstable();
+                places.dedup();
+                (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
+            }).collect(),
+            declared: local.declared,
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
             effects: EffectFlags {

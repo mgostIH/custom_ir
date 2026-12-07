@@ -88,7 +88,9 @@ pub(super) fn build(
                 .map(|c| format!("project declaration: {c}")),
         );
     }
-    let build = options.index.build_options(frame, &mut contracts)?;
+    let mut build = options.index.build_options(frame, &mut contracts)?;
+    let declared = ir_index::driver::declared_bodies(project, abi.pointer_width, &|reg| target.register_width(reg), &mut contracts)?;
+    build.declared = (!declared.is_empty()).then_some(&declared);
     let load_us = start.elapsed().as_micros() as u64;
     let mut decode_time = Duration::ZERO;
     let mut canonical_time = Duration::ZERO;

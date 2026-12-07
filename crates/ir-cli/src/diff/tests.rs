@@ -139,7 +139,7 @@ fn return_values_and_their_link_mode_are_compared_per_register() {
     right.functions[0].returns = vec![fact(0, 0xffff), fact(2, 0x3)];
     right.functions[0].returns_mode = Some(true);
     let raw = report(&left, &right);
-    assert_eq!(raw["format"], "custom-ir-index-diff-v2");
+    assert_eq!(raw["format"], "custom-ir-index-diff-v3");
     let changes = raw["changed_functions"].as_array().expect("changed functions");
     assert_eq!(changes.len(), 1, "{raw}");
     let registers = |side: &str| -> Vec<u64> {
@@ -227,4 +227,77 @@ fn facts_an_older_snapshot_cannot_hold_are_not_reported_as_added() {
     let raw = report(&current, &new);
     assert!(raw.get("register_values_available").is_none(), "{raw}");
     assert_eq!(raw["changed_functions"][0]["returns"]["added"][0]["register"], 0);
+}
+
+fn place(root: PlaceRoot, base: u64, offset: i64) -> ReturnPlace {
+    ReturnPlace { root, base, register: 0, offset, stride: 0, word: 0, through: None }
+}
+
+#[test]
+fn return_origins_compare_as_place_sets_and_remainders_per_register() {
+    let mut left = image('a', vec![function("getter", 1, 0x10)]);
+    left.functions[0].return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![place(PlaceRoot::Constant, 0x0300_0000, 0)] }];
+    let mut right = left.clone();
+    assert_eq!(report(&left, &right)["changed_functions"], json!([]));
+    right.functions[0].return_origins[0].places.insert(0, place(PlaceRoot::Constant, 0, 0));
+    right.functions[0].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1 }];
+    let raw = report(&left, &right);
+    let change = &raw["changed_functions"][0];
+    assert_eq!(change["return_origins"]["removed"][0]["places"].as_array().map(Vec::len), Some(1), "{raw}");
+    assert_eq!(change["return_origins"]["added"][0]["places"].as_array().map(Vec::len), Some(2), "{raw}");
+    assert_eq!(change["return_remainders"]["added"], json!([{"register": 0, "divisor": 1}]));
+    let mut text = Vec::new();
+    compare(&left, &right).expect("compatible snapshots").text(&mut text).expect("rendered diff");
+    let text = String::from_utf8(text).expect("UTF-8 diff");
+    for line in ["  - return origin r0 at 0x3000000\n", "  + return origin r0 at null | 0x3000000\n", "  + return remainder r0 by entry r1\n"] {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    // A V7 snapshot cannot hold them: nothing is reported as gained.
+    let mut old = Index { version: 7, ..left };
+    old.functions[0].return_origins.clear();
+    let raw = report(&old, &right);
+    assert_eq!(raw["return_places_available"], json!({"before": false, "after": true}));
+    assert_eq!(raw["changed_functions"], json!([]));
+}
+
+#[test]
+fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
+    let mut left = image('a', vec![function("caller", 1, 0x10), function("firmware", 1, 0x20), function("other", 1, 0x30)]);
+    left.functions[0].effects.unknown_read = true;
+    left.functions[2].effects.unknown_read = true;
+    let mut right = left.clone();
+    right.header.contracts.push("declared bodies".into());
+    right.functions[0].effects.unknown_read = false;
+    right.functions[0].declared = true;
+    right.functions[0].returns = vec![fact(0, 9)];
+    right.functions[1].declared = true;
+    right.functions[1].declared_here = true;
+    right.functions[1].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1 }];
+    let diff = compare(&left, &right).expect("compatible snapshots");
+    let summary = Summary::new(&diff, &left, &right, 1);
+    let raw = serde_json::to_value(&summary).expect("serializable summary");
+    assert_eq!((raw["format"].as_str(), raw["changed_functions"].as_u64()), (Some("custom-ir-index-diff-summary-v1"), Some(2)));
+    let flag = |name: &str| raw["flags"].as_array().expect("flags").iter().find(|f| f["flag"] == name).cloned().expect("flag total");
+    assert_eq!(flag("unknown-read"), json!({"flag": "unknown-read", "before": 2, "after": 1, "lost": 1, "gained": 0}));
+    assert_eq!(flag("declared-contract"), json!({"flag": "declared-contract", "before": 0, "after": 2, "lost": 0, "gained": 2}));
+    let fact = |name: &str| raw["facts"].as_array().expect("facts").iter().find(|f| f["fact"] == name).cloned().expect("fact total");
+    assert_eq!(fact("return values"), json!({"fact": "return values", "functions": 1, "removed": 0, "added": 1}));
+    assert_eq!(fact("return remainders"), json!({"fact": "return remainders", "functions": 1, "removed": 0, "added": 1}));
+    // The caller gained a flag, lost one and gained a return value; the
+    // declared body gained a flag and a remainder.
+    assert_eq!(raw["top"], json!([{"function": {"name": "caller", "entry": [1, 0x10]}, "items": 3,
+        "flags": {"removed": ["unknown-read"], "added": ["declared-contract"]}, "touches_removed": 0, "touches_added": 0}]));
+    let mut text = Vec::new();
+    summary.text(&mut text).expect("rendered summary");
+    let text = String::from_utf8(text).expect("UTF-8 summary");
+    for line in ["+ contract: declared bodies\n", "Functions: 3 matched, 0 added, 0 removed, 2 changed\n",
+        "  caller@0x10/ctx1: 3 items; touches +0 / -0; +declared-contract; -unknown-read\n"]
+    {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    let lines = |flag: &str| text.lines().filter(|line| line.split_whitespace().next() == Some(flag)).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(lines("unknown-read").iter().map(|line| line.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>(),
+        [["unknown-read", "2", "->", "1", "+0", "/", "-1"]]);
+    // Flags no row of either snapshot has are left out.
+    assert!(lines("device-read").is_empty(), "{text}");
 }

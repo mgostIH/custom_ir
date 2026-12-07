@@ -364,6 +364,8 @@ impl CatalogEntry {
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
         self.wire.returns_mode = None;
+        self.wire.return_origins.clear();
+        self.wire.return_remainders.clear();
         (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
         self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;
@@ -570,6 +572,8 @@ struct CallerUse {
     /// model: what that instruction reads is not in `observed`. A call into
     /// such a body is already an open observer of every register.
     unobserved: bool,
+    /// A known caller rests on a declared body.
+    declared: bool,
 }
 
 type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
@@ -643,7 +647,8 @@ fn finalize(
                 item.wire.diagnostics.push(format!("direct call target {} not analyzed", address(target)));
             }
         }
-        if let Some(uses) = caller_use.get(&item.wire.entry.into()) && uses.known && !uses.incomplete && !uses.unobserved {
+        let uses = caller_use.get(&item.wire.entry.into());
+        if let Some(uses) = uses && uses.known && !uses.incomplete && !uses.unobserved {
             item.wire.caller_dead = item.wire.outputs.iter().copied()
                 .filter(|r| !uses.observed.contains(r)).collect();
         }
@@ -656,6 +661,8 @@ fn finalize(
             item.wire.caller_arguments_incomplete = !item.wire.caller_arguments.is_empty()
                 && caller_use.get(&item.wire.entry.into()).is_none_or(|uses| uses.incomplete);
         }
+        item.wire.declared_callers = uses.is_some_and(|uses| uses.declared)
+            && (!item.wire.caller_dead.is_empty() || !item.wire.caller_arguments.is_empty());
         for edge in std::mem::take(&mut item.edges) {
             let mut wire = edge.wire;
             if wire.kind == EdgeKind::Direct && !indices.get(&wire.target.into()).is_some_and(|&i| available[i]) {
@@ -738,8 +745,14 @@ pub fn build_profiled(
 pub const PRIVATE_STACK_VALUE_CONTRACT: &str =
     "guarded ABI schemes, and the memory effects of rows marked guarded, assume ABI entry stack alignment and value-preserving plain RAM for proven private frame spills";
 
+/// The header contract of an index built with declared bodies.
+pub const DECLARED_BODY_CONTRACT: &str =
+    "rows marked declared-contract rest on function bodies the project declares in place of the lifted ones, at the call \
+     sites of those functions and below (their own rows describe the declared body), and known-caller evidence marked so \
+     was observed in such rows; nothing checks a declared body against the image";
+
 #[derive(Clone, Copy, Debug, Default)]
-pub struct BuildOptions {
+pub struct BuildOptions<'a> {
     pub frame_contract: FrameContract,
     /// Permit guarded L2 proofs through proven ABI-private, naturally aligned
     /// plain RAM spills, and callee effect summaries for a proved call-site
@@ -750,6 +763,10 @@ pub struct BuildOptions {
     pub cache: CacheLimits,
     /// Dedicated budgets for optional `via_call` evidence; exhaustion only truncates it.
     pub delegation: effects::DelegationLimits,
+    /// Bodies analyzed in place of what the image holds at these entries.
+    /// Their rows, and every row that calls one directly or below, are marked
+    /// `declared`; the caller must put [`DECLARED_BODY_CONTRACT`] in the header.
+    pub declared: Option<&'a BTreeMap<Address, Function>>,
 }
 
 /// Analyze immutable canonical inputs. An admitted body may be served from
@@ -759,7 +776,7 @@ pub fn build_with_options(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    options: BuildOptions,
+    options: BuildOptions<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, load)
@@ -777,7 +794,7 @@ pub fn build_audited(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    options: BuildOptions,
+    options: BuildOptions<'_>,
     audit: &mut Audit<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
@@ -793,7 +810,7 @@ pub fn build_with_parameter_table_seeds(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    options: BuildOptions,
+    options: BuildOptions<'_>,
     in_code: &dyn Fn(Address) -> bool,
     load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
@@ -809,13 +826,24 @@ fn build_cached(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    options: BuildOptions,
+    options: BuildOptions<'_>,
     mut cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
     mut audit: Option<&mut Audit<'_>>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, cache: _ } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, cache: _ } = options;
+    let declared_body = |entry: &Address| declared.and_then(|bodies| bodies.get(entry));
+    // A declared entry is never lifted: its body is the declared one, with no
+    // provenance, wherever the build loads or reloads it.
+    let mut load = |entry: Address| match declared_body(&entry) {
+        Some(body) => {
+            let mut found = Discovery::default();
+            found.functions.insert(entry, body.clone());
+            Ok(found)
+        }
+        None => load(entry),
+    };
     if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
         return Err("guarded private stack values require the ABI-private frame contract".into());
     }
@@ -1027,6 +1055,7 @@ fn build_cached(
                         let uses = caller_use.entry(callee).or_default();
                         uses.known = true;
                         uses.unobserved |= record::holds_unmodeled(&fs[&a]);
+                        uses.declared |= effects.get(&a).is_some_and(|summary| summary.declared);
                         if let Some(reads) = reads.get(&block) {
                             uses.observed.extend(reads);
                         } else {
@@ -1082,7 +1111,10 @@ fn build_cached(
                     }
                 }
                 for a in &wanted {
-                    imports.insert(*a, effects.remove(a).expect("effect coverage").for_import());
+                    let mut import = effects.remove(a).expect("effect coverage").for_import();
+                    // What a caller takes from here it takes from the declared body.
+                    import.declared |= declared_body(a).is_some();
+                    imports.insert(*a, import);
                 }
                 Ok(())
             });
@@ -1257,5 +1289,10 @@ fn build_cached(
     profile.indirect = joined.profile;
     profile.indirect.parameter_seeded = seeded;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
+    for (address, item) in addresses.iter().zip(&mut catalog) {
+        if declared_body(address).is_some() {
+            (item.wire.declared, item.wire.declared_here) = (true, true);
+        }
+    }
     Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))
 }

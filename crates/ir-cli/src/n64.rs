@@ -592,7 +592,10 @@ pub fn run(
             ..DriverTiming::default()
         };
         let single = Limits { max_functions: 1, ..limits };
-        let build = index.build_options(frame, &mut contracts)?;
+        let mut build = index.build_options(frame, &mut contracts)?;
+        let declared = driver::declared_bodies(project, O32.pointer_width,
+            &|reg| arch_common::Lifter::register(&arch_mips::Vr4300, reg).map(|described| described.width), &mut contracts)?;
+        build.declared = (!declared.is_empty()).then_some(&declared);
         let load = |root| {
             let d = scan.discover(&[root], single, |addr| {
                 let started = load_started.map(|_| Instant::now());

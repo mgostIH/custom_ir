@@ -267,9 +267,14 @@ fn diff_three_optimization_indexes() -> Result<()> {
             let json = cli(&args, 0)?;
             assert_eq!(json, cli(&args, 0)?, "{left} -> {right}: nondeterministic JSON");
             let report: Value = serde_json::from_str(&json)?;
-            assert_eq!(report["format"], "custom-ir-index-diff-v2");
+            assert_eq!(report["format"], "custom-ir-index-diff-v3");
             assert_ne!(report["before"]["sha1"], report["after"]["sha1"]);
             assert!(report["matched_functions"].as_u64().expect("match count") >= workload.len() as u64);
+            let summary: Value = serde_json::from_str(&cli(&["diff", left, right, "--summary", "--top", "3", "--format", "json"], 0)?)?;
+            assert_eq!(summary["format"], "custom-ir-index-diff-summary-v1");
+            assert_eq!(summary["matched_functions"], report["matched_functions"]);
+            assert_eq!(summary["changed_functions"].as_u64(), report["changed_functions"].as_array().map(|c| c.len() as u64));
+            assert!(summary["top"].as_array().is_some_and(|top| top.len() <= 3), "{summary}");
             for key in ["added_functions", "removed_functions"] {
                 for f in report[key].as_array().expect("function delta") {
                     assert!(!workload.contains(&f["name"].as_str().expect("fixture name")), "{json}");

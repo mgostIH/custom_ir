@@ -136,6 +136,28 @@ what it did not follow, and the globals touched locally and below;
 `--call-paths FROM TO` lists the shortest proved direct call chains, and a
 missing path is not a proof of unreachability. `--max-depth N` bounds both.
 
+*Return origins* in the same record say where a returned address points,
+relative to the function's entry state: null, a global or an element of a
+table, an entry register, or a word loaded from a cell or through a pointer
+(two loads deep at most); a register that only ever returns constants is left
+to its return values. *Return remainders* name a result that is an unsigned
+remainder by an entry register, so a caller passing a nonzero divisor learns
+the bound. `custom-ir diff A.index B.index --summary` totals what changed
+between two snapshots: rows gaining or losing each flag, facts, and `via_call`
+witnesses, with the most changed functions.
+
+A project whose manifest lists `"declared-callee-contracts"` may declare in
+`facts/contracts.jsonl` what a function does, for a host or firmware call the
+lifter cannot model: one object per function with `address` `[context, pc]`,
+an `evidence` label, the registers it `reads`, `writes` and `must_write`,
+`memory_reads` and `memory_writes` (`"none"`, `"unknown"`, or `{"ranges": [...]}`
+of `{"register", "start", "end"}` offsets, `{"walk": register}` or absolute
+`{"start", "end"}` bytes), and `returns` bounds (`{"register", "max"}` or
+`{"register", "remainder_by"}`). Every register not in `writes`, the stack
+pointer included, comes back as passed. The index analyzes that body in place
+of the lifted one and marks every row resting on it `declared-contract`: an
+assumption of the project, checked against nothing in the image.
+
 ### Real Emerald ROM
 
 Real runs read `pokeemerald.elf` and `pokeemerald.gba` (SHA-1

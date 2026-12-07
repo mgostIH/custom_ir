@@ -3,9 +3,13 @@
 //! A project may restrict code and immutable data, never grant permission to
 //! decode bytes or treat a memory location as constant on its own. Load and
 //! validate the project, check the exact image identity, then clip independent
-//! image admission before using the facts.
+//! image admission before using the facts. Only under its
+//! `declared-callee-contracts` contract does a project say what code does:
+//! the bodies of [`contracts`], which whatever is analyzed against them marks.
+pub mod contracts;
 mod receipts;
 pub(crate) use receipts::is_backed_by;
+pub use contracts::CalleeContract;
 
 pub use receipts::{
     BoundSummaries, BoundSummary, ByteRange, RegisterBinding, RelativeRange, SummaryBus,
@@ -223,6 +227,9 @@ pub struct Project {
     pub summaries: Vec<VerifiedSummary>,
     /// Source text snapshots indexed by their facts-relative `specs/*.ir` path.
     pub specs: BTreeMap<String, String>,
+    /// Declared function bodies, by address; empty unless the manifest
+    /// declares [`contracts::DECLARED_CALLEE_CONTRACTS`].
+    pub contracts: BTreeMap<Address, CalleeContract>,
     proof_artifacts: BTreeSet<String>,
 }
 
@@ -321,7 +328,27 @@ impl Project {
             Ok(())
         })?;
         summaries.sort_unstable_by_key(|summary| summary.entry);
-        Ok(Self { manifest, entries, targets, annotations, summaries, specs, proof_artifacts })
+        let mut declared = BTreeMap::new();
+        let declares = manifest.contracts.iter().any(|contract| contract == contracts::DECLARED_CALLEE_CONTRACTS);
+        jsonl(&root, "facts/contracts.jsonl", |contract: CalleeContract| {
+            // An unannounced file would otherwise be an assumption nothing reports.
+            if !declares {
+                return Err(format!("declared bodies need the {:?} contract in manifest.json", contracts::DECLARED_CALLEE_CONTRACTS));
+            }
+            contract.validate_for(&manifest)?;
+            let address = manifest.address(contract.address)?;
+            if declared.insert(address, contract).is_some() { return Err("duplicate declared contract address".into()); }
+            Ok(())
+        })?;
+        Ok(Self { manifest, entries, targets, annotations, summaries, specs, contracts: declared, proof_artifacts })
+    }
+
+    /// The body each declared function is analyzed as, for a machine whose
+    /// addresses are `pointer` wide and whose registers `width` describes.
+    pub fn declared_bodies(
+        &self, pointer: ir_core::ast::Width, width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>,
+    ) -> Result<BTreeMap<Address, ir_core::ast::Function>, String> {
+        self.contracts.iter().map(|(&address, contract)| Ok((address, contract.model(pointer, width)?))).collect()
     }
 
     /// Function annotations override names on declared roots; neither establishes a proof.
@@ -521,7 +548,8 @@ impl Manifest {
         let has = |name| self.contracts.iter().any(|contract| contract == name);
         for contract in &self.contracts {
             match contract.as_str() {
-                "abi-private-locals" | "strict-flat-memory" | "normal" | "precise-faults" | "private-stack-mem2reg" => {}
+                "abi-private-locals" | "strict-flat-memory" | "normal" | "precise-faults" | "private-stack-mem2reg"
+                | contracts::DECLARED_CALLEE_CONTRACTS => {}
                 "assume-aligned-loads" if self.isa == "gba" => {}
                 "immutable-boot-ranges" if self.isa == "mips" => {}
                 _ => return Err(format!("unknown or incompatible contract {contract:?}")),

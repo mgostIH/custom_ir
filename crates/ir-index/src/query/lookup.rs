@@ -1,6 +1,6 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
 use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
-use crate::{Access, FunctionSummary, Index, OriginKind, RegisterFact, display::{Arithmetic, Count}};
+use crate::{Access, FunctionSummary, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, display::{Arithmetic, Count}};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,24 +10,7 @@ use std::{
 
 /// Effect and completeness flags recorded for one function.
 pub(super) fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
-    let e = &f.effects;
-    [
-        (f.local_unresolved, "unresolved-local"),
-        (e.unresolved_indirect, "unresolved-indirect"),
-        (e.unknown_call, "unknown-call"),
-        (e.unknown_read, "unknown-read"),
-        (e.unknown_write, "unknown-write"),
-        (e.device_read, "device-read"),
-        (e.device_write, "device-write"),
-        (e.barrier, "barrier"),
-        (e.trap, "trap"),
-        (e.read_input, "read-input"),
-        (e.guarded, "guarded-effects"),
-        (f.unmodeled, "unmodeled-instruction"),
-        (f.via_call_truncated(), "via_call-truncated"),
-    ]
-    .into_iter()
-    .filter_map(|(set, name)| set.then_some(name))
+    f.flags().into_iter().filter_map(|(name, set)| set.then_some(name))
 }
 
 /// Compact, deterministic status tags for one function row.
@@ -117,6 +100,42 @@ fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> i
     Ok(())
 }
 
+/// One place a returned address may be.
+fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> io::Result<()> {
+    let labels = names.object_labels();
+    let summed = |word: u16| fmt::from_fn(move |out| {
+        if word == 0 { Ok(()) } else { write!(out, " added in the low {word} bits and sign-extended") }
+    });
+    let offset = Offset(i128::from(place.offset));
+    match (place.root, place.through) {
+        (PlaceRoot::Constant, _) if place.base == 0 && place.stride == 0 => {
+            write!(out, "null")?;
+            if place.offset != 0 { write!(out, " {offset}")?; }
+        }
+        (PlaceRoot::Constant, _) if place.stride == 0 && place.offset == 0 => write!(out, "{}", labels.address(place.base))?,
+        (PlaceRoot::Constant, _) if place.stride == 0 => write!(out, "{} {offset}", labels.address(place.base))?,
+        (PlaceRoot::Constant, _) => write!(out, "element of {} {offset}", labels.address(place.base))?,
+        (PlaceRoot::EntryRegister, _) => write!(out, "entry {} {offset}", names.register(place.register))?,
+        (PlaceRoot::LoadedWord, _) => write!(out, "the word loaded from {} {offset}", labels.address(place.base))?,
+        (PlaceRoot::LoadedThrough, Some(cell)) => {
+            write!(out, "the word loaded through [")?;
+            match cell.root {
+                PlaceRoot::Constant => write!(out, "{}", labels.address(cell.base))?,
+                PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(cell.register))?,
+                PlaceRoot::LoadedWord => write!(out, "the word loaded from {}", labels.address(cell.base))?,
+                PlaceRoot::LoadedThrough => write!(out, "an undescribed cell")?,
+            }
+            write!(out, " {}{}", Offset(i128::from(cell.offset)), summed(cell.word))?;
+            if cell.step != 0 { write!(out, " step {} (some cell)", cell.step)?; }
+            write!(out, "]:bv{} {offset}", cell.bits)?;
+        }
+        (PlaceRoot::LoadedThrough, None) => write!(out, "the word loaded through an undescribed cell {offset}")?,
+    }
+    write!(out, "{}", summed(place.word))?;
+    if place.stride != 0 { write!(out, " stride {} (any element)", place.stride)?; }
+    Ok(())
+}
+
 /// The bottom-up return values and the top-down caller argument evidence,
 /// each under its own scope.
 fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
@@ -125,6 +144,18 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         writeln!(out, "  {place} an instruction the lifter does not model (present in the analyzed code; not a proof that it executes): \
             its effects and what follows it are not in this row, which lists no preserved register and no return value, \
             and no register is proved kept across a call to this function")?;
+    }
+    if f.declared_here {
+        writeln!(out, "  declared-contract: this function is analyzed as the body its project declares in place of the \
+            instructions at its entry; the row describes that body, an assumption nothing checks against the image")?;
+    } else if f.declared {
+        writeln!(out, "  declared-contract: a function this one calls, directly or below, is analyzed as a body its project \
+            declares; what this row says across such a call (kept registers, stack position, return values and origins, \
+            memory effects) holds only if those declarations do")?;
+    }
+    if f.declared_callers {
+        writeln!(out, "  known-caller evidence below (caller-dead outputs, caller arguments) was observed in rows that rest \
+            on a declared body")?;
     }
     if !f.returns.is_empty() {
         // A mode-fixed return is closed only for calls that establish its bit.
@@ -136,6 +167,26 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             write!(out, "    ")?;
             write_fact(out, names, fact)?;
             writeln!(out)?;
+        }
+    }
+    if !f.return_origins.is_empty() {
+        writeln!(out, "  return origins (proved at every modeled return, for any caller; where the returned address \
+            points, relative to this function's entry state):")?;
+        for origin in &f.return_origins {
+            let one = origin.places.len() == 1;
+            write!(out, "    {} points at{}", names.register(origin.register), if one { " " } else { " one of:" })?;
+            for place in &origin.places {
+                if !one { write!(out, "\n      ")?; }
+                write_place(out, names, place)?;
+            }
+            writeln!(out)?;
+        }
+    }
+    if !f.return_remainders.is_empty() {
+        writeln!(out, "  return remainders (proved at every modeled return, for any caller):")?;
+        for remainder in &f.return_remainders {
+            writeln!(out, "    {} is an unsigned remainder by entry {}: below it wherever that is not zero",
+                names.register(remainder.register), names.register(remainder.divisor))?;
         }
     }
     if f.caller_arguments.is_empty() {

@@ -10,11 +10,14 @@ use std::{
 };
 
 use ir_analysis::Pc;
-use ir_index::{Access, CallerArgument, FunctionSummary, Header, Index, IndirectRecord, ObjectName, OriginKind, RegisterFact};
+use ir_index::{
+    Access, CallerArgument, FunctionSummary, Header, Index, IndirectRecord, ObjectName, OriginKind, PlaceRoot, RegisterFact,
+    ReturnPlace, ReturnRemainder,
+};
 use serde::Serialize;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir diff A.index B.index [--format text|json]
+Usage: custom-ir diff A.index B.index [--format text|json] [--summary [--top N]]
 
 Compare two index snapshots of the same ISA, without lifting or loading a ROM.
 In the same image, match functions by entry (including context). Otherwise, match
@@ -23,24 +26,37 @@ at least one label is synthetic. No fuzzy matching of relocated stripped code.
 Compare touch geometry rather than witness PCs, normalizing shared object names
 across images. Indirect sites pair by position relative to the function, then by
 kind only when unique among remaining sites. Indexed targets use function matches;
-other targets keep their raw PCs. Proved return values compare per register, with
-the link mode they are conditional on. Known-caller argument evidence compares per
-register: its constants and origin bases are named like touches, its bounds are the
-raw values of each image. Deltas are structural evidence, not equivalence.";
+other targets keep their raw PCs. Effect flags compare per row. Proved return
+values compare per register, with the link mode they are conditional on; return
+origins compare per register as the set of places. Known-caller argument evidence
+compares per register: its constants and origin bases are named like touches, its
+bounds are the raw values of each image. Deltas are structural evidence, not
+equivalence.
+  --summary   Totals only: per flag the rows that have it in each snapshot and the
+              matched rows that gained or lost it, per kind of fact the changed rows
+              and items, the via_call witness totals, and the most changed functions
+  --top N     Functions listed by --summary (default 10; 0 lists none)";
 
 pub(super) fn run(args: &[OsString], mut out: impl Write) -> Result<(), String> {
-    let (a, b, format) = match args {
-        [a, b] => (a, b, "text"),
-        [a, b, flag, value] if flag == "--format" => {
-            match value.to_str() {
-                Some(format @ ("text" | "json")) => (a, b, format),
-                _ => return Err(format!("expected --format text or json, got {value:?}")),
-            }
+    let (mut paths, mut format, mut summary, mut top) = (Vec::new(), "text", false, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str() {
+            Some("--format") => format = match rest.next().and_then(|value| value.to_str()) {
+                Some("text") => "text",
+                Some("json") => "json",
+                other => return Err(format!("expected --format text or json, got {other:?}")),
+            },
+            Some("--summary") => summary = true,
+            Some("--top") => top = Some(rest.next().and_then(|value| value.to_str()?.parse::<usize>().ok())
+                .ok_or("--top requires a count")?),
+            _ if arg.as_encoded_bytes().starts_with(b"-") => return Err(USAGE.into()),
+            _ => paths.push(arg),
         }
-        _ => return Err(USAGE.into()),
-    };
-    if [a, b].iter().any(|a| a.as_encoded_bytes().starts_with(b"-")) {
-        return Err(USAGE.into());
+    }
+    let [a, b] = paths.as_slice() else { return Err(USAGE.into()) };
+    if top.is_some() && !summary {
+        return Err("--top requires --summary".into());
     }
     let load = |path: &OsString| {
         let file = File::open(Path::new(path)).map_err(|e| format!("open index {path:?}: {e}"))?;
@@ -48,11 +64,22 @@ pub(super) fn run(args: &[OsString], mut out: impl Write) -> Result<(), String> 
     };
     let (before, after) = (load(a)?, load(b)?);
     let diff = compare(&before, &after)?;
-    if format == "json" {
-        serde_json::to_writer_pretty(&mut out, &diff).map_err(|e| e.to_string())?;
-        writeln!(out).map_err(|e| e.to_string())
-    } else {
-        diff.text(&mut out).map_err(|e| e.to_string())
+    let io = |e: io::Error| e.to_string();
+    match (summary, format == "json") {
+        (true, json) => {
+            let summary = Summary::new(&diff, &before, &after, top.unwrap_or(10));
+            if json {
+                serde_json::to_writer_pretty(&mut out, &summary).map_err(|e| e.to_string())?;
+                writeln!(out).map_err(io)
+            } else {
+                summary.text(&mut out).map_err(io)
+            }
+        }
+        (false, true) => {
+            serde_json::to_writer_pretty(&mut out, &diff).map_err(|e| e.to_string())?;
+            writeln!(out).map_err(io)
+        }
+        (false, false) => diff.text(&mut out).map_err(io),
     }
 }
 
@@ -364,6 +391,18 @@ struct FunctionChange<'a> {
     /// The row's caveat that its code holds an instruction the lifter did not model.
     #[serde(skip_serializing_if = "Option::is_none")]
     unmodeled: Option<Change<bool>>,
+    /// Effect and completeness flags the row lost and gained, by display name.
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    flags: Delta<&'static str>,
+    /// The row's known-caller evidence was observed in rows resting on a declared body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declared_callers: Option<Change<bool>>,
+    /// Where a returned address points at every modeled return: a changed
+    /// set of places is one removed and one added for the same register.
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    return_origins: Delta<Returned<'a>>,
+    #[serde(skip_serializing_if = "Delta::is_empty")]
+    return_remainders: Delta<ReturnRemainder>,
     /// Register values proved at every modeled return: a changed fact is one
     /// removed and one added for the same register.
     #[serde(skip_serializing_if = "Delta::is_empty")]
@@ -499,15 +538,111 @@ fn delta<T: PartialEq>(before: Vec<T>, after: Vec<T>) -> Delta<T> {
     Delta { removed: only(before, kept_before), added: only(after, kept_after) }
 }
 
-/// `values`: both snapshots' schemas have return values and caller arguments.
+/// One place a returned address may be, its constant bases named like touches.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Place<'a> {
+    root: PlaceRoot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<Location<'a>>,
+    register: u16,
+    offset: i64,
+    stride: i64,
+    word: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<Cell<'a>>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Cell<'a> {
+    root: PlaceRoot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<Location<'a>>,
+    register: u16,
+    offset: i64,
+    step: u64,
+    word: u16,
+    bits: u16,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+struct Returned<'a> {
+    register: u16,
+    places: BTreeSet<Place<'a>>,
+}
+
+fn returned<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> Vec<Returned<'a>> {
+    let named = |root, base| matches!(root, PlaceRoot::Constant | PlaceRoot::LoadedWord).then(|| locate(objects, base));
+    f.return_origins.iter().map(|origin| Returned {
+        register: origin.register,
+        places: origin.places.iter().map(|&ReturnPlace { root, base, register, offset, stride, word, through }| Place {
+            root, base: named(root, base), register, offset, stride, word,
+            through: through.map(|cell| Cell {
+                root: cell.root, base: named(cell.root, cell.base), register: cell.register, offset: cell.offset,
+                step: cell.step, word: cell.word, bits: cell.bits,
+            }),
+        }).collect(),
+    }).collect()
+}
+
+struct Displaced(i64);
+
+impl fmt::Display for Displaced {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 { return Ok(()); }
+        write!(out, " offset={}{:#x}", if self.0 < 0 { '-' } else { '+' }, self.0.unsigned_abs())
+    }
+}
+
+impl fmt::Display for Returned<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rooted = |out: &mut fmt::Formatter<'_>, root, base: Option<Location<'_>>, register: u16| match (root, base) {
+            (PlaceRoot::Constant, Some(Location::Absolute { address: 0 })) => write!(out, "null"),
+            (PlaceRoot::Constant, Some(base)) => write!(out, "{base}"),
+            (PlaceRoot::LoadedWord, Some(base)) => write!(out, "loaded word {base}"),
+            (PlaceRoot::EntryRegister, _) => write!(out, "entry r{register}"),
+            (PlaceRoot::Constant | PlaceRoot::LoadedWord | PlaceRoot::LoadedThrough, _) => write!(out, "undescribed"),
+        };
+        write!(out, "r{} at", self.register)?;
+        for (n, place) in self.places.iter().enumerate() {
+            write!(out, "{} ", if n == 0 { "" } else { " |" })?;
+            match place.through {
+                Some(cell) => {
+                    write!(out, "word loaded through [")?;
+                    rooted(out, cell.root, cell.base, cell.register)?;
+                    write!(out, "{}", Displaced(cell.offset))?;
+                    if cell.step != 0 { write!(out, " step={}", cell.step)?; }
+                    if cell.word != 0 { write!(out, " word=bv{}", cell.word)?; }
+                    write!(out, "]:bv{}", cell.bits)?;
+                }
+                None => rooted(out, place.root, place.base, place.register)?,
+            }
+            write!(out, "{}", Displaced(place.offset))?;
+            if place.stride != 0 { write!(out, " stride={}", place.stride)?; }
+            if place.word != 0 { write!(out, " word=bv{}", place.word)?; }
+        }
+        Ok(())
+    }
+}
+
+/// `values`: both snapshots' schemas have return values and caller
+/// arguments; `places`: both have return origins and remainders.
 fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_by: FunctionMatch,
-    left: &Side<'a>, right: &Side<'a>, values: bool) -> Option<FunctionChange<'a>>
+    left: &Side<'a>, right: &Side<'a>, (values, places): (bool, bool)) -> Option<FunctionChange<'a>>
 {
     let known = a.failure.is_none() && b.failure.is_none();
     let (l, r) = if known { (touches(a, &left.objects), touches(b, &right.objects)) } else { Default::default() };
     let valued = known && values;
     let (l_arguments, r_arguments) = if valued { (arguments(a, &left.objects), arguments(b, &right.objects)) } else { Default::default() };
     let (l_returns, r_returns) = if valued { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
+    let placed = known && places;
+    let (l_origins, r_origins) = if placed { (returned(a, &left.objects), returned(b, &right.objects)) } else { Default::default() };
+    let (l_remainders, r_remainders) = if placed { (a.return_remainders.clone(), b.return_remainders.clone()) } else { Default::default() };
+    // The unmodeled caveat has a line of its own.
+    let flag = |f: &FunctionSummary, n: usize| f.flags()[n].1 && f.flags()[n].0 != "unmodeled-instruction";
+    let names = a.flags().map(|(name, _)| name);
+    let flags = |only: &FunctionSummary, other: &FunctionSummary| {
+        (0..names.len()).filter(|&n| flag(only, n) && !flag(other, n)).map(|n| names[n]).collect()
+    };
     let diff = FunctionChange {
         function: Change { before: a.into(), after: b.into() }, matched_by,
         blocks: known.then(|| changed(a.blocks, b.blocks)).flatten(),
@@ -517,6 +652,10 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         outputs: known.then(|| registers(&a.outputs, &b.outputs)).flatten(),
         preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
         unmodeled: known.then(|| changed(a.unmodeled, b.unmodeled)).flatten(),
+        flags: Delta { removed: flags(a, b), added: flags(b, a) },
+        declared_callers: placed.then(|| changed(a.declared_callers, b.declared_callers)).flatten(),
+        return_origins: delta(l_origins, r_origins),
+        return_remainders: delta(l_remainders, r_remainders),
         returns: delta(l_returns, r_returns),
         returns_mode: valued.then(|| changed(a.returns_mode, b.returns_mode)).flatten(),
         caller_arguments: delta(l_arguments, r_arguments),
@@ -526,6 +665,8 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
     };
     (diff.blocks.is_some() || diff.ops.is_some() || diff.failure.is_some() || diff.inputs.is_some()
         || diff.outputs.is_some() || diff.preserved.is_some() || diff.unmodeled.is_some()
+        || !diff.flags.is_empty() || diff.declared_callers.is_some()
+        || !diff.return_origins.is_empty() || !diff.return_remainders.is_empty()
         || !diff.returns.is_empty() || diff.returns_mode.is_some()
         || !diff.caller_arguments.is_empty() || diff.caller_arguments_incomplete.is_some()
         || !diff.touches.is_empty()
@@ -541,6 +682,9 @@ struct Diff<'a> {
     /// arguments, when only one does: those facts are then not compared.
     #[serde(skip_serializing_if = "Option::is_none")]
     register_values_available: Option<Change<bool>>,
+    /// The same for return origins and remainders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_places_available: Option<Change<bool>>,
     matched_functions: usize,
     removed_functions: Vec<FunctionId<'a>>,
     added_functions: Vec<FunctionId<'a>>,
@@ -587,14 +731,16 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
     right.target_keys.extend(paired_right.iter().map(|&b| (b, b)));
     // A snapshot older than those facts reads as having none: no evidence of a change.
     let values = before.carries_register_values() && after.carries_register_values();
+    let places = before.carries_return_places() && after.carries_return_places();
     Ok(Diff {
-        format: "custom-ir-index-diff-v2", before: &before.header, after: &after.header,
+        format: "custom-ir-index-diff-v3", before: &before.header, after: &after.header,
         register_values_available: changed(before.carries_register_values(), after.carries_register_values()),
+        return_places_available: changed(before.carries_return_places(), after.carries_return_places()),
         matched_functions: pairs.len(),
         removed_functions: left.entries.iter().filter(|(entry, _)| !pairs.contains_key(*entry)).map(|(_, &f)| f.into()).collect(),
         added_functions: right.entries.iter().filter(|(entry, _)| !paired_right.contains(*entry)).map(|(_, &f)| f.into()).collect(),
         changed_functions: pairs.into_iter().filter_map(|(a, (b, method))| {
-            function_change(left.entries[&a], right.entries[&b], method, &left, &right, values)
+            function_change(left.entries[&a], right.entries[&b], method, &left, &right, (values, places))
         }).collect(),
     })
 }
@@ -603,8 +749,13 @@ impl Diff<'_> {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "Index diff {} ({}/{}/{}) -> {} ({}/{}/{})", self.before.sha1, self.before.isa,
             self.before.abi, self.before.view, self.after.sha1, self.after.isa, self.after.abi, self.after.view)?;
+        text_contracts(out, self.before, self.after)?;
         if let Some(available) = &self.register_values_available {
             writeln!(out, "Return values and known-caller arguments: not compared (in the snapshot's schema: {} -> {})",
+                available.before, available.after)?;
+        }
+        if let Some(available) = &self.return_places_available {
+            writeln!(out, "Return origins and remainders: not compared (in the snapshot's schema: {} -> {})",
                 available.before, available.after)?;
         }
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
@@ -622,6 +773,13 @@ impl Diff<'_> {
             text_change(out, "outputs", &f.outputs)?;
             text_change(out, "preserved", &f.preserved)?;
             text_change(out, "holds an unmodeled instruction", &f.unmodeled)?;
+            for flag in &f.flags.removed { writeln!(out, "  - flag {flag}")?; }
+            for flag in &f.flags.added { writeln!(out, "  + flag {flag}")?; }
+            text_change(out, "known-caller evidence observed in declared-contract rows", &f.declared_callers)?;
+            for origin in &f.return_origins.removed { writeln!(out, "  - return origin {origin}")?; }
+            for origin in &f.return_origins.added { writeln!(out, "  + return origin {origin}")?; }
+            for r in &f.return_remainders.removed { writeln!(out, "  - return remainder r{} by entry r{}", r.register, r.divisor)?; }
+            for r in &f.return_remainders.added { writeln!(out, "  + return remainder r{} by entry r{}", r.register, r.divisor)?; }
             for fact in &f.returns.removed { writeln!(out, "  - return value {}", Fact(fact))?; }
             for fact in &f.returns.added { writeln!(out, "  + return value {}", Fact(fact))?; }
             text_change(out, "return values conditional on link mode", &f.returns_mode)?;
@@ -641,6 +799,178 @@ impl Diff<'_> {
         }
         Ok(())
     }
+}
+
+/// How many matched rows lost and gained something, and how many items.
+#[derive(Clone, Copy, Default, Serialize)]
+struct Moved {
+    functions: usize,
+    removed: usize,
+    added: usize,
+}
+
+impl Moved {
+    fn count(&mut self, removed: usize, added: usize) {
+        self.functions += usize::from(removed + added != 0);
+        self.removed += removed;
+        self.added += added;
+    }
+}
+
+#[derive(Serialize)]
+struct FlagTotal {
+    flag: &'static str,
+    /// Rows of each whole snapshot with the flag.
+    before: usize,
+    after: usize,
+    /// Matched rows that lost it, and that gained it.
+    lost: usize,
+    gained: usize,
+}
+
+#[derive(Serialize)]
+struct FactTotal {
+    fact: &'static str,
+    #[serde(flatten)]
+    moved: Moved,
+}
+
+#[derive(Serialize)]
+struct TopChange<'a> {
+    function: FunctionId<'a>,
+    /// Flags, facts, touches and sites the row lost or gained.
+    items: usize,
+    flags: &'a Delta<&'static str>,
+    touches_removed: usize,
+    touches_added: usize,
+}
+
+/// The totals of a [`Diff`]: what changed, not where.
+#[derive(Serialize)]
+struct Summary<'a> {
+    format: &'static str,
+    before: &'a Header,
+    after: &'a Header,
+    matched_functions: usize,
+    added_functions: usize,
+    removed_functions: usize,
+    changed_functions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    register_values_available: &'a Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_places_available: &'a Option<Change<bool>>,
+    flags: Vec<FlagTotal>,
+    facts: Vec<FactTotal>,
+    /// `via_call` witness rows in each whole snapshot.
+    via_call: Change<usize>,
+    top: Vec<TopChange<'a>>,
+}
+
+impl<'a> Summary<'a> {
+    fn new(diff: &'a Diff<'a>, before: &Index, after: &Index, top: usize) -> Self {
+        let total = |index: &Index, n: usize| index.functions.iter().filter(|f| f.flags()[n].1).count();
+        let names = FunctionSummary::default().flags().map(|(name, _)| name);
+        let flags = names.iter().enumerate().map(|(n, &flag)| {
+            // The unmodeled caveat is a change of its own in the diff.
+            let caveat = |f: &FunctionChange<'_>, gained: bool| flag == "unmodeled-instruction"
+                && f.unmodeled.as_ref().is_some_and(|change| change.after == gained);
+            FlagTotal {
+                flag, before: total(before, n), after: total(after, n),
+                lost: diff.changed_functions.iter().filter(|f| f.flags.removed.contains(&flag) || caveat(f, false)).count(),
+                gained: diff.changed_functions.iter().filter(|f| f.flags.added.contains(&flag) || caveat(f, true)).count(),
+            }
+        }).collect();
+        let mut facts = [
+            "return values", "return origins", "return remainders", "known-caller arguments", "local touches",
+            "via_call touches", "indirect sites", "analysis failures", "register interface (inputs, outputs, preserved)",
+        ].map(|fact| FactTotal { fact, moved: Moved::default() });
+        let mut ranked = Vec::new();
+        for f in &diff.changed_functions {
+            let split = |touches: &[Touch<'_>]| {
+                let via = touches.iter().filter(|touch| touch.via_call).count();
+                (touches.len() - via, via)
+            };
+            let ((local_removed, via_removed), (local_added, via_added)) = (split(&f.touches.removed), split(&f.touches.added));
+            let sites = &f.indirect_sites;
+            let interface = [&f.inputs, &f.outputs, &f.preserved].iter().filter(|change| change.is_some()).count();
+            let counts = [
+                (f.returns.removed.len(), f.returns.added.len()),
+                (f.return_origins.removed.len(), f.return_origins.added.len()),
+                (f.return_remainders.removed.len(), f.return_remainders.added.len()),
+                (f.caller_arguments.removed.len(), f.caller_arguments.added.len()),
+                (local_removed, local_added),
+                (via_removed, via_added),
+                (sites.sites.removed.len() + sites.changed.len(), sites.sites.added.len() + sites.changed.len()),
+                f.failure.as_ref().map_or((0, 0), |c| (usize::from(c.before.is_some()), usize::from(c.after.is_some()))),
+                (interface, interface),
+            ];
+            for (fact, (removed, added)) in facts.iter_mut().zip(counts) {
+                fact.moved.count(removed, added);
+            }
+            let items = counts.iter().map(|(removed, added)| removed + added).sum::<usize>()
+                + f.flags.removed.len() + f.flags.added.len() + usize::from(f.unmodeled.is_some());
+            ranked.push(TopChange {
+                function: f.function.after, items, flags: &f.flags,
+                touches_removed: f.touches.removed.len(), touches_added: f.touches.added.len(),
+            });
+        }
+        // Most changed first; among equals, the order of the diff.
+        ranked.sort_by_key(|change| std::cmp::Reverse(change.items));
+        ranked.truncate(top);
+        let via_call = |index: &Index| index.functions.iter().map(|f| f.delegated_accesses.len()).sum();
+        Self {
+            format: "custom-ir-index-diff-summary-v1", before: diff.before, after: diff.after,
+            matched_functions: diff.matched_functions, added_functions: diff.added_functions.len(),
+            removed_functions: diff.removed_functions.len(), changed_functions: diff.changed_functions.len(),
+            register_values_available: &diff.register_values_available,
+            return_places_available: &diff.return_places_available,
+            flags, facts: facts.into(), via_call: Change { before: via_call(before), after: via_call(after) }, top: ranked,
+        }
+    }
+
+    fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "Index diff summary {} ({}/{}/{}) -> {} ({}/{}/{})", self.before.sha1, self.before.isa,
+            self.before.abi, self.before.view, self.after.sha1, self.after.isa, self.after.abi, self.after.view)?;
+        text_contracts(out, self.before, self.after)?;
+        for (what, available) in [("Return values and known-caller arguments", self.register_values_available),
+            ("Return origins and remainders", self.return_places_available)]
+        {
+            if let Some(available) = available {
+                writeln!(out, "{what}: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
+            }
+        }
+        writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
+            self.added_functions, self.removed_functions, self.changed_functions)?;
+        writeln!(out, "Flags (rows of each snapshot with the flag; matched rows that gained / lost it):")?;
+        for flag in self.flags.iter().filter(|flag| flag.before + flag.after + flag.gained + flag.lost != 0) {
+            writeln!(out, "  {:<22} {:>7} -> {:<7} +{} / -{}", flag.flag, flag.before, flag.after, flag.gained, flag.lost)?;
+        }
+        writeln!(out, "Facts (matched rows with a change; items added / removed):")?;
+        for fact in self.facts.iter().filter(|fact| fact.moved.functions != 0) {
+            writeln!(out, "  {:<46} {:>6} rows   +{} / -{}", fact.fact, fact.moved.functions, fact.moved.added, fact.moved.removed)?;
+        }
+        writeln!(out, "via_call witness rows: {} -> {}", self.via_call.before, self.via_call.after)?;
+        if !self.top.is_empty() {
+            writeln!(out, "Most changed functions (flags, facts, touches and sites lost or gained):")?;
+        }
+        for change in &self.top {
+            write!(out, "  {}: {} items; touches +{} / -{}", change.function, change.items, change.touches_added, change.touches_removed)?;
+            for flag in &change.flags.added { write!(out, "; +{flag}")?; }
+            for flag in &change.flags.removed { write!(out, "; -{flag}")?; }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Header contracts only one snapshot states: what the other's rows rest on.
+fn text_contracts(out: &mut impl Write, before: &Header, after: &Header) -> io::Result<()> {
+    for (sign, from, other) in [('-', before, after), ('+', after, before)] {
+        for contract in from.contracts.iter().filter(|contract| !other.contracts.contains(contract)) {
+            writeln!(out, "{sign} contract: {contract}")?;
+        }
+    }
+    Ok(())
 }
 
 fn text_change<T: fmt::Debug>(out: &mut impl Write, label: &str, change: &Option<Change<T>>) -> io::Result<()> {

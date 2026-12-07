@@ -24,6 +24,13 @@ impl Target {
         }
     }
 
+    pub fn register_width(self, id: RegId) -> Option<ir_core::ast::Width> {
+        match self {
+            Self::Gba => arch_gba::Gba.register(id),
+            Self::X86 => arch_x86::X86.register(id),
+        }.map(|register| register.width)
+    }
+
     pub const fn fixture_origin(self) -> &'static str {
         match self {
             Self::Gba => "embedded ARMv4T fixture; manifest authorizes code windows and immutable data separately",

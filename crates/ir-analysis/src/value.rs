@@ -74,11 +74,15 @@ pub struct ReturnValues {
     mode: Option<bool>,
     /// Sorted by register; never Top.
     values: Vec<(RegId, AbsVal)>,
+    /// `(result, divisor)`, sorted: at every modeled return `result` holds an
+    /// unsigned remainder by the value `divisor` had at entry, so one below
+    /// that value wherever it is not zero.
+    remainders: Vec<(RegId, RegId)>,
 }
 
 impl ReturnValues {
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.remainders.is_empty()
     }
 
     pub fn mode(&self) -> Option<bool> {
@@ -92,6 +96,21 @@ impl ReturnValues {
     pub fn get(&self, reg: RegId) -> Option<AbsVal> {
         let at = self.values.binary_search_by_key(&reg, |&(r, _)| r).ok()?;
         Some(self.values[at].1)
+    }
+
+    /// The registers left holding a remainder, each with the register whose
+    /// entry value divides.
+    pub fn remainders(&self) -> impl ExactSizeIterator<Item = (RegId, RegId)> + '_ {
+        self.remainders.iter().copied()
+    }
+
+    /// What `reg` holds at a return when the divisor register held `divisor`
+    /// at the call: nothing is known where that may be zero.
+    fn remainder(&self, reg: RegId, divisor: impl Fn(RegId) -> Option<AbsVal>) -> Option<AbsVal> {
+        let at = self.remainders.binary_search_by_key(&reg, |&(r, _)| r).ok()?;
+        let divisor = divisor(self.remainders[at].1)?;
+        let (low, high) = divisor.unsigned()?;
+        if low == 0 { None } else { AbsVal::top(divisor.width()).restrict_unsigned(0, high - 1) }
     }
 
     /// Whether the summary holds at a call whose link write establishes `token`.
@@ -581,7 +600,14 @@ impl ValueAnalysis {
         let preserved = |reg| after_call
             .is_none_or(|(term, policy)| policy.preserves.is_some_and(|proof| proof(term, reg)));
         let edge_reg = |reg: RegId| {
-            let exported = returned.and_then(|values| values.get(reg));
+            // A remainder by a register is bounded by what the caller passes in it.
+            let below = returned.and_then(|values| values.remainder(reg, |divisor| {
+                registers.get(&divisor).map(|&held| self.register_value(env, held, facts))
+            }));
+            let exported = match (returned.and_then(|values| values.get(reg)), below) {
+                (Some(value), Some(below)) if value.width() == below.width() => value.intersect(below).or(Some(value)),
+                (value, below) => value.or(below),
+            };
             if !preserved(reg) {
                 return Some(RegisterValue { value: exported?, alias: None });
             }
@@ -697,6 +723,7 @@ impl ValueAnalysis {
                 values: first,
                 registers: registers.keys().copied()
                     .chain(returned.into_iter().flat_map(|values| values.iter().map(|(reg, _)| reg)))
+                    .chain(returned.into_iter().flat_map(|values| values.remainders().map(|(reg, _)| reg)))
                     .filter_map(|reg| Some((reg, edge_reg(reg)?))).collect(),
                 relations: next_relations(work),
                 preserves_entry_sp: *preserves_entry_sp,
@@ -1005,6 +1032,8 @@ pub(crate) fn return_values(
     dead: impl Fn(BlockId) -> bool,
 ) -> ReturnValues {
     let mut joined: Option<std::collections::BTreeMap<RegId, AbsVal>> = None;
+    let mut remainders: Option<Vec<(RegId, RegId)>> = None;
+    let divides = f.blocks.iter().flat_map(|b| &b.insts).any(|inst| inst.op == Op::Binary(Binary::URem));
     for (n, body) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
         let Some(state) = ranges.exits[n].as_ref() else { continue };
@@ -1027,6 +1056,11 @@ pub(crate) fn return_values(
             }
             Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => continue,
         }
+        let found = if divides { remainders_at(f, abi, state) } else { Vec::new() };
+        remainders = Some(match remainders {
+            Some(prior) => prior.into_iter().filter(|pair| found.contains(pair)).collect(),
+            None => found,
+        });
         let at_exit = |value: RegisterValue| ranges.register_value(&state.values, value, &[None; 4]);
         if let Some(prior) = &mut joined {
             prior.retain(|reg, value| {
@@ -1044,7 +1078,38 @@ pub(crate) fn return_values(
         }
     }
     // No reachable return proves nothing about a continuation: export no value.
-    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect() }
+    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect(), remainders: remainders.unwrap_or_default() }
+}
+
+/// The registers that hold, where `state` leaves a block, an unsigned
+/// remainder whose divisor is the entry value of a register: sorted
+/// `(result, divisor)` pairs.
+fn remainders_at(f: &Function, abi: &Abi<'_>, state: &State) -> Vec<(RegId, RegId)> {
+    let entry = &f.blocks[0];
+    // The entry block runs once, before anything else: nothing transfers back to it.
+    let reentered = f.blocks.iter().any(|b| match &b.term {
+        Term::Jump(target) => target.block == BlockId(0),
+        Term::BranchIf { yes, no, .. } => yes.block == BlockId(0) || no.block == BlockId(0),
+        Term::Call { continuation, .. } => continuation.block == BlockId(0),
+        Term::Return(_) | Term::IndirectJump { .. } | Term::TrapExit(_) => false,
+    });
+    let entry_register = |operand: &Operand| {
+        let Operand::Value(id) = operand else { return None };
+        let at = entry.insts.iter().position(|inst| inst.results.first().is_some_and(|result| result.id == *id))?;
+        let Op::ReadReg(reg, _) = entry.insts[at].op else { return None };
+        let untouched = entry.insts[..at].iter().all(|inst| !matches!(inst.op, Op::WriteReg(written, _) if written == reg)
+            && MemoryContract::Normal.register_effect(&inst.op) != RegisterEffect::Clobber);
+        (untouched && !reentered).then_some(reg)
+    };
+    let mut found: Vec<_> = state.registers.iter()
+        .filter(|&(&reg, _)| reg != abi.stack_pointer && Some(reg) != abi.program_counter)
+        .filter_map(|(&reg, value)| {
+            let id = value.alias?;
+            let inst = f.blocks.iter().flat_map(|b| &b.insts).find(|inst| inst.results.first().is_some_and(|result| result.id == id))?;
+            (inst.op == Op::Binary(Binary::URem)).then(|| entry_register(&inst.args[1])).flatten().map(|divisor| (reg, divisor))
+        }).collect();
+    found.sort_unstable();
+    found
 }
 
 /// Scalar origins are witnesses under frame isolation; using private bytes

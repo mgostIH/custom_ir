@@ -45,7 +45,9 @@ macro_rules! query_usage {
 }
 
 pub const USAGE: &str = concat!(
-    "--project DIR                 Matched image manifest, entries, hints and annotations\n  \
+    "--project DIR                 Matched image manifest, entries, hints and annotations; under its contract\n  \
+                                  declared-callee-contracts, facts/contracts.jsonl declares bodies the index\n  \
+                                  analyzes in place of the lifted ones (rows resting on them: declared-contract)\n  \
     --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  \
     --index-private-stack-values  Assume aligned byte RAM for private stack selector loads: in guarded L2, and in\n  \
                                   callee effect summaries for call-site constants (their users: guarded-effects)\n  \
@@ -56,6 +58,24 @@ pub const USAGE: &str = concat!(
 
 /// The query flags alone, as nested under `--query-index FILE` in [`USAGE`].
 pub const QUERY_USAGE: &str = query_usage!();
+
+/// The bodies `project` declares in place of lifted ones, for a machine
+/// whose addresses are `pointer` wide and whose registers `width` describes.
+/// With any, `contracts` gains the header contract their rows rest on and
+/// the entries they stand at.
+pub fn declared_bodies(
+    project: Option<&Project>, pointer: ir_core::ast::Width,
+    width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>, contracts: &mut Vec<String>,
+) -> Result<std::collections::BTreeMap<ir_core::provenance::Address, ir_core::ast::Function>, String> {
+    let Some(project) = project else { return Ok(Default::default()) };
+    let bodies = project.declared_bodies(pointer, width)?;
+    if !bodies.is_empty() {
+        contracts.push(crate::whole::DECLARED_BODY_CONTRACT.to_owned());
+        let entries: Vec<_> = bodies.keys().map(|&entry| ir_analysis::Pc::from(entry).to_string()).collect();
+        contracts.push(format!("declared bodies ({}): {}", entries.len(), entries.join(" ")));
+    }
+    Ok(bodies)
+}
 
 /// Persist entry names as project assertions even when an ELF name is also present.
 pub fn annotations(project: Option<&Project>) -> Annotations {
@@ -110,7 +130,9 @@ pub struct DriverTiming {
 }
 
 impl IndexOptions {
-    pub fn build_options(&self, frame: ir_analysis::frame::FrameContract, contracts: &mut Vec<String>) -> Result<crate::whole::BuildOptions, String> {
+    pub fn build_options<'a>(
+        &self, frame: ir_analysis::frame::FrameContract, contracts: &mut Vec<String>,
+    ) -> Result<crate::whole::BuildOptions<'a>, String> {
         if frame == ir_analysis::frame::FrameContract::AbiPrivateLocals {
             contracts.push(ir_analysis::frame::PROLOGUE_SPILL_CONTRACT.to_owned());
         }

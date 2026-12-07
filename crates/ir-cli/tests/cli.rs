@@ -202,7 +202,7 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
             "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]"],
             &["--fixture", "--index-all", "--project DIR"]),
-        ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json"], &["--who-touches"]),
+        ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json", "--summary", "--top N"], &["--who-touches"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
             "--export-summary DIR", "an exact proof (--sat)", "--symbol NAME (lossless GBA lift; no --proof-dir)"], &["--who-touches"]),
         ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",
