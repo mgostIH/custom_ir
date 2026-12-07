@@ -644,6 +644,7 @@ fn analyze_impl(
             // Members analyzed later in a recursive region may use this summary; it
             // assumed nothing about the calls that were still unknown here.
             let closed = match &known[&addr] {
+                Interface { unmodeled: true, .. } => None,
                 Interface { fixed_writes: Some((bit, _)), .. } => Some(Some(*bit)),
                 Interface { opaque: false, .. } => Some(None),
                 Interface { opaque: true, .. } => None,

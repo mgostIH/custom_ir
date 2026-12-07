@@ -1,9 +1,9 @@
 //! Call-graph queries over the snapshot's proved direct calls: the transitive
 //! footprint below one function and the shortest call paths between two.
-//! Nothing is relifted, and only `direct` edges to analyzed bodies are
+//! Nothing is relifted, and only `direct` edges between analyzed bodies are
 //! followed: every other transfer is counted as a boundary, never guessed.
 use super::{FnName, Names, lookup::flags};
-use crate::{Completeness, EdgeKind, FunctionSummary, Index};
+use crate::{Completeness, EdgeKind, FunctionSummary, Index, globals::Form};
 use ir_analysis::Pc;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
@@ -12,15 +12,26 @@ use std::{
 
 /// Default hop bound of `--call-paths`.
 pub(super) const CALL_PATH_DEPTH: usize = 8;
+/// How discovery records an instruction the lifter does not model.
+const UNSUPPORTED: &str = "UnsupportedInstruction";
 
 type Functions<'a> = BTreeMap<Pc, &'a FunctionSummary>;
 
+/// A row whose analysis succeeded: the only kind the walks enter or leave.
+fn analyzed<'a>(functions: &Functions<'a>, pc: Pc) -> Option<&'a FunctionSummary> {
+    functions.get(&pc).copied().filter(|f| f.failure.is_none())
+}
+
 /// Proved direct calls of `f` to analyzed bodies, by callee, each with its
-/// ascending call-site PCs.
-fn direct_calls(f: &FunctionSummary, functions: &Functions<'_>) -> BTreeMap<Pc, BTreeSet<Pc>> {
+/// ascending call-site PCs. `goal` is also a callee without an analyzed body:
+/// a path may end at a function nothing is known about.
+fn direct_calls(f: &FunctionSummary, functions: &Functions<'_>, goal: Option<Pc>) -> BTreeMap<Pc, BTreeSet<Pc>> {
     let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
-    for edge in f.calls.iter().filter(|edge| edge.kind == EdgeKind::Direct && functions.contains_key(&edge.target)) {
-        calls.entry(edge.target).or_default().insert(edge.source);
+    for edge in &f.calls {
+        let followed = edge.kind == EdgeKind::Direct && analyzed(functions, edge.target).is_some();
+        if followed || matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal) && goal == Some(edge.target) {
+            calls.entry(edge.target).or_default().insert(edge.source);
+        }
     }
     calls
 }
@@ -36,7 +47,7 @@ struct Touch {
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Coordinate {
-    /// A labeled object's base, or the access's own base when unlabeled.
+    /// A labeled object's base, or the access's own address when unlabeled.
     Global(u64),
     Cell(u64),
     Table(u64, i64),
@@ -45,19 +56,20 @@ enum Coordinate {
 struct Subtree<'a> {
     /// Breadth-first: every function once, at its shortest call depth.
     order: Vec<(Pc, &'a FunctionSummary, usize)>,
-    /// Direct calls at the depth limit whose callee was not visited.
-    cut: usize,
+    /// Callees first met at the depth limit, and so not entered.
+    cut: BTreeSet<Pc>,
 }
 
 fn subtree<'a>(root: &'a FunctionSummary, functions: &Functions<'a>, depth: Option<usize>) -> Subtree<'a> {
     let mut seen = BTreeSet::from([root.entry]);
     let mut pending = VecDeque::from([(root, 0)]);
-    let mut result = Subtree { order: Vec::new(), cut: 0 };
+    let mut result = Subtree { order: Vec::new(), cut: BTreeSet::new() };
     while let Some((f, at)) = pending.pop_front() {
         result.order.push((f.entry, f, at));
-        for &callee in direct_calls(f, functions).keys() {
+        for &callee in direct_calls(f, functions, None).keys() {
+            // Breadth-first order: a callee unseen at the limit has no shorter path.
             if depth.is_some_and(|limit| at >= limit) {
-                result.cut += usize::from(!seen.contains(&callee));
+                if !seen.contains(&callee) { result.cut.insert(callee); }
             } else if seen.insert(callee) {
                 pending.push_back((functions[&callee], at + 1));
             }
@@ -76,15 +88,18 @@ impl Index {
         let functions = names.indexed_functions();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
-        let Some(&root) = functions.get(&entry) else {
-            return writeln!(out, "Transitive effects of {}: no indexed body", label(entry));
+        let Some(root) = analyzed(functions, entry) else {
+            return match functions.get(&entry).and_then(|f| f.failure.as_deref()) {
+                Some(why) => writeln!(out, "Transitive effects of {}: its analysis failed ({why}); no summary and no call list is proved for it", label(entry)),
+                None => writeln!(out, "Transitive effects of {}: no indexed body", label(entry)),
+            };
         };
         let tree = subtree(root, functions, depth);
         writeln!(out, "Transitive effects of {} over proved direct calls (snapshot evidence; nothing relifted)", label(entry))?;
         let deepest = tree.order.last().map_or(0, |&(.., at)| at);
         write!(out, "  subtree: {} functions reachable below it (deepest shortest path {deepest} calls)", tree.order.len() - 1)?;
         match depth {
-            Some(limit) if tree.cut != 0 => writeln!(out, "; depth limit {limit}: {} further callees not followed", tree.cut)?,
+            Some(limit) if !tree.cut.is_empty() => writeln!(out, "; depth limit {limit}: {} further callees not followed", tree.cut.len())?,
             Some(limit) => writeln!(out, "; depth limit {limit} not reached")?,
             None => writeln!(out)?,
         }
@@ -94,12 +109,12 @@ impl Index {
         let mut candidates = 0;
         let (mut closed, mut corroborated, mut open) = (0, 0, 0);
         let mut unresolved = Vec::new();
-        let mut failed = Vec::new();
+        let mut unsupported = Vec::new();
         let mut uninventoried = 0;
         for &(pc, f, _) in &tree.order {
             for edge in &f.calls {
                 let direct = matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal);
-                if direct && (edge.kind == EdgeKind::DirectExternal || !functions.contains_key(&edge.target)) {
+                if direct && (edge.kind == EdgeKind::DirectExternal || analyzed(functions, edge.target).is_none()) {
                     external.insert(edge.target);
                 } else if !direct && edge.kind.is_call() {
                     candidates += 1;
@@ -116,7 +131,7 @@ impl Index {
                 None => uninventoried += 1,
             }
             if f.local_unresolved { unresolved.push(pc); }
-            if f.failure.is_some() { failed.push(pc); }
+            if f.diagnostics.iter().any(|d| d.starts_with(UNSUPPORTED)) { unsupported.push(pc); }
         }
         let list = |out: &mut dyn Write, items: &[Pc]| -> io::Result<()> {
             for (n, &pc) in items.iter().take(limit).enumerate() {
@@ -135,9 +150,9 @@ impl Index {
             write!(out, "  unresolved local transfers in {} functions:", unresolved.len())?;
             list(out, &unresolved)?;
         }
-        if !failed.is_empty() {
-            write!(out, "  failed analysis in {} functions:", failed.len())?;
-            list(out, &failed)?;
+        if !unsupported.is_empty() {
+            write!(out, "  instructions the lifter does not model in {} functions (their effects, and execution past them, are not described):", unsupported.len())?;
+            list(out, &unsupported)?;
         }
 
         let summary: Vec<_> = flags(root).collect();
@@ -157,7 +172,7 @@ impl Index {
             ("read-input", |f| f.effects.read_input),
         ] {
             let sources: Vec<_> = tree.order.iter().filter(|&&(_, f, _)| {
-                has(f) && !direct_calls(f, functions).keys().any(|callee| has(functions[callee]))
+                has(f) && !direct_calls(f, functions, None).keys().any(|callee| has(functions[callee]))
             }).map(|&(pc, ..)| pc).collect();
             if !sources.is_empty() {
                 write!(out, "  {name} enters in {} functions:", sources.len())?;
@@ -167,6 +182,7 @@ impl Index {
 
         let labels = names.object_labels();
         let mut touched = BTreeMap::<Coordinate, Touch>::new();
+        let mut malformed = 0;
         for &(pc, f, at) in &tree.order {
             for access in &f.accesses {
                 let coordinate = if access.cell {
@@ -174,14 +190,18 @@ impl Index {
                 } else if access.stride != 0 {
                     Coordinate::Table(access.base, access.stride)
                 } else {
-                    let address = access.base.wrapping_add_signed(access.offset);
+                    // The address in the access's own width and arithmetic, as the layouts use it.
+                    let Ok(form) = Form::validate(access) else {
+                        malformed += 1;
+                        continue;
+                    };
+                    let address = form.coordinate(access, access.offset);
                     let mut object = None;
-                    // A zero-sized label names one address, not an extent.
                     let _ = labels.visit(address, |candidate| -> Result<(), ()> {
                         object.get_or_insert(candidate.base);
                         Ok(())
                     });
-                    Coordinate::Global(object.unwrap_or(access.base))
+                    Coordinate::Global(object.unwrap_or(address))
                 };
                 let touch = touched.entry(coordinate).or_insert_with(|| Touch { depth: at, ..Touch::default() });
                 if access.write { touch.writes += 1 } else { touch.reads += 1 }
@@ -190,6 +210,9 @@ impl Index {
             }
         }
         writeln!(out, "  memory observations (recorded local access sites per function; via_call witnesses are not repeated here):")?;
+        if malformed != 0 {
+            writeln!(out, "    {malformed} accesses with no valid address form are not listed")?;
+        }
         for (title, pick) in [
             ("direct globals", (|c: &Coordinate| matches!(c, Coordinate::Global(_))) as fn(&Coordinate) -> bool),
             ("pointer-cell pointees", |c| matches!(c, Coordinate::Cell(_))),
@@ -229,20 +252,22 @@ impl Index {
         let goal = self.select_function(names, to, functions).map_err(io::Error::other)?;
         let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
         writeln!(out, "Direct-call paths from {} to {} (proved direct calls only, at most {depth} calls)", label(start), label(goal))?;
-        if !functions.contains_key(&start) {
-            return writeln!(out, "  no indexed body for the source: its calls are unknown");
+        if analyzed(functions, start).is_none() {
+            return writeln!(out, "  the source has no analyzed body: its calls are unknown");
         }
+        let calls = |pc: Pc| direct_calls(functions[&pc], functions, Some(goal));
         // Levels of the breadth-first search from the source. The goal is
-        // tested on edges, so a path back to the source itself is a cycle.
+        // tested on edges, so a path back to the source itself is a cycle; a
+        // goal without an analyzed body ends a path and starts none.
         let mut dist = BTreeMap::from([(start, 0usize)]);
         let mut frontier = vec![start];
         let mut length = None;
         for hop in 1..=depth {
             let mut next = Vec::new();
             for &pc in &frontier {
-                for &callee in direct_calls(functions[&pc], functions).keys() {
+                for &callee in calls(pc).keys() {
                     if callee == goal { length = Some(hop); }
-                    if let Entry::Vacant(unseen) = dist.entry(callee) {
+                    if analyzed(functions, callee).is_some() && let Entry::Vacant(unseen) = dist.entry(callee) {
                         unseen.insert(hop);
                         next.push(callee);
                     }
@@ -252,19 +277,21 @@ impl Index {
             frontier = next;
         }
         let Some(length) = length else {
-            let callers = functions.values().filter(|f| direct_calls(f, functions).contains_key(&goal)).count();
+            let callers = self.functions.iter().filter(|f| f.calls.iter()
+                .any(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal) && edge.target == goal)).count();
             writeln!(out, "  no such path: {} functions are within {depth} direct calls of the source; \
                 the target has {callers} known direct callers", dist.len() - 1)?;
             return writeln!(out, "  indirect, unresolved and unknown transfers are not followed, so this is not a proof of unreachability");
         };
-        // Count shortest paths to the goal from each function, deepest level first.
+        // Count shortest paths to the goal from each function, deepest level
+        // first. A saturated count is a lower bound.
         let mut by_level = vec![Vec::new(); length];
         for (&pc, &at) in &dist {
             if at < length { by_level[at].push(pc); }
         }
         let mut count = BTreeMap::<Pc, u64>::new();
         let step = |pc: Pc, at: usize, count: &BTreeMap<Pc, u64>| -> Vec<(Pc, u64)> {
-            direct_calls(functions[&pc], functions).into_keys().filter_map(|callee| {
+            calls(pc).into_keys().filter_map(|callee| {
                 if at + 1 == length {
                     (callee == goal).then_some((callee, 1))
                 } else {
@@ -280,7 +307,8 @@ impl Index {
             }
         }
         let total = count[&start];
-        writeln!(out, "  shortest length {length}: {total} path{}{}", if total == 1 { "" } else { "s" },
+        writeln!(out, "  shortest length {length}: {}{total} path{}{}", if total == u64::MAX { "at least " } else { "" },
+            if total == 1 { "" } else { "s" },
             if total as u128 > limit as u128 { format!(", showing {limit}") } else { String::new() })?;
         // Depth-first in callee order: deterministic, and never a dead end.
         let mut stack = vec![(vec![start], step(start, 0, &count).into_iter())];
@@ -293,8 +321,7 @@ impl Index {
                 shown += 1;
                 writeln!(out, "  path {shown}:")?;
                 for pair in extended.windows(2) {
-                    let sites = &direct_calls(functions[&pair[0]], functions)[&pair[1]];
-                    let sites: Vec<_> = sites.iter().map(Pc::to_string).collect();
+                    let sites: Vec<_> = calls(pair[0])[&pair[1]].iter().map(Pc::to_string).collect();
                     writeln!(out, "    {} calls {} at {}", label(pair[0]), label(pair[1]), sites.join(", "))?;
                 }
             } else {

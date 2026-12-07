@@ -1081,6 +1081,7 @@ dependencies = [
  "ir-core",
  "ir-cranelift",
  "ir-eval",
+ "ir-index",
  "ir-lean",
  "ir-passes",
  "ir-sat",

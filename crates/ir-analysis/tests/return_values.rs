@@ -229,3 +229,64 @@ fn a_mode_fixed_summary_needs_the_matching_link_token() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn an_unmodeled_instruction_exports_nothing_up_the_call_chain() -> Result<(), String> {
+    // The placeholder ends the IR path, but the machine runs on past the
+    // instruction and may return with any register state.
+    let inner = at(0x3000);
+    let helper = parse("fn @helper(%which: bv1) -> () {
+        entry:
+            br_if %which, modeled, unmodeled
+        modeled:
+            write_reg[0, bv32] 1:bv32
+            ret
+        unmodeled:
+            trap_exit[unimplemented]
+    }")?;
+    let wrapper = parse("fn @wrapper() -> () {
+        entry:
+            call 0:bv32, 12288:bv32, back
+        back:
+            write_reg[0, bv32] 2:bv32
+            ret
+    }")?;
+    let analysis = analyze(&BTreeMap::from([(at(CALLER), parse(INDEXING_CALLER)?), (at(CALLEE), wrapper), (inner, helper)]), &AAPCS)?;
+    assert!(!analysis.return_values.contains_key(&inner));
+    // The wrapper's own return is a constant, yet it stands on the helper's.
+    assert!(!analysis.return_values.contains_key(&at(CALLEE)));
+    assert_eq!(continuation_index(&analysis), Some((0, u64::from(u32::MAX))));
+    assert_eq!(table_bound(&analysis), None);
+
+    // The same helper with an architectural trap in that arm keeps its bound.
+    let analysis = run("fn @helper(%which: bv1) -> () {
+        entry:
+            br_if %which, modeled, trapped
+        modeled:
+            write_reg[0, bv32] 1:bv32
+            ret
+        trapped:
+            trap_exit[7]
+    }")?;
+    assert_eq!(returned(&analysis, CALLEE, 0), Some((1, 1)));
+    Ok(())
+}
+
+#[test]
+fn a_kept_register_also_takes_what_the_callee_proves_at_its_returns() -> Result<(), String> {
+    // The callee never writes r0 and returns only when it is below four.
+    let analysis = run("fn @checked() -> () {
+        entry:
+            %x: bv32 = read_reg[0, bv32]
+            %small: bv1 = ult %x, 4:bv32
+            br_if %small, fine, bad
+        fine:
+            ret
+        bad:
+            trap_exit[1]
+    }")?;
+    assert_eq!(returned(&analysis, CALLEE, 0), Some((0, 3)));
+    assert_eq!(continuation_index(&analysis), Some((0, 3)));
+    assert_eq!(table_bound(&analysis), Some((0, 3)));
+    Ok(())
+}

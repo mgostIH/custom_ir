@@ -73,6 +73,10 @@ pub(crate) struct Interface {
     pub fixed_writes: Option<(bool, Regs)>,
     /// An uncovered call or host effect could change registers not listed as outputs.
     pub opaque: bool,
+    /// This body, or a body it calls, holds an instruction the lifter did not
+    /// model. The IR stops there; the machine goes on in a way it does not
+    /// describe, so no fact about a return of this function is exported.
+    pub unmodeled: bool,
 }
 pub fn destination(term: &Term) -> Option<Address> {
     if let Term::Call {
@@ -200,7 +204,14 @@ fn fallback_interface(abi: &Abi<'_>) -> Interface {
         returning_preserved: Regs::new(),
         fixed_writes: None,
         opaque: true,
+        unmodeled: false,
     }
+}
+
+/// A lifter placeholder for an instruction it does not model.
+fn unmodeled(block: &Block) -> bool {
+    matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+        || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented)))
 }
 
 struct Calls<'a> {
@@ -493,10 +504,15 @@ pub(crate) fn interfaces(
                     }
                 }
                 let positive = if opaque && paths.fixed.is_none() && rechecked.is_some() { restoration } else { &empty };
+                // Every call counts, on a returning path or not: the callee's
+                // unmodeled instruction may itself be what returns.
+                let unmodeled = f.blocks.iter().enumerate().any(|(n, block)| unmodeled(block)
+                    || matches!(block.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &block.term).unmodeled);
                 let prior = known.get_mut(&a).expect("resident interface");
-                if prior.opaque != opaque || prior.clobbers != clobbers
+                if prior.opaque != opaque || prior.clobbers != clobbers || prior.unmodeled != unmodeled
                     || prior.returning_preserved != *positive || prior.fixed_writes != fixed_writes
                 {
+                    prior.unmodeled = unmodeled;
                     prior.opaque = opaque;
                     prior.clobbers = clobbers;
                     prior.fixed_writes = fixed_writes;

@@ -488,13 +488,13 @@ fn mask(width: u16) -> u64 { u64::MAX.checked_shr(u32::from(64 - width)).unwrap_
 
 /// Does a region cover this concrete access start, under the generated entry
 /// state? Solve `step * index = delta (mod 2^width)` without enumerating indexes.
-fn covers(region: &MemoryRegion, entry: &Entry, loads: &[(u64, Width, u64)], address: u64, width: Width) -> bool {
+fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[(u64, Width, u64)], address: u64, width: Width) -> bool {
     if region.width != width { return false; }
     let base = match region.base {
         RegionBase::Global(base) => base,
         RegionBase::Parameter(i) => match entry.args.get(i) { Some(bits) => bits.low_u64(), None => return false },
         RegionBase::Register(reg) => entry.regs.get(&reg).map_or(0, Bits::low_u64),
-        RegionBase::Stack => entry.regs.get(&AAPCS.stack_pointer).map_or(0, Bits::low_u64),
+        RegionBase::Stack => entry.regs.get(&stack_pointer).map_or(0, Bits::low_u64),
         // Any word an earlier load read from the cell, sign-extended to the address width.
         RegionBase::Loaded(cell) => return loads.iter().any(|&(at, read, value)| {
             let shift = 64 - read.bits();
@@ -546,8 +546,8 @@ fn check_effects(
                 loads.push((*address, *width, *value));
                 continue;
             }
-            Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers(r, entry, &loads, *address, access.width)), effects.unknown_memory_read),
-            Effect::Request(Request::WriteMem(address, access, _)) => ("write", effects.memory_writes.iter().any(|r| covers(r, entry, &loads, *address, access.width)), effects.unknown_memory_write),
+            Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_read),
+            Effect::Request(Request::WriteMem(address, access, _)) => ("write", effects.memory_writes.iter().any(|r| covers(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_write),
             Effect::Call(address) => {
                 let Site::Term(block) = *site else { unreachable!("call outside terminator") };
                 let literal = matches!(&f.blocks[block.0 as usize].term, Term::Call { context: Operand::Imm(_), target: Operand::Imm(_), .. });

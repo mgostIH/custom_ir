@@ -162,12 +162,43 @@ impl RegisterFact {
 
     fn validate(&self) -> Result<(), &'static str> {
         let mask = if (1..=64).contains(&self.bits) { u64::MAX >> (64 - self.bits) } else { return Err("invalid register width") };
+        let sign = 1i128 << (self.bits - 1);
         if self.unsigned.0 > self.unsigned.1 || self.unsigned.1 > mask || self.signed.0 > self.signed.1
+            || i128::from(self.signed.0) < -sign || i128::from(self.signed.1) >= sign
             || self.known_zero & self.known_one != 0 || (self.known_zero | self.known_one) & !mask != 0
         {
             return Err("inconsistent register bounds");
         }
+        // The signed range as unsigned intervals of this width.
+        let (low, high) = (self.signed.0 as u64 & mask, self.signed.1 as u64 & mask);
+        let intervals = if (self.signed.0 < 0) == (self.signed.1 < 0) { [(low, high), (1, 0)] } else { [(0, high), (low, mask)] };
+        let both = intervals.map(|(from, to)| (from.max(self.unsigned.0), to.min(self.unsigned.1)));
+        if !both.iter().any(|&(from, to)| from <= to && self.next(from, mask).is_some_and(|value| value <= to)) {
+            return Err("register bounds admit no value");
+        }
         Ok(())
+    }
+
+    /// The least value at or above `from` that has the known bits.
+    fn next(&self, from: u64, mask: u64) -> Option<u64> {
+        let fixed = self.known_zero | self.known_one;
+        let wrong = (from ^ self.known_one) & fixed;
+        if wrong == 0 {
+            return Some(from);
+        }
+        // Above the highest disagreeing bit `from` already has the known bits.
+        let top = 1u64 << (63 - wrong.leading_zeros());
+        if self.known_one & top != 0 {
+            return Some(from & !(top - 1) | top | self.known_one & (top - 1));
+        }
+        // A one where a zero is known: carry into the lowest free zero bit above it.
+        let carry = (!from & !fixed & mask & !(top | (top - 1))).isolate_lowest_one();
+        (carry != 0).then(|| from & !(carry - 1) | carry | self.known_one & (carry - 1))
+    }
+
+    /// Whether `value` satisfies the unsigned bounds and the known bits.
+    fn admits(&self, value: u64) -> bool {
+        (self.unsigned.0..=self.unsigned.1).contains(&value) && value & self.known_zero == 0 && value & self.known_one == self.known_one
     }
 }
 
@@ -234,6 +265,12 @@ pub struct ArgumentOrigin {
     pub offset: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stride: i64,
+    /// Nonzero when the displacement and index are added in this many low
+    /// bits of the base and the sum is sign-extended: the value is the base
+    /// plus the displacement only while that sum stays inside the word's
+    /// signed range.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub word: u16,
     /// Inclusive index bounds joined over the sites, when every site has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<(u64, u64)>,
@@ -410,13 +447,19 @@ impl FunctionSummary {
         }
         for argument in &self.caller_arguments {
             let constants = &argument.constants;
+            // Each kept constant and each kept origin stands for at least one
+            // site of its own kind, cut list or not.
             let exact = u32::try_from(constants.len()).unwrap_or(u32::MAX);
+            let traced = argument.origins.iter().fold(0u32, |sum, origin| sum.saturating_add(origin.sites));
             if argument.sites == 0 || argument.nonconstant_sites > argument.sites
-                || argument.value.is_some_and(|value| value.register != argument.register)
+                || argument.value.is_some_and(|value| value.register != argument.register
+                    || !constants.iter().all(|&constant| value.admits(constant)))
                 || constants.len() > MAX_ARGUMENT_CONSTANTS || !constants.is_sorted_by(|a, b| a < b)
-                || (exact > argument.sites - argument.nonconstant_sites && !argument.constants_truncated)
+                || exact > argument.sites - argument.nonconstant_sites
+                || (argument.constants_truncated && constants.len() != MAX_ARGUMENT_CONSTANTS)
                 || argument.origins.len() > MAX_ARGUMENT_ORIGINS || !argument.origins.is_sorted_by(|a, b| a < b)
-                || argument.origins.iter().any(|origin| origin.sites == 0
+                || traced > argument.nonconstant_sites
+                || argument.origins.iter().any(|origin| origin.sites == 0 || !(origin.word == 0 || (8..64).contains(&origin.word))
                     || origin.bounds.is_some_and(|(lo, hi)| lo > hi || origin.stride == 0))
             {
                 return Err(invalid("inconsistent caller argument summary"));
@@ -678,6 +721,8 @@ struct Records<R> {
     /// Each parsed line with the byte budget left after it.
     ready: std::collections::VecDeque<(Result<OwnedRecord, String>, usize)>,
     stop: Option<Stop>,
+    /// Bytes of an unfinished line were read before the stop.
+    partial: bool,
     end: bool,
 }
 
@@ -685,7 +730,7 @@ impl<R: BufRead> Records<R> {
     fn new(input: R) -> Self {
         // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
         // trailer may use the extra allowance.
-        Self { input, line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None, end: false }
+        Self { input, line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None, partial: false, end: false }
     }
 
     fn next(&mut self) -> Result<Option<(OwnedRecord, usize)>, String> {
@@ -708,6 +753,8 @@ impl<R: BufRead> Records<R> {
             return Ok(true);
         }
         match self.stop.take() {
+            // The one-line reader met those bytes before it met the error.
+            Some(Stop::Io(_)) if self.partial => Ok(true),
             Some(Stop::Io(error)) => Err(error),
             Some(Stop::Frame(_)) => Ok(true),
             Some(Stop::Records) | None if self.end => Ok(false),
@@ -726,7 +773,10 @@ impl<R: BufRead> Records<R> {
             let start = bytes.len();
             loop {
                 let stop = match self.input.fill_buf() {
-                    Err(error) => Stop::Io(error.to_string()),
+                    Err(error) => {
+                        self.partial = bytes.len() != start;
+                        Stop::Io(error.to_string())
+                    }
                     Ok([]) if bytes.len() == start => {
                         self.end = true;
                         break 'batch;
@@ -744,6 +794,9 @@ impl<R: BufRead> Records<R> {
                             if newline.is_none() { continue; }
                             lines.push((start..bytes.len(), self.line, left));
                             self.line += 1;
+                            // Nothing may follow the trailer: leave whatever does unread,
+                            // as the reader that parsed one line at a time did.
+                            if bytes[start..].starts_with(br#"{"kind":"end""#) { break 'batch; }
                             break;
                         } else {
                             Stop::Frame("index exceeds total byte limit".into())

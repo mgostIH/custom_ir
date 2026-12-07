@@ -37,7 +37,7 @@ impl Form {
         Err("invalid address arithmetic")
     }
 
-    fn coordinate(self, access: &Access, offset: i64) -> u64 {
+    pub(super) fn coordinate(self, access: &Access, offset: i64) -> u64 {
         let sum = i128::from(access.base) + i128::from(offset);
         let full = match self {
             Self::Native => sum,

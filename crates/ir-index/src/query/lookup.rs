@@ -108,7 +108,7 @@ fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> i
         write!(out, " signed [{signed_lo}, {signed_hi}]")?;
     }
     // Zero bits above the unsigned bound repeat it.
-    let below = if hi == u64::MAX { u64::MAX } else { (hi + 1).next_power_of_two() - 1 };
+    let below = u64::MAX.checked_shr(hi.leading_zeros()).unwrap_or(0);
     if fact.known_one != 0 || fact.known_zero & below != 0 {
         write!(out, " known-zero {:#x} known-one {:#x}", fact.known_zero, fact.known_one)?;
     }
@@ -119,10 +119,11 @@ fn write_fact(out: &mut impl Write, names: &Names<'_>, fact: &RegisterFact) -> i
 /// each under its own scope.
 fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
     if !f.returns.is_empty() {
-        let mode = f.returns_mode.map_or_else(String::new, |bit| {
-            format!("; only where the call's link write establishes mode bit {}", u8::from(bit))
+        // A mode-fixed return is closed only for calls that establish its bit.
+        let scope = f.returns_mode.map_or_else(|| "for any caller".to_owned(), |bit| {
+            format!("only for calls whose link write establishes mode bit {}", u8::from(bit))
         });
-        writeln!(out, "  return values (proved at every modeled return, for any caller{mode}):")?;
+        writeln!(out, "  return values (proved at every modeled return, {scope}):")?;
         for fact in &f.returns {
             write!(out, "    ")?;
             write_fact(out, names, fact)?;
@@ -158,7 +159,12 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         }
         writeln!(out)?;
         for origin in &argument.origins {
-            let offset = Offset(i128::from(origin.offset));
+            // A displacement added inside a sign-extended word is not one added to the full register.
+            let offset = fmt::from_fn(|out| {
+                write!(out, "{}", Offset(i128::from(origin.offset)))?;
+                if origin.word != 0 { write!(out, " added in the low {} bits and sign-extended", origin.word)?; }
+                Ok(())
+            });
             write!(out, "      ")?;
             match origin.kind {
                 OriginKind::LoadedWord => write!(out, "the word loaded from {} {offset}", labels.address(origin.base))?,

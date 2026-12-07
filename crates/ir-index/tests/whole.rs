@@ -1317,7 +1317,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let [pointer, scalar] = seen.caller_arguments.as_slice() else { panic!("unexpected arguments: {:?}", seen.caller_arguments) };
     assert_eq!((pointer.register, pointer.sites, pointer.nonconstant_sites), (0, 4, 3));
     assert_eq!((pointer.constants.as_slice(), pointer.constants_truncated, &pointer.value), ([0x0300_0100].as_slice(), false, &None));
-    let origin = |kind, base, register, offset, stride, bounds| ir_index::ArgumentOrigin { kind, base, register, offset, stride, bounds, sites: 1 };
+    let origin = |kind, base, register, offset, stride, bounds| ir_index::ArgumentOrigin { kind, base, register, offset, stride, word: 0, bounds, sites: 1 };
     assert_eq!(pointer.origins, [
         origin(ir_index::OriginKind::LoadedWord, CELL, 0, 8, 0, None),
         origin(ir_index::OriginKind::CallerParameter, 0, 0, 12, 0, None),
@@ -1401,5 +1401,85 @@ fn a_constant_at_every_known_call_site_does_not_close_the_callees_site() -> Resu
     assert_ne!(row.completeness, Completeness::Exhaustive, "{row:?}");
     assert!(callee.effects.unresolved_indirect || callee.effects.unknown_call, "{:?}", callee.effects);
     assert!(callee.calls.iter().all(|e| !matches!(e.kind, ir_index::EdgeKind::IndirectConstant | ir_index::EdgeKind::IndirectTable)), "{:?}", callee.calls);
+    Ok(())
+}
+
+/// An O32 chain: the caller loads a pointer word from a cell, the wrapper adds
+/// `inner` to it inside the 32-bit word, and the leaf reads `[a0 + 0x18]`.
+fn o32_word_chain(inner: u32) -> Result<Vec<FunctionSummary>, String> {
+    let mips = |pc| Address { context: arch_mips::MIPS, pc };
+    let (leaf, wrapper, caller) = (mips(0xffff_ffff_8000_1000), mips(0xffff_ffff_8000_2000), mips(0xffff_ffff_8000_3000));
+    let texts = [
+        (leaf, "fn @leaf() -> () {
+            entry:
+                %p: bv64 = read_reg[4, bv64]
+                %a: bv64 = add %p, 0x18:bv64
+                %v: bv32 = read_mem[bv32, be, align=4] %a
+                ret
+        }".to_owned()),
+        (wrapper, format!("fn @wrapper() -> () {{
+            entry:
+                %p: bv64 = read_reg[4, bv64]
+                %low: bv32 = trunc[bv32] %p
+                %sum: bv32 = add %low, {inner}:bv32
+                %next: bv64 = sext[bv64] %sum
+                write_reg[4, bv64] %next
+                call 0:bv32, {:#x}:bv64, done
+            done: ret
+        }}", leaf.pc)),
+        (caller, format!("fn @caller() -> () {{
+            entry:
+                %word: bv32 = read_mem[bv32, be, align=4] 0xffffffff80361160:bv64
+                %p: bv64 = sext[bv64] %word
+                write_reg[4, bv64] %p
+                call 0:bv32, {:#x}:bv64, done
+            done: ret
+        }}", wrapper.pc)),
+    ];
+    let entries = BTreeMap::from([(leaf, "leaf".to_owned()), (wrapper, "wrapper".to_owned()), (caller, "caller".to_owned())]);
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let (functions, profile) = whole::build(&entries, &arch_mips::O32, &[], Limits::default(), |entry| {
+        discover(&[entry], &arch_mips::O32, &[], limits, |a| {
+            let Some((_, text)) = texts.iter().find(|(at, _)| *at == a) else { return Ok(None) };
+            Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
+        }, None)
+    })?;
+    assert_eq!(profile.failed_functions, 0);
+    Ok(functions)
+}
+
+#[test]
+fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -> Result<(), String> {
+    let row = |functions: &[FunctionSummary], pc: u64| functions.iter().find(|f| f.entry.1 == pc).expect("row").clone();
+    let (leaf, wrapper, caller) = (0xffff_ffff_8000_1000, 0xffff_ffff_8000_2000, 0xffff_ffff_8000_3000);
+    let origins = |f: &FunctionSummary| f.caller_arguments.iter().find(|a| a.register == 4).expect("a0 evidence").origins.clone();
+    let origin = |kind, base, register, offset, word| ir_index::ArgumentOrigin { kind, base, register, offset, stride: 0, word, bounds: None, sites: 1 };
+
+    let functions = o32_word_chain(8)?;
+    // The loaded word is the register; the wrapper's sum is made in the word.
+    assert_eq!(origins(&row(&functions, wrapper)), [origin(ir_index::OriginKind::LoadedWord, 0xffff_ffff_8036_1160, 0, 0, 0)]);
+    assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 8, 32)]);
+    let top = row(&functions, caller);
+    let [via] = top.delegated_accesses.as_slice() else { panic!("one leaf field: {:?}", top.delegated_accesses) };
+    assert_eq!((via.access.base, via.access.offset, via.access.field_offset), (0xffff_ffff_8036_1160, 8, Some(0x20)));
+    assert!(!top.delegation_truncated && !top.effects.unknown_read, "{top:?}");
+    let (index, _) = snapshot(functions)?;
+    let mut out = Vec::new();
+    index.query("--function", Some("leaf"), &mut out)?;
+    let report = String::from_utf8(out).map_err(|e| e.to_string())?;
+    // The shared snapshot helper labels registers as a GBA image would.
+    assert!(report.contains("the caller's entry r4 +0x8 added in the low 32 bits and sign-extended (1 site)"), "{report}");
+
+    // An inner sum that, with the leaf's displacement, has no single field
+    // coordinate: the region is still exact, the witness row is not written,
+    // and the row says so.
+    let functions = o32_word_chain(0x7fff_fffc)?;
+    let top = row(&functions, caller);
+    assert!(top.delegated_accesses.is_empty() && !top.effects.unknown_read, "{top:?}");
+    assert!(top.delegation_truncated, "{top:?}");
+    assert!(top.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED) && d.contains("omitted 1 delegated witnesses whose coordinate has no index form")),
+        "{:?}", top.diagnostics);
+    assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 0x7fff_fffc, 32)]);
+    snapshot(functions)?;
     Ok(())
 }

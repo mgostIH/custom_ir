@@ -1133,9 +1133,9 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
             CallerArgument {
                 register: 0, sites: 4, value: None, constants: vec![0x0300_0000], constants_truncated: false, nonconstant_sites: 3,
                 origins: vec![
-                    ArgumentOrigin { kind: OriginKind::LoadedWord, base: 0x3020, register: 0, offset: 8, stride: 0, bounds: None, sites: 1 },
-                    ArgumentOrigin { kind: OriginKind::CallerParameter, base: 0, register: 2, offset: -4, stride: 0, bounds: None, sites: 1 },
-                    ArgumentOrigin { kind: OriginKind::GlobalElement, base: 0x3000, register: 0, offset: 0, stride: 12, bounds: Some((0, 5)), sites: 1 },
+                    ArgumentOrigin { kind: OriginKind::LoadedWord, base: 0x3020, register: 0, offset: 8, stride: 0, word: 0, bounds: None, sites: 1 },
+                    ArgumentOrigin { kind: OriginKind::CallerParameter, base: 0, register: 2, offset: -4, stride: 0, word: 16, bounds: None, sites: 1 },
+                    ArgumentOrigin { kind: OriginKind::GlobalElement, base: 0x3000, register: 0, offset: 0, stride: 12, word: 0, bounds: Some((0, 5)), sites: 1 },
                 ],
                 origins_truncated: false,
             },
@@ -1154,13 +1154,13 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     assert_eq!(cold.functions, index.functions);
     let report = query(&cold, "--function", Some("Values"))?;
     for line in [
-        "return values (proved at every modeled return, for any caller; only where the call's link write establishes mode bit 1):",
+        "return values (proved at every modeled return, only for calls whose link write establishes mode bit 1):",
         "    r0:bv32 unsigned [0x0, 0x3]\n",
         "known-caller arguments (among known direct callers only; unknown callers possible; some known callers were not analyzed",
         "    r0 at 4 sites: no joined bound constants {0x3000000} (3 of them not one constant)\n",
         "      the word loaded from 0x3020 (gPointer+0x0) +0x8 (1 site)\n",
         "      element of 0x3000 (gRows+0x0) +0x0 stride 12 index 0..=5 (1 site)\n",
-        "      the caller's entry r2 -0x4 (1 site)\n",
+        "      the caller's entry r2 -0x4 added in the low 16 bits and sign-extended (1 site)\n",
         "    r1 at 4 sites: joined r1:bv32 unsigned [0x2, 0x9] constants {0x2, 0x9} (1 of them not one constant)\n",
     ] {
         assert!(report.contains(line), "missing {line:?}: {report}");
@@ -1181,11 +1181,185 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     rejected(&|f| f.caller_arguments.swap(0, 1), "caller arguments are not one summary per register");
     rejected(&|f| f.caller_arguments[1].nonconstant_sites = 5, "inconsistent caller argument summary");
     rejected(&|f| f.caller_arguments[1].constants = vec![9, 2], "inconsistent caller argument summary");
-    // Three exact sites cannot show four distinct constants unless the list is marked cut.
-    rejected(&|f| f.caller_arguments[1].constants = vec![1, 2, 3, 4], "inconsistent caller argument summary");
+    // Three exact sites cannot show four distinct constants, cut list or not.
+    rejected(&|f| f.caller_arguments[1].constants = vec![2, 3, 4, 9], "inconsistent caller argument summary");
+    rejected(&|f| (f.caller_arguments[1].constants, f.caller_arguments[1].constants_truncated) = (vec![2, 3, 4, 9], true),
+        "inconsistent caller argument summary");
+    // A cut list is a full one, a listed constant lies in the joined bound, and
+    // origins account for no more sites than were not constant.
+    rejected(&|f| f.caller_arguments[1].constants_truncated = true, "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[1].constants = vec![2, 10], "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[0].origins[0].sites = 3, "inconsistent caller argument summary");
+    rejected(&|f| f.caller_arguments[0].origins[1].word = 64, "inconsistent caller argument summary");
+    // Bounds that are each well formed but share no value.
+    rejected(&|f| (f.returns[0].unsigned, f.returns[0].signed) = ((0, 0), (1, 1)), "register bounds admit no value");
+    rejected(&|f| (f.returns[0].known_one, f.returns[0].known_zero) = (4, 0), "register bounds admit no value");
+    rejected(&|f| f.returns[0].signed = (0, 1 << 31), "inconsistent register bounds");
     rejected(&|f| f.caller_arguments[0].origins[2].bounds = Some((6, 5)), "inconsistent caller argument summary");
     rejected(&|f| f.caller_arguments[0].origins.swap(0, 1), "inconsistent caller argument summary");
     rejected(&|f| f.caller_arguments[0].value = Some(fact(1, 0, 1)), "inconsistent caller argument summary");
     rejected(&|f| f.failure = Some("lift failed".into()), "a failed function certifies none");
+    Ok(())
+}
+
+#[test]
+fn register_facts_have_a_witness_exactly_when_their_bounds_meet() {
+    let fact = |bits, unsigned, signed, known_zero, known_one| RegisterFact { register: 0, bits, unsigned, signed, known_zero, known_one };
+    // Every value of the range checked against the fixed bits, for each small case.
+    for bits in [3u16, 5] {
+        let mask = (1u64 << bits) - 1;
+        let sign = 1i64 << (bits - 1);
+        let signed = |value: u64| if value & sign as u64 != 0 { value as i64 - (1 << bits) } else { value as i64 };
+        for lo in 0..=mask { for hi in lo..=mask { for zero in 0..=mask { for one in 0..=mask {
+            if zero & one != 0 { continue; }
+            for (slo, shi) in [(-sign, sign - 1), (-sign, -1), (0, sign - 1), (-2, 1)] {
+                let exists = (lo..=hi).any(|v| v & zero == 0 && v & one == one && (slo..=shi).contains(&signed(v)));
+                let checked = fact(bits, (lo, hi), (slo, shi), zero, one).validate();
+                assert_eq!(checked.is_ok(), exists, "bits {bits} [{lo}, {hi}] signed [{slo}, {shi}] zero {zero:#b} one {one:#b}: {checked:?}");
+            }
+        }}}}
+    }
+    // The widest register: the carry search and the display mask stay in range.
+    let wide = fact(64, (0, 1 << 63), (i64::MIN, 0), (1 << 63) - 1, 0);
+    assert_eq!(wide.validate(), Ok(()));
+    let mut index = make_index();
+    index.functions.push(FunctionSummary { returns: vec![wide], ..function(Pc(0, 0x100), "Wide", vec![]) });
+    let report = query(&index, "--function", Some("Wide")).expect("wide fact renders");
+    assert!(report.contains("r0:bv64 unsigned [0x0, 0x8000000000000000] signed [-9223372036854775808, 0] known-zero 0x7fffffffffffffff known-one 0x0"), "{report}");
+    assert!(fact(64, (1, u64::MAX), (i64::MIN, i64::MAX), u64::MAX, 0).validate().is_err());
+}
+
+/// Bytes, then an I/O failure where the stream should have ended.
+struct Failing<'a>(&'a [u8]);
+
+impl std::io::Read for Failing<'_> {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        unreachable!("the index reader frames lines through BufRead")
+    }
+}
+
+impl BufRead for Failing<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.0.is_empty() { Err(std::io::Error::other("stream broke")) } else { Ok(self.0) }
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.0 = &self.0[count..];
+    }
+}
+
+#[test]
+fn bytes_after_the_trailer_are_reported_before_a_later_stream_error() {
+    let mut index = make_index();
+    index.functions.push(function(Pc(0, 0x100), "Only", vec![]));
+    let mut bytes = wire(&index);
+    // A clean trailer, then the stream breaks: the stream error.
+    assert!(Index::read(Failing(&bytes)).expect_err("broken stream").contains("stream broke"));
+    // One stray byte after the trailer, then the break: the stray byte, as before batching.
+    bytes.push(b'x');
+    assert!(Index::read(Failing(&bytes)).expect_err("trailing byte").contains("unexpected bytes after index trailer"));
+    // A whole stray line likewise.
+    bytes.push(b'\n');
+    assert!(Index::read(Failing(&bytes)).expect_err("trailing line").contains("unexpected bytes after index trailer"));
+    // A trailer spelled with its fields in another order is still read ahead of
+    // and still wins over the break that follows the stray byte.
+    let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
+    let canonical = &text[text.rfind("{\"kind\":\"end\"").expect("trailer")..];
+    let other = text.replace(canonical, "{\"objects\":0,\"functions\":1,\"kind\":\"end\"}\nx");
+    assert_ne!(other, text);
+    assert!(Index::read(Failing(other.as_bytes())).expect_err("trailing byte").contains("unexpected bytes after index trailer"));
+    assert!(Index::read(Failing(&other.as_bytes()[..other.len() - 1])).expect_err("broken stream").contains("stream broke"));
+}
+
+#[test]
+fn stats_scope_mode_fixed_returns_and_partial_caller_inventories() -> Result<(), String> {
+    let fact = RegisterFact { register: 0, bits: 32, unsigned: (0, 3), signed: (0, 3), known_zero: !3 & 0xffff_ffff, known_one: 0 };
+    let argument = CallerArgument {
+        register: 0, sites: 1, value: Some(RegisterFact { unsigned: (5, 5), signed: (5, 5), known_zero: !5 & 0xffff_ffff, known_one: 5, ..fact }),
+        constants: vec![5], constants_truncated: false, nonconstant_sites: 0, origins: vec![], origins_truncated: false,
+    };
+    let mut index = make_index();
+    index.functions = vec![
+        FunctionSummary { returns: vec![fact], ..function(Pc(0, 0x100), "Plain", vec![]) },
+        FunctionSummary { returns: vec![fact], returns_mode: Some(true), ..function(Pc(0, 0x200), "Fixed", vec![]) },
+        FunctionSummary {
+            inputs: vec![0], caller_arguments: vec![argument], caller_arguments_incomplete: true,
+            ..function(Pc(0, 0x300), "Partial", vec![])
+        },
+    ];
+    let stats = query(&Index::read(wire(&index).as_slice())?, "--stats", None)?;
+    assert!(stats.contains("proved return values: 2 functions, 2 register facts at modeled returns (1 functions for any caller, \
+        1 only at calls that establish their link mode)"), "{stats}");
+    assert!(stats.contains("known-caller argument evidence: 1 functions, 1 registers (1 one constant at every analyzed site); \
+        1 functions also have known callers that were not analyzed; not a proof about unknown callers"), "{stats}");
+    Ok(())
+}
+
+#[test]
+fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
+    let pc = |n: u64| Pc(1, 0x1000 * n);
+    let mut index = call_graph();
+    // Mid's analysis failed after discovery had found its direct calls.
+    index.functions[1].failure = Some("region budget".into());
+    index.functions[1].accesses.clear();
+    // Deep reaches a wrapped address: 0xfffffffc + 8 is 4 in its 32-bit space.
+    index.functions[3].accesses = vec![access(0xffff_fffc, 8, 32, true, None)];
+    index.functions[3].diagnostics = vec!["UnsupportedInstruction at 1:0x4004".into()];
+    index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None });
+    index.objects.push(object(4, 4, "gLow"));
+    let index = Index::read(wire(&index).as_slice())?;
+
+    // The failed row is a boundary: counted, not entered, and nothing below it is attributed.
+    let report = reach(&index, "--transitive-effects", "Top", None, None)?;
+    assert!(report.contains("subtree: 2 functions reachable below it"), "{report}");
+    assert!(report.contains("not followed: 2 direct targets without an analyzed body"), "{report}");
+    assert!(!report.contains("Mid"), "{report}");
+    assert!(report.contains("[below] 0x4 (gLow+0x0) R0 W1 in 1 function (nearest at depth 1)"), "{report}");
+    assert!(report.contains("instructions the lifter does not model in 1 functions (their effects, and execution past them, are not described): Deep@0x4000/ctx1"), "{report}");
+    let failed = reach(&index, "--transitive-effects", "Mid", None, None)?;
+    assert_eq!(failed, "Transitive effects of Mid@0x2000/ctx1: its analysis failed (region budget); no summary and no call list is proved for it\n");
+    // No path starts at or passes through the failed row, though it is a recorded caller.
+    let from = reach(&index, "--call-paths", "Mid\nLeaf", None, None)?;
+    assert!(from.contains("the source has no analyzed body: its calls are unknown") && !from.contains("path 1"), "{from}");
+    let through = reach(&index, "--call-paths", "Top\nMid", None, None)?;
+    assert!(through.contains("shortest length 1: 1 path") && through.contains("Top@0x1000/ctx1 calls Mid@0x2000/ctx1 at 0x1004/ctx1"), "{through}");
+    // A target without any body still ends a path, and its direct callers are counted.
+    let external = reach(&index, "--call-paths", "Top\n0x9000/ctx1", None, None)?;
+    assert!(external.contains("shortest length 1: 1 path") && external.contains("calls 0x9000/ctx1 at 0x1014/ctx1"), "{external}");
+    let unreached = reach(&index, "--call-paths", "Leaf\n0x9000/ctx1", None, None)?;
+    assert!(unreached.contains("the target has 1 known direct callers"), "{unreached}");
+    Ok(())
+}
+
+#[test]
+fn a_depth_limit_counts_each_unvisited_callee_once_and_a_saturated_path_count_is_a_lower_bound() -> Result<(), String> {
+    let pc = |n: u64| Pc(0, 0x100 * n);
+    let node = |n: u64, targets: &[u64]| FunctionSummary {
+        calls: targets.iter().map(|&to| CallEdge { target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * n + to % 0x100), reads: None, location: None }).collect(),
+        ..function(pc(n), &format!("F{n}"), vec![])
+    };
+    // 1 -> {2, 3} -> 4: one callee beyond the limit, reached twice.
+    let mut diamond = make_index();
+    diamond.functions = vec![node(1, &[2, 3]), node(2, &[4]), node(3, &[4]), node(4, &[])];
+    let report = reach(&Index::read(wire(&diamond).as_slice())?, "--transitive-effects", "F1", Some(1), None)?;
+    assert!(report.contains("subtree: 2 functions reachable below it (deepest shortest path 1 calls); depth limit 1: 1 further callees not followed"), "{report}");
+
+    // 64 layers of two functions, every one calling both of the next layer: 2^64 shortest paths.
+    let mut layered = make_index();
+    let layer = |k: u64| [2 + 2 * k, 3 + 2 * k];
+    layered.functions.push(node(1, &layer(0)));
+    for k in 0..64 {
+        for n in layer(k) {
+            layered.functions.push(node(n, &if k == 63 { vec![200] } else { layer(k + 1).to_vec() }));
+        }
+    }
+    layered.functions.push(node(200, &[]));
+    let layered = Index::read(wire(&layered).as_slice())?;
+    let report = reach(&layered, "--call-paths", "F1\nF200", Some(65), Some(1))?;
+    assert!(report.contains("shortest length 65: at least 18446744073709551615 paths, showing 1"), "{report}");
+    assert_eq!(report.matches("  path ").count(), 1, "{report}");
+    // One layer fewer is counted exactly.
+    let report = reach(&layered, "--call-paths", "F2\nF200", Some(65), Some(1))?;
+    assert!(report.contains("shortest length 64: 9223372036854775808 paths, showing 1"), "{report}");
     Ok(())
 }

@@ -581,14 +581,26 @@ impl ValueAnalysis {
         let preserved = |reg| after_call
             .is_none_or(|(term, policy)| policy.preserves.is_some_and(|proof| proof(term, reg)));
         let edge_reg = |reg: RegId| {
+            let exported = returned.and_then(|values| values.get(reg));
             if !preserved(reg) {
-                let value = returned?.get(reg)?;
-                return Some(RegisterValue { value, alias: None });
+                return Some(RegisterValue { value: exported?, alias: None });
             }
-            let mut current = *registers.get(&reg)?;
-            current.value = self.register_value(env, current, facts);
-            current.alias = current.alias.filter(|&id| self.live_in(id, to));
-            (!is_top(current.value) || current.alias.is_some()).then_some(current)
+            let mut current = registers.get(&reg).map(|&current| RegisterValue {
+                value: self.register_value(env, current, facts),
+                alias: current.alias.filter(|&id| self.live_in(id, to)),
+            });
+            // A register the callee keeps is still what it was, and is also what
+            // the callee proves at its returns: both hold on this edge.
+            if let Some(exported) = exported {
+                match &mut current {
+                    Some(kept) if kept.value.width() == exported.width() => {
+                        kept.value = kept.value.intersect(exported).unwrap_or(kept.value);
+                    }
+                    Some(_) => {}
+                    None => current = Some(RegisterValue { value: exported, alias: None }),
+                }
+            }
+            current.filter(|current| !is_top(current.value) || current.alias.is_some())
         };
         let next_relations = |work: &mut RelationWork| {
             relations.on_edge(
@@ -996,6 +1008,12 @@ pub(crate) fn return_values(
     for (n, body) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
         let Some(state) = ranges.exits[n].as_ref() else { continue };
+        // The machine continues past an instruction the lifter did not model.
+        if matches!(body.term, Term::TrapExit(TrapReason::Unimplemented))
+            || body.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented)))
+        {
+            return ReturnValues::default();
+        }
         match body.term {
             Term::Return(_) => {}
             Term::IndirectJump { .. } => {

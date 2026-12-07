@@ -14,6 +14,7 @@ arch-mips = { path = "../lifters/arch-mips" }
 ir-analysis = { path = "../ir-analysis" }
 ir-cranelift = { path = "../ir-cranelift" }
 ir-eval = { path = "../ir-eval" }
+ir-index = { path = "../ir-index" }
 ir-lean = { path = "../ir-lean" }
 ir-passes = { path = "../ir-passes" }
 ir-sat = { path = "../ir-sat" }

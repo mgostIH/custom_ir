@@ -110,20 +110,26 @@ impl ArgumentUse {
 }
 
 /// The origin a non-constant argument place names, keyed without its site
-/// count or index bounds, and those bounds. A word sum with no single logical
-/// displacement, and an index over a register or frame base, name none.
+/// count or index bounds, and those bounds. A sum made in a sign-extended
+/// word keeps that word's width; one with a displacement outside the word as
+/// well has no single form, and an index over a register or frame base names
+/// none.
 fn origin(place: Place) -> Option<(ArgumentOrigin, Option<(u64, u64)>)> {
-    let key = |kind, base, register, offset: i64| ArgumentOrigin {
-        kind, base, register, offset, stride: place.stride.map_or(0, |stride| stride.step), bounds: None, sites: 0,
+    let word = match place.arithmetic {
+        AddressArithmetic::Native => 0,
+        AddressArithmetic::SignExtended { word, outer_offset: 0 } => word.bits(),
+        AddressArithmetic::SignExtended { .. } => return None,
+    };
+    let key = |kind, base, register| ArgumentOrigin {
+        kind, base, register, offset: place.offset, stride: place.stride.map_or(0, |stride| stride.step), word, bounds: None, sites: 0,
     };
     let bounds = place.stride.and_then(|stride| stride.index_bounds);
-    let offset = place.arithmetic.object_offset(place.offset);
     Some((match (place.base, place.stride) {
-        (RegionBase::Loaded(cell), None) => key(OriginKind::LoadedWord, cell.address, 0, offset?),
-        (RegionBase::Loaded(cell), Some(_)) => key(OriginKind::CellElement, cell.address, 0, offset?),
-        (RegionBase::Global(address), Some(_)) => key(OriginKind::GlobalElement, address, 0, offset?),
-        (RegionBase::Register(reg), None) => key(OriginKind::CallerParameter, 0, reg.0, offset?),
-        (RegionBase::Stack, None) => key(OriginKind::CallerFrame, 0, 0, 0),
+        (RegionBase::Loaded(cell), None) => key(OriginKind::LoadedWord, cell.address, 0),
+        (RegionBase::Loaded(cell), Some(_)) => key(OriginKind::CellElement, cell.address, 0),
+        (RegionBase::Global(address), Some(_)) => key(OriginKind::GlobalElement, address, 0),
+        (RegionBase::Register(reg), None) => key(OriginKind::CallerParameter, 0, reg.0),
+        (RegionBase::Stack, None) => ArgumentOrigin { offset: 0, word: 0, ..key(OriginKind::CallerFrame, 0, 0) },
         (RegionBase::Global(_), None) | (RegionBase::Register(_) | RegionBase::Stack, Some(_))
         | (RegionBase::Parameter(_), _) => return None,
     }, bounds))
@@ -475,6 +481,21 @@ pub(super) fn summarize(
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: omitted {omitted} of {} delegated witnesses \
                 (per-function cap {MAX_DELEGATED_WITNESSES}; every field keeps one before any keeps two)", witnesses.len()));
         }
+        let selected = kept.len();
+        let delegated_accesses: Vec<_> = kept.into_iter().filter_map(|witness| {
+            Some(DelegatedAccess {
+                access: Access { source: source(sources, entry, Site::Term(witness.block)), ..delegated_geometry(witness)? },
+                block: witness.block.0,
+                callee: witness.callee.into(),
+                leaf: witness.leaf.function.into(),
+                leaf_site: witness.leaf.site,
+                leaf_source: witness.leaf.source.map(Pc::from),
+            })
+        }).collect();
+        if delegated_accesses.len() != selected {
+            diagnostics.push(format!("{VIA_CALL_TRUNCATED}: omitted {} delegated witnesses whose coordinate has no index form \
+                (a word sum without a single field displacement)", selected - delegated_accesses.len()));
+        }
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
@@ -491,16 +512,7 @@ pub(super) fn summarize(
             // Every diagnostic recorded so far is a via_call truncation note.
             delegation_truncated: !diagnostics.is_empty(),
             diagnostics,
-            delegated_accesses: kept.into_iter().filter_map(|witness| {
-                Some(DelegatedAccess {
-                    access: Access { source: source(sources, entry, Site::Term(witness.block)), ..delegated_geometry(witness)? },
-                    block: witness.block.0,
-                    callee: witness.callee.into(),
-                    leaf: witness.leaf.function.into(),
-                    leaf_site: witness.leaf.site,
-                    leaf_source: witness.leaf.source.map(Pc::from),
-                })
-            }).collect(),
+            delegated_accesses,
             returns: returned.map_or_else(Vec::new, |values| {
                 values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
             }),
