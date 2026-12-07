@@ -127,14 +127,7 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
     let address = Address { context: LONG, pc: 0x1000 };
     let lifted = X86.lift(Window { address, bytes: &[0xc3] })?;
     assert_eq!(recover(&lifted.function, &SYSV)?.machine_returns.len(), 1);
-    for (delta, written, advance, context) in [
-        (8, "", 8, 0),
-        (0, "write_mem[bv64, le, align=8] %slot, 1:bv64", 8, 0),
-        (0, "write_mem[bv64, le, align=8] %unknown, 1:bv64", 8, 0),
-        (0, "", 0, 0),
-        (0, "", 8, 1),
-    ] {
-        let f = parse(&format!("fn @not_ret(%unknown: bv64) -> () {{
+    let body = |delta, written: &str, advance, context| parse(&format!("fn @not_ret(%unknown: bv64) -> () {{
             entry:
               %sp: bv64 = read_reg[4, bv64]
               %slot: bv64 = add %sp, {delta}:bv64
@@ -143,9 +136,21 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
               %next: bv64 = add %sp, {advance}:bv64
               write_reg[4, bv64] %next
               indirect_jump {context}:bv32, %target
-        }}"))?;
+        }}"));
+    for (delta, written, advance, context) in [
+        (8, "", 8, 0),
+        (0, "write_mem[bv64, le, align=8] %slot, 1:bv64", 8, 0),
+        (0, "", 0, 0),
+        (0, "", 8, 1),
+    ] {
+        let f = body(delta, written, advance, context)?;
         assert!(recover(&f, &SYSV)?.machine_returns.is_empty(), "{f}");
     }
+    // The slot the call pushed is private under the frame contract: a store
+    // through an unrelated pointer leaves it. Without that contract it may not.
+    let f = body(0, "write_mem[bv64, le, align=8] %unknown, 1:bv64", 8, 0)?;
+    assert_eq!(recover(&f, &SYSV)?.machine_returns.len(), 1, "{f}");
+    assert!(recover_with_contract(&f, &SYSV, FrameContract::StrictFlatMemory)?.machine_returns.is_empty(), "{f}");
     Ok(())
 }
 

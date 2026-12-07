@@ -12,6 +12,7 @@ use std::{
 
 pub mod check;
 mod diff;
+pub mod elf;
 mod emit;
 pub mod format;
 pub mod inspect;
@@ -27,6 +28,8 @@ Usage: custom-ir <COMMAND> [OPTIONS]
 
 Commands:
   inspect  GBA/Emerald or fixture inspection, whole-image indexing and index queries
+  elf      Inspect or index a Linux x86-64 ELF64 executable: custom-ir elf PATH [inspect options]
+           (the same as custom-ir inspect --elf PATH ...)
   query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
            (the same as custom-ir inspect --query-index INDEX ...)
   diff     Compare two whole-image index snapshots without lifting
@@ -57,6 +60,12 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match command.as_ref().map(|c| (c.to_str(), c)) {
         None | Some((Some("help" | "--help" | "-h"), _)) => help(rest.first()),
         Some((Some("inspect"), _)) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
+        Some((Some("elf"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("elf"), _)) => finish("elf", strings(rest).and_then(|args| {
+            let (path, options) = args.split_first().expect("a first argument");
+            let args = ["--elf".to_owned(), path.clone()].into_iter().chain(options.iter().cloned());
+            stdout(|out| inspect::run_to(args, out))
+        })),
         Some((Some("query"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
             help(Some(&OsString::from("query")))
         }
@@ -112,7 +121,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 fn help(command: Option<&OsString>) -> ExitCode {
     let text = match command.map(|c| (c.to_str(), c)) {
         None => USAGE,
-        Some((Some("inspect"), _)) => {
+        Some((Some("inspect" | "elf"), _)) => {
             return finish("help", stdout(|out| inspect::run_to(["--help".to_owned()].into_iter(), out)));
         }
         Some((Some("query"), _)) => {

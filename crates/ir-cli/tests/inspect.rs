@@ -94,7 +94,7 @@ fn option_diagnostics_are_specific() {
         (&["--view", "canonical", "--mem2reg"], "requires --view clean"),
         (&["--mem2reg", "--view", "guided"], "requires --view clean"),
         (&["--index-private-stack-values", "--real"], "requires --index-all"),
-        (&["--real", "--entry", "0x100000000"], "32-bit hexadecimal"),
+        (&["--real", "--entry", "0x100000000"], "a GBA --entry is a 32-bit address"),
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
         (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),

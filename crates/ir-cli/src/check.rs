@@ -38,7 +38,8 @@ use ir_sat::{
 };
 
 pub const USAGE: &str = "\
-Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 --rom FILE --entry ADDR) QUERY... [OPTIONS]
+Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 --rom FILE --entry ADDR
+                        | --elf FILE (--symbol NAME | --entry ADDR) [--base HEX]) QUERY... [OPTIONS]
 
 Decide properties of one function at block terminators and sink sites, using the
 bounded SAT/SMT path projection from entry, with cutpoint induction for supported
@@ -49,7 +50,10 @@ Where a query takes a value %V it also takes a register REG, meaning the value R
 at the terminator of bbN: regN, or with --real an ABI name (r0..r12, sp, lr, pc, n, z, c,
 v, t). It resolves to the last write (or an unoverwritten read) of REG in bbN or in its
 single non-call predecessors; otherwise the query fails, naming the register.
---emit-ir prints the checked function (with --real, register accesses carry ABI names).
+--emit-ir prints the checked function (with --real, --n64 or --elf, register accesses carry ABI names).
+--elf checks one function of a Linux x86-64 ELF64 executable under the loader model of
+custom-ir elf (relocated read-only and RELRO bytes are immutable tables; --base places a
+position-independent executable; --symbol takes an exact name or the one name containing it).
 
 Queries (repeatable):
   --reach bbN              reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
@@ -155,6 +159,7 @@ enum Source<'a> {
     Ir(&'a Path),
     Real { checkout: Option<PathBuf>, root: ElfRoot<'a> },
     N64 { rom: &'a Path, entry: &'a str, project: Option<&'a Path>, aligned: bool },
+    Elf { path: &'a Path, root: ElfRoot<'a>, base: Option<u64> },
 }
 
 struct Options<'a> {
@@ -270,6 +275,37 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<Outcome,S
             let image = ReadOnlyImage::new(&[])?;
             let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
             let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
+                prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
+                windows: Vec::new(), trampolines: BTreeMap::new() };
+            report(out, options, &subject)
+        }
+        Source::Elf { path, root, base } => {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let image = crate::elf::Executable::load(&bytes, *base)?;
+            let entry = match *root {
+                ElfRoot::Entry(pc) => Address { context: arch_x86::LONG, pc },
+                ElfRoot::Symbol(name) => {
+                    let exact: Vec<_> = image.functions.iter().filter(|(_, (n, _))| n == name).map(|(&at, _)| at).collect();
+                    let found: Vec<_> = if exact.is_empty() {
+                        image.functions.iter().filter(|(_, (n, _))| n.contains(name)).map(|(&at, _)| at).collect()
+                    } else { exact };
+                    match found.as_slice() {
+                        [at] => *at,
+                        [] => return Err(format!("no function symbol named or containing {name:?}")),
+                        many => return Err(format!("{} function symbols contain {name:?}; give the whole name or --entry", many.len())),
+                    }
+                }
+            };
+            let spans = image.readonly();
+            let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+            let limit = image.extent(entry).map(|length| entry.pc.saturating_add(length));
+            let limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
+            let mut discovered = discover::discover(&[entry], &arch_x86::SYSV, &spans, limits, |at| image.decode(at, limit, &lifter), None)?;
+            let f = discovered.functions.remove(&entry).ok_or("no lifted root function")?;
+            let readonly = ReadOnlyImage::new(&spans)?;
+            let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(&arch_x86::SYSV), options.ordinary_ram)?;
+            let name = image.functions.get(&entry).map_or_else(|| format!("{:#x}", entry.pc), |(name, _)| name.clone());
+            let subject = Subject { label: format!("x86-64 ELF {name}@{:#x} sha1={}", entry.pc, image.digest),
                 prepared, names: None, inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
                 windows: Vec::new(), trampolines: BTreeMap::new() };
             report(out, options, &subject)
@@ -659,6 +695,7 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         Source::Ir(p) => (json!(p), json!(subject.prepared.function().name), "ir"),
         Source::Real { checkout, root } => (json!({"checkout":checkout}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "gba"),
         Source::N64 { rom, entry, project, .. } => (json!({"rom":rom,"project":project}), json!(entry), "mips"),
+        Source::Elf { path, root, base } => (json!({"elf":path,"base":base}), match root { ElfRoot::Symbol(s)=>json!(s), ElfRoot::Entry(n)=>json!(n) }, "x86"),
     };
     let record = json!({"format":"custom-ir-check-v2","subject":{"source":source,"label":subject.label,"entry":entry,"isa":isa},
         "view":if options.summaries.is_some() {"summary_l1"} else if options.inline_depth!=0 {"inlined_l1"} else if matches!(options.source,Source::Ir(_)) {"supplied_ir"} else {"canonical_l1"},
@@ -705,7 +742,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     for call in summarized { writeln!(out, "  {}", call.line).map_err(w)?; }
     for call in retained { writeln!(out, "  {call}").map_err(w)?; }
     let arch: Option<&dyn Lifter> = match options.source {
-        Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300), Source::Ir(_) => None,
+        Source::Real { .. } => Some(&Gba), Source::N64 { .. } => Some(&Vr4300), Source::Elf { .. } => Some(&arch_x86::X86), Source::Ir(_) => None,
     };
     let entry = |w: &Witness| witness_entry(w, arch);
     if options.emit_ir {
@@ -721,7 +758,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         Query::Sink(s) => matches!(*s, "block:return" | "indirect"),
     });
     let strict_frame = if needs_returns && frame.is_none() {
-        let abi = match options.source { Source::Real { .. } => Some(&AAPCS), Source::N64 { .. } => Some(&O32), Source::Ir(_) => None };
+        let abi = match options.source { Source::Real { .. } => Some(&AAPCS), Source::N64 { .. } => Some(&O32), Source::Elf { .. } => Some(&arch_x86::SYSV), Source::Ir(_) => None };
         abi.map(|abi| ir_analysis::frame::recover_with_contract(function, abi, ir_analysis::frame::FrameContract::StrictFlatMemory)).transpose()?
     } else { None };
     let returns = frame.or(strict_frame.as_ref());
@@ -1122,6 +1159,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
     }
     let mut args = args.iter().map(AsRef::as_ref);
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
+    let (mut elf, mut base) = (None, None);
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
     let mut ordinary_ram = false;
     let (mut n64, mut rom, mut entry, mut project, mut aligned, mut json) = (false, None, None, None, false, false);
@@ -1133,6 +1171,11 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
             "--ir" => ir = Some(Path::new(value()?)),
             "--real" => real = true,
             "--n64" => n64 = true,
+            "--elf" => elf = Some(Path::new(value()?)),
+            "--base" => {
+                let raw = value()?;
+                base = Some(u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).map_err(|_| format!("bad load base {raw:?}"))?);
+            }
             "--rom" => rom = Some(Path::new(value()?)), "--entry" => entry = Some(value()?),
             "--project" => project = Some(Path::new(value()?)),
             "--assume-aligned-loads" => aligned = true,
@@ -1171,11 +1214,23 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, String> {
         }
     }
     let source = if n64 {
-        if ir.is_some() || real || symbol.is_some() || dir.is_some() || summaries.is_some() || inline_depth != 0 {
-            return Err("--n64 cannot combine GBA or IR options".into());
+        if ir.is_some() || real || symbol.is_some() || dir.is_some() || summaries.is_some() || inline_depth != 0 || elf.is_some() {
+            return Err("--n64 cannot combine GBA, ELF or IR options".into());
         }
         Source::N64 { rom: rom.ok_or("--n64 needs --rom")?, entry: entry.ok_or("--n64 needs --entry")?, project, aligned }
+    } else if let Some(path) = elf {
+        if ir.is_some() || real || dir.is_some() || summaries.is_some() || inline_depth != 0 || rom.is_some() || project.is_some() || aligned {
+            return Err("--elf cannot combine GBA, N64 or IR options, --callee-summary or --inline-depth".into());
+        }
+        let root = match (symbol, entry) {
+            (Some(symbol), None) => ElfRoot::Symbol(symbol),
+            (None, Some(s)) => ElfRoot::Entry(s.strip_prefix("0x").map_or_else(|| s.parse(), |hex| u64::from_str_radix(hex, 16))
+                .map_err(|_| format!("bad entry {s:?}"))?),
+            _ => return Err("--elf requires one --symbol NAME or --entry ADDR".into()),
+        };
+        Source::Elf { path, root, base }
     } else {
+        if base.is_some() { return Err("--base places an --elf executable".into()); }
         if rom.is_some() || project.is_some() || aligned { return Err("--rom/--project/--assume-aligned-loads need --n64".into()); }
         if entry.is_some() && (!real || symbol.is_some()) { return Err("choose one --symbol or --entry with --real".into()); }
         match (ir, real, symbol) {

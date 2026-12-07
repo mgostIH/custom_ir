@@ -16,7 +16,7 @@ pub use webs::ScopedSlot;
 
 /// The ABI assumption behind prologue spill isolation (see [`FrameContract::AbiPrivateLocals`]).
 pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the caller's prologue \
-    return-address or callee-saved spill slots through an unrelated lower-local pointer";
+    return-address or callee-saved spill slots, or the return address its call pushed, through an unrelated lower-local pointer";
 
 /// Whether a body may stand in for the code a call reaches and end in a bare
 /// `ret`: only where the ABI's machine return leaves the stack pointer where
@@ -56,6 +56,9 @@ pub enum FrameContract {
     /// region, every other slot escapes but the spill slots stay private. Any
     /// other publication, an inexact stack address, a published address at or
     /// above the lowest spill, or a missing spill region taints every slot.
+    /// Where the call pushes the return address, its slot `[entry SP, entry
+    /// SP + pointer)` is private in the same way: unrelated stores leave it,
+    /// and so do exact arguments strictly below entry SP.
     #[default]
     AbiPrivateLocals,
     /// Do not assume frame isolation: a call or unclassified store may alias any slot.
@@ -1084,15 +1087,21 @@ fn recover_inner(
         }
     }
     // Published arguments taint every slot except proved prologue spills
-    // strictly above all of them; otherwise every slot escapes.
+    // strictly above all of them; otherwise every slot escapes. Where the
+    // call pushes the return address, its slot at entry SP is as private as
+    // a prologue spill: arguments strictly below it leave it alone.
     let spills = (!exposure.all && !exposure.arguments.is_empty())
         .then(|| prologue_spills(f, abi, &frame.slots))
         .flatten()
         .filter(|&(low, _)| exposure.arguments.iter().all(|&offset| offset < low));
-    exposure.all |= !exposure.arguments.is_empty() && spills.is_none();
+    let return_slot = (contract == FrameContract::AbiPrivateLocals && matches!(abi.return_address, ReturnAddress::Stack { .. })
+        && exposure.arguments.iter().all(|&offset| offset < 0)).then_some((0, abi.pointer_width));
+    exposure.all |= !exposure.arguments.is_empty() && spills.is_none() && return_slot.is_none();
     for (key, slot) in &mut frame.slots {
-        let argument = spills.as_ref().is_some_and(|(_, spills)| !spills.contains(key));
-        if argument || exposure.aliases(slot) {
+        let returned = Some(*key) == return_slot && slot.kind == SlotKind::Incoming;
+        let argument = !exposure.arguments.is_empty() && !returned
+            && spills.as_ref().is_none_or(|(_, spills)| !spills.contains(key));
+        if argument || if returned { exposure.all } else { exposure.aliases(slot) } {
             slot.lifetime = SlotLifetime::Escaping;
         }
     }

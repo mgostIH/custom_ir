@@ -10,6 +10,7 @@ use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
 
 mod dossier;
+mod executable;
 pub mod fixture;
 mod hybrid;
 mod index;
@@ -283,6 +284,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }),
         Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
         Source::Rom(path) => rom::run(&path, &mut options, out),
+        Source::Elf(path) => executable::run(&path, &mut options, out),
         Source::Hardware { traces } => {
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }

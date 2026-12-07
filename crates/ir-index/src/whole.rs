@@ -501,6 +501,14 @@ fn collect_catalog(
         let mut item = CatalogEntry::new(entry, name);
         let start = Instant::now();
         match load(entry) {
+            // A callee the image holds no bytes for (an import bound outside it, a
+            // constant that is no code address) is an external target of its
+            // callers' edges, not a function whose analysis failed.
+            Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && !found.functions.contains_key(&entry)
+                && found.diagnostics.iter().any(|d| d.function == entry && d.source == entry && d.kind == DiagnosticKind::Unavailable) =>
+            {
+                continue;
+            }
             Ok(found) => {
                 item.catalog(entry, &found, limits.max_blocks_per_function, guarded.abi);
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {

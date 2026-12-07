@@ -774,6 +774,12 @@ impl<'a> Names<'a> {
             .or_else(|| self.stored.function_entry_name(entry))
     }
 
+    /// The name of a zero-size image label at exactly `address` (an import).
+    /// Only a target without a row or human name is looked up.
+    fn label_at(&self, address: u64) -> Option<&'a str> {
+        self.objects.iter().find(|o| o.base == address && o.size == 0).map(|o| o.name.as_str())
+    }
+
     fn function_entries(&self) -> impl Iterator<Item = Pc> + '_ {
         self.overlay.into_iter().chain([self.stored]).flat_map(|a| a.functions.iter().map(|entry| entry.address))
             .chain(self.project.into_iter().flat_map(|p| p.entries.keys().copied().map(Pc::from)))
@@ -813,6 +819,9 @@ impl fmt::Display for FnName<'_, '_> {
             Ok(())
         } else if let Some(function) = self.1 && !function.name.is_empty() {
             write!(out, "{}@{}", function.name, self.2)
+        } else if let Some(label) = self.0.label_at(self.2.1) {
+            // A target with no row, named by a label of the image (an import).
+            write!(out, "{label}@{}", self.2)
         } else {
             write!(out, "{}", self.2)
         }
