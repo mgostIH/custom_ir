@@ -1,5 +1,5 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_x86::{LONG, MXCSR, RIP, X86, assume_canonical_memory_and_control_targets};
+use arch_x86::{GP, LONG, MXCSR, RIP, X86, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 
@@ -112,6 +112,24 @@ fn check_trap(exec: &Executable<'_>, mut state: State) -> Result<(), String> {
     );
     assert_eq!(state.traps, [TrapReason::Unimplemented]);
     assert!(state.writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn canonical_address_assumptions_do_not_omit_xmm_alignment_faults() -> Result<(), String> {
+    let bytes = &[0x66, 0x0f, 0x6f, 0x00]; // MOVDQA xmm0, [rax]
+    let window = Window { address: Address { context: LONG, pc: PC }, bytes };
+    for lifted in [
+        X86.lift(window)?,
+        assume_canonical_memory_and_control_targets().lift(window)?,
+    ] {
+        let mut state = State::new(UPPER, SRC_UPPER, RESET);
+        state.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, 1));
+        let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut state, 256)?;
+        assert_eq!(exit, Exit::Trap(GP));
+        assert_eq!(state.traps, [GP]);
+        assert!(state.writes.is_empty());
+    }
     Ok(())
 }
 
@@ -423,13 +441,10 @@ fn unmodeled_inputs_and_controls_trap_without_writes_in_l0_and_l1() -> Result<()
 }
 
 #[test]
-fn non_legacy_xmm_and_memory_forms_are_explicitly_unsupported() -> Result<(), String> {
+fn non_legacy_xmm_forms_are_explicitly_unsupported() -> Result<(), String> {
     for code in [
         &[0x0f, 0xef, 0xc1][..],   // PXOR mm0, mm1
         &[0xc5, 0xf9, 0xef, 0xc1], // VPXOR xmm0, xmm0, xmm1
-        &[0x66, 0x0f, 0x6f, 0x00], // MOVDQA xmm0, [rax]
-        &[0xf3, 0x0f, 0x7f, 0x00], // MOVDQU [rax], xmm0
-        &[0xf2, 0x0f, 0x58, 0x00], // ADDSD xmm0, [rax]
     ] {
         let lifted = lift(code)?;
         assert_eq!(lifted.len, code.len());

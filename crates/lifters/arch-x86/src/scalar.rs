@@ -31,7 +31,7 @@ pub(super) fn write_szp(b: &mut Builder, v: Val) {
     b.write(PF, even);
 }
 
-fn write_af(b: &mut Builder, a: Val, rhs: Val, result: Val) {
+pub(super) fn write_af(b: &mut Builder, a: Val, rhs: Val, result: Val) {
     let xor = if matches!(a, Val::Imm(_, 0)) {
         rhs
     } else {
@@ -201,7 +201,13 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             return Ok(false);
         };
         b.jump(target);
-    } else if m != M::Nop {
+    } else if m == M::Int3 {
+        b.terminate(crate::BP);
+    } else if m == M::Ud2 {
+        b.terminate(crate::UD);
+    } else if m == M::Hlt {
+        b.terminate(crate::GP);
+    } else if !matches!(m, M::Nop | M::Endbr64 | M::Pause) {
         return Ok(false);
     }
     Ok(true)

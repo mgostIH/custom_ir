@@ -1,14 +1,18 @@
-//! A flat 48-bit canonical x86-64 user-mode profile with legacy SSE2. Exceptions during
+//! A 48-bit canonical x86-64 user-mode profile with legacy SSE. Exceptions during
 //! memory translation remain host events. Unsupported encodings trap before architectural writes.
 use arch_common::{Lifted, Lifter, RegDesc, Window};
 use build::Builder;
-use iced_x86::{Decoder, DecoderOptions, EncodingKind};
+use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Mnemonic as M, OpKind};
 use ir_core::{ast::*, provenance::*};
 mod build;
+mod float;
+mod integer;
+mod packed;
 mod scalar;
 mod shift;
 mod simd;
 mod stack;
+mod strings;
 
 /// Lossless x86-64 lifter. Use this to retain the original L0 and byte provenance.
 pub struct X86;
@@ -56,16 +60,33 @@ pub const ZF: RegId = RegId(20);
 pub const SF: RegId = RegId(21);
 pub const OF: RegId = RegId(22);
 pub const MXCSR: RegId = RegId(23);
+/// RFLAGS direction flag, used by string instructions.
+pub const DF: RegId = RegId(24);
+/// Linear-address base of the FS segment.
+pub const FS_BASE: RegId = RegId(25);
+/// Linear-address base of the GS segment.
+pub const GS_BASE: RegId = RegId(26);
+/// User-mode general-protection exception (#GP).
 pub const GP: TrapReason = TrapReason::Arch(2);
 pub const RSP: RegId = RegId(4);
 pub const fn canonical(address: u64) -> bool {
     ((address << 16) as i64 >> 16) as u64 == address
 }
+/// Stack-segment exception (#SS).
 pub const SS: TrapReason = TrapReason::Arch(3);
+/// Breakpoint exception (#BP).
+pub const BP: TrapReason = TrapReason::Arch(4);
+/// Invalid-opcode exception (#UD).
+pub const UD: TrapReason = TrapReason::Arch(5);
+/// Divide error (#DE), including quotient overflow.
+pub const DE: TrapReason = TrapReason::Arch(6);
 
 /// One ordered `ReadInput` supplies architecturally undefined status bits in
 /// their RFLAGS positions. A host may reject the request instead of choosing.
 pub const UNDEFINED_FLAGS: u32 = 0;
+
+/// Ordered input for an architecturally undefined integer result.
+pub const UNDEFINED_RESULT: u32 = 1;
 
 /// Integer/pointer SysV AMD64 register convention; floating-point argument classification
 /// requires source-level aggregate information and is not inferred by this preset.
@@ -111,6 +132,9 @@ impl Lifter for X86 {
             0..=16 => (Width::B64, NAMES[id.0 as usize]),
             17..=22 => (Width::B1, NAMES[id.0 as usize]),
             23 => (Width::B32, "mxcsr"),
+            24 => (Width::B1, "df"),
+            25 => (Width::B64, "fs_base"),
+            26 => (Width::B64, "gs_base"),
             32..=47 => (Width::new(128)?, XMM[id.0 as usize - 32]),
             _ => return None,
         };
@@ -147,16 +171,25 @@ impl Lifter for CanonicalAssumptions {
         let mut b = Builder::new(i.next_ip(), *self);
         let supported =
             i.encoding() == EncodingKind::Legacy
-                && !i.has_lock_prefix()
+                && (!i.has_lock_prefix()
+                    || (i.op0_kind() == OpKind::Memory
+                        && matches!(
+                            i.mnemonic(),
+                            M::Add | M::Adc | M::And | M::Or | M::Xor | M::Sub
+                                | M::Sbb | M::Inc | M::Dec | M::Neg | M::Not | M::Bts
+                                | M::Btr | M::Btc | M::Xadd | M::Xchg | M::Cmpxchg
+                        )))
                 && (|| -> Result<bool, String> {
                     Ok(scalar::lift(&mut b, &i)?
+                        || integer::lift(&mut b, &i)?
                         || stack::lift(&mut b, &i)?
+                        || strings::lift(&mut b, &i)?
                         || simd::lift(&mut b, &i)?)
                 })() == Ok(true);
-        // A successful direct call has one final taken exit after all memory and
+        // A successful call has one final taken exit after all memory and
         // canonical-address guards. Never attach metadata to a rejected encoding.
         let direct_call = (supported
-            && i.code() == iced_x86::Code::Call_rel32_64
+            && i.code() == Code::Call_rel32_64
             && canonical(i.near_branch_target()))
         .then(|| arch_common::DirectCall {
             block: b.current_block(),
@@ -169,6 +202,14 @@ impl Lifter for CanonicalAssumptions {
                 pc: i.next_ip(),
             },
         });
+        let computed_call = (supported && i.code() == Code::Call_rm64)
+            .then(|| arch_common::ComputedCall {
+                block: b.current_block(),
+                resume: Address {
+                    context: LONG,
+                    pc: i.next_ip(),
+                },
+            });
         let function = Function {
             name: format!("x86_{:016x}", w.address.pc),
             params: vec![],
@@ -192,6 +233,8 @@ impl Lifter for CanonicalAssumptions {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call))
+        Ok(Lifted::new(function, provenance, len)
+            .with_direct_call(direct_call)
+            .with_computed_call(computed_call))
     }
 }

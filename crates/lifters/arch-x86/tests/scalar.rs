@@ -62,6 +62,34 @@ fn set(bus: &mut Bus, r: RegId, n: u64) {
         .regs
         .insert(r, Bits::from_u64(X86.register(r).expect("reg").width, n));
 }
+
+#[test]
+fn rep_movsb_commits_only_successful_iterations_before_a_fault() -> Result<(), String> {
+    let unit = code(&[0xf3, 0xa4])?;
+    let optimized = ir_passes::optimize_with_contract(
+        &unit.function,
+        ir_core::memory::MemoryContract::PreciseFaults,
+    )?;
+    for function in [&unit.function, &optimized] {
+        let mut b = env();
+        let (rcx, rsi, rdi) = (RegId(1), RegId(6), RegId(7));
+        set(&mut b, DF, 0);
+        set(&mut b, RIP, BASE);
+        set(&mut b, rcx, 2);
+        set(&mut b, rsi, BASE);
+        set(&mut b, rdi, BASE + 127);
+        b.ram.bytes[..2].copy_from_slice(&[0x12, 0x34]);
+        let result = Executable::new(function)?.start(&[])?.run(&mut b, 256);
+        assert!(result.is_err());
+        assert_eq!(b.ram.bytes[127], 0x12);
+        assert_eq!(reg(&b, rsi), BASE + 1);
+        assert_eq!(reg(&b, rdi), BASE + 128);
+        assert_eq!(reg(&b, rcx), 1);
+        assert_eq!(reg(&b, RIP), BASE);
+    }
+    Ok(())
+}
+
 #[test]
 fn partial_register_writes_obey_rex_and_zero_extension() -> Result<(), String> {
     let mut b = env();
@@ -114,10 +142,33 @@ fn rip_relative_sib_and_address_size_override() -> Result<(), String> {
     assert_eq!(reg(&b, RegId(2)), 0xffff000000001024);
     Ok(())
 }
+
+#[test]
+fn segment_base_is_added_to_the_effective_offset_not_used_by_lea() -> Result<(), String> {
+    let mut b = env();
+    let rax = RegId(0);
+    set(&mut b, FS_BASE, 16);
+    b.ram.bytes[16..24].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    // mov rax, fs:[rip - 8], then lea rax, fs:[rip - 8]
+    run(&[0x64, 0x48, 0x8b, 0x05, 0xf8, 0xff, 0xff, 0xff], &mut b)?;
+    assert_eq!(reg(&b, rax), 0x0102_0304_0506_0708);
+    run(&[0x64, 0x48, 0x8d, 0x05, 0xf8, 0xff, 0xff, 0xff], &mut b)?;
+    assert_eq!(reg(&b, rax), BASE);
+
+    // The full GS base can itself push a stack-based access out of canonical range.
+    set(&mut b, GS_BASE, (1 << 47) - BASE);
+    set(&mut b, RSP, BASE);
+    assert_eq!(run(&[0x65, 0x8b, 0x04, 0x24], &mut b)?, Exit::Trap(GP));
+    assert_eq!(reg(&b, rax), BASE);
+    Ok(())
+}
+
 #[test]
 fn invalid_faulting_and_unsupported_instructions_are_distinct() -> Result<(), String> {
     let mut b = env();
     assert!(code(&[0x48, 0x8b]).is_err());
+    assert!(code(&[0xf0, 0x01, 0xc8]).is_err()); // lock add eax, ecx
+    assert!(code(&[0xf0, 0x39, 0x08]).is_err()); // lock cmp [rax], ecx
     for (r, bytes, reason) in [
         (RegId(0), &[0x8b, 0x00][..], GP),
         (RegId(4), &[0x8b, 0x04, 0x24][..], SS),
@@ -133,10 +184,6 @@ fn invalid_faulting_and_unsupported_instructions_are_distinct() -> Result<(), St
         run(&[0x0f, 0x05], &mut b)?,
         Exit::Trap(TrapReason::Unimplemented)
     ); // SYSCALL
-    assert_eq!(
-        run(&[0x64, 0x8b, 0x00], &mut b)?,
-        Exit::Trap(TrapReason::Unimplemented)
-    ); // FS-based load
     let unit = code(&[0x48, 0x01, 0xc8, 0xff])?;
     assert_eq!(unit.len, 3);
     for bundle in unit.provenance.values() {

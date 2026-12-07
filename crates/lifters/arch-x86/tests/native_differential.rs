@@ -1,7 +1,10 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use arch_common::{Lifter, Window};
-use arch_x86::{AF, CF, LONG, MXCSR, OF, PF, RIP, SF, UNDEFINED_FLAGS, X86, ZF};
+use arch_x86::{
+    AF, CF, DF, FS_BASE, GS_BASE, LONG, MXCSR, OF, PF, RIP, SF, UNDEFINED_FLAGS, UNDEFINED_RESULT,
+    X86, ZF,
+};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 use std::{
@@ -10,6 +13,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    os::unix::process::ExitStatusExt,
     process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -36,17 +40,20 @@ const P: u64 = 1 << 2;
 const A: u64 = 1 << 4;
 const Z: u64 = 1 << 6;
 const S: u64 = 1 << 7;
+const D: u64 = 1 << 10;
 const O: u64 = 1 << 11;
 const STATUS: u64 = C | P | A | Z | S | O;
-const FLAGS: [(RegId, u64); 6] = [(CF, C), (PF, P), (AF, A), (ZF, Z), (SF, S), (OF, O)];
+const FLAGS: [(RegId, u64); 7] = [(CF, C), (PF, P), (AF, A), (ZF, Z), (SF, S), (DF, D), (OF, O)];
 const XMM_WIDTH: Width = Width::new(128).expect("valid XMM width");
 const PC: u64 = 0x1000;
 const SANDBOX: u64 = 0x2000_0000;
+const NATIVE_GS_BASE: u64 = SANDBOX + 16;
 const XMM: usize = 16 * 8;
 const RFLAGS: usize = XMM + 16 * 16;
 const CSR: usize = RFLAGS + 8;
 const MEM: usize = CSR + 8;
-const STATE: usize = MEM + 16;
+const MEM_BYTES: usize = 32;
+const STATE: usize = MEM + MEM_BYTES;
 const STUB: usize = 32;
 const SEED: u64 = 0xa6c8_d331_921e_6f05;
 
@@ -78,12 +85,21 @@ enum Input {
         memory: bool,
     },
     BitTest(u8),
+    Scan(u8),
+    Cmpxchg,
+    DoubleShift { width: u8, count: u8, cl: bool },
+    Bswap16,
+    PackedCount(u8),
+    Pack(u8),
     Fp {
         format: FpFormat,
         unary: bool,
         same: bool,
     },
-    FpToInt(FpFormat),
+    FpConvert(FpFormat),
+    FpFromInt,
+    String { size: u64, movs: bool, repeat: bool, addr32: bool, fs: bool },
+    Segment { addr32: bool },
 }
 
 struct Op {
@@ -107,6 +123,37 @@ fn op(mnemonic: &str, operands: &str, undefined: u64) -> Op {
 fn operations() -> (Vec<Op>, Vec<&'static str>) {
     let mut ops = Vec::new();
     let mut unavailable = Vec::new();
+    for m in ["endbr64", "pause", "cld", "std"] {
+        ops.push(op(m, "", 0));
+    }
+    for (suffix, size) in [("b", 1), ("w", 2), ("d", 4), ("q", 8)] {
+        for (m, movs) in [("movs", true), ("stos", false)] {
+            for (prefix, repeat, addr32) in [
+                ("", false, false), ("rep ", true, false),
+                ("addr32 ", false, true), ("addr32 rep ", true, true),
+            ] {
+                ops.push(Op {
+                    memory: true,
+                    input: Input::String { size, movs, repeat, addr32, fs: false },
+                    ..op(&format!("{prefix}{m}{suffix}"), "", 0)
+                });
+            }
+        }
+    }
+    for (m, operands, addr32) in [
+        ("mov", "rax, qword ptr fs:[r15]", false),
+        ("mov", "qword ptr gs:[r15], rax", false),
+        ("mov", "r9d, dword ptr fs:[r15d+32]", true),
+        ("lea", "rax, fs:[r15+8]", false),
+        ("lock add", "qword ptr gs:[r15], rax", false),
+    ] {
+        ops.push(Op { input: Input::Segment { addr32 }, ..op(m, operands, 0) });
+    }
+    ops.push(Op {
+        memory: true,
+        input: Input::String { size: 1, movs: true, repeat: true, addr32: true, fs: true },
+        ..op("fs addr32 rep movsb", "", 0)
+    });
     for (width, a, b, ext, size) in REGS {
         let mem = format!("{size} ptr [r15]");
         for m in [
@@ -124,6 +171,9 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                 format!("{ext}, {ext}"),
             ] {
                 ops.push(op(m, &operands, undefined));
+            }
+            if !matches!(m, "cmp" | "test") {
+                ops.push(op(&format!("lock {m}"), &format!("{mem}, {ext}"), undefined));
             }
             if m != "test" {
                 ops.push(op(m, &format!("{ext}, {mem}"), undefined));
@@ -157,6 +207,7 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
             for dst in [a, ext, &mem] {
                 ops.push(op(m, dst, 0));
             }
+            ops.push(op(&format!("lock {m}"), &mem, 0));
             if width == 8 {
                 ops.push(op(m, "ah", 0));
                 ops.push(op(m, "spl", 0));
@@ -212,10 +263,29 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                 }
             }
         }
+        for m in ["xchg", "xadd", "cmpxchg"] {
+            for operands in [
+                format!("{a}, {ext}"),
+                format!("{b}, {ext}"),
+                format!("{ext}, {ext}"),
+                format!("{mem}, {ext}"),
+            ] {
+                ops.push(Op {
+                    input: if m == "cmpxchg" { Input::Cmpxchg } else { Input::Random },
+                    ..op(m, &operands, 0)
+                });
+            }
+            ops.push(Op {
+                input: if m == "cmpxchg" { Input::Cmpxchg } else { Input::Random },
+                ..op(&format!("lock {m}"), &format!("{mem}, {ext}"), 0)
+            });
+            if width == 8 {
+                ops.push(op(m, "ah, al", 0));
+            }
+        }
         for m in ["mul", "imul", "div", "idiv"] {
             for src in [b, &mem] {
                 ops.push(Op {
-                    unsupported: true,
                     input: if matches!(m, "div" | "idiv") {
                         Input::Divide {
                             width,
@@ -245,10 +315,7 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                     format!("{a}, {src}, -7"),
                     format!("{a}, {src}, 0x1234"),
                 ] {
-                    ops.push(Op {
-                        unsupported: true,
-                        ..op("imul", &operands, P | A | Z | S)
-                    });
+                    ops.push(op("imul", &operands, P | A | Z | S));
                 }
                 for cc in CC {
                     ops.push(op(&format!("cmov{cc}"), &format!("{a}, {src}"), 0));
@@ -270,7 +337,7 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                             P | A | S | O
                         };
                         ops.push(Op {
-                            unsupported: true,
+                            input: Input::Scan(width),
                             ..op(m, &format!("{a}, {src}"), undefined)
                         });
                     } else if !unavailable.contains(&m) {
@@ -278,21 +345,44 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                     }
                 }
             }
-            for dst in [a, &mem] {
-                for (src, input) in [("7", Input::Random), (b, Input::BitTest(width))] {
-                    // BT defines CF and preserves ZF; the other status flags are undefined.
-                    ops.push(Op {
-                        unsupported: true,
-                        input,
-                        ..op("bt", &format!("{dst}, {src}"), P | A | S | O)
-                    });
+            for m in ["bt", "bts", "btr", "btc"] {
+                // ZF is preserved; only CF is defined.
+                for dst in [a, &mem] {
+                    for (src, input) in [
+                        ("7", Input::Random), ("255", Input::Random), (b, Input::BitTest(width)),
+                    ] {
+                        let operands = format!("{dst}, {src}");
+                        ops.push(Op { input, ..op(m, &operands, P | A | S | O) });
+                        if dst == mem && m != "bt" {
+                            ops.push(Op {
+                                input,
+                                ..op(&format!("lock {m}"), &operands, P | A | S | O)
+                            });
+                        }
+                    }
                 }
             }
-            if width != 16 {
-                ops.push(Op {
-                    unsupported: true,
-                    ..op("bswap", a, 0)
-                });
+            ops.push(Op {
+                input: if width == 16 { Input::Bswap16 } else { Input::Random },
+                ..if width == 16 { op("data16 bswap", "eax", 0) } else { op("bswap", a, 0) }
+            });
+            for m in ["shld", "shrd"] {
+                for count in [0, 1, 2, width - 1, width, width + 1, 255] {
+                    let effective = count & if width == 64 { 63 } else { 31 };
+                    let undefined = if effective == 0 { 0 }
+                        else if effective > width { STATUS }
+                        else if effective == 1 { A }
+                        else { A | O };
+                    for dst in [a, &mem] {
+                        let immediate = count.to_string();
+                        for (src, cl) in [(&*immediate, false), ("cl", true)] {
+                            ops.push(Op {
+                                input: Input::DoubleShift { width, count, cl },
+                                ..op(m, &format!("{dst}, {b}, {src}"), undefined)
+                            });
+                        }
+                    }
+                }
             }
             for (m, src, src_size) in [
                 ("movzx", "bl", "byte"),
@@ -318,10 +408,108 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
             }
         }
     }
+    for m in ["cbw", "cwde", "cdqe", "cwd", "cdq", "cqo"] {
+        ops.push(op(m, "", 0));
+    }
     for cc in CC {
         for dst in ["al", "ah", "r9b", "byte ptr [r15]"] {
             ops.push(op(&format!("set{cc}"), dst, 0));
         }
+    }
+    for m in ["movaps", "movapd", "movdqa", "movups", "movupd", "movdqu"] {
+        ops.push(op(m, "xmm15, xmm1", 0));
+        let offset = if matches!(m, "movups" | "movupd" | "movdqu") { "+1" } else { "" };
+        let mem = format!("xmmword ptr [r15{offset}]");
+        ops.push(op(m, &format!("xmm15, {mem}"), 0));
+        ops.push(op(m, &format!("{mem}, xmm1"), 0));
+    }
+    for (m, gpr, mem) in [
+        ("movd", "r9d", "dword ptr [r15+1]"),
+        ("movq", "r9", "qword ptr [r15+1]"),
+        ("movss", "", "dword ptr [r15+1]"),
+        ("movsd", "", "qword ptr [r15+1]"),
+        ("movhps", "", "qword ptr [r15+1]"),
+        ("movhpd", "", "qword ptr [r15+1]"),
+        ("movlps", "", "qword ptr [r15+1]"),
+        ("movlpd", "", "qword ptr [r15+1]"),
+    ] {
+        ops.push(op(m, &format!("xmm15, {mem}"), 0));
+        ops.push(op(m, &format!("{mem}, xmm1"), 0));
+        if !gpr.is_empty() {
+            ops.push(op(m, &format!("xmm15, {gpr}"), 0));
+            ops.push(op(m, &format!("{gpr}, xmm1"), 0));
+        }
+        if matches!(m, "movq" | "movss" | "movsd") {
+            ops.push(op(m, "xmm15, xmm1", 0));
+            ops.push(op(m, "xmm15, xmm15", 0));
+        }
+    }
+    for m in ["movlhps", "movhlps"] {
+        ops.push(op(m, "xmm15, xmm1", 0));
+        ops.push(op(m, "xmm15, xmm15", 0));
+    }
+    for m in [
+        "xorps", "xorpd", "orps", "orpd", "andps", "andpd", "andnps", "andnpd",
+        "pxor", "por", "pand", "pandn", "paddb", "paddw", "paddd", "paddq", "psubb", "psubw",
+        "psubd", "psubq",
+    ] {
+        for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+            ops.push(op(m, &format!("xmm15, {src}"), 0));
+        }
+    }
+    for m in [
+        "pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpgtb", "pcmpgtw", "pcmpgtd",
+        "punpcklbw", "punpcklwd", "punpckldq", "punpcklqdq", "punpckhbw", "punpckhwd",
+        "punpckhdq", "punpckhqdq", "pmuludq", "packuswb", "packsswb", "packssdw",
+        "unpcklps", "unpcklpd", "unpckhps", "unpckhpd", "pminub", "pmaxub", "pminsw", "pmaxsw",
+        "paddusb", "paddusw", "psubusb", "psubusw", "pavgb", "pavgw",
+    ] {
+        for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+            ops.push(Op {
+                input: match m {
+                    "packuswb" | "packsswb" => Input::Pack(16),
+                    "packssdw" => Input::Pack(32),
+                    _ => Input::Random,
+                },
+                ..op(m, &format!("xmm15, {src}"), 0)
+            });
+        }
+    }
+    for m in ["pmovmskb", "movmskps", "movmskpd"] {
+        ops.push(op(m, "r9d, xmm15", 0));
+    }
+    for m in ["pshufd", "pshuflw", "pshufhw", "shufps", "shufpd"] {
+        for imm in [0, 0x1b, 0xe4, 0xff] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(op(m, &format!("xmm15, {src}, {imm}"), 0));
+            }
+        }
+    }
+    for (m, width) in [
+        ("psrlw", 16), ("psrld", 32), ("psrlq", 64),
+        ("psllw", 16), ("pslld", 32), ("psllq", 64),
+        ("psraw", 16), ("psrad", 32), ("psrldq", 16), ("pslldq", 16),
+    ] {
+        for imm in [0, 1, width - 1, width, width + 1, 255] {
+            ops.push(op(m, &format!("xmm15, {imm}"), 0));
+        }
+        if !matches!(m, "psrldq" | "pslldq") {
+            for src in ["xmm1", "xmmword ptr [r15]"] {
+                ops.push(Op { input: Input::PackedCount(width), ..op(m, &format!("xmm15, {src}"), 0) });
+            }
+        }
+    }
+    for imm in [0, 3, 7, 255] {
+        for src in ["r9d", "word ptr [r15+1]"] {
+            ops.push(op("pinsrw", &format!("xmm15, {src}, {imm}"), 0));
+        }
+        ops.push(op("pextrw", &format!("r9d, xmm15, {imm}"), 0));
+        if std::is_x86_feature_detected!("sse4.1") {
+            ops.push(op("pextrw", &format!("word ptr [r15+1], xmm15, {imm}"), 0));
+        }
+    }
+    if !std::is_x86_feature_detected!("sse4.1") {
+        unavailable.push("pextrw m16 (SSE4.1)");
     }
     for (format, suffix) in [(FpFormat::F32, "ss"), (FpFormat::F64, "sd")] {
         for m in [
@@ -344,10 +532,6 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                 ),
             ] {
                 ops.push(Op {
-                    unsupported: m == "min"
-                        || m == "max"
-                        || m.ends_with("comi")
-                        || src.contains('['),
                     input: Input::Fp {
                         format,
                         unary: m == "sqrt",
@@ -359,7 +543,7 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
         }
         for gpr in ["eax", "rax", "dword ptr [r15]", "qword ptr [r15]"] {
             ops.push(Op {
-                unsupported: true,
+                input: Input::FpFromInt,
                 ..op(&format!("cvtsi2{suffix}"), &format!("xmm0, {gpr}"), 0)
             });
         }
@@ -376,8 +560,7 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                 ),
             ] {
                 ops.push(Op {
-                    unsupported: true,
-                    input: Input::FpToInt(format),
+                    input: Input::FpConvert(format),
                     ..op(&format!("cvtt{suffix}2si"), &format!("{gpr}, {src}"), 0)
                 });
             }
@@ -395,8 +578,7 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
             ),
         ] {
             ops.push(Op {
-                unsupported: true,
-                input: Input::FpToInt(format),
+                input: Input::FpConvert(format),
                 ..op(&format!("cvt{suffix}2{target}"), &format!("xmm0, {src}"), 0)
             });
         }
@@ -450,7 +632,7 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
     for offset in (0..STATE).step_by(8) {
         put(bytes, offset, rng.next());
     }
-    put(bytes, RFLAGS, (word(bytes, RFLAGS) & STATUS) | 2);
+    put(bytes, RFLAGS, (word(bytes, RFLAGS) & (STATUS | D)) | 2);
     put(
         bytes,
         CSR,
@@ -487,10 +669,13 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
             let numerator = word(bytes, 0) & mask;
             let divisor = (word(bytes, 3 * 8) & mask) | 1;
             // Construct a dividend whose quotient fits, including a nonzero high
-            // half. Zero remainder for signed inputs avoids signed rounding issues.
+            // half. Give the remainder the same sign as the signed dividend.
             let dividend = if signed {
                 let extend = |v| (((v << (64 - width)) as i64) >> (64 - width)) as i128;
-                (extend(numerator) * extend(divisor)) as u128
+                let divisor = extend(divisor);
+                let product = extend(numerator) * divisor;
+                let remainder = i128::from(rng.next()) % divisor.abs();
+                if product < 0 { (product - remainder) as u128 } else { (product + remainder) as u128 }
             } else {
                 u128::from(numerator) * u128::from(divisor) + u128::from(rng.next() % divisor)
             };
@@ -506,7 +691,47 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
             }
             replace(bytes, if memory { MEM } else { 3 * 8 }, divisor);
         }
-        Input::BitTest(width) => put(bytes, 3 * 8, word(bytes, 3 * 8) % u64::from(width)),
+        Input::BitTest(width) => {
+            if op.memory {
+                put(bytes, 15 * 8, SANDBOX + 8);
+                let bit = (n as i64 % 3 - 1) * i64::from(width)
+                    + (rng.next() % u64::from(width)) as i64;
+                put(bytes, 3 * 8, bit as u64);
+            }
+        }
+        Input::Scan(_) => {
+            if n.is_multiple_of(8) {
+                put(bytes, if op.memory { MEM } else { 3 * 8 }, 0);
+            }
+        }
+        Input::Cmpxchg => {
+            if op.memory && n.is_multiple_of(2) {
+                put(bytes, 0, word(bytes, MEM));
+            }
+        }
+        Input::DoubleShift { count, cl, .. } => {
+            if cl {
+                put(bytes, 8, (word(bytes, 8) & !0xff) | u64::from(count));
+            }
+        }
+        Input::Bswap16 => {}
+        Input::PackedCount(width) => {
+            let width = u64::from(width);
+            let counts = [0, 1, width - 1, width, width + 1, 255, 1 << 32, 1 << 63];
+            put(bytes, if op.memory { MEM } else { XMM + 16 }, counts[n % counts.len()]);
+        }
+        Input::Pack(width) if n < 16 => {
+            let lane_bytes = usize::from(width / 8);
+            let edges = [-32769i32, -32768, -129, -128, -1, 0, 1, 127, 128, 255, 256, 32767, 32768];
+            for dst in [XMM + 15 * 16, if op.memory { MEM } else { XMM + 16 }] {
+                for lane in 0..16 / lane_bytes {
+                    let at = dst + lane * lane_bytes;
+                    let value = edges[(n + lane + usize::from(dst == MEM)) % edges.len()];
+                    bytes[at..at + lane_bytes].copy_from_slice(&value.to_le_bytes()[..lane_bytes]);
+                }
+            }
+        }
+        Input::Pack(_) => {}
         Input::Fp {
             format,
             unary,
@@ -530,7 +755,7 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
                 put(bytes, CSR, word(bytes, CSR) & !0x3f);
             }
         }
-        Input::FpToInt(format) => {
+        Input::FpConvert(format) => {
             let values = fp_values(format);
             if n < 4 * values.len() {
                 fp_put(
@@ -540,6 +765,63 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
                     values[n / 4],
                 );
             }
+            if format == FpFormat::F64 && n >= 4 * values.len() {
+                let edge = (n - 4 * values.len()) / 4;
+                let boundaries = [
+                    2.0_f64.powi(-150),
+                    f64::from(f32::from_bits(1)),
+                    f64::from(f32::from_bits(0x007f_ffff)),
+                    f64::from(f32::MIN_POSITIVE),
+                    f64::from(f32::MAX) + 2.0_f64.powi(103),
+                ];
+                if edge / 6 < boundaries.len() {
+                    let bits = boundaries[edge / 6].to_bits()
+                        .wrapping_add_signed((edge % 3) as i64 - 1);
+                    let sign = ((edge / 3) as u64 & 1) << 63;
+                    fp_put(bytes, if op.memory { MEM } else { XMM + 16 }, format, bits | sign);
+                }
+            }
+            if n % 8 < 4 {
+                put(bytes, CSR, word(bytes, CSR) & !0x3f);
+            }
+        }
+        Input::FpFromInt => {
+            let edges = [
+                0i64, 1, -1, (1 << 24) + 1, -(1 << 24) - 1, (1 << 53) + 1, -(1 << 53) - 1,
+                i32::MIN.into(), i32::MAX.into(), i64::MIN, i64::MAX,
+            ];
+            if let Some(&value) = edges.get(n / 4) {
+                put(bytes, if op.memory { MEM } else { 0 }, value as u64);
+            }
+            if n % 8 < 4 {
+                put(bytes, CSR, word(bytes, CSR) & !0x3f);
+            }
+        }
+        Input::String { size, movs, repeat, addr32, fs } => {
+            let count = if repeat { (n as u64 / 2) % 4 } else { 1 };
+            let backward = !n.is_multiple_of(2);
+            let flags = (word(bytes, RFLAGS) & !D) | if backward { D } else { 0 };
+            put(bytes, RFLAGS, flags);
+            let shift = if backward { count.saturating_sub(1) * size } else { 0 };
+            let dst = if (n / 8).is_multiple_of(2) || count == 3 { size } else { 16 };
+            let high = if addr32 { 0x1234_u64 << 32 } else { 0 };
+            put(bytes, 7 * 8, high | (SANDBOX + dst + shift));
+            if movs {
+                let base = if fs { 0 } else { SANDBOX };
+                put(bytes, 6 * 8, high | (base + shift));
+            }
+            if repeat {
+                put(bytes, 8, high | count);
+            }
+        }
+        Input::Segment { addr32 } => {
+            let offset = n as u64 % 8;
+            let addr = if addr32 {
+                (0x1234_u64 << 32) | u64::from((offset as u32).wrapping_sub(32))
+            } else {
+                offset
+            };
+            put(bytes, 15 * 8, addr);
         }
     }
 }
@@ -561,8 +843,11 @@ fn corpus(ops: &[Op]) -> Vec<u8> {
                     len * len
                 } + 64
             }
-            Input::FpToInt(format) => 4 * fp_values(format).len() + 64,
-            Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_) => 24,
+            Input::FpConvert(format) => 4 * fp_values(format).len() + 120,
+            Input::FpFromInt => 56,
+            Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
+            | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. } | Input::Bswap16
+            | Input::PackedCount(_) | Input::Pack(_) | Input::String { .. } | Input::Segment { .. } => 24,
         };
         for n in 0..samples {
             inputs.extend_from_slice(&(id as u64).to_le_bytes());
@@ -585,6 +870,19 @@ fn assembly(ops: &[Op], count: usize) -> String {
 .text
 _start:
     mov [rip+.Lstack], rsp
+    # arch_prctl(ARCH_SET_FS, SANDBOX), arch_prctl(ARCH_SET_GS, NATIVE_GS_BASE).
+    mov eax, 158
+    mov edi, 0x1002
+    mov esi, {SANDBOX}
+    syscall
+    test eax, eax
+    jne .Lerror
+    mov eax, 158
+    mov edi, 0x1001
+    mov esi, {NATIVE_GS_BASE}
+    syscall
+    test eax, eax
+    jne .Lerror
     lea rax, [rip+.Linputs]
     mov [rip+.Lin], rax
     lea rax, [rip+.Loutputs]
@@ -601,6 +899,8 @@ _start:
     mov [rip+.Lin], rax
     movdqu xmm0, [rdi+{MEM}]
     movdqu [rip+.Lsandbox], xmm0
+    movdqu xmm0, [rdi+{MEM}+16]
+    movdqu [rip+.Lsandbox+16], xmm0
     ldmxcsr [rdi+{CSR}]
     push qword ptr [rdi+{RFLAGS}]
     popfq
@@ -637,6 +937,8 @@ _start:
     stmxcsr [rdi+{CSR}]
     movdqu xmm0, [rip+.Lsandbox]
     movdqu [rdi+{MEM}], xmm0
+    movdqu xmm0, [rip+.Lsandbox+16]
+    movdqu [rdi+{MEM}+16], xmm0
     add rdi, {STATE}
     mov [rip+.Lout], rdi
     lea rax, [rip+.Loutputs_end]
@@ -678,7 +980,7 @@ _start:
 .Loutputs_end:
 .section .sandbox,"aw",@nobits
 .balign 16
-.Lsandbox: .skip 16
+.Lsandbox: .skip {MEM_BYTES}
 .section .testcases,"ax"
 .balign {STUB}
 .Lstubs:
@@ -741,9 +1043,16 @@ struct NativeBatch {
     outputs: Vec<u8>,
 }
 
-fn compile_and_run(dir: &Path, ops: &[Op], inputs: &[u8]) -> Result<NativeBatch, String> {
-    let write = |name, bytes: &[u8]| fs::write(dir.join(name), bytes).map_err(|e| e.to_string());
-    let read = |name| fs::read(dir.join(name)).map_err(|e| e.to_string());
+fn compile_and_run(
+    dir: &Path,
+    ops: &[Op],
+    inputs: &[u8],
+    signal: Option<i32>,
+) -> Result<NativeBatch, String> {
+    let write = |name, bytes: &[u8]| {
+        fs::write(dir.join(name), bytes).map_err(|e| format!("writing {name}: {e}"))
+    };
+    let read = |name| fs::read(dir.join(name)).map_err(|e| format!("reading {name}: {e}"));
     let count = inputs.len() / (8 + STATE);
     write("input.bin", inputs)?;
     write("run.s", assembly(ops, count).as_bytes())?;
@@ -776,8 +1085,19 @@ fn compile_and_run(dir: &Path, ops: &[Op], inputs: &[u8]) -> Result<NativeBatch,
             "copy",
         ],
     )?;
-    let output = run("./run", &[])?;
-    assert_eq!(output.len(), STATE * count);
+    let output = Command::new("./run")
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("./run: {e}"))?;
+    let output = if let Some(signal) = signal {
+        assert_eq!(output.status.signal(), Some(signal), "{}", ops[0].asm);
+        assert!(output.stdout.is_empty());
+        output.stdout
+    } else {
+        let output = as_success("./run", output)?;
+        assert_eq!(output.len(), STATE * count);
+        output
+    };
     Ok(NativeBatch {
         code: read("code.bin")?,
         lengths: read("lengths.bin")?,
@@ -817,6 +1137,8 @@ impl Model {
         ram.regs.insert(RIP, Bits::from_u64(Width::B64, PC));
         ram.regs
             .insert(MXCSR, Bits::from_u64(Width::B32, word(bytes, CSR)));
+        ram.regs.insert(FS_BASE, Bits::from_u64(Width::B64, SANDBOX));
+        ram.regs.insert(GS_BASE, Bits::from_u64(Width::B64, NATIVE_GS_BASE));
         Self {
             ram,
             witness: Bits::from_u64(Width::B16, undefined_witness),
@@ -824,7 +1146,30 @@ impl Model {
         }
     }
 
-    fn difference(&self, native: &[u8], undefined: u64, next: u64) -> String {
+    fn difference(&self, native: &[u8], op: &Op, input: &[u8], next: u64) -> String {
+        let undefined = op.undefined;
+        let mut rax_mask = u64::MAX;
+        let mut memory_start = 0;
+        match op.input {
+            Input::Scan(width) if op.asm.starts_with("bs") => {
+                let source = word(input, if op.memory { MEM } else { 3 * 8 });
+                if source & (u64::MAX >> (64 - width)) == 0 {
+                    rax_mask = if width == 16 { !0xffff } else { 0 };
+                }
+            }
+            Input::DoubleShift { width: 16, count, .. } if count & 31 > 16 => {
+                if op.memory {
+                    memory_start = 2;
+                } else {
+                    rax_mask = !0xffff;
+                }
+            }
+            Input::Bswap16 => rax_mask = !0xffff,
+            Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
+            | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. }
+            | Input::PackedCount(_) | Input::Pack(_) | Input::Fp { .. } | Input::FpConvert(_)
+            | Input::FpFromInt | Input::String { .. } | Input::Segment { .. } => {}
+        }
         let mut diff = String::new();
         let mut check = |name: &str, got: &Bits, expected| {
             if *got != expected {
@@ -833,6 +1178,15 @@ impl Model {
             }
         };
         for (n, reg) in GPRS.iter().enumerate() {
+            if n == 0 && rax_mask != u64::MAX {
+                let got = self.ram.regs[&RegId(0)].low_u64();
+                check(
+                    reg,
+                    &Bits::from_u64(Width::B64, got & rax_mask),
+                    Bits::from_u64(Width::B64, word(native, 0) & rax_mask),
+                );
+                continue;
+            }
             check(
                 reg,
                 &self.ram.regs[&RegId(n as u16)],
@@ -868,7 +1222,7 @@ impl Model {
             &self.ram.regs[&MXCSR],
             Bits::from_u64(Width::B32, word(native, CSR)),
         );
-        let expected = word(native, RFLAGS) & STATUS & !undefined;
+        let expected = word(native, RFLAGS) & (STATUS | D) & !undefined;
         let got: u64 = FLAGS
             .iter()
             .map(|(reg, bit)| self.ram.regs[reg].low_u64() * bit)
@@ -881,7 +1235,7 @@ impl Model {
             )
             .expect("write to String");
         }
-        if self.ram.bytes != native[MEM..] {
+        if self.ram.bytes[memory_start..] != native[MEM + memory_start..] {
             write!(
                 diff,
                 " memory lifter={:02x?} native={:02x?};",
@@ -898,6 +1252,9 @@ impl MachineEnv for Model {
         if let Event::ReadInput(UNDEFINED_FLAGS, Width::B16) = e {
             return Ok(Some(self.witness.clone()));
         }
+        if let Event::ReadInput(UNDEFINED_RESULT, width) = e {
+            return Ok(Some(Bits::from_u64(width, self.witness.low_u64())));
+        }
         if matches!(e, Event::Trap(_)) {
             return Ok(None);
         }
@@ -909,24 +1266,37 @@ impl MachineEnv for Model {
 }
 
 fn subnormal_input(op: &Op, bytes: &[u8]) -> bool {
-    if let Input::Fp {
-        format,
-        unary,
-        same,
-    } = op.input
-    {
-        let subnormal = |at| {
-            let bits = word(bytes, at);
-            bits & format.exp_mask() == 0 && bits & format.frac_mask() != 0
-        };
+    let subnormal = |format: FpFormat, at| {
+        let bits = word(bytes, at);
+        bits & format.exp_mask() == 0 && bits & format.frac_mask() != 0
+    };
+    let source = if op.memory { MEM } else { XMM + 16 };
+    if let Input::Fp { format, unary, same } = op.input {
         if same {
-            subnormal(XMM + 15 * 16)
+            subnormal(format, XMM + 15 * 16)
         } else {
-            subnormal(XMM + 16) || (!unary && subnormal(XMM))
+            subnormal(format, source) || (!unary && subnormal(format, XMM))
         }
+    } else if let Input::FpConvert(format) = op.input {
+        subnormal(format, source)
     } else {
         false
     }
+}
+
+fn check_fault(dir: &Path, op: Op, input: &[u8], signal: i32, reason: TrapReason) -> Result<(), String> {
+    let NativeBatch { code, lengths, .. } = compile_and_run(dir, &[op], input, Some(signal))?;
+    let bytes = &code[..usize::from(lengths[0])];
+    let lifted = X86.lift(Window {
+        address: Address { context: LONG, pc: PC },
+        bytes,
+    })?;
+    assert_eq!(lifted.len, bytes.len());
+    let mut model = Model::new(&input[8..], 0);
+    let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut model, 512)?;
+    assert_eq!(exit, Exit::Trap(reason), "{bytes:02x?}");
+    assert_eq!(model.writes, 0, "{bytes:02x?}");
+    Ok(())
 }
 
 #[test]
@@ -947,11 +1317,51 @@ fn native_differential() -> Result<(), String> {
     let (ops, unavailable) = operations();
     let inputs = corpus(&ops);
     let scratch = Scratch::new().map_err(|e| e.to_string())?;
+    for (m, signal, reason) in [
+        ("int3", 5, arch_x86::BP), // SIGTRAP
+        ("ud2", 4, arch_x86::UD), // SIGILL
+        ("hlt", 11, arch_x86::GP), // SIGSEGV
+    ] {
+        check_fault(&scratch.0, op(m, "", 0), &[0; 8 + STATE], signal, reason)?;
+    }
+    for (m, operands) in [
+        ("movaps", "xmm15, xmmword ptr [r15+1]"),
+        ("movapd", "xmmword ptr [r15+1], xmm1"),
+        ("movdqa", "xmmword ptr [r15+1], xmm1"),
+        ("paddd", "xmm15, xmmword ptr [r15+1]"),
+        ("andps", "xmm15, xmmword ptr [r15+1]"),
+    ] {
+        let mut input = [0; 8 + STATE];
+        put(&mut input, 8 + 15 * 8, SANDBOX);
+        check_fault(&scratch.0, op(m, operands, 0), &input, 11, arch_x86::GP)?;
+    }
+    for (width, _, b, _, size) in REGS {
+        for (m, signed) in [("div", false), ("idiv", true)] {
+            for memory in [false, true] {
+                let source = if memory { format!("{size} ptr [r15]") } else { b.into() };
+                for overflow in [false, true] {
+                    let mut input = [0; 8 + STATE];
+                    put(&mut input, 8 + 15 * 8, SANDBOX);
+                    if overflow {
+                        put(&mut input, 8 + if memory { MEM } else { 3 * 8 }, 1);
+                        if signed {
+                            put(&mut input, 8, 1 << (width - 1));
+                        } else if width == 8 {
+                            put(&mut input, 8, 1 << 8);
+                        } else {
+                            put(&mut input, 8 + 2 * 8, 1);
+                        }
+                    }
+                    check_fault(&scratch.0, op(m, &source, 0), &input, 8, arch_x86::DE)?;
+                }
+            }
+        }
+    }
     let NativeBatch {
         code,
         lengths,
         outputs,
-    } = compile_and_run(&scratch.0, &ops, &inputs)?;
+    } = compile_and_run(&scratch.0, &ops, &inputs, None)?;
     assert_eq!(lengths.len(), ops.len());
     assert_eq!(code.len(), ops.len() * STUB);
 
@@ -1013,7 +1423,7 @@ fn native_differential() -> Result<(), String> {
             typed_subnormal += usize::from(exit == Exit::Trap(TrapReason::FpSubnormal));
             subnormal += 1;
         } else if exit == expected_next && !op.unsupported && !expected_subnormal {
-            diff = model.difference(output, op.undefined, next);
+            diff = model.difference(output, op, input, next);
             *masks.entry(op.undefined).or_insert(0) += 1;
             matched += usize::from(diff.is_empty());
         } else {

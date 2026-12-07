@@ -30,7 +30,7 @@ pub(crate) struct Builder {
     insts: Vec<Inst>,
     target: Option<Val>,
     ea: Option<Val>,
-    checked: Option<Width>,
+    checked: Option<(Val, Width)>,
 }
 impl Builder {
     pub(crate) fn new(next_ip: u64, assumptions: CanonicalAssumptions) -> Self {
@@ -134,6 +134,11 @@ impl Builder {
             term: Term::TrapExit(reason),
         }
     }
+
+    pub(crate) fn terminate(&mut self, reason: TrapReason) {
+        self.blocks.push(Self::trap(reason));
+        self.target = None;
+    }
     pub(crate) fn require(&mut self, cond: Val, reason: TrapReason) {
         let n = self.blocks.len() as u32;
         let edge = |i| Edge {
@@ -215,6 +220,32 @@ impl Builder {
         };
         Ok(())
     }
+    pub(crate) fn repeat_counted(
+        &mut self,
+        count: Val,
+        body: impl FnOnce(&mut Self, Val) -> Result<Val, String>,
+    ) -> Result<(), String> {
+        let entry = self.blocks.len();
+        let body_start = entry + 1;
+        let loop_edge = |v: Val| Edge {
+            block: BlockId(body_start as u32),
+            args: vec![v.operand()],
+        };
+        let nonzero = self.bin(Binary::Ne, count, lit(count.width(), 0));
+        self.end(Term::Jump(loop_edge(count)));
+        let param = self.bind(count.width());
+        let next = body(self, Val::Ssa(param))?;
+        let again = self.bin(Binary::Ne, next, lit(next.width(), 0));
+        let done = Edge { block: BlockId(self.blocks.len() as u32 + 1), args: vec![] };
+        self.end(Term::BranchIf { cond: again.operand(), yes: loop_edge(next), no: done.clone() });
+        self.blocks[body_start].params.push(param);
+        self.blocks[entry].term = Term::BranchIf {
+            cond: nonzero.operand(),
+            yes: loop_edge(count),
+            no: done,
+        };
+        Ok(())
+    }
     fn canonical(&mut self, v: Val, reason: TrapReason) {
         if let Val::Imm(_, x) = v
             && crate::canonical(x)
@@ -234,7 +265,7 @@ impl Builder {
         }
         self.target = Some(v);
     }
-    fn gpr(&mut self, r: Register) -> Result<Val, String> {
+    pub(crate) fn gpr(&mut self, r: Register) -> Result<Val, String> {
         if !r.is_gpr() {
             return Err("not a general-purpose register".into());
         }
@@ -249,6 +280,25 @@ impl Builder {
     pub(crate) fn address(&mut self, i: &Instruction) -> Result<Val, String> {
         self.address_with_rsp(i, None)
     }
+    pub(crate) fn offset_address(&mut self, i: &Instruction, offset: Val) -> Result<(), String> {
+        let address = self.address(i)?;
+        let width = address_width(i);
+        let offset = self.extend(offset, width, true);
+        let address = self.extract(address, 0, width);
+        let address = self.bin(Binary::Add, address, offset);
+        self.ea = Some(self.extend(address, Width::B64, false));
+        Ok(())
+    }
+
+    pub(crate) fn extend(&mut self, value: Val, width: Width, signed: bool) -> Val {
+        if width.bits() < value.width().bits() {
+            self.extract(value, 0, width)
+        } else if width == value.width() {
+            value
+        } else {
+            self.emit(if signed { Op::SExt(width) } else { Op::ZExt(width) }, width, &[value])
+        }
+    }
     // POP [RSP+disp] evaluates its explicit destination with the incremented
     // SP, without committing RSP until the possibly faulting store succeeds.
     fn address_with_rsp(&mut self, i: &Instruction, rsp: Option<Val>) -> Result<Val, String> {
@@ -262,14 +312,7 @@ impl Builder {
         }
         let r = i.memory_base();
         let idx = i.memory_index();
-        let w = if r.is_gpr32()
-            || idx.is_gpr32()
-            || (r == Register::None && idx == Register::None && i.memory_displ_size() == 4)
-        {
-            Width::B32
-        } else {
-            Width::B64
-        };
+        let w = address_width(i);
         let disp = i.memory_displacement64();
         let mut base = if r == Register::None {
             None
@@ -308,35 +351,51 @@ impl Builder {
     fn memory(&mut self, i: &Instruction, w: Width) -> Result<(Val, Access), String> {
         self.memory_with_rsp(i, w, None)
     }
+    pub(crate) fn require_aligned_xmm(&mut self, i: &Instruction) -> Result<(), String> {
+        let w = Width::new(128).expect("XMM width");
+        let (addr, _) = self.memory(i, w)?;
+        let low = self.extract(addr, 0, Width::new(4).expect("alignment bits"));
+        let aligned = self.bin(Binary::Eq, low, lit(low.width(), 0));
+        self.require(aligned, GP);
+        Ok(())
+    }
+    pub(crate) fn segment_base(&mut self, segment: Register) -> Option<Val> {
+        if segment == Register::FS {
+            Some(self.read(crate::FS_BASE, Width::B64))
+        } else if segment == Register::GS {
+            Some(self.read(crate::GS_BASE, Width::B64))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn memory_with_rsp(
         &mut self,
         i: &Instruction,
         w: Width,
         rsp: Option<Val>,
     ) -> Result<(Val, Access), String> {
-        if matches!(i.memory_segment(), Register::FS | Register::GS) {
-            return Err("FS/GS base not modeled".into());
+        let access = Access { width: w, endian: Endian::Little, align: 1 };
+        if let Some((addr, checked_width)) = self.checked && checked_width == w {
+            return Ok((addr, access));
         }
-        let addr = self.address_with_rsp(i, rsp)?;
-        // Long mode ignores CS/DS/ES/SS overrides. #SS vs #GP still depends on the default base.
-        let reason = if matches!(
+        let offset = self.address_with_rsp(i, rsp)?;
+        let segment_base = self.segment_base(i.memory_segment());
+        // The address-size calculation wraps before adding the full segment base.
+        // Long mode ignores CS/DS/ES/SS overrides; the default stack base selects
+        // #SS unless FS or GS actually supplies a segment base instead.
+        let (addr, reason) = if let Some(base) = segment_base {
+            (self.bin(Binary::Add, base, offset), GP)
+        } else if matches!(
             i.memory_base(),
             Register::RSP | Register::RBP | Register::ESP | Register::EBP
         ) {
-            crate::SS
+            (offset, crate::SS)
         } else {
-            GP
+            (offset, GP)
         };
-        let access = Access {
-            width: w,
-            endian: Endian::Little,
-            align: 1,
-        };
-        if self.checked == Some(w) {
-            return Ok((addr, access));
-        }
         self.check_access(addr, w, reason);
-        self.checked = Some(w);
+        self.checked = Some((addr, w));
         Ok((addr, access))
     }
     pub(crate) fn check_access(&mut self, addr: Val, w: Width, reason: TrapReason) {
@@ -394,7 +453,9 @@ impl Builder {
         if i.op_kind(n) != OpKind::Register {
             return Err("not a destination operand".into());
         }
-        let r = i.op_register(n);
+        self.store_register(i.op_register(n), v)
+    }
+    pub(crate) fn store_register(&mut self, r: Register, v: Val) -> Result<(), String> {
         if reg_width(r)? != v.width() {
             return Err("incorrect destination width".into());
         }
@@ -431,6 +492,20 @@ impl Builder {
         };
         self.write(id, value);
         Ok(())
+    }
+}
+
+fn address_width(i: &Instruction) -> Width {
+    let r = i.memory_base();
+    let idx = i.memory_index();
+    if r.is_gpr32()
+        || r == Register::EIP
+        || idx.is_gpr32()
+        || (r == Register::None && idx == Register::None && i.memory_displ_size() == 4)
+    {
+        Width::B32
+    } else {
+        Width::B64
     }
 }
 fn reg_width(r: Register) -> Result<Width, String> {

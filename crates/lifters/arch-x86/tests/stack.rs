@@ -77,6 +77,29 @@ fn call_and_ret_commit_the_return_address_and_stack_cleanup() -> Result<(), Stri
 }
 
 #[test]
+fn computed_call_metadata_points_to_the_taken_exit() -> Result<(), String> {
+    for (bytes, block) in [(&[0xff, 0xd0][..], BlockId(6)), (&[0xff, 0x10], BlockId(10))] {
+        let call = lift(bytes)?;
+        assert_eq!(call.direct_call, None);
+        assert_eq!(
+            call.computed_call,
+            Some(arch_common::ComputedCall {
+                block,
+                resume: Address { context: LONG, pc: ENTRY.pc + 2 },
+            })
+        );
+        assert!(matches!(
+            call.function.blocks[block.0 as usize].term,
+            Term::IndirectJump { .. }
+        ));
+    }
+    for bytes in [[0xff, 0xe0], [0xff, 0x20]] {
+        assert_eq!(lift(&bytes)?.computed_call, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn stack_and_target_faults_do_not_commit_partial_state() -> Result<(), String> {
     let bad = 1u64 << 47;
     let mut h = host(0x1000, 0x1010, &[0x55; 16]);
