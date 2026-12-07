@@ -1428,6 +1428,12 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     let read = Index::read(Cursor::new(text.as_bytes()))?;
     assert_eq!((&read.functions, read.version, index.version), (&index.functions, 7, 0));
     assert!(read.carries_register_values() && index.carries_register_values());
+    // A snapshot of a schema without those facts says so once read.
+    let mut plain = make_index();
+    plain.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new())];
+    let legacy = String::from_utf8(wire(&plain)).expect("UTF-8 index records").replacen("\"version\":7", "\"version\":5", 1);
+    let old = Index::read(Cursor::new(legacy.as_bytes()))?;
+    assert_eq!((old.version, old.carries_register_values()), (5, false));
     assert!(Index::read(Cursor::new(text.replacen("\"version\":7", "\"version\":6", 1))).expect_err("mark in V6").contains("index version 6 cannot carry guarded effects"));
     // The mark is a row tag, and the row says what it qualifies.
     let found = query(&index, "--find", Some("a"))?;

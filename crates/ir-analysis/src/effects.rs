@@ -318,8 +318,9 @@ pub struct Effects {
     pub barrier: bool,
     pub read_input: bool,
     /// A trap notification that execution continues past, here or in a
-    /// callee: one not followed by a trap exit in its block. Its handler is
-    /// not analyzed and may come back with other registers.
+    /// callee: one that is not the last instruction of a block ending in a
+    /// trap exit. Its handler is not analyzed and may come back with other
+    /// registers.
     pub trap_resumes: bool,
     /// A reachable call has neither a modeled body nor an admitted summary.
     /// Its other effects are unknown, even when not reported above.
@@ -1497,7 +1498,7 @@ fn local<'a>(
                 }
                 Op::Trap(_) => {
                     effects.trap = true;
-                    effects.trap_resumes |= !matches!(body.term, Term::TrapExit(_));
+                    effects.trap_resumes |= i + 1 != body.insts.len() || !matches!(body.term, Term::TrapExit(_));
                     continue;
                 }
                 Op::Barrier(_) => {

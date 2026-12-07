@@ -540,5 +540,10 @@ fn a_terminating_trap_is_not_an_unknown_register_or_memory_effect() -> TestResul
         assert!(resumed.contains(expected), "missing {expected:?} in {resumed}");
     }
     assert!(!resumed.contains("unmodeled"), "{resumed}");
+    // Also when what runs after the handler is in the trap's own block.
+    let followed = o32_leaf_effects_ending("4", "write_reg[2, bv64] 0:bv64\n            trap_exit[4]")?;
+    for expected in ["trap handler that returns", "unknown regs", "unknown memory writes"] {
+        assert!(followed.contains(expected), "missing {expected:?} in {followed}");
+    }
     Ok(())
 }

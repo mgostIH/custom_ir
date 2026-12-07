@@ -48,7 +48,9 @@ pub struct Index {
     pub objects: Vec<ObjectName>,
     pub annotations: Annotations,
     /// The schema version of the snapshot this was read from; zero for one
-    /// built in memory, which has every field of the current schema.
+    /// built in memory, which has every field of the current schema. Writing
+    /// always produces the current schema: a snapshot read back from that
+    /// copy no longer tells which facts its original could not hold.
     pub version: u32,
 }
 

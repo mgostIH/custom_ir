@@ -269,6 +269,13 @@ fn an_entry_read_for_an_infeasible_path_is_removed_again() -> Result<(), String>
     assert_eq!(count(&l1), 0, "{l1}");
     assert_eq!(eval(&l1, &[], false)?, eval(&decided, &[], false)?);
 
+    // A branch only the algebraic rules decide: the canonical form keeps the
+    // read, the optimized one has no use left for it.
+    let tautology = parse(&decided.to_string().replace("br_if 1:bv1", "%not: bv1 = not %pred\n    %either: bv1 = or %pred, %not\n    br_if %either")
+        .replace("fn @decided()", "fn @tautology(%pred: bv1)"))?;
+    let optimized = ir_passes::optimize(&tautology)?;
+    assert_eq!(count(&optimized), 0, "{optimized}");
+
     // The same shape with an undecided branch keeps its entry read: there the
     // incoming value is what one path returns.
     let open = parse(&decided.to_string().replace("br_if 1:bv1", "br_if %pred").replace("fn @decided()", "fn @open(%pred: bv1)"))?;

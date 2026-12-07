@@ -26,13 +26,19 @@ pub fn canonicalize_with_contract(
     l0: &Function,
     contract: MemoryContract,
 ) -> Result<Function, String> {
+    Ok(canonicalize_seeded(l0, contract)?.0)
+}
+
+/// Canonical L1 and the entry reads promotion added that are still in use:
+/// a later cleanup may leave one unused, and then drops it.
+fn canonicalize_seeded(l0: &Function, contract: MemoryContract) -> Result<(Function, Vec<ir_core::ast::ValueId>), String> {
     verify(l0)?;
     let mut l1 = l0.clone();
     let seeds = promote::registers(&mut l1, contract)?;
     simplify::simplify(&mut l1)?;
     promote::drop_unused(&mut l1, &seeds);
     verify(&l1)?;
-    Ok(l1)
+    Ok((l1, seeds))
 }
 
 /// Run the shared algebraic rules on canonical L1, then clean up extracted expressions.
@@ -41,9 +47,11 @@ pub fn optimize(l0: &Function) -> Result<Function, String> {
 }
 
 pub fn optimize_with_contract(l0: &Function, contract: MemoryContract) -> Result<Function, String> {
-    let mut l1 = canonicalize_with_contract(l0, contract)?;
+    let (mut l1, seeds) = canonicalize_seeded(l0, contract)?;
     saturate::saturate(&mut l1)?;
     simplify::simplify(&mut l1)?;
+    // Saturation keeps the identity of every register read it does not remove.
+    promote::drop_unused(&mut l1, &seeds);
     verify(&l1)?;
     Ok(l1)
 }
