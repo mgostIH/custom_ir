@@ -1481,12 +1481,26 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     let mut index = make_index();
     index.header.contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
     index.header.contracts.push(format!("{}{}: firmware manual", whole::DECLARED_BODY_PREFIX, Pc(1, 0x200)));
-    index.functions = vec![getter, stub];
+    // A reader resting on nothing declared calls through a cell that a
+    // declared row stored: only its site says what the candidate rests on.
+    let mut reader = function(Pc(1, 0x300), "Reader", Vec::new());
+    reader.blocks = 2;
+    reader.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: Some(Pc(1, 0x304)), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+        completeness: Completeness::Corroborated, location: Some(0x500), reason: Some("candidates_not_exhaustive".into()),
+        targets: vec![Pc(1, 0x200)],
+        evidence: IndirectEvidence { conditions: CodePtrConditions { declared_body: true, ..Default::default() }, ..Default::default() },
+    }]);
+    reader.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::IndirectField, source: Pc(1, 0x304), reads: None, location: Some(0x500) }];
+    index.functions = vec![getter, stub, reader];
     let callers = query(&index, "--callers", Some("Stub"))?;
     assert!(callers.contains("continuation-reads=[r0] [declared-contract: rests on a function body the project declares]")
+        && callers.contains("at 0x304/ctx1 [declared-contract: rests on a function body the project declares]")
         && callers.contains("caller-dead outputs (among recorded callers; observed in rows resting on a declared body): [r2]"), "{callers}");
     let callees = query(&index, "--callees", Some("Getter"))?;
-    assert!(callees.contains("  declared-contract: continuation reads across a call resting on a body the project declares"), "{callees}");
+    assert!(callees.contains("continuation-reads=[r0] [declared-contract: rests on"), "{callees}");
+    let shown = query(&index, "--function", Some("Reader"))?;
+    assert!(shown.contains("at 0x304/ctx1 [declared-contract: rests on") && !shown.contains("  declared-contract:"), "{shown}");
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let read = Index::read(Cursor::new(text.as_bytes()))?;
     assert_eq!(read.functions, index.functions);

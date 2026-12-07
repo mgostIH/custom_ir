@@ -382,6 +382,10 @@ impl Index {
             if is_call(edge) {
                 write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
             }
+            // A declared row says so once, above; an edge only its site qualifies says so here.
+            if !f.declared && super::edge_declared(f, edge) {
+                write!(out, "{}", super::DECLARED_MARK)?;
+            }
             writeln!(out)?;
         }
         writeln!(out, "  diagnostics ({}):", f.diagnostics.len())?;

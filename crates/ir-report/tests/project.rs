@@ -375,6 +375,7 @@ fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() ->
     rejected(&|c| c["memory_writes"] = json!({"ranges": []}), "use \"none\" for no access");
     rejected(&|c| c["address"] = json!([1, TARGET.pc + 1]), "unaligned code address");
     rejected(&|c| c["preserves"] = json!([4]), "unknown field `preserves`");
+    rejected(&|c| c["evidence"] = json!("x".repeat(1025)), "evidence exceeds 1024 bytes");
     dir.write("facts/contracts.jsonl", format!("{contract}\n{contract}"));
     dir.load_error("duplicate declared contract address");
 

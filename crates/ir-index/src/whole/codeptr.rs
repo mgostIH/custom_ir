@@ -321,20 +321,20 @@ pub(super) fn join(
             }
         }
     }
-    // The (callee, register) pairs some argument or table base of which a
-    // caller resting on a declared body passes.
-    let (mut declared_params, mut declared_bases) = (BTreeSet::new(), BTreeSet::new());
+    // The (callee, register, value) arguments and table bases that a caller
+    // resting on a declared body passes.
+    let (mut declared_values, mut declared_bases) = (BTreeSet::new(), BTreeSet::new());
     for (&caller, item) in collected {
         let marked = declared(caller);
         for &(callee, reg, base) in &item.facts.table_arguments {
             if let Some(bases) = table_bases.get_mut(&(callee, reg)) {
                 bases.insert(base);
-                if marked { declared_bases.insert((callee, reg)); }
+                if marked { declared_bases.insert((callee, reg, base)); }
             }
         }
         for &(callee, reg, value) in &item.facts.arguments {
             params.entry((callee, reg)).or_default().insert(value);
-            if marked { declared_params.insert((callee, reg)); }
+            if marked { declared_values.insert((callee, reg, value)); }
         }
     }
     enum Value<'s> {
@@ -342,25 +342,26 @@ pub(super) fn join(
         Parameter(codeptr::ParameterStore, &'s BTreeSet<u64>),
     }
     struct Writer<'s> {
+        owner: Address,
         function: Pc,
         site: Site,
         source: Option<Pc>,
         value: Value<'s>,
-        /// The stored value rests on a declared body.
+        /// The storing row rests on a declared body.
         declared: bool,
     }
     let mut stores: BTreeMap<Location, Vec<Writer<'_>>> = BTreeMap::new();
     for (&function, item) in collected {
-        let marked = declared(function);
-        let mut push = |site, location, value, declared| stores.entry(location).or_default().push(Writer {
-            function: function.into(), site, source: item.writer_sources.get(&site).copied(), value, declared,
+        let declared = declared(function);
+        let mut push = |site, location, value| stores.entry(location).or_default().push(Writer {
+            owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(), value, declared,
         });
         for &(site, location, value) in &item.facts.stores {
-            push(site, location, Value::Constant(value), marked);
+            push(site, location, Value::Constant(value));
         }
         for &store in &item.facts.parameter_stores {
             if let Some(values) = params.get(&(function, store.register)) {
-                push(store.site, store.location, Value::Parameter(store, values), marked || declared_params.contains(&(function, store.register)));
+                push(store.site, store.location, Value::Parameter(store, values));
             }
         }
     }
@@ -406,22 +407,28 @@ pub(super) fn join(
                 // Different caller arguments can narrow to the same stored word.
                 // Keep one witness per (writer, target), not one per raw argument.
                 let first_witness = witnesses.len();
-                for &value in constant.into_iter().chain(parameters.into_iter().flatten()) {
-                    let Some(value) = extension.map_or(Some(value), |ext| ext.apply(value)) else { continue };
+                for &passed in constant.into_iter().chain(parameters.into_iter().flatten()) {
+                    let Some(value) = extension.map_or(Some(passed), |ext| ext.apply(passed)) else { continue };
                     let bits = u32::from(candidate.bytes) * 8;
                     let raw = value & (u64::MAX >> (64 - bits.clamp(1, 64)));
                     let Some(target) = decode(raw) else { continue };
+                    // The storing row, or the caller that passed this value, rests on a declared body.
+                    let premised = writer.declared
+                        || parameter.is_some_and(|reg| declared_values.contains(&(writer.owner, RegId(reg), passed)));
                     targets.insert(target);
                     conditions.open_call_preservation |= writer_conditions.open_call_preservation;
                     conditions.stack_frame |= writer_conditions.stack_frame;
-                    conditions.declared_body |= writer.declared;
+                    conditions.declared_body |= premised;
                     let target = Pc::from(target);
-                    if witnesses[first_witness..].iter().any(|w| w.target == target) { continue; }
+                    if let Some(witness) = witnesses[first_witness..].iter_mut().find(|w| w.target == target) {
+                        witness.conditions.declared_body |= premised;
+                        continue;
+                    }
                     if witnesses.len() < cap {
                         witnesses.push(FieldWriter {
                             function: writer.function, source: writer.source, block: block.0, instruction, target,
                             base: candidate.base, stride: candidate.stride, count: candidate.count,
-                            parameter, conditions: CodePtrConditions { declared_body: writer.declared, ..writer_conditions.into() },
+                            parameter, conditions: CodePtrConditions { declared_body: premised, ..writer_conditions.into() },
                         });
                     } else {
                         truncated = true;
@@ -436,9 +443,11 @@ pub(super) fn join(
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
     let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
     // Decoded parameter targets per (callee, register, transfer, extension): sites
-    // sharing them decode once, and the decoded values count against one join-wide budget.
+    // sharing them decode once, and the decoded values count against one join-wide
+    // budget. With them, whether a value a declared row passed decoded.
     type Decoding = (Address, RegId, Option<Transfer>, Option<Extension>);
-    let mut decoded: BTreeMap<Decoding, Option<Rc<BTreeSet<Address>>>> = BTreeMap::new();
+    type Decoded = Option<(Rc<BTreeSet<Address>>, bool)>;
+    let mut decoded: BTreeMap<Decoding, Decoded> = BTreeMap::new();
     let mut parameter_values = 0usize;
     let mut records = BTreeMap::new();
     let no_targets = BTreeSet::new();
@@ -498,7 +507,9 @@ pub(super) fn join(
             let row = rows.push_mut(IndirectRecord { block: Some(site.block.0), source: item.sources.get(&site.block).copied(),
                 kind: if matches!(site.transfer, Some(Transfer::Trampoline(_))) {SiteKind::TrampolineCall} else {SiteKind::ComputedCall},
                 origin, completeness: Completeness::Open, location, targets: Vec::new(), reason: None,
-                evidence: IndirectEvidence { conditions: site.conditions.into(), ..Default::default() } });
+                // What this row's own analysis concluded rests on whatever the row does.
+                evidence: IndirectEvidence { conditions: CodePtrConditions { declared_body: declared(function), ..site.conditions.into() },
+                    ..Default::default() } });
             let mut conditional = !site.conditions.is_empty();
             let (kind, targets) = match &site.origin {
                 Some(Origin::Constant(target)) => {
@@ -544,16 +555,22 @@ pub(super) fn join(
                         let targets = if parameter_values > MAX_FIELD_COMPARISONS {
                             None
                         } else {
-                            let targets: BTreeSet<_> = values.into_iter().flatten().filter_map(|&value| decode(site, value)).collect();
+                            // Whether some value that decodes came from a caller resting on a declared body.
+                            let mut premised = false;
+                            let targets: BTreeSet<_> = values.into_iter().flatten().filter_map(|&value| {
+                                let target = decode(site, value)?;
+                                premised |= declared_values.contains(&(function, *reg, value));
+                                Some(target)
+                            }).collect();
                             targets_seen.extend(targets.iter().copied());
-                            Some(Rc::new(targets))
+                            Some((Rc::new(targets), premised))
                         };
                         decoded.insert(key, targets.clone());
                         targets
                     };
-                    if let Some(targets) = targets {
+                    if let Some((targets, premised)) = targets {
                         profile.uncorroborated += usize::from(targets.is_empty());
-                        row.evidence.conditions.declared_body |= !targets.is_empty() && declared_params.contains(&(function, *reg));
+                        row.evidence.conditions.declared_body |= premised;
                         (Some(EdgeKind::IndirectParam), Some(targets))
                     } else {
                         profile.join_limited += 1;
@@ -577,6 +594,7 @@ pub(super) fn join(
                         for &base in bases {
                             if parameter_values >= MAX_FIELD_COMPARISONS { break; }
                             parameter_values += 1;
+                            let premised = declared_bases.contains(&(function, table.register, base));
                             for (_, raw) in table.words(base, image).take(MAX_FIELD_COMPARISONS - parameter_values) {
                                 parameter_values += 1;
                                 let Some(target) = decode(site, raw) else {
@@ -584,11 +602,11 @@ pub(super) fn join(
                                     continue;
                                 };
                                 targets.insert(target);
+                                row.evidence.conditions.declared_body |= premised;
                             }
                         }
                     }
                     profile.uncorroborated += usize::from(targets.is_empty());
-                    row.evidence.conditions.declared_body |= !targets.is_empty() && declared_bases.contains(&(function, table.register));
                     targets_seen.extend(targets.iter().copied());
                     row.reason = Some(if targets.is_empty() { "parameter_table_contents_unknown" }
                         else { "immutable_table_from_known_callers_only" }.into());
@@ -846,13 +864,19 @@ mod tests {
         assert_eq!(joined.edges[&use_fn].len(), 2);
         assert!(joined.edges[&use_fn].iter().all(|edge| edge.kind == EdgeKind::IndirectAbi));
         assert!(!rows[0].evidence.conditions.declared_body && !witness.conditions.declared_body);
-        // The stored parameter comes from a caller resting on a declared body:
-        // the candidate and its witness say so, and nothing else changes.
-        let marked = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|a| a == use_fn);
+        // The storing row rests on a declared body: the candidate and its
+        // witness say so; the reader's own constant site does not.
+        let marked = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|a| a == writer);
         let rows = &marked.records[&use_fn];
         assert!(rows[0].evidence.conditions.declared_body && rows[0].evidence.writers[0].conditions.declared_body);
-        assert!(!rows[1].evidence.conditions.declared_body && rows[0].targets == [Pc::from(callback)]);
+        assert!(!rows[1].evidence.conditions.declared_body && !rows[2].evidence.conditions.declared_body);
+        assert_eq!(rows[0].targets, [Pc::from(callback)]);
         assert!(marked.edges[&use_fn].iter().all(|edge| edge.kind == EdgeKind::IndirectAbi));
+        // The reader rests on one itself (it also passes the stored argument):
+        // every site its own analysis resolved says so.
+        let owner = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|a| a == use_fn);
+        assert!(owner.records[&use_fn].iter().all(|row| row.evidence.conditions.declared_body));
+        assert!(owner.records[&use_fn][0].evidence.writers[0].conditions.declared_body);
     }
 
     #[test]

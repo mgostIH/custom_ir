@@ -241,20 +241,20 @@ impl Index {
                 for edge in edges {
                     found = true;
                     writeln!(out, "  {} via {} at {} continuation-reads={}{}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads),
-                        if function.declared { DECLARED_MARK } else { "" })?;
+                        if edge_declared(function, edge) { DECLARED_MARK } else { "" })?;
                 }
             }
             let mut indirect: Vec<_> = functions.values()
-                .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (function.entry, e)))
+                .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (*function, e)))
                 .collect();
-            indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller, edge.source));
+            indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller.entry, edge.source));
             found |= !indirect.is_empty();
             for (caller, edge) in indirect {
-                write!(out, "  {} via {}", label(caller), edge_label(edge))?;
+                write!(out, "  {} via {}", label(caller.entry), edge_label(edge))?;
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.object_labels().address(base))?;
                 }
-                writeln!(out, " at {}", edge.source)?;
+                writeln!(out, " at {}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" })?;
             }
             for function in functions.values() {
                 for site in unsourced_calls(function).filter(|site| site.targets.contains(&target)) {
@@ -305,6 +305,7 @@ impl Index {
                 write!(out, "  {}{category} -> {} at {}", edge_label(edge), label(edge.target), edge.source)?;
                 if call {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
+                    if edge_declared(focus, edge) { write!(out, "{DECLARED_MARK}")?; }
                 }
                 writeln!(out)?;
             }
@@ -313,10 +314,6 @@ impl Index {
                     write!(out, "  {} -> {}", UnsourcedCall(site), label(target))?;
                     write_unsourced_call_location(out, names, site)?;
                 }
-            }
-            if focus.declared {
-                writeln!(out, "  declared-contract: continuation reads across a call resting on a body the project declares hold only if \
-                    that declaration does")?;
             }
             if focus.local_unresolved {
                 writeln!(out, "  unresolved local transfers; outgoing list is not exhaustive")?;
@@ -936,6 +933,13 @@ fn write_hardware(names: &Names<'_>, address: u64, bits: u16, out: &mut impl Wri
 
 /// Suffix of a witness in a row that rests on a declared body.
 const DECLARED_MARK: &str = " [declared-contract: rests on a function body the project declares]";
+
+/// Whether what a call edge of `owner` says rests on a declared body: the
+/// row does, or the indirect site that produced the candidate says so.
+fn edge_declared(owner: &FunctionSummary, edge: &CallEdge) -> bool {
+    owner.declared || (is_indirect(edge) && owner.indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
+        && site.evidence.conditions.declared_body && site.targets.contains(&edge.target)))
+}
 
 fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &mut impl Write) -> io::Result<()> {
     let a = site.access;

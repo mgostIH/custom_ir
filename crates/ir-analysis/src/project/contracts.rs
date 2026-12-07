@@ -16,6 +16,10 @@ pub const DECLARED_CALLEE_CONTRACTS: &str = "declared-callee-contracts";
 pub const MAX_DECLARED_RANGE_BYTES: u64 = 64;
 /// Ranges and walks one contract may name per direction.
 pub const MAX_DECLARED_RANGES: usize = 16;
+/// Bytes of one contract's evidence, and contracts per project: an index
+/// header names every declared body with its evidence.
+pub const MAX_EVIDENCE_BYTES: usize = 1024;
+pub const MAX_DECLARED_CONTRACTS: usize = 4096;
 
 /// What a project declares one function to do, to any caller: the registers
 /// it may depend on and may change, the memory it may touch, and bounds on
@@ -91,6 +95,9 @@ impl CalleeContract {
     pub(super) fn validate_for(&self, manifest: &Manifest) -> Result<(), String> {
         manifest.address(self.address)?;
         label(&self.evidence)?;
+        if self.evidence.len() > MAX_EVIDENCE_BYTES {
+            return Err(format!("declared contract evidence exceeds {MAX_EVIDENCE_BYTES} bytes"));
+        }
         let set = |registers: &[u16], what: &str| {
             let set: BTreeSet<u16> = registers.iter().copied().collect();
             if set.len() == registers.len() { Ok(set) } else { Err(format!("declared contract repeats a register in {what}")) }

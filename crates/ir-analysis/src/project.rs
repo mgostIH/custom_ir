@@ -338,6 +338,9 @@ impl Project {
             contract.validate_for(&manifest)?;
             let address = manifest.address(contract.address)?;
             if declared.insert(address, contract).is_some() { return Err("duplicate declared contract address".into()); }
+            if declared.len() > contracts::MAX_DECLARED_CONTRACTS {
+                return Err(format!("more than {} declared contracts", contracts::MAX_DECLARED_CONTRACTS));
+            }
             Ok(())
         })?;
         Ok(Self { manifest, entries, targets, annotations, summaries, specs, contracts: declared, proof_artifacts })

@@ -260,6 +260,9 @@ struct SiteReport<'a> {
     completeness: ir_index::Completeness,
     location: Option<Location<'a>>,
     reason: Option<&'a str>,
+    /// The candidates rest on a declared body (schema V8).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    declared_body: bool,
     targets: Vec<Target<'a>>,
 }
 
@@ -282,7 +285,7 @@ impl<'a> Site<'a> {
 
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |site: &Self| (site.position, site.record.kind as u8, site.record.origin as u8,
-            site.record.completeness as u8, site.location, site.record.reason.as_deref());
+            site.record.completeness as u8, site.location, site.record.reason.as_deref(), site.record.evidence.conditions.declared_body);
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
     }
 
@@ -290,8 +293,8 @@ impl<'a> Site<'a> {
         let r = self.record;
         let mut targets: Vec<_> = self.targets.values().copied().collect();
         targets.sort_unstable_by_key(|t| t.entry);
-        SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin,
-            completeness: r.completeness, location: self.location, reason: r.reason.as_deref(), targets }
+        SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
+            location: self.location, reason: r.reason.as_deref(), declared_body: r.evidence.conditions.declared_body, targets }
     }
 }
 
@@ -302,6 +305,7 @@ impl fmt::Display for SiteReport<'_> {
         if let Some(block) = self.block { write!(out, " bb{block}")?; }
         if let Some(location) = self.location { write!(out, " from {location}")?; }
         if let Some(reason) = self.reason { write!(out, " ({reason})")?; }
+        if self.declared_body { write!(out, " declared-contract")?; }
         write!(out, " targets={}", self.targets.len())?;
         for target in &self.targets { write!(out, " {target}")?; }
         Ok(())
