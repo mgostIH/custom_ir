@@ -1074,7 +1074,9 @@ dependencies = [
 name = "ir-fuzz"
 version = "0.1.0"
 dependencies = [
+ "arch-common",
  "arch-gba",
+ "arch-mips",
  "ir-analysis",
  "ir-core",
  "ir-cranelift",

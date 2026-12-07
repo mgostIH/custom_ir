@@ -23,6 +23,8 @@ use ir_sat::{
 
 #[path = "controls.rs"]
 mod controls;
+#[path = "interprocedural.rs"]
+mod interprocedural;
 
 use super::{DEEP_SEED, EVAL_FUEL, MAX_CALLS, env_number, peripheral};
 

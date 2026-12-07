@@ -8,7 +8,9 @@ publish = false
 ir-core = { path = "../ir-core" }
 
 [dev-dependencies]
+arch-common = { path = "../lifters/arch-common" }
 arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
 ir-analysis = { path = "../ir-analysis" }
 ir-cranelift = { path = "../ir-cranelift" }
 ir-eval = { path = "../ir-eval" }
