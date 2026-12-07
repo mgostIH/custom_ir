@@ -63,6 +63,8 @@ pub(super) struct QueryOptions {
     pub(super) include_local: bool,
     /// Call-depth bound of the call-graph queries.
     pub(super) max_depth: Option<usize>,
+    /// `--function` prints the stored row as JSON.
+    pub(super) json: bool,
 }
 
 impl Index {
@@ -142,6 +144,7 @@ impl Index {
                 self.call_paths(&names, ends, depth, options.witnesses.cap(5), &mut out)
             }
             "--find" => self.find(&names, required()?, &mut out),
+            "--function" if options.json => self.function_json(&names, required()?, &mut out),
             "--function" => self.describe_function(&names, required()?, &mut out),
             "--failures" => {
                 if arg.is_some() {
@@ -409,6 +412,7 @@ impl Index {
         let mut direct_sites = 0;
         let mut pointer_sites = 0;
         let mut strided_sites = 0;
+        let (mut placed_sites, mut may_sites) = (0, 0);
         let mut delegated = Counts::default();
         // Witnesses at pointer-cell pointees, direct global bytes, strided globals.
         let mut delegated_kinds = [0usize; 3];
@@ -469,6 +473,8 @@ impl Index {
                 pointer_sites += usize::from(access.cell);
                 direct_sites += usize::from(!access.cell && access.stride == 0);
                 strided_sites += usize::from(access.stride != 0);
+                placed_sites += usize::from(access.places != 0);
+                may_sites += usize::from(access.places > 1);
             }
             for access in &function.delegated_accesses {
                 delegated.add(access.access.write);
@@ -517,7 +523,8 @@ impl Index {
         let census=globals::counts(layouts);
         writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; ELF labels: {}",
             census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
-        writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees)")?;
+        writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees); \
+            of them placed by the effect analysis {placed_sites} ({may_sites} at one of several places)")?;
         writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {}); delegation-truncated functions: {truncated}",
             delegated.reads, delegated.writes, census.delegated_pointer_cells)?;
         if delegated_kinds[1] + delegated_kinds[2] != 0 {
@@ -983,7 +990,12 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         writeln!(out, "{}{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
             if function.declared { DECLARED_MARK } else { "" })
     } else {
-        writeln!(out, " in {caller} witness={}{}", Source(a.source), if function.declared { DECLARED_MARK } else { "" })
+        let placed = match a.places {
+            0 => String::new(),
+            1 => " [placed by the effect analysis]".into(),
+            n => format!(" [placed by the effect analysis: one of {n} places, may touch]"),
+        };
+        writeln!(out, " in {caller} witness={}{placed}{}", Source(a.source), if function.declared { DECLARED_MARK } else { "" })
     }
 }
 

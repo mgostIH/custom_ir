@@ -20,7 +20,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::{self, Write}};
+use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 pub const FORMAT: &str = "custom-ir.dossier.v1";
 
@@ -82,8 +82,27 @@ impl Supplements<'_> {
 
     /// Write exactly the live declaration contract lines, not assumptions from a snapshot.
     pub fn write_declared_contracts(&self, out: &mut impl Write, prefix: &str) -> io::Result<()> {
-        for line in self.declared_contracts { writeln!(out, "{prefix}{line}")?; }
-        Ok(())
+        self.write_declared_contracts_among(out, prefix, None).map(|_| ())
+    }
+
+    /// The declared contracts, a declared body's own line only where
+    /// `related`, when given, holds its entry. Returns how many it left out.
+    pub fn write_declared_contracts_among(
+        &self, out: &mut impl Write, prefix: &str, related: Option<&BTreeSet<Address>>,
+    ) -> io::Result<usize> {
+        let entries: Option<BTreeSet<String>> = related.map(|related| {
+            related.iter().map(|&entry| ir_analysis::Pc::from(entry).to_string()).collect()
+        });
+        let mut omitted = 0;
+        for line in self.declared_contracts {
+            let entry = line.strip_prefix(ir_index::whole::DECLARED_BODY_PREFIX).and_then(|rest| rest.split_once(": ")).map(|(pc, _)| pc);
+            if let (Some(entries), Some(entry)) = (&entries, entry) && !entries.contains(entry) {
+                omitted += 1;
+                continue;
+            }
+            writeln!(out, "{prefix}{line}")?;
+        }
+        Ok(omitted)
     }
 }
 

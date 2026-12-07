@@ -11,7 +11,7 @@ mod query;
 pub mod whole;
 
 use ir_analysis::{Pc, project::Annotations};
-pub use ir_analysis::effects::{UnknownCause, UnknownCauses};
+pub use ir_analysis::effects::{RelativePlaces, UnknownCause, UnknownCauses};
 use ir_core::ast::Width;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -110,6 +110,12 @@ pub struct FunctionSummary {
     pub accesses: Vec<Access>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_accesses: Vec<DelegatedAccess>,
+    /// Places of this function's own memory operations that `accesses`
+    /// lists no coordinate for, by what they are relative to: an entry
+    /// register (callers place those as `via_call` witnesses), the frame,
+    /// or a chain of cells. Reads first in each pair.
+    #[serde(default, skip_serializing_if = "RelativePlaces::is_empty")]
+    pub unlisted: RelativePlaces,
     /// `delegated_accesses` is a subset: a dedicated walk budget, an incomplete
     /// callee export, an export or per-function witness cap, or record fitting cut
     /// it. The reasons stay in `diagnostics`; older snapshots have only those notes.
@@ -813,6 +819,12 @@ pub struct Access {
     pub cell_width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_kind: Option<String>,
+    /// Nonzero where the effect analysis placed this local operation and
+    /// the site tables did not: its address is at one of this many places,
+    /// this one among them (with one, here). Through a returned pointer, a
+    /// join of several places or a bounded index.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub places: u8,
 }
 
 /// An access performed in a callee through an argument this function passes
@@ -865,7 +877,9 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // returns, and the marks of rows that rest on a declared function body.
 // V9 adds local causes of unknown memory effects, return places read
 // through up to three loads, and bounded indexes of return places.
-const VERSION: u32 = 9;
+// V10 adds local accesses the effect analysis placed (`Access::places`) and
+// the counts of local places no row coordinate lists (`unlisted`).
+const VERSION: u32 = 10;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -873,6 +887,10 @@ const GUARDED_EFFECTS: u32 = 7;
 const RETURN_PLACES: u32 = 8;
 const UNKNOWN_CAUSES: u32 = 9;
 const PLACE_CHAINS: u32 = 9;
+const PLACED_ACCESSES: u32 = 10;
+/// Places one local operation's address may be at, at most: the effect
+/// analysis keeps no more origins per value.
+const MAX_ACCESS_PLACES: u8 = 4;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -1288,6 +1306,12 @@ impl Index {
             }
             for access in &function.accesses {
                 globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
+                if access.places != 0 && (version < PLACED_ACCESSES || access.places > MAX_ACCESS_PLACES) {
+                    return Err(format!("access in {}: invalid placed access", function.entry));
+                }
+            }
+            if !function.unlisted.is_empty() && (version < PLACED_ACCESSES || function.failure.is_some()) {
+                return Err(format!("unlisted places of {} in index version {version} or a failed row", function.entry));
             }
             function.validate_values(version)?;
             if !function.unknown_causes.is_empty() {

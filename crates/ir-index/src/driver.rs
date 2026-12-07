@@ -25,6 +25,7 @@ macro_rules! query_usage {
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
+        --format text|json         With --function only: json prints the stored row\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
         --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
         transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
@@ -128,6 +129,8 @@ pub struct IndexOptions {
     include_local: bool,
     witnesses: WitnessOptions,
     max_depth: Option<usize>,
+    /// `--format json` with a query: rows as JSON.
+    json: bool,
 }
 
 /// Microseconds in image admission, per-instruction lifting and linking/canonicalization.
@@ -281,8 +284,23 @@ impl IndexOptions {
         if !build && result.profile_out.is_some() {
             return Err("--profile-out requires --index-all".into());
         }
-        if result.query_index.is_some() && (build || !rest.is_empty()) {
-            return Err("--query-index cannot be combined with lifting or display options".into());
+        if result.query_index.is_some() {
+            // An index query has one display option of its own: the format.
+            if let Some(at) = rest.iter().position(|arg| arg == "--format") {
+                let format = rest.get(at + 1).and_then(|value| value.to_str()).ok_or("--format requires text or json")?;
+                result.json = match format {
+                    "json" => true,
+                    "text" => false,
+                    other => return Err(format!("--format {other}: an index query prints text or json")),
+                };
+                rest.drain(at..at + 2);
+                if result.json && (result.queries.is_empty() || result.queries.iter().any(|(flag, _)| flag != "--function")) {
+                    return Err("--format json prints the stored rows of --function queries; other queries print text".into());
+                }
+            }
+            if let Some(other) = build.then_some("--index-all").or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument"))) {
+                return Err(format!("an index query reads a stored snapshot and takes no lifting, indexing or display option ({other})"));
+            }
         }
         if result.query_index.is_none() && !result.queries.is_empty() {
             // `--function` is the query most often meant as a selector of what to lift.
@@ -348,7 +366,7 @@ impl IndexOptions {
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
-        let options = QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth };
+        let options = QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth, json: self.json };
         for (flag, value) in &self.queries {
             index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }

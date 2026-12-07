@@ -72,6 +72,37 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
     if access.cell_width.is_some_and(|width| width != access.address_bits) {
         write!(out, " (address arithmetic bv{})", access.address_bits)?;
     }
+    match access.places {
+        0 => {}
+        1 => write!(out, " [placed by the effect analysis]")?,
+        n => write!(out, " [placed by the effect analysis: one of {n} places, may touch]")?,
+    }
+    Ok(())
+}
+
+/// What a row says of why its memory effects are unknown, where the
+/// snapshot records causes, and of the local places it lists no coordinate for.
+fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool) -> io::Result<()> {
+    for (direction, unknown, causes) in [("reads", f.effects.unknown_read, f.unknown_causes.read),
+        ("writes", f.effects.unknown_write, f.unknown_causes.write)]
+    {
+        if !causes_recorded { break; }
+        let named: Vec<_> = causes.iter().map(|cause| cause.as_str()).collect();
+        match (unknown, named.is_empty()) {
+            (true, false) => writeln!(out, "  unknown {direction}: local causes {}", named.join(", "))?,
+            (true, true) if f.failure.is_some() => writeln!(out, "  unknown {direction}: the analysis failed")?,
+            (true, true) => writeln!(out, "  unknown {direction}: no local cause; they come from a callee (see --transitive-effects)")?,
+            // An export cut blocks callers although this row's own effect is described.
+            (false, false) => writeln!(out, "  {direction} described here; callers see a cut export ({})", named.join(", "))?,
+            (false, true) => {}
+        }
+    }
+    let u = &f.unlisted;
+    if !u.is_empty() {
+        writeln!(out, "  local places with no listed coordinate: relative to entry registers R{} W{}; \
+            in its frame R{} W{}; through a chain of cells or with no row coordinate R{} W{}",
+            u.entry[0], u.entry[1], u.frame[0], u.frame[1], u.other[0], u.other[1])?;
+    }
     Ok(())
 }
 
@@ -309,6 +340,19 @@ impl Index {
         Ok(())
     }
 
+    /// The stored row of one function as one JSON object, with the schema
+    /// version of the snapshot it was read from (zero: built in memory).
+    pub(super) fn function_json(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
+        let functions = names.indexed_functions();
+        let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
+        let Some(f) = functions.get(&entry).copied() else {
+            return Err(io::Error::other(format!("{entry}: no indexed body")));
+        };
+        let row = serde_json::json!({ "version": self.version, "function": f });
+        serde_json::to_writer_pretty(&mut *out, &row).map_err(io::Error::other)?;
+        writeln!(out)
+    }
+
     /// Everything the snapshot records for one function, without relifting.
     pub(super) fn describe_function(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
@@ -343,6 +387,7 @@ impl Index {
         }
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
+        write_causes(out, f, self.carries_unknown_causes())?;
         if f.effects.guarded {
             writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site constant \
                            under the private-stack value contract; registers and return values do not")?;

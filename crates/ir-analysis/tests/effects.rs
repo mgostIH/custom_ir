@@ -804,3 +804,84 @@ fn word_call_projects_offsets_without_moving_native_stride_inside_sext() -> Resu
     assert!(caller.unknown_memory_write);
     Ok(())
 }
+
+/// A leaf returns one of two global addresses; its caller stores a byte
+/// through the result.
+const TWO_PLACE_LEAF: &str = "fn @pick() -> () {
+    entry:
+        %which: bv1 = read_input[1, bv1]
+        %p: bv32 = select %which, 0x02000000:bv32, 0x03000004:bv32
+        write_reg[0, bv32] %p
+        ret
+}";
+const STORE_THROUGH_RESULT: &str = "fn @store() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, done
+    done:
+        %p: bv32 = read_reg[0, bv32]
+        write_mem[bv8, le, align=1] %p, 1:bv8
+        ret
+}";
+
+/// Round 16: a live module analyzes a resident callee before its caller,
+/// so the caller places a store through what the callee returns, as an
+/// index built one component at a time does, instead of leaving it unknown.
+#[test]
+fn a_resident_callee_return_places_the_callers_store() -> Result<(), String> {
+    let effects = run([(4096, STORE_THROUGH_RESULT), (8192, TWO_PLACE_LEAF)])?;
+    let caller = &effects[&at(4096)];
+    assert!(!caller.unknown_memory_write, "{caller:?}");
+    for address in [0x0200_0000, 0x0300_0004] {
+        assert!(caller.memory_writes.contains(&region(RegionBase::Global(address), 0, Width::B8)), "{caller:?}");
+    }
+    // The caller's own store is placed at one of two places, both listed.
+    let [placed] = caller.placed_accesses.as_slice() else { panic!("one placed store: {caller:?}") };
+    assert!(placed.write && placed.places == 2 && placed.regions.len() == 2, "{placed:?}");
+    Ok(())
+}
+
+/// What a body touches relative to its arguments or frame is counted, not
+/// listed, and the null pointer among several places is never listed.
+#[test]
+fn relative_and_null_places_are_counted_not_listed() -> Result<(), String> {
+    let effects = run([(4096, "fn @rel() -> () {
+        entry:
+            %arg: bv32 = read_reg[0, bv32]
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 8:bv32
+            write_mem[bv32, le, align=4] %slot, %arg
+            %which: bv1 = read_input[1, bv1]
+            %maybe: bv32 = select %which, 0:bv32, 0x02000000:bv32
+            write_mem[bv8, le, align=1] %maybe, 1:bv8
+            %v: bv32 = read_mem[bv32, le, align=4] %arg
+            write_reg[1, bv32] %v
+            ret
+    }")])?;
+    let e = &effects[&at(4096)];
+    assert_eq!(e.relative_places.entry, [1, 0], "{e:?}");
+    assert_eq!(e.relative_places.frame, [0, 1], "{e:?}");
+    let [placed] = e.placed_accesses.as_slice() else { panic!("one placed store: {e:?}") };
+    assert_eq!((placed.places, placed.regions.as_slice()), (2, &[region(RegionBase::Global(0x0200_0000), 0, Width::B8)][..]));
+    Ok(())
+}
+
+/// Round 16: a declared byte range is one access at a bounded index, so a
+/// 512-byte declaration is one region instead of 512.
+#[test]
+fn a_declared_range_is_one_bounded_region() -> Result<(), String> {
+    let contract: ir_analysis::project::contracts::CalleeContract = serde_json::from_str(r#"{
+        "address": [0, 8192], "evidence": "test", "reads": [0], "writes": [],
+        "memory_reads": {"ranges": [{"register": 0, "start": 4, "end": 12}]},
+        "memory_writes": {"ranges": [{"start": 50363904, "end": 50364416}, {"start": 67109384, "end": 67109385}]}
+    }"#).map_err(|e| e.to_string())?;
+    let body = contract.model(Width::B32, &|reg| (reg.0 < 16).then_some(Width::B32))?;
+    let functions = BTreeMap::from([(at(8192), body)]);
+    let effects = summarize(&functions, &analyze(&functions, &AAPCS)?, &AAPCS)?;
+    let e = &effects[&at(8192)];
+    let bounded = |base, offset, high| MemoryRegion { stride: Some(Stride { step: 1, index_bounds: Some((0, high)) }), ..region(base, offset, Width::B8) };
+    assert_eq!(e.memory_writes, BTreeSet::from([bounded(RegionBase::Global(0x0300_7e00), 0, 511),
+        region(RegionBase::Global(0x0400_0208), 0, Width::B8)]), "{e:?}");
+    assert_eq!(e.memory_reads, BTreeSet::from([bounded(reg(0), 4, 7)]), "{e:?}");
+    assert!(!e.unknown_memory_read && !e.unknown_memory_write);
+    Ok(())
+}

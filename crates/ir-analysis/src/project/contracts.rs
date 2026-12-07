@@ -12,8 +12,9 @@ use std::{collections::BTreeSet, fmt::Write as _};
 
 /// The manifest contract that admits `facts/contracts.jsonl`.
 pub const DECLARED_CALLEE_CONTRACTS: &str = "declared-callee-contracts";
-/// Bytes one bounded range may name: each is a separate access of the body.
-pub const MAX_DECLARED_RANGE_BYTES: u64 = 64;
+/// Bytes one bounded range may name: the body touches them as one access at
+/// a bounded index, as wide as a bounded range of the effect analysis may be.
+pub const MAX_DECLARED_RANGE_BYTES: u64 = 1 << 16;
 /// Ranges and walks one contract may name per direction.
 pub const MAX_DECLARED_RANGES: usize = 16;
 /// Bytes of one contract's evidence, and contracts per project: an index
@@ -154,10 +155,10 @@ impl CalleeContract {
 
     /// The body this contract declares, for a machine whose addresses are
     /// `pointer` wide and whose registers are as wide as `width` says. It
-    /// reads each register of `reads`, touches the declared memory a byte at
-    /// a time, may or does give each written register a value the model
-    /// leaves open (`havoc`, never a host input), and returns, or with
-    /// `noreturn` stops there for good.
+    /// reads each register of `reads`, touches each declared range with one
+    /// byte access somewhere in it, may or does give each written register
+    /// a value the model leaves open (`havoc`, never a host input), and
+    /// returns, or with `noreturn` stops there for good.
     pub fn model(&self, pointer: Width, width: &dyn Fn(RegId) -> Option<Width>) -> Result<Function, String> {
         let wide = |register: u16| width(RegId(register)).map(Width::bits)
             .ok_or_else(|| format!("declared contract at {} names unknown register {register}", self.address));
@@ -184,16 +185,16 @@ impl CalleeContract {
                     match *range {
                         DeclaredRange::Relative(RelativeRange { register, start, end }) => {
                             based(register)?;
-                            for offset in start..end {
-                                let at = body.value();
-                                let offset = offset as u64 & (u64::MAX >> (64 - address_bits.min(64)));
-                                body.line(format_args!("{at}: bv{address_bits} = add %r{register}, {offset}:bv{address_bits}"));
-                                body.access(&at, write);
-                            }
+                            let first = body.value();
+                            let offset = start as u64 & (u64::MAX >> (64 - address_bits.min(64)));
+                            body.line(format_args!("{first}: bv{address_bits} = add %r{register}, {offset}:bv{address_bits}"));
+                            let at = body.within(&first, end.abs_diff(start), address_bits);
+                            body.access(&at, write);
                         }
-                        DeclaredRange::Absolute(ByteRange { start, end }) => for address in start..end {
-                            body.access(&format!("{address}:bv{address_bits}"), write);
-                        },
+                        DeclaredRange::Absolute(ByteRange { start, end }) => {
+                            let at = body.within(&format!("{start}:bv{address_bits}"), end - start, address_bits);
+                            body.access(&at, write);
+                        }
                         DeclaredRange::Walk(DeclaredWalk { walk }) => {
                             based(walk)?;
                             walks.push((walk, write));
@@ -293,6 +294,19 @@ impl Body {
         let value = self.value();
         self.line(format_args!("{value}: bv{bits} = havoc[bv{bits}]"));
         value
+    }
+
+    /// Some address of the `bytes` bytes from `first` on: `first` for one
+    /// byte, else `first` plus a value the model leaves open below `bytes`,
+    /// so the effect analysis places the access as one bounded range.
+    fn within(&mut self, first: &str, bytes: u64, bits: u16) -> String {
+        if bytes == 1 {
+            return first.to_owned();
+        }
+        let (any, index, at) = (self.any(bits), self.value(), self.value());
+        self.line(format_args!("{index}: bv{bits} = urem {any}, {bytes}:bv{bits}"));
+        self.line(format_args!("{at}: bv{bits} = add {first}, {index}"));
+        at
     }
 
     /// One byte read at `address`, or written there with an unknown value.

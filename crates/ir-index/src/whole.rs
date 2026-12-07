@@ -366,6 +366,7 @@ impl CatalogEntry {
         self.wire.returns_mode = None;
         self.wire.return_origins.clear();
         self.wire.return_remainders.clear();
+        self.wire.unlisted = crate::RelativePlaces::default();
         (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
         self.wire.local_unresolved = true;
         self.wire.effects.unknown_call = true;

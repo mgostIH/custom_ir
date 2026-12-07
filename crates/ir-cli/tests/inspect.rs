@@ -109,7 +109,7 @@ fn option_diagnostics_are_specific() {
         (&["--fixture", "thumb", "--format", "brief", "--slice-only"], "explicit --slice"),
         (&["--fixture", "thumb", "--dossier", "--slice", "return", "--slice-only"], "requires --format brief"),
         (&["--fixture", "thumb", "--index-all", "--index-out", "unused", "--format", "brief", "--slice", "return", "--slice-only"], "require a separate inspection"),
-        (&["--query-index", "unused", "--slice-only"], "cannot be combined"),
+        (&["--query-index", "unused", "--slice-only"], "takes no lifting, indexing or display option (--slice-only)"),
         (&["--query-index", "unused", "--callers", "entry", "--include-local"], "requires --callees"),
     ] {
         let error = run(args).expect_err("invalid query options");
@@ -172,11 +172,17 @@ fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), 
     let mut entry = ir_analysis::Pc::default();
     inspect::fixture::visit(Some("thumb"), |fixture, _| {
         entry = fixture.roots[0].into();
-        fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
+        let declared = serde_json::json!({
             "address": entry, "evidence": evidence, "reads": [], "writes": [0], "must_write": [0],
             "memory_reads": "none", "memory_writes": {"ranges": [{"start": 0x0200_3f00, "end": 0x0200_3f01}]},
             "returns": [{"register": 0, "max": 0}],
-        }).to_string()).map_err(|e| e.to_string())
+        });
+        // A body the analyzed module neither is nor calls.
+        let unrelated = serde_json::json!({
+            "address": [entry.0, 0x0800_ff00], "evidence": "unrelated body", "reads": [], "writes": [],
+            "memory_reads": "none", "memory_writes": "none",
+        });
+        fs::write(dir.0.join("facts/contracts.jsonl"), format!("{declared}\n{unrelated}\n")).map_err(|e| e.to_string())
     })?;
     let declaration = format!("declared-contract {entry}: {evidence}");
     let contract = format!("{}{entry}: {evidence}", ir_index::whole::DECLARED_BODY_PREFIX);
@@ -188,8 +194,12 @@ fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), 
             assert!(declared.contains(expected), "missing {expected:?}: {declared}");
         }
         assert!(!declared.contains("direct-call"), "{declared}");
+        // Round 16: a compact brief names only the declared bodies it uses.
+        assert!(!declared.contains("unrelated body")
+            && declared.contains("Contract: 1 more declared bodies of the project, neither analyzed nor called here"), "{declared}");
     }
-
+    let verbose = brief(&["--verbose"])?;
+    assert!(verbose.contains("unrelated body") && !verbose.contains("more declared bodies"), "{verbose}");
     let dossier = rows(&report(&["--dossier", "--emit-ir"])?);
     let contracts = dossier[0]["contracts"]["declared_callee_bodies"].as_array().ok_or("missing declaration contracts")?;
     assert!(contracts.iter().any(|line| line == &contract));
@@ -643,6 +653,7 @@ use ir_analysis::Pc;
     // A failed row may not carry register values.
     (callee.returns, callee.returns_mode) = (vec![], None);
     (callee.caller_arguments, callee.caller_arguments_incomplete) = (vec![], false);
+    callee.unlisted = Default::default();
     save(&snapshot)?;
     let after = text(&raw)?;
     assert!(after.contains("summary failed") && after.contains("caller-dead outputs unknown"), "{after}");
@@ -673,7 +684,7 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
         (&["--index", path, "--fixture", "x86", "--format", "brief"], "requires one GBA fixture"),
         (&["--index", path, "--format", "brief"], "requires one GBA fixture"),
         (&["--index", path, "--hardware", "trace"], "requires --format brief"),
-        (&["--index", path, "--query-index", path, "--stats"], "--query-index cannot be combined"),
+        (&["--index", path, "--query-index", path, "--stats"], "takes no lifting, indexing or display option (--index)"),
         (&["--index", path, "--index-all", "--index-out", path], "--index cannot be combined"),
     ] {
         assert!(run(args).expect_err("ignored live index option").contains(reason), "{args:?}");

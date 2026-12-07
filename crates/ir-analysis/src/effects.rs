@@ -410,6 +410,63 @@ pub struct GroundedAccess {
     pub leaf: LeafAccess,
 }
 
+/// One memory operation of a function's own body whose address the region
+/// walk placed, every place of it known, at least one of them a constant
+/// address or the word read from a constant cell, and not at one constant
+/// address alone (the site tables observe those). Evidence for index rows:
+/// a caller never imports it. Where the address is one of several places,
+/// a constant one below 64 KiB (the null pointer plus a displacement)
+/// counts in `places` but is not among `regions`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacedAccess {
+    pub site: Site,
+    pub write: bool,
+    pub width: Width,
+    /// How many places the address may be at: `regions` are those of them
+    /// based at a constant address or a constant cell.
+    pub places: u8,
+    pub regions: Vec<MemoryRegion>,
+}
+
+/// Places of a function's own memory operations that no constant address
+/// or constant cell roots, by what they are relative to; reads first in
+/// each pair. A site at several places counts once per place.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelativePlaces {
+    /// The entry value of an argument register or SSA parameter.
+    #[serde(skip_serializing_if = "unused")]
+    pub entry: [u32; 2],
+    /// The function's own frame.
+    #[serde(skip_serializing_if = "unused")]
+    pub frame: [u32; 2],
+    /// A pointer read through a chain of cells not rooted at one constant
+    /// cell, or a place a row has no coordinate for.
+    #[serde(skip_serializing_if = "unused")]
+    pub other: [u32; 2],
+}
+
+fn unused(pair: &[u32; 2]) -> bool { *pair == [0, 0] }
+
+impl RelativePlaces {
+    pub fn is_empty(&self) -> bool { *self == Self::default() }
+
+    fn count(&mut self, base: RegionBase, write: bool) {
+        let slot = match base {
+            RegionBase::Register(_) | RegionBase::Parameter(_) => &mut self.entry,
+            RegionBase::Stack => &mut self.frame,
+            RegionBase::LoadedFrom(_) => &mut self.other,
+            RegionBase::Global(_) | RegionBase::Loaded(_) => return,
+        };
+        Self::add(slot, write);
+    }
+
+    /// One more place in `slot`, in the direction `write`.
+    pub fn add(slot: &mut [u32; 2], write: bool) {
+        slot[usize::from(write)] = slot[usize::from(write)].saturating_add(1);
+    }
+}
+
 /// What discovery established about a region's local transfers.
 #[derive(Default)]
 pub struct Transfers {
@@ -690,6 +747,12 @@ pub struct Effects {
     /// place of the lifted one: every fact of this summary that crosses such
     /// a call holds only if the declared body describes that callee.
     pub declared: bool,
+    /// This body's own memory operations placed at constant addresses or
+    /// constant cells beyond what the site tables observe
+    /// ([`PlacedAccess`]), in site order. Never imported by a caller.
+    pub placed_accesses: Vec<PlacedAccess>,
+    /// This body's own places relative to other roots. Never imported.
+    pub relative_places: RelativePlaces,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -2221,12 +2284,13 @@ impl Call<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn local<'a>(
+fn local<'a, 'r>(
     (key, f): (Address, &Function),
     analysis: &'a Analysis,
     abi: &Abi<'_>,
     indices: &BTreeMap<Address, usize>,
-    imports: Option<Imports<'_>>,
+    imports: Option<Imports<'r>>,
+    resident: &dyn Fn(Address) -> Option<&'r BTreeMap<RegId, Vec<MemoryRegion>>>,
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
     dead: &BTreeSet<(Address, BlockId)>,
@@ -2239,10 +2303,14 @@ fn local<'a>(
         .frames
         .get(&key)
         .ok_or("missing frame analysis for effect summary")?;
-    let returned = |block: BlockId| {
+    let returned = |block: BlockId| -> Option<&'r BTreeMap<RegId, Vec<MemoryRegion>>> {
         let target = crate::extract::destination(&f.blocks[block.0 as usize].term)?;
-        // A callee in this region has no finished summary to read.
-        let imports = imports.filter(|_| !indices.contains_key(&target))?;
+        // A callee in this region speaks for its returns once its own walk
+        // is done: what it publishes holds whatever its callers do.
+        if indices.contains_key(&target) {
+            return resident(target);
+        }
+        let imports = imports?;
         Some(&imports.get(target, imports.proved(target, ranges, block))?.return_origins)
     };
     let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, budget)?;
@@ -2452,6 +2520,24 @@ fn local<'a>(
                     }
                 }
                 insert_region(regions, unknown, causes, region, usize::MAX, UnknownCause::NonAffineAddress);
+            }
+            if places[..count].iter().all(Option::is_some) {
+                let write = matches!(inst.op, Op::WriteMem(_));
+                let mut listed = Vec::new();
+                for region in places[..count].iter().flatten() {
+                    effects.relative_places.count(region.base, write);
+                    let null = count > 1 && region.stride.is_none() && matches!(region.base, RegionBase::Global(at) if at < ADDRESS_SIZED);
+                    if matches!(region.base, RegionBase::Global(_) | RegionBase::Loaded(_)) && !null {
+                        listed.push(*region);
+                    }
+                }
+                // One constant address is a direct observation of the site tables.
+                let direct = count == 1 && listed.first().is_some_and(|r| matches!(r.base, RegionBase::Global(_)) && r.stride.is_none());
+                if !listed.is_empty() && !direct {
+                    effects.placed_accesses.push(PlacedAccess {
+                        site, write, width: access.width, places: count as u8, regions: listed,
+                    });
+                }
             }
             let Some(sources) = sources else { continue };
             for &region in places[..count].iter().flatten() {
@@ -3296,14 +3382,24 @@ fn summarize_impl<'a>(
     }
     let indices: BTreeMap<_, _> = functions.keys().copied().zip(0..).collect();
     let mut budget = Budget(MAX_WORK);
-    let mut effects = Vec::with_capacity(functions.len());
-    let mut calls = Vec::with_capacity(functions.len());
     for (&key, f) in functions {
         ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
-        let (summary, sites) = local((key, f), analysis, abi, &indices, imports, sources, &mut budget, &transfers.dead)?;
-        effects.push(summary);
-        calls.push(sites);
     }
+    // Callees before their callers along static calls, so a walk reads what
+    // a finished resident callee returns. Any order is sound: a callee not
+    // walked yet gives no return origin. This one only adds precision.
+    let static_edges: Vec<Vec<usize>> = functions.values().map(|f| f.blocks.iter()
+        .filter_map(|b| crate::extract::destination(&b.term).and_then(|target| indices.get(&target).copied()))
+        .collect()).collect();
+    let bodies: Vec<_> = functions.iter().collect();
+    let mut done: Vec<Option<(Effects, Vec<Call<'a>>)>> = (0..functions.len()).map(|_| None).collect();
+    for n in callee_first(&static_edges).into_iter().flatten() {
+        let (&key, f) = bodies[n];
+        let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _): &(Effects, _)| &e.return_origins);
+        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, &transfers.dead)?;
+        done[n] = Some(walked);
+    }
+    let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
     let mut register_graph = registers::Graph::default();
     for ((&key, f), sites) in functions.iter().zip(&calls) {
         let mut sites = sites.iter().peekable();

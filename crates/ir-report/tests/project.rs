@@ -370,7 +370,7 @@ fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() ->
     rejected(&|c| c["returns"] = json!([{"register": 0, "remainder_by": 2}]), "not in reads");
     rejected(&|c| c["returns"] = json!([{"register": 0, "max": 9, "remainder_by": 1}]), "exactly one of max and remainder_by");
     rejected(&|c| c["returns"] = json!([{"register": 3, "max": 9}]), "on a must_write register");
-    rejected(&|c| c["memory_reads"] = json!({"ranges": [{"register": 0, "start": 0, "end": 65}]}), "is not 1 to 64 bytes");
+    rejected(&|c| c["memory_reads"] = json!({"ranges": [{"register": 0, "start": 0, "end": 65537}]}), "is not 1 to 65536 bytes");
     rejected(&|c| c["memory_reads"] = json!({"ranges": [{"walk": 2}]}), "not in reads");
     rejected(&|c| c["memory_writes"] = json!({"ranges": []}), "use \"none\" for no access");
     rejected(&|c| c["address"] = json!([1, TARGET.pc + 1]), "unaligned code address");

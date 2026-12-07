@@ -3,7 +3,8 @@
 //! Nothing is relifted, and only `direct` edges between analyzed bodies are
 //! followed: every other transfer is counted as a boundary, never guessed.
 use super::{FnName, Names, lookup::flags};
-use crate::{Completeness, EdgeKind, FunctionSummary, Index, display::Count, globals::Form};
+use crate::{Completeness, EdgeKind, FunctionSummary, Index, UnknownCause, display::Count, globals::Form};
+use ir_analysis::effects::CauseSet;
 use ir_analysis::Pc;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
@@ -39,6 +40,9 @@ fn direct_calls(f: &FunctionSummary, functions: &Functions<'_>, goal: Option<Pc>
 struct Touch {
     reads: usize,
     writes: usize,
+    /// Of those, placed by the effect analysis, and of those at one of several places.
+    placed: usize,
+    may: usize,
     functions: BTreeSet<Pc>,
     local: bool,
     depth: usize,
@@ -175,6 +179,42 @@ impl Index {
         };
         writeln!(out, "    reads beyond recorded regions: {}; writes beyond recorded regions: {}",
             beyond(root.effects.unknown_read), beyond(root.effects.unknown_write))?;
+        // A region need not have a global coordinate: say what the list below leaves out.
+        let mut unlisted = crate::RelativePlaces::default();
+        for &(_, f, _) in &tree.order {
+            for (sum, own) in [(&mut unlisted.entry, f.unlisted.entry), (&mut unlisted.frame, f.unlisted.frame),
+                (&mut unlisted.other, f.unlisted.other)]
+            {
+                for (total, n) in sum.iter_mut().zip(own) { *total = total.saturating_add(n); }
+            }
+        }
+        if !unlisted.is_empty() {
+            writeln!(out, "    regions without a global coordinate, not in the observations below: relative to an entry register \
+                R{} W{} (callers place a callee's as via_call witnesses); in a frame R{} W{}; through a chain of cells R{} W{}",
+                unlisted.entry[0], unlisted.entry[1], unlisted.frame[0], unlisted.frame[1], unlisted.other[0], unlisted.other[1])?;
+        }
+        if self.carries_unknown_causes() {
+            for (direction, unknown, pick) in [
+                ("reads", root.effects.unknown_read, (|f: &FunctionSummary| f.unknown_causes.read) as fn(&FunctionSummary) -> CauseSet),
+                ("writes", root.effects.unknown_write, |f| f.unknown_causes.write),
+            ] {
+                if !unknown { continue; }
+                // Where the unknown effect enters: functions of the subtree that record a local cause.
+                let mut by_cause = BTreeMap::<UnknownCause, Vec<Pc>>::new();
+                for &(pc, f, _) in &tree.order {
+                    for cause in pick(f).iter().filter(|&cause| cause != UnknownCause::ExportTruncation || pc != root.entry) {
+                        by_cause.entry(cause).or_default().push(pc);
+                    }
+                }
+                let mut ranked: Vec<_> = by_cause.into_iter().collect();
+                ranked.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then(a.cmp(b)));
+                writeln!(out, "    unknown {direction} enter through local causes in the subtree{}", if ranked.is_empty() { ": none recorded" } else { ":" })?;
+                for (cause, functions) in &ranked {
+                    write!(out, "      {} in {}:", cause.as_str(), Count(functions.len(), "function"))?;
+                    list(out, functions)?;
+                }
+            }
+        }
 
         // Where each effect enters: functions that have it while no analyzed
         // direct callee of theirs does.
@@ -219,11 +259,14 @@ impl Index {
                 };
                 let touch = touched.entry(coordinate).or_insert_with(|| Touch { depth: at, ..Touch::default() });
                 if access.write { touch.writes += 1 } else { touch.reads += 1 }
+                touch.placed += usize::from(access.places != 0);
+                touch.may += usize::from(access.places > 1);
                 touch.functions.insert(pc);
                 touch.local |= at == 0;
             }
         }
-        writeln!(out, "  memory observations (recorded local access sites per function; via_call witnesses are not repeated here):")?;
+        writeln!(out, "  memory observations (recorded local access sites per function, with regions the effect analysis placed; \
+            via_call witnesses are not repeated here):")?;
         if malformed != 0 {
             writeln!(out, "    {malformed} accesses with no valid address form are not listed")?;
         }
@@ -245,8 +288,13 @@ impl Index {
                     Coordinate::Cell(base) => write!(out, "pointee of {}", labels.address(base))?,
                     Coordinate::Table(base, stride) => write!(out, "{} stride {stride}", labels.address(base))?,
                 }
-                writeln!(out, " R{} W{} in {} (nearest at depth {})", touch.reads, touch.writes,
+                write!(out, " R{} W{} in {} (nearest at depth {})", touch.reads, touch.writes,
                     Count(touch.functions.len(), "function"), touch.depth)?;
+                match (touch.placed, touch.may) {
+                    (0, _) => writeln!(out)?,
+                    (placed, 0) => writeln!(out, "; {placed} placed by the effect analysis")?,
+                    (placed, may) => writeln!(out, "; {placed} placed by the effect analysis, {may} of them at one of several places (may touch)")?,
+                }
             }
             if rows.len() > limit {
                 writeln!(out, "      {} more omitted (use --witness-limit N or --all-witnesses)", rows.len() - limit)?;

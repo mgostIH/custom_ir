@@ -105,6 +105,22 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
         let run = custom_ir(&[&["query", index_arg][..], args].concat());
         assert_eq!(run.status.code(), Some(1), "{args:?}: {}", text(&run.stdout));
     }
+    // Round 16: `--format json` prints the stored row; no internal flag leaks.
+    let json = custom_ir(&["query", index_arg, "--function", &entry, "--format", "json"]);
+    assert!(json.status.success(), "{}", text(&json.stderr));
+    let row: serde_json::Value = serde_json::from_slice(&json.stdout).expect("one JSON row");
+    assert_eq!(row["version"], 10, "{row}");
+    assert!(row["function"]["entry"].is_array() && row["function"]["blocks"].is_u64(), "{row}");
+    for (args, reason) in [
+        (&["--stats", "--format", "json"][..], "--format json prints the stored rows of --function queries"),
+        (&["--function", &entry, "--format", "xml"], "an index query prints text or json"),
+        (&["--function", &entry, "--max-functions", "1"], "takes no lifting, indexing or display option (--max-functions)"),
+    ] {
+        let run = custom_ir(&[&["query", index_arg][..], args].concat());
+        assert_eq!(run.status.code(), Some(1), "{args:?}");
+        let error = text(&run.stderr);
+        assert!(error.contains(reason) && !error.contains("--query-index"), "{args:?}: {error}");
+    }
     std::fs::remove_dir_all(PathBuf::from(&dir)).expect("remove temporary directory");
 
     let brief = ["inspect", "--fixture", "thumb", "--max-functions", "1", "--format", "brief"];

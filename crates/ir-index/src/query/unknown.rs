@@ -93,9 +93,14 @@ fn memory(index: &Index, names: &Names<'_>, callers: &[Vec<usize>], write: bool,
         }
     }
     let blocked = flags.iter().filter(|&&flag| flag).count();
-    let other = flags.iter().zip(&covered).filter(|&(flag, causes)| *flag && causes.is_empty()).count();
+    let (mut failed, mut other) = (0, 0);
+    for ((flag, causes), row) in flags.iter().zip(&covered).zip(rows) {
+        if *flag && causes.is_empty() {
+            if row.failure.is_some() { failed += 1 } else { other += 1 }
+        }
+    }
     let direction = if write { "writes" } else { "reads" };
-    writeln!(out, "Unknown {direction}: {blocked} blocked functions ({other} unattributed)")?;
+    writeln!(out, "Unknown {direction}: {blocked} blocked functions ({failed} whose analysis failed, {other} unattributed)")?;
     let mut totals: BTreeMap<_, usize> = BTreeMap::new();
     for causes in covered {
         for cause in causes.iter() { *totals.entry(cause).or_default() += 1; }

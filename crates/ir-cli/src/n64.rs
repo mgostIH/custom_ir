@@ -1012,7 +1012,7 @@ mod tests {
             (&["--fixture", "--dossier", "--slice", "return"], "only with --format brief"),
             (&["--fixture", "--slice", "--format", "brief"], "requires a selector"),
             (&["--fixture", "--index-all", "--index-out", "unused", "--slice", "return"], "cannot emit inspection formats, IR or slices"),
-            (&["--query-index", "unused", "--slice-only"], "cannot be combined"),
+            (&["--query-index", "unused", "--slice-only"], "takes no lifting, indexing or display option (--slice-only)"),
         ] {
             assert!(cli(args).expect_err("incompatible slice flags").to_string().contains(reason), "{args:?}");
         }

@@ -5,13 +5,13 @@ use std::{
 
 use arch_common::Abi;
 use ir_core::{
-    ast::{BlockId, Function, Op, RegId, Term, TrapReason},
+    ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width},
     memory::{MemoryContract, RegisterEffect},
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, MemoryRegion, Place, RegionBase, RegionEffects, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
-use ir_analysis::globals::{Accesses, Globals};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::globals::Accesses;
 use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
@@ -206,21 +206,22 @@ fn indexed_access(
         cell: cell_width.is_some(),
         cell_width,
         source: None,
+        places: 0,
     }
 }
 
-/// The wire geometry of a witness placed at a call site: a pointee field of a
-/// loaded pointer cell, or a direct or strided access based at a global address.
-fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
-    let region = &witness.region;
+/// The wire geometry of an access at `region` of `width` bits: a pointee
+/// field of a loaded pointer cell, or a direct or strided access based at a
+/// global address, measured from `anchor` where one is given.
+fn region_geometry(region: &MemoryRegion, anchor: Option<u64>, width: Width, write: bool) -> Option<Access> {
     let access = Access {
         offset: region.offset,
         stride: region.stride.map_or(0, |stride| stride.step),
-        width: witness.leaf.width.bits(),
+        width: width.bits(),
         address_bits: region.address_width.bits(),
         arithmetic: arithmetic(region.arithmetic),
         bounds: region.stride.and_then(|stride| stride.index_bounds),
-        write: witness.leaf.write,
+        write,
         ..Access::default()
     };
     match region.base {
@@ -244,7 +245,7 @@ fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
                 AddressArithmetic::SignExtended { word, .. } => word,
             };
             let modulus = u64::MAX >> (64 - region.address_width.bits());
-            let base = witness.anchor.filter(|&anchor| anchor <= modulus).unwrap_or(address);
+            let base = anchor.filter(|&anchor| anchor <= modulus).unwrap_or(address);
             let sum = address.wrapping_add(region.offset as u64);
             Some(Access { base, offset: signed_offset(inner.bits(), sum.wrapping_sub(base)), ..access })
         }
@@ -252,16 +253,24 @@ fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
     }
 }
 
+/// The wire geometry of a witness placed at a call site.
+fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
+    region_geometry(&witness.region, witness.anchor, witness.leaf.width, witness.leaf.write)
+}
+
 fn record_globals(
     fs: &BTreeMap<Address, Function>,
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
-    globals: &Globals,
+    region: &RegionEffects,
     records: &mut BTreeMap<Address, FunctionSummary>,
 ) {
+    let globals = &region.globals;
     // This observes the local L1 sites, not the transitive regions in Effects. A
     // callee's region or field capability is not another access in its caller.
+    let mut recorded = BTreeSet::new();
     let mut add = |(owner, site), mut access: Access| {
+        recorded.insert((owner, site));
         access.source = source(sources, owner, site);
         records.get_mut(&owner).expect("witness in analyzed function").accesses.push(access);
     };
@@ -320,6 +329,24 @@ fn record_globals(
                     let field_offset = signed_offset(bits, (offset as u64)
                         .wrapping_sub(obs.offset as u64).wrapping_add(obs.field.offset as u64));
                     add(at, indexed_access(key.address, offset, field_offset, bits, cell_width, obs));
+                }
+            }
+        }
+    }
+    // Local operations the effect analysis placed and the site tables did
+    // not observe: through a returned pointer, at one of several places, or
+    // at a bounded index. A place with no row coordinate is counted instead.
+    for &owner in fs.keys() {
+        let effects = &region.effects[&owner];
+        let row = records.get_mut(&owner).expect("summary of every analyzed function");
+        row.unlisted = effects.relative_places;
+        for placed in effects.placed_accesses.iter().filter(|placed| !recorded.contains(&(owner, placed.site))) {
+            for place in &placed.regions {
+                match region_geometry(place, None, placed.width, placed.write) {
+                    Some(access) => row.accesses.push(Access {
+                        source: source(sources, owner, placed.site), places: placed.places, ..access
+                    }),
+                    None => RelativePlaces::add(&mut row.unlisted.other, placed.write),
                 }
             }
         }
@@ -600,7 +627,7 @@ pub(super) fn summarize(
             ..FunctionSummary::default()
         });
     }
-    record_globals(fs, sources, analysis, &region.globals, &mut records);
+    record_globals(fs, sources, analysis, region, &mut records);
     Ok(records)
 }
 

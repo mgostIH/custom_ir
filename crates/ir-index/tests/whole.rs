@@ -125,12 +125,25 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     cold.query("--unknown-causes", None, &mut report)?;
     let report = String::from_utf8(report).expect("text");
     println!("{report}");
-    for line in ["Unknown writes: 2 blocked functions (0 unattributed)",
+    for line in ["Unknown writes: 2 blocked functions (0 whose analysis failed, 0 unattributed)",
         "non_affine_address: 2 distinct consumers", "writer@0x2000/ctx0: non_affine_address (2 consumers)"]
     {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }
-    let old_wire = wire.replacen("\"version\":9", "\"version\":8", 1);
+    // Round 16: `--function` names the local causes, or says they come from a callee.
+    let mut function = Vec::new();
+    cold.query("--function", Some("caller"), &mut function)?;
+    let function = String::from_utf8(function).expect("text");
+    assert!(function.contains("unknown writes: no local cause; they come from a callee"), "{function}");
+    let mut function = Vec::new();
+    cold.query("--function", Some("writer"), &mut function)?;
+    assert!(String::from_utf8(function).expect("text").contains("unknown writes: local causes non_affine_address"));
+    let mut effects = Vec::new();
+    cold.query("--transitive-effects", Some("caller"), &mut effects)?;
+    let effects = String::from_utf8(effects).expect("text");
+    assert!(effects.contains("unknown writes enter through local causes in the subtree:")
+        && effects.contains("non_affine_address in 1 function: writer@0x2000/ctx0"), "{effects}");
+    let old_wire = wire.replacen("\"version\":10", "\"version\":8", 1);
     assert!(Index::read(old_wire.as_bytes()).expect_err("V9 evidence in V8").contains("cannot carry unknown memory causes"));
     let old_wire = old_wire.replace(",\"unknown_causes\":{\"write\":[\"non_affine_address\"]}", "");
     let old = Index::read(old_wire.as_bytes())?;
@@ -159,6 +172,57 @@ fn unknown_causes_record_export_truncation_without_an_unknown_body() -> Result<(
     cause_index(functions).query("--unknown-causes", None, &mut report)?;
     let report = String::from_utf8(report).expect("text");
     assert!(report.contains("many@0x2000/ctx0: export_truncation (1 consumers)"), "{report}");
+    Ok(())
+}
+
+const PICK: &str = "fn @pick() -> () {
+    entry:
+        %which: bv1 = read_input[1, bv1]
+        %p: bv32 = select %which, 0x02000000:bv32, 0x03000004:bv32
+        write_reg[0, bv32] %p
+        ret
+}";
+const STORE: &str = "fn @store() -> () {
+    entry:
+        call 0:bv32, 8192:bv32, done
+    done:
+        %p: bv32 = read_reg[0, bv32]
+        write_mem[bv8, le, align=1] %p, 1:bv8
+        ret
+}";
+
+/// Round 16 (live RE): a store through what a callee returns, one of two
+/// places, is in the caller's row and in its displays, marked as placed by
+/// the effect analysis and as a may-touch. A row whose writes are all
+/// placed never shows no write while it claims every access has a region.
+#[test]
+fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), String> {
+    let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "store"), named(CALLEE, "pick")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, STORE), (CALLEE, PICK)]))?;
+    let store = summary(&functions, MAIN);
+    assert!(!store.effects.unknown_write, "{store:?}");
+    let mut writes: Vec<_> = store.accesses.iter().filter(|a| a.write).map(|a| (a.base.wrapping_add_signed(a.offset), a.places)).collect();
+    writes.sort_unstable();
+    assert_eq!(writes, [(0x0200_0000, 2), (0x0300_0004, 2)], "{store:?}");
+    let (index, bytes) = snapshot(functions)?;
+    let cold = Index::read(bytes.as_slice())?;
+    assert_eq!(cold.functions, index.functions);
+    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":10", "\"version\":9", 1);
+    assert!(Index::read(old.as_bytes()).expect_err("V10 evidence in V9").contains("invalid placed access"));
+    let mut function = Vec::new();
+    cold.query("--function", Some("store"), &mut function)?;
+    let function = String::from_utf8(function).expect("text");
+    assert!(function.contains("local accesses (2):")
+        && function.contains("W global 0x2000000 bv8 [placed by the effect analysis: one of 2 places, may touch]"), "{function}");
+    let mut effects = Vec::new();
+    cold.query("--transitive-effects", Some("store"), &mut effects)?;
+    let effects = String::from_utf8(effects).expect("text");
+    assert!(effects.contains("writes beyond recorded regions: none: every modeled access has a region")
+        && effects.contains("direct globals: 2 (2 touched by the function itself, 0 only below it); R0 W2")
+        && effects.contains("1 placed by the effect analysis, 1 of them at one of several places (may touch)"), "{effects}");
+    let mut layout = Vec::new();
+    cold.query("--global-struct", Some("0x3000004"), &mut layout)?;
+    assert!(String::from_utf8(layout).expect("text").contains("in store@0x1000/ctx0 witness=unavailable [placed by the effect analysis: one of 2 places"));
     Ok(())
 }
 

@@ -35,7 +35,13 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = globals::aggregate(input.analysis, input.functions, &effects);
     header(out, input, verbose)?;
-    input.supplements.write_declared_contracts(out, "  Contract: ")?;
+    // A compact brief names the declared bodies this module analyzes or calls.
+    let used: BTreeSet<Address> = input.functions.keys().copied()
+        .chain(effects.values().flat_map(|e| e.transitive_callees.iter().copied())).collect();
+    let omitted = input.supplements.write_declared_contracts_among(out, "  Contract: ", (!verbose).then_some(&used))?;
+    if omitted != 0 {
+        writeln!(out, "  Contract: {omitted} more declared bodies of the project, neither analyzed nor called here (all with --verbose)")?;
+    }
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     indexed::write_contracts(out, input, verbose)?;
     discovery::write(out, input)?;
