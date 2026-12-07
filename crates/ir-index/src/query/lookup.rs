@@ -116,13 +116,13 @@ fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> 
         (PlaceRoot::Constant, _) if place.stride == 0 => write!(out, "{} {offset}", labels.address(place.base))?,
         (PlaceRoot::Constant, _) => write!(out, "element of {} {offset}", labels.address(place.base))?,
         (PlaceRoot::EntryRegister, _) => write!(out, "entry {} {offset}", names.register(place.register))?,
-        (PlaceRoot::LoadedWord, _) => write!(out, "the word loaded from {} {offset}", labels.address(place.base))?,
+        (PlaceRoot::LoadedWord, _) => write!(out, "the bv{} word loaded from {} {offset}", place.loaded_bits, labels.address(place.base))?,
         (PlaceRoot::LoadedThrough, Some(cell)) => {
             write!(out, "the word loaded through [")?;
             match cell.root {
                 PlaceRoot::Constant => write!(out, "{}", labels.address(cell.base))?,
                 PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(cell.register))?,
-                PlaceRoot::LoadedWord => write!(out, "the word loaded from {}", labels.address(cell.base))?,
+                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", cell.loaded_bits, labels.address(cell.base))?,
                 PlaceRoot::LoadedThrough => write!(out, "an undescribed cell")?,
             }
             write!(out, " {}{}", Offset(i128::from(cell.offset)), summed(cell.word))?;
@@ -326,6 +326,12 @@ impl Index {
         let scope = if f.unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
         writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.caller_dead))?;
         write_values(out, names, f)?;
+        if f.declared_here {
+            let label = format!("{}{}: ", crate::whole::DECLARED_BODY_PREFIX, f.entry);
+            if let Some(evidence) = self.header.contracts.iter().find_map(|contract| contract.strip_prefix(label.as_str())) {
+                writeln!(out, "  declared by the project, as evidence: {evidence}")?;
+            }
+        }
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
         if f.effects.guarded {

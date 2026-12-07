@@ -751,6 +751,10 @@ pub const DECLARED_BODY_CONTRACT: &str =
      sites of those functions and below (their own rows describe the declared body), and known-caller evidence marked so \
      was observed in such rows; nothing checks a declared body against the image";
 
+/// Begins the header contract naming one declared body: the entry, `: `, and
+/// the evidence the project gives for it.
+pub const DECLARED_BODY_PREFIX: &str = "declared body ";
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions<'a> {
     pub frame_contract: FrameContract,
@@ -1276,7 +1280,8 @@ fn build_cached(
     profile.canonical_cache = cache.finish();
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| Some((a, item.code.take()?))).collect();
-    let joined = codeptr::join(&collected, &evaluations, &known_entry, image);
+    let marked = |a: Address| declared_body(&a).is_some() || indices.get(&a).is_some_and(|&i| catalog[i].wire.declared);
+    let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked);
     // Continuation reads are not analyzed at indirect call sites: caller-dead
     // conclusions for their targets would not cover these callers, written or not.
     for &target in &joined.targets {

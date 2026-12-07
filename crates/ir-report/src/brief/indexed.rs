@@ -81,7 +81,10 @@ pub(super) fn validate(input: &Input<'_>) -> io::Result<()> {
 pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
     if !verbose {
-        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only; --verbose for assumptions)", index.header.view);
+        let declared = if index.header.contracts.iter().any(|c| c == ir_index::whole::DECLARED_BODY_CONTRACT) {
+            "; rows marked declared-contract rest on function bodies the project declares"
+        } else { "" };
+        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only{declared}; --verbose for assumptions)", index.header.view);
     }
     writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.header.view)?;
     for contract in &index.header.contracts {
@@ -183,18 +186,30 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         (summary.local_unresolved, "local-unresolved"), (e.unresolved_indirect, "unresolved-indirect"),
         (e.unknown_call, "unknown-call"), (e.unknown_read, "unknown-read"), (e.unknown_write, "unknown-write"),
         (e.device_read, "device-read"), (e.device_write, "device-write"), (e.barrier, "barrier"),
-        (e.trap, "trap"), (e.read_input, "read-input"),
+        (e.trap, "trap"), (e.read_input, "read-input"), (summary.declared, "declared-contract"),
     ];
     write!(out, "      recorded effect flags: [")?;
     list(out, flags.into_iter().filter_map(|(set, name)| set.then_some(name)), ", ", |out, name| write!(out, "{name}"))?;
     writeln!(out, "] (absence is not a purity claim)")?;
-    write!(out, "      proved under index ABI/memory on normal returns: preserved=[")?;
+    // Every fact of a marked row may rest on a body the project declares.
+    let premise = if summary.declared_here {
+        "the body the project declares for it (declared-contract; checked against nothing)"
+    } else if summary.declared {
+        "index ABI/memory and the function bodies the project declares below it (declared-contract)"
+    } else {
+        "index ABI/memory"
+    };
+    write!(out, "      proved under {premise} on normal returns: preserved=[")?;
     regs(out, input, summary.preserved.iter().copied().map(RegId))?;
     write!(out, "]; must-write before read=[")?;
     regs(out, input, summary.must_write_regs.iter().copied().map(RegId))?;
     writeln!(out, "]")?;
-    let scope = if summary.unknown_callers { "open world; unknown callers possible; known callers only" }
-        else { "recorded callers only" };
+    let scope = match (summary.unknown_callers, summary.declared_callers) {
+        (true, false) => "open world; unknown callers possible; known callers only",
+        (true, true) => "open world; unknown callers possible; known callers only, some resting on a declared body",
+        (false, false) => "recorded callers only",
+        (false, true) => "recorded callers only, some resting on a declared body",
+    };
     write!(out, "      caller-dead outputs ({scope}): ")?;
     if summary.caller_dead.is_empty() {
         writeln!(out, "none proved (may be unknown)")?;
@@ -225,7 +240,8 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
         counts[direction] += 1;
         callees.insert(delegated.callee);
     }
-    writeln!(out, "      delegated indexed accesses (via_call): callee sites, not local operations; through pointer cells R={} W={}",
+    let declared = if summary.declared { " [declared-contract]" } else { "" };
+    writeln!(out, "      delegated indexed accesses (via_call){declared}: callee sites, not local operations; through pointer cells R={} W={}",
         totals[0], totals[1])?;
     for ((cell, cell_width, address_bits, offset, width), ([read, write], callees)) in fields {
         write!(out, "        pointer-cell {cell:#x}:bv{cell_width} field {} access=bv{width}", Offset(i128::from(offset)))?;

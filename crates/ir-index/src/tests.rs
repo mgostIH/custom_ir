@@ -950,7 +950,7 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
         block: Some(0), source: Some(caller.entry), kind: SiteKind::TrampolineCall, origin: SiteOrigin::Field,
         completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![writer.target],
         evidence: IndirectEvidence {
-            conditions: CodePtrConditions { open_call_preservation: true, stack_frame: false },
+            conditions: CodePtrConditions { open_call_preservation: true, ..Default::default() },
             writers: vec![writer], writers_truncated: true, parameter_table: None,
         },
     }]);
@@ -1465,18 +1465,28 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
 
 #[test]
 fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> Result<(), String> {
-    let constant = |base| ReturnPlace { root: PlaceRoot::Constant, base, register: 0, offset: 0, stride: 0, word: 0, through: None };
-    let cell = PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 8, step: 0, word: 0, bits: 32 };
+    let constant = |base| ReturnPlace { root: PlaceRoot::Constant, base, register: 0, offset: 0, stride: 0, word: 0, loaded_bits: 0, through: None };
+    let cell = PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 8, step: 0, word: 0, bits: 32, loaded_bits: 0 };
     let loaded = ReturnPlace { root: PlaceRoot::LoadedThrough, offset: 4, through: Some(cell), ..constant(0) };
+    let word = ReturnPlace { root: PlaceRoot::LoadedWord, base: 0x500, offset: 8, loaded_bits: 16, ..constant(0) };
     let mut getter = function(Pc(1, 0x100), "Getter", Vec::new());
-    getter.return_origins = vec![ReturnOrigin { register: 0, places: vec![constant(0), loaded] }];
+    getter.return_origins = vec![ReturnOrigin { register: 0, places: vec![constant(0), word, loaded] }];
     getter.return_remainders = vec![ReturnRemainder { register: 1, divisor: 2 }];
     getter.declared = true;
+    getter.blocks = 2;
+    getter.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::Direct, source: Pc(1, 0x104), reads: Some(vec![0]), location: None }];
     let mut stub = function(Pc(1, 0x200), "Stub", Vec::new());
     (stub.declared, stub.declared_here, stub.declared_callers) = (true, true, true);
+    (stub.outputs, stub.caller_dead) = (vec![2], vec![2]);
     let mut index = make_index();
     index.header.contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
+    index.header.contracts.push(format!("{}{}: firmware manual", whole::DECLARED_BODY_PREFIX, Pc(1, 0x200)));
     index.functions = vec![getter, stub];
+    let callers = query(&index, "--callers", Some("Stub"))?;
+    assert!(callers.contains("continuation-reads=[r0] [declared-contract: rests on a function body the project declares]")
+        && callers.contains("caller-dead outputs (among recorded callers; observed in rows resting on a declared body): [r2]"), "{callers}");
+    let callees = query(&index, "--callees", Some("Getter"))?;
+    assert!(callees.contains("  declared-contract: continuation reads across a call resting on a body the project declares"), "{callees}");
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let read = Index::read(Cursor::new(text.as_bytes()))?;
     assert_eq!(read.functions, index.functions);
@@ -1485,7 +1495,7 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     assert!(old.contains("index version 7 cannot carry return origins or declared-body marks"), "{old}");
 
     let shown = query(&index, "--function", Some("Getter"))?;
-    for line in ["    r0 points at one of:\n      null\n      the word loaded through [entry r0 +0x8]:bv32 +0x4\n",
+    for line in ["    r0 points at one of:\n      null\n      the bv16 word loaded from 0x500 +0x8\n      the word loaded through [entry r0 +0x8]:bv32 +0x4\n",
         "    r1 is an unsigned remainder by entry r2: below it wherever that is not zero\n",
         "  declared-contract: a function this one calls, directly or below, is analyzed as a body its project declares"]
     {
@@ -1493,11 +1503,13 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     }
     let shown = query(&index, "--function", Some("Stub"))?;
     assert!(shown.contains("  declared-contract: this function is analyzed as the body its project declares")
-        && shown.contains("  known-caller evidence below (caller-dead outputs, caller arguments) was observed in rows that rest on a declared body"), "{shown}");
+        && shown.contains("  known-caller evidence below (caller-dead outputs, caller arguments) was observed in rows that rest on a declared body")
+        && shown.contains("  declared by the project, as evidence: firmware manual\n"), "{shown}");
     let stats = query(&index, "--stats", None)?;
-    assert!(stats.contains("proved return origins: 1 functions, 1 registers holding an address at one of 2 described places")
+    assert!(stats.contains("proved return origins: 1 functions, 1 registers holding an address at one of 3 described places")
         && stats.contains("proved return remainders: 1 functions, 1 registers holding an unsigned remainder by an entry register")
-        && stats.contains("checked against nothing): 2, of them 1 analyzed as their own declared body; 1 functions have"), "{stats}");
+        && stats.contains("checked against nothing): 2, of them 1 analyzed as their own declared body; 1 functions have")
+        && stats.contains("declared bodies (1): 0x200/ctx1\n") && !stats.contains("firmware manual"), "{stats}");
 
     let rejects = |edit: &dyn Fn(&mut Index), expected: &str| {
         let mut bad = index.clone();
@@ -1508,10 +1520,13 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     rejects(&|bad| bad.header.contracts.clear(), "declared-body mark on 0x100/ctx1 without the declared-body contract");
     rejects(&|bad| bad.functions[1].declared = false, "a declared body is marked inconsistently");
     rejects(&|bad| bad.functions[0].unmodeled = true, "an unmodeled instruction leaves no proved return");
-    rejects(&|bad| bad.functions[0].failure = Some("budget".into()), "a failed function certifies none");
+    rejects(&|bad| (bad.functions[0].failure, bad.functions[0].calls) = (Some("budget".into()), Vec::new()), "a failed function certifies none");
     rejects(&|bad| bad.functions[0].return_origins[0].places.reverse(), "inconsistent return origin");
     rejects(&|bad| bad.functions[0].return_origins[0].places = (1..=9).map(constant).collect(), "inconsistent return origin");
-    rejects(&|bad| bad.functions[0].return_origins[0].places[1].through = None, "inconsistent return origin");
+    rejects(&|bad| bad.functions[0].return_origins[0].places[2].through = None, "inconsistent return origin");
+    // A loaded root names the width of its load; no other root has one.
+    rejects(&|bad| bad.functions[0].return_origins[0].places[1].loaded_bits = 0, "inconsistent return origin");
+    rejects(&|bad| if let Some(cell) = &mut bad.functions[0].return_origins[0].places[2].through { cell.loaded_bits = 32 }, "inconsistent return origin");
     rejects(&|bad| bad.functions[0].return_remainders.push(ReturnRemainder { register: 1, divisor: 3 }), "not one entry per register");
     Ok(())
 }

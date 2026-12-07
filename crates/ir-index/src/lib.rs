@@ -212,6 +212,9 @@ pub struct PlaceCell {
     pub word: u16,
     /// Width of the word read there.
     pub bits: u16,
+    /// Width of the word loaded at `base` when the root is `LoadedWord`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub loaded_bits: u16,
 }
 
 /// One place a returned address may be: `offset` from its root, or with a
@@ -232,6 +235,9 @@ pub struct ReturnPlace {
     /// bits of the root and the sum is sign-extended.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub word: u16,
+    /// Width of the word loaded at `base` when the root is `LoadedWord`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub loaded_bits: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<PlaceCell>,
 }
@@ -459,10 +465,17 @@ pub struct CodePtrConditions {
     pub open_call_preservation: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub stack_frame: bool,
+    /// A contributing store, argument or table base was found in a row that
+    /// rests on a function body the project declares (schema V8).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub declared_body: bool,
 }
 
 impl CodePtrConditions {
-    pub fn is_empty(&self) -> bool { !self.open_call_preservation && !self.stack_frame }
+    pub fn is_empty(&self) -> bool { !self.abi() && !self.declared_body }
+
+    /// Conditional on the ABI: these make an edge `indirect:abi`.
+    pub fn abi(&self) -> bool { self.open_call_preservation || self.stack_frame }
 }
 
 impl std::fmt::Display for CodePtrConditions {
@@ -472,13 +485,18 @@ impl std::fmt::Display for CodePtrConditions {
             (true, false) => "ABI-conditional (open-call preservation)",
             (false, true) => "ABI-conditional (stack frame)",
             (false, false) => "",
-        })
+        })?;
+        match (self.abi(), self.declared_body) {
+            (true, true) => out.write_str("; declared-contract (found in a row resting on a declared body)"),
+            (false, true) => out.write_str("declared-contract (found in a row resting on a declared body)"),
+            (true | false, false) => Ok(()),
+        }
     }
 }
 
 impl From<ir_analysis::codeptr::Conditions> for CodePtrConditions {
     fn from(value: ir_analysis::codeptr::Conditions) -> Self {
-        Self { open_call_preservation: value.open_call_preservation, stack_frame: value.stack_frame }
+        Self { open_call_preservation: value.open_call_preservation, stack_frame: value.stack_frame, declared_body: false }
     }
 }
 
@@ -631,16 +649,18 @@ impl FunctionSummary {
             return Err(invalid("not one entry per register"));
         }
         for origin in &self.return_origins {
-            let rooted = |root, base: u64, register: u16, through: bool| match root {
-                PlaceRoot::Constant | PlaceRoot::LoadedWord => register == 0 && !through,
-                PlaceRoot::EntryRegister => base == 0 && !through,
-                PlaceRoot::LoadedThrough => base == 0 && register == 0 && through,
+            // Only a loaded root has, and needs, the width of its load.
+            let rooted = |root, base: u64, register: u16, through: bool, loaded: u16| match root {
+                PlaceRoot::Constant => register == 0 && !through && loaded == 0,
+                PlaceRoot::LoadedWord => register == 0 && !through && (1..=64).contains(&loaded),
+                PlaceRoot::EntryRegister => base == 0 && !through && loaded == 0,
+                PlaceRoot::LoadedThrough => base == 0 && register == 0 && through && loaded == 0,
             };
             if origin.places.is_empty() || origin.places.len() > MAX_RETURN_PLACES || !origin.places.is_sorted_by(|a, b| a < b)
                 || origin.places.iter().any(|place| place.word >= 64
-                    || !rooted(place.root, place.base, place.register, place.through.is_some())
+                    || !rooted(place.root, place.base, place.register, place.through.is_some(), place.loaded_bits)
                     || place.through.is_some_and(|cell| cell.root == PlaceRoot::LoadedThrough || cell.word >= 64
-                        || !(1..=64).contains(&cell.bits) || !rooted(cell.root, cell.base, cell.register, false)))
+                        || !(1..=64).contains(&cell.bits) || !rooted(cell.root, cell.base, cell.register, false, cell.loaded_bits)))
             {
                 return Err(invalid("inconsistent return origin"));
             }
@@ -656,7 +676,7 @@ impl FunctionSummary {
 
     /// Every effect and completeness flag of a row, by its display name, with
     /// whether this row has it.
-    pub fn flags(&self) -> [(&'static str, bool); 14] {
+    pub fn flags(&self) -> [(&'static str, bool); FLAGS] {
         let e = &self.effects;
         [
             ("unresolved-local", self.local_unresolved),
@@ -676,6 +696,9 @@ impl FunctionSummary {
         ]
     }
 }
+
+/// How many flags [`FunctionSummary::flags`] lists.
+pub const FLAGS: usize = 14;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1106,6 +1129,19 @@ impl Index {
         self.version == 0 || self.version >= RETURN_PLACES
     }
 
+    /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]
+    /// entry `name`. An older one reads it as unset, which says nothing about
+    /// the code.
+    pub fn carries_flag(&self, name: &str) -> bool {
+        let since = match name {
+            "unmodeled-instruction" => GENERAL_DELEGATION,
+            "guarded-effects" => GUARDED_EFFECTS,
+            "declared-contract" => RETURN_PLACES,
+            _ => OLDEST_READABLE,
+        };
+        self.version == 0 || self.version >= since
+    }
+
     pub fn read(mut input: impl BufRead) -> Result<Self, String> {
         // Even a one-byte BufRead window suffices: 0x1f cannot begin JSON.
         // Check the decoded trailer and gzip CRC before accepting the index.
@@ -1209,7 +1245,12 @@ impl Index {
                     return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
                 }
             }
-            if (function.declared || function.declared_callers)
+            let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
+                || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));
+            if declared_evidence && version < RETURN_PLACES {
+                return Err(format!("index version {version} cannot carry return origins or declared-body marks"));
+            }
+            if (function.declared || function.declared_callers || declared_evidence)
                 && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
             {
                 return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));

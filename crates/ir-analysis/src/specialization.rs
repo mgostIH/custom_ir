@@ -877,6 +877,10 @@ pub fn footprints(
                 // the body the constant reaches may prove more: it keeps that.
                 summary.return_origins.clone_from(&generic.return_origins);
             }
+            // A caller selecting this summary still takes the callee's
+            // interface and return values from the generic one: whatever
+            // that rests on, so does the caller.
+            summary.declared |= generic.declared;
             built.insert(key, summary);
         }
     }

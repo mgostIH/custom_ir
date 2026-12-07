@@ -230,7 +230,7 @@ fn facts_an_older_snapshot_cannot_hold_are_not_reported_as_added() {
 }
 
 fn place(root: PlaceRoot, base: u64, offset: i64) -> ReturnPlace {
-    ReturnPlace { root, base, register: 0, offset, stride: 0, word: 0, through: None }
+    ReturnPlace { root, base, register: 0, offset, stride: 0, word: 0, loaded_bits: 0, through: None }
 }
 
 #[test]
@@ -278,8 +278,8 @@ fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
     let raw = serde_json::to_value(&summary).expect("serializable summary");
     assert_eq!((raw["format"].as_str(), raw["changed_functions"].as_u64()), (Some("custom-ir-index-diff-summary-v1"), Some(2)));
     let flag = |name: &str| raw["flags"].as_array().expect("flags").iter().find(|f| f["flag"] == name).cloned().expect("flag total");
-    assert_eq!(flag("unknown-read"), json!({"flag": "unknown-read", "before": 2, "after": 1, "lost": 1, "gained": 0}));
-    assert_eq!(flag("declared-contract"), json!({"flag": "declared-contract", "before": 0, "after": 2, "lost": 0, "gained": 2}));
+    assert_eq!(flag("unknown-read"), json!({"flag": "unknown-read", "before": 2, "after": 1, "compared": true, "lost": 1, "gained": 0}));
+    assert_eq!(flag("declared-contract"), json!({"flag": "declared-contract", "before": 0, "after": 2, "compared": true, "lost": 0, "gained": 2}));
     let fact = |name: &str| raw["facts"].as_array().expect("facts").iter().find(|f| f["fact"] == name).cloned().expect("fact total");
     assert_eq!(fact("return values"), json!({"fact": "return values", "functions": 1, "removed": 0, "added": 1}));
     assert_eq!(fact("return remainders"), json!({"fact": "return remainders", "functions": 1, "removed": 0, "added": 1}));
@@ -300,4 +300,33 @@ fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
         [["unknown-read", "2", "->", "1", "+0", "/", "-1"]]);
     // Flags no row of either snapshot has are left out.
     assert!(lines("device-read").is_empty(), "{text}");
+}
+
+#[test]
+fn flags_and_scopes_an_older_schema_cannot_hold_are_not_counted_as_changes() {
+    let mut new = image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]);
+    new.functions[0].unmodeled = true;
+    new.functions[0].effects.guarded = true;
+    let old = Index { version: 5, ..image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]) };
+    let raw = report(&old, &new);
+    assert_eq!(raw["flags_not_compared"], json!(["guarded-effects", "declared-contract", "unmodeled-instruction"]));
+    assert_eq!(raw["changed_functions"], json!([]));
+    let diff = compare(&old, &new).expect("compatible snapshots");
+    let summary = serde_json::to_value(Summary::new(&diff, &old, &new, 5)).expect("serializable summary");
+    let unmodeled = summary["flags"].as_array().expect("flags").iter().find(|f| f["flag"] == "unmodeled-instruction").cloned();
+    assert_eq!(unmodeled, Some(json!({"flag": "unmodeled-instruction", "before": 0, "after": 1, "compared": false, "lost": 0, "gained": 0})));
+    let mut text = Vec::new();
+    Summary::new(&diff, &old, &new, 5).text(&mut text).expect("rendered summary");
+    assert!(String::from_utf8(text).expect("UTF-8").contains("not compared (one snapshot's schema cannot record it)"));
+
+    // Facts that only change scope still count, and rank the row.
+    let mut left = image('a', vec![function("getter", 1, 0x20)]);
+    left.functions[0].returns = vec![fact(0, 7)];
+    let mut right = left.clone();
+    right.functions[0].returns_mode = Some(true);
+    let diff = compare(&left, &right).expect("compatible snapshots");
+    let summary = serde_json::to_value(Summary::new(&diff, &left, &right, 5)).expect("serializable summary");
+    let scope = summary["facts"].as_array().expect("facts").iter().find(|f| f["fact"].as_str().is_some_and(|f| f.starts_with("scope of facts"))).cloned();
+    assert_eq!(scope.map(|f| (f["functions"].clone(), f["added"].clone())), Some((json!(1), json!(1))));
+    assert_eq!(summary["top"][0]["items"], 2);
 }

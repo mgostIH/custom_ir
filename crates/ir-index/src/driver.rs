@@ -61,8 +61,8 @@ pub const QUERY_USAGE: &str = query_usage!();
 
 /// The bodies `project` declares in place of lifted ones, for a machine
 /// whose addresses are `pointer` wide and whose registers `width` describes.
-/// With any, `contracts` gains the header contract their rows rest on and
-/// the entries they stand at.
+/// With any, `contracts` gains the header contract their rows rest on and,
+/// per body, its entry and the evidence the project gives for it.
 pub fn declared_bodies(
     project: Option<&Project>, pointer: ir_core::ast::Width,
     width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>, contracts: &mut Vec<String>,
@@ -71,8 +71,9 @@ pub fn declared_bodies(
     let bodies = project.declared_bodies(pointer, width)?;
     if !bodies.is_empty() {
         contracts.push(crate::whole::DECLARED_BODY_CONTRACT.to_owned());
-        let entries: Vec<_> = bodies.keys().map(|&entry| ir_analysis::Pc::from(entry).to_string()).collect();
-        contracts.push(format!("declared bodies ({}): {}", entries.len(), entries.join(" ")));
+        contracts.extend(project.contracts.iter().map(|(&entry, contract)| {
+            format!("{}{}: {}", crate::whole::DECLARED_BODY_PREFIX, ir_analysis::Pc::from(entry), contract.evidence)
+        }));
     }
     Ok(bodies)
 }

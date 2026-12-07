@@ -708,7 +708,6 @@ impl Target {
     }
 
     /// The address form of a published return place, as [`Self::place`].
-    /// Every cell the generated code loads a pointer from is a 32-bit word.
     fn returned(&self, place: &ReturnPlace) -> Option<MemoryRegion> {
         let arithmetic = |word: u16| Some(match word {
             0 => AddressArithmetic::Native,
@@ -718,14 +717,14 @@ impl Target {
         let base = match (place.root, place.through) {
             (PlaceRoot::Constant, _) => RegionBase::Global(place.base),
             (PlaceRoot::EntryRegister, _) => RegionBase::Register(RegId(place.register)),
-            (PlaceRoot::LoadedWord, _) => RegionBase::Loaded(CellKey { address: place.base, width: Width::B32 }),
+            (PlaceRoot::LoadedWord, _) => RegionBase::Loaded(CellKey { address: place.base, width: Width::new(place.loaded_bits)? }),
             (PlaceRoot::LoadedThrough, cell) => {
                 let cell = cell?;
                 RegionBase::LoadedFrom(Slot {
                     base: match cell.root {
                         PlaceRoot::Constant => SlotBase::Global(cell.base),
                         PlaceRoot::EntryRegister => SlotBase::Register(RegId(cell.register)),
-                        PlaceRoot::LoadedWord => SlotBase::Cell(CellKey { address: cell.base, width: Width::B32 }),
+                        PlaceRoot::LoadedWord => SlotBase::Cell(CellKey { address: cell.base, width: Width::new(cell.loaded_bits)? }),
                         PlaceRoot::LoadedThrough => return None,
                     },
                     offset: cell.offset, arithmetic: arithmetic(cell.word)?, address: address_width, width: Width::new(cell.bits)?, step: cell.step,
@@ -1929,4 +1928,21 @@ fn declared_contract_controls() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A word two loads deep is read through a pointer an earlier load left: the
+/// oracle accepts it only when the first load came before the second, even
+/// where a later load of the cell returns the same pointer.
+#[test]
+fn a_word_two_loads_deep_needs_its_first_load_before_the_second() {
+    let (pointer, word) = (GBA.heap, GBA.globals + 0x10);
+    let slot = Slot {
+        base: SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 }), offset: 4,
+        arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
+    };
+    let region = MemoryRegion { base: RegionBase::LoadedFrom(slot), offset: 0, arithmetic: AddressArithmetic::Native,
+        address_width: Width::B32, width: Width::B8, stride: None };
+    let held = |loads: &[(u64, Width, u64)]| covers(&region, &Entry::default(), AAPCS.stack_pointer, loads, word, Width::B8);
+    assert!(held(&[(GBA.cell, Width::B32, pointer), (pointer + 4, Width::B32, word)]));
+    assert!(!held(&[(pointer + 4, Width::B32, word), (GBA.cell, Width::B32, pointer)]));
 }

@@ -499,7 +499,8 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[(
         RegionBase::Loaded(cell) => return loads.iter().any(|&(at, read, value)| {
             at == cell.address && read == cell.width && covers_from(region, pointer(region, read, value), address)
         }),
-        // As above, from any load of the slot's width at an address the slot's own form covers.
+        // As above, from any load of the slot's width at an address the slot's
+        // own form covers, given only the loads before it.
         RegionBase::LoadedFrom(slot) => {
             let cell = MemoryRegion {
                 base: match slot.base {
@@ -513,8 +514,8 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[(
                 width: slot.width,
                 stride: (slot.step != 0).then_some(Stride { step: slot.step as i64, index_bounds: None }),
             };
-            return loads.iter().any(|&(at, read, value)| {
-                covers(&cell, entry, stack_pointer, loads, at, read) && covers_from(region, pointer(region, read, value), address)
+            return loads.iter().enumerate().any(|(i, &(at, read, value))| {
+                covers(&cell, entry, stack_pointer, &loads[..i], at, read) && covers_from(region, pointer(region, read, value), address)
             });
         }
     };

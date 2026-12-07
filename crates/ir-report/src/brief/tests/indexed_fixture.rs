@@ -271,6 +271,26 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     let via_call = lines.iter().position(|l| l.starts_with("delegated indexed accesses (via_call):")).ok_or(out.clone())?;
     assert!(lines[via_call].ends_with("through pointer cells R=0 W=0"), "{out}");
     assert_eq!(lines[via_call + 1], VIA_CALL_TRUNCATED, "{out}");
+
+    // A row resting on a declared body says so wherever its facts are shown.
+    let mut declared = snapshot.clone();
+    declared.header.contracts.push(ir_index::whole::DECLARED_BODY_CONTRACT.into());
+    (declared.functions[0].declared, declared.functions[0].declared_callers) = (true, true);
+    let mut wire = Vec::new();
+    declared.write(&mut wire)?;
+    let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
+    live.supplements = Supplements { index: Some(&index), ..Supplements::default() };
+    let mut out = Vec::new();
+    write(&mut out, &live)?;
+    let out = String::from_utf8(out)?;
+    for line in ["rows marked declared-contract rest on function bodies the project declares",
+        "recorded effect flags: [declared-contract]",
+        "proved under index ABI/memory and the function bodies the project declares below it (declared-contract) on normal returns",
+        "caller-dead outputs (recorded callers only, some resting on a declared body)",
+        "delegated indexed accesses (via_call) [declared-contract]:"]
+    {
+        assert!(out.contains(line), "missing {line:?} in\n{out}");
+    }
     Ok(())
 }
 

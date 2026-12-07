@@ -2020,3 +2020,51 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
     assert_eq!(Index::read(bytes.as_slice())?.functions, index.functions);
     Ok(())
 }
+
+#[test]
+fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_body() -> Result<(), String> {
+    use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory, DeclaredReturn};
+    // The wrapper calls the declared body only for selector zero; its return
+    // value, 7 either way, rests on the declared bound on one arm.
+    let wrapper = "fn @wrapper() -> () {
+    entry:
+        %k: bv32 = read_reg[1, bv32]
+        %zero: bv1 = eq %k, 0:bv32
+        br_if %zero, declared, direct
+    declared:
+        call 0:bv32, 8192:bv32, after
+    after:
+        %d: bv32 = read_reg[0, bv32]
+        %s: bv32 = add %d, 7:bv32
+        write_reg[0, bv32] %s
+        ret
+    direct:
+        write_reg[0, bv32] 7:bv32
+        ret
+    }";
+    let main = "fn @main() -> () {
+    entry:
+        write_reg[1, bv32] 1:bv32
+        call 0:bv32, 12288:bv32, back
+    back:
+        %r: bv32 = read_reg[0, bv32]
+        write_reg[2, bv32] %r
+        ret
+    }";
+    let trapping = "fn @firmware() -> () { entry: trap_exit[unimplemented] }";
+    let contract = CalleeContract {
+        address: Pc::from(at(CALLEE)), evidence: "test firmware call".into(), reads: vec![], writes: vec![0], must_write: vec![0],
+        memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None,
+        returns: vec![DeclaredReturn { register: 0, max: Some(0), remainder_by: None }],
+    };
+    let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B32, &|id| Gba.register(id).map(|r| r.width))?)]);
+    let programs = [(MAIN, main), (CALLEE, trapping), (OTHER, wrapper)];
+    let (functions, profile) = whole::build_with_options(&BTreeMap::from([named(MAIN, "main")]), &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { declared: Some(&declared), ..Default::default() }, |entry| root(entry, &programs))?;
+    assert_ne!(profile.specialization_footprints, 0, "the caller's constant selects a summary");
+    assert_eq!(summary(&functions, OTHER).returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((7, 7)));
+    let row = summary(&functions, MAIN);
+    assert_eq!(row.returns.iter().find(|fact| fact.register == 2).map(|fact| fact.unsigned), Some((7, 7)));
+    assert!(summary(&functions, OTHER).declared && row.declared);
+    Ok(())
+}

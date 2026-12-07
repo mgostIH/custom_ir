@@ -240,7 +240,8 @@ impl Index {
                 edges.sort_unstable();
                 for edge in edges {
                     found = true;
-                    writeln!(out, "  {} via {} at {} continuation-reads={}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads))?;
+                    writeln!(out, "  {} via {} at {} continuation-reads={}{}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads),
+                        if function.declared { DECLARED_MARK } else { "" })?;
                 }
             }
             let mut indirect: Vec<_> = functions.values()
@@ -271,7 +272,8 @@ impl Index {
                 }
                 if !focus.caller_dead.is_empty() {
                     let scope = if focus.unknown_callers { "among known callers only" } else { "among recorded callers" };
-                    writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &focus.caller_dead))?;
+                    let declared = if focus.declared_callers { "; observed in rows resting on a declared body" } else { "" };
+                    writeln!(out, "  caller-dead outputs ({scope}{declared}): {}", RegisterList(names, &focus.caller_dead))?;
                 }
             } else {
                 writeln!(out, "  no indexed body; caller information incomplete")?;
@@ -311,6 +313,10 @@ impl Index {
                     write!(out, "  {} -> {}", UnsourcedCall(site), label(target))?;
                     write_unsourced_call_location(out, names, site)?;
                 }
+            }
+            if focus.declared {
+                writeln!(out, "  declared-contract: continuation reads across a call resting on a body the project declares hold only if \
+                    that declaration does")?;
             }
             if focus.local_unresolved {
                 writeln!(out, "  unresolved local transfers; outgoing list is not exhaustive")?;
@@ -468,8 +474,15 @@ impl Index {
         }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
         writeln!(out, "image: {} {} {} view={}", self.header.sha1, self.header.isa, self.header.abi, self.header.view)?;
-        if !self.header.contracts.is_empty() {
-            writeln!(out, "contracts: {}", self.header.contracts.join(", "))?;
+        // Each declared body's evidence is shown with its row (`--function`).
+        let (bodies, contracts): (Vec<_>, Vec<_>) = self.header.contracts.iter()
+            .partition(|contract| contract.starts_with(crate::whole::DECLARED_BODY_PREFIX));
+        if !contracts.is_empty() {
+            writeln!(out, "contracts: {}", contracts.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "))?;
+        }
+        if !bodies.is_empty() {
+            let entries: Vec<_> = bodies.iter().filter_map(|body| body.strip_prefix(crate::whole::DECLARED_BODY_PREFIX)?.split(": ").next()).collect();
+            writeln!(out, "declared bodies ({}): {}", entries.len(), entries.join(" "))?;
         }
         writeln!(out, "proved direct calls: {direct} (external {external}); machine returns: {returns}")?;
         let edges = |kind| indirect.get(&kind).copied().unwrap_or(0);
@@ -663,8 +676,11 @@ impl fmt::Display for UnsourcedCall<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let site = self.0;
         write!(out, "{:?} {:?} {:?}", site.kind, site.origin, site.completeness)?;
-        if !site.evidence.conditions.is_empty() {
+        if site.evidence.conditions.abi() {
             out.write_str(" ABI-conditional")?;
+        }
+        if site.evidence.conditions.declared_body {
+            out.write_str(" declared-contract")?;
         }
         Ok(())
     }

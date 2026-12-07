@@ -458,19 +458,21 @@ fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
         Some(stride) if stride.index_bounds.is_none() => stride.step,
         Some(_) => return None,
     };
-    let place = |root, base, register, through| ReturnPlace { root, base, register, offset: region.offset, stride, word: 0, through };
+    let place = |root, base, register, loaded_bits, through| ReturnPlace {
+        root, base, register, offset: region.offset, stride, word: 0, loaded_bits, through,
+    };
     let place = match region.base {
-        RegionBase::Global(address) => place(PlaceRoot::Constant, address, 0, None),
-        RegionBase::Register(reg) => place(PlaceRoot::EntryRegister, 0, reg.0, None),
-        RegionBase::Loaded(cell) => place(PlaceRoot::LoadedWord, cell.address, 0, None),
+        RegionBase::Global(address) => place(PlaceRoot::Constant, address, 0, 0, None),
+        RegionBase::Register(reg) => place(PlaceRoot::EntryRegister, 0, reg.0, 0, None),
+        RegionBase::Loaded(cell) => place(PlaceRoot::LoadedWord, cell.address, 0, cell.width.bits(), None),
         RegionBase::LoadedFrom(slot) => {
-            let (root, base, register) = match slot.base {
-                SlotBase::Global(address) => (PlaceRoot::Constant, address, 0),
-                SlotBase::Register(reg) => (PlaceRoot::EntryRegister, 0, reg.0),
-                SlotBase::Cell(cell) => (PlaceRoot::LoadedWord, cell.address, 0),
+            let (root, base, register, loaded_bits) = match slot.base {
+                SlotBase::Global(address) => (PlaceRoot::Constant, address, 0, 0),
+                SlotBase::Register(reg) => (PlaceRoot::EntryRegister, 0, reg.0, 0),
+                SlotBase::Cell(cell) => (PlaceRoot::LoadedWord, cell.address, 0, cell.width.bits()),
             };
-            place(PlaceRoot::LoadedThrough, 0, 0, Some(PlaceCell {
-                root, base, register, offset: slot.offset, step: slot.step, word: word(slot.arithmetic)?, bits: slot.width.bits(),
+            place(PlaceRoot::LoadedThrough, 0, 0, 0, Some(PlaceCell {
+                root, base, register, offset: slot.offset, step: slot.step, word: word(slot.arithmetic)?, bits: slot.width.bits(), loaded_bits,
             }))
         }
         RegionBase::Parameter(_) | RegionBase::Stack => return None,
