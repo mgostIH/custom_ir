@@ -108,6 +108,9 @@ pub struct Analysis {
     pub ranges: BTreeMap<Address, value::ValueAnalysis>,
     pub inductions: BTreeMap<Address, Vec<stride::Induction>>,
     pub strided: BTreeMap<(Address, Site), StridedAccess>,
+    /// Argument registers that hold an element address of a strided sequence at
+    /// a call, by caller and call block. Value evidence only: no type constraint.
+    pub strided_arguments: BTreeMap<(Address, BlockId), Vec<stride::IndexedArgument>>,
     /// Proved return-register values of the analyzed functions and of their
     /// imported direct callees. Use [`Analysis::returns_at`] at a call site: a
     /// mode-fixed summary holds only where the link write establishes its bit.

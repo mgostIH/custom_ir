@@ -70,11 +70,13 @@ fn folded_reads_distinguish_pc_relative_pool_loads_from_external_data() -> Resul
     }));
     let ef = effects::summarize(&fns, &a, &AAPCS)?;
     assert_eq!(ef[&entry].immutable_reads, BTreeSet::from([(entry, inst(0)), (entry, inst(1))]));
-    assert_eq!(ef[&entry].memory_reads.len(), 1);
-    assert_eq!(ef[&entry].memory_reads.first().expect("RAM read").base, RegionBase::Global(0x3000));
+    // The cell's own bytes, then the field of the pointer loaded from it.
+    let cell = CellKey { address: 0x3000, width: Width::B32 };
+    let reads: Vec<_> = ef[&entry].memory_reads.iter().map(|r| (r.base, r.offset, r.width)).collect();
+    assert_eq!(reads, [(RegionBase::Global(0x3000), 0, Width::B32), (RegionBase::Loaded(cell), 0, Width::B16)]);
+    assert!(!ef[&entry].unknown_memory_read);
     assert_eq!(ef[&entry].memory_writes.first().expect("RAM write").base, RegionBase::Global(0x3000));
     let globals = globals::aggregate(&a, &fns, &ef);
-    let cell = CellKey { address: 0x3000, width: Width::B32 };
     assert_eq!(globals.pointer_cells.keys().copied().collect::<Vec<_>>(), [cell]);
     assert_eq!(globals.pointer_cells[&cell].fields.len(), 1);
     let addresses: Vec<_> = globals.clusters.iter().flat_map(|c| c.direct.keys().map(|&(addr, _)| addr)).collect();

@@ -10,7 +10,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, RegionEffects, Truncation}, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, RegionBase, RegionEffects, Truncation}, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::{Accesses, Globals};
 use crate::{Access, DelegatedAccess, EffectFlags, FunctionSummary, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
@@ -19,8 +19,8 @@ use ir_analysis::Pc;
 /// optional evidence alone keeps a record far below the index record limit.
 pub(super) const MAX_DELEGATED_WITNESSES: usize = 4096;
 
-/// Keep at most [`MAX_DELEGATED_WITNESSES`], round-robin over fields (cell, offset,
-/// width, direction) in witness order: every field keeps one witness before any
+/// Keep at most [`MAX_DELEGATED_WITNESSES`], round-robin over fields (region and
+/// direction) in witness order: every field keeps one witness before any
 /// keeps a second. Returns the kept witnesses in witness order and the omitted count.
 fn bounded_witnesses(witnesses: &BTreeSet<GroundedAccess>) -> (Vec<&GroundedAccess>, usize) {
     let Some(omitted) = witnesses.len().checked_sub(MAX_DELEGATED_WITNESSES).filter(|&n| n != 0) else {
@@ -28,7 +28,7 @@ fn bounded_witnesses(witnesses: &BTreeSet<GroundedAccess>) -> (Vec<&GroundedAcce
     };
     let mut ranks = BTreeMap::<_, usize>::new();
     let mut ranked: Vec<_> = witnesses.iter().enumerate().map(|(order, w)| {
-        let rank = ranks.entry((w.cell, w.offset, w.leaf.width, w.leaf.write)).or_default();
+        let rank = ranks.entry((w.region, w.leaf.write)).or_default();
         *rank += 1;
         (*rank, order, w)
     }).collect();
@@ -100,6 +100,49 @@ fn indexed_access(
         cell: cell_width.is_some(),
         cell_width,
         source: None,
+    }
+}
+
+/// The wire geometry of a witness placed at a call site: a pointee field of a
+/// loaded pointer cell, or a direct or strided access based at a global address.
+fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
+    let region = &witness.region;
+    let access = Access {
+        offset: region.offset,
+        stride: region.stride.map_or(0, |stride| stride.step),
+        width: witness.leaf.width.bits(),
+        address_bits: region.address_width.bits(),
+        arithmetic: arithmetic(region.arithmetic),
+        bounds: region.stride.and_then(|stride| stride.index_bounds),
+        write: witness.leaf.write,
+        ..Access::default()
+    };
+    match region.base {
+        RegionBase::Loaded(cell) => {
+            // The field coordinate is relative to the loaded pointer; a word sum
+            // without a single such coordinate is not a field witness.
+            let field = region.arithmetic.object_offset(region.offset)?;
+            Some(Access {
+                base: cell.address,
+                field_offset: (field != region.offset).then_some(field),
+                cell: true,
+                cell_width: Some(cell.width.bits()),
+                ..access
+            })
+        }
+        RegionBase::Global(address) => {
+            // Any base and inner displacement with the same sum name the same
+            // address: prefer the object the caller passed.
+            let inner = match region.arithmetic {
+                AddressArithmetic::Native => region.address_width,
+                AddressArithmetic::SignExtended { word, .. } => word,
+            };
+            let modulus = u64::MAX >> (64 - region.address_width.bits());
+            let base = witness.anchor.filter(|&anchor| anchor <= modulus).unwrap_or(address);
+            let sum = address.wrapping_add(region.offset as u64);
+            Some(Access { base, offset: signed_offset(inner.bits(), sum.wrapping_sub(base)), ..access })
+        }
+        RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
     }
 }
 
@@ -356,26 +399,15 @@ pub(super) fn summarize(
             // Every diagnostic recorded so far is a via_call truncation note.
             delegation_truncated: !diagnostics.is_empty(),
             diagnostics,
-            delegated_accesses: kept.into_iter().map(|witness| {
-                DelegatedAccess {
-                    access: Access {
-                        base: witness.cell.address,
-                        offset: witness.offset,
-                        width: witness.leaf.width.bits(),
-                        address_bits: witness.address_width.bits(),
-                        arithmetic: arithmetic(AddressArithmetic::Native),
-                        write: witness.leaf.write,
-                        cell: true,
-                        cell_width: Some(witness.cell.width.bits()),
-                        source: source(sources, entry, Site::Term(witness.block)),
-                        ..Access::default()
-                    },
+            delegated_accesses: kept.into_iter().filter_map(|witness| {
+                Some(DelegatedAccess {
+                    access: Access { source: source(sources, entry, Site::Term(witness.block)), ..delegated_geometry(witness)? },
                     block: witness.block.0,
                     callee: witness.callee.into(),
                     leaf: witness.leaf.function.into(),
                     leaf_site: witness.leaf.site,
                     leaf_source: witness.leaf.source.map(Pc::from),
-                }
+                })
             }).collect(),
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,

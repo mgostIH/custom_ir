@@ -803,6 +803,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
         RegionBase::Stack => "stack-relative",
         RegionBase::Register(_) => "register-relative",
         RegionBase::Parameter(_) => "parameter-relative",
+        RegionBase::Loaded(_) => "loaded-pointer-relative (pointee of a pointer cell; address not fixed)",
     };
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
     for r in regions {
@@ -818,6 +819,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
                     RegionBase::Register(r) => format!("entry {}", reg(target, r)),
                     RegionBase::Parameter(i) => format!("param#{i}"),
                     RegionBase::Stack => "entry SP".into(),
+                    RegionBase::Loaded(cell) => format!("*{:#x}", cell.address),
                 };
                 let mut expression = String::new();
                 if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {

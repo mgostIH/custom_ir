@@ -35,6 +35,7 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
             RegionBase::Stack => "entry $sp".into(),
             RegionBase::Register(r) => format!("entry {}", reg(r)),
             RegionBase::Parameter(i) => format!("param[{i}]"),
+            RegionBase::Loaded(cell) => format!("pointer loaded from {:#x}", cell.address),
         };
         write!(out, "    ")?;
         if let AddressArithmetic::SignExtended { word, .. } = r.arithmetic {

@@ -245,7 +245,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":5", "\"version\":1", "version"),
+        ("\"version\":6", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
@@ -434,8 +434,8 @@ fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String
     legacy.functions[0].delegated_accesses.clear();
     let current = wire(&legacy);
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
-    assert!(text.contains("\"version\":5") && !text.contains("delegated_accesses"), "{text}");
-    let bytes = text.replacen("\"version\":5", "\"version\":2", 1);
+    assert!(text.contains("\"version\":6") && !text.contains("delegated_accesses"), "{text}");
+    let bytes = text.replacen("\"version\":6", "\"version\":2", 1);
     let cold = Index::read(Cursor::new(&bytes))?;
     assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
     assert_eq!(wire(&cold), current);
@@ -455,7 +455,7 @@ fn indirect_call_locations_need_version_4() -> Result<(), String> {
     index.functions[0].delegated_accesses.clear();
     let plain = wire(&index);
     let text = std::str::from_utf8(&plain).expect("UTF-8 index records");
-    let v3 = text.replacen("\"version\":5", "\"version\":3", 1);
+    let v3 = text.replacen("\"version\":6", "\"version\":3", 1);
     assert_eq!(wire(&Index::read(Cursor::new(&v3))?), plain);
     let source = index.functions[0].entry;
     index.functions[0].calls.push(CallEdge {
@@ -463,9 +463,9 @@ fn indirect_call_locations_need_version_4() -> Result<(), String> {
     });
     let located = wire(&index);
     let text = std::str::from_utf8(&located).expect("UTF-8 index records");
-    assert!(text.contains("\"version\":5") && text.contains("\"location\":134217984"), "{text}");
+    assert!(text.contains("\"version\":6") && text.contains("\"location\":134217984"), "{text}");
     assert_eq!(Index::read(Cursor::new(&located))?.functions[0].calls, index.functions[0].calls);
-    let old = text.replacen("\"version\":5", "\"version\":3", 1);
+    let old = text.replacen("\"version\":6", "\"version\":3", 1);
     assert!(Index::read(Cursor::new(&old)).expect_err("a location in V3").contains("indirect-call locations"));
     Ok(())
 }
@@ -476,16 +476,29 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
     let bytes = wire(&valid);
     let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"cell\":true,\"source\":[0,272]", "\"cell\":true,\"stride\":1,\"source\":[0,272]", "expected a native, fixed pointer-cell field"),
         ("\"block\":0,\"callee\"", "\"block\":2,\"callee\"", "invalid caller block"),
         ("\"callee\":[0,512]", "\"callee\":[0,513]", "missing or failed immediate callee"),
         ("\"leaf_site\":[0,0]", "\"leaf_site\":[0,4]", "invalid leaf site"),
         ("\"leaf_source\":[1,772]", "\"other_pc\":[1,772]", "unknown field"),
+        ("\"cell\":true,\"source\":[0,272]", "\"cell\":true,\"stride\":1,\"bounds\":[3,1],\"source\":[0,272]", "invalid index bounds"),
     ] {
         assert!(text.contains(old), "fixture does not contain {old}");
         let invalid = text.replacen(old, new, 1);
         let result = Index::read(Cursor::new(invalid)).expect_err("malformed delegation");
         assert!(result.contains(error), "{result}");
+    }
+    // Strided and global-based witnesses are V6 geometry: a V5 snapshot
+    // carries native pointer-cell fields only.
+    let strided = |access: &mut Access| access.stride = 1;
+    let global = |access: &mut Access| (access.cell, access.cell_width) = (false, None);
+    for change in [&strided as &dyn Fn(&mut Access), &global] {
+        let mut general = valid.clone();
+        change(&mut general.functions[0].delegated_accesses[0].access);
+        let bytes = wire(&general);
+        let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
+        assert_eq!(Index::read(Cursor::new(text)).expect("general delegated geometry").functions, general.functions);
+        let result = Index::read(Cursor::new(text.replacen("\"version\":6", "\"version\":5", 1))).expect_err("general geometry in V5");
+        assert!(result.contains("expected a native, fixed pointer-cell field"), "{result}");
     }
     let mut duplicate = valid;
     let record = duplicate.functions[0].delegated_accesses[0].clone();
@@ -879,7 +892,7 @@ fn site_inventory_stats_prefer_v5_rows_and_fall_back_for_uninventoried_functions
         location: Some(0x3020), reads: None,
     }];
     index.functions.push(legacy.clone());
-    let v4 = String::from_utf8(wire(&index)).expect("UTF-8").replacen("\"version\":5", "\"version\":4", 1);
+    let v4 = String::from_utf8(wire(&index)).expect("UTF-8").replacen("\"version\":6", "\"version\":4", 1);
     let old = Index::read(v4.as_bytes())?;
     assert_eq!(old.functions[0], legacy);
     let old_stats = query(&old, "--stats", None)?;

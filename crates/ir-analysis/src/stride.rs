@@ -14,7 +14,7 @@ pub enum IndexKind {
 }
 
 /// Exact arithmetic for an observed indexed effective address.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum AddressArithmetic {
     /// `base + offset + stride * index` modulo the address width.
     #[default]
@@ -26,7 +26,10 @@ pub enum AddressArithmetic {
 }
 
 impl AddressArithmetic {
-    pub(crate) fn object_offset(self, offset: i64) -> Option<i64> {
+    /// The single logical displacement from the base this form adds to it, if
+    /// neither the inner nor the outer part can cross the word's sign boundary
+    /// on its own account.
+    pub fn object_offset(self, offset: i64) -> Option<i64> {
         match self {
             Self::Native => Some(offset),
             Self::SignExtended { word, outer_offset } => {
@@ -87,6 +90,23 @@ pub(crate) struct IndexedObservation {
     pub constant_base: Option<u64>,
     /// Result whose additive preimage uses the scaled index, not an object pointer.
     pub projection_barrier: Option<ValueId>,
+}
+
+/// The value an argument register holds at a call, when it is exactly
+/// `base + offset + stride * index` in the stated arithmetic: one element
+/// address of a strided sequence, not an access or an array extent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedArgument {
+    pub register: RegId,
+    pub base: Operand,
+    /// Exact base bits at the call, before canonical address encoding.
+    pub constant_base: Option<u64>,
+    /// Offset added inside the selected arithmetic form's modular sum.
+    pub offset: i64,
+    pub arithmetic: AddressArithmetic,
+    pub stride: i64,
+    /// Inclusive unsigned bounds on a value index, not a length claim.
+    pub count_bound: Option<(u64, u64)>,
 }
 
 /// A header parameter equal to `initial + offset + step * k` modulo its width,
@@ -1173,6 +1193,41 @@ impl<'a> Recovery<'a> {
     ) -> impl Iterator<Item = IndexedObservation> {
         sites.filter_map(move |(block, index, address)| self.access(address, block, index))
     }
+
+    /// Pointer-width values the ABI argument registers last receive in each
+    /// reachable call block, where that value is a strided address. Only a
+    /// write in the call block itself is used: it is the register's value at
+    /// the transfer whatever path reached the block.
+    fn arguments(&self, abi: &Abi<'_>) -> Vec<(BlockId, IndexedArgument)> {
+        let mut found = Vec::new();
+        for (n, body) in self.function.blocks.iter().enumerate() {
+            let block = BlockId(n as u32);
+            if !matches!(body.term, Term::Call { .. }) || !self.ranges.reachable(block) {
+                continue;
+            }
+            let mut pending: Vec<RegId> = abi.args.to_vec();
+            for inst in body.insts.iter().rev() {
+                if pending.is_empty() || MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    break;
+                }
+                let Op::WriteReg(register, width) = inst.op else { continue };
+                let Some(at) = pending.iter().position(|&reg| reg == register) else { continue };
+                pending.swap_remove(at);
+                if width != abi.pointer_width {
+                    continue;
+                }
+                if let Some(observation) = self.access(&inst.args[0], block, body.insts.len())
+                    && observation.access.stride != 0
+                {
+                    let IndexedAccess { base, offset, arithmetic, stride, count_bound, .. } = observation.access;
+                    found.push((block, IndexedArgument {
+                        register, base, constant_base: observation.constant_base, offset, arithmetic, stride, count_bound,
+                    }));
+                }
+            }
+        }
+        found
+    }
 }
 
 fn memory_operands(f: &Function) -> impl Iterator<Item = (BlockId, usize, &Operand)> {
@@ -1218,12 +1273,14 @@ pub(crate) fn recover_verified(
     values: &ValueAnalysis,
     abi: &Abi<'_>,
     preserved: Option<PreservedCall<'_>>,
-) -> (Vec<Induction>, Vec<IndexedObservation>) {
+) -> (Vec<Induction>, Vec<IndexedObservation>, Vec<(BlockId, IndexedArgument)>) {
     let mut operands = memory_operands(f).peekable();
-    if operands.peek().is_none() && f.blocks.iter().all(|block| block.params.is_empty()) {
-        return (Vec::new(), Vec::new());
+    let calls = f.blocks.iter().any(|block| matches!(block.term, Term::Call { .. }));
+    if operands.peek().is_none() && !calls && f.blocks.iter().all(|block| block.params.is_empty()) {
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let recovery = Recovery::new(f, values, Some(abi), preserved);
     let accesses = recovery.accesses(operands).collect();
-    (recovery.into_inductions(), accesses)
+    let arguments = if calls { recovery.arguments(abi) } else { Vec::new() };
+    (recovery.into_inductions(), accesses, arguments)
 }

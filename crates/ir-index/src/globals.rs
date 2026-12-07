@@ -290,8 +290,13 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
     let mut functions: Vec<_> = index.functions.iter().collect();
     functions.sort_unstable_by_key(|f| f.entry);
     for function in functions {
-        for access in &function.accesses {
-            let form = Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
+        // A delegated witness has the geometry of a local access: only its
+        // `via_call` mark distinguishes the callee's operation from the caller's.
+        let local = function.accesses.iter().map(|access| (access, None));
+        let delegated = function.delegated_accesses.iter().map(|delegated| (&delegated.access, Some(delegated)));
+        for (access, via_call) in local.chain(delegated) {
+            let what = if via_call.is_some() { "delegated access" } else { "access" };
+            let form = Form::validate(access).map_err(|e| format!("{what} in {}: {e}", function.entry))?;
             let coordinate = if access.cell {
                 Coordinate::Cell(Cell(access.base, access.cell_width.unwrap_or(access.address_bits), access.address_bits))
             } else if access.stride == 0 {
@@ -301,7 +306,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 let field = access.field_offset.map_or(zero, |offset| form.coordinate(access, offset));
                 Coordinate::Table { zero, field, table: field }
             };
-            let site = Observation { function, access, via_call: None, coordinate, form };
+            let site = Observation { function, access, via_call, coordinate, form };
             match coordinate {
                 Coordinate::Cell(cell) => cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site),
                 Coordinate::Direct { start } => {
@@ -313,13 +318,6 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 }
                 Coordinate::Table { field, .. } => absolute.push((symbols.unique(field), site)),
             }
-        }
-        for delegated in &function.delegated_accesses {
-            delegated.validate_geometry().map_err(|e| format!("delegated access in {}: {e}", function.entry))?;
-            let access = &delegated.access;
-            let cell = Cell(access.base, access.cell_width.unwrap_or(access.address_bits), access.address_bits);
-            let site = Observation { function, access, via_call: Some(delegated), coordinate: Coordinate::Cell(cell), form: Form::Native };
-            cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site);
         }
     }
 

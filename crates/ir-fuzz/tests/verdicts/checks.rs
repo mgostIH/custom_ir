@@ -65,6 +65,8 @@ struct Host<'a> {
 enum Effect {
     Request(Request),
     Call(Address),
+    /// The word a completed read returned: the base of loaded-pointer regions.
+    Loaded(u64, Width, u64),
 }
 
 impl Host<'_> {
@@ -103,7 +105,13 @@ impl MachineEnv for Host<'_> {
                 Some(value)
             }
             Event::WriteReg(reg, value) => { self.state.regs.insert(reg, value.clone()); None }
-            Event::ReadMem(addr, access) => self.memory(addr, access, None)?,
+            Event::ReadMem(addr, access) => {
+                let value = self.memory(addr, access, None)?;
+                if let Some(bits) = value.as_ref().filter(|bits| bits.width().bits() <= 64) {
+                    self.effects.push((self.site, Effect::Loaded(addr, access.width, bits.low_u64())));
+                }
+                value
+            }
             Event::WriteMem(addr, access, value) => self.memory(addr, access, Some(value))?,
             Event::ReadInput(source, width) => {
                 let value = if let Some(replies) = &self.replies {
@@ -478,14 +486,24 @@ fn mask(width: u16) -> u64 { u64::MAX.checked_shr(u32::from(64 - width)).unwrap_
 
 /// Does a region cover this concrete access start, under the generated entry
 /// state? Solve `step * index = delta (mod 2^width)` without enumerating indexes.
-fn covers(region: &MemoryRegion, entry: &Entry, address: u64, width: Width) -> bool {
+fn covers(region: &MemoryRegion, entry: &Entry, loads: &[(u64, Width, u64)], address: u64, width: Width) -> bool {
     if region.width != width { return false; }
     let base = match region.base {
         RegionBase::Global(base) => base,
         RegionBase::Parameter(i) => match entry.args.get(i) { Some(bits) => bits.low_u64(), None => return false },
         RegionBase::Register(reg) => entry.regs.get(&reg).map_or(0, Bits::low_u64),
         RegionBase::Stack => entry.regs.get(&AAPCS.stack_pointer).map_or(0, Bits::low_u64),
+        // Any word an earlier load read from the cell, sign-extended to the address width.
+        RegionBase::Loaded(cell) => return loads.iter().any(|&(at, read, value)| {
+            let shift = 64 - read.bits();
+            let pointer = (((value << shift) as i64) >> shift) as u64 & mask(region.address_width.bits().min(64));
+            at == cell.address && read == cell.width && covers_from(region, pointer, address)
+        }),
     };
+    covers_from(region, base, address)
+}
+
+fn covers_from(region: &MemoryRegion, base: u64, address: u64) -> bool {
     let width = region.address_width.bits().min(64);
     if address & !mask(width) != 0 { return false; }
     let (observed, width) = match region.arithmetic {
@@ -519,10 +537,15 @@ fn check_effects(
     f: &Function, entry: &Entry, effects: &Effects, trace: &Trace, tally: &mut Tally,
 ) -> Result<(), String> {
     let mut defined = BTreeSet::new();
+    let mut loads = Vec::new();
     for (site, effect) in &trace.effects {
         let (kind, covered, unknown) = match effect {
-            Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers(r, entry, *address, access.width)), effects.unknown_memory_read),
-            Effect::Request(Request::WriteMem(address, access, _)) => ("write", effects.memory_writes.iter().any(|r| covers(r, entry, *address, access.width)), effects.unknown_memory_write),
+            Effect::Loaded(address, width, value) => {
+                loads.push((*address, *width, *value));
+                continue;
+            }
+            Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers(r, entry, &loads, *address, access.width)), effects.unknown_memory_read),
+            Effect::Request(Request::WriteMem(address, access, _)) => ("write", effects.memory_writes.iter().any(|r| covers(r, entry, &loads, *address, access.width)), effects.unknown_memory_write),
             Effect::Call(address) => {
                 let Site::Term(block) = *site else { unreachable!("call outside terminator") };
                 let literal = matches!(&f.blocks[block.0 as usize].term, Term::Call { context: Operand::Imm(_), target: Operand::Imm(_), .. });

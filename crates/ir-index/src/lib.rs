@@ -24,7 +24,7 @@ use std::{
 pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
 
 /// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
-pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects";
+pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return values are proved for every caller; caller argument values describe known direct call sites only";
 
 /// Prefix of diagnostics that mark a function's `via_call` evidence as truncated:
 /// a dedicated budget or the per-function witness cap omitted some witnesses.
@@ -345,11 +345,13 @@ pub struct Access {
     pub index_kind: Option<String>,
 }
 
-/// A pointer-cell field accessed in a callee, not a local operation of the caller.
+/// An access performed in a callee through an argument this function passes
+/// at a direct call: a field of a loaded pointer cell, or a direct or strided
+/// access based at a global address. Not a local operation of the caller.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegatedAccess {
-    /// Native pointer-cell field geometry; `source` is the caller's exact call PC, if known.
+    /// The access geometry at the call site; `source` is the caller's exact call PC, if known.
     pub access: Access,
     /// Canonical block of the caller's direct call terminator.
     pub block: u32,
@@ -362,9 +364,9 @@ pub struct DelegatedAccess {
 }
 
 impl DelegatedAccess {
-    fn validate_geometry(&self) -> Result<(), &'static str> {
+    fn validate_geometry(&self, version: u32) -> Result<(), &'static str> {
         let form = globals::Form::validate(&self.access)?;
-        if form != globals::Form::Native || !self.access.cell || self.access.stride != 0 {
+        if version < GENERAL_DELEGATION && (form != globals::Form::Native || !self.access.cell || self.access.stride != 0) {
             return Err("expected a native, fixed pointer-cell field");
         }
         Ok(())
@@ -384,9 +386,13 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // a V2 snapshot has neither and still reads (its notes are the only marker).
 // V4 adds `CallEdge::location` (indirect-call evidence); older snapshots have none.
 // V5 adds the per-function indirect-transfer inventory.
-const VERSION: u32 = 5;
+// V6 admits delegated accesses based at global addresses, with strides or
+// sign-extended word arithmetic, and adds the interprocedural value evidence
+// (`returns`, `caller_arguments`). Older snapshots carry none of them.
+const VERSION: u32 = 6;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
+const GENERAL_DELEGATION: u32 = 6;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
@@ -535,7 +541,7 @@ impl Index {
         if self.functions.len().saturating_add(self.objects.len()) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
-        self.validate()?;
+        self.validate(VERSION)?;
         let mut functions: Vec<_> = self.functions.iter().collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();
@@ -627,7 +633,7 @@ impl Index {
                     if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
                         return Err("unexpected bytes after index trailer".into());
                     }
-                    index.validate()?;
+                    index.validate(version)?;
                     return Ok(index);
                 }
                 Some(Record::Header { .. }) => return Err(format!("unexpected index header at line {line}")),
@@ -637,7 +643,7 @@ impl Index {
         unreachable!()
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, version: u32) -> Result<(), String> {
         let header = &self.header;
         if header.sha1.len() != 40 || !header.sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid index image SHA-1".into());
@@ -662,7 +668,7 @@ impl Index {
             let mut seen = BTreeSet::new();
             for delegated in &caller.delegated_accesses {
                 let invalid = |e| format!("delegated access in {}: {e}", caller.entry);
-                delegated.validate_geometry().map_err(invalid)?;
+                delegated.validate_geometry(version).map_err(invalid)?;
                 if caller.failure.is_some() || delegated.block >= caller.blocks {
                     return Err(invalid("invalid caller block"));
                 }

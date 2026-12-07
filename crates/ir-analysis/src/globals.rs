@@ -92,7 +92,7 @@ pub struct Cluster {
 }
 
 /// The exact address and width of a cell read, not a claim about storage mutability.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CellKey {
     pub address: u64,
     pub width: Width,

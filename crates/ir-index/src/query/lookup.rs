@@ -4,6 +4,7 @@ use crate::{Access, FunctionSummary, Index};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     io::{self, Write},
 };
 
@@ -45,6 +46,15 @@ fn tags(f: &FunctionSummary) -> String {
 }
 
 fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io::Result<()> {
+    write_geometry(out, names, access)?;
+    match access.source {
+        Some(pc) => writeln!(out, " @{pc}"),
+        None => writeln!(out),
+    }
+}
+
+/// Direction, coordinate and address form of one access, without its witness.
+fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io::Result<()> {
     let direction = if access.write { "W" } else { "R" };
     let labels = names.object_labels();
     let direct = !access.cell && access.stride == 0 && access.arithmetic == "native";
@@ -77,10 +87,7 @@ fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io:
     if access.cell_width.is_some_and(|width| width != access.address_bits) {
         write!(out, " (address arithmetic bv{})", access.address_bits)?;
     }
-    match access.source {
-        Some(pc) => writeln!(out, " @{pc}"),
-        None => writeln!(out),
-    }
+    Ok(())
 }
 
 impl Index {
@@ -174,13 +181,19 @@ impl Index {
             f.delegated_accesses.len(), if f.via_call_truncated() { " [truncated subset]" } else { "" })?;
         for d in &f.delegated_accesses {
             let a = &d.access;
-            write!(out, "    {} pointer-cell {:#x}:bv{} field {} bv{} via {} leaf {}",
-                if a.write { "W" } else { "R" }, a.base, a.cell_width.unwrap_or(a.address_bits),
-                Offset(i128::from(a.offset)), a.width,
+            let via = fmt::from_fn(|out| write!(out, " via {} leaf {}",
                 FnName(names, functions.get(&d.callee).copied(), d.callee),
-                FnName(names, functions.get(&d.leaf).copied(), d.leaf))?;
-            if a.cell_width.is_some_and(|width| width != a.address_bits) {
-                write!(out, " (address arithmetic bv{})", a.address_bits)?;
+                FnName(names, functions.get(&d.leaf).copied(), d.leaf)));
+            if a.cell && a.stride == 0 && a.arithmetic == "native" {
+                write!(out, "    {} pointer-cell {:#x}:bv{} field {} bv{}{via}",
+                    if a.write { "W" } else { "R" }, a.base, a.cell_width.unwrap_or(a.address_bits),
+                    Offset(i128::from(a.offset)), a.width)?;
+                if a.cell_width.is_some_and(|width| width != a.address_bits) {
+                    write!(out, " (address arithmetic bv{})", a.address_bits)?;
+                }
+            } else {
+                write_geometry(out, names, a)?;
+                write!(out, "{via}")?;
             }
             if let Some(pc) = d.leaf_source {
                 write!(out, " @{pc}")?;

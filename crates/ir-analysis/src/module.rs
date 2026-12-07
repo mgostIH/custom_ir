@@ -396,7 +396,7 @@ fn stateful_scheme(
     let contract = &bound.record.contract;
     let spec = &bound.spec;
     let ranges = crate::value::analyze_verified_with_image(spec, None)?;
-    let (_, indexed) = crate::stride::recover_verified(spec, &ranges, abi, None);
+    let (_, indexed, _) = crate::stride::recover_verified(spec, &ranges, abi, None);
     let context = crate::extract::ExtractContext {
         indexed,
         ranges: &ranges,
@@ -587,6 +587,7 @@ fn analyze_impl(
         ranges: BTreeMap::new(),
         inductions: BTreeMap::new(),
         strided: BTreeMap::new(),
+        strided_arguments: BTreeMap::new(),
         return_values: imported_returns,
         constraints: Graph::default(),
     };
@@ -654,9 +655,12 @@ fn analyze_impl(
                 }
             }
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
-            let (ivs, mut indexed) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserves));
+            let (ivs, mut indexed, arguments) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserves));
             indexed.retain(|a| !literals.contains_key(&a.access.site));
             result.inductions.insert(addr, ivs);
+            for (block, argument) in arguments {
+                result.strided_arguments.entry((addr, block)).or_default().push(argument);
+            }
             let context = crate::extract::ExtractContext {
                 indexed,
                 ranges: &ranges,

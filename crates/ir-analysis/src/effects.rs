@@ -16,7 +16,7 @@ use ir_core::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RegionBase {
     Global(u64),
     /// Value of an ABI argument register at function entry.
@@ -25,9 +25,16 @@ pub enum RegionBase {
     Parameter(usize),
     /// Value of the ABI stack pointer at function entry.
     Stack,
+    /// A word read from this exact pointer cell during the summarized
+    /// activation, by this function or a callee; at an address width wider than
+    /// the cell it is the sign-extended word. This names where a pointer was
+    /// loaded, not which load, the cell's current contents, or a fixed address:
+    /// the cell may be rewritten between loads, so two such regions are neither
+    /// known equal nor known disjoint from each other or from any other region.
+    Loaded(CellKey),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Stride {
     pub step: i64,
     /// Inclusive index bounds, if known. This is not a loop trip count.
@@ -35,7 +42,7 @@ pub struct Stride {
 }
 
 /// An access starting at the address given by `arithmetic`, modulo `address_width`.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MemoryRegion {
     pub base: RegionBase,
     pub offset: i64,
@@ -66,7 +73,8 @@ impl MemoryRegion {
                     return Some(Self {
                         base: match base.base {
                             RegionBase::Global(_) => base.sign_extend(self.address_width)?.base,
-                            root @ (RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Register(_)) => root,
+                            root @ (RegionBase::Stack | RegionBase::Parameter(_) | RegionBase::Register(_)
+                                | RegionBase::Loaded(_)) => root,
                         },
                         offset: base.offset,
                         ..self
@@ -76,6 +84,58 @@ impl MemoryRegion {
             }
         };
         Some(location.region(self.width, self.stride))
+    }
+
+    /// This access relative to an argument whose value is the strided address
+    /// `element`. Every case is an identity of modular arithmetic: truncation
+    /// to a word commutes with the sum inside it, and a native displacement
+    /// added to a sign-extended sum stays outside the extension.
+    fn at_element(self, element: Element) -> Option<Self> {
+        // Two index terms would need a relation between the indexes.
+        if self.stride.is_some() || self.address_width != element.width {
+            return None;
+        }
+        let wrap = |width: Width, value: i64| signed(width, value as u64);
+        let (offset, arithmetic) = match (self.arithmetic, element.arithmetic) {
+            (AddressArithmetic::Native, AddressArithmetic::Native) => {
+                (wrap(element.width, element.offset.wrapping_add(self.offset)), AddressArithmetic::Native)
+            }
+            (AddressArithmetic::Native, AddressArithmetic::SignExtended { word, outer_offset }) => (
+                element.offset,
+                AddressArithmetic::SignExtended { word, outer_offset: wrap(element.width, outer_offset.wrapping_add(self.offset)) },
+            ),
+            (AddressArithmetic::SignExtended { word, .. }, AddressArithmetic::Native) => {
+                (wrap(word, element.offset.wrapping_add(self.offset)), self.arithmetic)
+            }
+            (AddressArithmetic::SignExtended { word, .. }, AddressArithmetic::SignExtended { word: inner, outer_offset })
+                if word == inner =>
+            {
+                (wrap(word, element.offset.wrapping_add(outer_offset).wrapping_add(self.offset)), self.arithmetic)
+            }
+            (AddressArithmetic::SignExtended { .. }, AddressArithmetic::SignExtended { .. }) => return None,
+        };
+        Some(Self { base: element.base, offset, arithmetic, stride: Some(element.stride), ..self }.folded())
+    }
+
+    /// Fold a strided global's inner displacement into its base constant, as
+    /// [`Self::at`] does, so one address has one description.
+    fn folded(self) -> Self {
+        let RegionBase::Global(address) = self.base else { return self };
+        let base = match self.arithmetic {
+            AddressArithmetic::Native => address.wrapping_add(self.offset as u64),
+            AddressArithmetic::SignExtended { word, .. } => {
+                signed(word, address.wrapping_add(self.offset as u64)) as u64
+            }
+        };
+        Self { base: RegionBase::Global(base & mask(self.address_width)), offset: 0, ..self }
+    }
+
+    /// The cell a pointee region was loaded from.
+    pub fn cell(&self) -> Option<CellKey> {
+        match self.base {
+            RegionBase::Loaded(cell) => Some(cell),
+            RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack => None,
+        }
     }
 }
 
@@ -88,18 +148,25 @@ pub struct LeafAccess {
     pub write: bool,
 }
 
+/// One access relative to the entry value of an argument register, with the
+/// operation that performs it.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ParameterAccess {
-    reg: RegId,
-    offset: i64,
+    /// The accessed address: its base is always [`RegionBase::Register`].
+    region: MemoryRegion,
     leaf: LeafAccess,
 }
 
+/// A callee's parameter-relative access placed at a direct call site of the
+/// caller: the region's base is a global address or a loaded pointer cell.
+/// It witnesses a call path to the leaf operation, not a local access.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct GroundedAccess {
-    pub cell: CellKey,
-    pub address_width: Width,
-    pub offset: i64,
+    pub region: MemoryRegion,
+    /// The constant address the caller passed (or the zero-index address of the
+    /// strided sequence it passed an element of), when the region is based at
+    /// a global: the object coordinate the callee's displacement is relative to.
+    pub anchor: Option<u64>,
     pub block: BlockId,
     pub callee: Address,
     pub leaf: LeafAccess,
@@ -367,12 +434,24 @@ impl Work {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Location {
     base: RegionBase,
     offset: i64,
     arithmetic: AddressArithmetic,
     width: Width,
+}
+
+/// A call argument whose value is one element address of a strided sequence:
+/// the address form of a [`MemoryRegion`] with an index term, without an
+/// access. SSA propagation keeps exact single displacements only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Element {
+    base: RegionBase,
+    offset: i64,
+    arithmetic: AddressArithmetic,
+    width: Width,
+    stride: Stride,
 }
 
 fn mask(width: Width) -> u64 {
@@ -470,6 +549,12 @@ impl Location {
                 width,
             ));
         }
+        if let RegionBase::Loaded(cell) = self.base
+            && cell.width == self.width && self.offset == 0 && self.arithmetic == AddressArithmetic::Native
+        {
+            // The extended word is the loaded pointer itself (see `RegionBase::Loaded`).
+            return Some(Self { width, ..self });
+        }
         let arithmetic = match self.arithmetic {
             AddressArithmetic::Native => AddressArithmetic::SignExtended {
                 word: self.width,
@@ -494,6 +579,12 @@ impl Location {
             width,
             stride,
         }
+    }
+
+    /// This location, relative to a register, once that register holds `base`.
+    fn at(self, base: Self) -> Option<Self> {
+        let region = self.region(Width::B8, None).at(base)?;
+        Some(Self { base: region.base, offset: region.offset, arithmetic: region.arithmetic, width: region.address_width })
     }
 }
 
@@ -628,6 +719,13 @@ fn result(
         Op::Binary(Binary::Sub) => arithmetic(true, 0),
         Op::Adc => arithmetic(false, arg(2)?.constant()? as i64),
         Op::Sbb => arithmetic(true, arg(2)?.constant()? as i64),
+        // A word load rotated by a multiple of its width is the loaded word.
+        Op::Binary(Binary::Rol | Binary::Ror)
+            if arg(0).is_some_and(|loc| loc.constant().is_none() && loc.width == width)
+                && arg(1).and_then(Location::constant).is_some_and(|n| n.is_multiple_of(u64::from(width.bits()))) =>
+        {
+            arg(0)
+        }
         Op::Binary(_) => {
             let fact = |i| {
                 let loc = arg(i)?;
@@ -660,6 +758,18 @@ fn result(
         | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
         | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => None,
     }
+}
+
+/// A pointer-sized word read from a constant address is the root of its own
+/// displacements. The fact is where the value came from, not what the cell holds.
+fn loaded(access: Access, width: Width, address: Option<Location>, abi: &Abi<'_>) -> Option<Location> {
+    let word = match abi.pointer_displacement {
+        PointerDisplacement::SignExtended(word) => word,
+        PointerDisplacement::Native => abi.pointer_width,
+    };
+    let cell = CellKey { address: address?.constant()?, width };
+    (access.width == width && (width == abi.pointer_width || width == word))
+        .then(|| Location::new(RegionBase::Loaded(cell), width))
 }
 
 fn define(values: &mut Values, id: ValueId, loc: Option<Location>, work: &mut Work) {
@@ -771,8 +881,12 @@ fn origins(
         }
         for inst in &body.insts {
             if let Some(p) = inst.results.first() {
-                let loc = if matches!(inst.op, Op::ReadMem(_)) {
-                    ranges.spill_copies.get(&p.id).and_then(|source| values.get(source)?.current)
+                let loc = if let Op::ReadMem(access) = inst.op {
+                    ranges.spill_copies.get(&p.id).and_then(|source| values.get(source)?.current).or_else(|| {
+                        let address = &inst.args[0];
+                        let at = at_block(ranges, BlockId(block as u32), address).or_else(|| operand(&values, address));
+                        loaded(access, p.width, at, abi)
+                    })
                 } else {
                     result(inst, p.width, &values, &state, &mut scratch)
                 };
@@ -827,6 +941,9 @@ struct Call<'a> {
     target: Address,
     callee: Callee<'a>,
     state: State,
+    /// Argument registers without an exact location whose value is one
+    /// element address of a strided sequence.
+    elements: HashMap<RegId, Element>,
     token: Option<bool>,
     returning_writes: Option<&'a BTreeSet<RegId>>,
 }
@@ -838,25 +955,32 @@ impl Call<'_> {
 }
 
 impl Call<'_> {
+    /// A callee region based on one of its entry registers, at this call site.
+    fn place(&self, reg: RegId, effect: MemoryRegion) -> Option<MemoryRegion> {
+        match self.state.regs.get(&reg) {
+            Some(&loc) => effect.at(loc),
+            None => effect.at_element(*self.elements.get(&reg)?),
+        }
+    }
+
     fn rebase(&self, effect: MemoryRegion, stack: RegId) -> Option<MemoryRegion> {
         let reg = match effect.base {
-            RegionBase::Global(_) => return Some(effect),
+            // The callee's activation, and so each of its loads, is part of the caller's.
+            RegionBase::Global(_) | RegionBase::Loaded(_) => return Some(effect),
             RegionBase::Stack => stack,
             RegionBase::Register(reg) => reg,
             // A Term::Call carries a destination and continuation, not SSA arguments.
             RegionBase::Parameter(_) => return None,
         };
-        effect.at(*self.state.regs.get(&reg)?)
+        self.place(reg, effect)
     }
 
-    fn parameter(&self, access: ParameterAccess, width: Width) -> Option<ParameterAccess> {
-        let loc = *self.state.regs.get(&access.reg)?;
-        let RegionBase::Register(reg) = loc.base else { return None };
-        (loc.width == width && loc.arithmetic == AddressArithmetic::Native).then(|| ParameterAccess {
-            reg,
-            offset: loc.shift(access.offset).offset,
-            ..access
-        })
+    /// The callee's parameter access in the caller's own entry frame, if the
+    /// argument is still relative to one of the caller's entry registers.
+    fn parameter(&self, access: ParameterAccess) -> Option<ParameterAccess> {
+        let RegionBase::Register(reg) = access.region.base else { return None };
+        let region = self.place(reg, access.region)?;
+        matches!(region.base, RegionBase::Register(_)).then_some(ParameterAccess { region, ..access })
     }
 }
 
@@ -1027,10 +1151,9 @@ fn local<'a>(
             });
             insert_region(regions, unknown, region, usize::MAX);
             if let Some(sources) = sources
-                && let Some(loc) = addr
-                && let RegionBase::Register(reg) = loc.base
-                && loc.width == abi.pointer_width
-                && loc.arithmetic == AddressArithmetic::Native
+                && let Some(region) = region
+                && matches!(region.base, RegionBase::Register(_))
+                && region.address_width == abi.pointer_width
             {
                 let source = sources.get(&key).and_then(|p| p.get(&site)).and_then(|bundle| {
                     if let [inst] = bundle.as_ref() { Some(inst.address) } else { None }
@@ -1038,8 +1161,7 @@ fn local<'a>(
                 // Bounded by the instructions already charged above: optional
                 // evidence spends nothing more from the primary budget.
                 effects.parameter_accesses.insert(ParameterAccess {
-                    reg,
-                    offset: loc.offset,
+                    region,
                     leaf: LeafAccess {
                         function: key,
                         site: (block.0, u32::try_from(i).map_err(|_| "memory witness site exceeds u32")?),
@@ -1088,8 +1210,35 @@ fn local<'a>(
                 if let Some((target, callee)) = callee {
                     let inputs = &analysis.calls[&(key, block)].signature.inputs;
                     state.regs.retain(|reg, _| *reg == abi.stack_pointer || inputs.contains_key(reg));
+                    let arguments = analysis.strided_arguments.get(&(key, block)).map_or(&[][..], Vec::as_slice);
+                    budget.spend(arguments.len())?;
+                    let elements = arguments.iter().filter_map(|argument| {
+                        if state.regs.contains_key(&argument.register) || !inputs.contains_key(&argument.register) {
+                            return None;
+                        }
+                        let base = match argument.constant_base {
+                            Some(address) => Location::new(RegionBase::Global(address), abi.pointer_width),
+                            None => operand(&values, &argument.base)?,
+                        };
+                        let stride = Stride { step: argument.stride, index_bounds: argument.count_bound };
+                        let element = MemoryRegion {
+                            base: base.base,
+                            offset: argument.offset,
+                            arithmetic: argument.arithmetic,
+                            address_width: abi.pointer_width,
+                            width: Width::B8,
+                            stride: Some(stride),
+                        }.at(base)?;
+                        Some((argument.register, Element {
+                            base: element.base,
+                            offset: element.offset,
+                            arithmetic: element.arithmetic,
+                            width: element.address_width,
+                            stride,
+                        }))
+                    }).collect();
                     calls.push(Call {
-                        block, target, callee, state,
+                        block, target, callee, state, elements,
                         token: analysis.calls[&(key, block)].return_token_bit,
                         returning_writes: analysis.returning_writes_at(key, block, target),
                     });
@@ -1411,8 +1560,9 @@ enum Node {
 }
 
 /// Composed forwarding from a walked function's entry registers to the entry
-/// registers of the first callee: sorted `(register, first-callee register, offset)`.
-type Forwarding = Box<[(RegId, RegId, i64)]>;
+/// frame of the first callee: sorted by register, each with its location
+/// relative to one of the first callee's entry registers.
+type Forwarding = Box<[(RegId, Location)]>;
 
 /// `None` is the identity, at the first callee itself.
 type Projection = Option<Forwarding>;
@@ -1570,16 +1720,16 @@ impl Delegation<'_, '_> {
     /// followed by `projection`; `None` if no register survives.
     fn compose(&mut self, projection: &Projection, call: &Call<'_>) -> Result<Option<Forwarding>, String> {
         self.budget.spend(1 + call.state.regs.len())?;
-        let mut next: Vec<_> = call.state.regs.iter().filter_map(|(&reg, loc)| {
+        let mut next: Vec<_> = call.state.regs.iter().filter_map(|(&reg, &loc)| {
             let RegionBase::Register(from) = loc.base else { return None };
-            if loc.width != self.width || loc.arithmetic != AddressArithmetic::Native {
+            if loc.width != self.width {
                 return None;
             }
-            let Some(projection) = projection else { return Some((reg, from, loc.offset)) };
-            let &(_, to, delta) = projection.iter().find(|&&(r, ..)| r == from)?;
-            Some((reg, to, signed(self.width, loc.offset.wrapping_add(delta) as u64)))
+            let Some(projection) = projection else { return Some((reg, loc)) };
+            let &(_, outer) = projection.iter().find(|&&(r, _)| r == from)?;
+            Some((reg, loc.at(outer)?))
         }).collect();
-        next.sort_unstable();
+        next.sort_unstable_by_key(|&(reg, _)| reg);
         Ok((!next.is_empty()).then(|| next.into_boxed_slice()))
     }
 
@@ -1592,9 +1742,10 @@ impl Delegation<'_, '_> {
             }
             let mut access = access;
             if let Some(projection) = projection {
-                let Some(&(_, reg, delta)) = projection.iter().find(|&&(r, ..)| r == access.reg) else { continue };
-                access.reg = reg;
-                access.offset = signed(self.width, access.offset.wrapping_add(delta) as u64);
+                let RegionBase::Register(reg) = access.region.base else { continue };
+                let Some(&(_, outer)) = projection.iter().find(|&&(r, _)| r == reg) else { continue };
+                let Some(region) = access.region.at(outer) else { continue };
+                access.region = region;
             }
             let total = total as u8;
             self.frame.entry(access).and_modify(|d| *d = (*d).min(total)).or_insert(total);
@@ -1603,18 +1754,34 @@ impl Delegation<'_, '_> {
     }
 
     /// Ground an access in `first`'s callee frame at the root's call site and
-    /// forward it into the root's own entry frame.
+    /// forward it into the root's own entry frame. A loaded cell is grounded
+    /// through the generating flows of the type graph, as local pointee fields
+    /// are; otherwise by the exact argument location: a global address, a
+    /// loaded cell, or an element of a strided sequence based on either.
     fn forward(&mut self, first: &Call<'_>, access: ParameterAccess, distance: u8) {
+        let RegionBase::Register(reg) = access.region.base else { return };
+        let placed = first.place(reg, access.region);
+        let exact = access.region.arithmetic == AddressArithmetic::Native && access.region.stride.is_none()
+            && access.region.address_width == self.width;
         let node = self.analysis.calls.get(&(self.addresses[self.root], first.block))
-            .and_then(|call| call.signature.inputs.get(&access.reg));
-        if let Some((cell, offset)) = node.and_then(|&node| self.ground.at(node, self.width)) {
-            self.concrete.insert(GroundedAccess {
-                cell, address_width: self.width,
-                offset: signed(self.width, offset.wrapping_add(access.offset) as u64),
-                block: first.block, callee: first.target, leaf: access.leaf,
-            });
+            .and_then(|call| call.signature.inputs.get(&reg)).filter(|_| exact);
+        let grounded = node.and_then(|&node| self.ground.at(node, self.width)).map(|(cell, offset)| MemoryRegion {
+            base: RegionBase::Loaded(cell),
+            offset: signed(self.width, offset.wrapping_add(access.region.offset) as u64),
+            ..access.region
+        }).or_else(|| placed.filter(|region| matches!(region.base, RegionBase::Global(_) | RegionBase::Loaded(_))));
+        if let Some(region) = grounded {
+            let anchor = match (region.base, first.state.regs.get(&reg)) {
+                (RegionBase::Global(_), Some(loc)) => loc.constant(),
+                (RegionBase::Global(_), None) => first.elements.get(&reg).and_then(|element| match element.base {
+                    RegionBase::Global(base) => Some(base),
+                    RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) => None,
+                }),
+                (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_), _) => None,
+            };
+            self.concrete.insert(GroundedAccess { region, anchor, block: first.block, callee: first.target, leaf: access.leaf });
         }
-        if self.eligible[self.root] && let Some(next) = first.parameter(access, self.width) {
+        if self.eligible[self.root] && let Some(next) = first.parameter(access) {
             self.relative.entry(next).and_modify(|d| *d = (*d).min(distance)).or_insert(distance);
         }
     }
@@ -1785,8 +1952,8 @@ mod tests {
 
     fn access(n: u64) -> ParameterAccess {
         ParameterAccess {
-            reg: RegId(0),
-            offset: i64::try_from(n).expect("small offset"),
+            region: Location::new(RegionBase::Register(RegId(0)), Width::B32)
+                .shift(i64::try_from(n).expect("small offset")).region(Width::B32, None),
             leaf: LeafAccess {
                 function: Address { context: ContextId(0), pc: 0x1000 },
                 site: (0, 0),
@@ -1882,7 +2049,7 @@ mod delegation_tests {
     }
 
     fn fields(accesses: &BTreeMap<ParameterAccess, u8>) -> BTreeMap<i64, u8> {
-        accesses.iter().map(|(a, &d)| (a.offset, d)).collect()
+        accesses.iter().map(|(a, &d)| (a.region.offset, d)).collect()
     }
 
     #[test]
@@ -1898,7 +2065,8 @@ mod delegation_tests {
         let witnesses = &region.delegated[&CALLER];
         assert_eq!(witnesses.len(), MEMBERS as usize);
         for (w, j) in witnesses.iter().zip(0..) {
-            assert_eq!((w.cell.address, w.offset, w.callee, w.leaf.function), (CELL, 4 * j, member(0), member(j as u64)));
+            assert_eq!((w.region.cell().map(|cell| cell.address), w.region.offset, w.callee, w.leaf.function),
+                (Some(CELL), 4 * j, member(0), member(j as u64)));
         }
         Ok(())
     }
@@ -1987,7 +2155,7 @@ mod delegation_tests {
         assert!(region.delegation_truncated.is_empty(), "{:?}", region.delegation_truncated);
         let at_root: BTreeMap<i64, u8> = region.effects[&r].parameter_accesses.iter()
             .filter(|(access, _)| access.leaf.function == x)
-            .map(|(access, &distance)| (access.offset, distance))
+            .map(|(access, &distance)| (access.region.offset, distance))
             .collect();
         // R -> A -> X, and R -> A -> B -> C -> X with the shifted pointer.
         assert_eq!(at_root, BTreeMap::from([(8, 2), (24, 4)]));

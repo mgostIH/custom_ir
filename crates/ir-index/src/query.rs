@@ -384,6 +384,8 @@ impl Index {
         let mut pointer_sites = 0;
         let mut strided_sites = 0;
         let mut delegated = Counts::default();
+        // Witnesses at pointer-cell pointees, direct global bytes, strided globals.
+        let mut delegated_kinds = [0usize; 3];
         let mut dead = 0;
         let mut dead_open = 0;
         let mut unknown_reads = 0;
@@ -444,6 +446,8 @@ impl Index {
             }
             for access in &function.delegated_accesses {
                 delegated.add(access.access.write);
+                let kind = if access.access.cell { 0 } else if access.access.stride == 0 { 1 } else { 2 };
+                delegated_kinds[kind] += 1;
             }
         }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
@@ -483,6 +487,10 @@ impl Index {
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees)")?;
         writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {}); delegation-truncated functions: {truncated}",
             delegated.reads, delegated.writes, census.delegated_pointer_cells)?;
+        if delegated_kinds[1] + delegated_kinds[2] != 0 {
+            writeln!(out, "delegated coordinates: pointer-cell pointees {}, direct global bytes {}, strided global elements {}",
+                delegated_kinds[0], delegated_kinds[1], delegated_kinds[2])?;
+        }
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")
     }
 

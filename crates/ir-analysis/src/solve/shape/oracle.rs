@@ -157,6 +157,7 @@ fn layout_input(constraints: Graph, types: Vec<Inferred>) -> Analysis {
         ranges: BTreeMap::new(),
         inductions: BTreeMap::new(),
         strided: BTreeMap::new(),
+        strided_arguments: BTreeMap::new(),
         return_values: BTreeMap::new(),
         facts: BTreeMap::new(),
     }

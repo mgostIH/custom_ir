@@ -177,6 +177,9 @@ fn memory_region(region: &MemoryRegion) -> Value {
         RegionBase::Register(reg) => json!({"kind": "entry_register", "reg": reg.0}),
         RegionBase::Parameter(index) => json!({"kind": "ir_parameter", "index": index}),
         RegionBase::Stack => json!({"kind": "entry_stack_pointer"}),
+        // A word some load read from the cell during the activation: not the
+        // cell's bytes and not a fixed address.
+        RegionBase::Loaded(cell) => json!({"kind": "loaded_pointer", "cell": hex(cell.address), "cell_width_bits": cell.width.bits()}),
     };
     let arithmetic = match region.arithmetic {
         AddressArithmetic::Native => json!({

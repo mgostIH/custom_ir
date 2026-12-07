@@ -370,6 +370,7 @@ fn memory_region(out: &mut impl Write, input: &Input<'_>, region: &MemoryRegion)
         RegionBase::Register(reg) => write!(out, "entry {}", Reg(input.supplements.reg_names, reg))?,
         RegionBase::Parameter(index) => write!(out, "arg#{index}")?,
         RegionBase::Stack => write!(out, "entry SP")?,
+        RegionBase::Loaded(cell) => write!(out, "pointer loaded from {:#x}:{}", cell.address, cell.width)?,
     }
     if region.offset != 0 { write!(out, "{}", Offset(i128::from(region.offset)))?; }
     if let Some(stride) = region.stride {
