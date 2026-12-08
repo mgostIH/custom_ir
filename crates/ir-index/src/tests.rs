@@ -94,6 +94,10 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
         row.effects.unknown_write = true;
         row
     }).collect();
+    // Publishing a return fixed to one mode makes the unconditional flags unknown.
+    for row in [0, 4] {
+        (index.functions[row].effects.unresolved_indirect, index.functions[row].effects.unknown_read) = (true, true);
+    }
     // `fixed` is closed at a call that establishes link bit 1.
     index.functions[0].effects_mode = Some(LinkModeEffects { bit: true, ..LinkModeEffects::default() });
     index.functions[0].unknown_causes.write.insert(UnknownCause::LinkMode);
@@ -108,9 +112,11 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
         index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None });
     }
     let report = query(&index, "--unknown-causes", None)?;
+    // `leaky` stays unknown at a call that establishes its mode: all its causes,
+    // its own `link_mode` (from a nested call) too, reach `matched`.
     for line in ["Unknown writes: 5 blocked functions (0 whose analysis failed, 0 unattributed)",
-        "link_mode: 4 distinct consumers", "fixed@0x100/ctx1: link_mode (1 consumers)", "mismatched@0x300/ctx1: link_mode (2 consumers)",
-        "leaky@0x500/ctx1: unresolved_transfer (2 consumers)", "leaky@0x500/ctx1: link_mode (1 consumers)"]
+        "link_mode: 5 distinct consumers", "fixed@0x100/ctx1: link_mode (1 consumers)", "mismatched@0x300/ctx1: link_mode (2 consumers)",
+        "leaky@0x500/ctx1: unresolved_transfer (2 consumers)", "leaky@0x500/ctx1: link_mode (2 consumers)"]
     {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }

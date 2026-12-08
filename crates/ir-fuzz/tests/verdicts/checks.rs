@@ -528,6 +528,15 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[L
     covers_from(region, base, address)
 }
 
+/// Does a region cover every byte of this concrete access? Exactly as
+/// [`covers`], or as a sequence of single bytes holding each byte of it (the
+/// form of a merged hull). A load that roots a pointer chain is matched exactly.
+fn covers_bytes(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[Load], address: u64, width: Width) -> bool {
+    covers(region, entry, stack_pointer, loads, address, width)
+        || region.width == Width::B8 && width != Width::B8 && (0..u64::from(width.bits().div_ceil(8)))
+            .all(|byte| covers(region, entry, stack_pointer, loads, address.wrapping_add(byte), Width::B8))
+}
+
 /// The word a load read, sign-extended to the address width of `region`.
 fn pointer(region: &MemoryRegion, read: Width, value: u64) -> u64 {
     let shift = 64 - read.bits();
@@ -575,8 +584,8 @@ fn check_effects(
                 loads.push(*load);
                 continue;
             }
-            Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_read),
-            Effect::Request(Request::WriteMem(address, access, _)) => ("write", effects.memory_writes.iter().any(|r| covers(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_write),
+            Effect::Request(Request::ReadMem(address, access)) => ("read", effects.memory_reads.iter().any(|r| covers_bytes(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_read),
+            Effect::Request(Request::WriteMem(address, access, _)) => ("write", effects.memory_writes.iter().any(|r| covers_bytes(r, entry, AAPCS.stack_pointer, &loads, *address, access.width)), effects.unknown_memory_write),
             Effect::Call(address) => {
                 let Site::Term(block) = *site else { unreachable!("call outside terminator") };
                 let literal = matches!(&f.blocks[block.0 as usize].term, Term::Call { context: Operand::Imm(_), target: Operand::Imm(_), .. });

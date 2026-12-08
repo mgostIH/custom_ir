@@ -1328,8 +1328,14 @@ impl Index {
                     return Err(format!("access in {}: invalid placed access", function.entry));
                 }
             }
-            if function.effects_mode.is_some() && (version < PLACED_ACCESSES || function.failure.is_some()) {
-                return Err(format!("link-mode effects of {} in index version {version} or a failed row", function.entry));
+            // Publishing a return fixed to one link mode makes every caller's view unknown.
+            let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
+            if function.effects_mode.is_some() && (version < PLACED_ACCESSES || function.failure.is_some() || !unconditional) {
+                return Err(format!("link-mode effects of {} in index version {version}, a failed row, or a row with known effects", function.entry));
+            }
+            // A delegated witness is a callee's site, never a place of this row.
+            if function.delegated_accesses.iter().any(|delegated| delegated.access.places != 0) {
+                return Err(format!("delegated access of {} carries a placed-access count", function.entry));
             }
             if !function.unlisted.is_empty() && (version < PLACED_ACCESSES || function.failure.is_some()) {
                 return Err(format!("unlisted places of {} in index version {version} or a failed row", function.entry));

@@ -153,6 +153,28 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     Ok(())
 }
 
+/// Round 16: a callee the image holds no bytes for is an external target of
+/// its caller's edge, not a failed row, and takes no slot of the function cap.
+#[test]
+fn a_bodiless_callee_is_external_and_free_of_the_function_cap() -> Result<(), String> {
+    let caller = "fn @caller() -> () {
+entry:
+    call 0:bv32, 12288:bv32, second
+second:
+    call 0:bv32, 8192:bv32, done
+done:
+    ret
+}";
+    let (functions, profile) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
+        Limits { max_functions: 2, ..Limits::default() }, |entry| root(entry, &[(MAIN, caller), (CALLEE, BODY)]))?;
+    assert_eq!(profile.failed_functions, 0);
+    let entries: Vec<_> = functions.iter().map(|f| f.entry).collect();
+    assert_eq!(entries, [Pc::from(at(MAIN)), Pc::from(at(CALLEE))]);
+    let edge = summary(&functions, MAIN).calls.iter().find(|e| e.target == at(OTHER).into()).expect("external edge");
+    assert_eq!(edge.kind, ir_index::EdgeKind::DirectExternal);
+    Ok(())
+}
+
 #[test]
 fn unknown_causes_record_export_truncation_without_an_unknown_body() -> Result<(), String> {
     use std::fmt::Write as _;
@@ -302,6 +324,23 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         assert!(callee.effects.unresolved_indirect);
         // Closed at a call that establishes the even link bit, and only there.
         assert_eq!(callee.effects_mode, Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }));
+        // A snapshot keeps it; one whose row claims known effects beside it, or a
+        // delegated witness with a placed-access count, is refused.
+        let (mut cold, bytes) = snapshot(index.clone())?;
+        assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
+        let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
+        row.effects.unknown_read = false;
+        let refused = |index: &Index| {
+            let mut tampered = Vec::new();
+            index.write(&mut tampered).and_then(|()| Index::read(tampered.as_slice()).map(drop)).expect_err("a tampered snapshot")
+        };
+        assert!(refused(&cold).contains("link-mode effects"));
+        if matched {
+            let (mut cold, _) = snapshot(index.clone())?;
+            let row = cold.functions.iter_mut().find(|f| !f.delegated_accesses.is_empty()).expect("a delegated witness");
+            row.delegated_accesses[0].access.places = 2;
+            assert!(refused(&cold).contains("placed-access count"));
+        }
         let caller = summary(&index, MAIN);
         assert_eq!(caller.effects.unresolved_indirect, !matched);
         assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);

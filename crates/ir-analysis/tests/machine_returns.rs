@@ -151,6 +151,27 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
     let f = body(0, "write_mem[bv64, le, align=8] %unknown, 1:bv64", 8, 0)?;
     assert_eq!(recover(&f, &SYSV)?.machine_returns.len(), 1, "{f}");
     assert!(recover_with_contract(&f, &SYSV, FrameContract::StrictFlatMemory)?.machine_returns.is_empty(), "{f}");
+    // A call made with SP above entry SP: the callee's frame covers the slot.
+    let around_call = |before: &str, after: &str| parse(&format!("fn @around() -> () {{
+            entry:
+              %sp: bv64 = read_reg[4, bv64]
+              %moved: bv64 = {before}
+              write_reg[4, bv64] %moved
+              call 0:bv32, 8192:bv64, back
+            back:
+              %sp2: bv64 = read_reg[4, bv64]
+              %restored: bv64 = {after}
+              write_reg[4, bv64] %restored
+              %sp3: bv64 = read_reg[4, bv64]
+              %target: bv64 = read_mem[bv64, le, align=8] %sp3
+              %next: bv64 = add %sp3, 8:bv64
+              write_reg[4, bv64] %next
+              indirect_jump 0:bv32, %target
+        }}"));
+    let below = around_call("sub %sp, 40:bv64", "add %sp2, 32:bv64")?;
+    assert_eq!(recover(&below, &SYSV)?.machine_returns.len(), 1, "{below}");
+    let above = around_call("add %sp, 16:bv64", "sub %sp2, 24:bv64")?;
+    assert!(recover(&above, &SYSV)?.machine_returns.is_empty(), "{above}");
     Ok(())
 }
 

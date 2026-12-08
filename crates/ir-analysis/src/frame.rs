@@ -1089,7 +1089,8 @@ fn recover_inner(
     // Published arguments taint every slot except proved prologue spills
     // strictly above all of them; otherwise every slot escapes. Where the
     // call pushes the return address, its slot at entry SP is as private as
-    // a prologue spill: arguments strictly below it leave it alone.
+    // a prologue spill: arguments strictly below it leave it alone, and so do
+    // calls whose stack floor is not above it.
     let spills = (!exposure.all && !exposure.arguments.is_empty())
         .then(|| prologue_spills(f, abi, &frame.slots))
         .flatten()
@@ -1101,7 +1102,9 @@ fn recover_inner(
         let returned = Some(*key) == return_slot && slot.kind == SlotKind::Incoming;
         let argument = !exposure.arguments.is_empty() && !returned
             && spills.as_ref().is_none_or(|(_, spills)| !spills.contains(key));
-        if argument || if returned { exposure.all } else { exposure.aliases(slot) } {
+        // A call made with SP above entry SP lets its callee's frame cover the slot.
+        let clobbered = if returned { exposure.all || exposure.floor.is_some_and(|floor| key.0 < floor) } else { exposure.aliases(slot) };
+        if argument || clobbered {
             slot.lifetime = SlotLifetime::Escaping;
         }
     }

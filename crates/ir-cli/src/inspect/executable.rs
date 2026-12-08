@@ -66,6 +66,10 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     }
     let roots = if selected.is_empty() { vec![image.entry] } else { selected };
     let callee_index = super::load_index(options, Target::X86, Some(&digest))?;
+    // A snapshot's rows are absolute addresses: it must be of the same placement.
+    if callee_index.as_ref().is_some_and(|index| !index.has_contract(&origin)) {
+        return Err("the --index snapshot was built under another loader model or load base of this executable".into());
+    }
     super::inspect(out, options, Inspection {
         label: "x86-64 ELF", target: Target::X86, abi: &SYSV, names: &names, roots: &roots, image: view,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),

@@ -468,10 +468,14 @@ fn collect_catalog(
     let mut seeds = BTreeMap::new();
     let mut rejected_seeds = BTreeSet::new();
     let mut seeded = 0;
+    // Admitted targets the image holds no bytes for: they take no slot of the function cap,
+    // and a callee the cap turned away meanwhile gets the slot back, in the order refused.
+    let mut external = 0;
+    let mut refused = VecDeque::new();
     loop {
         let Some(entry) = pending.pop_front() else {
             let Some((frame, in_code)) = seed_code.take() else { break };
-            let free = limits.max_functions.saturating_sub(admitted.len());
+            let free = limits.max_functions.saturating_sub(admitted.len() - external);
             if free == 0 { break; }
             if let Some(image) = guarded.image {
                 let trampolines = catalog.iter().filter_map(|(&a, row): (&Address, &CatalogEntry)| {
@@ -508,6 +512,12 @@ fn collect_catalog(
             Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && !found.functions.contains_key(&entry)
                 && found.diagnostics.iter().any(|d| d.function == entry && d.source == entry && d.kind == DiagnosticKind::Unavailable) =>
             {
+                external += 1;
+                while admitted.len() - external < limits.max_functions && let Some(callee) = refused.pop_front() {
+                    if admitted.insert(callee) {
+                        pending.push_back(callee);
+                    }
+                }
                 continue;
             }
             Ok(found) => {
@@ -546,7 +556,9 @@ fn collect_catalog(
         let additional = item.edges.iter().filter(|e| e.wire.kind.independent_target())
             .map(|e| Address::from(e.wire.target));
         for callee in item.direct.iter().map(|&(_, target)| target).chain(additional) {
-            if admitted.len() < limits.max_functions && admitted.insert(callee) {
+            if admitted.len() - external >= limits.max_functions {
+                if !admitted.contains(&callee) { refused.push_back(callee); }
+            } else if admitted.insert(callee) {
                 pending.push_back(callee);
             }
         }

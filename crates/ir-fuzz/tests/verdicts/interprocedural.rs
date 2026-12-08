@@ -38,7 +38,7 @@ use ir_eval::{Executable, Exit, Machine, Step, trace::Request};
 use ir_fuzz::Rng;
 use ir_index::{ArgumentOrigin, FunctionSummary, Header, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, whole};
 
-use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Load, Tally, covers, env_number};
+use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Load, Tally, covers, covers_bytes, env_number};
 
 const LEAF_A: u64 = 0x1000;
 const LEAF_B: u64 = 0x2000;
@@ -1314,7 +1314,7 @@ impl Runner<'_> {
                 Effect::Request(_) | Effect::Call(_) => continue,
             };
             let nested = self.owners[n] != function;
-            let covering = regions.iter().find(|region| covers(region, entry, self.target.abi.stack_pointer, &loads, address, width));
+            let covering = regions.iter().find(|region| covers_bytes(region, entry, self.target.abi.stack_pointer, &loads, address, width));
             let Some(region) = covering else {
                 if unknown {
                     self.tally.add(match (indexed, nested) {
@@ -1914,6 +1914,39 @@ entry:
 after:
     ret
 }";
+
+/// A leaf storing more nearby words than a summary exports, as `extra` lets
+/// it, and a caller that imports them.
+fn many_words(extra: &str) -> Result<Module, String> {
+    use std::fmt::Write as _;
+    let mut leaf = "fn @leaf() -> () {\nentry:\n".to_owned();
+    // One more than the 128 regions a summary exports.
+    for n in 0..129u32 {
+        writeln!(leaf, "    write_mem[bv32, le, align=4] {}:bv32, 7:bv32", 0x0200_0000 + 8 * n).map_err(|e| e.to_string())?;
+    }
+    leaf.push_str(extra);
+    leaf.push_str("    ret\n}");
+    let caller = "fn @mid() -> () {\nentry:\n    call 0:bv32, 4096:bv32, after\nafter:\n    ret\n}";
+    module(&[(LEAF_A, leaf), (MID, caller.into())])
+}
+
+/// Round 16: a caller imports the leaf's words as one merged hull of bytes;
+/// the verdict accepts each word by its bytes, and still catches a store the
+/// hull does not hold.
+#[test]
+fn merged_hull_controls() -> Result<(), String> {
+    let original = many_words("")?;
+    let published = publish(&original, &AAPCS)?;
+    let facts = facts(&original, &AAPCS)?;
+    let caller = &published.effects[&at(MID)];
+    assert!(!caller.unknown_memory_write, "{caller:?}");
+    assert!(caller.memory_writes.iter().any(|region| region.width == Width::B8 && region.stride.is_some_and(|s| s.step == 1)), "{caller:?}");
+    assert_eq!(violation_of((&facts, Some(&published)), &original), None);
+    let far = many_words("    write_mem[bv32, le, align=4] 50331648:bv32, 7:bv32\n")?;
+    let error = violation_of((&facts, Some(&published)), &far).ok_or("a store outside the hull survived")?;
+    assert!(error.contains("omits the write of 0x3000000"), "{error}");
+    Ok(())
+}
 
 /// Round 16: an activation entered in its row's link mode is checked against
 /// `effects_mode`; a row claiming that mode imports no unknown write is

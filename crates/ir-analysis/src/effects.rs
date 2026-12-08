@@ -798,10 +798,13 @@ impl Effects {
 
     /// For a function with a return that is an exit in one link mode only:
     /// that incoming link bit, and (unresolved indirect, unknown reads,
-    /// unknown writes) as a call establishing it imports them. The published
-    /// flags hold for any other caller.
+    /// unknown writes) as a call establishing it imports them, after the
+    /// export cap ([`Self::for_import`]). The published flags hold for any
+    /// other caller.
     pub fn link_mode_coverage(&self) -> Option<(bool, (bool, bool, bool))> {
-        self.fixed_return.map(|fixed| (fixed.bit, self.coverage_for(Some(fixed.bit))))
+        let fixed = self.fixed_return?;
+        let (indirect, read, write) = self.coverage_for(Some(fixed.bit));
+        Some((fixed.bit, (indirect, read || exported_cut(&self.memory_reads), write || exported_cut(&self.memory_writes))))
     }
 
     /// Keep transferable effects (including bounded parameter-relative proofs),
@@ -892,6 +895,11 @@ impl Effects {
     pub fn export_omits(&self) -> usize {
         self.parameter_accesses.len().saturating_sub(PROPAGATED_PARAMETER_ACCESSES)
     }
+}
+
+/// Whether [`exported`] cuts `regions`.
+fn exported_cut(regions: &BTreeSet<MemoryRegion>) -> bool {
+    regions.len() > PROPAGATED_REGIONS && coalesce(regions, PROPAGATED_REGIONS).is_none()
 }
 
 /// At most [`PROPAGATED_REGIONS`] regions for callers to import: the set
@@ -2781,11 +2789,12 @@ struct Group {
     width: Width,
 }
 
-/// The bytes a region may touch, `[low, high)` from its group's anchor (a
-/// global's address, any other base's displacement): only for a natively
-/// summed region with at most a bounded index. A global's bytes never wrap
-/// past the top of its address space.
-fn extent(region: &MemoryRegion) -> Option<(Group, i128, i128)> {
+/// The span of bytes a region may touch, `[low, high)` from its group's
+/// anchor (a global's address, any other base's displacement), and whether
+/// it touches every byte of it: only for a natively summed region with at
+/// most a bounded index, spanning at most [`MAX_BOUNDED_SPAN`] bytes. A
+/// global's bytes never wrap past the top of its address space.
+fn extent(region: &MemoryRegion) -> Option<(Group, i128, i128, bool)> {
     if region.arithmetic != AddressArithmetic::Native {
         return None;
     }
@@ -2795,16 +2804,22 @@ fn extent(region: &MemoryRegion) -> Option<(Group, i128, i128)> {
         base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) =>
             (Group { base: Some(base), width: region.address_width }, i128::from(region.offset)),
     };
-    let (low, high) = match region.stride {
-        None => (anchor, anchor),
+    let (low, high, dense) = match region.stride {
+        None => (anchor, anchor, true),
         Some(Stride { step, index_bounds: Some((first, last)) }) => {
-            let (a, b) = (anchor + i128::from(step) * i128::from(first), anchor + i128::from(step) * i128::from(last));
-            (a.min(b), a.max(b))
+            let at = |index: u64| i128::from(step).checked_mul(i128::from(index))?.checked_add(anchor);
+            let (a, b) = (at(first)?, at(last)?);
+            // Elements no farther apart than their width leave no gap.
+            (a.min(b), a.max(b), first == last || i128::from(step.unsigned_abs()) <= bytes)
         }
         Some(Stride { index_bounds: None, .. }) => return None,
     };
+    let end = high.checked_add(bytes)?;
+    if end.checked_sub(low)? - 1 > i128::from(MAX_BOUNDED_SPAN) {
+        return None;
+    }
     let top = 1i128 << region.address_width.bits();
-    (group.base.is_some() || (low >= 0 && high + bytes <= top)).then_some((group, low, high + bytes))
+    (group.base.is_some() || (low >= 0 && end <= top)).then_some((group, low, end, dense))
 }
 
 /// One step-one range of bytes `[low, high)` of `group`, as a region; `None`
@@ -2822,15 +2837,16 @@ fn hull(group: Group, low: i128, high: i128) -> Option<MemoryRegion> {
 }
 
 /// Place `region` in a set at its size limit without growing it: `false`
-/// when an existing region already holds its bytes, `true` when the nearest
-/// region of its group (the smallest hull, then the first in order) became
-/// a step-one hull of both; `None` when neither is possible.
+/// when it is there or a region touching every byte of a span holds its
+/// span, `true` when the nearest region of its group (the smallest hull,
+/// then the first in order) became a step-one hull of both; `None` when
+/// neither is possible.
 fn absorb(regions: &mut BTreeSet<MemoryRegion>, region: MemoryRegion) -> Option<bool> {
-    let (group, low, high) = extent(&region)?;
+    let (group, low, high, _) = extent(&region)?;
     let mut best: Option<(i128, MemoryRegion, i128, i128)> = None;
     for &other in regions.iter() {
-        let Some((other_group, other_low, other_high)) = extent(&other).filter(|(g, ..)| *g == group) else { continue };
-        if other_low <= low && high <= other_high {
+        let Some((other_group, other_low, other_high, dense)) = extent(&other).filter(|(g, ..)| *g == group) else { continue };
+        if other == region || dense && other_low <= low && high <= other_high {
             return Some(false);
         }
         let (start, end) = (low.min(other_low), high.max(other_high));
@@ -2855,7 +2871,7 @@ fn coalesce(regions: &BTreeSet<MemoryRegion>, limit: usize) -> Option<BTreeSet<M
     let mut groups: BTreeMap<Group, Vec<(i128, i128, MemoryRegion)>> = BTreeMap::new();
     for &region in regions {
         match extent(&region) {
-            Some((group, low, high)) => groups.entry(group).or_default().push((low, high, region)),
+            Some((group, low, high, _)) => groups.entry(group).or_default().push((low, high, region)),
             None => { kept.insert(region); }
         }
     }
@@ -3814,12 +3830,35 @@ mod tests {
             for region in regions.iter().copied().take(12) {
                 assert_eq!(absorb(&mut absorbed, region), extent(&region).map(|_| false), "round {round}: a held region changed the set");
             }
+            // A new region past the limit is held, merged, or the effect is unknown.
+            for &region in regions.iter().take(6) {
+                let shifted = MemoryRegion { offset: region.offset.wrapping_add(1 + next(5) as i64), ..region };
+                let (mut full, mut unknown, mut causes) = (regions.clone(), false, CauseSet::default());
+                let limit = full.len();
+                insert_bounded(&mut full, &mut unknown, &mut causes, Some(shifted), (limit, true), UnknownCause::CalleeRebase);
+                let after = covered(&full);
+                assert!(full.len() <= limit && before.is_subset(&after), "round {round}: absorbing lost a byte");
+                assert!(unknown || bytes(&shifted).is_subset(&after), "round {round}: {shifted:?} neither held nor unknown");
+            }
         }
         assert!(merged_rounds >= 16, "only {merged_rounds} rounds merged");
         // A region that would wrap has no extent and merges with nothing.
         let top = MemoryRegion { base: RegionBase::Global(0xffff_fffe), offset: 0, arithmetic: AddressArithmetic::Native,
             address_width: Width::B32, width: Width::B32, stride: None };
         assert_eq!(extent(&top), None);
+    }
+
+    /// The link-mode coverage a caller imports includes an export cut.
+    #[test]
+    fn link_mode_coverage_counts_the_export_cut() {
+        let write = |n: u64| MemoryRegion { base: RegionBase::Global(0x0200_0000 + n * 0x2_0000), offset: 0,
+            arithmetic: AddressArithmetic::Native, address_width: Width::B32, width: Width::B8, stride: None };
+        let fixed = Some(FixedReturnCoverage { bit: true, bounded: Some((false, false, false)) });
+        let near = Effects { fixed_return: fixed, memory_writes: (0..4).map(write).collect(), ..Effects::default() };
+        assert_eq!(near.link_mode_coverage(), Some((true, (false, false, false))));
+        let far = Effects { fixed_return: fixed, memory_writes: (0..=PROPAGATED_REGIONS as u64).map(write).collect(), ..Effects::default() };
+        assert_eq!(far.link_mode_coverage(), Some((true, (false, false, true))));
+        assert_eq!(far.clone().for_import().link_mode_coverage(), far.link_mode_coverage());
     }
 
     /// An overflowing import merges into its nearest region instead of
@@ -3838,6 +3877,20 @@ mod tests {
         // Past the span cap of every neighbor: unknown, as before.
         assert!(insert_bounded(&mut regions, &mut unknown, &mut causes, Some(at(0x0400_0000)), (2, true), UnknownCause::CalleeRebase));
         assert!(unknown && causes.contains(UnknownCause::RegionLimit));
+        // A sparse element sequence does not hold the bytes between its elements.
+        let sparse = MemoryRegion { width: Width::B8, stride: Some(Stride { step: 4, index_bounds: Some((0, 1)) }), ..at(0x0500_0000) };
+        let mut gapped = BTreeSet::from([sparse, at(0x0300_0000)]);
+        let (mut unknown, mut causes) = (false, CauseSet::default());
+        let between = MemoryRegion { width: Width::B8, ..at(0x0500_0002) };
+        assert!(insert_bounded(&mut gapped, &mut unknown, &mut causes, Some(between), (2, true), UnknownCause::CalleeRebase));
+        assert!(unknown || covered(&gapped).is_superset(&bytes(&between)));
+        // Bounded indices spanning more than a hull may are left as they are, without overflow.
+        let wide = |step| MemoryRegion { base: RegionBase::Register(RegId(0)), offset: 0, arithmetic: AddressArithmetic::Native,
+            address_width: Width::B64, width: Width::B8, stride: Some(Stride { step, index_bounds: Some((1 << 63, u64::MAX)) }) };
+        assert_eq!((extent(&wide(i64::MIN)), extent(&wide(1 << 62))), (None, None));
+        let mut huge = BTreeSet::from([wide(i64::MIN), wide(1 << 62)]);
+        assert_eq!(absorb(&mut huge, wide(3)), None);
+        assert_eq!(coalesce(&huge, 1), None);
         // Without merging, the limit makes the effect unknown at once.
         let (mut unknown, mut causes) = (false, CauseSet::default());
         let mut strict = BTreeSet::from([at(0x0200_0000), at(0x0300_0000)]);
