@@ -871,6 +871,63 @@ fn zero_identity_arithmetic_folds_to_its_source_with_constant_flags() -> Result<
     )
 }
 
+/// `xor eax, eax` lifts as `xor` of two separate `extract`s of one register
+/// read: once they are shared, the result and every self-comparison is a
+/// constant. A borrow-in or distinct operands keep theirs.
+#[test]
+fn shared_projections_cancel_to_constants() -> Result<(), String> {
+    let (before, after) = optimized(
+        "fn @zeroes(%y: bv32, %in: bv1, %c: bv1) -> (bv32, bv32, bv1, bv1, bv1, bv1, bv1, bv32, bv32, bv1, bv32) {
+        entry:
+            %r: bv64 = read_reg[0, bv64]
+            %lo: bv32 = extract[0, bv32] %r
+            %lo2: bv32 = extract[0, bv32] %r
+            %zero: bv32 = xor %lo, %lo2
+            %diff: bv32 = sub %lo2, %lo
+            %d: bv32, %bo: bv1, %v: bv1 = sbb %lo, %lo2, 0:bv1
+            %eq: bv1 = eq %lo, %lo2
+            %lt: bv1 = slt %lo2, %lo
+            %le: bv1 = ule %lo, %lo2
+            %k: bv32, %kb: bv1, %kv: bv1 = sbb %y, %y, %in
+            %other: bv32 = xor %y, %zero
+            br_if %c, again, done(%zero)
+        again:
+            %lo3: bv32 = extract[0, bv32] %r
+            %p: bv32 = add %lo3, %diff
+            jump done(%p)
+        done(%q: bv32):
+            ret %zero, %diff, %bo, %v, %eq, %lt, %le, %k, %other, %kb, %q
+    }",
+    )?;
+    let Term::Return(values) = &after.blocks.last().ok_or("a block")?.term else { panic!("a returning block") };
+    let [y, ..] = after.params[..] else { panic!("three parameters") };
+    assert_eq!(values[..7], [
+        imm(Width::B32, 0), imm(Width::B32, 0), imm(Width::B1, 0), imm(Width::B1, 0),
+        imm(Width::B1, 1), imm(Width::B1, 0), imm(Width::B1, 1),
+    ], "{after}");
+    assert_eq!(values[8], Operand::Value(y.id), "{after}");
+    // Only `sbb %y, %y, %in` and the shared low half for the join survive.
+    let kept: Vec<_> = after.blocks.iter().flat_map(|b| &b.insts).map(|i| i.op.clone()).collect();
+    assert_eq!(kept, [Op::ReadReg(RegId(0), Width::B64), Op::Extract { lo: 0, width: Width::B32 }, Op::Sbb], "{after}");
+    let samples = [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    let regs = [0u64, 1, 0x8000_0000_0000_0001, u64::MAX];
+    let (before, after) = (Executable::new(&before)?, Executable::new(&after)?);
+    for y in samples {
+        for (borrow, c) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            for r in regs {
+                let run = |code: &Executable| -> Result<_, String> {
+                    let mut ram = Ram::default();
+                    ram.regs.insert(RegId(0), bits(Width::B64, r));
+                    let args = [bits(Width::B32, y), bits(Width::B1, borrow), bits(Width::B1, c)];
+                    Ok((code.start(&args)?.run(&mut ram, 1000)?, ram.regs))
+                };
+                assert_eq!(run(&before)?, run(&after)?, "y={y:#x} borrow={borrow} c={c} r={r:#x}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Thumb `movs rX, rY` is `adds rX, rY, #0`. Its live CPSR results are the
 /// constants carry 0 and overflow 0; replay still sees every register write.
 #[test]

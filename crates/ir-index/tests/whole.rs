@@ -143,7 +143,7 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     let effects = String::from_utf8(effects).expect("text");
     assert!(effects.contains("unknown writes enter through local causes in the subtree:")
         && effects.contains("non_affine_address in 1 function: writer@0x2000/ctx0"), "{effects}");
-    let old_wire = wire.replacen("\"version\":11", "\"version\":8", 1);
+    let old_wire = wire.replacen("\"version\":12", "\"version\":8", 1);
     assert!(Index::read(old_wire.as_bytes()).expect_err("V9 evidence in V8").contains("cannot carry unknown memory causes"));
     let old_wire = old_wire.replace(",\"unknown_causes\":{\"write\":[\"non_affine_address\"]}", "");
     let old = Index::read(old_wire.as_bytes())?;
@@ -241,7 +241,7 @@ fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), Stri
     let (index, bytes) = snapshot(functions)?;
     let cold = Index::read(bytes.as_slice())?;
     assert_eq!(cold.functions, index.functions);
-    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":11", "\"version\":9", 1);
+    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":12", "\"version\":9", 1);
     assert!(Index::read(old.as_bytes()).expect_err("V10 evidence in V9").contains("invalid placed access"));
     let mut function = Vec::new();
     cold.query("--function", Some("store"), &mut function)?;
@@ -329,7 +329,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let (mut cold, bytes) = snapshot(index.clone())?;
         assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
         // V10 snapshots never carried it: its `link_mode` also meant the publication.
-        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":11", "\"version\":10", 1);
+        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":12", "\"version\":10", 1);
         assert!(Index::read(v10.as_bytes()).expect_err("V11 evidence in V10").contains("index version 10"));
         let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
         row.effects.unknown_read = false;
@@ -553,6 +553,141 @@ fn mutual_recursion_uses_one_resident_region() -> Result<(), String> {
     assert!(profile.functions.iter().all(|f| f.scc_members == 2 && f.materialized_nodes == Some(profile.largest_nodes)));
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
     assert!(index.iter().all(|f| f.effects.read_input && !f.effects.unknown_call));
+    Ok(())
+}
+
+fn fallback_cycle(caller: &str) -> [(u64, String); 3] {
+    use std::fmt::Write as _;
+    // Opaque calls have more ports than resident ones. Give each body enough
+    // local nodes that the joint solve is still bigger than either retry.
+    let input_nodes = |count| {
+        let mut text = String::new();
+        for i in 0..count {
+            writeln!(text, "%input{i}: bv32 = read_input[1, bv32]").expect("writing to a string");
+        }
+        text
+    };
+    let a = format!("fn @a() -> () {{
+        entry: {}
+               call 0:bv32, 12288:bv32, done
+        done: write_reg[1, bv32] 1:bv32
+              ret
+    }}", input_nodes(64));
+    let b = format!("fn @b() -> () {{
+        entry: {}
+               write_mem[bv8, le, align=1] 0x03005d8c:bv32, 1:bv8
+               call 0:bv32, 8192:bv32, done
+        done: write_reg[1, bv32] 2:bv32
+              ret
+    }}", input_nodes(96));
+    [(MAIN, caller.into()), (CALLEE, a), (OTHER, b)]
+}
+
+fn fallback_programs(programs: &[(u64, String); 3]) -> [(u64, &str); 3] {
+    programs.each_ref().map(|(pc, body)| (*pc, body.as_str()))
+}
+
+fn cycle_node_budget(programs: &[(u64, &str)]) -> Result<usize, String> {
+    let (_, profile) = whole::build(&BTreeMap::from([named(MAIN, "outside")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, programs))?;
+    assert_eq!((profile.largest_scc, profile.failed_functions, profile.scc_fallback_functions), (2, 0, 0));
+    let members = profile.functions.iter().find(|f| f.scc_members == 2).ok_or("missing joint SCC profile")?;
+    Ok(members.materialized_nodes.ok_or("missing joint node count")? - 1)
+}
+
+#[test]
+fn scc_fallback_keeps_the_cycle_opaque_until_every_member_finishes() -> Result<(), String> {
+    let programs = fallback_cycle("fn @outside() -> () {
+        entry: write_reg[0, bv32] 3:bv32
+               call 0:bv32, 8192:bv32, again
+        again: write_reg[0, bv32] 4:bv32
+               write_reg[1, bv32] 0:bv32
+               call 0:bv32, 12288:bv32, done
+        done: write_reg[0, bv32] 0:bv32
+              write_reg[1, bv32] 0:bv32
+              ret
+    }");
+    let programs = fallback_programs(&programs);
+    let cap = cycle_node_budget(&programs)?;
+    let entries = BTreeMap::from([named(MAIN, "outside")]);
+    let options = whole::BuildOptions { max_region_nodes: Some(cap), ..Default::default() };
+    let build = |programs| -> Result<_, String> {
+        let mut loads = BTreeMap::<Address, usize>::new();
+        let built = whole::build_with_options(&entries, &AAPCS, &[], Limits::default(), options, |entry| {
+            *loads.entry(entry).or_default() += 1;
+            root(entry, programs)
+        })?;
+        assert_eq!(loads, BTreeMap::from([(at(MAIN), 1), (at(CALLEE), 1), (at(OTHER), 1)]));
+        Ok(built)
+    };
+    let (functions, profile) = build(&programs)?;
+    assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0), "{functions:?}");
+    for pc in [CALLEE, OTHER] {
+        let row = summary(&functions, pc);
+        assert!(row.failure.is_none() && !row.local_unresolved, "{row:?}");
+        assert!(row.diagnostics.iter().any(|d| d.starts_with("SCC fallback:") && d.contains("node budget")), "{row:?}");
+        assert!(row.effects.unknown_call && row.effects.unknown_read && row.effects.unknown_write, "{row:?}");
+        assert!(row.unknown_causes.read.contains(ir_index::UnknownCause::UnknownCall), "{row:?}");
+        assert!(row.unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{row:?}");
+        assert!(row.outputs.contains(&1) && row.caller_dead.is_empty(), "{row:?}");
+    }
+    let outside = summary(&functions, MAIN);
+    assert!(outside.effects.unknown_call && outside.effects.unknown_read && outside.effects.unknown_write, "{outside:?}");
+    assert!(outside.unknown_causes.is_empty(), "the outside caller imported those effects: {outside:?}");
+    let mut reversed = programs;
+    reversed.reverse();
+    let mut first = Vec::new();
+    cause_index(functions).write(&mut first)?;
+    let mut repeat = Vec::new();
+    cause_index(build(&reversed)?.0).write(&mut repeat)?;
+    assert_eq!(first, repeat);
+    Ok(())
+}
+
+#[test]
+fn scc_fallback_never_closes_a_write_in_the_opaque_cyclic_callee() -> Result<(), String> {
+    let programs = fallback_cycle("fn @outside() -> () {
+        entry: call 0:bv32, 8192:bv32, done
+        done: ret
+    }");
+    let programs = fallback_programs(&programs);
+    let entries = BTreeMap::from([named(MAIN, "outside")]);
+    let options = whole::BuildOptions { max_region_nodes: Some(cycle_node_budget(&programs)?), ..Default::default() };
+    let (functions, profile) = whole::build_with_options(&entries, &AAPCS, &[], Limits::default(), options,
+        |entry| root(entry, &programs))?;
+    assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0), "{functions:?}");
+    let writer = summary(&functions, OTHER);
+    assert!(writer.accesses.iter().any(|a| a.base == CELL && a.write), "{writer:?}");
+    let a = summary(&functions, CALLEE);
+    assert!(!a.accesses.iter().any(|access| access.write) && a.effects.unknown_write, "{a:?}");
+    let outside = summary(&functions, MAIN);
+    assert_eq!(outside.calls.iter().map(|edge| edge.target).collect::<Vec<_>>(), [a.entry]);
+    assert!(outside.effects.unknown_write && outside.unknown_causes.write.is_empty(), "{outside:?}");
+    Ok(())
+}
+
+#[test]
+fn scc_fallback_reports_both_errors_only_on_a_retry_that_fails() -> Result<(), String> {
+    let programs = fallback_cycle("fn @outside() -> () {
+        entry: call 0:bv32, 8192:bv32, done
+        done: ret
+    }");
+    let programs = fallback_programs(&programs);
+    let entries = BTreeMap::from([named(MAIN, "outside")]);
+    let build = |cap| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
+        whole::BuildOptions { max_region_nodes: Some(cap), ..Default::default() }, |entry| root(entry, &programs));
+    let (_, profile) = build(cycle_node_budget(&programs)?)?;
+    assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0));
+    let a = profile.functions.iter().find(|f| f.entry == at(CALLEE).into()).ok_or("missing first member")?;
+    let (functions, profile) = build(a.materialized_nodes.ok_or("missing singleton node count")?)?;
+    assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 1), "{functions:?}");
+    let row = summary(&functions, OTHER);
+    assert_eq!(row.failure.as_deref(), Some("SCC analysis: type constraints exceed analysis node budget; \
+        singleton analysis: type constraints exceed analysis node budget"));
+    let a = summary(&functions, CALLEE);
+    assert!(a.failure.is_none() && a.unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{a:?}");
+    let outside = summary(&functions, MAIN);
+    assert!(outside.failure.is_none() && outside.effects.unknown_write, "{outside:?}");
     Ok(())
 }
 
@@ -2553,5 +2688,139 @@ fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_bod
     let row = summary(&functions, MAIN);
     assert_eq!(row.returns.iter().find(|fact| fact.register == 2).map(|fact| fact.unsigned), Some((7, 7)));
     assert!(summary(&functions, OTHER).declared && row.declared);
+    Ok(())
+}
+
+/// x86-64 machine code by address, one instruction per window.
+fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<FunctionSummary>, String> {
+    use ir_analysis::discover::discover_scoped;
+    let x86 = |pc| Address { context: arch_x86::LONG, pc };
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    let entries: BTreeMap<_, _> = roots.iter().map(|&(pc, name)| (x86(pc), name.to_owned())).collect();
+    let starts = |at: Address| entries.contains_key(&at);
+    let (functions, _) = whole::build(&entries, &arch_x86::SYSV, &[], Limits::default(), |entry| {
+        let limits = Limits { max_functions: 1, ..Limits::default() };
+        discover_scoped(&[entry], &arch_x86::SYSV, &[], limits, |_, at| {
+            let Some(&(_, bytes)) = code.iter().find(|(pc, _)| x86(*pc) == at) else { return Ok(None) };
+            lifter.lift(Window { address: at, bytes }).map(Some)
+        }, None, ir_analysis::discover::Tails { starts: &starts, contract: Default::default() })
+    })?;
+    Ok(functions)
+}
+
+fn x86_summary(functions: &[FunctionSummary], pc: u64) -> &FunctionSummary {
+    functions.iter().find(|f| f.entry == Pc::from(Address { context: arch_x86::LONG, pc })).expect("function summary")
+}
+
+const X86_LEAF: [(u64, &[u8]); 3] = [
+    (0x3000, &[0xc7, 0x07, 0x07, 0x00, 0x00, 0x00]), // mov dword ptr [rdi], 7
+    (0x3006, &[0x48, 0x8d, 0x47, 0x08]),             // lea rax, [rdi + 8]
+    (0x300a, &[0xc3]),                               // ret
+];
+const X86_CALLER: [(u64, &[u8]); 4] = [
+    (0x1000, &[0xbf, 0x00, 0x50, 0x00, 0x00]),       // mov edi, 0x5000
+    (0x1005, &[0xe8, 0xf6, 0x0f, 0x00, 0x00]),       // call 0x2000
+    (0x100a, &[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00]), // mov dword ptr [rax], 1
+    (0x1010, &[0xc3]),                               // ret
+];
+
+/// `caller -> wrapper -> leaf` where the wrapper is `jmp leaf`: a tail call.
+/// The wrapper's row is closed and passes the leaf's return origin and write
+/// through, so the caller places both the leaf's write (`via_call`) and its
+/// own store through the returned pointer.
+#[test]
+fn an_x86_tail_wrapper_passes_its_callee_through() -> Result<(), String> {
+    let wrapper: [(u64, &[u8]); 1] = [(0x2000, &[0xe9, 0xfb, 0x0f, 0x00, 0x00])]; // jmp 0x3000
+    let code: Vec<_> = X86_CALLER.iter().chain(&wrapper).chain(&X86_LEAF).copied().collect();
+    let functions = x86_build(&code, &[(0x1000, "caller"), (0x2000, "wrapper"), (0x3000, "leaf")])?;
+    let wrapper = x86_summary(&functions, 0x2000);
+    assert!(wrapper.calls.iter().any(|c| c.target == Pc::from(Address { context: arch_x86::LONG, pc: 0x3000 })
+        && c.kind == ir_index::EdgeKind::Direct), "{:?}", wrapper.calls);
+    let e = &wrapper.effects;
+    assert!(!wrapper.local_unresolved && !e.unresolved_indirect && !e.unknown_call && !e.unknown_read && !e.unknown_write,
+        "{:?} {:?}", wrapper.effects, wrapper.diagnostics);
+    let origin = |f: &FunctionSummary| f.return_origins.iter().find(|o| o.register == 0).map(|o| o.places.clone());
+    let rdi_plus_8 = vec![ir_index::ReturnPlace { root: ir_index::PlaceRoot::EntryRegister, register: 7, offset: 8,
+        ..x86_place() }];
+    assert_eq!(origin(x86_summary(&functions, 0x3000)), Some(rdi_plus_8.clone()));
+    assert_eq!(origin(wrapper), Some(rdi_plus_8));
+    let caller = x86_summary(&functions, 0x1000);
+    assert!(!caller.effects.unknown_write && !caller.effects.unknown_read, "{:?}", caller.unknown_causes);
+    assert!(caller.delegated_accesses.iter().any(|d| d.access.write && d.access.base == 0x5000 && d.access.width == 32),
+        "{:?}", caller.delegated_accesses);
+    assert!(caller.accesses.iter().any(|a| a.write && a.base == 0x5008 && a.width == 32), "{:?}", caller.accesses);
+    assert!(caller.machine_returns == 1 && wrapper.machine_returns == 0);
+    // The caller's own `ret` follows the call: its row exports a return value
+    // only where the wrapper and leaf proved the stack pointer comes back
+    // advanced by exactly the popped return address.
+    assert!(caller.returns.iter().any(|r| r.register == 7 && r.unsigned == (0x5000, 0x5000)), "{:?}", caller.returns);
+    Ok(())
+}
+
+fn x86_place() -> ir_index::ReturnPlace {
+    ir_index::ReturnPlace { root: ir_index::PlaceRoot::Constant, base: 0, register: 0, offset: 0, stride: 0, word: 0,
+        loaded_bits: 0, through: None, inner: Vec::new(), bounds: None }
+}
+
+/// A jump that leaves the stack pointer below its entry value, or overwrites
+/// the return address, is not a tail call: no call edge, and the transfer
+/// stays unresolved.
+#[test]
+fn x86_jumps_off_the_entry_contract_are_not_tail_calls() -> Result<(), String> {
+    let pushed: [(u64, &[u8]); 2] = [(0x2000, &[0x53]), (0x2001, &[0xe9, 0xfa, 0x0f, 0x00, 0x00])]; // push rbx; jmp 0x3000
+    let overwritten: [(u64, &[u8]); 2] = [(0x2000, &[0x48, 0x89, 0x04, 0x24]), (0x2004, &[0xe9, 0xf7, 0x0f, 0x00, 0x00])]; // mov [rsp], rax; jmp 0x3000
+    for wrapper in [&pushed[..], &overwritten[..]] {
+        let code: Vec<_> = wrapper.iter().chain(&X86_LEAF).copied().collect();
+        let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf")])?;
+        let wrapper = x86_summary(&functions, 0x2000);
+        assert!(wrapper.calls.iter().all(|c| !matches!(c.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)),
+            "{:?}", wrapper.calls);
+        assert!(wrapper.effects.unknown_read && wrapper.effects.unknown_write, "{:?}", wrapper.diagnostics);
+    }
+    Ok(())
+}
+
+/// Review regression: a jump judged a tail call before another root's code
+/// joined the body is judged again. The second root moves the stack pointer
+/// and branches back to the jump, which is then no tail call.
+#[test]
+fn x86_a_grown_body_rejudges_its_tail_calls() -> Result<(), String> {
+    let wrapper: [(u64, &[u8]); 6] = [
+        (0x2000, &[0x85, 0xff]),                   // test edi, edi
+        (0x2002, &[0x74, 0x0c]),                   // jz 0x2010
+        (0x2004, &[0x48, 0x83, 0xec, 0x08]),       // sub rsp, 8
+        (0x2008, &[0xe9, 0xf3, 0x1f, 0x00, 0x00]), // jmp 0x4000 (another root)
+        (0x2010, &[0xe9, 0xeb, 0x0f, 0x00, 0x00]), // jmp 0x3000 (the leaf)
+        (0x4000, &[0xe9, 0x0b, 0xe0, 0xff, 0xff]), // jmp 0x2010
+    ];
+    let code: Vec<_> = wrapper.iter().chain(&X86_LEAF).copied().collect();
+    let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf"), (0x4000, "back")])?;
+    let leaf = Pc::from(Address { context: arch_x86::LONG, pc: 0x3000 });
+    let tail = |f: &FunctionSummary| f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct && c.target == leaf);
+    let wrapper = x86_summary(&functions, 0x2000);
+    assert!(!tail(wrapper), "{:?}", wrapper.calls);
+    // The second root reaches the same jump with its entry stack: a tail call there.
+    let back = x86_summary(&functions, 0x4000);
+    assert!(tail(back), "{:?}", back.calls);
+    Ok(())
+}
+
+/// Review regression: a call made with SP above the entry stack pointer lets
+/// the callee's frame cover the entry return slot though this function never
+/// touches it; a jump after it is no tail call.
+#[test]
+fn x86_a_call_above_the_entry_stack_spoils_a_later_tail_call() -> Result<(), String> {
+    let wrapper: [(u64, &[u8]); 4] = [
+        (0x2000, &[0x48, 0x83, 0xc4, 0x18]),       // add rsp, 24
+        (0x2004, &[0xe8, 0xf7, 0x2f, 0x00, 0x00]), // call 0x5000
+        (0x2009, &[0x48, 0x83, 0xec, 0x18]),       // sub rsp, 24
+        (0x200d, &[0xe9, 0xee, 0x0f, 0x00, 0x00]), // jmp 0x3000
+    ];
+    let helper: [(u64, &[u8]); 5] = [(0x5000, &[0x53]), (0x5001, &[0x55]), (0x5002, &[0x5d]), (0x5003, &[0x5b]), (0x5004, &[0xc3])];
+    let code: Vec<_> = wrapper.iter().chain(&helper).chain(&X86_LEAF).copied().collect();
+    let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf"), (0x5000, "helper")])?;
+    let leaf = Pc::from(Address { context: arch_x86::LONG, pc: 0x3000 });
+    let wrapper = x86_summary(&functions, 0x2000);
+    assert!(wrapper.calls.iter().all(|c| !(c.kind == ir_index::EdgeKind::Direct && c.target == leaf)), "{:?}", wrapper.calls);
     Ok(())
 }

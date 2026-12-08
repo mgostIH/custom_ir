@@ -31,6 +31,8 @@ EXPECTED = {
     "call-clobber": sat,
     "trap-sink": unsat,
     "trap-sink-ignored-hot-use": sat,
+    "canonical-shared": unsat,
+    "self-borrow-in": sat,
 }
 
 

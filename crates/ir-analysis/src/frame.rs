@@ -77,6 +77,15 @@ pub struct Frame {
     /// Alternate normal exits, conditional on the incoming interworking link bit.
     pub(crate) fixed_returns: BTreeMap<BlockId, bool>,
     pub(crate) fixed_preserved: BTreeSet<RegId>,
+    /// Constant transfers that leave the callee's entry contract in place: the
+    /// stack pointer at its entry value and the return address where entry
+    /// put it (the link register's entry value, or an intact stack return
+    /// slot). Such a transfer to another function's entry is a tail call.
+    pub(crate) tail_ready: BTreeSet<BlockId>,
+    /// The stack pointer's displacement from its entry value at every normal
+    /// exit (proved and mode-fixed machine returns, IR returns), when there is
+    /// one and every exit agrees: what a call of this function advances it by.
+    pub(crate) exit_sp: Option<i64>,
     /// Touched callee-saved registers proved to carry their entry value at all normal exits.
     pub preserved_registers: BTreeSet<RegId>,
     pub(crate) save_reads: BTreeSet<Site>,
@@ -864,7 +873,9 @@ fn affine(f: &Function, abi: &Abi<'_>, regs: &mut Registers, preserves: Option<&
                 || reg == abi.stack_pointer || abi.callee_saved.contains(&reg),
                 |proof| proof(&body.term, reg),
             ));
-            if preserves.is_none() && abi.call_return_stack_adjust != 0
+            // Without proofs the ABI is assumed; a proof for SP where a return
+            // pops is that the callee's returns advance it by exactly that much.
+            if abi.call_return_stack_adjust != 0
                 && let Some(sp) = regs.get_mut(&abi.stack_pointer)
             {
                 *sp = binary(
@@ -1062,7 +1073,12 @@ fn recover_inner(
                 } else {
                     exposure.all |= registers_publish(&regs, abi.args);
                 }
-                exposure.alias_unowned(contract, call_stack_floor(&regs, abi, contract));
+                // A tail call's callee replaces this activation: nothing of this
+                // frame is read after it returns, so its frame covering these
+                // slots does not matter. What it is passed still escapes.
+                if !is_tail_call(f, &body.term) {
+                    exposure.alias_unowned(contract, call_stack_floor(&regs, abi, contract));
+                }
             }
             Term::Return(args) => {
                 exposure.all |= args.iter().any(publishes) || registers_publish(&regs, abi.results);
@@ -1117,6 +1133,26 @@ fn recover_inner(
         mark_overlaps(&mut frame.slots, width);
     }
     frame.scoped = webs::split(f, &frame.slots)?;
-    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves);
+    // The callee of a tail call returns through the entry return slot: nothing
+    // this frame wrote, published or let a callee's frame cover may be there,
+    // whether or not this frame ever touched it itself.
+    let pointer = i64::from(abi.pointer_width.bits() / 8);
+    let return_slot_intact = !exposure.all && exposure.floor.is_none_or(|floor| floor <= 0) && frame.slots.iter().all(|(&(offset, width), slot)| {
+        offset >= pointer || offset + i64::from(width.bits().div_ceil(8)) <= 0
+            || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
+    });
+    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, return_slot_intact);
+    let mut exits = f.blocks.iter().enumerate().filter(|&(n, b)| {
+        let block = BlockId(n as u32);
+        matches!(b.term, Term::Return(_)) || frame.machine_returns.contains_key(&block) || frame.fixed_returns.contains_key(&block)
+    }).map(|(n, _)| stack_at_exit[n]);
+    frame.exit_sp = exits.next().flatten().filter(|&first| exits.all(|sp| sp == Some(first)));
     Ok(frame)
+}
+
+/// A call whose continuation only returns from the function: the callee of a
+/// discovered tail call runs in place of this function's own return.
+pub(crate) fn is_tail_call(f: &Function, term: &Term) -> bool {
+    matches!(term, Term::Call { continuation, .. } if f.blocks.get(continuation.block.0 as usize)
+        .is_some_and(|resume| resume.insts.is_empty() && matches!(resume.term, Term::Return(ref values) if values.is_empty())))
 }

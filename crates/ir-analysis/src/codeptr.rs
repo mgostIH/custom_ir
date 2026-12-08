@@ -126,6 +126,11 @@ pub enum Origin {
     /// A table loaded relative to an entry register. The argument is the table's
     /// base, not a code pointer (and the table need not be immutable).
     ParameterTable(ParameterTable),
+    /// The word at `offset` from a pointer the function loaded from memory (a
+    /// dispatch-table slot, `*(*object + offset)`). Its candidates are the words
+    /// at that offset from the read-only addresses the image stores
+    /// ([`Facts::table_stores`]): corroborated, never a complete set.
+    Slot { offset: i64, access: Access },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,7 +150,8 @@ impl ParameterTable {
     /// A bounded run of admitted immutable words, never a proof of table size.
     pub fn words<'a>(&'a self, raw_base: u64, image: &'a ReadOnlyImage<'_>) -> impl Iterator<Item = (u64, u64)> + 'a {
         let base = self.base_extension.map_or(Some(raw_base), |ext| ext.apply(raw_base));
-        let (lo, hi) = self.bounds.unwrap_or((0, u64::MAX));
+        // Without a stride every index names the same word (a `&dyn` slot): read it once.
+        let (lo, hi) = if self.stride == 0 { (0, 0) } else { self.bounds.unwrap_or((0, u64::MAX)) };
         (lo..=hi).take(MAX_TABLE_WORDS as usize).map_while(move |index| {
             if self.address_width.bits() > 64 || self.access.width.bits() > 64 { return None; }
             let sum = base?.wrapping_add_signed(self.offset).wrapping_add(index.wrapping_mul(self.stride as u64));
@@ -239,6 +245,9 @@ pub struct Facts {
     pub sites: Vec<IndirectSite>,
     /// Raw code-pointer values stored as constants to memory.
     pub stores: Vec<(Site, Location, u64)>,
+    /// Aligned read-only image addresses stored as pointer-width constants,
+    /// through any address: the tables a [`Origin::Slot`] may load from.
+    pub table_stores: Vec<(Site, u64)>,
     /// Stores fed by entry registers, with the exact scalar conversion and its assumptions.
     pub parameter_stores: Vec<ParameterStore>,
     /// Raw code-pointer values passed as constants in argument registers:
@@ -381,6 +390,13 @@ impl Trampoline {
         Some(Self { register, width, body: f.clone() })
     }
 
+    /// Whether the trampoline writes no register but the program counter: its
+    /// target is entered with every register of the call.
+    pub fn transparent(&self, abi: &Abi<'_>) -> bool {
+        self.body.blocks.iter().flat_map(|b| &b.insts)
+            .all(|inst| !matches!(inst.op, Op::WriteReg(reg, _) if Some(reg) != abi.program_counter))
+    }
+
     /// The machine address the trampoline transfers to when its register holds `value`:
     /// its exits evaluated with the entry reads of the register bound to `value`. `None`
     /// unless every reachable exit computes the same constant context and target.
@@ -445,10 +461,45 @@ pub fn catalog_parameter_facts(
         abi, image, trampolines, frame: frame.as_ref(), closed_writes: &BTreeMap::new(), returns: &|_| None,
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
     };
-    Ok(collect_impl::<true>(f, &ranges, &cx))
+    let mut facts = collect_impl::<true>(f, &ranges, &cx);
+    facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
+    Ok(facts)
 }
 
-fn collect_impl<const TABLES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
+/// The proved targets of `f`'s trampoline calls, before any callee is
+/// summarized (pre-catalog, like [`catalog_parameter_facts`]): a constant, or
+/// every word of a read-only table the proved bounds select, each a `known`
+/// entry, with no assumption, through a trampoline that writes no register but
+/// the program counter. Such a call transfers to one of them with the caller's
+/// registers, stack and return address.
+pub fn catalog_trampoline_targets(
+    f: &Function, entry: Address, abi: &Abi<'_>, image: Option<&ReadOnlyImage<'_>>,
+    contract: FrameContract, trampolines: &Evaluations<'_>, known: &dyn Fn(Address) -> bool,
+) -> Result<Vec<(BlockId, Vec<Address>)>, String> {
+    let transparent = |term: &Term| destination(term).and_then(|a| trampolines.get(&a)).is_some_and(|t| t.transparent(abi));
+    if !f.blocks.iter().any(|b| transparent(&b.term)) {
+        return Ok(Vec::new());
+    }
+    let frame = frame::recover_verified(f, abi, contract, Some(entry.context))?;
+    let ranges = value::analyze_registers(f, image, None, value::CallFacts::default())?;
+    let cx = Context {
+        abi, image, trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
+        entry: known, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
+    };
+    Ok(collect_impl::<true>(f, &ranges, &cx).sites.into_iter().filter_map(|site| {
+        let targets = match site.origin? {
+            Origin::Constant(target) => vec![target],
+            Origin::Table { targets, exhaustive: true, .. } => targets,
+            Origin::Table { exhaustive: false, .. } | Origin::Field(_) | Origin::Parameter(_)
+            | Origin::ParameterTable(_) | Origin::Slot { .. } => return None,
+        };
+        (site.conditions.is_empty() && !targets.is_empty() && transparent(&f.blocks[site.block.0 as usize].term))
+            .then_some((site.block, targets))
+    }).collect())
+}
+
+/// With `SITES_ONLY`, no stores or passed code pointers: sites and table arguments.
+fn collect_impl<const SITES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
     let defs = definitions(f);
     let pred = predecessors(f);
     let trace = Trace::new(f, ranges, cx, &defs, &pred);
@@ -468,9 +519,16 @@ fn collect_impl<const TABLES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, c
         if !ranges.reachable(id) {
             continue;
         }
-        if !TABLES_ONLY {
+        if !SITES_ONLY {
             for (index, inst) in block.insts.iter().enumerate() {
                 let (Op::WriteMem(access), [address, value]) = (&inst.op, inst.args.as_slice()) else { continue };
+                if access.width == cx.abi.pointer_width && let Some(image) = cx.image
+                    && let Some(raw) = trace.constant(id, value)
+                    && raw.is_multiple_of(u64::from(access.width.bits() / 8))
+                    && !code(raw) && image.read(raw, *access).is_some()
+                {
+                    facts.table_stores.push((Site::Inst(id, index), raw));
+                }
                 let Some(location) = location(Site::Inst(id, index), *access, address, id, ranges, cx) else { continue };
                 if let Some(raw) = trace.constant(id, value).filter(|&raw| {
                     code(raw) || (Extension { signed: true, from: access.width, to: cx.abi.pointer_width })
@@ -510,7 +568,7 @@ fn collect_impl<const TABLES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, c
                         if let Some(raw) = raw && cx.image.is_some_and(|image| !image.is_empty()) {
                             facts.table_arguments.push((callee, reg, raw));
                         }
-                        if let Some(raw) = raw.filter(|&raw| !TABLES_ONLY && code(raw)) {
+                        if let Some(raw) = raw.filter(|&raw| !SITES_ONLY && code(raw)) {
                             facts.arguments.push((callee, reg, raw));
                         }
                     }
@@ -531,9 +589,6 @@ fn collect_impl<const TABLES_ONLY: bool>(f: &Function, ranges: &ValueAnalysis, c
                 facts.sites.push(site);
             }
         }
-    }
-    if TABLES_ONLY {
-        facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
     }
     facts
 }
@@ -879,6 +934,36 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
         (Root::Unknown, extension, conditions)
     }
 
+    /// A pointer-width load at a constant offset from a pointer itself loaded
+    /// from memory: [`Origin::Slot`].
+    fn slot(&self, block: BlockId, address: &Operand, access: Access, conditions: &mut Conditions) -> Option<Origin> {
+        if access.width != self.cx.abi.pointer_width {
+            return None;
+        }
+        let width = u32::from(access.width.bits());
+        let signed = |k: u64| ((k << (64 - width)) as i64) >> (64 - width);
+        let (base, offset) = match address {
+            Operand::Value(id) => {
+                let &(at, index) = self.defs.get(id)?;
+                let inst = &self.f.blocks[at.0 as usize].insts[index];
+                match (&inst.op, inst.args.as_slice()) {
+                    (Op::Binary(Binary::Add), [base @ Operand::Value(_), Operand::Imm(k)])
+                    | (Op::Binary(Binary::Add), [Operand::Imm(k), base @ Operand::Value(_)]) => ((base, at), signed(k.low_u64())),
+                    (Op::Binary(Binary::Sub), [base @ Operand::Value(_), Operand::Imm(k)]) => ((base, at), signed(k.low_u64().wrapping_neg())),
+                    _ => ((address, block), 0),
+                }
+            }
+            Operand::Imm(_) => return None,
+        };
+        let (root, extension, base_conditions) = self.root(base.1, base.0);
+        let Root::Load(pointer) = root else { return None };
+        if extension.is_some() || pointer.access.width != access.width {
+            return None;
+        }
+        conditions.stack_frame |= base_conditions.stack_frame;
+        Some(Origin::Slot { offset, access })
+    }
+
     fn indexed(&self, site: Site) -> Option<&IndexedObservation> {
         let preserved = |term: &Term, reg| self.preserved(term, reg);
         self.indexed.get_or_init(|| stride::recover_verified(self.f, self.ranges, self.cx.abi, Some(&preserved))
@@ -916,6 +1001,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                 });
                 let access = read.access;
                 let width = self.ranges.operand(block, read.address).map(|v| v.width());
+                let address = read.address;
                 loaded(read, self.ranges, self.cx, indexed, &decode).or_else(|| {
                     let obs = self.indexed(at)?;
                     let (root, base_extension, base_conditions) = self.root(block, &obs.access.base);
@@ -926,7 +1012,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                         access, address_width: width?, bounds: obs.access.count_bound,
                         arithmetic: obs.access.arithmetic,
                     }))
-                })
+                }).or_else(|| self.slot(block, address, access, &mut conditions))
             }
             Root::Unknown => None,
         };

@@ -180,6 +180,88 @@ impl BoundSummary {
         if self.bus_matches || !touches { return Ok(()); }
         Err("summary memory effects were proved under a different or unbound bus; keep executable call for L2".into())
     }
+
+    /// Convert a validated scalar projection to an ABI-register body.
+    pub(super) fn model_body(
+        &self, entry: Address, abi: &Abi<'_>, widths: &BTreeMap<RegId, Width>,
+    ) -> Result<Function, String> {
+        let contract = &self.record.contract;
+        let mut body = self.scalar_spec()?.clone();
+        let width_of = |reg| widths.get(&reg).copied();
+        for &reg in &contract.preserved {
+            if width_of(RegId(reg)).is_none() {
+                return Err(format!("unknown preserved register {reg}"));
+            }
+        }
+        for binding in contract.parameters.iter().chain(&contract.results) {
+            if width_of(RegId(binding.register)).map(Width::bits) != Some(binding.width) {
+                return Err(format!("summary binding must match its physical register width: {binding:?}"));
+            }
+        }
+        // The generic interworking proof harness fixes bit zero of the incoming
+        // link token to one. Model that return mode, not a fully general BX.
+        let fixed_link = match abi.return_address {
+            arch_common::ReturnAddress::Interwork { reg } => {
+                if abi.pointer_width != Width::B32 || (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context) {
+                    return Err("interworking receipt requires the proof's same-mode Thumb entry".into());
+                }
+                Some(reg)
+            }
+            arch_common::ReturnAddress::None | arch_common::ReturnAddress::Stack { .. }
+            | arch_common::ReturnAddress::Link { .. } => None,
+        };
+        let mut next = body.params.iter().chain(body.blocks.iter().flat_map(|b|
+            b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))))
+            .map(|b| u64::from(b.id.0) + 1).max().unwrap_or(0);
+        let mut fresh = |width| {
+            let id = ValueId(u32::try_from(next).map_err(|_| "summary model exhausted SSA identifiers")?);
+            next += 1;
+            Ok::<_, String>(Binding { id, width })
+        };
+        let mut prologue = Vec::with_capacity(body.params.len() + 2 * usize::from(fixed_link.is_some()));
+        for (binding, parameter) in std::mem::take(&mut body.params).into_iter().zip(&contract.parameters) {
+            prologue.push(Inst { op: Op::ReadReg(RegId(parameter.register), binding.width), args: vec![], results: vec![binding] });
+        }
+        let return_term = if let Some(reg) = fixed_link {
+            let raw = fresh(Width::B32)?;
+            let target = fresh(Width::B32)?;
+            prologue.push(Inst { op: Op::ReadReg(reg, Width::B32), args: vec![], results: vec![raw] });
+            prologue.push(Inst { op: Op::Binary(Binary::And),
+                args: vec![Operand::Value(raw.id), Operand::Imm(Bits::from_u64(Width::B32, u64::from(!1u32)))],
+                results: vec![target] });
+            Term::IndirectJump {
+                context: Operand::Imm(Bits::from_u64(Width::B32, u64::from(entry.context.0))),
+                target: Operand::Value(target.id),
+            }
+        } else {
+            Term::Return(vec![])
+        };
+        prologue.append(&mut body.blocks[0].insts);
+        body.blocks[0].insts = prologue;
+        let havoc: Vec<_> = widths.iter().filter(|&(&reg, _)| Some(reg) != abi.program_counter
+            && !contract.preserved.contains(&reg.0) && !contract.results.iter().any(|b| b.register == reg.0)).collect();
+        for block in &mut body.blocks {
+            let Term::Return(values) = &mut block.term else { continue };
+            for (value, (binding, &width)) in std::mem::take(values).into_iter().zip(contract.results.iter().zip(&body.returns)) {
+                block.insts.push(Inst { op: Op::WriteReg(RegId(binding.register), width), args: vec![value], results: vec![] });
+            }
+            // Omission from `preserved` is no proof of an overwrite either: such
+            // a register may keep its entry value (a may-clobber, never a kill).
+            for &(&reg, &width) in &havoc {
+                let (old, any, which, kept) = (fresh(width)?, fresh(width)?, fresh(Width::B1)?, fresh(width)?);
+                block.insts.push(Inst { op: Op::ReadReg(reg, width), args: vec![], results: vec![old] });
+                block.insts.push(Inst { op: Op::Havoc(width), args: vec![], results: vec![any] });
+                block.insts.push(Inst { op: Op::Havoc(Width::B1), args: vec![], results: vec![which] });
+                block.insts.push(Inst { op: Op::Select,
+                    args: vec![Operand::Value(which.id), Operand::Value(any.id), Operand::Value(old.id)], results: vec![kept] });
+                block.insts.push(Inst { op: Op::WriteReg(reg, width), args: vec![Operand::Value(kept.id)], results: vec![] });
+            }
+            block.term = return_term.clone();
+        }
+        body.returns.clear();
+        ir_core::verify::verify(&body).map_err(|error| format!("invalid receipt body: {error}"))?;
+        Ok(body)
+    }
 }
 
 /// Owned and read-only; a nonempty collection can only come from checked

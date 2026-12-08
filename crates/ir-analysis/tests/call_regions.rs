@@ -316,6 +316,22 @@ fn the_rotation_of_an_armv4_word_load_keeps_the_root_and_no_other_rotation_does(
     assert_eq!(store("%c")?, (BTreeSet::from([native(through(0, 8), 0, Width::B8)]), false));
     // Turned by the bits of another address, the word is some other value.
     assert_eq!(store("%q")?, (BTreeSet::new(), true));
+    // Cleanup shares the turn computed in a dominating block: still the same load's.
+    let fs = functions(ARM, [(0x1000, "fn @local() -> () {
+        entry:
+            %q: bv32 = read_reg[0, bv32]
+            %c: bv32 = add %q, 8:bv32
+            %m: bv32 = and %c, 3:bv32
+            %s: bv32 = shl %m, 3:bv32
+            jump next
+        next:
+            %l: bv32 = read_mem[bv32, le, align=1] %c
+            %p: bv32 = ror %l, %s
+            write_mem[bv8, le, align=1] %p, 0:bv8
+            ret
+    }")])?;
+    let summary = effects(ARM, &AAPCS, &fs)?.remove(&0x1000).ok_or("no summary")?;
+    assert_eq!((summary.memory_writes, summary.unknown_memory_write), (BTreeSet::from([native(through(0, 8), 0, Width::B8)]), false));
     Ok(())
 }
 

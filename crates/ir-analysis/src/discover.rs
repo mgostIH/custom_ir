@@ -248,6 +248,7 @@ pub struct Discovery {
     edges: BTreeSet<DiscoveredEdge>,
     /// Entries admitted as a declared body, never decoded.
     declared: BTreeSet<Address>,
+    proved_receipts: BTreeSet<Address>,
 }
 
 impl Discovery {
@@ -269,6 +270,20 @@ impl Discovery {
     /// in place of what the image holds there.
     pub fn is_declared(&self, entry: Address) -> bool {
         self.declared.contains(&entry)
+    }
+
+    /// Mark already admitted replacements originating from exact proof receipts.
+    /// An entry not replaced in this discovery is unchanged.
+    pub fn mark_proved_receipts(&mut self, entries: impl IntoIterator<Item = Address>) {
+        for entry in entries {
+            if self.declared.remove(&entry) {
+                self.proved_receipts.insert(entry);
+            }
+        }
+    }
+
+    pub fn is_proved_receipt(&self, entry: Address) -> bool {
+        self.proved_receipts.contains(&entry)
     }
 }
 
@@ -303,6 +318,21 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     observed: &'o ObservedTargets,
     hints: &'o [TargetHint],
     declared: Declared<'o>,
+    tails: Tails<'o>,
+}
+
+/// Where a constant transfer may be a tail call (see [`discover`]): the
+/// image's other function entries, and the frame contract under which the
+/// transfer must leave the return address where entry put it.
+#[derive(Clone, Copy)]
+pub struct Tails<'a> {
+    pub starts: &'a dyn Fn(Address) -> bool,
+    pub contract: frame::FrameContract,
+}
+
+impl Tails<'_> {
+    /// Only transfers to an address the decoder refuses, under the ABI-private frame contract.
+    pub const REFUSED: Tails<'static> = Tails { starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals };
 }
 
 /// The entries a project declares a body for.
@@ -328,6 +358,14 @@ impl Declared<'_> {
 /// immutable data ranges, under the contract of [`ir_passes::fold_readonly_memory`].
 /// Machine returns, traps and unresolved transfers never imply a next window.
 /// Return diagnostics use [`frame::FrameContract::AbiPrivateLocals`] and do not rewrite the IR.
+///
+/// Under the same contract, a constant transfer to another function's entry
+/// (one the decoder refuses, or one of [`Tails::starts`]) that leaves the
+/// stack pointer at its entry value and the return address where entry put it
+/// is a tail call: it becomes a call of that entry whose continuation returns
+/// from this function. It is checked again until the function's graph stops
+/// growing. Any other such transfer to a refused address stays unresolved,
+/// and one to an entry the decoder admits is followed as before.
 pub fn discover(
     entries: &[Address],
     abi: &Abi<'_>,
@@ -352,12 +390,15 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE)
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED)
 }
 
 /// Like [`discover`], but the decoder receives the function entry whose code
 /// extent it must respect. A bounded leaf probe uses its own callee entry;
 /// the caller's recovered destinations still use the caller's extent.
+/// `tails` names the image's other function entries, where a constant
+/// transfer, like one to an address the decoder refuses, may be a tail call
+/// (see [`discover`]).
 pub fn discover_scoped(
     entries: &[Address],
     abi: &Abi<'_>,
@@ -365,8 +406,9 @@ pub fn discover_scoped(
     limits: Limits,
     decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
+    tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails)
 }
 
 /// Like [`discover`], without project hints, admitting each of `bodies` in
@@ -382,7 +424,7 @@ pub fn discover_with_declared(
     bodies: &BTreeMap<Address, Function>,
 ) -> Result<Discovery, String> {
     let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, &ObservedTargets::default(), &[], declared)
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED)
 }
 
 /// Discovery with project hints and the entries the project declares
@@ -397,8 +439,9 @@ pub(crate) fn discover_with_hints(
     resolver: Option<&mut dyn IndirectResolver>,
     hints: &[TargetHint],
     declared: Declared<'_>,
+    tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails)
 }
 
 fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {
@@ -418,10 +461,11 @@ fn discover_inner(
     observed: &ObservedTargets,
     hints: &[TargetHint],
     declared: Declared<'_>,
+    tails: Tails<'_>,
 ) -> Result<Discovery, String> {
     let mut input = Inputs {
         abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode,
-        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared,
+        thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails,
     };
     let mut result = Discovery::default();
     let mut pending = VecDeque::new();
@@ -667,15 +711,17 @@ fn decode_raw(
     Ok(unit)
 }
 
+/// `probed` is a raw window this scope already decoded (see `Local::probed`).
 fn decode_window<D>(
     input: &mut Inputs<'_, '_, '_, '_, D>,
     entry: Address,
     address: Address,
     remaining: usize,
+    probed: Option<Lifted>,
 ) -> Result<DecodedWindow, DiagnosticKind>
 where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
 {
-    let mut unit = match input.thunk_leaves.get_mut(&entry).and_then(|probe| probe.take(address)) {
+    let mut unit = match probed.map(Ok).or_else(|| input.thunk_leaves.get_mut(&entry).and_then(|probe| probe.take(address))) {
         Some(staged) => staged?,
         None => decode_raw(&mut input.decode, input.abi.pointer_width, entry, address)?,
     };
@@ -730,6 +776,23 @@ struct Local {
     /// Synthesized call resumes: they share the call's source PC, so an observation
     /// there names the callee and never the resume.
     resumes: BTreeSet<Location>,
+    /// Static exits to another function's entry, held back from the body
+    /// until [`Self::recover`] decides whether each is a tail call.
+    deferred: BTreeMap<Location, Address>,
+    /// Raw windows decoded only to learn whether the decoder refuses them.
+    probed: BTreeMap<Address, Lifted>,
+    /// Transfers made tail calls, with what undoes each ([`Self::untail`]):
+    /// every round checks them again on the grown graph.
+    tails: BTreeMap<Location, Untail>,
+    /// Transfers found no tail call once the graph grew: never again one.
+    not_tails: BTreeSet<Location>,
+}
+
+/// A tail call's original transfer and the decision it replaced.
+struct Untail {
+    term: Term,
+    deferred: Option<Address>,
+    blocked: Option<(Address, DiagnosticKind)>,
 }
 
 impl Local {
@@ -741,8 +804,76 @@ impl Local {
             external_static: BTreeSet::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
             dead: BTreeSet::new(),
-            edges: BTreeMap::new(), resumes: BTreeSet::new(),
+            edges: BTreeMap::new(), resumes: BTreeSet::new(), deferred: BTreeMap::new(), probed: BTreeMap::new(),
+            tails: BTreeMap::new(), not_tails: BTreeSet::new(),
             closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(),
+        }
+    }
+
+    /// Make the window's transfer at `site` a call of its own target whose
+    /// continuation returns from the function: a tail call. The transfer's
+    /// operands stay as lifted; canonical cleanup folds them as it did.
+    fn tail_call(&mut self, (window, block): Location) -> bool {
+        let Some(unit) = self.units.get_mut(&window) else { return false };
+        let f = &mut unit.function;
+        let resume = BlockId(f.blocks.len() as u32);
+        let term = &f.blocks[block.0 as usize].term;
+        let Term::IndirectJump { context, target } = term else { return false };
+        let call = Term::Call { context: context.clone(), target: target.clone(), continuation: Edge { block: resume, args: Vec::new() } };
+        let original = std::mem::replace(&mut f.blocks[block.0 as usize].term, call);
+        f.blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::Return(Vec::new()) });
+        if let Some(bundle) = unit.provenance.get(&Site::Term(block)).cloned() {
+            unit.provenance.insert(Site::Term(resume), bundle);
+        }
+        self.blocks += 1;
+        let site = (window, block);
+        let untail = Untail { term: original, deferred: self.deferred.remove(&site), blocked: self.blocked_static.remove(&site) };
+        self.tails.insert(site, untail);
+        true
+    }
+
+    /// Restore a tail call's transfer, and what was decided for it before:
+    /// the grown graph reaches it off the entry contract. Its continuation
+    /// block stays behind, unreachable and uncounted.
+    fn untail<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>, site: Location)
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    {
+        let Some(Untail { term, deferred, blocked }) = self.tails.remove(&site) else { return };
+        let Some(unit) = self.units.get_mut(&site.0) else { return };
+        unit.function.blocks[site.1.0 as usize].term = term;
+        // The unreachable continuation is never linked: it takes no budget,
+        // and what the budget turned away meanwhile is tried again.
+        self.blocks -= 1;
+        if let Some(callee) = deferred { self.deferred.insert(site, callee); }
+        if let Some(blocked) = blocked { self.blocked_static.insert(site, blocked); }
+        self.not_tails.insert(site);
+        let refused: Vec<_> = self.blocked_static.iter().filter(|&(&at, (_, kind))| at != site && *kind == DiagnosticKind::BlockLimit)
+            .map(|(&at, &(target, _))| (at, target)).collect();
+        for (at, _) in &refused { self.blocked_static.remove(at); }
+        self.follow(input, refused);
+    }
+
+    /// Whether the decoder refuses `address` in this scope, decoding it at
+    /// most once: a window it returns waits in `probed` for admission.
+    fn refused<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>, address: Address) -> bool
+    where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    {
+        if let Some(kind) = self.refuted.get(&address) {
+            return *kind == DiagnosticKind::Unavailable;
+        }
+        if self.probed.contains_key(&address) {
+            return false;
+        }
+        match decode_raw(&mut input.decode, input.abi.pointer_width, self.entry, address) {
+            Ok(unit) => {
+                self.probed.insert(address, unit);
+                false
+            }
+            Err(kind) => {
+                let refused = kind == DiagnosticKind::Unavailable;
+                self.refuted.insert(address, kind);
+                refused
+            }
         }
     }
 
@@ -814,8 +945,12 @@ impl Local {
             return if reserve <= remaining { Ok(Vec::new()) } else { Err(DiagnosticKind::BlockLimit) };
         }
         if reserve >= remaining { return Err(DiagnosticKind::BlockLimit); }
-        let DecodedWindow { unit, count, exits, resume } = match decode_window(input, self.entry, address, remaining) {
+        let probed = self.probed.remove(&address);
+        let DecodedWindow { unit, count, exits, resume } = match decode_window(input, self.entry, address, remaining, probed) {
             Ok(unit) => unit,
+            // The budget is no property of the address: undoing a tail call
+            // frees a block, and the window may fit then.
+            Err(DiagnosticKind::BlockLimit) => return Err(DiagnosticKind::BlockLimit),
             Err(kind) => {
                 self.refuted.insert(address, kind.clone());
                 return Err(kind);
@@ -841,6 +976,13 @@ impl Local {
                 // Exclude the edge, not the target window: a different site can
                 // still admit the same address locally.
                 self.external_static.insert(site);
+                continue;
+            }
+            // Another function's entry waits for the tail-call check in `recover`.
+            if target != self.entry && !self.resumes.contains(&site) && !self.units.contains_key(&target)
+                && (input.tails.starts)(target)
+            {
+                self.deferred.insert(site, target);
                 continue;
             }
             match self.admit(input, target, 0) {
@@ -873,6 +1015,22 @@ impl Local {
             let mut analysis = None;
             let mut definitions = None;
             let mut returns = None;
+            // Tail calls are judged under the frame contract the caller analyzes with.
+            let mut tail_frame = None;
+            let (abi, contract, mode) = (input.abi, input.tails.contract, self.entry.context);
+            let mut tail_ready = |linked: &Linked, id: BlockId| abi.return_address != arch_common::ReturnAddress::None
+                && tail_frame.get_or_insert_with(|| frame::recover_verified(&linked.function, &abi, contract, Some(mode)).ok())
+                    .as_ref().is_some_and(|frame| frame.tail_ready.contains(&id));
+            // Tail calls made in earlier rounds must still be ones in this graph:
+            // undo those that are not before anything else is admitted.
+            let stale: Vec<_> = linked.function.blocks.iter().enumerate().filter(|(index, block)| {
+                matches!(block.term, Term::Call { .. }) && self.tails.contains_key(&linked.terminators[*index])
+                    && !tail_ready(&linked, BlockId(*index as u32))
+            }).map(|(index, _)| linked.terminators[index]).collect();
+            if !stale.is_empty() {
+                for site in stale { self.untail(input, site); }
+                continue;
+            }
             for (index, block) in linked.function.blocks.iter().enumerate() {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
@@ -895,6 +1053,32 @@ impl Local {
                     || (site, self.computed_jump(site)),
                     |dispatch| ((site.0, dispatch.origin), dispatch.computed),
                 );
+                if let Some(callee) = immediate_address(context, target).filter(|&callee| callee != self.entry) {
+                    let deferred = self.deferred.contains_key(&site);
+                    let refused = match self.blocked_static.get(&site) {
+                        Some((_, kind)) => *kind == DiagnosticKind::Unavailable,
+                        // A constant only cleanup established (a load from an
+                        // immutable slot): a callee entry, or one the decoder refuses.
+                        None => !deferred && computed && !self.dispatch.contains_key(&site) && !self.units.contains_key(&callee)
+                            && ((input.tails.starts)(callee) || self.refused(input, callee)),
+                    };
+                    // The call's continuation takes a block of the budget.
+                    let ready = (deferred || refused) && !self.not_tails.contains(&site)
+                        && self.blocks < input.limits.max_blocks_per_function && tail_ready(&linked, id);
+                    if ready && self.tail_call(site) {
+                        round.grew = true;
+                        continue;
+                    }
+                    if let Some(callee) = self.deferred.remove(&site) {
+                        // Not a tail call: the entry's code joins this body, as any local target.
+                        match self.admit(input, callee, 0) {
+                            Ok(exits) => self.follow(input, std::iter::once((site, callee)).chain(exits).collect()),
+                            Err(kind) => { self.blocked_static.insert(site, (callee, kind)); }
+                        }
+                        round.grew = true;
+                        continue;
+                    }
+                }
                 if let Some((target, kind)) = self.blocked_static.get(&site) {
                     round.issues.push((source, Some(*target), kind.clone()));
                     if computed { round.residual_jumps.push((origin, site)); }
@@ -1101,7 +1285,7 @@ impl Local {
                 if let Some(kind) = self.refuted.get(&target) {
                     return Err(kind.clone());
                 }
-                let window = decode_window(input, self.entry, target, remaining)?;
+                let window = decode_window(input, self.entry, target, remaining, self.probed.remove(&target))?;
                 if unimplemented_entry(&window.unit) {
                     return Err(DiagnosticKind::UnsupportedInstruction);
                 }

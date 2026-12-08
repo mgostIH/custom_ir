@@ -252,6 +252,7 @@ pub(super) fn classify(
     stack_at_exit: &[Option<i64>],
     frame: &mut Frame,
     preserves: Option<&crate::value::Preserves<'_>>,
+    return_slot_intact: bool,
 ) {
     let link = match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
@@ -273,7 +274,7 @@ pub(super) fn classify(
         }
     }
     if writes.is_empty() && !restores_stack && (abi.return_address == ReturnAddress::None
-        || !f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))) {
+        || !f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }) || super::is_tail_call(f, &b.term))) {
         return;
     }
     let register_demand = widths.len().saturating_add(abi.args.len())
@@ -281,8 +282,9 @@ pub(super) fn classify(
     if register_demand.saturating_mul(f.blocks.len()) > MAX_REGISTER_FLOW {
         return;
     }
+    // The link register also has its entry value where the function never touches it.
     let entry = |reg| (reg != abi.stack_pointer && abi.callee_saved.contains(&reg)
-        || Some(reg) == link && widths.get(&reg) == Some(&abi.pointer_width)).then_some(Entry::Register(reg));
+        || Some(reg) == link && widths.get(&reg).is_none_or(|&width| width == abi.pointer_width)).then_some(Entry::Register(reg));
     // Only the ABI's entry code pointer, not arbitrary 64-bit entry register data,
     // may be reconstructed from a sign-extended pointer word.
     let code_word = match (link, abi.pointer_displacement) {
@@ -393,6 +395,18 @@ pub(super) fn classify(
             for &reg in abi.args.iter().chain(abi.callee_saved) { flow.reg(n, &states[n], reg); }
         }
     }
+    // A constant transfer with the entry stack pointer may be a tail call, and
+    // a discovered tail call must still be one: with a link register, ask
+    // whether it still holds its entry value.
+    let constant = |context, target| flow.imm(context, Width::B32).is_some() && flow.imm(target, abi.pointer_width).is_some();
+    let tails: Vec<usize> = f.blocks.iter().enumerate().filter(|&(n, b)| stack_at_exit[n] == Some(0) && match &b.term {
+        Term::IndirectJump { context, target } => constant(context, target),
+        term @ Term::Call { context, target, .. } => super::is_tail_call(f, term) && constant(context, target),
+        Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => false,
+    }).map(|(n, _)| n).collect();
+    if let Some(reg) = link {
+        for &n in &tails { flow.reg(n, &states[n], reg); }
+    }
     let mut initial = HashMap::new();
     let mut i = 0;
     while let Some(&(n, reg)) = flow.requested.get(i) {
@@ -428,6 +442,16 @@ pub(super) fn classify(
     let mut fixed_mode = None;
     let mut fixed_complete = true;
     let fact_at_exit = |n, reg| facts[reg_at_exit(n, reg)];
+    for n in tails {
+        let intact = match abi.return_address {
+            ReturnAddress::None => false,
+            ReturnAddress::Stack { .. } => return_slot_intact,
+            ReturnAddress::Link { reg, .. } | ReturnAddress::Interwork { reg } => fact_at_exit(n, reg).is(Entry::Register(reg)),
+        };
+        if intact {
+            frame.tail_ready.insert(BlockId(n as u32));
+        }
+    }
     for (n, b) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
         if let Term::IndirectJump { context: mode, target } = &b.term {

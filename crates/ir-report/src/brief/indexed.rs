@@ -84,7 +84,10 @@ pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
         let declared = if index.header.contracts.iter().any(|c| c == ir_index::whole::DECLARED_BODY_CONTRACT) {
             "; rows marked declared-contract rest on function bodies the project declares"
         } else { "" };
-        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only{declared}; --verbose for assumptions)", index.header.view);
+        let proved = if index.header.contracts.iter().any(|c| c == ir_index::whole::PROVED_RECEIPT_CONTRACT) {
+            "; rows marked proved-receipt rest on exact proof receipts"
+        } else { "" };
+        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only{declared}{proved}; --verbose for assumptions)", index.header.view);
     }
     writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.header.view)?;
     for contract in &index.header.contracts {
@@ -96,8 +99,8 @@ pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
 /// Site blocks belong to the snapshot, not to the live listing (whose view may
 /// fold or duplicate a terminator). Keep even unlocated sites as function notes.
 pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
-    // Machine sites from a different project's snapshot cannot describe this live declared body.
-    if input.discovery.is_declared(owner) { return Ok(()); }
+    // Machine sites cannot describe a live replacement body.
+    if input.discovery.is_declared(owner) || input.discovery.is_proved_receipt(owner) { return Ok(()); }
     let Some(sites) = input.supplements.index.and_then(|index| index.summary(owner))
         .and_then(|summary| summary.indirect_sites.as_deref()).filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
@@ -189,6 +192,7 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         (e.unknown_call, "unknown-call"), (e.unknown_read, "unknown-read"), (e.unknown_write, "unknown-write"),
         (e.device_read, "device-read"), (e.device_write, "device-write"), (e.barrier, "barrier"),
         (e.trap, "trap"), (e.read_input, "read-input"), (summary.declared, "declared-contract"),
+        (summary.proved_receipt, "proved-receipt"),
     ];
     write!(out, "      recorded effect flags: [")?;
     list(out, flags.into_iter().filter_map(|(set, name)| set.then_some(name)), ", ", |out, name| write!(out, "{name}"))?;
@@ -201,7 +205,9 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
     } else {
         "index ABI/memory"
     };
-    write!(out, "      proved under {premise} on normal returns: preserved=[")?;
+    let receipt = if summary.proved_receipt_here { " and its exact proved-receipt body" }
+        else if summary.proved_receipt { " and exact proved-receipt bodies below it" } else { "" };
+    write!(out, "      proved under {premise}{receipt} on normal returns: preserved=[")?;
     regs(out, input, summary.preserved.iter().copied().map(RegId))?;
     write!(out, "]; must-write before read=[")?;
     regs(out, input, summary.must_write_regs.iter().copied().map(RegId))?;
@@ -212,7 +218,8 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         (false, false) => "recorded callers only",
         (false, true) => "recorded callers only, some resting on a declared body",
     };
-    write!(out, "      caller-dead outputs ({scope}): ")?;
+    let receipt_scope = if summary.proved_receipt_callers { ", some resting on a proof receipt" } else { "" };
+    write!(out, "      caller-dead outputs ({scope}{receipt_scope}): ")?;
     if summary.caller_dead.is_empty() {
         writeln!(out, "none proved (may be unknown)")?;
     } else {
@@ -243,7 +250,8 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
         callees.insert(delegated.callee);
     }
     let declared = if summary.declared { " [declared-contract]" } else { "" };
-    writeln!(out, "      delegated indexed accesses (via_call){declared}: callee sites, not local operations; through pointer cells R={} W={}",
+    let proved = if summary.proved_receipt { " [proved-receipt]" } else { "" };
+    writeln!(out, "      delegated indexed accesses (via_call){declared}{proved}: callee sites, not local operations; through pointer cells R={} W={}",
         totals[0], totals[1])?;
     for ((cell, cell_width, address_bits, offset, width), ([read, write], callees)) in fields {
         write!(out, "        pointer-cell {cell:#x}:bv{cell_width} field {} access=bv{width}", Offset(i128::from(offset)))?;

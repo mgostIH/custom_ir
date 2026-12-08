@@ -221,7 +221,8 @@ fn entry_reads_are_not_speculated_for_unobserved_or_clobbered_registers() -> Res
     }",
     )?;
     let l1 = canonicalize(&written)?;
-    assert_eq!((reads(&l1, 0, 5), reads(&l1, 1, 5), reads(&l1, 2, 5)), (0, 0, 1), "{l1}");
+    // No entry read is added, and the join's unused read observes nothing: cleanup drops it.
+    assert_eq!((reads(&l1, 0, 5), reads(&l1, 1, 5), reads(&l1, 2, 5)), (0, 0, 0), "{l1}");
     assert!(l1.blocks[2].params.is_empty(), "{l1}");
     assert_eq!(l1.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::WriteReg(..))).count(), 1, "{l1}");
 

@@ -203,6 +203,14 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         writeln!(out, "  known-caller evidence below (caller-dead outputs, caller arguments) was observed in rows that rest \
             on a declared body")?;
     }
+    if f.proved_receipt_here {
+        writeln!(out, "  proved-receipt: analysis of this function uses a receipt proved against its lifted code")?;
+    } else if f.proved_receipt {
+        writeln!(out, "  proved-receipt: analysis uses a receipt proved against the lifted code of a callee, directly or below")?;
+    }
+    if f.proved_receipt_callers {
+        writeln!(out, "  known-caller evidence below (caller-dead outputs, caller arguments) was observed in proved-receipt rows")?;
+    }
     if !f.returns.is_empty() {
         // A mode-fixed return is closed only for calls that establish its bit.
         let scope = f.returns_mode.map_or_else(|| "for any caller".to_owned(), |bit| {
@@ -445,6 +453,9 @@ impl Index {
             // A declared row says so once, above; an edge only its site qualifies says so here.
             if !f.declared && super::edge_declared(f, edge) {
                 write!(out, "{}", super::DECLARED_MARK)?;
+            }
+            if !f.proved_receipt && super::edge_proved_receipt(f, edge) {
+                write!(out, "{}", super::PROVED_RECEIPT_MARK)?;
             }
             writeln!(out)?;
         }

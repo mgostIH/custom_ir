@@ -907,6 +907,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
         })
         .map_err(|error| error.to_string())?;
     input.supplements.write_declared_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
+    input.supplements.write_proved_receipt_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
     if let Some(log)=input.supplements.summary {log.write_text(out,input.analysis).map_err(|e|e.to_string())?;}
     if let Some(contract) = match input.view {
         IrView::FactGuided => Some("core rules and definition facts from unconstrained entry"),
@@ -973,6 +974,7 @@ fn show_module(
             body.blocks.len()
         ).map_err(io_err)?;
         input.write_declared_dependencies(out, function, &effects[&function]).map_err(io_err)?;
+        input.write_proved_receipt_dependencies(out, function, &effects[&function]).map_err(io_err)?;
         if compare_saturation {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), target.rule_packs())?;

@@ -65,15 +65,39 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let elf = parse_elf(&elf_bytes)?;
     let query = options.index.index_out.is_some() || options.queries_elf()
         || options.project.as_ref().is_some_and(|p| !p.entries.is_empty());
-    let cartridge = (query || options.use_summaries).then(||ExecutableRom::new(&elf,&rom)).transpose()?;
+    let receipt_project = options.project.as_ref().filter(|p| options.export_ir.is_none()
+        && !options.use_summaries && !p.summaries.is_empty());
+    let cartridge = (query || options.use_summaries || receipt_project.is_some())
+        .then(|| ExecutableRom::new(&elf, &rom)).transpose()?;
+    let catalog = cartridge.as_ref().filter(|_| query || receipt_project.is_some()).map(|cart| cart.function_catalog());
+    if let Some(project) = receipt_project {
+        let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
+        let cartridge = cartridge.as_ref().expect("receipt requires matched image");
+        let catalog = catalog.as_ref().expect("receipt requires function extents");
+        let registers = (0..=arch_gba::T.0).map(ir_core::ast::RegId)
+            .filter_map(|reg| Some((reg, Target::Gba.register_width(reg)?)));
+        options.proved = ir_index::driver::proved_bodies(Some(project), &rom, Target::Gba.identity(), &AAPCS, frame,
+            registers, cartridge.readonly(), |entry, len| {
+                if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
+                    return Err(format!("receipt extent does not match executable ELF function {entry:?}"));
+                }
+                if !project.manifest.code.is_empty() && !project.admits_code(entry, len) {
+                    return Err(format!("receipt extent excluded by project code ranges at {entry:?}"));
+                }
+                rom_bytes(&rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
+            })?;
+    }
     let digest = if options.use_summaries {
         let project=options.project.as_ref().ok_or("--use-summaries requires --project")?;
         options.bound = Some(bind_summaries(project, &rom, cartridge.as_ref().expect("requested matched image"))?);
+        project.manifest.sha1.clone()
+    } else if let Some(project) = receipt_project {
         project.manifest.sha1.clone()
     } else { hex_digest(image_sha1(&rom)) };
     let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;
     if query {
         let cartridge = cartridge.as_ref().expect("queried matched image");
+        let catalog = catalog.as_ref().expect("queried function extents");
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()).map(|p| &p.entries);
         let mut queried = options.entries.clone();
         if let Some(extra) = project_entries {
@@ -93,7 +117,6 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         let aligned = assume_aligned_loads();
         let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &arch_gba::Gba };
         if options.index.index_out.is_some() {
-            let catalog = cartridge.function_catalog();
             let catalog_names: BTreeMap<_,_> = catalog.iter().map(|(&at,(name,_))|(at,name.clone())).collect();
             let roots = if options.queries_elf() {
                 let s = selection.as_ref().ok_or("no ELF entries selected")?;
@@ -118,6 +141,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             },
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),
+            starts: &|at| catalog.contains_key(&at),
         }, |address| cartridge.decode(address, lifter), true);
     }
     let validated;
@@ -381,6 +405,7 @@ impl<'a> Program<'a> {
             image: Image { mappings: &mappings, ..image },
             frame: FrameContract::AbiPrivateLocals,
             index,
+            starts: &|_| false,
         }, |address| self.decode(address, lifter), true)
     }
 }

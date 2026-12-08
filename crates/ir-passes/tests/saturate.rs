@@ -671,9 +671,10 @@ fn retains_faults_even_when_all_their_results_are_dead() -> Result<(), String> {
 }
 
 #[test]
-fn the_same_rules_simplify_real_arm_and_x86_lifts() -> Result<(), String> {
+fn canonical_cleanup_folds_real_arm_and_x86_self_xor() -> Result<(), String> {
     let w128 = Width::new(128).ok_or("invalid XMM width")?;
-    // ARM EOR r0,r0,r0 and SSE2 PXOR xmm0,xmm0.
+    // ARM EOR r0,r0,r0 and SSE2 PXOR xmm0,xmm0: canonical L1 neither computes
+    // the xor nor reads the register, and saturation has nothing left to fold.
     let cases: [(&dyn Lifter, _, _, _, _); 2] = [
         (
             &Gba,
@@ -701,21 +702,13 @@ fn the_same_rules_simplify_real_arm_and_x86_lifts() -> Result<(), String> {
         })?;
         let l0 = cfg::link(address, &BTreeMap::from([(address, unit)]))?;
         let l1 = canonicalize(&l0)?;
-        assert!(
-            l1.blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .any(|i| i.op == Op::Binary(Binary::Xor))
-        );
+        let computes = |f: &Function| {
+            f.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::Binary(Binary::Xor) || matches!(i.op, Op::ReadReg(r, _) if r == dst))
+        };
+        assert!(computes(&l0) && !computes(&l1), "{l1}");
         let mut optimized = l1.clone();
         saturate(&mut optimized)?;
-        assert!(
-            !optimized
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .any(|i| i.op == Op::Binary(Binary::Xor))
-        );
+        assert!(!computes(&optimized), "{optimized}");
         let mut expected = None;
         for f in [&l0, &l1, &optimized] {
             let mut ram = Ram {

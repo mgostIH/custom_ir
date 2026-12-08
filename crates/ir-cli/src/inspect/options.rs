@@ -39,7 +39,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 blocks; requires --format brief; not with --slice-only
   With --hardware, capture replay and bus correlation are separate from selected report views.
   A project can restrict report code/readonly bytes, not replay or the choice of trace roots.
-  The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).";
+  The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).
+  With --real and --project, exact unconditional proof receipts can replace analyzed bodies (proved-receipt).";
 
 
 
@@ -72,6 +73,7 @@ pub(super) struct Options {
     pub project: Option<ir_analysis::project::Project>,
     /// Built after image validation, shared by independent reports for that image.
     pub declared: OnceCell<Result<super::Declarations, String>>,
+    pub proved: ir_analysis::project::ProvedBodies,
     /// Explicit pokeemerald checkout; `--real` and `--hardware` otherwise read `POKEEMERALD_DIR`.
     pub checkout: Option<PathBuf>,
     pub use_summaries: bool,

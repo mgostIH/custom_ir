@@ -30,6 +30,7 @@ pub(super) fn simplify_tracked(
     let mut late_identities = false;
     loop {
         let cfg = Cfg::new(f);
+        let shared = super::cse::dominated(f, &cfg.order, &cfg.idom());
         let mut defs = definitions(f);
         let mut fresh = 0;
         // A late identity this scan exposed waits one round for the branch rewriter.
@@ -45,7 +46,7 @@ pub(super) fn simplify_tracked(
             continue;
         }
         let zero_copies = !changed_tests && normalize_addresses(f, &cfg);
-        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests && !zero_copies && !deferred {
+        if !eliminate_dead(f, &cfg, &defs, &mut fresh)? && !changed_tests && !zero_copies && !deferred && !shared {
             let merged = merge_jumps(f, &cfg, origins.as_deref_mut());
             let rebuilt = merged.then(|| Cfg::new(f));
             let cfg = rebuilt.as_ref().unwrap_or(&cfg);
@@ -68,15 +69,15 @@ struct Incoming {
     next: Option<usize>,
 }
 
-struct Cfg {
-    order: Vec<usize>,
+pub(super) struct Cfg {
+    pub(super) order: Vec<usize>,
     rank: Vec<usize>,
     heads: Vec<Option<usize>>,
     edges: Vec<Incoming>,
 }
 
 impl Cfg {
-    fn new(f: &Function) -> Self {
+    pub(super) fn new(f: &Function) -> Self {
         let n = f.blocks.len();
         let mut order = Vec::with_capacity(n);
         let mut rank = vec![usize::MAX; n];
@@ -115,6 +116,43 @@ impl Cfg {
 
     fn incoming(&self, block: usize) -> impl Iterator<Item = &Incoming> + Clone {
         std::iter::successors(self.heads[block], |&i| self.edges[i].next).map(|i| &self.edges[i])
+    }
+
+    /// Immediate dominators by block (the entry is its own; `usize::MAX` for an
+    /// unreachable block), by the iterative intersection over reverse postorder.
+    pub(super) fn idom(&self) -> Vec<usize> {
+        let mut idom = vec![usize::MAX; self.rank.len()];
+        idom[self.order[0]] = self.order[0];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &block in &self.order[1..] {
+                let mut next = usize::MAX;
+                for p in self.incoming(block) {
+                    if idom[p.source] == usize::MAX {
+                        continue;
+                    }
+                    next = if next == usize::MAX { p.source } else { self.common(&idom, p.source, next) };
+                }
+                if next != idom[block] {
+                    idom[block] = next;
+                    changed = true;
+                }
+            }
+        }
+        idom
+    }
+
+    fn common(&self, idom: &[usize], mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            while self.rank[a] > self.rank[b] {
+                a = idom[a];
+            }
+            while self.rank[b] > self.rank[a] {
+                b = idom[b];
+            }
+        }
+        a
     }
 }
 
@@ -219,6 +257,18 @@ fn late_identity(i: &Inst) -> Option<&Operand> {
         (Op::Adc, [a, b, carry]) if is_zero(carry) && is_zero(b) => Some(a),
         (Op::Adc, [a, b, carry]) if is_zero(carry) && is_zero(a) => Some(b),
         (Op::Sbb, [a, b, borrow]) if is_zero(borrow) && is_zero(b) => Some(a),
+        _ => None,
+    }
+}
+
+/// `xor x, x`, `sub x, x`, `sbb x, x, 0` and a comparison of a value with
+/// itself: the first result's constant (any further result is zero).
+fn self_constant(i: &Inst) -> Option<u64> {
+    use Binary::*;
+    match (&i.op, i.args.as_slice()) {
+        (Op::Binary(Xor | Sub | Ne | ULt | SLt) | Op::LaneMap { op: Xor | Sub, .. }, [a, b]) if a == b => Some(0),
+        (Op::Binary(Eq | ULe | SLe), [a, b]) if a == b => Some(1),
+        (Op::Sbb, [a, b, borrow]) if a == b && is_zero(borrow) => Some(0),
         _ => None,
     }
 }
@@ -337,6 +387,11 @@ fn propagate(
                 _ => {
                     if let Some(a) = copy_source(i, defs) {
                         aliases.insert(i.results[0].id, a.clone());
+                    } else if let Some(first) = self_constant(i) {
+                        for (n, r) in i.results.iter().enumerate() {
+                            let value = if n == 0 { first } else { 0 };
+                            aliases.insert(r.id, Operand::Imm(Bits::from_u64(r.width, value)));
+                        }
                     } else if let Some(a) = late_identity(i).filter(|_| late) {
                         aliases.insert(i.results[0].id, a.clone());
                         for flag in &i.results[1..] {

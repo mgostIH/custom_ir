@@ -34,6 +34,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|dossier | --dossier]
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
                      The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
+                     Exact project receipts replace analyzed bodies separately (labeled proved-receipt).\n\
                      --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --rom and a project with code and immutable-boot-ranges.\n\
                      --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
@@ -57,6 +58,7 @@ struct Scan<'a> {
     rom: Option<&'a image::Image>,
     frame: FrameContract,
     bound: Option<&'a ir_analysis::project::BoundSummaries>,
+    proved: &'a ir_analysis::project::ProvedBodies,
     index: Option<&'a brief::CalleeIndex>,
 }
 
@@ -192,12 +194,18 @@ fn inspect(
         return Err("standalone IR export cannot encode a declared body assumption".into());
     }
     let mut declared_contracts = Vec::new();
-    let bodies = driver::declared_bodies(scan.project.filter(|_| output.export_ir.is_none()), &O32,
+    let mut bodies = driver::declared_bodies(scan.project.filter(|_| output.export_ir.is_none()), &O32,
         &register_width, &mut declared_contracts)?;
-    let d = if let Some(project) = scan.project {
+    for (&entry, body) in &scan.proved.bodies {
+        bodies.entry(entry).or_insert_with(|| body.clone());
+    }
+    let mut proved_receipt_contracts = Vec::new();
+    driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
+    let mut d = if let Some(project) = scan.project {
         project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
-            |_, at| decode(at), None, &bodies)?
+            |_, at| decode(at), None, &bodies, ir_analysis::discover::Tails { contract: scan.frame, ..ir_analysis::discover::Tails::REFUSED })?
     } else { scan.discover(roots, limits, &mut decode)? };
+    d.mark_proved_receipts(scan.proved.receipts.keys().copied());
     let frame = scan.frame;
     let view = output.view;
     let support=ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
@@ -208,6 +216,7 @@ fn inspect(
     }
     let supplements = ir_report::dossier::Supplements {
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
+        proved_receipt_contracts: &proved_receipt_contracts, proved_receipts: Some(&scan.proved.receipts),
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
         summary: prepared.summary.as_ref(),
         ..Default::default()
@@ -531,17 +540,21 @@ pub fn run(
         mappings: std::slice::from_ref(&mapping),
         readonly: subranges.as_deref().or(readonly.as_deref()).unwrap_or(base_readonly),
     };
+    let bytes = match &boot { Boot::Fixture(bytes) => bytes.as_slice(), Boot::Rom(rom) => rom.normalized.as_slice() };
+    let fetch = |addr: Address, len: u64| {
+        let end = code_end(code, addr).ok_or("summary entry is not in mapped executable N64 code")?;
+        if len > end - addr.pc || !len.is_multiple_of(4) { return Err("N64 summary exceeds mapped code span".into()); }
+        let offset = addr.pc.checked_sub(mapping.guest.pc).and_then(|n| mapping.file_offset.checked_add(n))
+            .and_then(|n| usize::try_from(n).ok()).ok_or("N64 summary mapping overflow")?;
+        bytes.get(offset..).and_then(|b| b.get(..usize::try_from(len).ok()?)).ok_or_else(|| "N64 summary bytes unavailable".into())
+    };
     let bound = if use_summaries {
-        let project=project.ok_or("summary projection requires a project")?;
-        let bytes=match &boot {Boot::Fixture(bytes)=>bytes.as_slice(),Boot::Rom(rom)=>rom.normalized.as_slice()};
-        Some(project.bind_summaries(bytes,"mips","o32",&O32,|addr,len| {
-            let end=code_end(code,addr).ok_or("summary entry is not in mapped executable N64 code")?;
-            if len>end-addr.pc || !len.is_multiple_of(4) {return Err("N64 summary exceeds mapped code span".into());}
-            let offset=addr.pc.checked_sub(mapping.guest.pc).and_then(|n|mapping.file_offset.checked_add(n))
-                .and_then(|n|usize::try_from(n).ok()).ok_or("N64 summary mapping overflow")?;
-            bytes.get(offset..).and_then(|b|b.get(..usize::try_from(len).ok()?)).ok_or_else(||"N64 summary bytes unavailable".into())
-        })?)
-    } else {None};
+        Some(project.ok_or("summary projection requires a project")?.bind_summaries(bytes, "mips", "o32", &O32, fetch)?)
+    } else { None };
+    let registers = (0..=arch_mips::FCSR.0).map(ir_core::ast::RegId)
+        .filter_map(|reg| Some((reg, register_width(reg)?)));
+    let proved = driver::proved_bodies(project.filter(|_| !use_summaries && output.export_ir.is_none()),
+        bytes, ("mips", "o32"), &O32, frame, registers, image.readonly, fetch)?;
     let matched = index_file.map(|path| -> Result<_, Box<dyn Error>> {
         Ok(brief::CalleeIndex::read(std::io::BufReader::new(fs::File::open(path)?),
             image.digest.ok_or("index requires image digest")?, "mips", "o32")?)
@@ -554,7 +567,7 @@ pub fn run(
             || range_key.as_deref().is_some_and(|key| !snapshot.has_contract(key))) {
         return Err("snapshot immutable boot ranges differ from the live view".into());
     }
-    let scan = Scan { image, project, rom, frame, bound:bound.as_ref(), index: matched.as_ref() };
+    let scan = Scan { image, project, rom, frame, bound: bound.as_ref(), proved: &proved, index: matched.as_ref() };
     let mut roots = vec![root];
     if let Some(project) = project && (entry.is_none() || index.index_out.is_some()) {
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));
@@ -611,17 +624,25 @@ pub fn run(
         let single = Limits { max_functions: 1, ..limits };
         let mut build = index.build_options(frame, &mut contracts)?;
         let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
+        driver::proved_receipt_contracts(&proved, &mut contracts);
         let header = Header { sha1: digest.clone().ok_or("missing index image digest")?, isa: "mips".to_owned(), abi: "o32".to_owned(),
             view: "canonical_discovery_l1".to_owned(), contracts };
         driver::header_preflight(&header, project)?;
         build.declared = (!declared.is_empty()).then_some(&declared);
+        build.proved = (!proved.bodies.is_empty()).then_some(&proved.bodies);
         let load = |root| {
-            let d = scan.discover(&[root], single, |addr| {
+            let mut decoder = |addr| {
                 let started = load_started.map(|_| Instant::now());
                 let result = decode(addr);
                 timing.decode_us = timing.decode_us.saturating_add(started.map_or(0, |t| micros(t.elapsed())));
                 result
-            })?;
+            };
+            let d = if let Some(project) = project {
+                project.discover_with_declared(&[root], &O32, image.readonly, single, |_, a| decoder(a),
+                    None, &proved.bodies, ir_analysis::discover::Tails { contract: frame, ..ir_analysis::discover::Tails::REFUSED })?
+            } else {
+                scan.discover(&[root], single, decoder)?
+            };
             timing.canonical_us = timing.canonical_us.saturating_add(micros(d.canonical_time));
             Ok(d)
         };

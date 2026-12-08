@@ -32,7 +32,18 @@ struct RegisterValue {
     // Branch facts can refine the current version while this alias dominates.
     alias: Option<ValueId>,
 }
-type Refinements = [Option<(ValueId, AbsVal)>; 4];
+/// Edge facts: the tested condition, both compared operands, a widened flag
+/// test, then the facts [`ValueAnalysis::derive`] infers from them.
+type Refinements = [Option<(ValueId, AbsVal)>; FACT_SLOTS];
+const FACT_SLOTS: usize = 16;
+const NO_FACTS: Refinements = [None; FACT_SLOTS];
+/// Recomputed definitions per edge, for its facts' users and for its arguments.
+const DERIVE_STEPS: usize = 32;
+/// Definitions recomputed below an edge argument.
+const PULL_DEPTH: usize = 6;
+/// A projection's source operand, the known-zero and known-one bits the
+/// projected value fixes in it, and the unsigned bounds it gives it.
+type Projection<'a> = (&'a Operand, u64, u64, Option<(u64, u64)>);
 
 #[derive(Clone, Debug, Default)]
 struct State {
@@ -48,6 +59,11 @@ struct EntryStackPointer {
     value: AbsVal,
 }
 
+/// Whether the callee of a call keeps a register. For the stack pointer under
+/// an ABI whose return pops (`call_return_stack_adjust != 0`), frame recovery
+/// reads a proof as: the callee's returns advance it by exactly that
+/// adjustment; the value analysis reads every proof as an unchanged version,
+/// so no proof it receives claims such a stack pointer.
 pub(crate) type Preserves<'a> = dyn Fn(&Term, RegId) -> bool + 'a;
 /// Callee return summaries by direct call site.
 pub(crate) trait Returns {
@@ -195,6 +211,67 @@ impl Site {
     }
 }
 
+/// The total pure instructions reading each value, as `(block, instruction)`
+/// sites in program order: `sites[start..start + len]` for `index[id]`.
+#[derive(Debug, Default)]
+struct Users {
+    index: FxHashMap<ValueId, (usize, usize)>,
+    sites: Vec<(usize, usize)>,
+}
+
+impl Users {
+    fn new(f: &Function, budget: &mut Budget) -> Result<Self, String> {
+        let reads = || f.blocks.iter().enumerate().flat_map(|(block, b)| {
+            b.insts.iter().enumerate().filter(|(_, i)| i.op.is_total_pure()).flat_map(move |(index, i)| {
+                i.args.iter().filter_map(move |arg| match arg {
+                    Operand::Value(id) => Some((*id, (block, index))),
+                    Operand::Imm(_) => None,
+                })
+            })
+        });
+        let mut index = FxHashMap::<ValueId, (usize, usize)>::default();
+        for (id, _) in reads() {
+            index.entry(id).or_default().1 += 1;
+        }
+        budget.spend(index.len())?;
+        let mut start = 0;
+        for (first, len) in index.values_mut() {
+            *first = start;
+            start += std::mem::take(len);
+        }
+        budget.spend(start)?;
+        let mut sites = vec![(0, 0); start];
+        for (id, site) in reads() {
+            let (first, len) = index.get_mut(&id).expect("counted above");
+            sites[*first + *len] = site;
+            *len += 1;
+        }
+        Ok(Self { index, sites })
+    }
+
+    fn of(&self, id: ValueId) -> &[(usize, usize)] {
+        self.index.get(&id).map_or(&[], |&(first, len)| &self.sites[first..first + len])
+    }
+}
+
+/// Record `value` for `id` on an edge, replacing an earlier fact for it. A
+/// fact with no free slot left is dropped, which only loses precision.
+fn set_fact(facts: &mut Refinements, id: ValueId, value: AbsVal) {
+    if let Some(slot) = facts.iter_mut().flatten().find(|(key, _)| *key == id) {
+        slot.1 = value;
+    } else if let Some(slot) = facts.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some((id, value));
+    }
+}
+
+/// Bits `0..width` set (all for a width of 64 bits or more).
+fn width_mask(width: Width) -> u64 {
+    match width.bits() {
+        64.. => u64::MAX,
+        bits => (1 << bits) - 1,
+    }
+}
+
 #[derive(Debug)]
 pub struct ValueAnalysis {
     definitions: FxHashMap<ValueId, (Width, Site)>,
@@ -207,6 +284,7 @@ pub struct ValueAnalysis {
     /// Full scalar copies only: the store dominates the reload, the bytes are
     /// private and aligned, and neither representation nor endianness changes.
     pub(crate) spill_copies: FxHashMap<ValueId, ValueId>,
+    users: Users,
 }
 
 impl ValueAnalysis {
@@ -227,7 +305,7 @@ impl ValueAnalysis {
     pub fn reachable_edge(&self, f: &Function, from: BlockId, index: usize) -> bool {
         let block = from.0 as usize;
         !self.ended[block] && self.exits[block].as_ref().is_some_and(|env| {
-            self.outgoing(f, &f.blocks[block], env).nth(index).is_some_and(|(_, guard)| guard.is_some())
+            self.outgoing(f, block, env).nth(index).is_some_and(|(_, guard)| guard.is_some())
         })
     }
 
@@ -241,20 +319,20 @@ impl ValueAnalysis {
     /// `None` if the block is unreachable or the register version is untracked.
     pub fn register(&self, block: BlockId, reg: RegId) -> Option<AbsVal> {
         let state = self.exits.get(block.0 as usize)?.as_ref()?;
-        Some(self.register_value(&state.values, *state.registers.get(&reg)?, &[None; 4]))
+        Some(self.register_value(&state.values, *state.registers.get(&reg)?, &NO_FACTS))
     }
 
     /// Tracked registers at a reachable block terminator, in no particular order.
     pub fn registers(&self, block: BlockId) -> impl Iterator<Item = (RegId, AbsVal)> + '_ {
         self.exits.get(block.0 as usize).and_then(Option::as_ref).into_iter().flat_map(move |state| {
-            state.registers.iter().map(|(&reg, &value)| (reg, self.register_value(&state.values, value, &[None; 4])))
+            state.registers.iter().map(|(&reg, &value)| (reg, self.register_value(&state.values, value, &NO_FACTS)))
         })
     }
 
     /// Full scalar value at this exact point, before a call clobbers registers.
     pub(crate) fn register_constant(&self, block: BlockId, reg: RegId) -> Option<(Width, u64)> {
         let state = self.exits.get(block.0 as usize)?.as_ref()?;
-        let value = self.register_value(&state.values, *state.registers.get(&reg)?, &[None; 4]);
+        let value = self.register_value(&state.values, *state.registers.get(&reg)?, &NO_FACTS);
         Some((value.width(), singleton(value)?))
     }
 
@@ -399,7 +477,154 @@ impl ValueAnalysis {
         Some((widened, flag, equal == (literal == 1)))
     }
 
-    fn branch(&self, f: &Function, env: &State, cond: &Operand, truth: bool) -> Option<Guard> {
+    /// What the branch out of `from` establishes on the edge where `cond`
+    /// is `truth` (passing `args`), and what follows from it; `None` if the
+    /// edge is infeasible.
+    fn branch(&self, f: &Function, from: usize, env: &State, cond: &Operand, truth: bool, args: &[Operand]) -> Option<Guard> {
+        let mut guard = self.tested(f, env, cond, truth)?;
+        if guard.values.iter().any(Option::is_some) {
+            self.derive(f, from, &env.values, &mut guard.values, args)?;
+        }
+        Some(guard)
+    }
+
+    /// Facts implied by an edge's tested facts. A masked, extended or
+    /// truncated operand's known bits and bounds go back to its source; the
+    /// total pure definitions available where `from` ends (in a block that
+    /// dominates it) are recomputed from refined operands; and each edge
+    /// argument computed before the branch (a `cmov`) is recomputed from its
+    /// operands, a few definitions deep. Each fact is a sound value on the
+    /// edge, so an empty intersection with the source state proves the edge
+    /// infeasible: `None`. Facts are visited once in order; a later
+    /// tightening of a visited one is kept but not propagated again.
+    fn derive(&self, f: &Function, from: usize, env: &Env, facts: &mut Refinements, edge: &[Operand]) -> Option<()> {
+        let current = |facts: &Refinements, arg: &Operand| self.refined(env, arg, facts);
+        // Tested facts can leave holes; new facts fill the first free slot, after every visited one.
+        facts.sort_unstable_by_key(Option::is_none);
+        // Slots are few: the sources of tested operands first, then the edge's
+        // own arguments, then whatever else the users of those facts compute.
+        let mut next = 0;
+        while next < FACT_SLOTS {
+            let Some((id, value)) = facts[next] else { break };
+            next += 1;
+            if let Some(inst) = self.instruction(f, &Operand::Value(id))
+                && let Some((source, zero, one, bounds)) = self.projected(inst, value, |arg| singleton(current(facts, arg)))
+            {
+                let prior = current(facts, source);
+                let mut refined = prior.restrict_known_bits(zero, one)?;
+                if let Some((low, high)) = bounds {
+                    refined = refined.restrict_unsigned(low, high)?;
+                }
+                if refined != prior && let Operand::Value(source) = source {
+                    set_fact(facts, *source, refined);
+                }
+            }
+        }
+        let mut steps = DERIVE_STEPS;
+        let mut results = Vec::new();
+        for arg in edge {
+            if let Operand::Value(id) = arg
+                && overridden(*id, facts).is_none()
+            {
+                let prior = current(facts, arg);
+                let pulled = self.pulled(f, from, env, facts, arg, PULL_DEPTH, &mut steps, &mut results)?;
+                if pulled != prior {
+                    set_fact(facts, *id, pulled);
+                }
+            }
+        }
+        let mut steps = DERIVE_STEPS;
+        let mut args = Vec::new();
+        let mut next = 0;
+        'facts: while next < FACT_SLOTS {
+            let Some((id, _)) = facts[next] else { break };
+            next += 1;
+            for &(block, index) in self.users.of(id) {
+                if steps == 0 {
+                    break 'facts;
+                }
+                if !self.dominates(block, from) {
+                    continue;
+                }
+                steps -= 1;
+                let inst = &f.blocks[block].insts[index];
+                args.clear();
+                args.extend(inst.args.iter().map(|arg| current(facts, arg)));
+                transfer_into(&inst.op, &args, &inst.results, &mut results);
+                for (result, &computed) in inst.results.iter().zip(&results) {
+                    let prior = current(facts, &Operand::Value(result.id));
+                    let refined = prior.intersect(computed)?;
+                    if refined != prior {
+                        set_fact(facts, result.id, refined);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// `arg` on an edge out of `from` under `facts`: a total pure definition
+    /// in a block dominating `from` is recomputed from its operands, `depth`
+    /// definitions deep, and intersected with its value there. `None` if the
+    /// two are disjoint (the edge is infeasible).
+    #[expect(clippy::too_many_arguments, reason = "one recursive evaluation and its shared budget and buffer")]
+    fn pulled(
+        &self, f: &Function, from: usize, env: &Env, facts: &Refinements, arg: &Operand, depth: usize,
+        steps: &mut usize, results: &mut Vec<AbsVal>,
+    ) -> Option<AbsVal> {
+        let prior = self.refined(env, arg, facts);
+        let Operand::Value(id) = arg else { return Some(prior) };
+        let Site::Instruction(block, index) = self.definitions[id].1 else { return Some(prior) };
+        let inst = &f.blocks[block].insts[index];
+        if depth == 0 || *steps == 0 || overridden(*id, facts).is_some() || !inst.op.is_total_pure()
+            || inst.args.len() > 3 || !self.dominates(block, from)
+        {
+            return Some(prior);
+        }
+        *steps -= 1;
+        let mut args = [prior; 3];
+        for (slot, arg) in args.iter_mut().zip(&inst.args) {
+            *slot = self.pulled(f, from, env, facts, arg, depth - 1, steps, results)?;
+        }
+        transfer_into(&inst.op, &args[..inst.args.len()], &inst.results, results);
+        let output = inst.results.iter().position(|r| r.id == *id).expect("the defining instruction binds the value");
+        prior.intersect(results[output])
+    }
+
+    /// For a result `value` of an `and` with a mask known on the edge
+    /// (`constant`), a zero extension, or a bit-field projection (`extract` at
+    /// any offset, `trunc`) of a value of at most 64 bits: the source operand,
+    /// the known-zero and known-one bits that value fixes in it, and unsigned bounds.
+    fn projected<'a>(&self, inst: &'a Inst, value: AbsVal, constant: impl Fn(&Operand) -> Option<u64>) -> Option<Projection<'a>> {
+        let (zero, one) = value.known_bits()?;
+        let width = |arg: &Operand| match arg {
+            Operand::Value(id) => self.definitions[id].0,
+            Operand::Imm(bits) => bits.width(),
+        };
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::Binary(Binary::And), [a, b]) if width(a).bits() <= 64 => {
+                let (source, mask) = match (constant(a), constant(b)) {
+                    (_, Some(mask)) if matches!(a, Operand::Value(_)) => (a, mask),
+                    (Some(mask), _) if matches!(b, Operand::Value(_)) => (b, mask),
+                    _ => return None,
+                };
+                Some((source, zero & mask, one & mask, None))
+            }
+            (Op::ZExt(_), [source @ Operand::Value(id)]) => {
+                let (low, high) = value.unsigned()?;
+                let wide = width_mask(self.definitions[id].0);
+                Some((source, zero & wide, one & wide, Some((low, high.min(wide)))))
+            }
+            (Op::Trunc(_) | Op::Extract { .. }, [source @ Operand::Value(_)]) if width(source).bits() <= 64 => {
+                let lo = if let Op::Extract { lo, .. } = inst.op { u32::from(lo) } else { 0 };
+                let field = width_mask(value.width());
+                Some((source, (zero & field) << lo, (one & field) << lo, None))
+            }
+            _ => None,
+        }
+    }
+
+    fn tested(&self, f: &Function, env: &State, cond: &Operand, truth: bool) -> Option<Guard> {
         let State { values, relations, .. } = env;
         let id = |operand: &Operand| match operand {
             Operand::Value(id) => Some(*id),
@@ -408,11 +633,8 @@ impl ValueAnalysis {
         let bit = u64::from(truth);
         let prior = self.value(values, cond);
         let value = prior.restrict_unsigned(bit, bit)?;
-        let mut guard = Guard {
-            values: [fact(cond, prior, value), None, None, None],
-            relation: None,
-            tested: [None, None, id(cond), None],
-        };
+        let mut guard = Guard { relation: None, tested: [None, None, id(cond), None], ..Guard::default() };
+        guard.values[0] = fact(cond, prior, value);
         let Some(test) = self.instruction(f, cond) else {
             return Some(guard);
         };
@@ -477,12 +699,13 @@ impl ValueAnalysis {
     fn outgoing<'a>(
         &'a self,
         f: &'a Function,
-        body: &'a Block,
+        block: usize,
         env: &'a State,
     ) -> impl Iterator<Item = (&'a Edge, Option<Guard>)> {
+        let body = &f.blocks[block];
         body.term.edges().enumerate().map(move |(index, edge)| {
             let facts = match &body.term {
-                Term::BranchIf { cond, .. } => self.branch(f, env, cond, index == 0),
+                Term::BranchIf { cond, .. } => self.branch(f, block, env, cond, index == 0, &edge.args),
                 Term::Jump(_) | Term::Call { .. } => Some(Guard::default()),
                 Term::Return(_) | Term::IndirectJump { .. } | Term::TrapExit(_) => {
                     unreachable!("terminal exit has no CFG successors")
@@ -511,7 +734,7 @@ impl ValueAnalysis {
                     let id = inst.results[0].id;
                     let mut value = registers.get(&reg).filter(|v| v.value.width() == width).map_or_else(
                         || AbsVal::top(width),
-                        |&known| self.register_value(values, known, &[None; 4]),
+                        |&known| self.register_value(values, known, &NO_FACTS),
                     );
                     if let Some(&known) = assumptions.stack_reads.and_then(|reads| reads.get(&id)) {
                         value = value.intersect(known).unwrap_or(known);
@@ -1101,7 +1324,7 @@ pub(crate) fn return_values(
                 None => found,
             });
         }
-        let at_exit = |value: RegisterValue| ranges.register_value(&state.values, value, &[None; 4]);
+        let at_exit = |value: RegisterValue| ranges.register_value(&state.values, value, &NO_FACTS);
         if let Some(prior) = &mut joined {
             prior.retain(|reg, value| {
                 let Some(next) = state.registers.get(reg).map(|&next| at_exit(next))
@@ -1352,6 +1575,7 @@ fn analyze_with_budget(
         exits: vec![None; n],
         ended: (0..n).map(|block| assumptions.ends_for_good(f, block)).collect(),
         spill_copies: FxHashMap::default(),
+        users: Users::new(f, &mut budget)?,
     };
     let mut entries = vec![None; n];
     entries[0] = Some(assumptions.entry());
@@ -1371,7 +1595,7 @@ fn analyze_with_budget(
         let body = &f.blocks[block];
         analysis.evaluate(body, &mut env, &mut scratch, &mut budget, assumptions)?;
 
-        for (edge, guard) in analysis.outgoing(f, body, &env) {
+        for (edge, guard) in analysis.outgoing(f, block, &env) {
             budget.spend(1)?;
             let Some(guard) = guard else { continue };
             if assumptions.ends_for_good(f, block) { continue; }
@@ -1452,7 +1676,7 @@ fn narrow(
         let Some(env) = &analysis.exits[block] else {
             continue;
         };
-        for (edge, guard) in analysis.outgoing(f, &f.blocks[block], env) {
+        for (edge, guard) in analysis.outgoing(f, block, env) {
             budget.spend(1)?;
             let Some(guard) = guard else { continue };
             if assumptions.ends_for_good(f, block) { continue; }
@@ -1633,7 +1857,8 @@ mod tests {
             assert_eq!(at(&values, 2, f.params[0].id).unsigned(), Some(no), "{test}");
         }
 
-        // The inverse of `zext arbitrary-byte != 0` is not that the byte is 1.
+        // The inverse of `zext arbitrary-byte != 0` is not that the byte is 1,
+        // only that it is not zero.
         let f = parse(
             "fn @not_a_flag(%x: bv8) -> () {
             entry:
@@ -1649,8 +1874,114 @@ mod tests {
         let values = analyze(&f)?;
         assert_eq!(
             at(&values, 1, f.params[0].id).unsigned(),
-            Some((0, 255))
+            Some((1, 255))
         );
+        Ok(())
+    }
+
+    /// `(x & 0xfe00) == 0x4000` fixes bits 9..16 of `x` on the equal edge,
+    /// and a value computed from `x` before the branch follows.
+    #[test]
+    fn a_masked_equality_fixes_the_source_bits_and_its_earlier_users() -> Result<(), String> {
+        let f = parse(
+            "fn @flag(%x: bv32) -> () {
+            entry:
+                %wide: bv64 = zext[bv64] %x
+                %small: bv1 = ult %x, 0x10000:bv32
+                br_if %small, test, out
+            test:
+                %high: bv32 = and %x, 0xfe00:bv32
+                %other: bv1 = ne %high, 0x4000:bv32
+                br_if %other, out, inside
+            inside:
+                %off: bv64 = add %wide, 0xffffffffffffc000:bv64
+                ret
+            out:
+                ret
+            }",
+        )?;
+        let values = analyze(&f)?;
+        assert_eq!(at(&values, 2, f.params[0].id).unsigned(), Some((0x4000, 0x41ff)));
+        let off = f.blocks[2].insts[0].results[0].id;
+        assert_eq!(at(&values, 2, off).unsigned(), Some((0, 0x1ff)));
+        Ok(())
+    }
+
+    /// A `cmov` lifts as a branch whose edge argument was computed before it:
+    /// the argument is recomputed under the edge's bound.
+    #[test]
+    fn an_edge_argument_computed_before_the_branch_takes_its_bound() -> Result<(), String> {
+        let f = parse(
+            "fn @select(%x: bv32) -> () {
+            entry:
+                %w: bv64 = zext[bv64] %x
+                %twice: bv64 = shl %w, 1:bv64
+                %three: bv64 = add %w, %twice
+                %scaled: bv64 = shl %three, 3:bv64
+                %address: bv64 = add %scaled, 0x200468:bv64
+                %inside: bv1 = ult %x, 16:bv32
+                br_if %inside, join(%address), join(0:bv64)
+            join(%p: bv64):
+                ret
+            }",
+        )?;
+        let values = analyze(&f)?;
+        let p = f.blocks[1].params[0].id;
+        assert_eq!(at(&values, 1, p).unsigned(), Some((0, 0x200468 + 15 * 24)));
+        // Unrefined, the argument spans the whole 32-bit index.
+        let address = f.blocks[0].insts[4].results[0].id;
+        assert_eq!(at(&values, 0, address).unsigned(), Some((0x200468, 0x200468 + 0xffff_ffff * 24)));
+        Ok(())
+    }
+
+    /// Facts that contradict a value computed before the branch prove the edge infeasible.
+    #[test]
+    fn derived_facts_that_contradict_the_source_close_the_edge() -> Result<(), String> {
+        let f = parse(
+            "fn @dead(%x: bv8) -> () {
+            entry:
+                %low: bv1 = ult %x, 0x10:bv8
+                br_if %low, test, out
+            test:
+                %high: bv8 = and %x, 0xf0:bv8
+                %set: bv1 = eq %high, 0x30:bv8
+                br_if %set, never, out
+            never:
+                ret
+            out:
+                ret
+            }",
+        )?;
+        let values = analyze(&f)?;
+        assert!(!values.reachable(BlockId(2)));
+        assert!(values.reachable(BlockId(3)));
+        Ok(())
+    }
+
+    /// A tested bit field fixes those bits of its source at their offset, and
+    /// a mask the edge knows as one constant counts as a constant mask.
+    #[test]
+    fn bit_fields_and_computed_masks_fix_their_source_bits() -> Result<(), String> {
+        let f = parse(
+            "fn @fields(%x: bv16, %y: bv8) -> () {
+            entry:
+                %high: bv8 = extract[8, bv8] %x
+                %is: bv1 = eq %high, 0x12:bv8
+                br_if %is, field, out
+            field:
+                %mask: bv8 = shl 0x0f:bv8, 4:bv8
+                %masked: bv8 = and %y, %mask
+                %three: bv1 = eq %masked, 0x30:bv8
+                br_if %three, both, out
+            both:
+                ret
+            out:
+                ret
+            }",
+        )?;
+        let values = analyze(&f)?;
+        assert_eq!(at(&values, 1, f.params[0].id).unsigned(), Some((0x1200, 0x12ff)));
+        assert_eq!(at(&values, 2, f.params[1].id).known_bits().map(|(zero, one)| (zero & 0xf0, one & 0xf0)), Some((0xc0, 0x30)));
         Ok(())
     }
 

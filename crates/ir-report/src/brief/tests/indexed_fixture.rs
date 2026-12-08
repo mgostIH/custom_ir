@@ -375,8 +375,9 @@ fn folded_computed_jump_does_not_match_its_predicated_fallthrough() -> TestResul
     let bx = Address { pc: entry.pc + 4, ..entry };
     let limits = Limits { max_functions: 1, ..Limits::default() };
     let discovery = ir_analysis::discover::discover(&[entry], &AAPCS, &[], limits, |address| {
-        let word: u32 = if address == entry { 0xe3a0_3001 } // mov r3, #1
-            else if address == bx { 0x112f_ff13 } // bxne r3
+        // The return address is overwritten: a jump, not a tail call.
+        let word: u32 = if address == entry { 0xe3a0_e001 } // mov lr, #1
+            else if address == bx { 0x112f_ff1e } // bxne lr
             else { return Ok(None); };
         Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
     }, None)?;

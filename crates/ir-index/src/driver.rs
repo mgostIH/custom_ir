@@ -1,7 +1,7 @@
 //! Shared index file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
 use super::{Index, query::{Direction, QueryOptions, WitnessOptions}};
 use crate::HardwareLookup;
-use ir_analysis::project::{Annotations, FunctionAnnotation, Project};
+use ir_analysis::{frame::FrameContract, project::{Annotations, FunctionAnnotation, Project, ProvedBodies}};
 use crate::whole::RunProfile;
 use flate2::{Compression, write::GzEncoder};
 use serde::Serialize;
@@ -80,6 +80,32 @@ pub fn declared_bodies(
         }));
     }
     Ok(bodies)
+}
+
+/// Bind exact receipts through the target loader's independently admitted
+/// image, executable extents and immutable mappings. A rejected receipt is an
+/// error, not a silently omitted body.
+#[allow(clippy::too_many_arguments)]
+pub fn proved_bodies<'a>(
+    project: Option<&Project>, image: &'a [u8], identity: (&str, &str), abi: &arch_common::Abi<'_>, frame: FrameContract,
+    registers: impl IntoIterator<Item = (ir_core::ast::RegId, ir_core::ast::Width)>,
+    readonly: &'a [(u64, &'a [u8])],
+    fetch: impl FnMut(ir_core::provenance::Address, u64) -> Result<&'a [u8], String>,
+) -> Result<ProvedBodies, String> {
+    let Some(project) = project.filter(|p| !p.summaries.is_empty()) else { return Ok(ProvedBodies::default()) };
+    project.proved_bodies(image, identity.0, identity.1, abi, frame, registers, readonly, fetch)
+}
+
+/// Store receipt evidence independently from all declarations.
+pub fn proved_receipt_contracts(proved: &ProvedBodies, contracts: &mut Vec<String>) {
+    if proved.receipts.is_empty() { return; }
+    contracts.push(crate::whole::PROVED_RECEIPT_CONTRACT.to_owned());
+    contracts.extend(proved.receipts.iter().map(|(&entry, digest)| {
+        let stack = proved.private_stack.get(&entry).map_or_else(String::new, |bytes| {
+            format!("; frame=AbiPrivateLocals ({bytes} bytes below entry SP)")
+        });
+        format!("{}{}: SHA-1 {digest}{stack}", crate::whole::PROVED_RECEIPT_PREFIX, ir_analysis::Pc::from(entry))
+    }));
 }
 
 /// Fails, before an index build, where `header` with the project's

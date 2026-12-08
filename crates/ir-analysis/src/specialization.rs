@@ -909,6 +909,7 @@ pub fn footprints(
             // interface and return values from the generic one: whatever
             // that rests on, so does the caller.
             summary.declared |= generic.declared;
+            summary.proved_receipt |= generic.proved_receipt;
             built.insert(key, summary);
         }
     }

@@ -591,7 +591,7 @@ fn computed_link_leaf_dispatches_into_its_caller_without_decoding_inline_data() 
                 return Ok(None);
             };
             Gba.lift(Window { address, bytes: &rom[offset..last] }).map(Some)
-        }, None)
+        }, None, ir_analysis::discover::Tails::REFUSED)
     };
     let found = discover(&[entry], ROM, &[(ARM_BASE, ROM)])?;
     let targets = [0x85c, 0x868, 0x872, 0x87a, 0x882, 0x88a, 0x894, 0x89e]
@@ -658,7 +658,7 @@ fn a_declared_leaf_is_never_expanded_into_its_caller() -> Result<(), String> {
                 else if scope == leaf && (0x8d8..0x8ea).contains(&offset) { 0x8ea }
                 else { return Ok(None) };
             Gba.lift(Window { address, bytes: &ROM[offset..last] }).map(Some)
-        }, None)?;
+        }, None, ir_analysis::discover::Tails::REFUSED)?;
     let body = &found.functions[&entry];
     assert!(body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })), "the call to the declared leaf stays a call");
     assert!(!body.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().enumerate().any(|(i, _)| {

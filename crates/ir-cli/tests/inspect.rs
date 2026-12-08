@@ -283,6 +283,72 @@ fn n64_declared_callee_is_live_or_indexed_according_to_discovery_limit() -> Resu
     Ok(())
 }
 
+/// An exact MIPS receipt is refused, live and indexed: export checks a proof
+/// parametric in its entry link only for the interworking ABI, and this one
+/// was proved under one fixed `$ra`.
+#[test]
+fn n64_exact_receipt_under_a_fixed_link_is_refused() -> Result<(), String> {
+    use arch_mips::{MIPS, O32};
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
+    use ir_core::{ast::{Bits, RegId, Width}, provenance::Address, text::parse};
+    use ir_sat::spec::{BinaryExit, Certificate, Contract, ExactLimits, Output, Verdict, WordInit, exact};
+
+    let dir = TestDir::new();
+    let mut rom = vec![0u8; 0x1008];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200), (0x1000, 0x03e0_0008), (0x1004, 0x2402_1234)] {
+        rom[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    let image = ir_cli::n64::image::Image::parse(rom)?;
+    let guest = image.decode(image.entry, None)?.ok_or("missing fixture function")?;
+    let spec_text = "fn @constant() -> bv64 { entry:\n ret 0x1234:bv64\n}";
+    let spec = parse(spec_text)?;
+    let link = RegId(31);
+    let ret = Address { context: MIPS, pc: image.entry.pc + 0x100 };
+    let preserved = O32.callee_saved.to_vec();
+    let input = WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX };
+    let c = Contract {
+        registers: preserved.iter().map(|&reg| (reg, input.clone()))
+            .chain([(link, WordInit::Fixed(Bits::from_u64(Width::B64, ret.pc)))]).collect(),
+        preserved: preserved.clone(), binary_exit: BinaryExit::Indirect(ret),
+        outputs: vec![(Output::Register(RegId(2)), Output::Return(0))],
+        ..Default::default()
+    };
+    let verdict = exact(&guest.function, &spec, &c, ExactLimits::default())?;
+    let Verdict::ProvedEquivalent { certificate } = verdict else {
+        return Err(format!("expected exact fixture proof, got {verdict:?}"));
+    };
+    let verification = match certificate {
+        Certificate::SmtUnsat => Verification::ExactSmtUnsat,
+        Certificate::Exhaustive { domain_size } => {
+            Verification::ExactExhaustive { domain_size: u64::try_from(domain_size).map_err(|e| e.to_string())? }
+        }
+        Certificate::Drat(_) | Certificate::Inductive(_) => return Err("unexpected fixture proof method".into()),
+    };
+    let receipt = VerifiedSummary::seal(image.entry.into(), &image.normalized, &image.normalized[0x1000..],
+        "specs/constant.ir".into(), spec_text, SummaryContract {
+            domain: "constant-return fixture".into(), test_domain: "exact result and preservation with an external link".into(),
+            parameters: vec![], results: vec![RegisterBinding { register: 2, width: 64 }],
+            preserved: preserved.into_iter().map(|reg| reg.0).collect(), clobbers: vec![], preconditions: vec![],
+            stack: SummaryStack::None, bus: SummaryBus::OrdinaryMemory,
+        }, verification, SummaryFootprint { register_reads: vec![31], register_writes: vec![2], ..Default::default() }, &O32)?;
+    fs::create_dir_all(dir.0.join("facts/specs")).map_err(|e| e.to_string())?;
+    let save = |path: &str, bytes: &[u8]| fs::write(dir.0.join(path), bytes).map_err(|e| e.to_string());
+    save("manifest.json", serde_json::json!({"version": 1, "sha1": receipt.image_sha1, "isa": "mips", "abi": "o32"}).to_string().as_bytes())?;
+    save("facts/specs/constant.ir", spec_text.as_bytes())?;
+    save("facts/summaries.jsonl", &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?)?;
+    save("image.z64", &image.normalized)?;
+    let rom_path = dir.0.join("image.z64");
+    let index = dir.0.join("image.index");
+    let index_path = index.to_str().ok_or("non-UTF8 index path")?;
+    let base = ["n64", "--rom", rom_path.to_str().ok_or("non-UTF8 ROM path")?, "--project", dir.path()];
+    for extra in [&["--format", "dossier"][..], &["--index-all", "--index-out", index_path]] {
+        let refused = custom_ir(&[base.as_slice(), extra].concat()).expect_err("a fixed-link MIPS receipt was admitted");
+        assert!(refused.contains("only an interworking-ABI proof is checked parametric"), "{refused}");
+    }
+    assert!(!index.exists(), "a refused admission wrote an index");
+    Ok(())
+}
+
 #[test]
 fn brief_slice_only_preserves_reported_sites_and_handles_no_matches() -> Result<(), String> {
     let args = ["--fixture", "thumb", "--max-functions", "1", "--format", "brief", "--slice-only"];
@@ -873,7 +939,12 @@ fn rom_does_not_authorize_an_inferred_indirect_target() -> Result<(), String> {
     fs::write(&path, rom).map_err(|e| e.to_string())?;
     let path = path.to_str().ok_or("non-UTF-8 path")?;
     let out = rows(&run(&["--rom", path, "--thumb", "--entry", "8000101", "--format", "dossier", "--emit-ir"])?);
-    assert!(out.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "residual_indirect"));
+    // With the entry stack pointer and return address in place, the constant
+    // jump is a tail call to an address the decoder refuses: unavailable code.
+    let refused = |r: &serde_json::Value| r["target"]["pc"] == "0x8000108";
+    assert!(out.iter().any(|r| r["kind"] == "edge" && r["transfer"] == "call" && refused(r)
+        && r["target_is_discovered_function_entry"] == false), "{out:?}");
+    assert!(out.iter().any(|r| r["kind"] == "diagnostic" && r["code"] == "unavailable" && refused(r)), "{out:?}");
     let ir = row(&out, "annotated_l1")["ir"].as_str().ok_or("missing IR text")?;
     assert!(!ir.contains("@0x8000108/"), "raw pointer target did not authorize a decode: {ir}");
     assert!(run(&["--rom", path, "--thumb", "--entry", "100"]).expect_err("relative entry").contains("absolute Game Pak"));

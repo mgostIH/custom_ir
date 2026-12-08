@@ -210,6 +210,50 @@ fn trap_sink_cases(out: &mut Vec<Query>) -> Result<(), String> {
     emit(out, "trap-sink-ignored-hot-use", &hot, &f)
 }
 
+/// Canonical cleanup: identical expressions shared from a dominating block,
+/// self-cancelling idioms (`xor eax, eax`, `pxor`, `sub`/`cmp x, x`) and the
+/// register reads that leaves unused.
+fn canonical_cases(out: &mut Vec<Query>) -> Result<(), String> {
+    let f = ir_core::text::parse(
+        "fn @shared(%c: bv1) -> (bv32, bv32, bv1, bv1, bv1, bv32) {
+        entry:
+            %r: bv64 = read_reg[0, bv64]
+            %x: bv128 = read_reg[32, bv128]
+            %lo: bv32 = extract[0, bv32] %r
+            %lo2: bv32 = extract[0, bv32] %r
+            %zero: bv32 = xor %lo, %lo2
+            %d: bv32, %bo: bv1, %v: bv1 = sbb %lo2, %lo, 0:bv1
+            %below: bv1 = ult %lo, %lo2
+            %clear: bv128 = xor %x, %x
+            write_reg[32, bv128] %clear
+            br_if %c, left, join(%zero)
+        left:
+            %again: bv32 = extract[0, bv32] %r
+            %sum: bv32 = add %again, %d
+            jump join(%sum)
+        join(%p: bv32):
+            ret %p, %d, %bo, %v, %below, %lo
+    }",
+    )?;
+    emit(out, "canonical-shared", &f, &f)?;
+
+    // The borrow guard matters: `sbb x, x, b` is `-b`, not zero.
+    let borrow = ir_core::text::parse(
+        "fn @borrow(%a: bv8, %in: bv1) -> (bv8, bv1) {
+        entry:
+            %d: bv8, %bo: bv1, %v: bv1 = sbb %a, %a, %in
+            ret %d, %bo
+    }",
+    )?;
+    let zero = ir_core::text::parse(
+        "fn @borrow(%a: bv8, %in: bv1) -> (bv8, bv1) {
+        entry:
+            ret 0:bv8, 0:bv1
+    }",
+    )?;
+    emit(out, "self-borrow-in", &borrow, &zero)
+}
+
 /// Every case, in a fixed order.
 pub fn all() -> Result<Vec<Query>, String> {
     let mut out = Vec::new();
@@ -251,5 +295,6 @@ pub fn all() -> Result<Vec<Query>, String> {
     host_state_cases(&mut out)?;
     memory_cases(&mut out)?;
     trap_sink_cases(&mut out)?;
+    canonical_cases(&mut out)?;
     Ok(out)
 }

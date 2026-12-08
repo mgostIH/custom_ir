@@ -689,3 +689,33 @@ fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), St
     assert_eq!(analyze(&overlap)?.sites[0].origin, None);
     Ok(())
 }
+
+/// Round 17: a call through the word at a fixed offset of a pointer loaded
+/// from an object is a dispatch slot; a read-only address stored through any
+/// pointer is a table store, a writable one or a code pointer is not.
+#[test]
+fn a_slot_of_a_loaded_pointer_and_stored_readonly_tables() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{
+  entry:
+    %object: bv32 = read_reg[0, bv32]
+    write_mem[bv32, le, align=4] %object, {TABLE}:bv32
+    write_mem[bv32, le, align=4] %object, 0x03000100:bv32
+    write_mem[bv32, le, align=4] %object, 0x08000201:bv32
+    %table: bv32 = read_mem[bv32, le, align=4] %object
+    %slot: bv32 = add %table, 4:bv32
+    %target: bv32 = read_mem[bv32, le, align=4] %slot
+    call 1:bv32, %target, after
+  after:
+    ret
+}}");
+    let found = facts(&caller, &[0x0800_0201, 0x0800_0301])?;
+    assert_eq!(found.table_stores.iter().map(|&(_, table)| table).collect::<Vec<_>>(), [TABLE]);
+    let access = Access { width: Width::B32, endian: Endian::Little, align: 4 };
+    assert_eq!(found.sites.iter().map(|s| s.origin.clone()).collect::<Vec<_>>(), [Some(Origin::Slot { offset: 4, access })]);
+    // A halfword at the slot, or a slot of an entry register rather than of a loaded pointer, is not one.
+    let narrow = caller.replace("%target: bv32 = read_mem[bv32, le, align=4] %slot", "%half: bv16 = read_mem[bv16, le, align=2] %slot\n    %target: bv32 = zext[bv32] %half");
+    assert_eq!(facts(&narrow, &[])?.sites[0].origin, None);
+    let register = caller.replace("%slot: bv32 = add %table, 4:bv32", "%slot: bv32 = add %object, 4:bv32");
+    assert_eq!(facts(&register, &[])?.sites[0].origin, None);
+    Ok(())
+}

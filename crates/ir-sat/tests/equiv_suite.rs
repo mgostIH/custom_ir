@@ -1,10 +1,10 @@
-//! The 17 translation-validation cases of `ir-passes/examples/equiv_suite`, proved or
+//! The 19 translation-validation cases of `ir-passes/examples/equiv_suite`, proved or
 //! refuted offline by `sat-smt` (`tools/verify_equiv.py` runs the same queries in Z3).
 //! Expectations are fixed here, independent of the emitter, including the SAT controls.
 #[path = "../../ir-passes/examples/equiv_suite/cases.rs"]
 mod cases;
 
-const EXPECTED: [(&str, &str); 17] = [
+const EXPECTED: [(&str, &str); 19] = [
     ("arm-single", "unsat"),
     ("thumb-single", "unsat"),
     ("arm-diamond", "unsat"),
@@ -22,6 +22,8 @@ const EXPECTED: [(&str, &str); 17] = [
     ("call-clobber", "sat"),
     ("trap-sink", "unsat"),
     ("trap-sink-ignored-hot-use", "sat"),
+    ("canonical-shared", "unsat"),
+    ("self-borrow-in", "sat"),
 ];
 
 #[test]

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io::Write};
 
 use arch_common::{Abi, Lifted};
 use ir_report::{brief::CalleeIndex, dossier::{Image, Input, Supplements}};
-use ir_analysis::{discover::{discover, discover_with_declared}, view::IrView, frame::FrameContract, project::Project, view::prepare_module};
+use ir_analysis::{discover::{discover_scoped, discover_with_declared}, view::IrView, frame::FrameContract, project::Project, view::prepare_module};
 use ir_core::{ast::Function, provenance::Address};
 use ir_passes::MemoryContract;
 use ir_sat::resolve::PathSatResolver;
@@ -41,6 +41,9 @@ struct Inspection<'a> {
     image: Image<'a>,
     frame: FrameContract,
     index: Option<&'a CalleeIndex>,
+    /// The image's known function entries: a verified constant transfer to one
+    /// is a tail call, as in the index (see `discover::discover_scoped`).
+    starts: &'a dyn Fn(Address) -> bool,
 }
 
 fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
@@ -57,13 +60,19 @@ fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result
 struct Declarations {
     bodies: BTreeMap<Address, Function>,
     contracts: Vec<String>,
+    proved_contracts: Vec<String>,
 }
 
 impl Declarations {
-    fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target) -> Result<Self, String> {
+    fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target, proved: &ir_analysis::project::ProvedBodies) -> Result<Self, String> {
         let mut contracts = Vec::new();
-        let bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
-        Ok(Self { bodies, contracts })
+        let mut bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+        for (&entry, body) in &proved.bodies {
+            bodies.entry(entry).or_insert_with(|| body.clone());
+        }
+        let mut proved_contracts = Vec::new();
+        ir_index::driver::proved_receipt_contracts(proved, &mut proved_contracts);
+        Ok(Self { bodies, contracts, proved_contracts })
     }
 }
 
@@ -90,7 +99,7 @@ fn inspect_static(
     resolve_indirect: bool,
     aligned: bool,
 ) -> Result<(), String> {
-    let Inspection { target, abi, roots, image, frame, .. } = module;
+    let Inspection { target, abi, roots, image, frame, starts, .. } = module;
     let restricted;
     let mut image = image;
     let mut frame = frame;
@@ -105,15 +114,17 @@ fn inspect_static(
         }
     }
     let declared = options.declared.get_or_init(|| Declarations::new(
-        options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target))
+        options.project.as_ref().filter(|_| options.export_ir.is_none()), abi, target, &options.proved))
         .as_ref().map_err(Clone::clone)?;
     let mut resolver = PathSatResolver::default();
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
-    let discovered = if let Some(project) = &options.project {
-        project.discover_with_declared(roots, abi, image.readonly, options.limits, |_, at| decode(at), resolver, &declared.bodies)?
+    let tails = ir_analysis::discover::Tails { starts, contract: frame };
+    let mut discovered = if let Some(project) = &options.project {
+        project.discover_with_declared(roots, abi, image.readonly, options.limits, |_, at| decode(at), resolver, &declared.bodies, tails)?
     } else {
-        discover(roots, abi, image.readonly, options.limits, &mut decode, resolver)?
+        discover_scoped(roots, abi, image.readonly, options.limits, |_, at| decode(at), resolver, tails)?
     };
+    discovered.mark_proved_receipts(options.proved.receipts.keys().copied());
     report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
 }
 
@@ -126,7 +137,7 @@ fn report_discovery(
     mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
     aligned: bool,
 ) -> Result<(), String> {
-    let Inspection { label, target, abi, names, roots, image, frame, index: callee_index } = module;
+    let Inspection { label, target, abi, names, roots, image, frame, index: callee_index, .. } = module;
     let view = match options.view {
         View::Canonical => IrView::Canonical,
         View::Guided => IrView::FactGuided,
@@ -148,6 +159,7 @@ fn report_discovery(
     }
     let supplements = Supplements { names: Some(names), project: options.project.as_ref(),
         index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
+        proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&options.proved.receipts),
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
@@ -280,6 +292,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                 },
                 frame: FrameContract::AbiPrivateLocals,
                 index: callee_index.as_ref(),
+                starts: &|at| fixture.roots.contains(&at),
             }, |address| fixture.decode(address, lifter), true)
         }),
         Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),

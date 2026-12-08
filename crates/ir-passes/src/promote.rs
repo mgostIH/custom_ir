@@ -159,7 +159,7 @@ fn observes_incoming(b: &Block, r: RegId, contract: MemoryContract, used: &HashS
 /// input and no speculative read (registers are initialized, infallible cells).
 ///
 /// The read sits in the entry block, so it runs on every path. Where cleanup
-/// removes the paths that needed it, [`drop_unused`] removes it too; where
+/// removes the paths that needed it, cleanup drops the unused read too; where
 /// only a later value analysis proves those paths infeasible, it stays, and
 /// effect summaries report the register as read although no feasible path
 /// of the original body read it: an extra input, never a missing one.
@@ -223,13 +223,12 @@ fn flush(cache: &Cache, out: &mut Vec<Inst>, need: impl Fn(RegId) -> bool) {
     }
 }
 
-/// Remove the entry reads among `seeds` that nothing uses. Cleanup after
-/// [`registers`] can prove the path that needed one infeasible; a read left
-/// behind would be a register input the function never had.
-pub(crate) fn drop_unused(f: &mut Function, seeds: &[ValueId]) {
-    if seeds.is_empty() {
-        return;
-    }
+/// Remove every register read nothing uses: registers are initialized,
+/// infallible cells, so such a read observes nothing. After cleanup this
+/// removes the reads of an idiom that ignores its operand (`xor eax, eax`),
+/// and promotion's entry reads where cleanup removed the paths that needed
+/// them; a read left behind would be a register input the function never had.
+pub(crate) fn drop_unused_reads(f: &mut Function) {
     let mut used = HashSet::new();
     let mut note = |operand: &Operand| {
         if let Operand::Value(id) = operand {
@@ -240,15 +239,14 @@ pub(crate) fn drop_unused(f: &mut Function, seeds: &[ValueId]) {
         b.insts.iter().flat_map(|i| &i.args).for_each(&mut note);
         b.term.visit_operands(&mut note);
     }
-    f.blocks[0].insts.retain(|i| {
-        !matches!(i.op, Op::ReadReg(..)) || i.results.iter().any(|r| used.contains(&r.id) || !seeds.contains(&r.id))
-    });
+    for b in &mut f.blocks {
+        b.insts.retain(|i| !matches!(i.op, Op::ReadReg(..)) || i.results.iter().any(|r| used.contains(&r.id)));
+    }
 }
 
 /// The caller has verified the SSA namespace. Allocate in the gaps rather than trusting a
-/// possibly huge `max_id+1`; `%4294967295` is legal text. Returns the entry
-/// reads added for registers a loop carries, for [`drop_unused`] after cleanup.
-pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<Vec<ValueId>, String> {
+/// possibly huge `max_id+1`; `%4294967295` is legal text.
+pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<(), String> {
     let mut widths = BTreeMap::new();
     for b in &f.blocks {
         for i in &b.insts {
@@ -258,7 +256,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<Ve
         }
     }
     if widths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut incoming = carried(f, contract, MAX_PROMOTED_ROWS, &BTreeSet::new())?;
     let used: HashSet<_> = f
@@ -272,7 +270,6 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<Ve
         .map(|p| p.id)
         .collect();
     let mut candidate = 0u64;
-    let mut seeded_reads = Vec::new();
     let seeds = entry_live(f, contract, &incoming);
     if !seeds.is_empty() && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds) {
         let mut reads = Vec::with_capacity(seeds.len());
@@ -287,7 +284,6 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<Ve
             let width = widths[&r];
             reads.push(Inst { results: vec![Binding { id, width }], op: Op::ReadReg(r, width), args: vec![] });
         }
-        seeded_reads.extend(reads.iter().map(|read| read.results[0].id));
         f.blocks[0].insts.splice(0..0, reads);
         incoming = seeded;
     }
@@ -418,7 +414,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract) -> Result<Ve
         }
         b.term.visit_operands_mut(replace);
     }
-    Ok(seeded_reads)
+    Ok(())
 }
 
 #[cfg(test)]

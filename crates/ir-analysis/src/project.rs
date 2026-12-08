@@ -6,6 +6,8 @@
 //! image admission before using the facts. Only under its
 //! `declared-callee-contracts` contract does a project say what code does:
 //! the bodies of [`contracts`], which whatever is analyzed against them marks.
+//! Exact receipts are a separate source of body models checked against image
+//! identity and projection scope, not declared bodies.
 pub mod contracts;
 mod receipts;
 pub(crate) use receipts::is_backed_by;
@@ -16,6 +18,15 @@ pub use receipts::{
     SummaryContract, SummaryFootprint, SummaryStack, ValueConstraint, ValuePrecondition,
     Verification, VerifiedSummary,
 };
+
+/// Body substitutions tied to exact, unconditional receipts, not declarations.
+#[derive(Default)]
+pub struct ProvedBodies {
+    pub bodies: BTreeMap<Address, ir_core::ast::Function>,
+    pub receipts: BTreeMap<Address, String>,
+    /// Nonempty projected-out intervals, in bytes below each entry's SP.
+    pub private_stack: BTreeMap<Address, u64>,
+}
 
 /// Receipt binding and the exact address ranges admitted by the same project.
 pub struct ReadonlySummaries<'a> {
@@ -386,7 +397,15 @@ impl Project {
     /// is supplied by the same trusted loader as `fetch`; no mutable RAM,
     /// relative reads, writes or other effects are discharged here.
     pub fn bind_summaries_with_readonly<'a>(&self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
+        readonly: &'a [(u64, &'a [u8])], fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+    ) -> Result<ReadonlySummaries<'a>, String> {
+        self.bind_summary_view(image, isa, abi_name, abi, readonly, fetch, |_| true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_summary_view<'a>(&self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
         readonly: &'a [(u64, &'a [u8])], mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+        include: impl Fn(Address) -> bool,
     ) -> Result<ReadonlySummaries<'a>, String> {
         if readonly.iter().any(|(_, span)| !receipts::is_backed_by(image, span)) { return Err("immutable range is not backed by the bound image".into()); }
         let ranges = if self.manifest.memory.is_empty() { std::borrow::Cow::Borrowed(readonly) }
@@ -395,6 +414,7 @@ impl Project {
         self.check_image(&receipts::sha1(image), isa, abi_name)?;
         let mut bound = BoundSummaries::default();
         for summary in &self.summaries {
+            if !include(summary.entry.into()) { continue; }
             let result = (|| {
                 let address = summary.validate_for(&self.manifest)?;
                 summary.validate_abi(abi)?;
@@ -423,6 +443,48 @@ impl Project {
             result.map_err(|error: String| format!("summary {}: {error}", summary.entry))?;
         }
         Ok(ReadonlySummaries { bound, ranges })
+    }
+
+    /// Admit total scalar receipts under this exact image and target. A declared
+    /// body at the same entry wins: its receipt does not describe that body.
+    /// The caller records `receipts` and `private_stack` as distinct evidence.
+    /// `registers` must describe the full physical register bank of this target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn proved_bodies<'a>(
+        &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>, frame: FrameContract,
+        registers: impl IntoIterator<Item = (ir_core::ast::RegId, ir_core::ast::Width)>,
+        readonly: &'a [(u64, &'a [u8])], fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
+    ) -> Result<ProvedBodies, String> {
+        let view = self.bind_summary_view(image, isa, abi_name, abi, readonly, fetch, |entry| !self.contracts.contains_key(&entry))?;
+        view.bound.check_proof_image(image, &ir_passes::ReadOnlyImage::new(&view.ranges)?)?;
+        let mut admitted = ProvedBodies::default();
+        if view.bound.is_empty() { return Ok(admitted); }
+        crate::frame::bare_return(abi).map_err(|error| format!("proved receipts: {error}"))?;
+        // Export checks a proof parametric in the entry link only for the
+        // interworking ABI: a proof under one fixed link says nothing of
+        // another caller's elsewhere.
+        if !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. }) {
+            return Err("proved receipts: only an interworking-ABI proof is checked parametric in its entry link".into());
+        }
+        let registers: BTreeMap<_, _> = registers.into_iter().collect();
+        for (&entry, summary) in view.bound.iter() {
+            let result = (|| {
+                if !summary.record.verification.is_exact() { return Err("requires exact verification".into()); }
+                if !summary.record.contract.preconditions.is_empty() { return Err("requires empty preconditions".into()); }
+                crate::l3::validate_scalar_projection(summary)?;
+                if let SummaryStack::AbiPrivate { below_sp } = summary.record.contract.stack {
+                    if frame != FrameContract::AbiPrivateLocals {
+                        return Err("private stack requires the AbiPrivateLocals frame contract".into());
+                    }
+                    admitted.private_stack.insert(entry, below_sp);
+                }
+                admitted.bodies.insert(entry, summary.model_body(entry, abi, &registers)?);
+                admitted.receipts.insert(entry, summary.record.receipt_sha1.clone());
+                Ok(())
+            })();
+            result.map_err(|error: String| format!("proved receipt {}: {error}", Pc::from(entry)))?;
+        }
+        Ok(admitted)
     }
 
     /// Check for explicit range approval, including the complete decode window.
@@ -487,17 +549,20 @@ impl Project {
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
     ) -> Result<Discovery, String> {
-        self.discover_scoped(entries, abi, readonly, limits, |_, address| decode(address), resolver)
+        self.discover_admitted(entries, abi, readonly, limits, |_, address| decode(address), resolver, None, discover::Tails::REFUSED)
     }
 
     /// Project admission with a decoder bounded by each analysis or leaf-probe
     /// entry. A call to an entry the project declares a body for is never
-    /// expanded into its caller.
+    /// expanded into its caller. `tails` names the image's function entries
+    /// and the frame contract (see [`discover::discover_scoped`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn discover_scoped(
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+        tails: discover::Tails<'_>,
     ) -> Result<Discovery, String> {
-        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, None)
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, None, tails)
     }
 
     /// [`Self::discover_scoped`], admitting each of `bodies` (the project's
@@ -509,8 +574,9 @@ impl Project {
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
         bodies: &BTreeMap<Address, ir_core::ast::Function>,
+        tails: discover::Tails<'_>,
     ) -> Result<Discovery, String> {
-        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, Some(bodies))
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, Some(bodies), tails)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,6 +584,7 @@ impl Project {
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
         bodies: Option<&BTreeMap<Address, ir_core::ast::Function>>,
+        tails: discover::Tails<'_>,
     ) -> Result<Discovery, String> {
         discover::discover_with_hints(entries, abi, readonly, limits, |scope, address| {
             let restricted = !self.manifest.code.is_empty();
@@ -529,7 +596,10 @@ impl Project {
                 return Ok(None);
             }
             Ok(unit)
-        }, resolver, &self.targets, discover::Declared { entry: &|entry| self.contracts.contains_key(&entry), bodies })
+        }, resolver, &self.targets, discover::Declared {
+            entry: &|entry| self.contracts.contains_key(&entry) || bodies.is_some_and(|bodies| bodies.contains_key(&entry)),
+            bodies,
+        }, tails)
     }
 }
 

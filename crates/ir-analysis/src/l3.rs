@@ -269,20 +269,11 @@ pub fn substitutable(summary: &BoundSummary, abi: &Abi<'_>) -> Result<(), String
 fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Result<(), String> {
     let record = &summary.record;
     let c = &record.contract;
-    let footprint = &record.footprint;
     crate::frame::bare_return(abi)?;
     if !matches!(c.stack, SummaryStack::None) && projection != Projection::AbiPrivate {
         return Err("callee needs the ABI-private stack projection".into());
     }
-    summary.bus_admits()?;
-    if !footprint.memory_reads.is_empty() && !summary.immutable_reads {
-        return Err("summary absolute reads lack exact immutable image coverage; keep executable call for L2".into());
-    }
-    if !footprint.memory_writes.is_empty() || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
-        || footprint.unknown_memory_read || footprint.unknown_memory_write || footprint.may_trap
-    {
-        return Err("summary has nonprivate memory or observable effects; keep executable call for L2".into());
-    }
+    validate_scalar_projection(summary)?;
     let s = summary.scalar_spec()?;
     let bindings_match = |widths: &mut dyn Iterator<Item = Width>, b: &[crate::project::RegisterBinding], allowed: &dyn Fn(RegId) -> bool| {
         b.iter().map(|p| p.width).eq(widths.map(Width::bits))
@@ -302,6 +293,23 @@ fn validate(summary: &BoundSummary, abi: &Abi<'_>, projection: Projection) -> Re
     if c.preconditions.iter().any(|g| !c.parameters.iter().any(|p| p.register == g.register && p.width == g.width)) {
         return Err("guard does not bind a typed spec parameter".into());
     }
+    Ok(())
+}
+
+/// Check the total scalar computation and the effects it projects away.
+/// A consumer that preserves physical registers must check those separately.
+pub(crate) fn validate_scalar_projection(summary: &BoundSummary) -> Result<(), String> {
+    let footprint = &summary.record.footprint;
+    summary.bus_admits()?;
+    if !footprint.memory_reads.is_empty() && !summary.immutable_reads {
+        return Err("summary absolute reads lack exact immutable image coverage; keep executable call for L2".into());
+    }
+    if !footprint.memory_writes.is_empty() || !footprint.relative_reads.is_empty() || !footprint.relative_writes.is_empty()
+        || footprint.unknown_memory_read || footprint.unknown_memory_write || footprint.may_trap
+    {
+        return Err("summary has nonprivate memory or observable effects; keep executable call for L2".into());
+    }
+    let s = summary.scalar_spec()?;
     verify(s)?;
     let mut indegree = vec![0usize; s.blocks.len()];
     for block in &s.blocks {

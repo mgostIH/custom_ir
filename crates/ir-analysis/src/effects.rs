@@ -475,6 +475,13 @@ pub struct Transfers {
     /// Residual indirect terminators proved to have no feasible target
     /// ([`crate::discover::Discovery::dead_transfers`]); they are not unresolved.
     pub dead: BTreeSet<(Address, BlockId)>,
+    /// Resident bodies replaced by image-bound exact receipts.
+    pub proved_receipts: BTreeSet<Address>,
+    /// Proved targets of trampoline calls, by calling function and block
+    /// ([`crate::codeptr::catalog_trampoline_targets`]): such a call imports
+    /// every target's summary in place of the trampoline's transfer, when each
+    /// has one; otherwise the trampoline's.
+    pub trampolines: BTreeMap<(Address, BlockId), Vec<Address>>,
 }
 
 pub struct RegionEffects {
@@ -748,6 +755,8 @@ pub struct Effects {
     /// place of the lifted one: every fact of this summary that crosses such
     /// a call holds only if the declared body describes that callee.
     pub declared: bool,
+    /// This body or a callee was analyzed using an exact, image-bound proof receipt.
+    pub proved_receipt: bool,
     /// This body's own memory operations placed at constant addresses or
     /// constant cells beyond what the site tables observe
     /// ([`PlacedAccess`]), in site order. Never imported by a caller.
@@ -820,7 +829,7 @@ impl Effects {
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             mut unknown_causes,
-            parameter_accesses, parameter_accesses_truncated, guarded, declared, return_origins, ..
+            parameter_accesses, parameter_accesses_truncated, guarded, declared, proved_receipt, return_origins, ..
         } = self;
         // Past the export cap, nearby regions merge into hulls of their bytes
         // first; only what still does not fit is cut.
@@ -843,7 +852,7 @@ impl Effects {
             unknown_memory_write: unknown_memory_write || cut_writes,
             register_observer, stateful_callees,
             unknown_causes,
-            guarded, declared, return_origins,
+            guarded, declared, proved_receipt, return_origins,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
@@ -1689,6 +1698,8 @@ impl Entry {
 #[derive(Default)]
 struct Definition {
     block: Option<usize>,
+    /// The defining instruction's index in `block`, for an instruction result.
+    inst: Option<usize>,
     exact_constant: Option<Location>,
     current: Option<Origins>,
     loss: CauseSet,
@@ -1894,20 +1905,18 @@ fn loaded(access: Access, width: Width, address: Option<Origins>, abi: &Abi<'_>,
     })), loss)
 }
 
-/// Instructions looked back over for the parts of one load.
-const LOAD_SPAN: usize = 16;
-
-/// The word `insts[at]` rotates, if that is the rotation an ARMv4 word load
+/// The word `rotation` rotates, if that is the rotation an ARMv4 word load
 /// applies to what it read: right by eight times the low two bits of the
 /// load's own address, as the lifter spells a load that may be unaligned.
-fn rotated_load(insts: &[Inst], at: usize) -> Option<ValueId> {
-    let rotation = &insts[at];
+/// Its parts may be defined in dominating blocks (cleanup shares them).
+fn rotated_load<'f>(f: &'f Function, values: &Values, rotation: &Inst) -> Option<ValueId> {
     if rotation.op != Op::Binary(Binary::Ror) {
         return None;
     }
-    let defined = |operand: &Operand| {
+    let defined = |operand: &Operand| -> Option<&'f Inst> {
         let Operand::Value(id) = operand else { return None };
-        insts[..at].iter().rev().take(LOAD_SPAN).find(|inst| inst.results.first().is_some_and(|result| result.id == *id))
+        let definition = values.get(id)?;
+        Some(&f.blocks[definition.block?].insts[definition.inst?])
     };
     let three = |operand: &Operand| matches!(operand, Operand::Imm(bits) if bits.width() == Width::B32 && bits.low_u64() == 3);
     let (load, shift) = (defined(&rotation.args[0])?, defined(&rotation.args[1])?);
@@ -2016,11 +2025,9 @@ fn origins<'a>(
         );
     }
     for (block, body) in f.blocks.iter().enumerate() {
-        for p in body
-            .params
-            .iter()
-            .chain(body.insts.iter().flat_map(|i| &i.results))
-        {
+        let params = body.params.iter().map(|p| (None, p));
+        let results = body.insts.iter().enumerate().flat_map(|(n, i)| i.results.iter().map(move |p| (Some(n), p)));
+        for (inst, p) in params.chain(results) {
             let constant = analysis
                 .values
                 .get(&(key, p.id))
@@ -2030,6 +2037,7 @@ fn origins<'a>(
                 p.id,
                 Definition {
                     block: Some(block),
+                    inst,
                     exact_constant: constant,
                     current: constant.map(Origins::from),
                     loss: CauseSet::default(),
@@ -2074,8 +2082,10 @@ fn origins<'a>(
             }
         }
     }
+    // Not at a loop header: what a way back passes depends on the block's own
+    // results, and taking it would feed the block's sums back into themselves.
     let merged: Vec<bool> = f.blocks.iter().enumerate().map(|(block, body)| {
-        ways_in[block].len() > 1 && !ways_in[block].contains(&block)
+        ways_in[block].len() > 1 && !ways_in[block].iter().any(|&from| ranges.dominates(block, from))
             && body.insts.iter().any(|inst| merging(inst, &body.params))
     }).collect();
     for dest in (0..f.blocks.len()).filter(|&dest| merged[dest]) {
@@ -2122,7 +2132,7 @@ fn origins<'a>(
             let loc = loc.and_then(|set| narrowed(set, || known(&Operand::Value(p.id))));
             define(&mut values, p.id, loc, loss, &mut work);
         }
-        for (at, inst) in body.insts.iter().enumerate() {
+        for inst in &body.insts {
             if let Some(p) = inst.results.first() {
                 let mut loss = CauseSet::default();
                 let loc = if let Op::ReadMem(access) = inst.op {
@@ -2135,7 +2145,7 @@ fn origins<'a>(
                 } else {
                     // What a word load through a pointer leaves is the root,
                     // whichever way the ISA turned the word it read.
-                    rotated_load(&body.insts, at).and_then(|load| values.get(&load)?.current)
+                    rotated_load(f, &values, inst).and_then(|load| values.get(&load)?.current)
                         .filter(|set| set.width() == p.width && set.iter().all(|loc| {
                             matches!(loc.base, RegionBase::LoadedFrom(_)) && loc.offset == 0 && loc.step == 0
                                 && loc.arithmetic == AddressArithmetic::Native
@@ -2196,6 +2206,7 @@ fn origins<'a>(
     Ok((values, entries))
 }
 
+#[derive(Clone, Copy)]
 enum Callee<'a> {
     Resident(usize),
     /// A callee summarized in an earlier region, with the entry constant this
@@ -2264,6 +2275,9 @@ struct Call<'a> {
     alternatives: FxHashMap<RegId, Origins>,
     token: Option<bool>,
     returning_writes: Option<&'a BTreeSet<RegId>>,
+    /// For a trampoline call with proved targets, each target and its summary:
+    /// imported in place of `callee`'s memory effects and flags.
+    through: Vec<(Address, Callee<'a>)>,
 }
 
 impl Call<'_> {
@@ -2319,8 +2333,9 @@ fn local<'a, 'r>(
     resident: &dyn Fn(Address) -> Option<&'r BTreeMap<RegId, Vec<MemoryRegion>>>,
     sources: Option<&BTreeMap<Address, Provenance>>,
     budget: &mut Budget,
-    dead: &BTreeSet<(Address, BlockId)>,
+    transfers: &Transfers,
 ) -> Result<(Effects, Vec<Call<'a>>), String> {
+    let dead = &transfers.dead;
     let ranges = analysis
         .ranges
         .get(&key)
@@ -2621,11 +2636,22 @@ fn local<'a, 'r>(
                     effects.direct_callees.insert(target);
                 }
                 let mut missing = UnknownCause::UnknownCall;
+                let summarized = |target: Address| if let Some(&callee) = indices.get(&target) {
+                    Some(Callee::Resident(callee))
+                } else {
+                    imports.filter(|imports| imports.generic.contains_key(&target))
+                        .map(|imports| Callee::Imported(target, imports.proved(target, ranges, block)))
+                };
+                // Every proved target of a trampoline call, or none.
+                let through: Vec<_> = transfers.trampolines.get(&(key, block)).and_then(|targets| {
+                    targets.iter().map(|&target| Some((target, summarized(target)?))).collect::<Option<Vec<_>>>()
+                }).unwrap_or_default();
+                for &(target, _) in &through {
+                    effects.transitive_callees.insert(target);
+                }
                 let callee = target.and_then(|target| {
-                    let callee = if let Some(&callee) = indices.get(&target) {
-                        Callee::Resident(callee)
-                    } else if let Some(imports) = imports.filter(|imports| imports.generic.contains_key(&target)) {
-                        Callee::Imported(target, imports.proved(target, ranges, block))
+                    let callee = if let Some(callee) = summarized(target) {
+                        callee
                     } else {
                         let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
                         if record.callee != target { return None }
@@ -2698,6 +2724,7 @@ fn local<'a, 'r>(
                         overwritten: state.overwritten,
                         token: analysis.calls[&(key, block)].return_token_bit,
                         returning_writes: analysis.returning_writes_at(key, block, target),
+                        through,
                     });
                 } else {
                     effects.unknown_call = true;
@@ -3082,6 +3109,7 @@ fn transfer(
     }
     changed |= add_flag(&mut into.guarded, from.guarded);
     changed |= add_flag(&mut into.declared, from.declared);
+    changed |= add_flag(&mut into.proved_receipt, from.proved_receipt);
     for &read in &from.memory_reads {
         call.rebase(read, stack, |region| {
             changed |= insert_bounded(&mut into.memory_reads, &mut into.unknown_memory_read, &mut into.unknown_causes.read,
@@ -3093,6 +3121,55 @@ fn transfer(
             changed |= insert_bounded(&mut into.memory_writes, &mut into.unknown_memory_write, &mut into.unknown_causes.write,
                 region, (limits.1, merge), UnknownCause::CalleeRebase);
         });
+    }
+    Ok(changed)
+}
+
+/// A trampoline call with proved targets: the trampoline's register writes,
+/// then each target's summary entered with the call's registers, but for those
+/// the trampoline writes (a region based on one gets no place).
+fn transfer_through(
+    effects: &mut [Effects],
+    (caller, call): (usize, &Call<'_>),
+    imports: Option<Imports<'_>>,
+    (kept, limits, component): (Kept<'_>, (usize, usize), &[usize]),
+    policy: TransferPolicy,
+    budget: &mut Budget,
+) -> Result<bool, String> {
+    let summary = |effects: &[Effects], callee: &Callee<'_>| -> Result<Effects, String> {
+        Ok(match *callee {
+            Callee::Resident(i) => effects[i].clone(),
+            Callee::Imported(addr, key) => imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?.clone(),
+            Callee::Stateful(from) => from.clone(),
+        })
+    };
+    let trampoline = summary(effects, &call.callee)?;
+    budget.spend(1 + trampoline.register_outputs.len())?;
+    let written = &trampoline.register_outputs;
+    let into = &mut effects[caller];
+    let before = (into.register_outputs.len(), into.nested_clobbers.len());
+    into.register_outputs.extend(written);
+    for &reg in written.iter().filter(|&&r| !call.preserves(&trampoline, r)) {
+        if into.nested_clobbers.insert(reg) && kept.contains(reg) {
+            into.nested_saved_clobber = true;
+        }
+    }
+    let mut changed = before != (into.register_outputs.len(), into.nested_clobbers.len());
+    let entered = Call {
+        regs: call.regs.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &loc)| (reg, loc)).collect(),
+        elements: call.elements.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &element)| (reg, element)).collect(),
+        alternatives: call.alternatives.iter().filter(|(reg, _)| !written.contains(reg)).map(|(&reg, &places)| (reg, places)).collect(),
+        overwritten: call.overwritten.clone(),
+        through: Vec::new(),
+        ..*call
+    };
+    for (_, callee) in &call.through {
+        let from = summary(effects, callee)?;
+        let merge = match *callee {
+            Callee::Resident(i) => component[caller] != component[i],
+            Callee::Imported(..) | Callee::Stateful(_) => true,
+        };
+        changed |= transfer(&mut effects[caller], &from, &entered, kept, limits, merge, policy, budget)?;
     }
     Ok(changed)
 }
@@ -3602,7 +3679,9 @@ fn summarize_impl<'a>(
     for n in callee_first(&static_edges).into_iter().flatten() {
         let (&key, f) = bodies[n];
         let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _): &(Effects, _)| &e.return_origins);
-        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, &transfers.dead)?;
+        let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers)?;
+        let mut walked = walked;
+        walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
         done[n] = Some(walked);
     }
     let (mut effects, calls): (Vec<_>, Vec<_>) = done.into_iter().map(|walked| walked.expect("every function walked")).unzip();
@@ -3612,10 +3691,14 @@ fn summarize_impl<'a>(
         let dead = |block: BlockId| transfers.dead.contains(&(key, block));
         let exits = registers::Exits { incomplete: transfers.incomplete.contains(&key), dead: &dead };
         register_graph.add(f, Some(&analysis.ranges[&key]), Some(&analysis.frames[&key]), memory, exits, |block| {
-                match sites.next_if(|call| call.block == block).map(|call| &call.callee) {
-                    Some(Callee::Resident(i)) => registers::Target::Resident(*i),
-                    Some(&Callee::Imported(a, key)) => registers::Target::Imported(imports.expect("imported call").of(a, key)),
-                    Some(Callee::Stateful(e)) => registers::Target::Footprint(e),
+                match sites.next_if(|call| call.block == block) {
+                    // Several targets: no one callee's register facts.
+                    Some(call) if !call.through.is_empty() => registers::Target::Unknown,
+                    Some(call) => match call.callee {
+                        Callee::Resident(i) => registers::Target::Resident(i),
+                        Callee::Imported(a, key) => registers::Target::Imported(imports.expect("imported call").of(a, key)),
+                        Callee::Stateful(e) => registers::Target::Footprint(e),
+                    },
                     None => registers::Target::Unknown,
                 }
             });
@@ -3649,10 +3732,11 @@ fn summarize_impl<'a>(
         .collect();
     let edges: Vec<Vec<_>> = calls
         .iter()
-        .map(|sites| sites.iter().filter_map(|site| match site.callee {
-            Callee::Resident(i) => Some(i),
-            Callee::Imported(..) | Callee::Stateful(_) => None,
-        }).collect())
+        .map(|sites| sites.iter().flat_map(|site| std::iter::once(&site.callee).chain(site.through.iter().map(|(_, callee)| callee)))
+            .filter_map(|callee| match callee {
+                Callee::Resident(i) => Some(*i),
+                Callee::Imported(..) | Callee::Stateful(_) => None,
+            }).collect())
         .collect();
     let components = callee_first(&edges);
     let mut component = vec![0; effects.len()];
@@ -3679,6 +3763,11 @@ fn summarize_impl<'a>(
         while let Some(caller) = work.pop() {
             let mut changed = false;
             for call in &calls[caller] {
+                if !call.through.is_empty() {
+                    changed |= transfer_through(&mut effects, (caller, call), imports, (kept, limits[caller], &component),
+                        policy, &mut budget)?;
+                    continue;
+                }
                 match call.callee {
                     Callee::Imported(addr, key) => {
                         let from = imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?;

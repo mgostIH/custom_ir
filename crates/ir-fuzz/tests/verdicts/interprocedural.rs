@@ -19,7 +19,7 @@ use arch_gba::AAPCS;
 use arch_mips::O32;
 use ir_analysis::{
     Analysis, Pc,
-    discover::{Limits, discover},
+    discover::{Limits, discover_scoped},
     effects::{self, Effects, Link, MemoryRegion, RegionBase, Slot, SlotBase, Stride},
     globals::CellKey,
     project::{
@@ -288,22 +288,37 @@ fn publish_with(code: &Module, abi: &Abi<'_>, private_stack_values: bool) -> Res
 /// analyzed as the body its contract declares; the code that runs is still
 /// `code`'s.
 fn publish_declared(code: &Module, abi: &Abi<'_>, private_stack_values: bool, declared: Option<&CalleeContract>) -> Result<Published, String> {
+    let width = abi.pointer_width;
+    let declared = declared.map(|contract| Ok::<_, String>((Address::from(contract.address), contract.model(width, &|_| Some(width))?)))
+        .transpose()?.into_iter().collect::<BTreeMap<_, _>>();
+    publish_replacements(code, abi, private_stack_values, Some(&declared), None)
+}
+
+fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool, declared: Option<&Module>, proved: Option<&Module>)
+    -> Result<Published, String> {
     let entries: BTreeMap<_, _> = code.keys().map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let width = abi.pointer_width;
-    let bodies = declared.map(|contract| Ok::<_, String>((Address::from(contract.address), contract.model(width, &|_| Some(width))?)))
-        .transpose()?.into_iter().collect::<BTreeMap<_, _>>();
+    let declared = declared.filter(|bodies| !bodies.is_empty());
+    let proved = proved.filter(|bodies| !bodies.is_empty());
     let host = parse("fn @host() -> () {\nentry:\n    trap_exit[unimplemented]\n}")?;
-    let lifted = |a: Address| if bodies.contains_key(&a) { Some(host.clone()) } else { code.get(&a).cloned() };
-    let options = whole::BuildOptions { private_stack_values, declared: (!bodies.is_empty()).then_some(&bodies), ..Default::default() };
+    let lifted = |a: Address| if declared.is_some_and(|bodies| bodies.contains_key(&a))
+        || proved.is_some_and(|bodies| bodies.contains_key(&a)) { Some(host.clone()) } else { code.get(&a).cloned() };
+    let options = whole::BuildOptions { private_stack_values, declared, proved, ..Default::default() };
     let mut effects = BTreeMap::new();
     let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
         &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
-        |entry| discover(&[entry], abi, &[], limits, |a| Ok(lifted(a).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None))?;
+        // The module's functions are the entries: a jump to one may be a tail call.
+        |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(lifted(a).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
+            ir_analysis::discover::Tails { starts: &|a| code.contains_key(&a), contract: Default::default() }))?;
     functions.sort_unstable_by_key(|f| f.entry);
     let mut contracts = if private_stack_values { vec![whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned()] } else { vec![] };
-    if !bodies.is_empty() {
+    if declared.is_some() {
         contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
+    }
+    if let Some(bodies) = proved {
+        contracts.push(whole::PROVED_RECEIPT_CONTRACT.to_owned());
+        // The receipt evidence each proved body's row names in the header.
+        contracts.extend(bodies.keys().map(|&entry| format!("{}{}: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, Pc::from(entry), "cd".repeat(20))));
     }
     let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts };
     let index = Index { header, functions, ..Index::default() };
@@ -1042,6 +1057,23 @@ impl Runner<'_> {
                     self.fixed_returns.1 += usize::from(self.published.and_then(|published| published.effects.get(&function)).is_some_and(uncounted));
                     break Leave::Return;
                 }
+                // A jump to another function's entry that leaves the stack
+                // pointer and the link value as this activation was entered
+                // with is a tail call: the callee's return is this activation's.
+                // A summary that does not recognize the jump has it as an open
+                // transfer: like an unrecognized machine return, only such a
+                // summary may then have no returning path.
+                Step::Exit(Exit::IndirectJump(to)) if to != function && code.contains_key(&to) && self.tail(&entry) => {
+                    self.passed(function, to, &entry, first)?;
+                    let nested = self.call(to)?;
+                    if nested != Leave::Return {
+                        break nested;
+                    }
+                    self.returned(function, link, &entry, first)?;
+                    self.machine_returns += 1;
+                    self.tally.add("run", "tail call");
+                    break Leave::Return;
+                }
                 Step::Exit(Exit::IndirectJump(_)) => break Leave::Open,
             }
         };
@@ -1049,6 +1081,11 @@ impl Runner<'_> {
         let fixed = (self.fixed_returns.0 != returns_before.1.0, self.fixed_returns.1 != returns_before.1.1);
         self.footprint(function, (&entry, link), first, leave, (self.machine_returns != returns_before.0, fixed))?;
         Ok(leave)
+    }
+
+    /// Whether the stack pointer and the link register hold what the activation entered with.
+    fn tail(&self, entry: &Entry) -> bool {
+        [self.target.abi.stack_pointer, RegId(self.target.link)].iter().all(|reg| self.host.state.regs.get(reg) == entry.regs.get(reg))
     }
 
     fn observe_rotation(&mut self, f: &Function, machine: &Machine<'_>, block: BlockId, index: usize) -> Result<(), String> {
@@ -1337,6 +1374,9 @@ impl Runner<'_> {
                 }
                 if effects.declared {
                     self.tally.add("indexed access", "covered resting on a declared body");
+                }
+                if effects.proved_receipt {
+                    self.tally.add("indexed access", "covered resting on a proof receipt");
                 }
                 if matches!(region.base, RegionBase::LoadedFrom(_)) {
                     self.tally.add("indexed access", "covered by a word loaded through a pointer");
@@ -2238,6 +2278,32 @@ fn declared_contract_controls() -> Result<(), String> {
     Ok(())
 }
 
+/// Reuse the runner against a scalar receipt model rather than decoded host IR.
+/// A mutated executable host exceeds the bound of its proved result.
+#[test]
+fn proved_receipt_controls() -> Result<(), String> {
+    const HOST: &str = "fn @host() -> () {
+entry:
+    %k: bv32 = read_reg[1, bv32]
+    %r: bv32 = and %k, 3:bv32
+    write_reg[0, bv32] %r
+    ret
+}";
+    let original = control(HOST, CONTROL_MID)?;
+    let models = BTreeMap::from([(at(LEAF_A), parse(HOST)?)]);
+    let rows = publish_replacements(&original, &AAPCS, false, None, Some(&models))?;
+    assert!(rows[&at(LEAF_A)].proved_receipt_here && rows[&at(MID)].proved_receipt && rows[&at(TOP)].proved_receipt);
+    assert!(rows[&at(LEAF_A)].proved_receipt_callers);
+    assert!(!rows[&at(LEAF_B)].proved_receipt && rows.rows.values().all(|row| !row.declared));
+    assert!(rows.effects[&at(TOP)].proved_receipt);
+    assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&rows)), &original), None);
+
+    let mutant = control(&HOST.replace("and %k, 3:bv32", "and %k, 7:bv32"), CONTROL_MID)?;
+    let error = violation_of((&facts(&mutant, &AAPCS)?, Some(&rows)), &mutant).ok_or("a host violating the proved bound survived")?;
+    assert!(error.contains("outside its published"), "{error}");
+    Ok(())
+}
+
 /// A word two loads deep is read through a pointer an earlier load left: the
 /// oracle accepts it only when the first load came before the second, even
 /// where a later load of the cell returns the same pointer.
@@ -2327,5 +2393,131 @@ entry:
     run(&rewritten, 0)?;
     let error = run(&rewritten, 0x8000_0000).expect_err("bound on a havoc result survived");
     assert!(error.contains("pc: 4096") && error.contains("outside its published"), "{error}");
+    Ok(())
+}
+
+/// Ends in a jump to the leaf with the entry stack pointer and link value:
+/// the indexer makes it a tail call. The module analysis has no discovery,
+/// so its summaries come from the same body spelled as a call that returns.
+const TAIL_MID: &str = "fn @mid() -> () {
+entry:
+    %p: bv32 = read_mem[bv32, le, align=1] 50331904:bv32
+    write_reg[0, bv32] %p
+    indirect_jump 0:bv32, 4096:bv32
+}";
+
+const TAIL_MID_AS_CALL: &str = "fn @mid() -> () {
+entry:
+    %p: bv32 = read_mem[bv32, le, align=1] 50331904:bv32
+    write_reg[0, bv32] %p
+    call 0:bv32, 4096:bv32, back
+back:
+    ret
+}";
+
+/// Round 17: a tail callee's write and return value reach the tail caller and
+/// its caller; a row that drops the write is caught; a jump that moved the
+/// stack pointer or the link value is no tail call and stays unresolved; and
+/// a tail call to a mode-fixed leaf imports no coverage for an unknown mode.
+#[test]
+fn tail_call_controls() -> Result<(), String> {
+    let code = control(CONTROL_LEAF, TAIL_MID)?;
+    let facts = facts(&control(CONTROL_LEAF, TAIL_MID_AS_CALL)?, &AAPCS)?;
+    let published = publish(&code, &AAPCS)?;
+    let mid = &published[&at(MID)];
+    assert!(mid.calls.iter().any(|c| c.target == Pc::from(at(LEAF_A)) && c.kind == ir_index::EdgeKind::Direct), "{:?}", mid.calls);
+    assert!(!mid.local_unresolved && !mid.effects.unresolved_indirect && !mid.effects.unknown_write, "{:?}", mid.effects);
+    assert!(mid.returns.iter().any(|fact| fact.register == 0 && fact.unsigned == (0, 3)), "{:?}", mid.returns);
+    let mut tally = Tally::default();
+    let mut rng = Rng::new(DEEP_SEED);
+    for _ in 0..16 {
+        check(&GBA, (&facts, Some(&published)), &code, &GBA.entry(&mut rng), &mut tally)?;
+    }
+    assert!(tally.0.contains_key(&("run", "tail call")), "{:?}", tally.0);
+    // A tail caller's row without its callee's write.
+    let mut dropped = published.clone();
+    for function in [MID, TOP] {
+        dropped.effects.get_mut(&at(function)).ok_or("summary")?.memory_writes.clear();
+    }
+    let error = violation_of((&facts, Some(&dropped)), &code).ok_or("a dropped tail-callee write survived")?;
+    assert!(error.contains("omits the write") && error.contains("index summary"), "{error}");
+
+    // Off the entry contract the jump is no call: the leaf's code is decoded
+    // into the jumping function, as any jump into decodable code is.
+    for moved in ["    %sp: bv32 = read_reg[13, bv32]\n    %low: bv32 = sub %sp, 8:bv32\n    write_reg[13, bv32] %low\n",
+        "    write_reg[14, bv32] 0:bv32\n"]
+    {
+        let code = control(CONTROL_LEAF, &TAIL_MID.replace("    indirect_jump", &format!("{moved}    indirect_jump")))?;
+        let published = publish(&code, &AAPCS)?;
+        let mid = &published[&at(MID)];
+        assert!(mid.calls.iter().all(|c| c.target != Pc::from(at(LEAF_A))), "{moved}: {:?}", mid.calls);
+        assert!(published.effects[&at(MID)].memory_writes.iter().any(|region| matches!(region.base, RegionBase::Loaded(_))), "{moved}: {:?}", mid.effects);
+    }
+
+    // A tail call to a leaf that returns only in one link mode: no mode is
+    // established at the jump, so the tail caller's row stays unknown there.
+    let mode = module(&[(LEAF_A, MODE_LEAF.into()), (MID, "fn @mid() -> () {\nentry:\n    indirect_jump 0:bv32, 4096:bv32\n}".into())])?;
+    let published = publish(&mode, &AAPCS)?;
+    let mid = &published[&at(MID)];
+    assert!(mid.calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct) && mid.effects.unknown_write, "{:?}", mid.effects);
+    let mut lying = published.clone();
+    lying.effects.get_mut(&at(MID)).ok_or("summary")?.unknown_memory_write = false;
+    let as_call = module(&[(LEAF_A, MODE_LEAF.into()), (MID, "fn @mid() -> () {\nentry:\n    call 0:bv32, 4096:bv32, back\nback:\n    ret\n}".into())])?;
+    let error = violation_of((&facts_of(&as_call)?, Some(&lying)), &mode).ok_or("a tail caller claiming the mode-fixed leaf's coverage survived")?;
+    assert!(error.contains("omits the write") && error.contains("index summary"), "{error}");
+    Ok(())
+}
+
+fn facts_of(code: &Module) -> Result<Facts, String> {
+    facts(code, &AAPCS)
+}
+
+/// A pure register trampoline: it jumps to what r1 holds.
+const VIA_R1: &str = "fn @via() -> () {
+entry:
+    %0: bv32 = read_reg[1, bv32]
+    indirect_jump 0:bv32, %0
+}";
+
+const GLOBAL_LEAF: &str = "fn @leaf() -> () {
+entry:
+    write_mem[bv16, le, align=1] 50331936:bv32, 9:bv16
+    ret
+}";
+
+/// Round 17: a trampoline call whose target the caller proves (a constant)
+/// imports the target's effects in place of the trampoline's unresolved
+/// transfer; a row that drops the target's write is caught. A target loaded
+/// from writable memory is only corroborated and closes nothing.
+#[test]
+fn trampoline_target_controls() -> Result<(), String> {
+    let caller = |r1: &str| format!("fn @mid() -> () {{\nentry:\n{r1}    call 0:bv32, 8192:bv32, after\nafter:\n    ret\n}}");
+    let code = module(&[(LEAF_A, GLOBAL_LEAF.into()), (LEAF_B, VIA_R1.into()), (MID, caller("    write_reg[1, bv32] 4096:bv32\n"))])?;
+    let published = publish(&code, &AAPCS)?;
+    let mid = &published.effects[&at(MID)];
+    assert!(!mid.unknown_memory_write && !mid.unresolved_indirect, "{mid:?}");
+    assert!(mid.memory_writes.iter().any(|region| region.base == RegionBase::Global(0x0300_0120)), "{:?}", mid.memory_writes);
+    // The module analysis has no trampoline targets: its summaries come from
+    // the trampoline spelled as the call of this run's target that returns.
+    let facts = facts_of(&module(&[(LEAF_A, GLOBAL_LEAF.into()),
+        (LEAF_B, "fn @via() -> () {\nentry:\n    call 0:bv32, 4096:bv32, back\nback:\n    ret\n}".into()),
+        (MID, caller("    write_reg[1, bv32] 4096:bv32\n"))])?)?;
+    let mut tally = Tally::default();
+    let mut rng = Rng::new(DEEP_SEED);
+    for _ in 0..16 {
+        check_entries(&GBA, (&facts, Some(&published)), &code, std::iter::once((at(MID), &GBA.entry(&mut rng))), &mut tally)?;
+    }
+    assert!(tally.0.contains_key(&("run", "tail call")), "{:?}", tally.0);
+    let mut dropped = published.clone();
+    dropped.effects.get_mut(&at(MID)).ok_or("summary")?.memory_writes.clear();
+    let mut rng = Rng::new(DEEP_SEED);
+    let error = (0..16).find_map(|_| check_entries(&GBA, (&facts, Some(&dropped)), &code,
+        std::iter::once((at(MID), &GBA.entry(&mut rng))), &mut Tally::default()).err()).ok_or("a dropped trampoline-target write survived")?;
+    assert!(error.contains("omits the write") && error.contains("index summary"), "{error}");
+
+    let field = module(&[(LEAF_A, GLOBAL_LEAF.into()), (LEAF_B, VIA_R1.into()),
+        (MID, caller("    %f: bv32 = read_mem[bv32, le, align=4] 50331920:bv32\n    write_reg[1, bv32] %f\n"))])?;
+    let mid = &publish(&field, &AAPCS)?.effects[&at(MID)];
+    assert!(mid.unknown_memory_write && mid.unresolved_indirect, "{mid:?}");
     Ok(())
 }

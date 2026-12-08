@@ -116,6 +116,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     super::inspect(out, options, Inspection {
         label: &format!("raw GBA ROM {}", path.display()), target: Target::Gba,
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
-        index: callee_index.as_ref(),
+        // The index's roots are the explicit entries: the same tail calls live.
+        index: callee_index.as_ref(), starts: &|at| names.contains_key(&at),
     }, |address| decoder.decode(address, lifter), false)
 }

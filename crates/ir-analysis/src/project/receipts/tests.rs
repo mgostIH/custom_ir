@@ -146,3 +146,167 @@ fn bounded_indexed_reads_fold_only_with_full_immutable_coverage() -> Result<(), 
     }
     Ok(())
 }
+
+const SCALAR: &str = "fn @scalar(%x: bv32) -> bv32 {
+entry:
+    %r: bv32 = and %x, 7:bv32
+    ret %r
+}";
+
+fn project_with_receipt(verification: Verification, modify: impl FnOnce(&mut VerifiedSummary)) -> Result<super::super::Project, String> {
+    let readonly = ReadOnlyImage::new(&[])?;
+    let footprint = SummaryFootprint { register_reads: vec![0], register_writes: vec![0], ..Default::default() };
+    let mut record = receipt(SCALAR, verification, footprint, &readonly)?.record;
+    modify(&mut record);
+    record.receipt_sha1 = record.computed_seal()?;
+    let manifest = Manifest {
+        version: 1, sha1: record.image_sha1.clone(), isa: "gba".into(), abi: "aapcs".into(),
+        contracts: vec![], rule_packs: vec![], code: vec![], memory: vec![],
+    };
+    let specs = BTreeMap::from([(record.spec.clone(), SCALAR.to_owned())]);
+    Ok(super::super::Project { manifest, entries: BTreeMap::new(), targets: vec![], annotations: Default::default(),
+        summaries: vec![record], specs, contracts: BTreeMap::new(), proof_artifacts: BTreeSet::new() })
+}
+
+fn registers() -> impl Iterator<Item = (RegId, Width)> {
+    (0..=arch_gba::T.0).map(RegId)
+        .filter_map(|reg| Some((reg, arch_common::Lifter::register(&arch_gba::Gba, reg)?.width)))
+}
+
+#[test]
+fn proved_body_admission_refuses_incompatible_or_unchecked_evidence() -> Result<(), String> {
+    use crate::frame::FrameContract::{AbiPrivateLocals, StrictFlatMemory};
+    let exact = Verification::ExactSmtUnsat;
+    let base = project_with_receipt(exact.clone(), |_| ())?;
+    let admit = |project: &super::super::Project, abi: &Abi<'_>, frame| {
+        project.proved_bodies(IMAGE, "gba", "aapcs", abi, frame, registers(), &[], |_, _| Ok(&IMAGE[..4]))
+            .map(|_| ())
+    };
+    let changed = [0; IMAGE.len()];
+    let error = base.proved_bodies(&changed, "gba", "aapcs", &AAPCS, AbiPrivateLocals, registers(), &[], |_, _| Ok(&changed[..4]))
+        .err().ok_or("admitted the wrong image")?;
+    assert!(error.contains("project SHA-1 mismatch"), "{error}");
+    let error = base.proved_bodies(IMAGE, "gba", "different", &AAPCS, AbiPrivateLocals, registers(), &[], |_, _| Ok(&IMAGE[..4]))
+        .err().ok_or("admitted the wrong calling convention")?;
+    assert!(error.contains("project ISA/ABI mismatch"), "{error}");
+    for (abi, reason) in [
+        (Abi { args: &[], ..AAPCS }, "incompatible ABI register"),
+        (Abi { call_return_stack_adjust: 4, ..AAPCS }, "return moves the stack pointer by 4 bytes"),
+    ] {
+        let error = admit(&base, &abi, AbiPrivateLocals).expect_err(reason);
+        assert!(error.contains(reason), "{error}");
+    }
+
+    let wrong_bus = project_with_receipt(exact.clone(), |r| {
+        r.contract.bus = SummaryBus::OrdinaryMemory;
+        r.contract.stack = SummaryStack::AbiPrivate { below_sp: 4 };
+    })?;
+    let private = project_with_receipt(exact.clone(), |r| r.contract.stack = SummaryStack::AbiPrivate { below_sp: 4 })?;
+    let guarded = project_with_receipt(exact.clone(), |r| {
+        r.contract.preconditions.push(ValuePrecondition { register: 0, width: 32, constraint: ValueConstraint::NonZero });
+    })?;
+    let differential = project_with_receipt(Verification::CraneliftDifferential { cases: 100, seed: 1 }, |_| ())?;
+    let mut tampered = base.clone();
+    tampered.specs.insert(tampered.summaries[0].spec.clone(), SCALAR.replace("7:bv32", "1:bv32"));
+    let proof = project_with_receipt(Verification::ExactSatDrat { cnf_sha1: "aa".repeat(20), drat_sha1: "bb".repeat(20) }, |_| ())?;
+    for (project, frame, reason) in [
+        (wrong_bus, AbiPrivateLocals, "different or unbound bus"),
+        (private, StrictFlatMemory, "requires the AbiPrivateLocals frame contract"),
+        (guarded, AbiPrivateLocals, "requires empty preconditions"),
+        (differential, AbiPrivateLocals, "requires exact verification"),
+        (tampered, AbiPrivateLocals, "summary spec SHA-1 mismatch"),
+        (proof, AbiPrivateLocals, "summary proof artifact was not validated on load"),
+    ] {
+        let error = admit(&project, &AAPCS, frame).expect_err(reason);
+        assert!(error.contains(reason), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn proved_body_only_preserves_listed_registers_and_returns_in_proved_mode() -> Result<(), String> {
+    use crate::frame::FrameContract::AbiPrivateLocals;
+    let unpreserved_sp = project_with_receipt(Verification::ExactSmtUnsat, |r| {
+        r.contract.preserved.retain(|&reg| reg != AAPCS.stack_pointer.0);
+    })?;
+    let private = project_with_receipt(Verification::ExactSmtUnsat, |r| {
+        r.contract.stack = SummaryStack::AbiPrivate { below_sp: 4 };
+    })?;
+    let admit = |project: &super::super::Project| project.proved_bodies(
+        IMAGE, "gba", "aapcs", &AAPCS, AbiPrivateLocals, registers(), &[], |_, _| Ok(&IMAGE[..4]));
+    let first = admit(&unpreserved_sp)?;
+    let proved = admit(&private)?;
+    assert_eq!(proved.receipts[&ENTRY], private.summaries[0].receipt_sha1);
+    assert_eq!(proved.private_stack[&ENTRY], 4);
+    for (view, project) in [(first, unpreserved_sp), (proved, private)] {
+        let c = &project.summaries[0].contract;
+        let unlisted = registers().map(|(reg, _)| reg).filter(|&reg|
+            Some(reg) != AAPCS.program_counter && !c.preserved.contains(&reg.0) && reg != RegId(0)).collect::<BTreeSet<_>>();
+        let analysis = crate::analyze(&view.bodies, &AAPCS)?;
+        // Neither preserved nor a result: it may change, and is never a definite overwrite.
+        let effects = crate::effects::summarize(&view.bodies, &analysis, &AAPCS)?;
+        let e = &effects[&ENTRY];
+        for reg in &unlisted {
+            assert!(e.register_outputs.contains(reg) && !e.preserves(*reg), "{reg:?} {e:?}");
+            assert!(!e.must_write_regs.contains(reg), "{reg:?} is no definite overwrite: {:?}", e.must_write_regs);
+        }
+        assert_eq!(analysis.frames[&ENTRY].fixed_returns.get(&ir_core::ast::BlockId(0)), Some(&true));
+    }
+    Ok(())
+}
+
+#[test]
+fn tampered_proof_artifact_prevents_loading_a_receipt_project() -> Result<(), String> {
+    use std::{fs, path::PathBuf};
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let root = std::env::temp_dir().join(format!("ir-tampered-proof-{}", std::process::id()));
+    fs::create_dir(&root).map_err(|e| e.to_string())?;
+    let scratch = Scratch(root);
+    let cnf = b"p cnf 1 2\n1 0\n-1 0\n";
+    let drat = b"0\n";
+    let cnf_sha1 = sha1(cnf);
+    let drat_sha1 = sha1(drat);
+    let project = project_with_receipt(Verification::ExactSatDrat {
+        cnf_sha1: cnf_sha1.clone(), drat_sha1: drat_sha1.clone(),
+    }, |_| ())?;
+    let write = |path: &str, bytes: &[u8]| fs::write(scratch.0.join(path), bytes).map_err(|e| e.to_string());
+    for subdir in ["facts/specs", "facts/proofs"] {
+        fs::create_dir_all(scratch.0.join(subdir)).map_err(|e| e.to_string())?;
+    }
+    write("manifest.json", &serde_json::to_vec(&project.manifest).map_err(|e| e.to_string())?)?;
+    let record = &project.summaries[0];
+    write("facts/summaries.jsonl", &serde_json::to_vec(record).map_err(|e| e.to_string())?)?;
+    write(&format!("facts/{}", record.spec), SCALAR.as_bytes())?;
+    write(&format!("facts/proofs/{cnf_sha1}.cnf"), cnf)?;
+    write(&format!("facts/proofs/{drat_sha1}.drat"), b"d 1 0\n")?;
+    let error = super::super::Project::load(&scratch.0).expect_err("tampered proof was loaded");
+    assert!(error.contains("summary proof SHA-1 mismatch") && error.contains(&drat_sha1), "{error}");
+    Ok(())
+}
+
+#[test]
+fn receipt_effects_cover_the_proved_link_mode_only() -> Result<(), String> {
+    use crate::{effects::{self, UnknownCause}, frame::FrameContract::AbiPrivateLocals};
+    let project = project_with_receipt(Verification::ExactSmtUnsat, |_| ())?;
+    let mut fs = project.proved_bodies(IMAGE, "gba", "aapcs", &AAPCS, AbiPrivateLocals, registers(), &[],
+        |_, _| Ok(&IMAGE[..4]))?.bodies;
+    let thumb = Address { context: THUMB, pc: ENTRY.pc + 0x100 };
+    let arm = Address { context: arch_gba::ARM, ..thumb };
+    for (caller, bit) in [(arm, 0), (thumb, 1)] {
+        fs.insert(caller, parse(&format!("fn @caller() -> () {{
+            entry:
+                write_reg[14, bv32] {}:bv32
+                call 1:bv32, {}:bv32, back
+            back:
+                ret
+        }}", (caller.pc + 4) | bit, ENTRY.pc))?);
+    }
+    let analysis = crate::analyze(&fs, &AAPCS)?;
+    let summaries = effects::summarize(&fs, &analysis, &AAPCS)?;
+    assert!(!summaries[&thumb].unknown_memory_read && !summaries[&thumb].unknown_memory_write);
+    assert!(summaries[&arm].unknown_memory_read && summaries[&arm].unknown_causes.read.contains(UnknownCause::LinkMode));
+    Ok(())
+}

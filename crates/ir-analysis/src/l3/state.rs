@@ -137,6 +137,7 @@ fn summary(target: Address, record: &VerifiedSummary, abi: &Abi<'_>) -> Summary 
         fixed_writes: None,
         opaque: true,
         unmodeled: false,
+        sp_exit: None,
     };
     Summary { contract: c.clone(), verification: record.verification.clone(), interface, effects }
 }

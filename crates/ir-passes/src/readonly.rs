@@ -142,14 +142,15 @@ pub(super) fn tracked_event(op: &Op) -> bool {
 }
 
 /// Promote registers and specialize immutable reads in an owned analysis copy,
-/// remapping exact source sites through block removal and fusion.
+/// remapping exact source sites through block removal and fusion. Register
+/// accesses are not tracked events here: the reads nothing uses are dropped.
 pub fn canonicalize_with_sources(
     f: &mut Function,
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
 ) -> Result<ViewSources, String> {
     transform_with_sources(
-        f, source, tracked_event,
+        f, source, tracked_event, true,
         |f| super::promote::registers(f, MemoryContract::Normal),
         |addr, access| image.read(addr, access),
     )
@@ -173,37 +174,36 @@ pub fn saturate_with_pack_sources(
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |op| !op.is_total_pure(),
-        |f| super::saturate::saturate_with_packs(f, facts, packs).map(|_| Vec::new()), |_, _| None)
+    transform_with_sources(f, source, |op| !op.is_total_pure(), false,
+        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), |_, _| None)
 }
 
-/// Opt-in compiler/ISA presentation pass. Local value numbering after extraction
-/// also shares identical total expressions separated by an event or region limit.
+/// Opt-in compiler/ISA presentation pass. The cleanup's dominator-scoped value
+/// numbering also shares identical total expressions separated by an event or region limit.
 pub fn clean_with_pack_sources(
     f: &mut Function,
     source: &Provenance,
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |op| !op.is_total_pure(), |f| {
-        super::saturate::saturate_with_packs(f, facts, packs)?;
-        super::cse::local(f);
-        Ok(Vec::new())
-    }, |_, _| None)
+    transform_with_sources(f, source, |op| !op.is_total_pure(), false,
+        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), |_, _| None)
 }
 
 /// Clean up dead address computations and unused phis after a promotion whose
 /// caller already remapped the surviving events. No further axioms or rewrites.
 pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |op| !op.is_total_pure(),
-        |f| { super::cse::local(f); Ok(Vec::new()) }, |_, _| None)
+    transform_with_sources(f, source, |op| !op.is_total_pure(), false, |_| Ok(()), |_, _| None)
 }
 
+/// `drop_reads` requires `keep` to leave register reads untracked: the reads
+/// nothing uses after cleanup are then dropped (see `promote::drop_unused_reads`).
 fn transform_with_sources(
     f: &mut Function,
     source: &Provenance,
     keep: impl Fn(&Op) -> bool,
-    transform: impl FnOnce(&mut Function) -> Result<Vec<ir_core::ast::ValueId>, String>,
+    drop_reads: bool,
+    transform: impl FnOnce(&mut Function) -> Result<(), String>,
     read: impl Fn(u64, Access) -> Option<Bits>,
 ) -> Result<ViewSources, String> {
     verify(f)?;
@@ -215,15 +215,16 @@ fn transform_with_sources(
             .collect();
         BlockOrigin { term, events }
     }).collect();
-    // Entry reads a promotion added, to drop again where cleanup left them unused.
-    let seeds = transform(f)?;
+    transform(f)?;
     super::simplify::simplify_tracked(
         f,
         read,
         |_| {},
         Some(&mut origins),
     )?;
-    super::promote::drop_unused(f, &seeds);
+    if drop_reads {
+        super::promote::drop_unused_reads(f);
+    }
     verify(f)?;
     if origins.len() != f.blocks.len() {
         return Err("analysis view lost block origins".into());

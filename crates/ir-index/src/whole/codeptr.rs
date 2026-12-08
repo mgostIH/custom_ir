@@ -12,6 +12,10 @@
 //!   loaded from, at the same access size: corroborated, not complete.
 //! - `indirect:param`: pointers passed by known callers, or immutable words at a
 //!   table base passed by a known caller: corroborated, never a closed caller set.
+//! - `indirect:table_run` also records a dispatch slot, `*(*object + k)`: the
+//!   known entries at offset `k` of the read-only tables whose addresses the
+//!   image stores anywhere (a vtable a constructor installs): corroborated only,
+//!   since nothing proves which table the object holds.
 //! - `indirect:abi_candidate`: evidence that relies on open-call preservation or a
 //!   stack-frame contract. It never proves completeness or preservation.
 //!
@@ -242,6 +246,7 @@ pub(super) fn collect(
     discovery.folded_calls.retain(|(block, _)| analysis.ranges[&entry].reachable(*block));
     let writer_sources = facts.stores.iter().map(|&(site, ..)| site)
         .chain(facts.parameter_stores.iter().map(|s| s.site))
+        .chain(facts.table_stores.iter().map(|&(site, _)| site))
         .filter_map(|site| match sources.get(&entry)?.get(&site)?.as_ref() {
             [inst] => Some((site, inst.address.into())),
             _ => None,
@@ -273,6 +278,9 @@ pub struct IndirectProfile {
     pub unclassified: usize,
     /// Parameter-derived table bases (included in `parameter`).
     pub parameter_tables: usize,
+    /// Dispatch slots of a loaded pointer (included in `table_run`).
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    pub slots: usize,
     /// Successfully lifted independent roots added by opt-in parameter-table evidence.
     #[serde(skip_serializing_if = "crate::is_zero")]
     pub parameter_seeded: usize,
@@ -298,15 +306,21 @@ pub struct IndirectProfile {
     pub evaluations_refused: usize,
 }
 
+fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
+    into.open_call_preservation |= from.open_call_preservation;
+    into.stack_frame |= from.stack_frame;
+    into.declared_body |= from.declared_body;
+    into.proved_receipt |= from.proved_receipt;
+}
+
 /// The `indirect:*` edges of every function, and the profile counts.
-/// `declared` tells which rows rest on a function body the project declares:
-/// evidence joined from them is marked so.
+/// `premises` supplies each row's declaration and receipt provenance for joins.
 pub(super) fn join(
     collected: &BTreeMap<Address, Collected>,
     trampolines: &Evaluations<'_>,
     entry: &dyn Fn(Address) -> bool,
     image: Option<&ir_passes::ReadOnlyImage<'_>>,
-    declared: &dyn Fn(Address) -> bool,
+    premises: &dyn Fn(Address) -> CodePtrConditions,
 ) -> Joined {
     // Keep writer sites, not just the union of raw values per location. Share
     // the set of imported arguments across all stores of the same entry register.
@@ -321,20 +335,18 @@ pub(super) fn join(
             }
         }
     }
-    // The (callee, register, value) arguments and table bases that a caller
-    // resting on a declared body passes.
-    let (mut declared_values, mut declared_bases) = (BTreeSet::new(), BTreeSet::new());
+    let (mut value_premises, mut base_premises) = (BTreeMap::new(), BTreeMap::new());
     for (&caller, item) in collected {
-        let marked = declared(caller);
+        let marked = premises(caller);
         for &(callee, reg, base) in &item.facts.table_arguments {
             if let Some(bases) = table_bases.get_mut(&(callee, reg)) {
                 bases.insert(base);
-                if marked { declared_bases.insert((callee, reg, base)); }
+                if !marked.is_empty() { join_conditions(base_premises.entry((callee, reg, base)).or_default(), marked); }
             }
         }
         for &(callee, reg, value) in &item.facts.arguments {
             params.entry((callee, reg)).or_default().insert(value);
-            if marked { declared_values.insert((callee, reg, value)); }
+            if !marked.is_empty() { join_conditions(value_premises.entry((callee, reg, value)).or_default(), marked); }
         }
     }
     enum Value<'s> {
@@ -347,14 +359,13 @@ pub(super) fn join(
         site: Site,
         source: Option<Pc>,
         value: Value<'s>,
-        /// The storing row rests on a declared body.
-        declared: bool,
+        premises: CodePtrConditions,
     }
     let mut stores: BTreeMap<Location, Vec<Writer<'_>>> = BTreeMap::new();
     for (&function, item) in collected {
-        let declared = declared(function);
+        let premises = premises(function);
         let mut push = |site, location, value| stores.entry(location).or_default().push(Writer {
-            owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(), value, declared,
+            owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(), value, premises,
         });
         for &(site, location, value) in &item.facts.stores {
             push(site, location, Value::Constant(value));
@@ -378,6 +389,17 @@ pub(super) fn join(
             patterns.entry((key.0, key.1, location.stride)).or_default().push((location, writers));
         }
     }
+    // Stored read-only table addresses, each with its first writer.
+    let mut stored_tables: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
+    for (&function, item) in collected {
+        for &(site, table) in &item.facts.table_stores {
+            stored_tables.entry(table).or_insert_with(|| Writer {
+                owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(),
+                value: Value::Constant(table), premises: premises(function),
+            });
+        }
+    }
+    let mut slot_reads = 0usize;
     let mut comparisons = 0usize;
     // Decode raw values through this consumer. A writer witness names the store
     // and its specific decoded candidate; it is not an alias or reachability proof.
@@ -412,23 +434,23 @@ pub(super) fn join(
                     let bits = u32::from(candidate.bytes) * 8;
                     let raw = value & (u64::MAX >> (64 - bits.clamp(1, 64)));
                     let Some(target) = decode(raw) else { continue };
-                    // The storing row, or the caller that passed this value, rests on a declared body.
-                    let premised = writer.declared
-                        || parameter.is_some_and(|reg| declared_values.contains(&(writer.owner, RegId(reg), passed)));
+                    let mut premised = writer.premises;
+                    if let Some(from_call) = parameter.and_then(|reg| value_premises.get(&(writer.owner, RegId(reg), passed))) {
+                        join_conditions(&mut premised, *from_call);
+                    }
+                    join_conditions(&mut premised, writer_conditions.into());
                     targets.insert(target);
-                    conditions.open_call_preservation |= writer_conditions.open_call_preservation;
-                    conditions.stack_frame |= writer_conditions.stack_frame;
-                    conditions.declared_body |= premised;
+                    join_conditions(&mut conditions, premised);
                     let target = Pc::from(target);
                     if let Some(witness) = witnesses[first_witness..].iter_mut().find(|w| w.target == target) {
-                        witness.conditions.declared_body |= premised;
+                        join_conditions(&mut witness.conditions, premised);
                         continue;
                     }
                     if witnesses.len() < cap {
                         witnesses.push(FieldWriter {
                             function: writer.function, source: writer.source, block: block.0, instruction, target,
                             base: candidate.base, stride: candidate.stride, count: candidate.count,
-                            parameter, conditions: CodePtrConditions { declared_body: premised, ..writer_conditions.into() },
+                            parameter, conditions: premised,
                         });
                     } else {
                         truncated = true;
@@ -444,9 +466,9 @@ pub(super) fn join(
     let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
     // Decoded parameter targets per (callee, register, transfer, extension): sites
     // sharing them decode once, and the decoded values count against one join-wide
-    // budget. With them, whether a value a declared row passed decoded.
+    // budget. Keep the provenance of any contributing argument.
     type Decoding = (Address, RegId, Option<Transfer>, Option<Extension>);
-    type Decoded = Option<(Rc<BTreeSet<Address>>, bool)>;
+    type Decoded = Option<(Rc<BTreeSet<Address>>, CodePtrConditions)>;
     let mut decoded: BTreeMap<Decoding, Decoded> = BTreeMap::new();
     let mut parameter_values = 0usize;
     let mut records = BTreeMap::new();
@@ -496,20 +518,26 @@ pub(super) fn join(
                 Some(Origin::Constant(_)) => SiteOrigin::Constant,
                 Some(Origin::Table { exhaustive: true, .. }) if site.conditions.is_empty() => SiteOrigin::Table,
                 Some(Origin::Table { .. }) => SiteOrigin::TableRun,
+                Some(Origin::Slot { .. }) => SiteOrigin::TableRun,
                 Some(Origin::Field(_)) => SiteOrigin::Field,
                 Some(Origin::Parameter(_) | Origin::ParameterTable(_)) => SiteOrigin::Param,
                 None => SiteOrigin::Unclassified,
             };
             let location = match &site.origin {
                 Some(Origin::Field(location) | Origin::Table { location, .. }) => Some(location.base),
-                Some(Origin::Constant(_) | Origin::Parameter(_) | Origin::ParameterTable(_)) | None => None,
+                Some(Origin::Constant(_) | Origin::Parameter(_) | Origin::ParameterTable(_) | Origin::Slot { .. }) | None => None,
             };
             let row = rows.push_mut(IndirectRecord { block: Some(site.block.0), source: item.sources.get(&site.block).copied(),
                 kind: if matches!(site.transfer, Some(Transfer::Trampoline(_))) {SiteKind::TrampolineCall} else {SiteKind::ComputedCall},
                 origin, completeness: Completeness::Open, location, targets: Vec::new(), reason: None,
                 // What this row's own analysis concluded rests on whatever the row does.
-                evidence: IndirectEvidence { conditions: CodePtrConditions { declared_body: declared(function), ..site.conditions.into() },
-                    ..Default::default() } });
+                evidence: IndirectEvidence {
+                    conditions: {
+                        let mut conditions = site.conditions.into();
+                        join_conditions(&mut conditions, premises(function));
+                        conditions
+                    }, ..Default::default()
+                } });
             let mut conditional = !site.conditions.is_empty();
             let (kind, targets) = match &site.origin {
                 Some(Origin::Constant(target)) => {
@@ -530,9 +558,7 @@ pub(super) fn join(
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
                     if let Some((targets, writers, truncated, conditions)) = stored(location, &|raw| decode(site, raw), cap) {
                         conditional |= conditions.abi();
-                        row.evidence.conditions.open_call_preservation |= conditions.open_call_preservation;
-                        row.evidence.conditions.stack_frame |= conditions.stack_frame;
-                        row.evidence.conditions.declared_body |= conditions.declared_body;
+                        join_conditions(&mut row.evidence.conditions, conditions);
                         row.evidence.writers = writers;
                         row.evidence.writers_truncated = truncated;
                         profile.uncorroborated += usize::from(targets.is_empty());
@@ -555,11 +581,10 @@ pub(super) fn join(
                         let targets = if parameter_values > MAX_FIELD_COMPARISONS {
                             None
                         } else {
-                            // Whether some value that decodes came from a caller resting on a declared body.
-                            let mut premised = false;
+                            let mut premised = CodePtrConditions::default();
                             let targets: BTreeSet<_> = values.into_iter().flatten().filter_map(|&value| {
                                 let target = decode(site, value)?;
-                                premised |= declared_values.contains(&(function, *reg, value));
+                                if let Some(mark) = value_premises.get(&(function, *reg, value)) { join_conditions(&mut premised, *mark); }
                                 Some(target)
                             }).collect();
                             targets_seen.extend(targets.iter().copied());
@@ -570,7 +595,7 @@ pub(super) fn join(
                     };
                     if let Some((targets, premised)) = targets {
                         profile.uncorroborated += usize::from(targets.is_empty());
-                        row.evidence.conditions.declared_body |= premised;
+                        join_conditions(&mut row.evidence.conditions, premised);
                         (Some(EdgeKind::IndirectParam), Some(targets))
                     } else {
                         profile.join_limited += 1;
@@ -594,7 +619,7 @@ pub(super) fn join(
                         for &base in bases {
                             if parameter_values >= MAX_FIELD_COMPARISONS { break; }
                             parameter_values += 1;
-                            let premised = declared_bases.contains(&(function, table.register, base));
+                            let premised = base_premises.get(&(function, table.register, base)).copied().unwrap_or_default();
                             for (_, raw) in table.words(base, image).take(MAX_FIELD_COMPARISONS - parameter_values) {
                                 parameter_values += 1;
                                 let Some(target) = decode(site, raw) else {
@@ -602,7 +627,7 @@ pub(super) fn join(
                                     continue;
                                 };
                                 targets.insert(target);
-                                row.evidence.conditions.declared_body |= premised;
+                                join_conditions(&mut row.evidence.conditions, premised);
                             }
                         }
                     }
@@ -611,6 +636,40 @@ pub(super) fn join(
                     row.reason = Some(if targets.is_empty() { "parameter_table_contents_unknown" }
                         else { "immutable_table_from_known_callers_only" }.into());
                     (Some(EdgeKind::IndirectParam), Some(Rc::new(targets)))
+                }
+                Some(Origin::Slot { offset, access }) => {
+                    profile.table_run += 1;
+                    profile.slots += 1;
+                    let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
+                    let mut targets = BTreeSet::new();
+                    if let Some(image) = image {
+                        for (&table, writer) in &stored_tables {
+                            slot_reads += 1;
+                            if slot_reads > MAX_FIELD_COMPARISONS {
+                                row.evidence.writers_truncated = true;
+                                break;
+                            }
+                            let slot = table.wrapping_add_signed(*offset);
+                            let Some(target) = image.read(slot, *access).and_then(|word| decode(site, word.low_u64())) else { continue };
+                            targets.insert(target);
+                            join_conditions(&mut row.evidence.conditions, writer.premises);
+                            let Site::Inst(block, instruction) = writer.site else { continue };
+                            if row.evidence.writers.len() < cap {
+                                row.evidence.writers.push(FieldWriter {
+                                    function: writer.function, source: writer.source, block: block.0, instruction, target: target.into(),
+                                    base: slot, stride: 0, count: Some(1), parameter: None,
+                                    conditions: writer.premises,
+                                });
+                            } else {
+                                row.evidence.writers_truncated = true;
+                            }
+                        }
+                    }
+                    profile.uncorroborated += usize::from(targets.is_empty());
+                    targets_seen.extend(targets.iter().copied());
+                    row.reason = Some(if targets.is_empty() { "no_stored_table_holds_a_target_at_the_slot" }
+                        else { "slot_of_stored_readonly_tables" }.into());
+                    (Some(EdgeKind::IndirectTableRun), Some(Rc::new(targets)))
                 }
                 None => {
                     profile.unclassified += 1;
@@ -729,7 +788,7 @@ mod tests {
         let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources,
             writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
-        let Joined { edges, targets: seen, profile, records } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| false);
+        let Joined { edges, targets: seen, profile, records } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| Default::default());
         assert_eq!(records[&at(0x100)][4].reason.as_deref(), Some("target_budget_capped"));
         assert_eq!((profile.closed, profile.partial, profile.open), (4,0,2));
         assert_eq!((profile.edges, profile.truncated), (4 * 1024, 2));
@@ -751,7 +810,7 @@ mod tests {
             facts, sources: BTreeMap::new(), discovery: Discovered::default(),
             writer_sources: BTreeMap::new(),
         })]);
-        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| false);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| Default::default());
         assert!(joined.edges.is_empty());
         assert_eq!((joined.profile.closed, joined.profile.open, joined.profile.truncated), (MAX_FUNCTION_EDGES, 1, 1));
         let rows = &joined.records[&at(0x100)];
@@ -775,7 +834,7 @@ mod tests {
         }).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
             writer_sources: BTreeMap::new(), discovery: Discovered::default() })]);
-        let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| false);
+        let Joined { profile, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| Default::default());
         assert!(profile.join_limited > 0 && profile.join_limited < 3000, "{profile:?}");
     }
 
@@ -801,7 +860,7 @@ mod tests {
             let sources = BTreeMap::from([(BlockId(0), Pc::from(mips(0xffff_ffff_8000_0414)))]);
             let writer_sources = BTreeMap::from([(Site::Inst(BlockId(0), 2), Pc::from(mips(0xffff_ffff_8000_0408)))]);
             let collected = BTreeMap::from([(caller, Collected { facts, sources, writer_sources, discovery: Discovered::default() })]);
-            join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == entry, None, &|_| false)
+            join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == entry, None, &|_| Default::default())
         };
         let signed = join_with(true);
         let [edge] = signed.edges[&caller].as_slice() else { panic!("one edge: {:?}", signed.edges) };
@@ -850,7 +909,7 @@ mod tests {
                 conditions: codeptr::Conditions { stack_frame: true, open_call_preservation: false },
             }], ..Facts::default() }, BTreeMap::new(), BTreeMap::new())),
         ]);
-        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|_| false);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|_| Default::default());
         let rows = &joined.records[&use_fn];
         assert_eq!((rows[0].completeness, rows[1].completeness, rows[2].completeness),
             (Completeness::Corroborated, Completeness::Corroborated, Completeness::Open));
@@ -866,7 +925,8 @@ mod tests {
         assert!(!rows[0].evidence.conditions.declared_body && !witness.conditions.declared_body);
         // The storing row rests on a declared body: the candidate and its
         // witness say so; the reader's own constant site does not.
-        let marked = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|a| a == writer);
+        let marked = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None,
+            &|a| CodePtrConditions { declared_body: a == writer, ..Default::default() });
         let rows = &marked.records[&use_fn];
         assert!(rows[0].evidence.conditions.declared_body && rows[0].evidence.writers[0].conditions.declared_body);
         assert!(!rows[1].evidence.conditions.declared_body && !rows[2].evidence.conditions.declared_body);
@@ -874,9 +934,10 @@ mod tests {
         assert!(marked.edges[&use_fn].iter().all(|edge| edge.kind == EdgeKind::IndirectAbi));
         // The reader rests on one itself (it also passes the stored argument):
         // every site its own analysis resolved says so.
-        let owner = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None, &|a| a == use_fn);
-        assert!(owner.records[&use_fn].iter().all(|row| row.evidence.conditions.declared_body));
-        assert!(owner.records[&use_fn][0].evidence.writers[0].conditions.declared_body);
+        let owner = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|a| a == callback, None,
+            &|a| CodePtrConditions { proved_receipt: a == use_fn, ..Default::default() });
+        assert!(owner.records[&use_fn].iter().all(|row| row.evidence.conditions.proved_receipt && !row.evidence.conditions.declared_body));
+        assert!(owner.records[&use_fn][0].evidence.writers[0].conditions.proved_receipt);
     }
 
     #[test]
@@ -891,7 +952,7 @@ mod tests {
             facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
             writer_sources: BTreeMap::new(), discovery: Discovered::default(),
         })]);
-        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| false);
+        let joined = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| Default::default());
         let row = &joined.records[&owner][0];
         assert_eq!(row.completeness, Completeness::Corroborated);
         assert_eq!(row.targets.len(), MAX_WRITERS_PER_SITE + 1);

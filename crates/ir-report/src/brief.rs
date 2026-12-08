@@ -42,6 +42,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     if omitted != 0 {
         writeln!(out, "  Contract: {omitted} more declared bodies of the project, neither analyzed nor called here (all with --verbose)")?;
     }
+    input.supplements.write_proved_receipt_contracts(out, "  Contract: ")?;
     if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     indexed::write_contracts(out, input, verbose)?;
     discovery::write(out, input)?;
@@ -59,6 +60,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         writeln!(out)?;
         ir::header(out, input, function, body)?;
         input.write_declared_dependencies(out, function, &effects[&function])?;
+        input.write_proved_receipt_dependencies(out, function, &effects[&function])?;
         function_summary(out, input, &layout, function, &effects[&function])?;
         if let Some(reason) = omitted_blocks(input, mode) {
             ir::summary(out, input, function, body, &layout, reason)?;
@@ -127,6 +129,9 @@ pub(crate) fn write_ir_with_layout(
 fn write_declared_body(out: &mut impl Write, input: &Input<'_>, function: Address) -> io::Result<()> {
     if let Some(evidence) = input.supplements.declared_evidence(input.discovery, function) {
         writeln!(out, "  declared-contract {}: {evidence}", ir_analysis::Pc::from(function))?;
+    }
+    if let Some(digest) = input.supplements.proved_receipt_evidence(input.discovery, function) {
+        writeln!(out, "  proved-receipt {}: SHA-1 {digest}", ir_analysis::Pc::from(function))?;
     }
     Ok(())
 }

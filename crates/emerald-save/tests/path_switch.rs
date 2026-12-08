@@ -122,7 +122,9 @@ impl Switch<'_> {
         })
     }
 
-    fn assert_complete(&self, result: &Observation) {
+    /// Every target decoded and no residual: by a SAT-proved projection, or
+    /// without `sat`, by the value analysis alone (no request made).
+    fn assert_complete(&self, result: &Observation, sat: bool) {
         for target in [DEFAULT, CASES[0], CASES[1]] {
             assert!(
                 result.decoded.contains(&self.at(target)),
@@ -131,10 +133,14 @@ impl Switch<'_> {
                 result.discovery.diagnostics
             );
         }
-        assert!(
-            result.replies.contains(&Ok(CASES.len())),
-            "SAT did not prove a complete projection: {:?}", result.replies,
-        );
+        if sat {
+            assert!(
+                result.replies.contains(&Ok(CASES.len())),
+                "SAT did not prove a complete projection: {:?}", result.replies,
+            );
+        } else {
+            assert!(result.replies.is_empty(), "the value analysis left a request: {:?}", result.replies);
+        }
         let source = self.at(self.dispatch);
         assert!(!self.has_residual(result), "{:#?}", result.discovery.diagnostics);
         assert!(
@@ -222,7 +228,7 @@ fn x86_switch(prefix: X86Prefix) -> Result<(), String> {
     let generic = PathSatResolver::default();
     match prefix {
         X86Prefix::Plain => {
-            fixture.assert_complete(&fixture.run(&SYSV, &lifter, &generic, false)?);
+            fixture.assert_complete(&fixture.run(&SYSV, &lifter, &generic, false)?, true);
             let depth = PathSatResolver::new(path::Limits {
                 max_blocks: 1,
                 ..path::Limits::default()
@@ -258,7 +264,7 @@ fn assert_spill(fixture: &Switch<'_>, abi: &Abi<'_>, lifter: &impl Lifter) -> Re
         assert!(!unknown.decoded.contains(&fixture.at(case)));
     }
     let plain_stack = generic.with_plain_stack(*abi);
-    fixture.assert_complete(&fixture.run(abi, lifter, &plain_stack, false)?);
+    fixture.assert_complete(&fixture.run(abi, lifter, &plain_stack, false)?, true);
     Ok(())
 }
 
@@ -316,7 +322,7 @@ fn thumb_guards_and_spills() -> Result<(), String> {
         if spilled {
             assert_spill(&fixture, &AAPCS, &Gba)?;
         } else {
-            fixture.assert_complete(&fixture.run(&AAPCS, &Gba, &generic, false)?);
+            fixture.assert_complete(&fixture.run(&AAPCS, &Gba, &generic, false)?, true);
         }
     }
     Ok(())
@@ -366,7 +372,9 @@ fn mips_guards_and_spills() -> Result<(), String> {
         if spilled {
             assert_spill(&fixture, &O32, &Vr4300)?;
         } else {
-            fixture.assert_complete(&fixture.run(&O32, &Vr4300, &generic, false)?);
+            // The guard's tested low bit reaches the unspilled index on the
+            // fall-through edge: the table is exhaustive without SAT.
+            fixture.assert_complete(&fixture.run(&O32, &Vr4300, &generic, false)?, false);
         }
     }
     Ok(())

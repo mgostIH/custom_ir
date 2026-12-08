@@ -97,6 +97,7 @@ impl Index {
             lifter: register_lifter(&self.header),
             objects: &self.objects,
             labels: OnceCell::new(),
+            exact_labels: OnceCell::new(),
             indexed: OnceCell::new(),
         };
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
@@ -250,8 +251,9 @@ impl Index {
                 edges.sort_unstable();
                 for edge in edges {
                     found = true;
-                    writeln!(out, "  {} via {} at {} continuation-reads={}{}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads),
-                        if edge_declared(function, edge) { DECLARED_MARK } else { "" })?;
+                    writeln!(out, "  {} via {} at {} continuation-reads={}{}{}", label(function.entry), edge_label(edge), edge.source, Reads(names, &edge.reads),
+                        if edge_declared(function, edge) { DECLARED_MARK } else { "" },
+                        if edge_proved_receipt(function, edge) { PROVED_RECEIPT_MARK } else { "" })?;
                 }
             }
             let mut indirect: Vec<_> = functions.values()
@@ -264,7 +266,8 @@ impl Index {
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.object_labels().address(base))?;
                 }
-                writeln!(out, " at {}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" })?;
+                writeln!(out, " at {}{}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" },
+                    if edge_proved_receipt(caller, edge) { PROVED_RECEIPT_MARK } else { "" })?;
             }
             for function in functions.values() {
                 for site in unsourced_calls(function).filter(|site| site.targets.contains(&target)) {
@@ -283,7 +286,8 @@ impl Index {
                 if !focus.caller_dead.is_empty() {
                     let scope = if focus.unknown_callers { "among known callers only" } else { "among recorded callers" };
                     let declared = if focus.declared_callers { "; observed in rows resting on a declared body" } else { "" };
-                    writeln!(out, "  caller-dead outputs ({scope}{declared}): {}", RegisterList(names, &focus.caller_dead))?;
+                    let receipt = if focus.proved_receipt_callers { "; observed in proved-receipt rows" } else { "" };
+                    writeln!(out, "  caller-dead outputs ({scope}{declared}{receipt}): {}", RegisterList(names, &focus.caller_dead))?;
                 }
             } else {
                 writeln!(out, "  no indexed body; caller information incomplete")?;
@@ -316,6 +320,7 @@ impl Index {
                 if call {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
                     if edge_declared(focus, edge) { write!(out, "{DECLARED_MARK}")?; }
+                    if edge_proved_receipt(focus, edge) { write!(out, "{PROVED_RECEIPT_MARK}")?; }
                 }
                 writeln!(out)?;
             }
@@ -585,6 +590,13 @@ impl Index {
                 against nothing): {declared}, of them {here} analyzed as their own declared body; {callers} functions have \
                 known-caller evidence observed in such rows")?;
         }
+        let receipts = self.functions.iter().filter(|f| f.proved_receipt).count();
+        let receipt_callers = self.functions.iter().filter(|f| f.proved_receipt_callers).count();
+        if receipts != 0 || receipt_callers != 0 {
+            let here = self.functions.iter().filter(|f| f.proved_receipt_here).count();
+            writeln!(out, "functions using a receipt proved against the lifted code (proved-receipt): {receipts}, \
+                of them {here} using their own receipt; {receipt_callers} functions have known-caller evidence observed in such rows")?;
+        }
         Ok(())
     }
 
@@ -699,6 +711,9 @@ impl fmt::Display for UnsourcedCall<'_> {
         if site.evidence.conditions.declared_body {
             out.write_str(" declared-contract")?;
         }
+        if site.evidence.conditions.proved_receipt {
+            out.write_str(" proved-receipt")?;
+        }
         Ok(())
     }
 }
@@ -755,6 +770,7 @@ struct Names<'a> {
     lifter: Option<&'static dyn Lifter>,
     objects: &'a [ObjectName],
     labels: OnceCell<ObjectLabels<&'a [ObjectName]>>,
+    exact_labels: OnceCell<BTreeMap<u64, &'a str>>,
     indexed: OnceCell<BTreeMap<Pc, &'a FunctionSummary>>,
 }
 
@@ -783,7 +799,13 @@ impl<'a> Names<'a> {
     /// The name of a zero-size image label at exactly `address` (an import).
     /// Only a target without a row or human name is looked up.
     fn label_at(&self, address: u64) -> Option<&'a str> {
-        self.objects.iter().find(|o| o.base == address && o.size == 0).map(|o| o.name.as_str())
+        self.exact_labels.get_or_init(|| {
+            let mut labels = BTreeMap::new();
+            for object in self.objects.iter().filter(|o| o.size == 0) {
+                labels.entry(object.base).or_insert(object.name.as_str());
+            }
+            labels
+        }).get(&address).copied()
     }
 
     fn function_entries(&self) -> impl Iterator<Item = Pc> + '_ {
@@ -962,12 +984,18 @@ fn write_hardware(names: &Names<'_>, address: u64, bits: u16, out: &mut impl Wri
 
 /// Suffix of a witness in a row that rests on a declared body.
 const DECLARED_MARK: &str = " [declared-contract: rests on a function body the project declares]";
+const PROVED_RECEIPT_MARK: &str = " [proved-receipt: uses a receipt proved against the lifted code]";
 
 /// Whether what a call edge of `owner` says rests on a declared body: the
 /// row does, or the indirect site that produced the candidate says so.
 fn edge_declared(owner: &FunctionSummary, edge: &CallEdge) -> bool {
     owner.declared || (is_indirect(edge) && owner.indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
         && site.evidence.conditions.declared_body && site.targets.contains(&edge.target)))
+}
+
+fn edge_proved_receipt(owner: &FunctionSummary, edge: &CallEdge) -> bool {
+    owner.proved_receipt || (is_indirect(edge) && owner.indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
+        && site.evidence.conditions.proved_receipt && site.targets.contains(&edge.target)))
 }
 
 fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &mut impl Write) -> io::Result<()> {
@@ -1002,15 +1030,16 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         let (block, op) = delegated.leaf_site;
         write!(out, " leaf={} (block {block}, op {op}; leaf witness={})", label(delegated.leaf), Source(delegated.leaf_source))?;
         // The caller's row may have taken the callee's operations from a summary under that contract.
-        writeln!(out, "{}{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
-            if function.declared { DECLARED_MARK } else { "" })
+        writeln!(out, "{}{}{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
+            if function.declared { DECLARED_MARK } else { "" }, if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })
     } else {
         let placed = match a.places {
             0 => String::new(),
             1 => " [placed by the effect analysis]".into(),
             n => format!(" [placed by the effect analysis: one of {n} places, may touch]"),
         };
-        writeln!(out, " in {caller} witness={}{placed}{}", Source(a.source), if function.declared { DECLARED_MARK } else { "" })
+        writeln!(out, " in {caller} witness={}{placed}{}{}", Source(a.source), if function.declared { DECLARED_MARK } else { "" },
+            if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })
     }
 }
 

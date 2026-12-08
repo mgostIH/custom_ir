@@ -609,6 +609,7 @@ pub(super) fn summarize(
                 (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
             }).collect(),
             declared: local.declared,
+            proved_receipt: local.proved_receipt,
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
             unknown_causes: local.unknown_causes,

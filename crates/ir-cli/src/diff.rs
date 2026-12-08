@@ -11,8 +11,8 @@ use std::{
 
 use ir_analysis::Pc;
 use ir_index::{
-    Access, CallerArgument, CodePtrConditions, FLAGS, FunctionSummary, Header, Index, IndirectRecord, ObjectName, OriginKind, PlaceRoot, RegisterFact,
-    ReturnPlace, ReturnRemainder, UnknownCauses,
+    Access, CallerArgument, CodePtrConditions, FLAGS, FunctionSummary, Header, Index, IndirectRecord, LinkModeEffects, ObjectName,
+    OriginKind, PlaceRoot, RegisterFact, RelativePlaces, ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
 };
 use serde::Serialize;
 
@@ -185,14 +185,17 @@ struct Touch<'a> {
     index_kind: Option<&'a str>,
     address_bits: u16,
     arithmetic: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    places: Option<u8>,
 }
 
-fn touches<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> BTreeSet<Touch<'a>> {
-    let touch = |a: &'a Access, via_call| Touch {
+fn touches<'a>(f: &'a FunctionSummary, objects: &Objects<'a>, access_places: bool) -> BTreeSet<Touch<'a>> {
+    let touch = |a: &'a Access, via_call: bool| Touch {
         location: locate(objects, a.base), via_call, cell: a.cell, write: a.write, width: a.width,
         offset: a.offset, stride: a.stride, bounds: a.bounds, field_offset: a.field_offset,
         cell_width: a.cell_width, index_kind: a.index_kind.as_deref(), address_bits: a.address_bits,
         arithmetic: &a.arithmetic,
+        places: (access_places && !via_call && a.places != 0).then_some(a.places),
     };
     f.accesses.iter().map(|a| touch(a, false))
         .chain(f.delegated_accesses.iter().map(|a| touch(&a.access, true))).collect()
@@ -213,6 +216,7 @@ impl fmt::Display for Touch<'_> {
         if let Some(kind) = self.index_kind { write!(out, " index-kind={kind}")?; }
         if let Some(field) = self.field_offset { write!(out, " field={field:+}")?; }
         if let Some(width) = self.cell_width { write!(out, " cell=bv{width}")?; }
+        if let Some(places) = self.places { write!(out, " places={places}")?; }
         if self.via_call { write!(out, " via call")?; }
         write!(out, " [{} bv{}]", self.arithmetic, self.address_bits)
     }
@@ -269,12 +273,15 @@ struct SiteReport<'a> {
     /// The candidates rest on a declared body (schema V8).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     declared_body: bool,
+    /// The candidates use evidence from a proved receipt (schema V12).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    proved_receipt: bool,
     targets: Vec<Target<'a>>,
 }
 
 impl<'a> Site<'a> {
     fn new(record: &'a IndirectRecord, entry: Pc, side: &Side<'a>, compared: CodePtrConditions) -> Self {
-        let CodePtrConditions { stack_frame, open_call_preservation, declared_body } = record.evidence.conditions;
+        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt } = record.evidence.conditions;
         Self {
             record,
             position: match (record.source, record.block) {
@@ -291,15 +298,16 @@ impl<'a> Site<'a> {
                 stack_frame: compared.stack_frame && stack_frame,
                 open_call_preservation: compared.open_call_preservation && open_call_preservation,
                 declared_body: compared.declared_body && declared_body,
+                proved_receipt: compared.proved_receipt && proved_receipt,
             },
         }
     }
 
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |site: &Self| {
-            let CodePtrConditions { stack_frame, open_call_preservation, declared_body } = site.conditions;
+            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt } = site.conditions;
             (site.position, site.record.kind as u8, site.record.origin as u8, site.record.completeness as u8,
-                site.location, site.record.reason.as_deref(), stack_frame, open_call_preservation, declared_body)
+                site.location, site.record.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt)
         };
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
     }
@@ -308,9 +316,9 @@ impl<'a> Site<'a> {
         let r = self.record;
         let mut targets: Vec<_> = self.targets.values().copied().collect();
         targets.sort_unstable_by_key(|t| t.entry);
-        let CodePtrConditions { stack_frame, open_call_preservation, declared_body } = self.conditions;
+        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt } = self.conditions;
         SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
-            location: self.location, reason: r.reason.as_deref(), stack_frame, open_call_preservation, declared_body, targets }
+            location: self.location, reason: r.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt, targets }
     }
 }
 
@@ -324,6 +332,7 @@ impl fmt::Display for SiteReport<'_> {
         if self.stack_frame { write!(out, " stack-frame")?; }
         if self.open_call_preservation { write!(out, " open-call-preservation")?; }
         if self.declared_body { write!(out, " declared-contract")?; }
+        if self.proved_receipt { write!(out, " proved-receipt")?; }
         write!(out, " targets={}", self.targets.len())?;
         for target in &self.targets { write!(out, " {target}")?; }
         Ok(())
@@ -418,9 +427,17 @@ struct FunctionChange<'a> {
     flags: Delta<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unknown_causes: Option<Change<UnknownCauses>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effects_mode: Option<Change<Option<LinkModeEffects>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlisted: Option<Change<RelativePlaces>>,
     /// The row's known-caller evidence was observed in rows resting on a declared body.
     #[serde(skip_serializing_if = "Option::is_none")]
     declared_callers: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proved_receipt_here: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proved_receipt_callers: Option<Change<bool>>,
     /// Where a returned address points at every modeled return: a changed
     /// set of places is one removed and one added for the same register.
     #[serde(skip_serializing_if = "Delta::is_empty")]
@@ -666,19 +683,37 @@ struct Compared {
     values: bool,
     places: bool,
     unknown_causes: bool,
+    access_places: bool,
+    effects_mode: bool,
+    link_mode_cause_split: bool,
     flags: [bool; FLAGS],
     site_conditions: CodePtrConditions,
+}
+
+fn normalize_causes(mut causes: UnknownCauses, link_mode_cause_split: bool) -> UnknownCauses {
+    if link_mode_cause_split {
+        for set in [&mut causes.read, &mut causes.write] {
+            if set.contains(UnknownCause::ModeFixedReturn) {
+                set.remove(UnknownCause::ModeFixedReturn);
+                set.insert(UnknownCause::LinkMode);
+            }
+        }
+    }
+    causes
 }
 
 fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_by: FunctionMatch,
     left: &Side<'a>, right: &Side<'a>, compared: &Compared) -> Option<FunctionChange<'a>>
 {
     let known = a.failure.is_none() && b.failure.is_none();
-    let (l, r) = if known { (touches(a, &left.objects), touches(b, &right.objects)) } else { Default::default() };
+    let (l, r) = if known {
+        (touches(a, &left.objects, compared.access_places), touches(b, &right.objects, compared.access_places))
+    } else { Default::default() };
     let valued = known && compared.values;
     let (l_arguments, r_arguments) = if valued { (arguments(a, &left.objects), arguments(b, &right.objects)) } else { Default::default() };
     let (l_returns, r_returns) = if valued { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
     let placed = known && compared.places;
+    let receipts = known && compared.site_conditions.proved_receipt;
     let (l_origins, r_origins) = if placed { (returned(a, &left.objects), returned(b, &right.objects)) } else { Default::default() };
     let (l_remainders, r_remainders) = if placed { (a.return_remainders.clone(), b.return_remainders.clone()) } else { Default::default() };
     // The unmodeled caveat has a line of its own.
@@ -697,8 +732,15 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
         unmodeled: valued.then(|| changed(a.unmodeled, b.unmodeled)).flatten(),
         flags: Delta { removed: flags(a, b), added: flags(b, a) },
-        unknown_causes: (known && compared.unknown_causes).then(|| changed(a.unknown_causes, b.unknown_causes)).flatten(),
+        unknown_causes: (known && compared.unknown_causes).then(|| {
+            let normalize = |f: &FunctionSummary| normalize_causes(f.unknown_causes, compared.link_mode_cause_split);
+            changed(normalize(a), normalize(b))
+        }).flatten(),
+        effects_mode: (known && compared.effects_mode).then(|| changed(a.effects_mode, b.effects_mode)).flatten(),
+        unlisted: (known && compared.access_places).then(|| changed(a.unlisted, b.unlisted)).flatten(),
         declared_callers: placed.then(|| changed(a.declared_callers, b.declared_callers)).flatten(),
+        proved_receipt_here: receipts.then(|| changed(a.proved_receipt_here, b.proved_receipt_here)).flatten(),
+        proved_receipt_callers: receipts.then(|| changed(a.proved_receipt_callers, b.proved_receipt_callers)).flatten(),
         return_origins: delta(l_origins, r_origins),
         return_remainders: delta(l_remainders, r_remainders),
         returns: delta(l_returns, r_returns),
@@ -711,6 +753,8 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
     (diff.blocks.is_some() || diff.ops.is_some() || diff.failure.is_some() || diff.inputs.is_some()
         || diff.outputs.is_some() || diff.preserved.is_some() || diff.unmodeled.is_some()
         || !diff.flags.is_empty() || diff.unknown_causes.is_some() || diff.declared_callers.is_some()
+        || diff.proved_receipt_here.is_some() || diff.proved_receipt_callers.is_some()
+        || diff.effects_mode.is_some() || diff.unlisted.is_some()
         || !diff.return_origins.is_empty() || !diff.return_remainders.is_empty()
         || !diff.returns.is_empty() || diff.returns_mode.is_some()
         || !diff.caller_arguments.is_empty() || diff.caller_arguments_incomplete.is_some()
@@ -724,17 +768,46 @@ struct SiteSchemaChanges {
     abi_site_conditions_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     declared_site_condition_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proved_receipts_available: Option<Change<bool>>,
 }
 
 impl SiteSchemaChanges {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         for (what, available) in [("Indirect-site ABI conditions", &self.abi_site_conditions_available),
-            ("Indirect-site declared bodies", &self.declared_site_condition_available)]
+            ("Indirect-site declared bodies", &self.declared_site_condition_available),
+            ("Proved-receipt provenance (rows and indirect sites)", &self.proved_receipts_available)]
         {
             if let Some(available) = available {
                 writeln!(out, "{what}: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
             }
         }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct MemorySchemaChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_places_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlisted_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effects_mode_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_mode_cause_split: Option<&'static str>,
+}
+
+impl MemorySchemaChanges {
+    fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        for (what, available) in [("Local access places", &self.access_places_available),
+            ("Unlisted places", &self.unlisted_available), ("Link-mode effects", &self.effects_mode_available)]
+        {
+            if let Some(available) = available {
+                writeln!(out, "{what}: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
+            }
+        }
+        if let Some(note) = self.link_mode_cause_split { writeln!(out, "{note}")?; }
         Ok(())
     }
 }
@@ -755,6 +828,8 @@ struct Diff<'a> {
     unknown_causes_available: Option<Change<bool>>,
     #[serde(flatten)]
     site_schema_changes: SiteSchemaChanges,
+    #[serde(flatten)]
+    memory_schema_changes: MemorySchemaChanges,
     /// Flags one snapshot's schema cannot record: not compared per row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     flags_not_compared: Vec<&'static str>,
@@ -807,13 +882,19 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
     let carries_site_abi = |index: &Index| index.version == 0 || index.version >= 5;
     let carries_site_declared = |index: &Index| index.version == 0 || index.version >= 8;
     let site_abi = carries_site_abi(before) && carries_site_abi(after);
+    let access_places = || changed(before.carries_access_places(), after.carries_access_places());
+    let effects_mode_available = changed(before.carries_effects_mode(), after.carries_effects_mode());
     let compared = Compared {
         values: before.carries_register_values() && after.carries_register_values(),
         places: before.carries_return_places() && after.carries_return_places(),
         unknown_causes: before.carries_unknown_causes() && after.carries_unknown_causes(),
+        access_places: before.carries_access_places() && after.carries_access_places(),
+        effects_mode: before.carries_effects_mode() && after.carries_effects_mode(),
+        link_mode_cause_split: effects_mode_available.is_some(),
         flags: FunctionSummary::default().flags().map(|(name, _)| before.carries_flag(name) && after.carries_flag(name)),
         site_conditions: CodePtrConditions { stack_frame: site_abi, open_call_preservation: site_abi,
-            declared_body: carries_site_declared(before) && carries_site_declared(after) },
+            declared_body: carries_site_declared(before) && carries_site_declared(after),
+            proved_receipt: before.carries_proved_receipts() && after.carries_proved_receipts() },
     };
     Ok(Diff {
         format: "custom-ir-index-diff-v3", before: &before.header, after: &after.header,
@@ -823,6 +904,14 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         site_schema_changes: SiteSchemaChanges {
             abi_site_conditions_available: changed(carries_site_abi(before), carries_site_abi(after)),
             declared_site_condition_available: changed(carries_site_declared(before), carries_site_declared(after)),
+            proved_receipts_available: changed(before.carries_proved_receipts(), after.carries_proved_receipts()),
+        },
+        memory_schema_changes: MemorySchemaChanges {
+            access_places_available: access_places(),
+            unlisted_available: access_places(),
+            effects_mode_available,
+            link_mode_cause_split: compared.link_mode_cause_split.then_some(
+                "Unknown memory causes: V11 split link_mode into link_mode + mode_fixed_return; compared together across this schema change."),
         },
         flags_not_compared: FunctionSummary::default().flags().iter().zip(compared.flags).filter(|(_, both)| !both).map(|((name, _), _)| *name).collect(),
         matched_functions: pairs.len(),
@@ -852,6 +941,7 @@ impl Diff<'_> {
                 available.before, available.after)?;
         }
         self.site_schema_changes.text(out)?;
+        self.memory_schema_changes.text(out)?;
         if !self.flags_not_compared.is_empty() {
             writeln!(out, "Flags not compared (one snapshot's schema cannot record them): {}", self.flags_not_compared.join(", "))?;
         }
@@ -872,8 +962,17 @@ impl Diff<'_> {
             text_change(out, "holds an unmodeled instruction", &f.unmodeled)?;
             for flag in &f.flags.removed { writeln!(out, "  - flag {flag}")?; }
             for flag in &f.flags.added { writeln!(out, "  + flag {flag}")?; }
-            text_change(out, "unknown memory causes", &f.unknown_causes)?;
+            if let Some(causes) = &f.unknown_causes { text_cause_change(out, causes)?; }
+            text_change(out, "link-mode effects", &f.effects_mode)?;
+            if let Some(unlisted) = &f.unlisted {
+                let (a, b) = (unlisted.before, unlisted.after);
+                writeln!(out, "  unlisted places (reads/writes): entry {}/{} -> {}/{}; frame {}/{} -> {}/{}; other {}/{} -> {}/{}",
+                    a.entry[0], a.entry[1], b.entry[0], b.entry[1], a.frame[0], a.frame[1], b.frame[0], b.frame[1],
+                    a.other[0], a.other[1], b.other[0], b.other[1])?;
+            }
             text_change(out, "known-caller evidence observed in declared-contract rows", &f.declared_callers)?;
+            text_change(out, "uses its own proved-receipt", &f.proved_receipt_here)?;
+            text_change(out, "known-caller evidence observed in proved-receipt rows", &f.proved_receipt_callers)?;
             for origin in &f.return_origins.removed { writeln!(out, "  - return origin {origin}")?; }
             for origin in &f.return_origins.added { writeln!(out, "  + return origin {origin}")?; }
             for r in &f.return_remainders.removed { writeln!(out, "  - return remainder r{} by entry r{}", r.register, r.divisor)?; }
@@ -964,6 +1063,8 @@ struct Summary<'a> {
     unknown_causes_available: &'a Option<Change<bool>>,
     #[serde(flatten)]
     site_schema_changes: &'a SiteSchemaChanges,
+    #[serde(flatten)]
+    memory_schema_changes: &'a MemorySchemaChanges,
     flags: Vec<FlagTotal>,
     facts: Vec<FactTotal>,
     /// `via_call` witnesses in each whole snapshot.
@@ -988,8 +1089,8 @@ impl<'a> Summary<'a> {
         let mut facts = [
             "return values", "return origins", "return remainders", "known-caller arguments", "local touches",
             "via_call touches", "indirect sites", "analysis failures", "register interface (inputs, outputs, preserved)",
-            "scope of facts (link mode, coverage, declared)",
-            "unknown memory causes",
+            "scope of facts (link mode, coverage, provenance)",
+            "unknown memory causes", "link-mode effects", "unlisted places",
         ].map(|fact| FactTotal { fact, moved: Moved::default() });
         let mut ranked = Vec::new();
         for f in &diff.changed_functions {
@@ -1001,7 +1102,8 @@ impl<'a> Summary<'a> {
             let sites = &f.indirect_sites;
             let interface = [&f.inputs, &f.outputs, &f.preserved].iter().filter(|change| change.is_some()).count();
             let scope = usize::from(f.returns_mode.is_some()) + usize::from(f.caller_arguments_incomplete.is_some())
-                + usize::from(f.declared_callers.is_some());
+                + usize::from(f.declared_callers.is_some()) + usize::from(f.proved_receipt_here.is_some())
+                + usize::from(f.proved_receipt_callers.is_some());
             let counts = [
                 (f.returns.removed.len(), f.returns.added.len()),
                 (f.return_origins.removed.len(), f.return_origins.added.len()),
@@ -1015,6 +1117,8 @@ impl<'a> Summary<'a> {
                 (scope, scope),
                 (usize::from(f.unknown_causes.as_ref().is_some_and(|c| !c.before.is_empty())),
                     usize::from(f.unknown_causes.as_ref().is_some_and(|c| !c.after.is_empty()))),
+                f.effects_mode.as_ref().map_or((0, 0), |c| (usize::from(c.before.is_some()), usize::from(c.after.is_some()))),
+                f.unlisted.as_ref().map_or((0, 0), |c| (usize::from(!c.before.is_empty()), usize::from(!c.after.is_empty()))),
             ];
             for (fact, (removed, added)) in facts.iter_mut().zip(counts) {
                 fact.moved.count(removed, added);
@@ -1038,6 +1142,7 @@ impl<'a> Summary<'a> {
             return_places_available: &diff.return_places_available,
             unknown_causes_available: &diff.unknown_causes_available,
             site_schema_changes: &diff.site_schema_changes,
+            memory_schema_changes: &diff.memory_schema_changes,
             flags, facts: facts.into(), via_call: Change { before: via_call(before), after: via_call(after) }, top: ranked,
         }
     }
@@ -1054,6 +1159,7 @@ impl<'a> Summary<'a> {
             }
         }
         self.site_schema_changes.text(out)?;
+        self.memory_schema_changes.text(out)?;
         writeln!(out, "Functions: {} matched, {} added, {} removed, {} changed", self.matched_functions,
             self.added_functions, self.removed_functions, self.changed_functions)?;
         writeln!(out, "Flags (rows of each snapshot with the flag; matched rows that gained / lost it):")?;
@@ -1095,6 +1201,22 @@ fn text_contracts(out: &mut impl Write, before: &Header, after: &Header) -> io::
 fn text_change<T: fmt::Debug>(out: &mut impl Write, label: &str, change: &Option<Change<T>>) -> io::Result<()> {
     if let Some(c) = change { writeln!(out, "  {label}: {:?} -> {:?}", c.before, c.after)?; }
     Ok(())
+}
+
+fn text_cause_change(out: &mut impl Write, change: &Change<UnknownCauses>) -> io::Result<()> {
+    write!(out, "  unknown memory causes:")?;
+    let mut separator = "";
+    for (direction, before, after) in [("reads", change.before.read, change.after.read), ("writes", change.before.write, change.after.write)] {
+        if before == after { continue; }
+        write!(out, "{separator} {direction}")?;
+        separator = ";";
+        for (sign, from, other) in [('-', before, after), ('+', after, before)] {
+            for cause in from.iter().filter(|&cause| !other.contains(cause)) {
+                write!(out, " {sign}{}", cause.as_str())?;
+            }
+        }
+    }
+    writeln!(out)
 }
 
 #[cfg(test)]

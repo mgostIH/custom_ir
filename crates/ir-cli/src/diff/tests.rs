@@ -162,6 +162,86 @@ fn local_unknown_cause_changes_require_v9_on_both_sides() {
     let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["unknown_causes"], json!({"before": {}, "after": {"write": ["non_affine_address"]}}));
     assert!(raw.get("unknown_causes_available").is_none());
+    old.functions[0].unknown_causes.read.insert(UnknownCause::ExportTruncation);
+    old.functions[0].unknown_causes.write.insert(UnknownCause::RegionLimit);
+    let mut text = Vec::new();
+    compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
+    let text = String::from_utf8(text).expect("UTF-8");
+    assert!(text.contains("unknown memory causes: reads -export_truncation; writes -region_limit +non_affine_address"), "{text}");
+}
+
+#[test]
+fn placed_accesses_unlisted_counts_and_link_mode_effects_follow_schema() {
+    let old = Index { version: 9, ..image('a', vec![dispatch(0x10, 0x80, vec![])]) };
+    let mut new = Index { version: 11, ..old.clone() };
+    new.functions[0].accesses[0].places = 2;
+    new.functions[0].unlisted.entry = [2, 1];
+    new.functions[0].effects_mode = Some(LinkModeEffects { bit: true, unknown_read: true, ..Default::default() });
+
+    let diff = compare(&old, &new).expect("compatible snapshots");
+    assert!(diff.changed_functions.is_empty());
+    let mut text = Vec::new();
+    diff.text(&mut text).expect("text");
+    let mut summary = Vec::new();
+    Summary::new(&diff, &old, &new, 0).text(&mut summary).expect("summary text");
+    for rendered in [text, summary] {
+        let rendered = String::from_utf8(rendered).expect("UTF-8");
+        for field in ["Local access places", "Unlisted places", "Link-mode effects"] {
+            assert!(rendered.contains(&format!("{field}: not compared (in the snapshot's schema: false -> true)")), "{rendered}");
+        }
+    }
+
+    let old = Index { version: 10, ..old };
+    let raw = report(&old, &new);
+    let row = &raw["changed_functions"][0];
+    assert_eq!(row["touches"]["added"][0]["places"], 2);
+    assert_eq!(row["unlisted"]["after"]["entry"], json!([2, 1]));
+    assert!(row.get("effects_mode").is_none());
+    assert!(raw.get("access_places_available").is_none());
+
+    let old = Index { version: 0, ..old };
+    let diff = compare(&old, &new).expect("compatible snapshots");
+    let mut text = Vec::new();
+    diff.text(&mut text).expect("text");
+    let text = String::from_utf8(text).expect("UTF-8");
+    for fragment in ["places=2", "unlisted places (reads/writes): entry 0/0 -> 2/1", "link-mode effects: None -> Some("] {
+        assert!(text.contains(fragment), "{text}");
+    }
+    let summary = Summary::new(&diff, &old, &new, 1);
+    for (name, removed) in [("local touches", 1), ("unlisted places", 0), ("link-mode effects", 0)] {
+        let fact = summary.facts.iter().find(|f| f.fact == name).expect("summary fact");
+        assert_eq!((fact.moved.functions, fact.moved.added, fact.moved.removed), (1, 1, removed), "{name}");
+    }
+}
+
+#[test]
+fn link_mode_cause_relabel_is_not_a_change_across_v11() {
+    let mut old = Index { version: 10, ..image('a', vec![function("conditional", 1, 0x10)]) };
+    old.functions[0].effects.unknown_read = true;
+    old.functions[0].unknown_causes.read.insert(UnknownCause::LinkMode);
+    let mut new = Index { version: 11, ..old.clone() };
+    let read = &mut new.functions[0].unknown_causes.read;
+    read.remove(UnknownCause::LinkMode);
+    read.insert(UnknownCause::ModeFixedReturn);
+
+    for (before, after) in [(&old, &new), (&new, &old)] {
+        let diff = compare(before, after).expect("compatible snapshots");
+        assert!(diff.changed_functions.is_empty());
+        let mut text = Vec::new();
+        diff.text(&mut text).expect("text");
+        let mut summary = Vec::new();
+        Summary::new(&diff, before, after, 0).text(&mut summary).expect("summary text");
+        for rendered in [text, summary] {
+            let rendered = String::from_utf8(rendered).expect("UTF-8");
+            assert_eq!(rendered.matches("V11 split link_mode into link_mode + mode_fixed_return").count(), 1, "{rendered}");
+        }
+    }
+
+    old.version = 11;
+    let raw = report(&old, &new);
+    assert!(raw.get("link_mode_cause_split").is_none());
+    assert_eq!(raw["changed_functions"][0]["unknown_causes"],
+        json!({"before": {"read": ["link_mode"]}, "after": {"read": ["mode_fixed_return"]}}));
 }
 
 #[test]
@@ -364,7 +444,7 @@ fn flags_and_scopes_an_older_schema_cannot_hold_are_not_counted_as_changes() {
     new.functions[0].effects.guarded = true;
     let old = Index { version: 5, ..image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]) };
     let raw = report(&old, &new);
-    assert_eq!(raw["flags_not_compared"], json!(["guarded-effects", "declared-contract", "unmodeled-instruction"]));
+    assert_eq!(raw["flags_not_compared"], json!(["guarded-effects", "declared-contract", "proved-receipt", "unmodeled-instruction"]));
     assert_eq!(raw["changed_functions"], json!([]));
     let diff = compare(&old, &new).expect("compatible snapshots");
     let summary = serde_json::to_value(Summary::new(&diff, &old, &new, 5)).expect("serializable summary");
@@ -384,4 +464,23 @@ fn flags_and_scopes_an_older_schema_cannot_hold_are_not_counted_as_changes() {
     let scope = summary["facts"].as_array().expect("facts").iter().find(|f| f["fact"].as_str().is_some_and(|f| f.starts_with("scope of facts"))).cloned();
     assert_eq!(scope.map(|f| (f["functions"].clone(), f["added"].clone())), Some((json!(1), json!(1))));
     assert_eq!(summary["top"][0]["items"], 2);
+}
+
+#[test]
+fn v12_diff_compares_proved_receipt_marks_separately() {
+    let left = image('a', vec![function("callee", 1, 0x10)]);
+    let mut right = left.clone();
+    let row = &mut right.functions[0];
+    row.proved_receipt = true;
+    row.proved_receipt_here = true;
+    row.proved_receipt_callers = true;
+    let raw = report(&left, &right);
+    let delta = &raw["changed_functions"][0];
+    assert_eq!(delta["flags"]["added"], json!(["proved-receipt"]));
+    assert_eq!(delta["proved_receipt_here"], json!({"before":false,"after":true}));
+    assert_eq!(delta["proved_receipt_callers"], json!({"before":false,"after":true}));
+    let old = Index { version: 11, ..left };
+    let raw = report(&old, &right);
+    assert_eq!(raw["flags_not_compared"], json!(["proved-receipt"]));
+    assert_eq!(raw["changed_functions"], json!([]));
 }

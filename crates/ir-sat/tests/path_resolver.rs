@@ -446,7 +446,7 @@ fn a_transfer_on_an_infeasible_path_counts_as_resolved() -> Result<(), String> {
 
     let analysis = ir_analysis::analyze(&found.functions, &AAPCS)?;
     let unresolved = |dead| -> Result<(bool, bool), String> {
-        let transfers = effects::Transfers { incomplete: BTreeSet::new(), dead };
+        let transfers = effects::Transfers { incomplete: BTreeSet::new(), dead, ..Default::default() };
         let region = effects::summarize_region(
             &found.functions, &analysis, &AAPCS, &BTreeMap::new(), &transfers, &found.provenance, Default::default(),
         )?;

@@ -75,7 +75,8 @@ pub(super) fn build(
         ..limits
     };
     let mut contracts=vec![image.origin.to_owned(),format!("frame={frame:?}; memory=Normal; discovery machine-return recognition is ABI-conditional"),
-        "canonical L1; no egglog packs, entry-SP specialization, private-stack promotion or summary substitution; indirect closure only where statically established".into(),
+        "tail calls: a constant transfer to another root or to an address the decoder refuses, with the entry stack pointer and return address in place (the same frame contract), is a call whose continuation returns".into(),
+        "canonical L1 outside explicitly listed body replacements; no egglog packs, entry-SP specialization or private-stack promotion; indirect closure only where statically established".into(),
         ir_index::CALL_FACT_SCOPE.into()];
     if options.index_sat_indirect {
         contracts.push("sat_local: bounded exhaustive SAT projection of unresolved local transfers; targets may overapproximate execution".into());
@@ -90,9 +91,11 @@ pub(super) fn build(
     }
     let mut build = options.index.build_options(frame, &mut contracts)?;
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+    ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
     let header = Header { sha1: sha1.into(), isa: isa.into(), abi: abi_name.into(), view: "canonical".into(), contracts };
     ir_index::driver::header_preflight(&header, project)?;
     build.declared = (!declared.is_empty()).then_some(&declared);
+    build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
     let load_us = start.elapsed().as_micros() as u64;
     let mut decode_time = Duration::ZERO;
     let mut canonical_time = Duration::ZERO;
@@ -104,6 +107,8 @@ pub(super) fn build(
         max_ticks: 2_000_000,
         max_table_cells: 4096,
     }).with_discovery_projection();
+    let starts = |at: Address| roots.contains_key(&at);
+    let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
     let (mut functions, mut profile) =
         whole::build_with_options(&roots, abi, readonly, limits, build, |root| {
             let mut decoder = |scope, at| {
@@ -114,9 +119,9 @@ pub(super) fn build(
             };
             let resolver = options.index_sat_indirect.then_some(&mut resolver as &mut dyn IndirectResolver);
             let d = if let Some(p) = project {
-                p.discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver)?
+                p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, &options.proved.bodies, tails)?
             } else {
-                discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver)?
+                discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
             };
             canonical_time += d.canonical_time;
             Ok(d)

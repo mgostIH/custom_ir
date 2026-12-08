@@ -79,6 +79,10 @@ pub(crate) struct Interface {
     /// still say which registers may flow through a call, but prove no
     /// register kept across one and no value at a return.
     pub unmodeled: bool,
+    /// The stack pointer's displacement from its entry value at every
+    /// modeled return, proved under this interface's own calls (see
+    /// [`Frame`]'s `exit_sp`); `None` where it is not one proved value.
+    pub sp_exit: Option<i64>,
 }
 pub fn destination(term: &Term) -> Option<Address> {
     if let Term::Call {
@@ -194,6 +198,13 @@ impl Interface {
             && self.writes(bit).map_or_else(|| self.returning_preserved.contains(&reg), |writes| !writes.contains(&reg))
     }
 
+    /// Where a return pops the return address, whether a call returns with
+    /// the stack pointer advanced by exactly that much: its pre-call value.
+    pub(crate) fn advances_stack(&self, bit: Option<bool>, abi: &Abi<'_>) -> bool {
+        abi.call_return_stack_adjust != 0 && !self.unmodeled && self.writes(bit).is_some()
+            && self.sp_exit == Some(i64::from(abi.call_return_stack_adjust))
+    }
+
     fn forwards(&self, abi: &Abi<'_>, r: RegId) -> bool {
         !self.definite.contains(&r) && (preserved(abi, r) || !self.opaque && data_lane(abi, r))
     }
@@ -208,6 +219,7 @@ fn fallback_interface(abi: &Abi<'_>) -> Interface {
         fixed_writes: None,
         opaque: true,
         unmodeled: false,
+        sp_exit: None,
     }
 }
 
@@ -234,6 +246,10 @@ impl<'a> Calls<'a> {
 
     fn writes(&self, block: BlockId, term: &Term) -> Option<&'a Regs> {
         self.interface(block, term).writes(self.tokens.bit(term))
+    }
+
+    fn advances_stack(&self, block: BlockId, term: &Term, abi: &Abi<'_>) -> bool {
+        self.interface(block, term).advances_stack(self.tokens.bit(term), abi)
     }
 }
 fn liveness(
@@ -428,10 +444,16 @@ impl ReturnPaths {
         paths
     }
 
+    /// The base frame assumed the ABI at every call: each callee keeps the
+    /// preserved registers and, where a return pops, advances the stack
+    /// pointer by exactly that much. Its restores hold when every callee
+    /// on a returning path proves so.
     fn permits_restores(&self, f: &Function, calls: &Calls<'_>, abi: &Abi<'_>) -> bool {
-        !self.opaque && (abi.call_return_stack_adjust == 0 || self.calls.is_empty()) && self.calls.iter().all(|&block| {
-            calls.writes(block, &f.blocks[block.0 as usize].term)
-                .is_some_and(|writes| !writes.iter().any(|&r| preserved(abi, r)))
+        !self.opaque && self.calls.iter().all(|&block| {
+            let term = &f.blocks[block.0 as usize].term;
+            let advances = calls.advances_stack(block, term, abi);
+            (abi.call_return_stack_adjust == 0 || advances) && calls.writes(block, term)
+                .is_some_and(|writes| !writes.iter().any(|&r| preserved(abi, r) && !(r == abi.stack_pointer && advances)))
         })
     }
 }
@@ -466,8 +488,15 @@ pub(crate) fn interfaces(
                 && (paths[0].machine_return || paths[0].writes.iter().any(|&r| preserved(abi, r)))
                 && !paths[0].permits_restores(f, &calls, abi)
             {
-                let keeps = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
-                    .is_some_and(|callee| callee.preserves(tokens[&a].bit(term), reg));
+                // Where a return pops, a proof for SP is an exact advance (see `Preserves`).
+                let keeps = |term: &Term, reg| destination(term).and_then(|a| known.get(&a)).is_some_and(|callee| {
+                    let bit = tokens[&a].bit(term);
+                    if reg == abi.stack_pointer && abi.call_return_stack_adjust != 0 {
+                        callee.advances_stack(bit, abi)
+                    } else {
+                        callee.preserves(bit, reg)
+                    }
+                });
                 crate::frame::recover_with_preservation(f, abi, a.context, &keeps).ok()
             } else {
                 None
@@ -513,15 +542,22 @@ pub(crate) fn interfaces(
                     }
                 }
                 let positive = if opaque && !unmodeled && paths.fixed.is_none() && rechecked.is_some() { restoration } else { &empty };
+                // The recheck proves its calls; the base frame assumed the ABI
+                // at each call, which holds where restores are permitted.
+                let sp_exit = if !closed { None }
+                    else if let Some(frame) = &rechecked { frame.exit_sp }
+                    else if restores { frames[&a].exit_sp } else { None };
                 let prior = known.get_mut(&a).expect("resident interface");
                 if prior.opaque != opaque || prior.clobbers != clobbers || prior.unmodeled != unmodeled
                     || prior.returning_preserved != *positive || prior.fixed_writes != fixed_writes
+                    || prior.sp_exit != sp_exit
                 {
                     prior.unmodeled = unmodeled;
                     prior.opaque = opaque;
                     prior.clobbers = clobbers;
                     prior.fixed_writes = fixed_writes;
                     prior.returning_preserved.clone_from(positive);
+                    prior.sp_exit = sp_exit;
                     changed = true;
                 }
             }
@@ -1258,8 +1294,11 @@ pub(crate) fn extract(
                     sig.inputs
                         .insert(r, *regs.entry(r).or_insert_with(|| x.register(r)));
                 }
-                let conditional_sp = footprint.opaque && abi.call_return_stack_adjust != 0
-                    && !footprint.preserves(mode, abi.stack_pointer);
+                // Where a return pops, the stack pointer comes back advanced
+                // by the ABI's adjustment: assumed of an opaque callee, proved
+                // by one whose returns advance it exactly so.
+                let conditional_sp = abi.call_return_stack_adjust != 0 && !footprint.preserves(mode, abi.stack_pointer)
+                    && (footprint.opaque || footprint.advances_stack(mode, abi));
                 // May-pass liveness is not identity. A conditional data output
                 // joins an opaque new value below; return scratch has no data port.
                 regs.retain(|&r, _| footprint.preserves(mode, r)

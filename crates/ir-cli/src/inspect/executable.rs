@@ -1,6 +1,6 @@
 //! `inspect --elf PATH` (also `custom-ir elf PATH`): one Linux x86-64 ELF64
 //! executable under the loader model of [`crate::elf`].
-use std::{collections::BTreeMap, fs, io::Write, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
 use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
 use ir_analysis::frame::FrameContract;
@@ -50,19 +50,27 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     }
     let view = Image { origin: &origin, digest: Some(&digest), mappings: &mappings, readonly: &readonly };
     let selected = select(&image, options)?;
+    // Every function entry the loader model knows: the index's roots, and
+    // the entries a live report treats as distinct functions (tail calls).
+    let starts: BTreeSet<Address> = image.functions.keys().copied()
+        .chain([image.entry])
+        .chain(image.constructors.iter().chain(image.unwind.keys()).map(|&pc| Address { context: LONG, pc }))
+        .filter(|at| image.code_end(at.pc).is_some())
+        .collect();
     if options.index.index_out.is_some() {
         let roots: BTreeMap<Address, String> = if selected.is_empty() {
-            let starts = image.functions.keys().copied()
-                .chain([image.entry])
-                .chain(image.constructors.iter().chain(image.unwind.keys()).map(|&pc| Address { context: LONG, pc }));
-            starts.filter(|at| image.code_end(at.pc).is_some())
-                .map(|at| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)))).collect()
+            starts.iter().map(|&at| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)))).collect()
         } else {
             selected.iter().map(|&at| (at, names.get(&at).cloned().unwrap_or_else(|| format!("{:#x}", at.pc)))).collect()
         };
         return super::index::build(out, options, super::index::Input {
             target: Target::X86, abi: &SYSV, image: view, roots, names: &names, objects: image.objects.clone(), start: started,
-        }, |root, at| image.decode(at, image.extent(root).map(|length| root.pc.saturating_add(length)), &lifter));
+        }, |root, at| {
+            // A known extent bounds the function on both sides.
+            let end = image.extent(root).map(|length| root.pc.saturating_add(length));
+            if end.is_some() && at.pc < root.pc { return Ok(None); }
+            image.decode(at, end, &lifter)
+        });
     }
     let roots = if selected.is_empty() { vec![image.entry] } else { selected };
     let callee_index = super::load_index(options, Target::X86, Some(&digest))?;
@@ -73,5 +81,6 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     super::inspect(out, options, Inspection {
         label: "x86-64 ELF", target: Target::X86, abi: &SYSV, names: &names, roots: &roots, image: view,
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
+        starts: &|at| starts.contains(&at),
     }, |at| image.decode(at, None, &lifter), true)
 }

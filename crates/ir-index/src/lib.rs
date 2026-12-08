@@ -194,6 +194,15 @@ pub struct FunctionSummary {
     /// function marked `declared`: that evidence may rest on a declared body.
     #[serde(default, skip_serializing_if = "is_false")]
     pub declared_callers: bool,
+    /// Analysis of this body or a callee used a receipt proved against the lifted code.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proved_receipt: bool,
+    /// This function itself was analyzed using its proved receipt.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proved_receipt_here: bool,
+    /// Known-caller evidence was observed in a row marked `proved_receipt`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proved_receipt_callers: bool,
 }
 
 /// What a returned address is measured from.
@@ -501,10 +510,13 @@ pub struct CodePtrConditions {
     /// rests on a function body the project declares (schema V8).
     #[serde(default, skip_serializing_if = "is_false")]
     pub declared_body: bool,
+    /// A contribution was found using a receipt proved against the lifted code (schema V12).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proved_receipt: bool,
 }
 
 impl CodePtrConditions {
-    pub fn is_empty(&self) -> bool { !self.abi() && !self.declared_body }
+    pub fn is_empty(&self) -> bool { !self.abi() && !self.declared_body && !self.proved_receipt }
 
     /// Conditional on the ABI: these make an edge `indirect:abi`.
     pub fn abi(&self) -> bool { self.open_call_preservation || self.stack_frame }
@@ -518,17 +530,21 @@ impl std::fmt::Display for CodePtrConditions {
             (false, true) => "ABI-conditional (stack frame)",
             (false, false) => "",
         })?;
-        match (self.abi(), self.declared_body) {
-            (true, true) => out.write_str("; declared-contract (found in a row resting on a declared body)"),
-            (false, true) => out.write_str("declared-contract (found in a row resting on a declared body)"),
-            (true | false, false) => Ok(()),
+        if self.declared_body {
+            if self.abi() { out.write_str("; ")?; }
+            out.write_str("declared-contract (found in a row resting on a declared body)")?;
         }
+        if self.proved_receipt {
+            if self.abi() || self.declared_body { out.write_str("; ")?; }
+            out.write_str("proved-receipt (found in a row using a proved receipt)")?;
+        }
+        Ok(())
     }
 }
 
 impl From<ir_analysis::codeptr::Conditions> for CodePtrConditions {
     fn from(value: ir_analysis::codeptr::Conditions) -> Self {
-        Self { open_call_preservation: value.open_call_preservation, stack_frame: value.stack_frame, declared_body: false }
+        Self { open_call_preservation: value.open_call_preservation, stack_frame: value.stack_frame, ..Self::default() }
     }
 }
 
@@ -734,6 +750,7 @@ impl FunctionSummary {
             ("read-input", e.read_input),
             ("guarded-effects", e.guarded),
             ("declared-contract", self.declared),
+            ("proved-receipt", self.proved_receipt),
             ("unmodeled-instruction", self.unmodeled),
             ("via_call-truncated", self.via_call_truncated()),
         ]
@@ -741,7 +758,7 @@ impl FunctionSummary {
 }
 
 /// How many flags [`FunctionSummary::flags`] lists.
-pub const FLAGS: usize = 14;
+pub const FLAGS: usize = 15;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -902,7 +919,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // V11 adds the coverage of a row returning in one link mode (`effects_mode`)
 // and its own cause, `mode_fixed_return`; `link_mode` keeps only calls that
 // did not establish their callee's mode.
-const VERSION: u32 = 11;
+// V12 adds provenance for receipts proved against lifted code.
+const VERSION: u32 = 12;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -912,6 +930,7 @@ const UNKNOWN_CAUSES: u32 = 9;
 const PLACE_CHAINS: u32 = 9;
 const PLACED_ACCESSES: u32 = 10;
 const LINK_MODE_COVERAGE: u32 = 11;
+const PROVED_RECEIPTS: u32 = 12;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1230,6 +1249,21 @@ impl Index {
         self.version == 0 || self.version >= UNKNOWN_CAUSES
     }
 
+    /// Whether local access multiplicities and unlisted place counts are recorded.
+    pub fn carries_access_places(&self) -> bool {
+        self.version == 0 || self.version >= PLACED_ACCESSES
+    }
+
+    /// Whether link-mode-specific effects and the split memory causes are recorded.
+    pub fn carries_effects_mode(&self) -> bool {
+        self.version == 0 || self.version >= LINK_MODE_COVERAGE
+    }
+
+    /// Whether this snapshot can record provenance for proved receipts.
+    pub fn carries_proved_receipts(&self) -> bool {
+        self.version == 0 || self.version >= PROVED_RECEIPTS
+    }
+
     /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]
     /// entry `name`. An older one reads it as unset, which says nothing about
     /// the code.
@@ -1238,6 +1272,7 @@ impl Index {
             "unmodeled-instruction" => GENERAL_DELEGATION,
             "guarded-effects" => GUARDED_EFFECTS,
             "declared-contract" => RETURN_PLACES,
+            "proved-receipt" => PROVED_RECEIPTS,
             _ => OLDEST_READABLE,
         };
         self.version == 0 || self.version >= since
@@ -1386,6 +1421,31 @@ impl Index {
                 && !header.contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
             {
                 return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
+            }
+            let receipt_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
+                || site.evidence.writers.iter().any(|writer| writer.conditions.proved_receipt));
+            if version < PROVED_RECEIPTS
+                && (function.proved_receipt || function.proved_receipt_here || function.proved_receipt_callers || receipt_evidence)
+            {
+                return Err(format!("index version {version} cannot carry proved-receipt marks"));
+            }
+            if function.proved_receipt_here && !function.proved_receipt {
+                return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));
+            }
+            // A receipt mark is the header's claim: its contract, and for a
+            // row analyzed as a receipt body, that entry's receipt evidence.
+            if (function.proved_receipt || function.proved_receipt_callers || receipt_evidence)
+                && !header.contracts.iter().any(|c| c == whole::PROVED_RECEIPT_CONTRACT)
+            {
+                return Err(format!("proved-receipt mark on {} without the proved-receipt contract", function.entry));
+            }
+            let evidence = format!("{}{}: SHA-1 ", whole::PROVED_RECEIPT_PREFIX, function.entry);
+            // The whole digest token, before any `; frame=...` note.
+            let names_receipt = |line: &String| line.strip_prefix(&evidence)
+                .and_then(|rest| rest.split(';').next()).map(str::trim_end)
+                .is_some_and(|digest| digest.len() == 40 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            if function.proved_receipt_here && !header.contracts.iter().any(names_receipt) {
+                return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
             }
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
