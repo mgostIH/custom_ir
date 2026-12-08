@@ -564,7 +564,13 @@ pub(super) fn summarize(
     region: &RegionEffects,
     pointer: Width,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
-    let layout = Layout::build(analysis)?;
+    let mut roots = Vec::new();
+    for (&entry, f) in fs {
+        let sig = &analysis.signatures[&entry];
+        roots.extend(sig.inputs.values().chain(sig.outputs.values()).copied());
+        roots.extend(sig.outputs.keys().filter_map(|&r| analysis.values.get(&(entry, exit_payload(f, r)?)).copied()));
+    }
+    let layout = Layout::from_roots(analysis, &roots)?;
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut records = BTreeMap::new();
     let no_witnesses = BTreeSet::new();

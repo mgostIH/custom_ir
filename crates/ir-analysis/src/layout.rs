@@ -268,6 +268,16 @@ impl<'a> Layout<'a> {
     /// shares a name, not alias identity or scalar claims: payload nodes, directional evidence,
     /// and bounds stay separate.
     pub fn build(analysis: &'a Analysis) -> Result<Self, String> {
+        Self::build_scoped(analysis, None)
+    }
+
+    /// Materialize only shapes reachable from these values, preserving all
+    /// observations shared by equivalent nodes. The partition remains global.
+    pub fn from_roots(analysis: &'a Analysis, roots: &[Node]) -> Result<Self, String> {
+        Self::build_scoped(analysis, Some(roots))
+    }
+
+    fn build_scoped(analysis: &'a Analysis, roots: Option<&[Node]>) -> Result<Self, String> {
         let count = analysis.types.len();
         let check = |node: Node| {
             if node.0 < count {
@@ -409,6 +419,30 @@ impl<'a> Layout<'a> {
         };
         let colors = bisimulation(&fixed, &indexed, keys.into_iter());
         interior::verify(&mut projections, &fixed, &indexed, &colors);
+        let mut selected = vec![roots.is_none(); count];
+        if let Some(roots) = roots {
+            let owner = |i: usize| colors[projections[i].map_or(i, |view| view.root.0)];
+            let mut peers = vec![Vec::new(); count];
+            for i in 0..count {
+                if !fixed.is_empty(i) || !indexed[i].is_empty() || projections[i].is_some() {
+                    peers[owner(i)].push(i);
+                }
+            }
+            let mut pending = Vec::new();
+            let mut enqueue = |i: usize, pending: &mut Vec<usize>| {
+                let color = owner(i);
+                if !std::mem::replace(&mut selected[color], true) { pending.push(color); }
+            };
+            for &node in roots { check(node)?; enqueue(node.0, &mut pending); }
+            while let Some(color) = pending.pop() {
+                for &i in &peers[color] {
+                    for (_, targets) in analysis.types[i].fields() {
+                        for target in targets { enqueue(target.0, &mut pending); }
+                    }
+                    for &(_, target) in &indexed[i] { enqueue(target.0, &mut pending); }
+                }
+            }
+        }
         let mut ids = BTreeMap::new();
         let mut node_shapes = vec![None; count];
         let mut shape_fields = Vec::new();
@@ -417,7 +451,7 @@ impl<'a> Layout<'a> {
             .iter()
             .enumerate()
             .filter(|&(i, _)| {
-                (!fixed.is_empty(i) || !indexed[i].is_empty()) && projections[i].is_none()
+                selected[colors[i]] && (!fixed.is_empty(i) || !indexed[i].is_empty()) && projections[i].is_none()
             })
         {
             let id = *ids.entry(color).or_insert_with(|| {
@@ -432,13 +466,13 @@ impl<'a> Layout<'a> {
         // independent node. Fold each view's observations into its actual root.
         let mut node_views = Vec::with_capacity(count);
         for (i, projection) in projections.into_iter().enumerate() {
-            let view = projection.map(|view| {
-                let root = node_shapes[view.root.0].expect("interior root has a shape");
+            let view = projection.and_then(|view| {
+                let root = node_shapes[view.root.0]?;
                 inherited.record(root, view.offset, &analysis.types[i], &mut shape_fields);
-                InteriorView {
+                Some(InteriorView {
                     root,
                     offset: view.offset,
-                }
+                })
             });
             node_views.push(view);
         }
@@ -456,6 +490,7 @@ impl<'a> Layout<'a> {
 
         let regions: Vec<_> = regions
             .into_iter()
+            .filter(|(key, _)| node_shapes[key.base.0].is_some())
             .enumerate()
             .map(|(index, (key, accesses))| {
                 let id = node_shapes[key.base.0].expect("indexed base has a shape");
@@ -478,7 +513,7 @@ impl<'a> Layout<'a> {
 
         let mut locals = BTreeMap::new();
         for (&function, frame) in &analysis.frames {
-            if frame.scoped.is_empty() {
+            if roots.is_some() || frame.scoped.is_empty() {
                 continue;
             }
             let mut scoped = Vec::with_capacity(frame.scoped.len());

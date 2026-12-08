@@ -239,9 +239,18 @@ pub struct PhaseTimes {
 }
 
 #[derive(Default)]
+pub struct SolveAttempts {
+    pub exact_regions: usize,
+    pub widened_retries: usize,
+    pub omission_recoveries: usize,
+    pub inherited_widening_without_retry: usize,
+}
+
+#[derive(Default)]
 pub struct AnalysisTimes {
     /// Nested subsets of shared Retypd time, not additional wall-clock stages.
     pub kernel_solve: Duration,
+    pub attempts: SolveAttempts,
     pub phases: KernelPhases,
     pub scheme_projection: Duration,
     pub shared: PhaseTimes,
@@ -286,12 +295,13 @@ fn omission_levels<'r>(
     region: &'r Graph,
     instances: &'r [Instance],
     max: usize,
+    already_omitted: &'r [usize],
 ) -> impl Iterator<Item = (Graph, Omitted)> + 'r {
     let mut previous = Vec::new();
     [usize::MAX, max / 4, max / 16, 0].into_iter().filter_map(move |above| {
         let omitted: Omitted = (0..instances.len())
             .filter(|&k| instances[k].reduced || instances[k].nodes > above).collect();
-        if omitted.is_empty() || omitted == previous {
+        if omitted.is_empty() || omitted == previous || omitted.iter().all(|i| already_omitted.binary_search(i).is_ok()) {
             return None;
         }
         let ranges: Vec<_> = omitted.iter().map(|&k| (instances[k].start, instances[k].start + instances[k].nodes)).collect();
@@ -311,8 +321,9 @@ fn reduced_summary(
     width: impl Fn(Node) -> Option<Width>,
     limit: usize,
     max: usize,
+    already_omitted: &[usize],
 ) -> Option<summary::Summary> {
-    omission_levels(region, instances, max).find_map(|(graph, _)| {
+    omission_levels(region, instances, max, already_omitted).find_map(|(graph, _)| {
         let solved = solve::saturate(&graph).ok()?;
         let mut summary = summary::project(&graph, &solved, interface, &width, limit).ok()?;
         summary.reduced = true;
@@ -328,7 +339,7 @@ fn reduced_region(
     instances: &[Instance],
     max: usize,
 ) -> Option<(Graph, solve::Saturation<'static>, Omitted)> {
-    omission_levels(region, instances, max).find_map(|(graph, omitted)| {
+    omission_levels(region, instances, max, &[]).find_map(|(graph, omitted)| {
         let solved = solve::saturate(&graph).ok()?.into_owned();
         Some((graph, solved, omitted))
     })
@@ -894,15 +905,16 @@ fn analyze_impl(
         if guard.is_some() && let Some(counts) = counts.as_deref_mut() {
             counts.solver_nodes += region.count;
         }
-        let (outer, mut kernel, mut phases, mut projection, mut lists) = match times.as_deref_mut() {
+        let (outer, mut kernel, mut phases, mut projection, mut lists, mut attempts) = match times.as_deref_mut() {
             Some(t) => (
                 Some(&mut t.shared.retypd), Some(&mut t.kernel_solve), Some(&mut t.phases), Some(&mut t.scheme_projection),
                 // Optional guarded analysis must not change the generic region's
                 // diagnostics. Its exported constraints still record their loss.
                 guard.is_none().then_some((&mut t.reduced_summaries, &mut t.withheld_summaries,
                     &mut t.partial_regions, &mut t.widened_regions)),
+                Some(&mut t.attempts),
             ),
-            None => (None, None, None, None, None),
+            None => (None, None, None, None, None, None),
         };
         let _type_timer = Timer::new(outer);
         let wanted = |i: usize| wanted.is_some_and(|wanted| wanted.contains(&addresses[i]));
@@ -915,11 +927,16 @@ fn analyze_impl(
         let mut widened = imported_widened;
         let mut reduced_graph = None;
         let mut omitted = Vec::new();
+        if let Some(stats) = attempts.as_deref_mut() { stats.exact_regions += 1; }
         let first = { let _kernel = Timer::new(kernel.as_deref_mut()); solve::saturate_profiled(&region, phases.as_deref_mut()) };
         let solved = match first {
-            Ok(solved) => solved,
+            Ok(solved) => {
+                if imported_widened && let Some(stats) = attempts.as_deref_mut() { stats.inherited_widening_without_retry += 1; }
+                solved
+            }
             Err(error) if fallbacks && error.contains("budget") => {
                 let retry = error.contains("affine field projection").then(|| {
+                    if let Some(stats) = attempts.as_deref_mut() { stats.widened_retries += 1; }
                     let _kernel = Timer::new(kernel);
                     solve::saturate_widened_profiled(&region, phases)
                 });
@@ -930,6 +947,7 @@ fn analyze_impl(
                     }
                     Some(Err(_)) | None => {
                         let (graph, solved, dropped) = reduced_region(&region, &instances, MAX_SUMMARY_NODES).ok_or(error)?;
+                        if let Some(stats) = attempts.as_mut() { stats.omission_recoveries += 1; }
                         reduced_graph = Some(graph);
                         omitted = dropped;
                         partial = true;
@@ -980,7 +998,7 @@ fn analyze_impl(
                 Err(error) if !fallbacks || !error.contains("budget") => return Err(error),
                 // Oversized, or over a projection budget: without oversized callee instances.
                 Ok(_) | Err(_) => {
-                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES)
+                    let smaller = reduced_summary(graph, &instances, &interface, width, limit, MAX_SUMMARY_NODES, &omitted)
                         .map(|mut summary| { summary.widened |= widened; summary });
                     if let Some((reduced, withheld, _, _)) = lists.as_mut() {
                         if smaller.is_some() { reduced } else { withheld }.push(addresses[i]);
@@ -1191,15 +1209,15 @@ mod tests {
         // of the limit) goes, the small one and the member's own field stay.
         let max = full.graph.count - 1;
         assert!(instances[0].nodes > max / 4 && instances[1].nodes <= max / 4);
-        let reduced = reduced_summary(&g, &instances, &interface, |_| None, 1_000, max).ok_or("no reduced summary")?;
+        let reduced = reduced_summary(&g, &instances, &interface, |_| None, 1_000, max, &[]).ok_or("no reduced summary")?;
         assert!(reduced.reduced && reduced.graph.count <= max);
         assert_eq!(offsets(&reduced), BTreeSet::from([100, 200]));
         // Instances of reduced callee summaries go first, whatever their size.
         let marked = [instances[0], Instance { reduced: true, ..instances[1] }];
-        let first = reduced_summary(&g, &marked, &interface, |_| None, 1_000, full.graph.count + 1).ok_or("no summary")?;
+        let first = reduced_summary(&g, &marked, &interface, |_| None, 1_000, full.graph.count + 1, &[]).ok_or("no summary")?;
         assert_eq!(offsets(&first), BTreeSet::from([0, 4, 8, 12, 100]));
         // Nothing fits: the summary is withheld.
-        assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1).is_none());
+        assert!(reduced_summary(&g, &instances, &interface, |_| None, 1_000, 1, &[]).is_none());
         Ok(())
     }
 

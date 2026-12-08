@@ -147,6 +147,11 @@ pub struct RunProfile {
     pub sketch_record_us: u64,
     pub scalar_evidence_us: u64,
     pub scheme_projection_us: u64,
+    /// Primary region kernel invocations, not functions carrying loss flags.
+    pub exact_region_attempts: usize,
+    pub widened_region_retries: usize,
+    pub successful_omission_recoveries: usize,
+    pub inherited_widening_without_retry: usize,
     pub specialization_built: usize,
     /// Callee effect summaries built under a proved entry condition.
     pub specialization_footprints: usize,
@@ -1074,7 +1079,7 @@ fn build_cached(
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, exports, max_region_nodes, reusable, reuse, cache: _ } = options;
-    let linked_source = |entry| linked_sources.and_then(|sources| sources.get(entry)).map(String::as_str);
+    let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
     // Records of what each component leaves behind, under this fingerprint.
     let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
@@ -1313,7 +1318,7 @@ fn build_cached(
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {
                                 let summary = serde_json::to_string(summary).map_err(|e| e.to_string())?;
-                                writeln!(text, "linked {target:?} {summary} {places:?} {:?}", linked_source(&target))
+                                writeln!(text, "linked {target:?} {summary} {places:?} {:?}", linked_source(target))
                             }
                             None => writeln!(text, "external {target:?}"),
                         };
@@ -1392,7 +1397,7 @@ fn build_cached(
         if indices.contains_key(&at) {
             return Err(format!("linked import {at:?} is also a function of this image"));
         }
-        let (effects, scheme) = summary.import_with_source(placement, linked_source(&at))?;
+        let (effects, scheme) = summary.import_with_source(placement, linked_source(at))?;
         imports.insert(at, effects);
         schemes.insert(at, scheme);
     }
@@ -1679,6 +1684,10 @@ fn build_cached(
                 joint.abstract_analysis = analysis_times.shared.abstract_analysis;
                 joint.retypd = analysis_times.shared.retypd;
                 profile.kernel_solve_us += us(analysis_times.kernel_solve);
+                profile.exact_region_attempts += analysis_times.attempts.exact_regions;
+                profile.widened_region_retries += analysis_times.attempts.widened_retries;
+                profile.successful_omission_recoveries += analysis_times.attempts.omission_recoveries;
+                profile.inherited_widening_without_retry += analysis_times.attempts.inherited_widening_without_retry;
                 let phases = &analysis_times.phases;
                 profile.rule_setup_us += us(phases.rule_setup);
                 profile.variance_closure_us += us(phases.variance_closure);
