@@ -4,17 +4,19 @@ use crate::{
     frame::Frame,
     module::{self, AnalysisTimes, Scheme},
     timing::Timer,
-    value::{self, ValueAnalysis},
+    value::{self, AbsVal, ValueAnalysis},
 };
 use arch_common::Abi;
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, time::Duration};
 
-/// Admitted keys per callee. Switch-dispatched accessors take one constant
-/// selector per field, so this exceeds the number of fields such a table selects.
+/// Total admitted keys per callee. Switch-dispatched accessors can use one
+/// exact selector per field; ranges share this budget without displacing them.
 const MAX_KEYS: usize = 96;
 const MAX_CANDIDATES: usize = 4 * MAX_KEYS;
+const MAX_RANGE_KEYS: usize = 4;
+const MAX_RANGE_CANDIDATES: usize = 4 * MAX_RANGE_KEYS;
 const MAX_BLOCKS: usize = 768;
 const MAX_OPS: usize = 12_000;
 /// Resident guarded-variant nodes across all retained schemes. Variants of one
@@ -45,7 +47,7 @@ impl RegisterContext<'_, '_> {
         self, f: &Function, key: Option<Key>, frame: Option<&Frame>, preserves: Option<&value::Preserves<'_>>,
         returns: Option<&dyn value::Returns>,
     ) -> Result<ValueAnalysis, String> {
-        let entry = key.map(|Key(reg, width, value)| (reg, width, value));
+        let entry = key.map(Key::entry);
         let calls = value::CallFacts { preserves, returns };
         if let Some(frame) = frame {
             value::analyze_frame_registers(f, self.image, self.abi, entry, frame, calls,
@@ -70,15 +72,63 @@ impl value::Returns for SchemeReturns<'_> {
     }
 }
 
-/// One exact bitvector at the callee's external entry, not a path predicate that
-/// can be reused at another call, or naming metadata that implies a parameter.
+/// An inclusive unsigned interval of one register at a callee's external
+/// entry. A constant is a singleton interval.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Key(pub RegId, pub Width, pub u64);
+pub struct Key {
+    pub reg: RegId,
+    pub width: Width,
+    low: u64,
+    high: u64,
+}
 
 impl Key {
-    pub fn at(ranges: &ValueAnalysis, block: BlockId, reg: RegId) -> Option<Self> {
-        let (width, bits) = ranges.register_constant(block, reg)?;
-        Some(Self(reg, width, bits))
+    pub fn constant(reg: RegId, width: Width, bits: u64) -> Self {
+        Self { reg, width, low: bits, high: bits }
+    }
+
+    pub fn bounds(self) -> (u64, u64) { (self.low, self.high) }
+
+    pub fn is_range(self) -> bool { self.low != self.high }
+
+    pub(crate) fn entry(self) -> (RegId, AbsVal) {
+        let value = if self.is_range() {
+            AbsVal::top(self.width).restrict_unsigned(self.low, self.high).expect("valid key interval")
+        } else {
+            AbsVal::constant(self.width, self.low)
+        };
+        (self.reg, value)
+    }
+
+    fn at(ranges: &ValueAnalysis, block: BlockId, reg: RegId) -> Option<Self> {
+        let value = ranges.register(block, reg)?;
+        let (low, high) = value.unsigned()?;
+        // Demand only tight intervals (at most half the word domain). This is
+        // a build filter, not an assumption about the values between endpoints.
+        let width = value.width();
+        (low == high || high - low < (1 << (width.bits() - 1))).then_some(Self { reg, width, low, high })
+    }
+
+    pub(crate) fn select<T>(keys: &BTreeMap<Self, T>, ranges: &ValueAnalysis, block: BlockId) -> Option<Self> {
+        let mut last = None;
+        let mut proved = None;
+        let mut range = None;
+        for &key in keys.keys() {
+            if last.replace(key.reg) != Some(key.reg) {
+                proved = Self::at(ranges, block, key.reg);
+                if let Some(actual) = proved && !actual.is_range() && keys.contains_key(&actual) {
+                    return Some(actual);
+                }
+            }
+            if let Some(actual) = proved
+                && key.is_range() && actual.width == key.width
+                && key.low <= actual.low && actual.high <= key.high
+                && range.is_none_or(|best: Self| best.reg == key.reg && key.high - key.low < best.high - best.low)
+            {
+                range = Some(key);
+            }
+        }
+        range
     }
 }
 
@@ -311,7 +361,9 @@ impl Catalog {
         for (i, call, mask) in sites {
             for n in lanes(mask) {
                 if let Some(key) = Key::at(&ranges, call.block, context.abi.args[n]) {
-                    call.forwarded[n] = 0;
+                    if !key.is_range() {
+                        call.forwarded[n] = 0;
+                    }
                     seeds.push((i, key));
                 }
             }
@@ -359,6 +411,7 @@ impl Catalog {
 pub struct Demand {
     interested: Mask,
     counts: BTreeMap<Key, usize>,
+    ranges: usize,
     /// Catalog indices of the callers whose sites or forwarded keys requested each key.
     requesters: BTreeMap<Key, BTreeSet<usize>>,
     /// The planner-wide requester budget ran out while recording this callee.
@@ -374,12 +427,16 @@ impl Demand {
         self.requests().take(MAX_KEYS)
     }
 
-    /// Every requested key, most requested first: the admitted ones, then
-    /// those the type variants' key bound leaves out.
+    /// Exact requests first, then at most MAX_RANGE_KEYS tight intervals. Each
+    /// kind is sorted by decreasing demand.
     pub fn requests(&self) -> impl Iterator<Item = Key> {
-        let mut keys: Vec<_> = self.counts.iter().map(|(&key, &n)| (std::cmp::Reverse(n), key)).collect();
+        let mut keys: Vec<_> = self.counts.iter().map(|(&key, &n)| (key.is_range(), std::cmp::Reverse(n), key)).collect();
         keys.sort_unstable();
-        keys.into_iter().map(|(_, key)| key)
+        let mut ranges = 0;
+        keys.into_iter().filter_map(move |(range, _, key)| {
+            ranges += usize::from(range);
+            (ranges <= MAX_RANGE_KEYS).then_some(key)
+        })
     }
 
     /// The callers that requested an admitted key: the planner's register analysis
@@ -394,12 +451,20 @@ impl Demand {
     pub fn untracked(&self) -> bool { self.untracked }
 
     fn record(&mut self, abi: &Abi<'_>, key: Key, weight: usize, requester: usize, budget: &mut usize) {
-        if self.interested & lane(abi, key.0) != 0
-            && (self.counts.len() < MAX_CANDIDATES || self.counts.contains_key(&key))
-        {
+        if self.interested & lane(abi, key.reg) != 0 {
+            if !self.counts.contains_key(&key) {
+                if key.is_range() {
+                    if self.ranges == MAX_RANGE_CANDIDATES { return; }
+                    self.ranges += 1;
+                } else if self.counts.len() - self.ranges == MAX_CANDIDATES {
+                    return;
+                }
+            }
             let count = self.counts.entry(key).or_default();
             *count = count.saturating_add(weight);
-            if self.untracked {
+            // Subsets may select a range nobody explicitly requested at
+            // their site. Keep it until generic release or LRU eviction.
+            if self.untracked || key.is_range() {
                 return;
             }
             if *budget == 0 {
@@ -447,15 +512,15 @@ pub fn plan(
             // Unplanned until `resolve` scans the body (it may be unreadable).
             item.planned = false;
             resolve(i, item, &masks, count);
-            // Exact constants don't forward entry arguments. Only the
-            // remaining lanes contribute to this caller's refined interest.
+            // Only exact constants stop forwarding entry arguments; a
+            // caller's own guard can still tighten a pre-scanned interval.
             for (call, &mask) in item.calls.iter().zip(&masks) {
                 for n in lanes(mask) { interested |= call.forwarded[n]; }
             }
         }
         demands[i].interested = interested;
     }
-    // Keep exact seeds in catalog/site/lane order before applying the existing
+    // Keep seeds in catalog/site/lane order before applying the
     // first-seen candidate bound, regardless of the order of the body reads.
     for (i, item) in catalog.iter_mut().enumerate() {
         for (site, key) in std::mem::take(&mut item.seeds) {
@@ -465,7 +530,7 @@ pub fn plan(
             }
         }
     }
-    // Request keys for forwarded constants before the child SCC is solved.
+    // Request keys for forwarded arguments before the child SCC is solved.
     // At most a caller's own admitted keys can seed this bounded search.
     for (id, &i) in components.iter().enumerate().rev().flat_map(|(id, m)| m.iter().map(move |i| (id, i))) {
         let item = &catalog[i];
@@ -474,11 +539,11 @@ pub fn plan(
         for call in &item.calls {
             let Some(&j) = addresses.get(&call.target) else { continue };
             if component[j] == id || !demands[j].candidate() { continue; }
-            for &(Key(reg, width, bits), weight) in &keys {
+            for &(key, weight) in &keys {
                 for n in lanes(demands[j].interested) {
                     let source = call.forwarded[n];
-                    if source & lane(abi, reg) != 0 {
-                        demands[j].record(abi, Key(abi.args[n], width, bits), weight, i, &mut budget);
+                    if source & lane(abi, key.reg) != 0 {
+                        demands[j].record(abi, Key { reg: abi.args[n], ..key }, weight, i, &mut budget);
                     }
                 }
             }
@@ -656,6 +721,26 @@ pub fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis
     })
 }
 
+/// Check the operands that survive into an effect summary, not arbitrary SSA
+/// temporaries: narrowing one can make an address or a return origin affine
+/// even if both arms of every branch remain feasible.
+fn tightens_operands(f: &Function, abi: &Abi<'_>, frame: &Frame, base: &ValueAnalysis, guarded: &ValueAnalysis) -> bool {
+    let tighter = |before: Option<AbsVal>, after: Option<AbsVal>| {
+        let Some(after) = after else { return false; };
+        let before = before.unwrap_or_else(|| AbsVal::top(after.width()));
+        before.width() == after.width() && before.unsigned().zip(after.unsigned())
+            .is_some_and(|((lo, hi), (a, b))| lo <= a && b <= hi && (lo, hi) != (a, b))
+    };
+    f.blocks.iter().enumerate().any(|(i, block)| {
+        let id = BlockId(i as u32);
+        base.reachable(id) && guarded.reachable(id) &&
+            (block.insts.iter().any(|inst| matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_))
+                && tighter(base.operand(id, &inst.args[0]), guarded.operand(id, &inst.args[0])))
+            || (matches!(block.term, Term::Return(_)) || frame.machine_returns.contains_key(&id))
+                && abi.results.iter().any(|&reg| tighter(base.register(id, reg), guarded.register(id, reg))))
+    })
+}
+
 #[derive(Clone, Copy)]
 pub struct Build<'a, 'image> {
     pub addr: Address,
@@ -693,8 +778,8 @@ pub fn build(
     let wanted = BTreeSet::from([addr]);
     let reloads = stack.map(|frame| value::private_reloads(f, context.abi, frame, Some(&keeps))).unwrap_or_default();
     let deciding = deciding(f, context.abi, &keeps, &reloads,
-        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.0)), None);
-    if !demand.keys().any(|key| deciding.lanes & lane(context.abi, key.0) != 0) {
+        |target| imports.get(&target).into_iter().flat_map(|scheme| scheme.variant_keys().map(|key| key.reg)), None);
+    if !demand.keys().any(|key| deciding.lanes & lane(context.abi, key.reg) != 0) {
         return installed;
     }
     let base = {
@@ -706,11 +791,11 @@ pub fn build(
     for key in demand.keys() {
         let limit = MAX_SOLVE_NODES.min(MAX_HELD_NODES - built);
         if limit == 0 { break; }
-        if deciding.lanes & lane(context.abi, key.0) == 0 { continue; }
+        if deciding.lanes & lane(context.abi, key.reg) == 0 { continue; }
         let slice = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
             if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
-                Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.0 && width != key.1))
+                Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.reg && width != key.width))
             {
                 continue;
             }
@@ -777,29 +862,26 @@ const MAX_IDLE_CONSTANTS: usize = 8;
 pub struct Footprints<'a> {
     /// Generic effect summaries of the callees in earlier regions.
     pub imports: &'a BTreeMap<Address, crate::effects::Effects>,
-    /// Their summaries for exact entry constants.
+    /// Their summaries under proved entry intervals.
     pub variants: &'a crate::effects::Variants,
     pub limits: crate::effects::DelegationLimits,
 }
 
-/// Effect summaries of one function for the entry constants its callers
-/// requested: each of the part of its body that an activation entered with
-/// that register value can reach. A branch is dropped only where the value
-/// analysis proves the constant decides it; both arms of any other stay. A
-/// caller uses a summary only at a call site whose own canonical analysis
-/// proves the same constant.
+/// Effect summaries for requested entry intervals. A branch is dropped only
+/// where the interval proves it cannot be taken. Even without pruning an edge,
+/// a range can resolve an otherwise unbounded address or returned pointer.
+/// A caller uses a summary only where its own register proof implies the key.
 ///
-/// The body is first sliced under the canonical register analysis, the
-/// contracts the generic effects rest on plus the constant. With
+/// The body is sliced under the canonical register analysis, the contracts the
+/// generic effects rest on, and the entry interval. With
 /// `private_stack_values`, a selector that only reaches its branch through a
 /// private frame spill is followed there too, under that opt-in contract;
 /// a summary sliced that way says so ([`crate::effects::Effects::guarded`]),
 /// and so does every summary that uses it.
 ///
-/// No summary is built for a constant that rules out no branch and selects no
-/// narrower callee summary, for a body that reaches an unresolved transfer,
-/// an unmodeled instruction or a call inside its own recursive region, or
-/// when a budget runs out: callers then keep the generic summary.
+/// No summary is built without a change in branch reachability, a callee
+/// selection, or (for ranges) an address or result operand; the rest of the
+/// effect summarizer's checks and budgets still apply.
 pub fn footprints(
     Build { addr, function: f, source, context, frame, private_stack_values, demand, imports, code }: Build<'_, '_>,
     export: &Scheme,
@@ -823,8 +905,8 @@ pub fn footprints(
     let returns = SchemeReturns { imports, tokens: &tokens };
     let returns = Some(&returns as &dyn value::Returns);
     let deciding = deciding(f, context.abi, &keeps, &reloads,
-        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.0)), returns);
-    if !demand.requests().any(|key| deciding.lanes & lane(context.abi, key.0) != 0) {
+        |target| variants.get(&target).into_iter().flat_map(|keys| keys.keys().map(|key| key.reg)), returns);
+    if !demand.requests().any(|key| deciding.lanes & lane(context.abi, key.reg) != 0) {
         return built;
     }
     let (base, spilled) = {
@@ -837,24 +919,27 @@ pub fn footprints(
     let Ok(base) = base else { return built };
     // Following spills rules something out whatever the constant is.
     let spills_decide = spilled.as_ref().is_some_and(|spilled| discriminates(f, &base, spilled) || selects(spilled) != selects(&base));
-    // Per register: constants that pruned something, and those that did not.
-    let mut tried = BTreeMap::<RegId, (usize, usize)>::new();
-    for key in demand.requests() {
+    // Per register and kind: keys that refined the analysis, and those that didn't.
+    let mut tried = BTreeMap::<(RegId, bool), (usize, usize)>::new();
+    let base_selected = selects(&base);
+    let spilled_selected = spilled.as_ref().map(&selects);
+    for (n, key) in demand.requests().enumerate() {
         if built.len() >= MAX_FOOTPRINTS {
             break;
         }
-        let bit = lane(context.abi, key.0);
+        if key.is_range() && n >= MAX_KEYS { break; }
+        let bit = lane(context.abi, key.reg);
         if deciding.lanes & bit == 0 {
             continue;
         }
-        let lane = tried.entry(key.0).or_default();
+        let lane = tried.entry((key.reg, key.is_range())).or_default();
         if *lane == (0, MAX_IDLE_CONSTANTS) {
             continue;
         }
-        let (slice, guarded) = {
+        let (slice, guarded, operand_only) = {
             let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
             if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
-                Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.0 && width != key.1))
+                Op::ReadReg(reg, width) | Op::WriteReg(reg, width) if reg == key.reg && width != key.width))
             {
                 continue;
             }
@@ -869,7 +954,10 @@ pub fn footprints(
             });
             let guarded = through_spills.is_some();
             let (values, reference) = through_spills.unwrap_or((plain, &base));
-            if !discriminates(f, reference, &values) && selects(&values) == selects(reference) {
+            let selected = if guarded { spilled_selected.as_ref().expect("spilled analysis") } else { &base_selected };
+            let decision = discriminates(f, reference, &values) || selects(&values) != *selected;
+            let operand_only = !decision && key.is_range() && tightens_operands(f, context.abi, frame, reference, &values);
+            if !decision && !operand_only {
                 if lane.0 == 0 {
                     lane.1 += 1;
                 }
@@ -883,7 +971,7 @@ pub fn footprints(
             {
                 continue;
             }
-            (slice, guarded)
+            (slice, guarded, operand_only)
         };
         let fs = BTreeMap::from([(addr, slice.function)]);
         let provenance = BTreeMap::from([(addr, slice.provenance)]);
@@ -898,11 +986,18 @@ pub fn footprints(
         if let Ok(mut summary) = crate::effects::summarize_variant(&fs, &analysis, context.abi, effects, Some(variants), &provenance, limits) {
             summary.relabel_leaf_blocks(addr, &slice.canonical_blocks);
             let Some(generic) = effects.get(&addr) else { continue };
+            if operand_only && summary.return_origins == generic.return_origins
+                && summary.memory_reads == generic.memory_reads && summary.memory_writes == generic.memory_writes
+                && summary.unknown_memory_read == generic.unknown_memory_read
+                && summary.unknown_memory_write == generic.unknown_memory_write
+            {
+                continue;
+            }
             if guarded {
                 summary = summary.memory_over(generic);
             } else if summary.return_origins.is_empty() {
-                // What every activation returns, this one does. The part of
-                // the body the constant reaches may prove more: it keeps that.
+                // Every activation returns one of the generic places; keep
+                // that proof if specializing the body didn't establish one.
                 summary.return_origins.clone_from(&generic.return_origins);
             }
             // A caller selecting this summary still takes the callee's
@@ -910,6 +1005,7 @@ pub fn footprints(
             // that rests on, so does the caller.
             summary.declared |= generic.declared;
             summary.proved_receipt |= generic.proved_receipt;
+            summary.range_specialized |= key.is_range();
             built.insert(key, summary);
         }
     }

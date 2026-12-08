@@ -99,10 +99,14 @@ pub(super) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
 /// Site blocks belong to the snapshot, not to the live listing (whose view may
 /// fold or duplicate a terminator). Keep even unlocated sites as function notes.
 pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
+    let summary = input.supplements.index.and_then(|index| index.summary(owner));
+    if summary.is_some_and(|summary| summary.effects.range_specialized) {
+        writeln!(out, "  Indexed range-specialized-effects (snapshot evidence only): {}", ir_index::RANGE_SPECIALIZED_SCOPE)?;
+    }
     // Machine sites cannot describe a live replacement body.
     if input.discovery.is_declared(owner) || input.discovery.is_proved_receipt(owner) { return Ok(()); }
-    let Some(sites) = input.supplements.index.and_then(|index| index.summary(owner))
-        .and_then(|summary| summary.indirect_sites.as_deref()).filter(|sites| !sites.is_empty()) else { return Ok(()); };
+    let Some(sites) = summary.and_then(|summary| summary.indirect_sites.as_deref())
+        .filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
     if let Some(provenance) = input.provenance.get(&owner) {
         let computed: BTreeSet<_> = input.discovery.provenance.get(&owner).into_iter().flat_map(|canonical| {
@@ -192,11 +196,15 @@ pub(super) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         (e.unknown_call, "unknown-call"), (e.unknown_read, "unknown-read"), (e.unknown_write, "unknown-write"),
         (e.device_read, "device-read"), (e.device_write, "device-write"), (e.barrier, "barrier"),
         (e.trap, "trap"), (e.read_input, "read-input"), (summary.declared, "declared-contract"),
+        (e.range_specialized, "range-specialized-effects"),
         (summary.proved_receipt, "proved-receipt"),
     ];
     write!(out, "      recorded effect flags: [")?;
     list(out, flags.into_iter().filter_map(|(set, name)| set.then_some(name)), ", ", |out, name| write!(out, "{name}"))?;
     writeln!(out, "] (absence is not a purity claim)")?;
+    if e.range_specialized {
+        writeln!(out, "      {}", ir_index::RANGE_SPECIALIZED_SCOPE)?;
+    }
     // Every fact of a marked row may rest on a body the project declares.
     let premise = if summary.declared_here {
         "the body the project declares for it (declared-contract; checked against nothing)"

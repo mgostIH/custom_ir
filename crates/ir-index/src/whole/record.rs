@@ -627,6 +627,7 @@ pub(super) fn summarize(
                 trap: local.trap,
                 read_input: local.read_input,
                 guarded: local.guarded,
+                range_specialized: local.range_specialized,
             },
             ..FunctionSummary::default()
         });

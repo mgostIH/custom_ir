@@ -146,7 +146,7 @@ fn planner_failure_without_rediscovery_keeps_generic_demand_and_the_scc() -> Res
 #[test]
 fn variant_cache_releases_on_last_requester_and_evicts_least_recently_used() {
     let at = |pc| Address { context: ARM, pc };
-    let key = |value| Key(RegId(1), ir_core::ast::Width::B32, value);
+    let key = |value| Key::constant(RegId(1), ir_core::ast::Width::B32, value);
     let mut cache = VariantCache::default();
     let third = MAX_HELD_NODES / 3 + 1;
     cache.install(at(0x10), key(1), third, 2);

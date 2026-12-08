@@ -444,7 +444,7 @@ fn flags_and_scopes_an_older_schema_cannot_hold_are_not_counted_as_changes() {
     new.functions[0].effects.guarded = true;
     let old = Index { version: 5, ..image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]) };
     let raw = report(&old, &new);
-    assert_eq!(raw["flags_not_compared"], json!(["guarded-effects", "declared-contract", "proved-receipt", "unmodeled-instruction"]));
+    assert_eq!(raw["flags_not_compared"], json!(["guarded-effects", "range-specialized-effects", "declared-contract", "proved-receipt", "unmodeled-instruction"]));
     assert_eq!(raw["changed_functions"], json!([]));
     let diff = compare(&old, &new).expect("compatible snapshots");
     let summary = serde_json::to_value(Summary::new(&diff, &old, &new, 5)).expect("serializable summary");
@@ -481,6 +481,19 @@ fn v12_diff_compares_proved_receipt_marks_separately() {
     assert_eq!(delta["proved_receipt_callers"], json!({"before":false,"after":true}));
     let old = Index { version: 11, ..left };
     let raw = report(&old, &right);
-    assert_eq!(raw["flags_not_compared"], json!(["proved-receipt"]));
+    assert_eq!(raw["flags_not_compared"], json!(["range-specialized-effects", "proved-receipt"]));
+    assert_eq!(raw["changed_functions"], json!([]));
+}
+
+#[test]
+fn v13_diff_compares_range_specialization_only_when_available() {
+    let left = Index { version: 13, ..image('a', vec![function("caller", 1, 0x10)]) };
+    let mut right = left.clone();
+    right.functions[0].effects.range_specialized = true;
+    let raw = report(&left, &right);
+    assert_eq!(raw["changed_functions"][0]["flags"]["added"], json!(["range-specialized-effects"]));
+    let old = Index { version: 12, ..left };
+    let raw = report(&old, &right);
+    assert_eq!(raw["flags_not_compared"], json!(["range-specialized-effects"]));
     assert_eq!(raw["changed_functions"], json!([]));
 }

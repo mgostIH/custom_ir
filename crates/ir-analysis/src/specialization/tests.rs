@@ -112,7 +112,7 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
     let base = context.analyze(f, None, None)?;
     let unsliced = Executable::new(f)?;
     for (selector, expected) in [(0, 17), (1, 29), (2, OBJECT), (3, 99)] {
-        let key = Key(SELECTOR, Width::B32, selector);
+        let key = Key::constant(SELECTOR, Width::B32, selector);
         let guarded = context.analyze(f, Some(key), None)?;
         assert!(discriminates(f, &base, &guarded));
         let sliced = slice(f, &guarded, &getter.provenance[&GETTER]).ok_or("guarded CFG not reachable")?;
@@ -159,7 +159,7 @@ fn bounded_demands_cap_candidates_and_keys() -> Result<(), String> {
     let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
     let mut budget = MAX_REQUESTERS;
     for selector in 0..(2 * MAX_CANDIDATES) as u64 {
-        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1, 0, &mut budget);
+        demand.record(&AAPCS, Key::constant(SELECTOR, Width::B32, selector), 1, 0, &mut budget);
     }
     assert_eq!(demand.counts.len(), MAX_CANDIDATES);
     assert_eq!(demand.keys().count(), MAX_KEYS);
@@ -173,12 +173,12 @@ fn the_requester_budget_stops_tracking_without_dropping_keys() {
     let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
     let mut budget = 2;
     for (selector, caller) in [(0, 10), (0, 10), (0, 11), (1, 12), (2, 13)] {
-        demand.record(&AAPCS, Key(SELECTOR, Width::B32, selector), 1, caller, &mut budget);
+        demand.record(&AAPCS, Key::constant(SELECTOR, Width::B32, selector), 1, caller, &mut budget);
     }
     assert!(demand.untracked());
     assert_eq!(budget, 0);
     assert_eq!(demand.counts.len(), 3);
-    assert_eq!(demand.requesters(Key(SELECTOR, Width::B32, 0)).count(), 0);
+    assert_eq!(demand.requesters(Key::constant(SELECTOR, Width::B32, 0)).count(), 0);
 }
 
 #[test]
@@ -198,10 +198,10 @@ done:
 }")?;
     let keeps_4 = |_: &Term, reg| reg == RegId(4);
     let ranges = value::analyze_registers(&f, None, None, value::CallFacts { preserves: Some(&keeps_4), returns: None })?;
-    assert_eq!(Key::at(&ranges, BlockId(0), SELECTOR), Some(Key(SELECTOR, Width::B32, 1)));
+    assert_eq!(Key::at(&ranges, BlockId(0), SELECTOR), Some(Key::constant(SELECTOR, Width::B32, 1)));
     assert_eq!(Key::at(&ranges, BlockId(1), SELECTOR), None);
-    assert_eq!(Key::at(&ranges, BlockId(1), RegId(4)), Some(Key(RegId(4), Width::B32, 3)));
-    assert_eq!(Key::at(&ranges, BlockId(2), SELECTOR), Some(Key(SELECTOR, Width::B32, 2)));
+    assert_eq!(Key::at(&ranges, BlockId(1), RegId(4)), Some(Key::constant(RegId(4), Width::B32, 3)));
+    assert_eq!(Key::at(&ranges, BlockId(2), SELECTOR), Some(Key::constant(SELECTOR, Width::B32, 2)));
     Ok(())
 }
 
@@ -222,7 +222,7 @@ not_taken:
 }")?;
     let r4 = RegId(4);
     let context = RegisterContext { abi: &AAPCS, image: None };
-    let key = Some(Key(r4, Width::B32, 0));
+    let key = Some(Key::constant(r4, Width::B32, 0));
     let unproved = context.analyze(&f, key, None)?;
     assert!(unproved.reachable(BlockId(3)));
     let keeps_4 = |_: &Term, reg| reg == r4;
@@ -271,7 +271,7 @@ done:
         });
     assert_eq!(analyzed, [2]);
     assert!(!catalog[2].planned(), "proved callees may add post-call keys in the region pass");
-    assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key(SELECTOR, Width::B32, 1)]);
+    assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key::constant(SELECTOR, Width::B32, 1)]);
     assert!(!demands[1].candidate());
     assert_eq!(catalog[2].calls[3].forwarded[1], 0);
 
@@ -311,7 +311,7 @@ no:
     ret
 }}"))?;
         let frame = frame::recover_verified(&f, &AAPCS, FrameContract::AbiPrivateLocals, Some(ARM))?;
-        let key = Key(SELECTOR, Width::B32, 1);
+        let key = Key::constant(SELECTOR, Width::B32, 1);
         let unguarded_spill = context.analyze(&f, Some(key), None)?;
         assert!(unguarded_spill.reachable_edge(&f, BlockId(0), 0));
         assert!(unguarded_spill.reachable_edge(&f, BlockId(0), 1));
@@ -329,4 +329,44 @@ no:
         }
     }
     Ok(())
+}
+
+#[test]
+fn ranged_keys_require_both_inclusive_endpoints_and_the_register_width() -> Result<(), String> {
+    let f = parse("fn @facts() -> () {
+entry:
+    %x: bv32 = read_reg[1, bv32]
+    %small: bv32 = and %x, 7:bv32
+    %offset: bv32 = add %small, 4:bv32
+    write_reg[1, bv32] %offset
+    ret
+}")?;
+    let values = value::analyze_registers(&f, None, None, value::CallFacts::default())?;
+    let block = BlockId(0);
+    let key = |low, high| Key { reg: SELECTOR, width: Width::B32, low, high };
+    for (condition, expected) in [(key(4, 11), true), (key(3, 12), true), (key(5, 11), false),
+        (key(4, 10), false), (key(12, 14), false), (Key { width: Width::B64, ..key(4, 11) }, false)]
+    {
+        assert_eq!(Key::select(&BTreeMap::from([(condition, ())]), &values, block), expected.then_some(condition));
+    }
+    let best = key(3, 12);
+    assert_eq!(Key::select(&BTreeMap::from([(key(0, 15), ()), (best, ())]), &values, block), Some(best));
+    Ok(())
+}
+
+#[test]
+fn range_candidates_preserve_the_constant_budget() {
+    let mut demand = Demand { interested: lane(&AAPCS, SELECTOR), ..Demand::default() };
+    let mut budget = 0;
+    for i in 0..MAX_CANDIDATES {
+        let low = i as u64;
+        demand.record(&AAPCS, Key { reg: SELECTOR, width: Width::B32, low, high: low + 1 }, 9, 0, &mut budget);
+    }
+    assert_eq!(demand.counts.len(), MAX_RANGE_CANDIDATES);
+    assert_eq!(demand.keys().count(), MAX_RANGE_KEYS);
+    for i in 0..MAX_CANDIDATES {
+        demand.record(&AAPCS, Key::constant(SELECTOR, Width::B32, i as u64), 1, 0, &mut budget);
+    }
+    assert_eq!(demand.counts.len(), MAX_CANDIDATES + MAX_RANGE_CANDIDATES);
+    assert_eq!(demand.keys().filter(|key| !key.is_range()).count(), MAX_KEYS);
 }

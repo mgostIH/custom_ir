@@ -143,7 +143,7 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     let effects = String::from_utf8(effects).expect("text");
     assert!(effects.contains("unknown writes enter through local causes in the subtree:")
         && effects.contains("non_affine_address in 1 function: writer@0x2000/ctx0"), "{effects}");
-    let old_wire = wire.replacen("\"version\":12", "\"version\":8", 1);
+    let old_wire = wire.replacen("\"version\":13", "\"version\":8", 1);
     assert!(Index::read(old_wire.as_bytes()).expect_err("V9 evidence in V8").contains("cannot carry unknown memory causes"));
     let old_wire = old_wire.replace(",\"unknown_causes\":{\"write\":[\"non_affine_address\"]}", "");
     let old = Index::read(old_wire.as_bytes())?;
@@ -241,7 +241,7 @@ fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), Stri
     let (index, bytes) = snapshot(functions)?;
     let cold = Index::read(bytes.as_slice())?;
     assert_eq!(cold.functions, index.functions);
-    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":12", "\"version\":9", 1);
+    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":13", "\"version\":9", 1);
     assert!(Index::read(old.as_bytes()).expect_err("V10 evidence in V9").contains("invalid placed access"));
     let mut function = Vec::new();
     cold.query("--function", Some("store"), &mut function)?;
@@ -329,7 +329,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let (mut cold, bytes) = snapshot(index.clone())?;
         assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
         // V10 snapshots never carried it: its `link_mode` also meant the publication.
-        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":12", "\"version\":10", 1);
+        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":13", "\"version\":10", 1);
         assert!(Index::read(v10.as_bytes()).expect_err("V11 evidence in V10").contains("index version 10"));
         let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
         row.effects.unknown_read = false;
@@ -1980,7 +1980,7 @@ fn selecting(name: &str, selector: &str) -> String {
 }
 
 #[test]
-fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
+fn proved_selectors_keep_only_reachable_arms() -> Result<(), String> {
     const OBJECT: u64 = 0x0200_0100;
     const STALE: u64 = 0x0300_0400;
     let callers = [
@@ -1994,8 +1994,13 @@ fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
     programs.push((CALLEE, SELECTOR));
     let entries: BTreeMap<_, _> = callers.iter().map(|(pc, _)| named(*pc, "caller")).collect();
     let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
-    // One summary per constant a call site proves: 0, 1 and 2.
-    assert_eq!(profile.specialization_footprints, 3);
+    // Three exact summaries and the masked caller's range.
+    assert_eq!(profile.specialization_footprints, 4);
+    assert_eq!(profile.specialization_range_footprints, 1);
+    let [witness] = profile.range_effect_uses.as_slice() else { return Err("expected one range effect witness".into()) };
+    assert_eq!((witness.caller, witness.callee, witness.arg, witness.width, witness.unsigned),
+        (Pc::from(at(0x1400)), Pc::from(at(CALLEE)), 1, 32, (0, 1)));
+    assert!(!witness.bounded_read && witness.bounded_write);
     let touches = |pc: u64| -> BTreeSet<(u64, i64, bool, u16)> {
         summary(&functions, pc).delegated_accesses.iter()
             .map(|w| (w.access.base, w.access.offset, w.access.write, w.access.width)).collect()
@@ -2019,14 +2024,19 @@ fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
     // argument, past the load depth: it stays unknown.
     assert_eq!(touches(0x1200), BTreeSet::from([(OBJECT, 0, false, 32)]));
     assert_eq!(flags(0x1200), (false, true));
-    // No constant, or a value that is one of two: the whole callee.
+    // Unknown selector: the whole callee.
     let all = BTreeSet::from([
         (OBJECT, 0, false, 32), (OBJECT, 4, false, 32), (OBJECT, 12, false, 32), (OBJECT, 8, true, 16), (STALE, 16, false, 8),
     ]);
-    for pc in [0x1300, 0x1400] {
-        assert_eq!(touches(pc), all, "{pc:#x}");
-        assert_eq!(flags(pc), (false, true), "{pc:#x}");
-    }
+    assert_eq!(touches(0x1300), all);
+    assert_eq!(flags(0x1300), (false, true));
+    // A selector in [0,1] excludes the loose arm, but takes both others.
+    let mut masked = all;
+    masked.remove(&(OBJECT, 0, false, 32));
+    assert_eq!(touches(0x1400), masked);
+    assert_eq!(flags(0x1400), (false, false));
+    assert!(summary(&functions, 0x1400).effects.range_specialized);
+    assert!(!summary(&functions, CALLEE).effects.range_specialized);
     // The witnesses name the callee's own blocks, not those of a sliced body.
     let sites = |pc: u64| -> BTreeSet<_> {
         summary(&functions, pc).delegated_accesses.iter().filter(|w| !w.access.write && w.access.width == 32 && w.access.offset != 0)
@@ -2035,11 +2045,12 @@ fn a_proved_selector_keeps_only_the_arm_it_reaches() -> Result<(), String> {
     assert_eq!(sites(0x1000).len(), 2);
     assert_eq!(sites(0x1000), sites(0x1300));
 
-    // The same build without the callers that prove a constant changes
-    // nothing proved about the callee or the callers that do not.
+    // Exact selectors do not change the generic row or evidence at the
+    // non-constant sites. Only the range is requested in this build.
     let open: BTreeMap<_, _> = [named(0x1300, "caller"), named(0x1400, "caller")].into();
     let (generic, profile) = whole::build(&open, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
-    assert_eq!(profile.specialization_footprints, 0);
+    assert_eq!(profile.specialization_footprints, 1);
+    assert_eq!(profile.specialization_range_footprints, 1);
     for pc in [0x1300, 0x1400, CALLEE] {
         // What the known call sites hold is evidence about those sites, not about the callee.
         let proved = |functions: &[FunctionSummary]| FunctionSummary {

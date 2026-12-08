@@ -27,7 +27,9 @@ use std::{
 pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
 
 /// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
-pub const CALL_FACT_SCOPE: &str = "callee field specialization requires a proved call-site constant, and so does a callee effect summary restricted to what that entry constant reaches; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return values are proved for every caller; caller argument values describe known direct call sites only";
+pub const CALL_FACT_SCOPE: &str = "callee specialization uses a proved call-site constant or range, never a precondition on all callers of the callee; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return values are proved for every caller; caller argument values describe known direct call sites only";
+
+pub const RANGE_SPECIALIZED_SCOPE: &str = "callee summaries used where a call site proves their entry range, not a bound for all callers of those callees";
 
 /// Prefix of diagnostics that mark a function's `via_call` evidence as truncated:
 /// a dedicated budget or the per-function witness cap omitted some witnesses.
@@ -749,6 +751,7 @@ impl FunctionSummary {
             ("trap", e.trap),
             ("read-input", e.read_input),
             ("guarded-effects", e.guarded),
+            ("range-specialized-effects", e.range_specialized),
             ("declared-contract", self.declared),
             ("proved-receipt", self.proved_receipt),
             ("unmodeled-instruction", self.unmodeled),
@@ -758,7 +761,7 @@ impl FunctionSummary {
 }
 
 /// How many flags [`FunctionSummary::flags`] lists.
-pub const FLAGS: usize = 15;
+pub const FLAGS: usize = 16;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -784,11 +787,14 @@ pub struct EffectFlags {
     pub read_input: bool,
     /// A memory effect of this row (an absent `unknown_*` or device flag, a
     /// `via_call` witness) uses a callee summary restricted to a proved
-    /// call-site constant whose branch was followed through a private frame
+    /// call-site interval whose branch was followed through a private frame
     /// spill. It holds under the private-stack value contract of the header;
     /// register facts, transfers and return values never rest on it.
     #[serde(skip_serializing_if = "is_false")]
     pub guarded: bool,
+    /// Uses an effect summary selected by a proved range at a call site.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub range_specialized: bool,
 }
 
 /// What a call that establishes incoming link bit `bit` imports from a
@@ -920,7 +926,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // and its own cause, `mode_fixed_return`; `link_mode` keeps only calls that
 // did not establish their callee's mode.
 // V12 adds provenance for receipts proved against lifted code.
-const VERSION: u32 = 12;
+// V13 adds the range-specialized effect mark, scoped to proved call sites.
+const VERSION: u32 = 13;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -931,6 +938,7 @@ const PLACE_CHAINS: u32 = 9;
 const PLACED_ACCESSES: u32 = 10;
 const LINK_MODE_COVERAGE: u32 = 11;
 const PROVED_RECEIPTS: u32 = 12;
+const RANGE_SPECIALIZATION: u32 = 13;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1271,6 +1279,7 @@ impl Index {
         let since = match name {
             "unmodeled-instruction" => GENERAL_DELEGATION,
             "guarded-effects" => GUARDED_EFFECTS,
+            "range-specialized-effects" => RANGE_SPECIALIZATION,
             "declared-contract" => RETURN_PLACES,
             "proved-receipt" => PROVED_RECEIPTS,
             _ => OLDEST_READABLE,
@@ -1411,6 +1420,9 @@ impl Index {
                 if !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT) {
                     return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
                 }
+            }
+            if function.effects.range_specialized && version < RANGE_SPECIALIZATION {
+                return Err(format!("index version {version} cannot carry range-specialized effects"));
             }
             let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
                 || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));

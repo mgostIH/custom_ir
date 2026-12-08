@@ -152,7 +152,7 @@ fn guarded_table_residual_and_forwarding_keep_unproved_effects_generic() -> Resu
         assert_eq!(summary.calls.iter().filter(|e| e.kind == ir_index::EdgeKind::Direct).count(), 1);
         assert!(profile.specialization_witnesses.iter().any(|w| {
             w.caller == addr.into() && w.callee == edge.target && w.source == edge.source
-                && w.arg == SELECTOR.0 && w.width == 32 && w.value == selector
+                && w.arg == SELECTOR.0 && w.width == 32 && w.value == Some(selector) && w.unsigned.is_none()
         }));
         assert!(summary.accesses.is_empty(), "child sites must not become caller-local access sites");
         // The memory effects are those of the arm the proved selector reaches,

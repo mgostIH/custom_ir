@@ -137,8 +137,9 @@ pub struct RunProfile {
     pub scalar_evidence_us: u64,
     pub scheme_projection_us: u64,
     pub specialization_built: usize,
-    /// Callee effect summaries built for an exact entry constant.
+    /// Callee effect summaries built under a proved entry condition.
     pub specialization_footprints: usize,
+    pub specialization_range_footprints: usize,
     pub specialization_used: usize,
     pub specialization_fallback: usize,
     /// Region nodes presented to guarded solves, including failed solves.
@@ -173,6 +174,9 @@ pub struct RunProfile {
     /// Bounded sample of successful selections at unconditioned caller sites.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub specialization_witnesses: Vec<SpecializationWitness>,
+    /// Bounded sample of actual range effect selections in canonical callers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub range_effect_uses: Vec<RangeEffectWitness>,
     pub requested_roots: usize,
     pub canonical_cache: CacheProfile,
     pub shared_components: Vec<ComponentProfile>,
@@ -195,7 +199,24 @@ pub struct SpecializationWitness {
     pub source: Pc,
     pub arg: u16,
     pub width: u16,
-    pub value: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsigned: Option<(u64, u64)>,
+}
+
+#[derive(Serialize)]
+pub struct RangeEffectWitness {
+    pub caller: Pc,
+    pub callee: Pc,
+    pub source: Option<Pc>,
+    pub block: u32,
+    pub arg: u16,
+    pub width: u16,
+    pub unsigned: (u64, u64),
+    /// Previously unknown effects covered in the selected callee footprint.
+    pub bounded_read: bool,
+    pub bounded_write: bool,
 }
 
 /// Singleton SCC solve/aggregation belongs to its one function. Work genuinely
@@ -1044,7 +1065,7 @@ fn build_cached(
         for key in demand.keys() {
             // Untracked requesters: no caller can finish the variant early; it goes
             // with its generic scheme or by eviction.
-            if demand.untracked() {
+            if demand.untracked() || key.is_range() {
                 requesters.insert((addresses[j], key), usize::MAX);
                 continue;
             }
@@ -1058,7 +1079,7 @@ fn build_cached(
         }
     }
     let mut imports = BTreeMap::<Address, Effects>::new();
-    // Summaries of imported callees for one exact entry constant each; see
+    // Summaries of imported callees with proved entry intervals; see
     // `specialization::footprints`.
     let mut footprint_variants = effects::Variants::new();
     let mut caller_use = BTreeMap::<Address, CallerUse>::new();
@@ -1146,6 +1167,15 @@ fn build_cached(
                     // Finish every fallible step before writing rows or accumulating caller evidence.
                     if !fs.keys().eq(records.keys()) {
                         return Err("summary extraction did not cover the resident region".into());
+                    }
+                    for site in region.range_uses.into_iter().take(effects::MAX_RANGE_USES - profile.range_effect_uses.len()) {
+                        let source = sources.get(&site.caller).and_then(|p| p.get(&ir_core::provenance::Site::Term(site.block)))
+                            .and_then(|bundle| bundle.last()).map(|inst| inst.address.into());
+                        profile.range_effect_uses.push(RangeEffectWitness {
+                            caller: site.caller.into(), callee: site.callee.into(), source, block: site.block.0,
+                            arg: site.key.reg.0, width: site.key.width.bits(), unsigned: site.key.bounds(),
+                            bounded_read: site.bounded_read, bounded_write: site.bounded_write,
+                        });
                     }
                     for &i in members {
                         let a = addresses[i];
@@ -1281,6 +1311,7 @@ fn build_cached(
                         }, export, against, &mut analysis_times);
                         if !built.is_empty() {
                             profile.specialization_footprints += built.len();
+                            profile.specialization_range_footprints += built.keys().filter(|key| key.is_range()).count();
                             footprint_exports.push((addr, built));
                         }
                     }
@@ -1454,7 +1485,9 @@ fn build_cached(
     profile.specialization_kernel_us = us(specialization.kernel_solve);
     profile.specialization_witnesses = specialization.witnesses.into_iter().map(|w| SpecializationWitness {
         caller: w.caller.into(), callee: w.callee.into(), source: w.source.into(),
-        arg: w.key.0.0, width: w.key.1.bits(), value: w.key.2,
+        arg: w.key.reg.0, width: w.key.width.bits(),
+        value: (!w.key.is_range()).then(|| w.key.bounds().0),
+        unsigned: w.key.is_range().then(|| w.key.bounds()),
     }).collect();
     profile.rss_sampling_us=us(peaks.overhead);
     profile.high_water=peaks.samples;

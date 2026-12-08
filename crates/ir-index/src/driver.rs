@@ -54,7 +54,7 @@ pub const USAGE: &str = concat!(
     analyzes in place of the lifted ones (rows resting on them: declared-contract)\n  \
     --index-all --index-out FILE  Build a deterministic whole-image summary (canonical L1)\n  \
     --index-private-stack-values  Assume aligned byte RAM for private stack selector loads: in guarded L2, and in\n                                \
-    callee effect summaries for call-site constants (their users: guarded-effects)\n  \
+    callee effect summaries for call-site constants or ranges (their users: guarded-effects)\n  \
     --profile-out FILE            Separate timing profile, never part of index identity\n  \
     --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n",
     query_usage!(),

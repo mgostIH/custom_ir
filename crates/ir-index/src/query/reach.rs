@@ -172,6 +172,9 @@ impl Index {
         let summary: Vec<_> = flags(root).collect();
         writeln!(out, "  proved summary of the function (effect analysis, including every modeled callee): {}",
             if summary.is_empty() { "none flagged".into() } else { summary.join(", ") })?;
+        if root.effects.range_specialized {
+            writeln!(out, "    range-specialized-effects: {}; the subtree below lists generic callee rows", crate::RANGE_SPECIALIZED_SCOPE)?;
+        }
         let beyond = |unknown: bool| match (unknown, root.unmodeled) {
             (true, _) => "possible",
             (false, false) => "none: every modeled access has a region",

@@ -151,14 +151,14 @@ struct Assumptions<'a, 'image> {
     stack_reads: Option<&'a Env>,
     stack_loads: Option<&'a Env>,
     call_registers: Option<CallFacts<'a>>,
-    entry_arg: Option<(RegId, Width, u64)>,
+    entry_arg: Option<(RegId, AbsVal)>,
 }
 
 impl<'a> Assumptions<'a, '_> {
     fn entry(self) -> State {
         let mut state = State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() };
-        if let Some((reg, width, bits)) = self.entry_arg {
-            state.registers.insert(reg, RegisterValue { value: AbsVal::constant(width, bits), alias: None });
+        if let Some((reg, value)) = self.entry_arg {
+            state.registers.insert(reg, RegisterValue { value, alias: None });
         }
         state
     }
@@ -1258,7 +1258,7 @@ pub(crate) fn analyze_verified_with_image(
 pub(crate) fn analyze_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
-    entry_arg: Option<(RegId, Width, u64)>,
+    entry_arg: Option<(RegId, AbsVal)>,
     calls: CallFacts<'_>,
 ) -> Result<ValueAnalysis, String> {
     analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() })
@@ -1439,7 +1439,7 @@ pub(crate) fn analyze_frame_registers(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
     abi: &Abi<'_>,
-    entry_arg: Option<(RegId, Width, u64)>,
+    entry_arg: Option<(RegId, AbsVal)>,
     frame: &crate::frame::Frame,
     calls: CallFacts<'_>,
     spills: SpillFacts,

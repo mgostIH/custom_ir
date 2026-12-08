@@ -494,6 +494,20 @@ pub struct RegionEffects {
     /// By caller and direct call block: the registers the callee may read
     /// whose value there has a known origin, sorted by register.
     pub arguments: BTreeMap<(Address, BlockId), Vec<(RegId, Place)>>,
+    /// Direct calls using a range variant, only where the indexed caller's
+    /// unconditioned body proves its precondition.
+    pub range_uses: Vec<RangeUse>,
+}
+
+pub const MAX_RANGE_USES: usize = 128;
+
+pub struct RangeUse {
+    pub caller: Address,
+    pub callee: Address,
+    pub block: BlockId,
+    pub key: Key,
+    pub bounded_read: bool,
+    pub bounded_write: bool,
 }
 
 /// Where a register's value at a call came from, as an address form: an exact
@@ -746,11 +760,14 @@ pub struct Effects {
     /// register after the call, not an effect.
     pub return_origins: BTreeMap<RegId, Vec<MemoryRegion>>,
     /// A memory effect here (a region, an unknown or device flag, a delegated
-    /// witness) comes from a callee summary restricted to an entry constant
-    /// whose branch decision was followed through a private frame spill: it
+    /// witness) comes from a callee summary restricted to a proved interval
+    /// whose branch decision was followed through a private frame spill:
     /// holds under the opt-in private-stack value contract. The register
     /// facts never do ([`Self::memory_over`]).
     pub guarded: bool,
+    /// An effect uses a range variant at a call site that proved its precondition.
+    /// It does not impose that precondition on all callers of the selected callee.
+    pub range_specialized: bool,
     /// A callee here or below is analyzed as a body its project declares in
     /// place of the lifted one: every fact of this summary that crosses such
     /// a call holds only if the declared body describes that callee.
@@ -829,7 +846,7 @@ impl Effects {
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
             mut unknown_causes,
-            parameter_accesses, parameter_accesses_truncated, guarded, declared, proved_receipt, return_origins, ..
+            parameter_accesses, parameter_accesses_truncated, guarded, range_specialized, declared, proved_receipt, return_origins, ..
         } = self;
         // Past the export cap, nearby regions merge into hulls of their bytes
         // first; only what still does not fit is cut.
@@ -852,7 +869,7 @@ impl Effects {
             unknown_memory_write: unknown_memory_write || cut_writes,
             register_observer, stateful_callees,
             unknown_causes,
-            guarded, declared, proved_receipt, return_origins,
+            guarded, range_specialized, declared, proved_receipt, return_origins,
             parameter_accesses_truncated: parameter_accesses_truncated
                 || parameter_accesses.len() > PROPAGATED_PARAMETER_ACCESSES,
             parameter_accesses: bounded_parameter_accesses(parameter_accesses),
@@ -884,6 +901,7 @@ impl Effects {
             parameter_accesses: self.parameter_accesses,
             parameter_accesses_truncated: self.parameter_accesses_truncated,
             guarded: true,
+            range_specialized: self.range_specialized || generic.range_specialized,
             fixed_return,
             ..generic.clone()
         }
@@ -2303,15 +2321,14 @@ fn origins<'a>(
 #[derive(Clone, Copy)]
 enum Callee<'a> {
     Resident(usize),
-    /// A callee summarized in an earlier region, with the entry constant this
-    /// site proves when the callee has a summary for exactly that constant.
+    /// A callee summarized in an earlier region, with the key whose entry
+    /// precondition the call site proves, if any.
     Imported(Address, Option<Key>),
     Stateful(&'a Effects),
 }
 
-/// Summaries of one callee each for one exact entry constant: the effects of
-/// the part of its body an activation entered with that register value can
-/// reach. Sound only at a call site that proves the constant.
+/// Entry-conditioned effect summaries. A call site may use one only when
+/// its proved register interval is a subset of the variant's key.
 pub type Variants = BTreeMap<Address, BTreeMap<Key, Effects>>;
 
 /// The summaries a region imports: one per callee for any entry state, and
@@ -2337,19 +2354,10 @@ impl<'a> Imports<'a> {
     }
 }
 
-/// The entry constant the call ending `block` proves in `ranges`, among those
-/// `callee` has a summary for: the first such register in key order. The
-/// constant is the register's value at the call terminator, which is the
-/// callee's entry value.
+/// A variant whose entry condition the call site proves. The register value
+/// at the call terminator is the value at the callee's entry.
 pub fn proved_variant(variants: &Variants, callee: Address, ranges: &ValueAnalysis, block: BlockId) -> Option<Key> {
-    let keys = variants.get(&callee)?;
-    let mut last = None;
-    keys.keys().find_map(|&Key(reg, ..)| {
-        if last.replace(reg) == Some(reg) {
-            return None;
-        }
-        Key::at(ranges, block, reg).filter(|key| keys.contains_key(key))
-    })
+    Key::select(variants.get(&callee)?, ranges, block)
 }
 
 struct Call<'a> {
@@ -3202,6 +3210,7 @@ fn transfer(
         if unknown_write { into.unknown_causes.write.insert(UnknownCause::StatefulReceipt); }
     }
     changed |= add_flag(&mut into.guarded, from.guarded);
+    changed |= add_flag(&mut into.range_specialized, from.range_specialized);
     changed |= add_flag(&mut into.declared, from.declared);
     changed |= add_flag(&mut into.proved_receipt, from.proved_receipt);
     for &read in &from.memory_reads {
@@ -3356,8 +3365,8 @@ pub fn summarize_region(
     summarize_region_with_variants(functions, analysis, abi, imports, None, transfers, sources, limits)
 }
 
-/// As [`summarize_region`]. A direct call whose site proves an entry constant
-/// its callee has a summary for in `variants` uses that summary in place of
+/// As [`summarize_region`]. A direct call whose site proves the precondition
+/// of a summary in `variants` uses that summary in place of
 /// the callee's generic one: its footprint, flags, register effects and
 /// parameter-access witnesses are those of the callee's reachable part.
 #[allow(clippy::too_many_arguments)]
@@ -3375,8 +3384,8 @@ pub fn summarize_region_with_variants(
 }
 
 /// The summary of the one function in `functions` as later regions import it:
-/// a callee sliced to what one exact entry constant reaches, analyzed alone
-/// under that constant, every call in it to an import. Its delegated walk
+/// a callee sliced to what one entry interval reaches, analyzed alone
+/// under that interval, every call in it to an import. Its delegated walk
 /// forwards the callees' parameter accesses into its own entry frame and
 /// grounds nothing: a variant is exported, never recorded as a row.
 pub fn summarize_variant(
@@ -3483,7 +3492,18 @@ fn region(
             }
         }
     }
-    let arguments = addresses.iter().zip(&calls).flat_map(|(&caller, sites)| sites.iter().map(move |call| {
+    let mut range_uses = Vec::new();
+    let arguments = addresses.iter().zip(&calls).flat_map(|(&caller, sites)| {
+        sites.iter().map(move |call| (caller, call))
+    }).map(|(caller, call)| {
+        if grounded && let Callee::Imported(callee, Some(key)) = call.callee
+            && call.through.is_empty() && key.is_range() && range_uses.len() < MAX_RANGE_USES
+        {
+            let (_, before_read, before_write) = imports.of(callee, None).coverage_for(call.token);
+            let (_, after_read, after_write) = imports.of(callee, Some(key)).coverage_for(call.token);
+            range_uses.push(RangeUse { caller, callee, block: call.block, key,
+                bounded_read: before_read && !after_read, bounded_write: before_write && !after_write });
+        }
         let exact = call.regs.iter().map(|(&reg, loc)| (reg, Place {
             base: loc.base, offset: loc.offset, arithmetic: loc.arithmetic, width: loc.width, stride: None,
         }));
@@ -3494,8 +3514,8 @@ fn region(
         let mut places: Vec<_> = exact.chain(elements).collect();
         places.sort_unstable_by_key(|&(reg, _)| reg);
         ((caller, call.block), places)
-    })).collect();
-    Ok(RegionEffects { effects, globals, delegated, delegation_truncated, arguments })
+    }).collect();
+    Ok(RegionEffects { effects, globals, delegated, delegation_truncated, arguments, range_uses })
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]

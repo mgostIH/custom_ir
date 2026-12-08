@@ -403,8 +403,11 @@ impl Index {
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
         write_causes(out, f, self.carries_unknown_causes())?;
         if f.effects.guarded {
-            writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site constant \
+            writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site interval \
                            under the private-stack value contract; registers and return values do not")?;
+        }
+        if f.effects.range_specialized {
+            writeln!(out, "    range-specialized-effects: {}", crate::RANGE_SPECIALIZED_SCOPE)?;
         }
         if !f.shapes.is_empty() {
             writeln!(out, "  shapes ({}):", f.shapes.len())?;

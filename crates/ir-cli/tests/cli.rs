@@ -109,7 +109,7 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     let json = custom_ir(&["query", index_arg, "--function", &entry, "--format", "json"]);
     assert!(json.status.success(), "{}", text(&json.stderr));
     let row: serde_json::Value = serde_json::from_slice(&json.stdout).expect("one JSON row");
-    assert_eq!(row["version"], 12, "{row}");
+    assert_eq!(row["version"], 13, "{row}");
     assert!(row["function"]["entry"].is_array() && row["function"]["blocks"].is_u64(), "{row}");
     let why = custom_ir(&["query", index_arg, "--explain-unknown", &entry, "--format", "json"]);
     assert!(why.status.success(), "{}", text(&why.stderr));

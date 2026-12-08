@@ -123,7 +123,7 @@ impl crate::value::Returns for KnownReturns<'_> {
 }
 
 /// The generic return summary a scheme exports. A guarded region's residents
-/// were analyzed under an entry constant, so they export none.
+/// were analyzed under an entry precondition, so they export none.
 fn exported_returns(result: &Analysis, guard: Option<Guard<'_>>, addr: Address) -> Arc<crate::value::ReturnValues> {
     if guard.is_some() {
         return Arc::default();
@@ -197,17 +197,8 @@ impl Scheme {
     }
 
     fn select<'a>(&'a self, values: &crate::value::ValueAnalysis, block: BlockId) -> Option<(Key, &'a summary::Summary)> {
-        let mut last = None;
-        for &Key(reg, ..) in self.guarded.keys() {
-            if last == Some(reg) { continue; }
-            last = Some(reg);
-            if let Some(key) = Key::at(values, block, reg)
-                && let Some(summary) = self.guarded.get(&key)
-            {
-                return Some((key, summary));
-            }
-        }
-        None
+        let key = Key::select(&self.guarded, values, block)?;
+        Some((key, &self.guarded[&key]))
     }
 
     pub fn applies(&self, values: &crate::value::ValueAnalysis, block: BlockId) -> bool {
@@ -631,8 +622,7 @@ fn analyze_impl(
             let returns = KnownReturns { values: &result.return_values, tokens: &tokens[&addr] };
             let calls = crate::value::CallFacts { preserves: Some(&preserves), returns: Some(&returns) };
             let ranges = if let Some(g) = guard {
-                let Key(reg, width, bits) = g.key;
-                let entry = Some((reg, width, bits));
+                let entry = Some(g.key.entry());
                 if g.private_stack_values {
                     crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
                         crate::value::SpillFacts::GuardValues)?
@@ -651,7 +641,7 @@ fn analyze_impl(
                     crate::value::SpillFacts::Origins)
                     .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
             };
-            // A guarded body's returns hold only for its entry constant. Elsewhere
+            // A guarded body's returns hold only under its entry precondition. Elsewhere
             // export only under a closed returning-path proof: it validates the
             // frame's return recognition against what the callees actually keep.
             // Members analyzed later in a recursive region may use this summary; it
@@ -1045,7 +1035,7 @@ mod tests {
         })]);
         let interface = Interface::default();
         let guarded = Guard {
-            key: Key(RegId(0), Width::B32, 1),
+            key: Key::constant(RegId(0), Width::B32, 1),
             canonical_blocks: &[BlockId(0), BlockId(1)],
             interface: &interface,
             private_stack_values: false,
@@ -1102,7 +1092,7 @@ mod tests {
             if with_guard {
                 let scheme = imports.get_mut(&callee).expect("callee");
                 scheme.candidate = true;
-                scheme.guarded.insert(Key(RegId(0), Width::B32, 1), summary::Summary::default());
+                scheme.guarded.insert(Key::constant(RegId(0), Width::B32, 1), summary::Summary::default());
             }
             let mut counts = Counts::default();
             let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {

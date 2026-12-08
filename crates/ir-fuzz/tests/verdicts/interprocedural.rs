@@ -7,7 +7,7 @@
 //! facts, the places returned addresses point at, remainder returns, and the
 //! argument evidence of every executed call site; and against the effect
 //! summaries those rows are recorded from, which use a callee summary
-//! restricted to an entry constant wherever a call site proves one. Some
+//! restricted to an entry interval wherever a call site proves it. Some
 //! modules hold a host call the lifter cannot model, which the indexer
 //! analyzes as the body a generated contract declares: the code that runs
 //! keeps that contract, so every row resting on it must hold too.
@@ -261,7 +261,7 @@ struct Published {
     rows: BTreeMap<Address, FunctionSummary>,
     /// The effect summary each row was recorded from.
     effects: BTreeMap<Address, Effects>,
-    /// Callee effect summaries built for entry constants.
+    /// Callee effect summaries built under entry conditions.
     footprints: usize,
 }
 
@@ -2660,5 +2660,91 @@ back:
     let error = check_grid(&mutant, &proved, &indexed, 3, 3, 0x100)
         .expect_err("the bounded summary covered an unbounded offset");
     assert!(error.contains("omits the write of 0x2000164"), "{error}");
+    Ok(())
+}
+
+// --- C2: bounded-range call-site specialization ---
+
+#[test]
+fn interprocedural_range_specialization_controls() -> Result<(), String> {
+    const SUBSET: u64 = 0x4100;
+    const OUTSIDE: u64 = 0x4200;
+    // Both arms stay reachable for [0,255]. The range makes the address
+    // returned by the masked arm bounded, not the branch outcome constant.
+    let leaf = "fn @leaf() -> () {
+entry:
+    %arg: bv32 = read_reg[1, bv32]
+    %masked: bv32 = and %arg, 240:bv32
+    %has_index: bv1 = eq %masked, 32:bv32
+    br_if %has_index, indexed, other
+indexed:
+    %offset: bv32 = lshr %arg, 3:bv32
+    %ptr: bv32 = add 50332160:bv32, %offset
+    write_reg[0, bv32] %ptr
+    ret
+other:
+    write_reg[0, bv32] 50332256:bv32
+    ret
+}";
+    let mid = "fn @mid() -> () {
+entry:
+    call 0:bv32, 4096:bv32, done
+done:
+    %p: bv32 = read_reg[0, bv32]
+    %old: bv8 = read_mem[bv8, le, align=1] %p
+    write_mem[bv8, le, align=1] %p, %old
+    ret
+}";
+    let outer = |mask, high_bits, through_call: bool| format!("fn @outer() -> () {{
+entry:
+    %arg: bv32 = read_reg[1, bv32]
+    %low: bv32 = and %arg, {mask}:bv32
+    %held: bv32 = or %low, {high_bits}:bv32
+    write_reg[1, bv32] %held
+{}    call 0:bv32, {MID}:bv32, done
+done:
+    ret
+}}", if through_call { "    call 0:bv32, 8192:bv32, invoke\ninvoke:\n" } else { "" });
+    // SUBSET's pre-scan cannot see through the first call. Its proof is
+    // strictly narrower than TOP's request when the noop's summary is known.
+    let code = module(&[(LEAF_A, leaf.into()), (LEAF_B, "fn @noop() -> () { entry: ret }".into()),
+        (MID, mid.into()), (TOP, outer(255, 0, false)), (SUBSET, outer(127, 0, true)),
+        (OUTSIDE, outer(0x1fff_ffff, 65536, false))])?;
+    let facts = facts_of(&code)?;
+    let published = publish(&code, &AAPCS)?;
+    for pc in [TOP, SUBSET] {
+        let row = &published[&at(pc)];
+        assert!(row.effects.range_specialized && !row.effects.unknown_read && !row.effects.unknown_write, "{row:?}");
+    }
+    for pc in [MID, OUTSIDE] {
+        let row = &published[&at(pc)];
+        assert!(!row.effects.range_specialized && row.effects.unknown_read && row.effects.unknown_write, "{row:?}");
+    }
+    let generic = publish(&module(&[(LEAF_A, leaf.into())])?, &AAPCS)?;
+    let leaf_row = &published[&at(LEAF_A)];
+    assert!(!leaf_row.effects.range_specialized);
+    assert_eq!(leaf_row.return_origins, generic[&at(LEAF_A)].return_origins);
+    assert_eq!(leaf_row.returns, generic[&at(LEAF_A)].returns);
+
+    let mut rng = Rng::new(DEEP_SEED);
+    for arg in [0, 32, 47, 127, 255] {
+        let mut state = GBA.entry(&mut rng);
+        state.regs.insert(RegId(1), Bits::from_u64(Width::B32, arg));
+        check(&GBA, (&facts, Some(&published)), &code, &state, &mut Tally::default())?;
+    }
+
+    // An unsound variant silently discards the upper input bits. Its
+    // footprint claims only the unindexed address, missing the actual write.
+    let mut narrow = code.clone();
+    narrow.insert(at(TOP), parse(&outer(3, 0, false))?);
+    let narrow = publish(&narrow, &AAPCS)?;
+    assert!(!narrow[&at(TOP)].effects.unknown_write);
+    let mut mutant = published;
+    mutant.effects.insert(at(SUBSET), narrow.effects[&at(TOP)].clone());
+    let mut state = GBA.entry(&mut rng);
+    state.regs.insert(RegId(1), Bits::from_u64(Width::B32, 47));
+    let error = check_entries(&GBA, (&facts, Some(&mutant)), &code,
+        std::iter::once((at(SUBSET), &state)), &mut Tally::default()).expect_err("narrowed range variant survived");
+    assert!(error.contains("index summary") && (error.contains("omits the write") || error.contains("omits the read")), "{error}");
     Ok(())
 }
