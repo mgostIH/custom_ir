@@ -12,7 +12,7 @@ use std::{
 use ir_analysis::Pc;
 use ir_index::{
     Access, CallerArgument, CodePtrConditions, FLAGS, FunctionSummary, Header, Index, IndirectRecord, LinkModeEffects, ObjectName,
-    OriginKind, OutWrite, PlaceRoot, RegisterFact, RelativePlaces, ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
+    OriginKind, OutWrite, PlaceRoot, RegisterFact, RelativePlaces, RemainderUse, ReturnPlace, ReturnRemainder, UnknownCause, UnknownCauses,
 };
 use serde::Serialize;
 
@@ -450,6 +450,8 @@ struct FunctionChange<'a> {
     #[serde(skip_serializing_if = "Delta::is_empty")]
     return_remainders: Delta<ReturnRemainder>,
     #[serde(skip_serializing_if = "Delta::is_empty")]
+    remainder_uses: Delta<&'a RemainderUse>,
+    #[serde(skip_serializing_if = "Delta::is_empty")]
     out_writes: Delta<&'a OutWrite>,
     /// Register values proved at every modeled return: a changed fact is one
     /// removed and one added for the same register.
@@ -702,6 +704,7 @@ struct Compared {
     effects_mode: bool,
     link_mode_cause_split: bool,
     repeated_links: bool,
+    scoped_remainders: bool,
     flags: [bool; FLAGS],
     site_conditions: CodePtrConditions,
 }
@@ -738,7 +741,18 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         };
         (returned(a, &left.objects, &skip), returned(b, &right.objects, &skip))
     } else { Default::default() };
-    let (l_remainders, r_remainders) = if placed { (a.return_remainders.clone(), b.return_remainders.clone()) } else { Default::default() };
+    let remainders = |row: &FunctionSummary| {
+        row.return_remainders.iter().filter_map(|claim| {
+            if compared.scoped_remainders {
+                Some(claim.clone())
+            } else if claim.scoped.as_ref().is_none_or(|scoped| scoped.scope.link_mode.is_none()) {
+                Some(ReturnRemainder { scoped: None, ..claim.clone() })
+            } else {
+                None
+            }
+        }).collect()
+    };
+    let (l_remainders, r_remainders) = if placed { (remainders(a), remainders(b)) } else { Default::default() };
     // The unmodeled caveat has a line of its own.
     let flag = |f: &FunctionSummary, n: usize| compared.flags[n] && f.flags()[n].1 && f.flags()[n].0 != "unmodeled-instruction";
     let names = a.flags().map(|(name, _)| name);
@@ -766,6 +780,9 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         proved_receipt_callers: receipts.then(|| changed(a.proved_receipt_callers, b.proved_receipt_callers)).flatten(),
         return_origins: delta(l_origins, r_origins),
         return_remainders: delta(l_remainders, r_remainders),
+        remainder_uses: if known && compared.scoped_remainders {
+            delta(a.remainder_uses.iter().collect(), b.remainder_uses.iter().collect())
+        } else { Delta { removed: Vec::new(), added: Vec::new() } },
         out_writes: if known && compared.out_writes {
             delta(a.out_writes.iter().collect(), b.out_writes.iter().collect())
         } else { Delta { removed: Vec::new(), added: Vec::new() } },
@@ -782,6 +799,7 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         || diff.proved_receipt_here.is_some() || diff.proved_receipt_callers.is_some()
         || diff.effects_mode.is_some() || diff.unlisted.is_some()
         || !diff.return_origins.is_empty() || !diff.return_remainders.is_empty()
+        || !diff.remainder_uses.is_empty()
         || !diff.out_writes.is_empty()
         || !diff.returns.is_empty() || diff.returns_mode.is_some()
         || !diff.caller_arguments.is_empty() || diff.caller_arguments_incomplete.is_some()
@@ -865,6 +883,8 @@ struct Diff<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     return_places_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    scoped_remainders_available: Option<Change<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     unknown_causes_available: Option<Change<bool>>,
     #[serde(flatten)]
     site_schema_changes: SiteSchemaChanges,
@@ -933,6 +953,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         effects_mode: before.carries_effects_mode() && after.carries_effects_mode(),
         link_mode_cause_split: effects_mode_available.is_some(),
         repeated_links: before.carries_repeated_links() && after.carries_repeated_links(),
+        scoped_remainders: before.carries_scoped_remainders() && after.carries_scoped_remainders(),
         flags: FunctionSummary::default().flags().map(|(name, _)| before.carries_flag(name) && after.carries_flag(name)),
         site_conditions: CodePtrConditions { stack_frame: site_abi, open_call_preservation: site_abi,
             declared_body: carries_site_declared(before) && carries_site_declared(after),
@@ -943,6 +964,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         format: "custom-ir-index-diff-v3", before: &before.header, after: &after.header,
         register_values_available: changed(before.carries_register_values(), after.carries_register_values()),
         return_places_available: changed(before.carries_return_places(), after.carries_return_places()),
+        scoped_remainders_available: changed(before.carries_scoped_remainders(), after.carries_scoped_remainders()),
         unknown_causes_available: changed(before.carries_unknown_causes(), after.carries_unknown_causes()),
         site_schema_changes: SiteSchemaChanges {
             abi_site_conditions_available: changed(carries_site_abi(before), carries_site_abi(after)),
@@ -980,6 +1002,10 @@ impl Diff<'_> {
         }
         if let Some(available) = &self.return_places_available {
             writeln!(out, "Return origins and remainders: not compared (in the snapshot's schema: {} -> {})",
+                available.before, available.after)?;
+        }
+        if let Some(available) = &self.scoped_remainders_available {
+            writeln!(out, "Remainder scopes, basis and call-site discharge: not compared (in the snapshot's schema: {} -> {})",
                 available.before, available.after)?;
         }
         if let Some(available) = &self.unknown_causes_available {
@@ -1021,8 +1047,20 @@ impl Diff<'_> {
             text_change(out, "known-caller evidence observed in proved-receipt rows", &f.proved_receipt_callers)?;
             for origin in &f.return_origins.removed { writeln!(out, "  - return origin {origin}")?; }
             for origin in &f.return_origins.added { writeln!(out, "  + return origin {origin}")?; }
-            for r in &f.return_remainders.removed { writeln!(out, "  - return remainder r{} by entry r{}", r.register, r.divisor)?; }
-            for r in &f.return_remainders.added { writeln!(out, "  + return remainder r{} by entry r{}", r.register, r.divisor)?; }
+            for (sign, claims, uses) in [
+                ('-', &f.return_remainders.removed, &f.remainder_uses.removed),
+                ('+', &f.return_remainders.added, &f.remainder_uses.added),
+            ] {
+                for claim in claims {
+                    write!(out, "  {sign} return remainder r{} by entry r{}", claim.register, claim.divisor)?;
+                    if let Some(scoped) = &claim.scoped { write!(out, " ({scoped})")?; }
+                    writeln!(out)?;
+                }
+                for site in uses {
+                    writeln!(out, "  {sign} remainder discharge in block {} -> {}: exit(r{}) <u entry(r{}) ({})",
+                        site.block, site.callee, site.claim.register, site.claim.divisor, site.claim.scoped)?;
+                }
+            }
             for (sign, fields) in [('-', &f.out_writes.removed), ('+', &f.out_writes.added)] {
                 for field in fields {
                     write!(out, "  {sign} out-write [entry r{} {}]:bv{} {}", field.register, Displaced(field.offset),
@@ -1147,6 +1185,7 @@ impl<'a> Summary<'a> {
             "scope of facts (link mode, coverage, provenance)",
             "unknown memory causes", "link-mode effects", "unlisted places",
             "out-writes",
+            "remainder call-site discharges",
         ].map(|fact| FactTotal { fact, moved: Moved::default() });
         let mut ranked = Vec::new();
         for f in &diff.changed_functions {
@@ -1176,6 +1215,7 @@ impl<'a> Summary<'a> {
                 f.effects_mode.as_ref().map_or((0, 0), |c| (usize::from(c.before.is_some()), usize::from(c.after.is_some()))),
                 f.unlisted.as_ref().map_or((0, 0), |c| (usize::from(!c.before.is_empty()), usize::from(!c.after.is_empty()))),
                 (f.out_writes.removed.len(), f.out_writes.added.len()),
+                (f.remainder_uses.removed.len(), f.remainder_uses.added.len()),
             ];
             for (fact, (removed, added)) in facts.iter_mut().zip(counts) {
                 fact.moved.count(removed, added);

@@ -143,7 +143,7 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     let effects = String::from_utf8(effects).expect("text");
     assert!(effects.contains("unknown writes enter through local causes in the subtree:")
         && effects.contains("non_affine_address in 1 function: writer@0x2000/ctx0"), "{effects}");
-    let old_wire = wire.replacen("\"version\":14", "\"version\":8", 1);
+    let old_wire = wire.replacen("\"version\":15", "\"version\":8", 1);
     assert!(Index::read(old_wire.as_bytes()).expect_err("V9 evidence in V8").contains("cannot carry unknown memory causes"));
     let sites = serde_json::to_string(&summary(&cold.functions, CALLEE).unknown_sites).expect("cause sites");
     let old_wire = old_wire.replace(",\"unknown_causes\":{\"write\":[\"non_affine_address\"]}", "")
@@ -243,7 +243,7 @@ fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), Stri
     let (index, bytes) = snapshot(functions)?;
     let cold = Index::read(bytes.as_slice())?;
     assert_eq!(cold.functions, index.functions);
-    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":14", "\"version\":9", 1);
+    let old = String::from_utf8(bytes).expect("NDJSON").replacen("\"version\":15", "\"version\":9", 1);
     assert!(Index::read(old.as_bytes()).expect_err("V10 evidence in V9").contains("invalid placed access"));
     let mut function = Vec::new();
     cold.query("--function", Some("store"), &mut function)?;
@@ -333,7 +333,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         let (mut cold, bytes) = snapshot(index.clone())?;
         assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
         // V10 snapshots never carried it: its `link_mode` also meant the publication.
-        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":14", "\"version\":10", 1);
+        let v10 = String::from_utf8(bytes.clone()).expect("NDJSON").replacen("\"version\":15", "\"version\":10", 1);
         assert!(Index::read(v10.as_bytes()).expect_err("V11 evidence in V10").contains("index version 10"));
         let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
         row.effects.unknown_read = false;
@@ -2406,9 +2406,15 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
     assert_eq!(profile.failed_functions, 0);
     let callee = summary(&functions, CALLEE);
     assert!(callee.declared && callee.declared_here && callee.declared_callers);
-    assert_eq!(callee.return_remainders, [ir_index::ReturnRemainder { register: 0, divisor: 1 }]);
+    let [claim] = callee.return_remainders.as_slice() else { panic!("one declared claim") };
+    let basis = &claim.scoped.as_ref().expect("scoped claim").basis;
+    assert_eq!((claim.register, claim.divisor), (0, 1));
+    assert_eq!(basis.trust, ir_analysis::value::RemainderTrust::DeclaredContract);
+    assert_eq!(basis.transport, ir_analysis::value::RemainderTransport::Local);
     let row = summary(&functions, MAIN);
     assert!(row.declared && !row.declared_here && !row.declared_callers);
+    let [site] = row.remainder_uses.as_slice() else { panic!("one discharged claim") };
+    assert_eq!((site.callee, site.divisor_value, &site.claim.scoped.basis), (Pc::from(at(CALLEE)), None, basis));
     // The callee keeps the stack pointer, so the caller restores r4, and
     // the remainder by the constant divisor bounds the result.
     assert!(row.preserved.contains(&4), "{:?}", row.preserved);
@@ -2867,6 +2873,65 @@ entry:
 back:
     ret
 }";
+
+#[test]
+fn linked_scoped_remainder_eliminates_a_symbolic_bounds_failure() -> Result<(), String> {
+    use ir_analysis::{effects::{ExportSummary, Placement}, value::{RemainderTransport, RemainderTrust}};
+    let body = "fn @remainder() -> () {
+    entry:
+        %n: bv32 = read_reg[0, bv32]
+        %d: bv32 = read_reg[1, bv32]
+        %r: bv32 = urem %n, %d
+        write_reg[0, bv32] %r
+        ret
+    }";
+    let caller = "fn @caller() -> () {
+    entry:
+        %raw: bv32 = read_reg[1, bv32]
+        %d: bv32 = or %raw, 1:bv32
+        write_reg[1, bv32] %d
+        call 0:bv32, 8192:bv32, next
+    next:
+        %r: bv32 = read_reg[0, bv32]
+        %inside: bv1 = ult %r, %d
+        br_if %inside, ok, fail
+    ok:
+        write_reg[0, bv32] 1:bv32
+        ret
+    fail:
+        write_reg[0, bv32] 2:bv32
+        ret
+    }";
+    let exports = BTreeSet::from([at(CALLEE)]);
+    let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
+    let (_, _, mut summaries) = whole::build_exporting(&BTreeMap::from([named(CALLEE, "remainder")]), &AAPCS, &[],
+        Limits::default(), options, |entry| root(entry, &[(CALLEE, body)]))?;
+    let exported = summaries.exports.remove(&at(CALLEE)).ok_or("no export summary")?;
+    assert!(exported.validate_remainder_claims(false).is_err(), "V14 has no scoped wire claims");
+    let mut old = serde_json::to_value(&exported).map_err(|error| error.to_string())?;
+    let returns = old["returns"].as_object_mut().ok_or("no wire returns")?;
+    returns.remove("remainder_claims");
+    returns.insert("remainders".into(), serde_json::json!([[0, 1]]));
+    let legacy: ExportSummary = serde_json::from_value(old).map_err(|error| error.to_string())?;
+    let hash = "ab".repeat(20);
+    let sources = BTreeMap::from([(at(CALLEE), hash.clone())]);
+    let placement = Placement { start: CALLEE, end: CALLEE + 4, window: 0x0200_0000 };
+    for (export, source, sharp) in [(exported.clone(), Some(&sources), true), (exported, None, false), (legacy, Some(&sources), false)] {
+        let linked = BTreeMap::from([(at(CALLEE), (export, vec![placement]))]);
+        let options = whole::BuildOptions { linked: Some(&linked), linked_sources: source, ..Default::default() };
+        let (rows, _) = whole::build_with_options(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], Limits::default(),
+            options, |entry| root(entry, &[(MAIN, caller)]))?;
+        let row = summary(&rows, MAIN);
+        assert_eq!(row.returns.iter().find(|f| f.register == 0).map(|f| f.unsigned), Some(if sharp { (1, 1) } else { (1, 2) }));
+        assert_eq!(row.remainder_uses.len(), usize::from(sharp));
+        if let Some(site) = row.remainder_uses.first() {
+            assert!(site.divisor_value.is_some());
+            assert_eq!(site.claim.scoped.basis.trust, RemainderTrust::DerivedFromBody);
+            assert_eq!(site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1: hash.as_str().into() });
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(), String> {

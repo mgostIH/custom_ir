@@ -673,7 +673,19 @@ fn analyze_impl(
                     .map(|(n, _)| (addr, BlockId(n as u32))));
             }
             if guard.is_none() && let Some(mode) = closed {
-                let exported = crate::value::return_values(f, &ranges, frame, abi, mode, |block| dead(addr, block));
+                let trust = if code.is_some_and(|code| (code.declared_body)(addr)) {
+                    crate::value::RemainderTrust::DeclaredContract
+                } else {
+                    crate::value::RemainderTrust::DerivedFromBody
+                };
+                let basis = crate::value::RemainderBasis {
+                    trust,
+                    evidence: crate::value::RemainderEvidence::AbstractInterpretation,
+                    transport: crate::value::RemainderTransport::Local,
+                    depends_on_declarations: trust == crate::value::RemainderTrust::DeclaredContract
+                        || code.is_some_and(|code| (code.depends_on_declarations)(addr)),
+                };
+                let exported = crate::value::return_values(f, &ranges, frame, abi, mode, basis, |block| dead(addr, block));
                 if !exported.is_empty() {
                     result.return_values.insert(addr, Arc::new(exported));
                 }

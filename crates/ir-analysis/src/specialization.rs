@@ -684,8 +684,8 @@ fn deciding<I: Iterator<Item = RegId>>(
             }
             if matches!(block.term, Term::Call { .. }) {
                 let remainders: Vec<_> = returns.and_then(|returns| returns.at(&block.term)).into_iter()
-                    .flat_map(value::ReturnValues::remainders)
-                    .map(|(result, divisor)| (result, regs.get(&divisor).copied().unwrap_or_default()))
+                    .flat_map(value::ReturnValues::remainder_claims)
+                    .map(|claim| (RegId(claim.register), regs.get(&RegId(claim.divisor)).copied().unwrap_or_default()))
                     .collect();
                 regs.retain(|&reg, _| keeps(&block.term, reg));
                 for (result, bits) in remainders {

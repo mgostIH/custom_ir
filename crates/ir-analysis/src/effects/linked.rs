@@ -6,7 +6,7 @@
 //! ([`Placement`]), a value that may be one of them is dropped, and a region
 //! that may reach into the image without being based in it is not placed.
 use super::{CellKey, Effects, FixedReturnCoverage, Link, MemoryRegion, OutWrite, RegionBase, Slot, SlotBase, Stride, UnknownCause, UnknownCauses, MAX_LOAD_DEPTH};
-use crate::{extract::Interface, module::Scheme, stride::AddressArithmetic, value::{AbsVal, ReturnValues}};
+use crate::{extract::Interface, module::Scheme, stride::AddressArithmetic, value::{AbsVal, RemainderClaim, RemainderTransport, ReturnValues}};
 use ir_core::ast::{Access, Endian, RegId, Width};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,7 +177,11 @@ struct WireInterface {
 struct WireReturns {
     mode: Option<bool>,
     values: Vec<(u16, WireValue)>,
+    // V14 tuples lacked width and trust basis; readable but never imported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     remainders: Vec<(u16, u16)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remainder_claims: Vec<RemainderClaim>,
     never: bool,
 }
 
@@ -420,10 +424,56 @@ impl ExportSummary {
             returns: WireReturns {
                 mode: returns.mode(),
                 values: returns.iter().filter_map(|(reg, value)| Some((reg.0, WireValue::new(value)?))).collect(),
-                remainders: returns.remainders().map(|(reg, divisor)| (reg.0, divisor.0)).collect(),
+                remainders: Vec::new(),
+                remainder_claims: returns.remainder_claims()
+                    .filter(|claim| claim.scoped.basis.transport == RemainderTransport::Local)
+                    .cloned().collect(),
                 never: returns.never(),
             },
         }
+    }
+
+    /// An export resting on declarations transports only its scoped return
+    /// claims. It says nothing about register preservation, memory, or types.
+    pub fn declared_remainders(scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
+        let returns = scheme.return_values();
+        let remainder_claims: Vec<_> = returns.remainder_claims().cloned().collect();
+        if remainder_claims.is_empty() {
+            return None;
+        }
+        let mut unknown_causes = UnknownCauses::default();
+        unknown_causes.both(UnknownCause::UnknownCall);
+        Some(Self {
+            effects: WireEffects {
+                flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared"]
+                    .into_iter().map(str::to_owned).collect(),
+                unknown_causes,
+                ..WireEffects::default()
+            },
+            interface: WireInterface::new(&crate::extract::fallback_interface(abi)),
+            returns: WireReturns { mode: returns.mode(), remainder_claims, ..WireReturns::default() },
+            structure: None,
+        })
+    }
+
+    /// Whether this linked summary rests on a declared contract in its source image.
+    pub fn uses_declared_contract(&self) -> bool {
+        self.effects.flags.iter().any(|flag| flag == "declared")
+            || self.returns.remainder_claims.iter().any(|claim| claim.scoped.basis.depends_on_declarations)
+    }
+
+    /// Validate the scoped part of an export without binding it into an image.
+    pub fn validate_remainder_claims(&self, scoped_schema: bool) -> Result<(), String> {
+        let returns = &self.returns;
+        if !returns.remainder_claims.is_empty() && (!scoped_schema || returns.never || self.interface.unmodeled
+            || !returns.remainder_claims.is_sorted_by(|a, b| a.register < b.register)
+            || returns.remainder_claims.iter().any(|claim| claim.scoped.width().is_none()
+                || claim.scoped.scope.link_mode != returns.mode
+                || claim.scoped.basis.transport != RemainderTransport::Local))
+        {
+            return Err("invalid scoped return claims in linked summary".into());
+        }
+        Ok(())
     }
 
     /// The summary in the importer's address space ([`Placement`]), marked
@@ -431,6 +481,13 @@ impl ExportSummary {
     /// constraints withheld). No witness site or address of the exporting
     /// image's code comes along.
     pub fn import(&self, placements: &[Placement]) -> Result<(Effects, Scheme), String> {
+        self.import_with_source(placements, None)
+    }
+
+    /// Also imports scoped return claims when the binding identifies their
+    /// exporting image. As with other machine summaries the caller must use
+    /// the exporter's ABI and analysis contracts.
+    pub fn import_with_source(&self, placements: &[Placement], image_sha1: Option<&str>) -> Result<(Effects, Scheme), String> {
         let placement = Places(placements);
         let wire = &self.effects;
         let mut effects = Effects {
@@ -501,8 +558,19 @@ impl ExportSummary {
                 values.push((RegId(reg), value));
             }
         }
-        let returns = ReturnValues::from_parts(returns.mode, values,
-            returns.remainders.iter().map(|&(reg, divisor)| (RegId(reg), RegId(divisor))).collect(), returns.never);
+        let mut claims = Vec::new();
+        if let Some(image_sha1) = image_sha1 && !returns.remainder_claims.is_empty() {
+            if image_sha1.len() != 40 || !image_sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("scoped return claim requires a linked image SHA-1".into());
+            }
+            self.validate_remainder_claims(true)?;
+            let transport = RemainderTransport::Linked { image_sha1: image_sha1.into() };
+            claims.clone_from(&returns.remainder_claims);
+            for claim in &mut claims {
+                claim.scoped.basis.transport = transport.clone();
+            }
+        }
+        let returns = ReturnValues::from_parts(returns.mode, values, claims, returns.never);
         Ok((effects, Scheme::linked(self.interface.get(), returns)))
     }
 }

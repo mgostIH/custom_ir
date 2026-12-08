@@ -371,14 +371,8 @@ fn a_frame_slot_past_an_unmodeled_call_has_no_place() -> Result<(), String> {
 
 #[test]
 fn a_remainder_by_an_entry_register_bounds_the_result_where_the_divisor_is_not_zero() -> Result<(), String> {
-    let umod = "fn @umod() -> () {
-        entry:
-            %x: bv32 = read_reg[0, bv32]
-            %d: bv32 = read_reg[1, bv32]
-            %r: bv32 = urem %x, %d
-            write_reg[0, bv32] %r
-            ret
-    }";
+    let umod = REMAINDER;
+    use ir_analysis::value::{Relation, RemainderTransport, RemainderTrust};
     // A divisor of zero leaves the dividend (`urem x, 0 = x`), so only a
     // caller whose divisor is never zero learns a bound.
     for (divisor, bound) in [("10:bv32", (0, 9)), ("%small", (0, 15)), ("%maybe", (0, u64::from(u32::MAX)))] {
@@ -396,7 +390,12 @@ fn a_remainder_by_an_entry_register_bounds_the_result_where_the_divisor_is_not_z
                 ret
         }}"))?;
         let analysis = analyze(&BTreeMap::from([(at(CALLER), caller), (at(CALLEE), parse(umod)?)]), &AAPCS)?;
-        assert_eq!(analysis.return_values[&at(CALLEE)].remainders().collect::<Vec<_>>(), [(RegId(0), RegId(1))]);
+        let claim = analysis.return_values[&at(CALLEE)].remainder_claims().next().ok_or("remainder claim")?;
+        assert_eq!((claim.register, claim.divisor, claim.scoped.bits), (0, 1, 32));
+        assert_eq!(claim.scoped.basis.trust, RemainderTrust::DerivedFromBody);
+        assert_eq!(claim.scoped.basis.transport, RemainderTransport::Local);
+        let ranges = &analysis.ranges[&at(CALLER)];
+        assert_eq!(ranges.relation(BlockId(1), ValueId(4), ValueId(2), Relation::Ult), divisor == "%small");
         // `%result` is the fifth definition of the caller.
         let result = analysis.ranges[&at(CALLER)].operand(BlockId(1), &Operand::Value(ValueId(4))).and_then(|value| value.unsigned());
         assert_eq!(result, Some(bound), "{divisor}");
@@ -404,6 +403,116 @@ fn a_remainder_by_an_entry_register_bounds_the_result_where_the_divisor_is_not_z
     // A divisor register written before it is read is not the entry value.
     let rewritten = umod.replace("%d: bv32 = read_reg[1, bv32]", "write_reg[1, bv32] 3:bv32\n            %d: bv32 = read_reg[1, bv32]");
     let analysis = analyze(&BTreeMap::from([(at(CALLEE), parse(&rewritten)?)]), &AAPCS)?;
-    assert_eq!(analysis.return_values.get(&at(CALLEE)).map_or(0, |values| values.remainders().len()), 0);
+    assert_eq!(analysis.return_values.get(&at(CALLEE)).map_or(0, |values| values.remainder_claims().len()), 0);
+    Ok(())
+}
+
+const REMAINDER: &str = "fn @remainder() -> () {
+    entry:
+        %x: bv32 = read_reg[0, bv32]
+        %d: bv32 = read_reg[1, bv32]
+        %r: bv32 = urem %x, %d
+        write_reg[0, bv32] %r
+        ret
+}";
+
+#[test]
+fn symbolic_call_remainder_eliminates_only_the_discharged_out_of_bounds_edge() -> Result<(), String> {
+    use ir_analysis::value::Relation;
+    for (guard, divisor, width, proves) in [
+        ("%d", 1, 32, true),
+        ("%d", 2, 32, false), // wrong entry register
+        ("%other", 1, 32, false), // no guard on d
+        ("%d", 1, 64, false), // caller and callee use different register widths
+    ] {
+        let caller = parse(&format!("fn @caller() -> () {{
+            entry:
+                %d: bv{width} = read_reg[1, bv{width}]
+                %other: bv{width} = read_reg[2, bv{width}]
+                %zero: bv{width} = const 0:bv{width}
+                %safe: bv1 = ne {guard}, %zero
+                br_if %safe, invoke, skip
+            invoke:
+                call 0:bv32, 8192:bv32, next
+            next:
+                %result: bv{width} = read_reg[0, bv{width}]
+                %inside: bv1 = ult %result, %d
+                br_if %inside, ok, too_far
+            ok:
+                ret
+            too_far:
+                trap_exit[1]
+            skip:
+                ret
+        }}"))?;
+        let callee = REMAINDER.replace("read_reg[1, bv32]", &format!("read_reg[{divisor}, bv32]"))
+            .replace("        ret", "        write_reg[1, bv32] 0:bv32\n        ret");
+        let f = BTreeMap::from([(at(CALLER), caller), (at(CALLEE), parse(&callee)?)]);
+        let a = analyze(&f, &AAPCS)?;
+        let ranges = &a.ranges[&at(CALLER)];
+        let result = f[&at(CALLER)].blocks[2].insts[0].results[0].id;
+        assert_eq!(ranges.remainder_uses().len(), usize::from(proves));
+        assert_eq!(ranges.relation(BlockId(2), result, ValueId(0), Relation::Ult), proves);
+        assert_eq!(ranges.reachable_edge(&f[&at(CALLER)], BlockId(2), 1), !proves);
+        assert!(ranges.reachable_edge(&f[&at(CALLER)], BlockId(2), 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn relational_disequality_can_discharge_the_entry_divisor() -> Result<(), String> {
+    use ir_analysis::value::Relation;
+    let caller = parse("fn @caller() -> () {
+    entry:
+        %d: bv32 = read_reg[1, bv32]
+        %zero: bv32 = const 0:bv32
+        jump guard(%d)
+    guard(%copy: bv32):
+        %ok: bv1 = ne %copy, %zero
+        br_if %ok, invoke, skip
+    invoke:
+        call 0:bv32, 8192:bv32, next
+    next:
+        %ret: bv32 = read_reg[0, bv32]
+        ret
+    skip:
+        ret
+    }")?;
+    let returned = caller.blocks[3].insts[0].results[0].id;
+    let a = analyze(&BTreeMap::from([(at(CALLER), caller), (at(CALLEE), parse(REMAINDER)?)]), &AAPCS)?;
+    let ranges = &a.ranges[&at(CALLER)];
+    assert!(ranges.operand(BlockId(2), &Operand::Value(ValueId(0))).ok_or("entry divisor")?.contains(0));
+    assert!(ranges.relation(BlockId(2), ValueId(0), ValueId(1), Relation::Ne));
+    assert!(ranges.relation(BlockId(3), returned, ValueId(0), Relation::Ult));
+    Ok(())
+}
+
+#[test]
+fn symbolic_call_remainder_requires_the_callees_fixed_link_mode() -> Result<(), String> {
+    use ir_analysis::value::Relation;
+    let thumb = |pc| Address { context: THUMB, pc };
+    let leaf = parse(&REMAINDER.replace("        ret", "
+        %lr: bv32 = read_reg[14, bv32]
+        %target: bv32 = and %lr, 0xfffffffe:bv32
+        indirect_jump 1:bv32, %target"))?;
+    for (link, proves) in [(0x2005, true), (0x2004, false)] {
+        let caller = parse(&format!("fn @caller() -> () {{
+            entry:
+                %raw: bv32 = read_reg[1, bv32]
+                %d: bv32 = or %raw, 1:bv32
+                write_reg[1, bv32] %d
+                write_reg[14, bv32] {link}:bv32
+                call 1:bv32, 4096:bv32, next
+            next:
+                %r: bv32 = read_reg[0, bv32]
+                ret
+        }}"))?;
+        let a = analyze(&BTreeMap::from([(thumb(4096), leaf.clone()), (thumb(8192), caller)]), &AAPCS)?;
+        let claim = a.return_values[&thumb(4096)].remainder_claims().next().ok_or("mode-fixed claim")?;
+        assert_eq!(claim.scoped.scope.link_mode, Some(true));
+        let ranges = &a.ranges[&thumb(8192)];
+        assert_eq!(ranges.remainder_uses().len(), usize::from(proves));
+        assert_eq!(ranges.relation(BlockId(1), ValueId(2), ValueId(1), Relation::Ult), proves);
+    }
     Ok(())
 }

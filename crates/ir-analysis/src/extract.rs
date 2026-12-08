@@ -57,6 +57,10 @@ pub struct CodeFacts<'a> {
     /// Indirect terminators `(function, canonical block)` proved to have no feasible
     /// target: never taken, so they require nothing of their target.
     pub dead: &'a dyn Fn(Address, BlockId) -> bool,
+    /// A declaration replaced the lifted body at this entry.
+    pub declared_body: &'a dyn Fn(Address) -> bool,
+    /// Analysis of this body may rely on a declared callee, directly or below.
+    pub depends_on_declarations: &'a dyn Fn(Address) -> bool,
 }
 
 type Regs = BTreeSet<RegId>;
@@ -209,7 +213,7 @@ impl Interface {
         !self.definite.contains(&r) && (preserved(abi, r) || !self.opaque && data_lane(abi, r))
     }
 }
-fn fallback_interface(abi: &Abi<'_>) -> Interface {
+pub(crate) fn fallback_interface(abi: &Abi<'_>) -> Interface {
     Interface {
         inputs: abi.args.iter().copied().collect(),
         outputs: abi.results.iter().copied().collect(),

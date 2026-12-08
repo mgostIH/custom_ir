@@ -1090,9 +1090,39 @@ impl Runner<'_> {
                         self.tally.add("continuation", "seeded by the callee's return values");
                     }
                     self.passed(function, target, &entry, first)?;
+                    let sites = self.published.and_then(|rows| rows.row(&function)).into_iter()
+                        .flat_map(|row| &row.remainder_uses).filter(|site| site.block == block.0);
+                    let mut remainder_checks = Vec::new();
+                    for site in sites {
+                        if Address::from(site.callee) != target {
+                            return Err(format!("{function:?} scoped remainder names the wrong callee at {block:?}"));
+                        }
+                        let claim = &site.claim;
+                        if let Some(bit) = claim.scoped.scope.link_mode {
+                            let link = self.host.state.regs.get(&RegId(self.target.link)).map(Bits::low_u64);
+                            if !link.is_some_and(|link| if bit { link & 1 == 1 } else { link & 3 == 0 }) {
+                                return Err(format!("{function:?} scoped remainder did not establish its link mode at {block:?}"));
+                            }
+                        }
+                        let width = claim.scoped.width().ok_or("invalid scoped remainder width")?;
+                        if let Some(divisor) = self.register(RegId(claim.divisor), width)? {
+                            if divisor == 0 {
+                                return Err(format!("{function:?} scoped remainder divisor was zero at {block:?}"));
+                            }
+                            remainder_checks.push((RegId(claim.register), width, divisor));
+                        }
+                    }
                     let nested = self.call(target)?;
                     if nested != Leave::Return {
                         break nested;
+                    }
+                    for (result, width, divisor) in remainder_checks {
+                        if let Some(value) = self.register(result, width)? {
+                            if value >= divisor {
+                                return Err(format!("{function:?} scoped remainder {result:?}={value:#x} is not below the pre-call divisor {divisor:#x}"));
+                            }
+                            self.tally.add("published", "scoped remainder discharge held");
+                        }
                     }
                 }
                 Step::Exit(Exit::Return(_)) => {
@@ -1367,10 +1397,13 @@ impl Runner<'_> {
                     }
                     self.tally.add("published", if value == 0 { "null return origin held" } else { "return origin held" });
                 }
-                for pair in &row.return_remainders {
-                    if remainder(&self.host.state, (RegId(pair.register), RegId(pair.divisor)))? {
-                        self.tally.add("published", "return remainder held");
-                    }
+            }
+            for claim in &row.return_remainders {
+                if claim.scoped.as_ref().and_then(|scoped| scoped.scope.link_mode).is_some_and(|bit| !entered(bit)) {
+                    continue;
+                }
+                if remainder(&self.host.state, (RegId(claim.register), RegId(claim.divisor)))? {
+                    self.tally.add("published", "return remainder held");
                 }
             }
         }
@@ -1393,8 +1426,8 @@ impl Runner<'_> {
             }
             result |= reg.0 == self.target.result;
         }
-        for pair in values.remainders() {
-            if remainder(&self.host.state, pair)? {
+        for claim in values.remainder_claims() {
+            if remainder(&self.host.state, (RegId(claim.register), RegId(claim.divisor)))? {
                 self.tally.add("return values", "remainder held");
             }
         }
@@ -1659,6 +1692,69 @@ fn violation(facts: &Facts, code: &Module) -> Option<String> {
 fn violation_of(summaries: (&Facts, Option<&Published>), code: &Module) -> Option<String> {
     let mut rng = Rng::new(DEEP_SEED);
     (0..16).find_map(|_| check(&GBA, summaries, code, &GBA.entry(&mut rng), &mut Tally::default()).err())
+}
+
+#[test]
+fn scoped_remainder_mutant_controls() -> Result<(), String> {
+    let leaf = "fn @remainder() -> () {
+    entry:
+        %x: bv32 = read_reg[0, bv32]
+        %d: bv32 = read_reg[1, bv32]
+        %r: bv32 = urem %x, %d
+        write_reg[0, bv32] %r
+        ret
+    }";
+    let guarded = "fn @guarded() -> () {
+    entry:
+        %raw: bv32 = read_reg[1, bv32]
+        %d: bv32 = and %raw, 3:bv32
+        %safe: bv1 = ne %d, 0:bv32
+        br_if %safe, invoke, skip
+    invoke:
+        write_reg[0, bv32] 7:bv32
+        write_reg[1, bv32] %d
+        write_reg[2, bv32] 1:bv32
+        write_reg[14, bv32] 0x08000100:bv32
+        call 0:bv32, 4096:bv32, back
+    back:
+        %res: bv32 = read_reg[0, bv32]
+        %in_bounds: bv1 = ult %res, %d
+        br_if %in_bounds, skip, too_far
+    too_far:
+        trap_exit[1]
+    skip:
+        ret
+    }";
+    let original = control(leaf, guarded)?;
+    let proved = facts(&original, &AAPCS)?;
+    let published = publish(&original, &AAPCS)?;
+    let [genuine] = published[&at(MID)].remainder_uses.as_slice() else { panic!("one discharge") };
+    assert!(genuine.divisor_value.is_some());
+    assert_eq!(violation_of((&proved, Some(&published)), &original), None);
+
+    let check_mutant = |mid: &str, edit: &dyn Fn(&mut ir_index::RemainderUse), error: &str| -> Result<(), String> {
+        let code = control(leaf, mid)?;
+        let actual = facts(&code, &AAPCS)?;
+        let mut rows = publish(&code, &AAPCS)?;
+        assert_eq!(violation_of((&actual, Some(&rows)), &code), None);
+        let mut wrong = genuine.clone();
+        edit(&mut wrong);
+        rows.rows.get_mut(&at(MID)).expect("wrapper").remainder_uses = vec![wrong];
+        let failure = violation_of((&actual, Some(&rows)), &code).ok_or("a false scoped claim survived")?;
+        assert!(failure.contains(error), "expected {error:?}; got {failure}");
+        Ok(())
+    };
+    let unguarded = guarded.replace("br_if %safe, invoke, skip", "jump invoke");
+    let open = control(leaf, &unguarded)?;
+    assert!(publish(&open, &AAPCS)?[&at(MID)].remainder_uses.is_empty());
+    check_mutant(&unguarded, &|_| {}, "divisor was zero")?;
+    let zero = unguarded.replace("write_reg[1, bv32] %d", "write_reg[1, bv32] 0:bv32");
+    check_mutant(&zero, &|_| {}, "divisor was zero")?;
+    // At d=3 the concrete remainder is one, not below the other entry register.
+    let three = guarded.replace("and %raw, 3:bv32", "or 3:bv32, 3:bv32");
+    check_mutant(&three, &|site| site.claim.divisor = 2, "not below the pre-call divisor")?;
+    check_mutant(guarded, &|site| site.claim.scoped.scope.link_mode = Some(true), "did not establish its link mode")?;
+    Ok(())
 }
 
 /// Each mutant executes code the summaries were not computed for; the checker

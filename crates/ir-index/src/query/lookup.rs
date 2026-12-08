@@ -274,10 +274,24 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         }
     }
     if !f.return_remainders.is_empty() {
-        writeln!(out, "  return remainders (proved at every modeled return, for any caller):")?;
+        writeln!(out, "  return remainder claims:")?;
         for remainder in &f.return_remainders {
-            writeln!(out, "    {} is an unsigned remainder by entry {}: below it wherever that is not zero",
-                names.register(remainder.register), names.register(remainder.divisor))?;
+            write!(out, "    exit({}) <u entry({})", names.register(remainder.register), names.register(remainder.divisor))?;
+            if let Some(scoped) = &remainder.scoped {
+                writeln!(out, " ({scoped})")?;
+            } else {
+                writeln!(out, " when the entry divisor is nonzero (legacy; width and basis unavailable)")?;
+            }
+        }
+    }
+    if !f.remainder_uses.is_empty() {
+        writeln!(out, "  scoped remainder claims discharged at calls:")?;
+        for site in &f.remainder_uses {
+            let claim = &site.claim;
+            write!(out, "    block {} -> {}: exit({}) <u entry({}) ({})",
+                site.block, site.callee, names.register(claim.register), names.register(claim.divisor), claim.scoped)?;
+            if let Some(id) = site.divisor_value { write!(out, "; pre-call divisor SSA %{id}")?; }
+            writeln!(out)?;
         }
     }
     if !f.out_writes.is_empty() {

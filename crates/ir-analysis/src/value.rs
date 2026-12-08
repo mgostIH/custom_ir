@@ -1,4 +1,5 @@
 //! Sparse abstract values at block terminators of a verified SSA CFG.
+mod claims;
 mod domain;
 mod facts;
 mod relations;
@@ -10,6 +11,10 @@ pub(crate) use facts::clean_with_fact_sources;
 
 pub(crate) use domain::transfer_into;
 pub use domain::{AbsVal, transfer};
+pub use claims::{
+    RemainderBasis, RemainderClaim, RemainderEvidence, RemainderExit, RemainderObligations,
+    RemainderScope, RemainderTransport, RemainderTrust, RemainderUse, ScopedRemainder,
+};
 pub use relations::Relation;
 
 use arch_common::Abi;
@@ -31,6 +36,9 @@ struct RegisterValue {
     value: AbsVal,
     // Branch facts can refine the current version while this alias dominates.
     alias: Option<ValueId>,
+    // The pre-call divisor SSA value of a scoped strict unsigned upper bound.
+    // The result register gets an SSA name only when read in the continuation.
+    below: Option<ValueId>,
 }
 /// Edge facts: the tested condition, both compared operands, a widened flag
 /// test, then the facts [`ValueAnalysis::derive`] infers from them.
@@ -90,10 +98,8 @@ pub struct ReturnValues {
     mode: Option<bool>,
     /// Sorted by register; never Top.
     values: Vec<(RegId, AbsVal)>,
-    /// `(result, divisor)`, sorted: at every modeled return `result` holds an
-    /// unsigned remainder by the value `divisor` had at entry, so one below
-    /// that value wherever it is not zero.
-    remainders: Vec<(RegId, RegId)>,
+    /// Validated scoped claims, sorted by result register.
+    remainders: Vec<RemainderClaim>,
     /// No path leaves the function: it has no reachable return, trap exit or
     /// unresolved transfer, and no unmodeled instruction. A caller's
     /// continuation after a call to it is unreachable.
@@ -123,19 +129,13 @@ impl ReturnValues {
         Some(self.values[at].1)
     }
 
-    /// The registers left holding a remainder, each with the register whose
-    /// entry value divides.
-    pub fn remainders(&self) -> impl ExactSizeIterator<Item = (RegId, RegId)> + '_ {
-        self.remainders.iter().copied()
+    pub fn remainder_claims(&self) -> impl ExactSizeIterator<Item = &RemainderClaim> {
+        self.remainders.iter()
     }
 
-    /// What `reg` holds at a return when the divisor register held `divisor`
-    /// at the call: nothing is known where that may be zero.
-    fn remainder(&self, reg: RegId, divisor: impl Fn(RegId) -> Option<AbsVal>) -> Option<AbsVal> {
-        let at = self.remainders.binary_search_by_key(&reg, |&(r, _)| r).ok()?;
-        let divisor = divisor(self.remainders[at].1)?;
-        let (low, high) = divisor.unsigned()?;
-        if low == 0 { None } else { AbsVal::top(divisor.width()).restrict_unsigned(0, high - 1) }
+    fn remainder_claim(&self, reg: RegId) -> Option<&RemainderClaim> {
+        let at = self.remainders.binary_search_by_key(&reg.0, |claim| claim.register).ok()?;
+        Some(&self.remainders[at])
     }
 
     /// Whether the summary holds at a call whose link write establishes `token`.
@@ -145,12 +145,10 @@ impl ReturnValues {
 
     /// A summary from its parts, as another image's index exports it: the
     /// values sorted by register, and no Top among them.
-    pub(crate) fn from_parts(mode: Option<bool>, mut values: Vec<(RegId, AbsVal)>, mut remainders: Vec<(RegId, RegId)>, never: bool) -> Self {
+    pub(crate) fn from_parts(mode: Option<bool>, mut values: Vec<(RegId, AbsVal)>, remainders: Vec<RemainderClaim>, never: bool) -> Self {
         values.retain(|&(_, value)| value != AbsVal::top(value.width()));
         values.sort_unstable_by_key(|&(reg, _)| reg);
         values.dedup_by_key(|&mut (reg, _)| reg);
-        remainders.sort_unstable();
-        remainders.dedup_by_key(|&mut (reg, _)| reg);
         Self { mode, values, remainders, never }
     }
 }
@@ -169,7 +167,7 @@ impl<'a> Assumptions<'a, '_> {
     fn entry(self) -> State {
         let mut state = State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() };
         if let Some((reg, value)) = self.entry_arg {
-            state.registers.insert(reg, RegisterValue { value, alias: None });
+            state.registers.insert(reg, RegisterValue { value, alias: None, below: None });
         }
         state
     }
@@ -180,10 +178,9 @@ impl<'a> Assumptions<'a, '_> {
         Some((term, self.call_registers?))
     }
 
-    /// Whether `block` calls code proved never to come back: its
-    /// continuation is then not reached from it.
-    fn ends_for_good(self, f: &Function, block: usize) -> bool {
-        self.after_call(f, block).and_then(|(term, facts)| facts.returns?.at(term)).is_some_and(ReturnValues::never)
+    fn returned_at(self, f: &Function, block: usize) -> Option<&'a ReturnValues> {
+        let (term, facts) = self.after_call(f, block)?;
+        facts.returns?.at(term)
     }
 }
 
@@ -295,6 +292,7 @@ pub struct ValueAnalysis {
     /// Full scalar copies only: the store dominates the reload, the bytes are
     /// private and aligned, and neither representation nor endianness changes.
     pub(crate) spill_copies: FxHashMap<ValueId, ValueId>,
+    remainder_uses: Vec<RemainderUse>,
     users: Users,
 }
 
@@ -352,6 +350,30 @@ impl ValueAnalysis {
             .and_then(|id| overridden(id, facts).or_else(|| env.get(&id).copied()))
             .and_then(|known| reg.value.intersect(known))
             .unwrap_or(reg.value)
+    }
+
+    /// Call edges on which the nonzero, width and link-mode obligations held.
+    /// This does not claim that the result register was subsequently read.
+    pub fn remainder_uses(&self) -> &[RemainderUse] {
+        &self.remainder_uses
+    }
+
+    fn remainder_at_call(&self, state: &State, claim: &RemainderClaim) -> Option<(AbsVal, Option<ValueId>)> {
+        let width = claim.scoped.width()?;
+        let &held = state.registers.get(&RegId(claim.divisor))?;
+        if held.value.width() != width {
+            return None;
+        }
+        let divisor = self.register_value(&state.values, held, &NO_FACTS);
+        if divisor.contains(0)
+            && !held.alias.is_some_and(|id| state.relations.differs_from(id, |other| {
+                state.values.get(&other).is_some_and(|&value| singleton(value) == Some(0))
+            }))
+        {
+            return None;
+        }
+        let high = divisor.unsigned()?.1.checked_sub(1)?;
+        Some((AbsVal::top(width).restrict_unsigned(0, high)?, held.alias))
     }
 
     /// True if this ordering is guaranteed at a reachable block terminator.
@@ -743,17 +765,23 @@ impl ValueAnalysis {
             if assumptions.call_registers.is_some() {
                 if let Op::ReadReg(reg, width) = inst.op {
                     let id = inst.results[0].id;
-                    let mut value = registers.get(&reg).filter(|v| v.value.width() == width).map_or_else(
-                        || AbsVal::top(width),
-                        |&known| self.register_value(values, known, &NO_FACTS),
-                    );
+                    let known = registers.get(&reg).copied().filter(|v| v.value.width() == width);
+                    let mut value = known.map_or_else(|| AbsVal::top(width), |held| self.register_value(values, held, &NO_FACTS));
                     if let Some(&known) = assumptions.stack_reads.and_then(|reads| reads.get(&id)) {
                         value = value.intersect(known).unwrap_or(known);
                     }
                     if !is_top(value) {
                         values.insert(id, value);
                     }
-                    registers.insert(reg, RegisterValue { value, alias: Some(id) });
+                    let below = known.and_then(|held| held.below);
+                    if track && let Some(bound) = below {
+                        if let Some(added) = relations.assert((id, bound, Relation::Ult)) {
+                            dirty |= added;
+                        } else {
+                            track = false;
+                        }
+                    }
+                    registers.insert(reg, RegisterValue { value, alias: Some(id), below });
                     continue;
                 }
                 if let Op::WriteReg(reg, _) = inst.op {
@@ -763,7 +791,7 @@ impl ValueAnalysis {
                         Operand::Value(id) => Some(*id),
                         Operand::Imm(_) => None,
                     };
-                    registers.insert(reg, RegisterValue { value, alias });
+                    registers.insert(reg, RegisterValue { value, alias, below: None });
                     continue;
                 }
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
@@ -857,21 +885,31 @@ impl ValueAnalysis {
         let returned = after_call.and_then(|(term, policy)| policy.returns.and_then(|values| values.at(term)));
         let preserved = |reg| after_call
             .is_none_or(|(term, policy)| policy.preserves.is_some_and(|proof| proof(term, reg)));
+        // The carried divisor must still denote the same dynamic SSA value.
+        // On a backedge it survives only if live-in or bound by a destination phi.
+        let project_bound = |id| {
+            self.live_in(id, to).then_some(id).or_else(|| {
+                args.iter().zip(params).find_map(|(arg, param)| (*arg == Operand::Value(id)).then_some(param.id))
+            })
+        };
         let edge_reg = |reg: RegId| {
-            // A remainder by a register is bounded by what the caller passes in it.
-            let below = returned.and_then(|values| values.remainder(reg, |divisor| {
-                registers.get(&divisor).map(|&held| self.register_value(env, held, facts))
-            }));
-            let exported = match (returned.and_then(|values| values.get(reg)), below) {
-                (Some(value), Some(below)) if value.width() == below.width() => value.intersect(below).or(Some(value)),
-                (value, below) => value.or(below),
+            let remainder = returned.and_then(|values| self.remainder_at_call(state, values.remainder_claim(reg)?));
+            let below = remainder.and_then(|(_, alias)| alias.and_then(project_bound));
+            let value = returned.and_then(|values| values.get(reg));
+            let exported = match (value, remainder) {
+                (Some(value), Some((range, _))) if value.width() == range.width() => value.intersect(range).or(Some(value)),
+                (value, _) if value.is_some() => value,
+                (_, remainder) => remainder.map(|(range, _)| range),
             };
             if !preserved(reg) {
-                return Some(RegisterValue { value: exported?, alias: None });
+                let value = exported?;
+                let below = below.filter(|_| remainder.is_some_and(|(range, _)| range.width() == value.width()));
+                return Some(RegisterValue { value, alias: None, below });
             }
             let mut current = registers.get(&reg).map(|&current| RegisterValue {
                 value: self.register_value(env, current, facts),
                 alias: current.alias.filter(|&id| self.live_in(id, to)),
+                below: current.below.and_then(project_bound),
             });
             // A register the callee keeps is still what it was, and is also what
             // the callee proves at its returns: both hold on this edge.
@@ -879,12 +917,18 @@ impl ValueAnalysis {
                 match &mut current {
                     Some(kept) if kept.value.width() == exported.width() => {
                         kept.value = kept.value.intersect(exported).unwrap_or(kept.value);
+                        if remainder.is_some_and(|(range, _)| range.width() == kept.value.width()) {
+                            kept.below = below.or(kept.below);
+                        }
                     }
                     Some(_) => {}
-                    None => current = Some(RegisterValue { value: exported, alias: None }),
+                    None => {
+                        let below = below.filter(|_| remainder.is_some_and(|(range, _)| range.width() == exported.width()));
+                        current = Some(RegisterValue { value: exported, alias: None, below });
+                    }
                 }
             }
-            current.filter(|current| !is_top(current.value) || current.alias.is_some())
+            current.filter(|current| !is_top(current.value) || current.alias.is_some() || current.below.is_some())
         };
         let next_relations = |work: &mut RelationWork| {
             relations.on_edge(
@@ -914,10 +958,11 @@ impl ValueAnalysis {
                 let value = previous.value.join(next.value);
                 let value = if widen && previous.value != value { previous.value.widen(value) } else { value };
                 let alias = previous.alias.filter(|_| previous.alias == next.alias);
-                let joined = RegisterValue { value, alias };
+                let below = previous.below.filter(|_| previous.below == next.below);
+                let joined = RegisterValue { value, alias, below };
                 values_changed |= *previous != joined;
                 *previous = joined;
-                !is_top(value) || alias.is_some()
+                !is_top(value) || alias.is_some() || below.is_some()
             });
             old.values.retain(|&id, previous| {
                 let (width, site) = self.definitions[&id];
@@ -981,7 +1026,7 @@ impl ValueAnalysis {
                 values: first,
                 registers: registers.keys().copied()
                     .chain(returned.into_iter().flat_map(|values| values.iter().map(|(reg, _)| reg)))
-                    .chain(returned.into_iter().flat_map(|values| values.remainders().map(|(reg, _)| reg)))
+                    .chain(returned.into_iter().flat_map(|values| values.remainder_claims().map(|claim| RegId(claim.register))))
                     .filter_map(|reg| Some((reg, edge_reg(reg)?))).collect(),
                 relations: next_relations(work),
                 preserves_entry_sp: *preserves_entry_sp,
@@ -1292,10 +1337,11 @@ pub(crate) fn return_values(
     frame: &crate::frame::Frame,
     abi: &Abi<'_>,
     mode: Option<bool>,
+    basis: RemainderBasis,
     dead: impl Fn(BlockId) -> bool,
 ) -> ReturnValues {
     let mut joined: Option<std::collections::BTreeMap<RegId, AbsVal>> = None;
-    let mut remainders: Option<Vec<(RegId, RegId)>> = None;
+    let mut remainders: Option<Vec<(RegId, RegId, Width)>> = None;
     let mut trapped = false;
     // A call whose continuation is taken may come back, or leave through a
     // transfer of the callee's own that is not a return. One to a callee
@@ -1360,7 +1406,11 @@ pub(crate) fn return_values(
     // value. With no trap exit either, and no call that may come back,
     // nothing comes back at all.
     let never = joined.is_none() && !trapped && !called;
-    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect(), remainders: remainders.unwrap_or_default(), never }
+    let remainders = remainders.unwrap_or_default().into_iter()
+        .map(|(register, divisor, width)| RemainderClaim {
+            register: register.0, divisor: divisor.0, scoped: ScopedRemainder::new(width, mode, basis.clone()),
+        }).collect();
+    ReturnValues { mode, values: joined.unwrap_or_default().into_iter().collect(), remainders, never }
 }
 
 /// The unsigned remainders `f` computes by the entry value of a register:
@@ -1402,14 +1452,14 @@ fn remainder_divisors(f: &Function) -> FxHashMap<ValueId, RegId> {
 }
 
 /// The registers that hold, where `state` leaves a block, one of the
-/// remainders `divisors` describes: sorted `(result, divisor)` pairs.
-fn remainders_at(divisors: &FxHashMap<ValueId, RegId>, abi: &Abi<'_>, state: &State) -> Vec<(RegId, RegId)> {
+/// remainders `divisors` describes, sorted by result register.
+fn remainders_at(divisors: &FxHashMap<ValueId, RegId>, abi: &Abi<'_>, state: &State) -> Vec<(RegId, RegId, Width)> {
     if divisors.is_empty() {
         return Vec::new();
     }
     let mut found: Vec<_> = state.registers.iter()
-        .filter(|&(&reg, _)| reg != abi.stack_pointer && Some(reg) != abi.program_counter)
-        .filter_map(|(&reg, value)| Some((reg, *divisors.get(&value.alias?)?)))
+        .filter(|&(&reg, held)| reg != abi.stack_pointer && Some(reg) != abi.program_counter && held.value.width().bits() <= 64)
+        .filter_map(|(&reg, value)| Some((reg, *divisors.get(&value.alias?)?, value.value.width())))
         .collect();
     found.sort_unstable();
     found
@@ -1584,13 +1634,22 @@ fn analyze_with_budget(
     }
 
     let n = f.blocks.len();
+    let mut remainder_calls = Vec::new();
+    let ended = (0..n).map(|block| {
+        let Some(summary) = assumptions.returned_at(f, block) else { return false };
+        if !summary.remainders.is_empty() {
+            remainder_calls.push((block, summary));
+        }
+        summary.never()
+    }).collect();
     let mut analysis = ValueAnalysis {
         definitions,
         dominance,
         order: Vec::new(),
         exits: vec![None; n],
-        ended: (0..n).map(|block| assumptions.ends_for_good(f, block)).collect(),
+        ended,
         spill_copies: FxHashMap::default(),
+        remainder_uses: Vec::new(),
         users: Users::new(f, &mut budget)?,
     };
     let mut entries = vec![None; n];
@@ -1614,7 +1673,7 @@ fn analyze_with_budget(
         for (edge, guard) in analysis.outgoing(f, block, &env) {
             budget.spend(1)?;
             let Some(guard) = guard else { continue };
-            if assumptions.ends_for_good(f, block) { continue; }
+            if analysis.ended[block] { continue; }
             let to = edge.block.0 as usize;
             // Removing edges backwards in DFS reverse postorder leaves an
             // acyclic graph. Give each target a few changing backedge joins
@@ -1670,6 +1729,15 @@ fn analyze_with_budget(
             state.relations.clear();
         }
     }
+    for (block, summary) in remainder_calls {
+        if analysis.ended[block] { continue; }
+        let Some(state) = analysis.exits[block].as_ref() else { continue };
+        for claim in summary.remainder_claims() {
+            if let Some((_, divisor_value)) = analysis.remainder_at_call(state, claim) {
+                analysis.remainder_uses.push(RemainderUse { block: BlockId(block as u32), divisor_value, claim: claim.clone() });
+            }
+        }
+    }
     analysis.order = order;
     Ok(analysis)
 }
@@ -1695,7 +1763,7 @@ fn narrow(
         for (edge, guard) in analysis.outgoing(f, block, env) {
             budget.spend(1)?;
             let Some(guard) = guard else { continue };
-            if assumptions.ends_for_good(f, block) { continue; }
+            if analysis.ended[block] { continue; }
             let to = edge.block.0 as usize;
             analysis.merge(
                 to,

@@ -290,6 +290,63 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     Ok(())
 }
 
+#[test]
+fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
+    use ir_analysis::{
+        project::contracts::{CalleeContract, DeclaredMemory, DeclaredReturn, DECLARED_CALLEE_CONTRACTS},
+        value::{RemainderTransport, RemainderTrust},
+    };
+    let scratch = Scratch::new()?;
+    let (dll, exe) = (scratch.path("fill.dll"), scratch.path("host.exe"));
+    fs::write(&dll, library_dll())?;
+    fs::write(&exe, host_exe())?;
+    for (format, library, host, module, export, caller, abi) in [
+        ("elf", fixture("libfill.so"), fixture("host.elf"), "libfill.so", "peek", "host_peek", &arch_x86::SYSV),
+        ("pe", dll, exe, "fill.dll", "fill", "call_fill", &arch_x86::WIN64),
+    ] {
+        let layout = scratch.path(&format!("layout-{format}.index"));
+        custom_ir(&[format, &library, "--index-all", "--index-exports", "--index-out", &layout]);
+        let bare = read(&layout)?;
+        let entry = bare.exports.as_ref().and_then(|table| table.symbols.iter()
+            .find(|row| row.name.as_deref() == Some(export))).and_then(|row| row.entry).expect("export entry");
+        let project = scratch.0.join(format!("project-{format}"));
+        fs::create_dir_all(project.join("facts"))?;
+        fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sha1": bare.header.sha1, "isa": bare.header.isa, "abi": bare.header.abi,
+            "contracts": [DECLARED_CALLEE_CONTRACTS],
+        }))?)?;
+        let (result, divisor) = (abi.results[0].0, abi.args[0].0);
+        // The replacement is a project assumption, never a proof of the fixture instructions.
+        fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
+            address: entry, evidence: "synthetic linked contract".into(),
+            reads: vec![divisor], writes: vec![result], must_write: vec![result],
+            memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown,
+            returns: vec![DeclaredReturn { register: result, max: None, remainder_by: Some(divisor) }],
+            noreturn: false,
+        })?)?;
+        let export_index = scratch.path(&format!("declared-{format}.index"));
+        custom_ir(&[format, &library, "--project", project.to_str().expect("UTF-8 path"), "--index-all",
+            "--index-exports", "--index-out", &export_index]);
+        let declared = read(&export_index)?;
+        let leaf = declared.functions.iter().find(|row| row.entry == entry).expect("declared function");
+        let [local] = leaf.return_remainders.as_slice() else { panic!("no local claim in {leaf:?}") };
+        let scoped = local.scoped.as_ref().expect("scoped local claim");
+        assert_eq!(scoped.basis.trust, RemainderTrust::DeclaredContract);
+        assert_eq!(scoped.basis.transport, RemainderTransport::Local);
+        let host_index = scratch.path(&format!("linked-{format}.index"));
+        custom_ir(&[format, &host, "--link", &format!("{module}={export_index}"), "--index-all", "--index-out", &host_index]);
+        let linked = read(&host_index)?;
+        let row = row(&linked, caller);
+        let [site] = row.remainder_uses.as_slice() else { panic!("no linked discharge in {row:?}") };
+        assert_eq!((site.claim.register, site.claim.divisor, site.claim.scoped.bits), (result, divisor, 64));
+        assert_eq!(site.claim.scoped.basis.trust, RemainderTrust::DeclaredContract);
+        assert_eq!(site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1: bare.header.sha1.into() });
+        assert!(row.declared && row.linked_library);
+        assert!(unknown(row), "the declaration must not publish the source body's unscoped effects: {row:?}");
+    }
+    Ok(())
+}
+
 /// `--reuse-index` replays the components whose inputs digest the same and
 /// writes the index a build without it writes: unchanged, and after the
 /// linked library changes one export.

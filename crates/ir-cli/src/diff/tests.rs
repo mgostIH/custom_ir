@@ -375,7 +375,7 @@ fn return_origins_compare_as_place_sets_and_remainders_per_register() {
     let mut right = left.clone();
     assert_eq!(report(&left, &right)["changed_functions"], json!([]));
     right.functions[0].return_origins[0].places.insert(0, place(PlaceRoot::Constant, 0, 0));
-    right.functions[0].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1 }];
+    right.functions[0].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1, scoped: None }];
     let raw = report(&left, &right);
     let change = &raw["changed_functions"][0];
     assert_eq!(change["return_origins"]["removed"][0]["places"].as_array().map(Vec::len), Some(1), "{raw}");
@@ -396,6 +396,42 @@ fn return_origins_compare_as_place_sets_and_remainders_per_register() {
 }
 
 #[test]
+fn scoped_remainder_basis_changes_and_legacy_absence_are_distinct() {
+    use ir_analysis::value::{
+        RemainderBasis, RemainderClaim, RemainderEvidence, RemainderExit, RemainderObligations,
+        RemainderScope, RemainderTransport, RemainderTrust, ScopedRemainder,
+    };
+    let mut left = image('a', vec![function("caller", 0, 0x10)]);
+    let claim = RemainderClaim { register: 0, divisor: 1, scoped: ScopedRemainder {
+        bits: 64,
+        scope: RemainderScope { exits: RemainderExit::NormalReturn, link_mode: None },
+        basis: RemainderBasis {
+            trust: RemainderTrust::DerivedFromBody, evidence: RemainderEvidence::AbstractInterpretation,
+            transport: RemainderTransport::Local, depends_on_declarations: false,
+        },
+        obligations: RemainderObligations::NonzeroEntryDivisor,
+    } };
+    left.functions[0].remainder_uses.push(RemainderUse {
+        block: 1, callee: Pc(0, 0x50), divisor_value: Some(3), claim,
+    });
+    let mut right = left.clone();
+    let basis = &mut right.functions[0].remainder_uses[0].claim.scoped.basis;
+    basis.trust = RemainderTrust::DeclaredContract;
+    basis.transport = RemainderTransport::Linked { image_sha1: "ff".repeat(20).into() };
+    basis.depends_on_declarations = true;
+    let diff = report(&left, &right);
+    let delta = &diff["changed_functions"][0]["remainder_uses"];
+    assert_eq!(delta["removed"][0]["claim"]["scoped"]["basis"]["trust"], "derived_from_body");
+    assert_eq!(delta["added"][0]["claim"]["scoped"]["basis"]["trust"], "declared_contract");
+    assert_eq!(delta["added"][0]["claim"]["scoped"]["basis"]["transport"]["linked"]["image_sha1"], "ff".repeat(20));
+    left.version = 14;
+    left.functions[0].remainder_uses.clear();
+    let legacy = report(&left, &right);
+    assert_eq!(legacy["scoped_remainders_available"], json!({"before": false, "after": true}));
+    assert_eq!(legacy["changed_functions"], json!([]));
+}
+
+#[test]
 fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
     let mut left = image('a', vec![function("caller", 1, 0x10), function("firmware", 1, 0x20), function("other", 1, 0x30)]);
     left.functions[0].effects.unknown_read = true;
@@ -407,7 +443,7 @@ fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
     right.functions[0].returns = vec![fact(0, 9)];
     right.functions[1].declared = true;
     right.functions[1].declared_here = true;
-    right.functions[1].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1 }];
+    right.functions[1].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1, scoped: None }];
     let diff = compare(&left, &right).expect("compatible snapshots");
     let summary = Summary::new(&diff, &left, &right, 1);
     let raw = serde_json::to_value(&summary).expect("serializable summary");

@@ -597,11 +597,17 @@ impl Index {
             writeln!(out, "proved return origins: {origins} functions, {registers} registers holding an address at one of \
                 {places} described places at every modeled return")?;
         }
-        let remainders = self.functions.iter().filter(|f| !f.return_remainders.is_empty()).count();
-        if remainders != 0 {
-            let registers: usize = self.functions.iter().map(|f| f.return_remainders.len()).sum();
-            writeln!(out, "proved return remainders: {remainders} functions, {registers} registers holding an unsigned \
-                remainder by an entry register at every modeled return")?;
+        let mut scoped = 0;
+        let mut legacy = 0;
+        let mut uses = 0;
+        for f in &self.functions {
+            for claim in &f.return_remainders {
+                if claim.scoped.is_some() { scoped += 1; } else { legacy += 1; }
+            }
+            uses += f.remainder_uses.len();
+        }
+        if scoped + legacy + uses != 0 {
+            writeln!(out, "scoped remainder claims: {scoped} returns, {uses} call-site discharges; {legacy} legacy returns without scope or basis")?;
         }
         let declared = self.functions.iter().filter(|f| f.declared).count();
         if declared != 0 {

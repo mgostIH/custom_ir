@@ -124,6 +124,19 @@ impl Relations {
         self.mask(lhs, rhs) & rel.mask() != 0
     }
 
+    pub(super) fn differs_from(&self, id: ValueId, known: impl Fn(ValueId) -> bool) -> bool {
+        let start = self.0.partition_point(|&((lhs, _), _)| lhs < id);
+        self.0[start..].iter().take_while(|&((lhs, _), _)| *lhs == id)
+            .any(|&((_, rhs), mask)| mask & NE != 0 && known(rhs))
+    }
+
+    pub(super) fn assert(&mut self, fact @ (lhs, rhs, rel): Comparison) -> Option<bool> {
+        if self.contains(fact) {
+            return Some(false);
+        }
+        self.insert(lhs, rhs, rel.mask()).then_some(true)
+    }
+
     fn insert(&mut self, lhs: ValueId, rhs: ValueId, mask: u8) -> bool {
         if lhs == rhs {
             return mask & !REFLEXIVE == 0;

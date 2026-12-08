@@ -27,7 +27,7 @@ use std::{
 pub type HardwareLookup<'a> = dyn Fn(u64, Width) -> Option<String> + 'a;
 
 /// Describes static ABI evidence, not an executable rewrite or a closed-world claim.
-pub const CALL_FACT_SCOPE: &str = "callee specialization uses a proved call-site constant or range, never a precondition on all callers of the callee; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return values are proved for every caller; caller argument values describe known direct call sites only";
+pub const CALL_FACT_SCOPE: &str = "callee specialization uses a proved call-site constant or range, never a precondition on all callers of the callee; must-overwrite describes normal returns; caller-dead concerns known callers only; via_call fields witness nonrepeating direct call paths of at most eight hops, not exhaustive effects: each places a callee operation at the value a register holds at the call, whether or not that register is a real argument or that operation executes for this caller; return facts describe modeled normal returns in their stated scope under the recorded ABI and contracts; caller argument values describe known direct call sites only";
 
 pub const RANGE_SPECIALIZED_SCOPE: &str = "callee summaries used where a call site proves their entry range, not a bound for all callers of those callees";
 
@@ -193,10 +193,13 @@ pub struct FunctionSummary {
     /// a field at a fixed global coordinate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regular_accesses: Vec<RegularAccess>,
-    /// Bottom-up: registers that hold, at every modeled return, an unsigned
-    /// remainder by the entry value of another register. Sorted by register.
+    /// Partial normal-return claims. Old rows lack scope and basis metadata
+    /// and do not supply a transferable scoped claim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_remainders: Vec<ReturnRemainder>,
+    /// Scope obligations discharged at reachable direct calls in this body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remainder_uses: Vec<RemainderUse>,
     /// Fields definitely written with these payloads on every modeled return.
     /// If `effects_mode` exists, only calls establishing its bit are covered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,11 +365,29 @@ pub struct ReturnOrigin {
 
 /// At every modeled return `register` holds an unsigned remainder by the
 /// value `divisor` had at entry: below that value wherever it is not zero.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReturnRemainder {
     pub register: u16,
     pub divisor: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped: Option<ir_analysis::value::ScopedRemainder>,
+}
+
+impl From<&ir_analysis::value::RemainderClaim> for ReturnRemainder {
+    fn from(claim: &ir_analysis::value::RemainderClaim) -> Self {
+        Self { register: claim.register, divisor: claim.divisor, scoped: Some(claim.scoped.clone()) }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemainderUse {
+    pub block: u32,
+    pub callee: Pc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divisor_value: Option<u32>,
+    pub claim: ir_analysis::value::RemainderClaim,
 }
 
 /// A store postcondition at a displacement from an entry register, holding
@@ -769,6 +790,14 @@ impl FunctionSummary {
     /// Return origins, remainders and declared-body marks are well formed,
     /// and only a snapshot new enough to define them has any.
     fn validate_places(&self, version: u32) -> Result<(), String> {
+        use ir_analysis::value::RemainderTransport;
+        if !self.remainder_uses.is_empty() && (version < SCOPED_REMAINDERS || self.failure.is_some() || self.unmodeled
+            || !self.remainder_uses.is_sorted_by(|a, b| (a.block, a.claim.register) < (b.block, b.claim.register))
+            || self.remainder_uses.iter().any(|site| site.block >= self.blocks || site.claim.scoped.width().is_none()
+                || matches!(&site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !is_sha1(image_sha1))))
+        {
+            return Err(format!("invalid scoped remainder uses of {} in index version {version}", self.entry));
+        }
         if !self.regular_accesses.is_empty() && (version < REPEATED_LINKS || self.failure.is_some()
             || !self.regular_accesses.is_sorted_by(|a, b| a < b)
             || self.regular_accesses.iter().any(|access| access.bits == 0
@@ -797,6 +826,12 @@ impl FunctionSummary {
             || !self.return_remainders.is_sorted_by(|a, b| a.register < b.register)
         {
             return Err(invalid("not one entry per register"));
+        }
+        if self.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref()).any(|scoped| {
+            version < SCOPED_REMAINDERS || scoped.width().is_none()
+                || scoped.basis.transport != RemainderTransport::Local
+        }) {
+            return Err(invalid("invalid scoped return remainder"));
         }
         for origin in &self.return_origins {
             if !Self::valid_return_places(version, &origin.places) {
@@ -1114,7 +1149,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // the range-specialized effect mark, scoped to proved call sites.
 // V14 adds the sites of a row's own unknown causes (`unknown_sites`) and the
 // guarded mark of each local access an out-write reload places.
-const VERSION: u32 = 14;
+// V15 adds scoped remainder claims and discharge at their call sites.
+const VERSION: u32 = 15;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -1131,6 +1167,7 @@ const OUT_WRITES: u32 = 13;
 const CAUSE_SITES: u32 = 14;
 const GUARDED_ACCESSES: u32 = 14;
 const LINKED_LIBRARIES: u32 = 14;
+const SCOPED_REMAINDERS: u32 = 15;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1227,7 +1264,7 @@ fn is_sha1(text: &str) -> bool {
 }
 
 impl ExportTable {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, scoped_schema: bool) -> Result<(), String> {
         let (start, end) = self.image;
         if start >= end {
             return Err("an export table's image range is empty".into());
@@ -1241,6 +1278,9 @@ impl ExportTable {
                 || export.summary.is_some() && export.entry.is_none()
             {
                 return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
+            }
+            if let Some(summary) = &export.summary {
+                summary.validate_remainder_claims(scoped_schema)?;
             }
         }
         Ok(())
@@ -1580,6 +1620,11 @@ impl Index {
         self.version == 0 || self.version >= RETURN_PLACES
     }
 
+    /// Whether this schema records normal-return scopes, proof basis and call-site discharge.
+    pub fn carries_scoped_remainders(&self) -> bool {
+        self.version == 0 || self.version >= SCOPED_REMAINDERS
+    }
+
     /// Whether this schema records must-write payloads, not just may-effects.
     pub fn carries_out_writes(&self) -> bool {
         self.version == 0 || self.version >= OUT_WRITES
@@ -1876,7 +1921,7 @@ impl Index {
             }
         }
         if let Some(exports) = &self.exports {
-            exports.validate()?;
+            exports.validate(version >= SCOPED_REMAINDERS)?;
         }
         // Each linked library names its digest, its bound imports and where
         // its addresses went; the contract comes with them, and only then.

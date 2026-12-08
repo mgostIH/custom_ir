@@ -61,7 +61,9 @@ const MAX_WINDOWS: u64 = (0x8000_0000_0000 - WINDOWS) / WINDOW;
 #[derive(Default)]
 struct Linking {
     imports: BTreeMap<Address, (ExportSummary, Vec<Placement>)>,
+    sources: BTreeMap<Address, String>,
     libraries: Vec<LinkedLibrary>,
+    declared: bool,
 }
 
 fn read_index(path: &Path) -> Result<Index, String> {
@@ -165,6 +167,8 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
         }
         if let Some((n, Export { summary: Some(summary), .. })) = found {
             linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
+            linking.sources.insert(import.at, libraries[n].1.header.sha1.clone());
+            linking.declared |= summary.uses_declared_contract();
             bound[n] += 1;
         }
     }
@@ -242,6 +246,9 @@ pub(super) fn build(
     let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
     let extent = (extent.0.min(low), extent.1.max(high));
     let linking = link(&links, (sha1, isa, abi_name), &contracts, extent, &imports)?;
+    if linking.declared && !contracts.iter().any(|line| line == whole::DECLARED_BODY_CONTRACT) {
+        contracts.push(whole::DECLARED_BODY_CONTRACT.into());
+    }
     if !linking.libraries.is_empty() {
         contracts.push(whole::LINKED_LIBRARY_CONTRACT.into());
         contracts.extend(linking.libraries.iter().map(|library| format!("{}{}", whole::LINKED_LIBRARY_PREFIX, library.line())));
@@ -258,6 +265,7 @@ pub(super) fn build(
     build.declared = (!declared.is_empty()).then_some(&declared);
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
+    build.linked_sources = Some(&linking.sources);
     let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
     if options.index_exports {
         build.exports = Some(&exported_entries);

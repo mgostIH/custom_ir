@@ -655,10 +655,19 @@ pub(super) fn summarize(
                 values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
             }),
             returns_mode: returned.filter(|values| values.iter().len() != 0).and_then(|values| values.mode()),
-            // A remainder under a link mode has no row form of its own.
-            return_remainders: returned.filter(|values| values.mode().is_none()).map_or_else(Vec::new, |values| {
-                values.remainders().map(|(reg, divisor)| ReturnRemainder { register: reg.0, divisor: divisor.0 }).collect()
+            return_remainders: returned.map_or_else(Vec::new, |values| {
+                values.remainder_claims().map(ReturnRemainder::from).collect()
             }),
+            remainder_uses: if unmodeled { Vec::new() } else {
+                analysis.ranges[&entry].remainder_uses().iter().filter_map(|site| {
+                    Some(crate::RemainderUse {
+                        block: site.block.0,
+                        callee: ir_analysis::extract::destination(&f.blocks[site.block.0 as usize].term)?.into(),
+                        divisor_value: site.divisor_value.map(|id| id.0),
+                        claim: site.claim.clone(),
+                    })
+                }).collect()
+            },
             return_origins: local.return_origins.iter().filter_map(|(reg, places)| {
                 let mut places = places.iter().map(|place| return_place(place, pointer)).collect::<Option<Vec<_>>>()?;
                 // Constants alone are values (often flags or counts), which `returns` describes.

@@ -404,6 +404,7 @@ impl CatalogEntry {
         self.wire.returns_mode = None;
         self.wire.return_origins.clear();
         self.wire.return_remainders.clear();
+        self.wire.remainder_uses.clear();
         self.wire.out_writes.clear();
         self.wire.unlisted = crate::RelativePlaces::default();
         self.wire.effects_mode = None;
@@ -920,6 +921,9 @@ pub struct BuildOptions<'a> {
     /// marked `linked_library`; the caller puts [`LINKED_LIBRARY_CONTRACT`]
     /// and a [`LINKED_LIBRARY_PREFIX`] line per library in the header.
     pub linked: Option<&'a BTreeMap<Address, (effects::ExportSummary, Vec<effects::Placement>)>>,
+    /// Exporting image identity at each bound address, after ABI/contract checks.
+    /// An anonymous binding may use other summaries but not scoped claims.
+    pub linked_sources: Option<&'a BTreeMap<Address, String>>,
     /// Functions other images may call ([`build_exporting`]): their
     /// summaries are kept to the end of the build.
     pub exports: Option<&'a BTreeSet<Address>>,
@@ -1069,7 +1073,8 @@ fn build_cached(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, exports, max_region_nodes, reusable, reuse, cache: _ } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, linked_sources, exports, max_region_nodes, reusable, reuse, cache: _ } = options;
+    let linked_source = |entry| linked_sources.and_then(|sources| sources.get(entry)).map(String::as_str);
     // Records of what each component leaves behind, under this fingerprint.
     let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
@@ -1114,7 +1119,7 @@ fn build_cached(
     let dead_transfers: BTreeSet<(Address, BlockId)> = addresses.iter().zip(&catalog)
         .flat_map(|(&a, item)| item.dead.iter().map(move |&b| (a, b))).collect();
     let dead = |a: Address, b: BlockId| dead_transfers.contains(&(a, b));
-    let code_facts = ir_analysis::extract::CodeFacts { value: &code_value, dead: &dead };
+    let is_declared = |entry| declared_body(&entry).is_some();
     let evaluations = ir_analysis::codeptr::Evaluations::new(&trampolines, codeptr::MAX_TRAMPOLINE_EVALUATIONS);
     // Proved targets of trampoline calls, before the call graph is ordered: each
     // target is summarized before its caller, which imports the targets' effects
@@ -1253,6 +1258,25 @@ fn build_cached(
     let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
         members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
     }).collect();
+    let linked_declares = |target| linked.and_then(|bound| bound.get(target))
+        .is_some_and(|(summary, _)| summary.uses_declared_contract());
+    let declares = declared.is_some_and(|bodies| !bodies.is_empty())
+        || linked.is_some_and(|bound| bound.values().any(|(summary, _)| summary.uses_declared_contract()));
+    let mut declared_dependencies = Vec::new();
+    if declares {
+        declared_dependencies.reserve_exact(components.len());
+        for (members, callees) in components.iter().zip(&component_callees) {
+            let depends = callees.iter().any(|&callee| declared_dependencies[callee])
+                || members.iter().any(|&i| is_declared(addresses[i])
+                    || catalog[i].direct.iter().any(|(_, target)| linked_declares(target)));
+            declared_dependencies.push(depends);
+        }
+    }
+    let depends_on_declarations = |entry| indices.get(&entry)
+        .and_then(|&i| declared_dependencies.get(component[i])).copied().unwrap_or(false);
+    let code_facts = ir_analysis::extract::CodeFacts {
+        value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
+    };
     let digests = match fingerprint {
         Some(fingerprint) => {
             use std::fmt::Write as _;
@@ -1289,7 +1313,7 @@ fn build_cached(
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {
                                 let summary = serde_json::to_string(summary).map_err(|e| e.to_string())?;
-                                writeln!(text, "linked {target:?} {summary} {places:?}")
+                                writeln!(text, "linked {target:?} {summary} {places:?} {:?}", linked_source(&target))
                             }
                             None => writeln!(text, "external {target:?}"),
                         };
@@ -1368,7 +1392,7 @@ fn build_cached(
         if indices.contains_key(&at) {
             return Err(format!("linked import {at:?} is also a function of this image"));
         }
-        let (effects, scheme) = summary.import(placement)?;
+        let (effects, scheme) = summary.import_with_source(placement, linked_source(&at))?;
         imports.insert(at, effects);
         schemes.insert(at, scheme);
     }
@@ -1836,8 +1860,14 @@ fn build_cached(
         for key in scheme.iter().flat_map(|scheme| scheme.variant_keys().collect::<Vec<_>>()) {
             variants.forget(*export, key);
         }
-        let summary = imports.get(export).filter(|e| !e.declared && !e.proved_receipt).zip(scheme.as_ref())
-            .map(|(effects, scheme)| effects::ExportSummary::new(effects, scheme))
+        let summary = imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_ref())
+            .and_then(|(effects, scheme)| {
+                if effects.declared || scheme.return_values().remainder_claims().any(|claim| claim.scoped.basis.depends_on_declarations) {
+                    effects::ExportSummary::declared_remainders(scheme, abi)
+                } else {
+                    Some(effects::ExportSummary::new(effects, scheme))
+                }
+            })
             .or_else(|| cached_exports.remove(export).flatten());
         export_summaries.insert(*export, summary);
     }

@@ -215,7 +215,7 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     // A V9 snapshot's `link_mode` may be either cause: it is read, never rewritten as V11.
     let mut legacy = make_index();
     legacy.functions = vec![index.functions[2].clone()];
-    let old = String::from_utf8(wire(&legacy)).expect("UTF-8").replacen("\"version\":14", "\"version\":9", 1);
+    let old = String::from_utf8(wire(&legacy)).expect("UTF-8").replacen(&format!("\"version\":{VERSION}"), "\"version\":9", 1);
     let read = Index::read(Cursor::new(old.as_bytes()))?;
     assert!(read.write(Vec::new()).expect_err("V9 link_mode rewritten").contains("rebuild it"));
     Ok(())
@@ -421,7 +421,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
     let bytes = wire(&index);
     let as_text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
     for (old, new, error) in [
-        ("\"version\":14", "\"version\":1", "version"),
+        ("\"version\":15", "\"version\":1", "version"),
         ("\"functions\":1", "\"functions\":2", "trailer counts"),
         ("\"width\":16", "\"width\":0", "invalid address or access width"),
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
@@ -472,7 +472,7 @@ fn export_tables_round_trip_and_reject_malformed_records() {
     for (old, new, error) in [
         ("\"symbols\":2", "\"symbols\":3", "trailer counts"),
         ("\"symbols\":2", "\"symbols\":1", "more export records"),
-        ("\"version\":14", "\"version\":13", "cannot carry an export table"),
+        ("\"version\":15", "\"version\":13", "cannot carry an export table"),
         ("\"image\":[4096,8192]", "\"image\":[8192,8192]", "image range is empty"),
         ("\"forward\":\"other.b\"", "\"forward\":\"other.b\",\"entry\":[0,4352]", "one function or forwarder"),
         ("\"name\":\"a\",", "", "not sorted"),
@@ -728,8 +728,8 @@ fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String
     legacy.functions[0].delegated_accesses.clear();
     let current = wire(&legacy);
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
-    assert!(text.contains("\"version\":14") && !text.contains("delegated_accesses"), "{text}");
-    let bytes = text.replacen("\"version\":14", "\"version\":2", 1);
+    assert!(text.contains(&format!("\"version\":{VERSION}")) && !text.contains("delegated_accesses"), "{text}");
+    let bytes = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":2", 1);
     let cold = Index::read(Cursor::new(&bytes))?;
     assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
     assert_eq!(wire(&cold), current);
@@ -749,7 +749,7 @@ fn indirect_call_locations_need_version_4() -> Result<(), String> {
     index.functions[0].delegated_accesses.clear();
     let plain = wire(&index);
     let text = std::str::from_utf8(&plain).expect("UTF-8 index records");
-    let v3 = text.replacen("\"version\":14", "\"version\":3", 1);
+    let v3 = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":3", 1);
     assert_eq!(wire(&Index::read(Cursor::new(&v3))?), plain);
     let source = index.functions[0].entry;
     index.functions[0].calls.push(CallEdge {
@@ -757,9 +757,9 @@ fn indirect_call_locations_need_version_4() -> Result<(), String> {
     });
     let located = wire(&index);
     let text = std::str::from_utf8(&located).expect("UTF-8 index records");
-    assert!(text.contains("\"version\":14") && text.contains("\"location\":134217984"), "{text}");
+    assert!(text.contains(&format!("\"version\":{VERSION}")) && text.contains("\"location\":134217984"), "{text}");
     assert_eq!(Index::read(Cursor::new(&located))?.functions[0].calls, index.functions[0].calls);
-    let old = text.replacen("\"version\":14", "\"version\":3", 1);
+    let old = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":3", 1);
     assert!(Index::read(Cursor::new(&old)).expect_err("a location in V3").contains("indirect-call locations"));
     Ok(())
 }
@@ -791,7 +791,7 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
         let bytes = wire(&general);
         let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
         assert_eq!(Index::read(Cursor::new(text)).expect("general delegated geometry").functions, general.functions);
-        let result = Index::read(Cursor::new(text.replacen("\"version\":14", "\"version\":5", 1))).expect_err("general geometry in V5");
+        let result = Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1))).expect_err("general geometry in V5");
         assert!(result.contains("expected a native, fixed pointer-cell field"), "{result}");
     }
     let mut duplicate = valid;
@@ -1206,7 +1206,7 @@ fn site_inventory_stats_prefer_v5_rows_and_fall_back_for_uninventoried_functions
         location: Some(0x3020), reads: None,
     }];
     index.functions.push(legacy.clone());
-    let v4 = String::from_utf8(wire(&index)).expect("UTF-8").replacen("\"version\":14", "\"version\":4", 1);
+    let v4 = String::from_utf8(wire(&index)).expect("UTF-8").replacen(&format!("\"version\":{VERSION}"), "\"version\":4", 1);
     let old = Index::read(v4.as_bytes())?;
     assert_eq!(old.functions[0], legacy);
     let old_stats = query(&old, "--stats", None)?;
@@ -1476,7 +1476,7 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     ] {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }
-    let old = Index::read(Cursor::new(text.replacen("\"version\":14", "\"version\":5", 1))).expect_err("register values in V5");
+    let old = Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1))).expect_err("register values in V5");
     assert!(old.contains("cannot carry interprocedural register values"), "{old}");
 
     let rejected = |change: &dyn Fn(&mut FunctionSummary), error: &str| {
@@ -1663,7 +1663,7 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     assert!(kept.write(Vec::new()).expect_err("preserved on a marked row").contains("an unmodeled instruction is marked inconsistently"));
     // The mark is a V6 fact, and a row that carries it exports no return value.
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
-    assert!(Index::read(Cursor::new(text.replacen("\"version\":14", "\"version\":5", 1))).expect_err("mark in V5").contains("cannot carry interprocedural register values"));
+    assert!(Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1))).expect_err("mark in V5").contains("cannot carry interprocedural register values"));
     let mut claimed = index.clone();
     claimed.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").returns =
         vec![RegisterFact { register: 0, bits: 32, unsigned: (0, 1), signed: (0, 1), known_zero: 0xffff_fffe, known_one: 0 }];
@@ -1730,10 +1730,10 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     // A snapshot of a schema without those facts says so once read.
     let mut plain = make_index();
     plain.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new())];
-    let legacy = String::from_utf8(wire(&plain)).expect("UTF-8 index records").replacen("\"version\":14", "\"version\":5", 1);
+    let legacy = String::from_utf8(wire(&plain)).expect("UTF-8 index records").replacen(&format!("\"version\":{VERSION}"), "\"version\":5", 1);
     let old = Index::read(Cursor::new(legacy.as_bytes()))?;
     assert_eq!((old.version, old.carries_register_values()), (5, false));
-    assert!(Index::read(Cursor::new(text.replacen("\"version\":14", "\"version\":6", 1))).expect_err("mark in V6").contains("index version 6 cannot carry guarded effects"));
+    assert!(Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":6", 1))).expect_err("mark in V6").contains("index version 6 cannot carry guarded effects"));
     // The mark is a row tag, and the row says what it qualifies.
     let found = query(&index, "--find", Some("a"))?;
     assert!(found.contains("Caller@0x100/ctx1 [analyzed, guarded-effects]") && found.contains("Plain@0x200/ctx1 [analyzed]"), "{found}");
@@ -1765,13 +1765,13 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     }
     // V14 marks each local access; an older snapshot cannot, and marks only the row.
     let text = String::from_utf8(wire(&delegated)).expect("UTF-8");
-    assert!(Index::read(Cursor::new(text.replacen("\"version\":14", "\"version\":13", 1))).expect_err("mark in V13").contains("guarded access"));
+    assert!(Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":13", 1))).expect_err("mark in V13").contains("guarded access"));
     // An unmarked local access of a guarded row is not labeled; in a V13
     // snapshot every local access of the row is.
     delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller").accesses[0].guarded = false;
     let unmarked = witnesses(&delegated, "--who-touches", "Pointer", WitnessOptions { all: true, ..Default::default() })?;
     assert!(unmarked.lines().any(|line| line.contains("witness=0x104/ctx0") && !line.contains("[guarded-effects")), "{unmarked}");
-    let v13 = Index::read(Cursor::new(String::from_utf8(wire(&delegated)).expect("UTF-8").replacen("\"version\":14", "\"version\":13", 1)))?;
+    let v13 = Index::read(Cursor::new(String::from_utf8(wire(&delegated)).expect("UTF-8").replacen(&format!("\"version\":{VERSION}"), "\"version\":13", 1)))?;
     let row_level = witnesses(&v13, "--who-touches", "Pointer", WitnessOptions { all: true, ..Default::default() })?;
     assert!(row_level.lines().any(|line| line.contains("witness=0x104/ctx0") && line.contains("[guarded-effects")), "{row_level}");
     // An older snapshot states the older contract wording: it still reads,
@@ -1782,7 +1782,7 @@ fn guarded_effects_need_their_version_and_their_contract() -> Result<(), String>
     assert!(rewritten.contains(whole::PRIVATE_STACK_VALUE_CONTRACT) && !rewritten.contains(whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT));
     let legacy = rewritten.replacen(whole::PRIVATE_STACK_VALUE_CONTRACT, whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT, 1);
     assert!(Index::read(Cursor::new(legacy.as_bytes())).expect_err("V13 with the older wording").contains("private-stack value contract"));
-    let old = Index::read(Cursor::new(legacy.replacen("\"version\":14", "\"version\":12", 1).as_bytes()))?;
+    let old = Index::read(Cursor::new(legacy.replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1).as_bytes()))?;
     assert_eq!(old.version, 12);
     Ok(())
 }
@@ -1808,7 +1808,7 @@ fn unknown_cause_sites_are_validated_shown_and_version_gated() -> Result<(), Str
     let function = query(&read, "--function", Some("Sited"))?;
     assert!(function.contains("sites: non_affine_address block 0 op 2 @0x104/ctx1; callee_rebase block 1 call/transfer @0x110/ctx1;"), "{function}");
     for (from, to, why) in [
-        ("\"version\":14", "\"version\":13", "cannot carry unknown cause sites"),
+        ("\"version\":15", "\"version\":13", "cannot carry unknown cause sites"),
         ("\"cause\":\"callee_rebase\"", "\"cause\":\"region_limit\"", "names a cause or site the row lacks"),
         ("\"block\":1", "\"block\":3", "names a cause or site the row lacks"),
         ("\"block\":0,\"op\":2", "\"block\":2,\"op\":2", "out of order"),
@@ -1829,7 +1829,7 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     let word = ReturnPlace { root: PlaceRoot::LoadedWord, base: 0x500, offset: 8, loaded_bits: 16, ..constant(0) };
     let mut getter = function(Pc(1, 0x100), "Getter", Vec::new());
     getter.return_origins = vec![ReturnOrigin { register: 0, places: vec![constant(0), word, loaded] }];
-    getter.return_remainders = vec![ReturnRemainder { register: 1, divisor: 2 }];
+    getter.return_remainders = vec![ReturnRemainder { register: 1, divisor: 2, scoped: None }];
     getter.declared = true;
     getter.blocks = 2;
     getter.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::Direct, source: Pc(1, 0x104), reads: Some(vec![0]), location: None }];
@@ -1863,12 +1863,12 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     let read = Index::read(Cursor::new(text.as_bytes()))?;
     assert_eq!(read.functions, index.functions);
     assert!(read.carries_return_places());
-    let old = Index::read(Cursor::new(text.replacen("\"version\":14", "\"version\":7", 1))).expect_err("places in V7");
+    let old = Index::read(Cursor::new(text.replacen(&format!("\"version\":{VERSION}"), "\"version\":7", 1))).expect_err("places in V7");
     assert!(old.contains("index version 7 cannot carry return origins or declared-body marks"), "{old}");
 
     let shown = query(&index, "--function", Some("Getter"))?;
     for line in ["    r0 points at one of:\n      null\n      the bv16 word loaded from 0x500 +0x8\n      the word loaded through [entry r0 +0x8]:bv32 +0x4\n",
-        "    r1 is an unsigned remainder by entry r2: below it wherever that is not zero\n",
+        "    exit(r1) <u entry(r2) when the entry divisor is nonzero (legacy; width and basis unavailable)\n",
         "  declared-contract: a function this one calls, directly or below, is analyzed as a body its project declares"]
     {
         assert!(shown.contains(line), "missing {line:?} in\n{shown}");
@@ -1879,7 +1879,7 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
         && shown.contains("  declared by the project, as evidence: firmware manual\n"), "{shown}");
     let stats = query(&index, "--stats", None)?;
     assert!(stats.contains("proved return origins: 1 functions, 1 registers holding an address at one of 3 described places")
-        && stats.contains("proved return remainders: 1 functions, 1 registers holding an unsigned remainder by an entry register")
+        && stats.contains("scoped remainder claims: 0 returns, 0 call-site discharges; 1 legacy returns without scope or basis")
         && stats.contains("checked against nothing): 2, of them 1 analyzed as their own declared body; 1 functions have")
         && stats.contains("declared bodies (1): 0x200/ctx1\n") && !stats.contains("firmware manual"), "{stats}");
 
@@ -1899,7 +1899,7 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     // A loaded root names the width of its load; no other root has one.
     rejects(&|bad| bad.functions[0].return_origins[0].places[1].loaded_bits = 0, "inconsistent return origin");
     rejects(&|bad| if let Some(cell) = &mut bad.functions[0].return_origins[0].places[2].through { cell.loaded_bits = 32 }, "inconsistent return origin");
-    rejects(&|bad| bad.functions[0].return_remainders.push(ReturnRemainder { register: 1, divisor: 3 }), "not one entry per register");
+    rejects(&|bad| bad.functions[0].return_remainders.push(ReturnRemainder { register: 1, divisor: 3, scoped: None }), "not one entry per register");
     Ok(())
 }
 
@@ -1908,7 +1908,7 @@ fn v12_distinguishes_proof_receipt_provenance_from_declarations() -> Result<(), 
     let mut index = make_index();
     index.functions.push(function(Pc(1, 0x100), "leaf", vec![]));
     let downgrade = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8")
-        .replacen("\"version\":14", "\"version\":11", 1);
+        .replacen(&format!("\"version\":{VERSION}"), "\"version\":11", 1);
     let old = Index::read(downgrade(&index).as_bytes())?;
     assert_eq!(old.version, 11);
     assert!(!old.carries_proved_receipts());
@@ -1946,7 +1946,7 @@ fn v13_range_specialization_marks_only_call_site_evidence() -> Result<(), String
     let mut index = make_index();
     index.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new())];
     let downgrade = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8 index")
-        .replacen("\"version\":14", "\"version\":12", 1);
+        .replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1);
     let old = Index::read(downgrade(&index).as_bytes())?;
     assert!(!old.carries_flag("range-specialized-effects") && !old.functions[0].effects.range_specialized);
 
@@ -1975,7 +1975,7 @@ fn v13_regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> R
     f.regular_accesses.push(RegularAccess { write: true, bits: 16, place });
     index.functions.push(f);
     let current = String::from_utf8(wire(&index)).expect("UTF-8");
-    let v12 = |text: &str| text.replacen("\"version\":14", "\"version\":12", 1);
+    let v12 = |text: &str| text.replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1);
     assert!(Index::read(v12(&current).as_bytes()).expect_err("V12 cannot carry regular accesses").contains("regular-path accesses"));
     let round_trip = Index::read(current.as_bytes())?;
     assert!(round_trip.carries_repeated_links());
@@ -2010,7 +2010,7 @@ fn out_writes_require_v13_and_a_valid_postcondition() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(function(Pc(1, 0x100), "fill", vec![]));
     let old = |index: &Index| String::from_utf8(wire(index)).expect("UTF-8")
-        .replacen("\"version\":14", "\"version\":12", 1);
+        .replacen(&format!("\"version\":{VERSION}"), "\"version\":12", 1);
     let v12 = Index::read(old(&index).as_bytes())?;
     assert!(!v12.carries_out_writes());
     assert!(v12.functions[0].out_writes.is_empty());

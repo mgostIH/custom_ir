@@ -117,3 +117,53 @@ fn item_hold_effect_exact_receipt_composes_into_real_caller() -> Result<()> {
     assert!(out.contains("Erased callee windows: no access"), "{out}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the reference paired ELF and ROM in POKEEMERALD_DIR"]
+fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checksum() -> Result<()> {
+    use ir_analysis::{
+        Pc,
+        project::contracts::{CalleeContract, DeclaredMemory, DeclaredReturn, DECLARED_CALLEE_CONTRACTS},
+        value::{RemainderTransport, RemainderTrust},
+    };
+    let checkout = PathBuf::from(std::env::var("POKEEMERALD_DIR")?);
+    let rom = fs::read(checkout.join("pokeemerald.gba"))?;
+    let elf_bytes = fs::read(checkout.join("pokeemerald.elf"))?;
+    let elf = gba_image::parse_elf(&elf_bytes)?;
+    let helper = elf.symbol_by_name("__umodsi3").ok_or("missing remainder helper")?.address();
+    let entry = Pc(if helper & 1 == 0 { arch_gba::ARM.0 } else { arch_gba::THUMB.0 }, helper & !1);
+    let sha1: String = arch_common::image_sha1(&rom).iter().map(|byte| format!("{byte:02x}")).collect();
+    let root = Scratch(std::env::temp_dir().join(format!("emerald-remainder-{}", std::process::id())));
+    fs::create_dir(&root.0)?;
+    fs::create_dir(root.0.join("facts"))?;
+    fs::write(root.0.join("manifest.json"), serde_json::to_vec(&json!({
+        "version": 1, "sha1": sha1, "isa": "gba", "abi": "aapcs", "contracts": [DECLARED_CALLEE_CONTRACTS],
+    }))?)?;
+    fs::write(root.0.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
+        address: entry, evidence: "AAPCS unsigned remainder on normal return, with a nonzero entry divisor".into(),
+        reads: vec![0, 1], writes: vec![0, 1, 2, 3, 12, arch_gba::N.0, arch_gba::Z.0, arch_gba::C.0, arch_gba::V.0],
+        must_write: vec![0], memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown,
+        returns: vec![DeclaredReturn { register: 0, max: None, remainder_by: Some(1) }],
+        noreturn: false,
+    })?)?;
+    let out = root.0.join("emerald.index");
+    let run = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["inspect", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
+            "--symbol", "CalculateBoxMonChecksum", "--project", path(&root.0), "--max-functions", "64",
+            "--index-all", "--index-out", path(&out)]).output()?;
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let index = ir_index::Index::read(fs::read(out)?.as_slice())?;
+    let leaf = index.functions.iter().find(|row| row.entry == entry).ok_or("no remainder helper row")?;
+    let [claim] = leaf.return_remainders.as_slice() else { return Err("missing scoped return claim".into()) };
+    let scoped = claim.scoped.as_ref().ok_or("missing return scope")?;
+    assert_eq!((claim.register, claim.divisor, scoped.bits), (0, 1, 32));
+    assert_eq!(scoped.basis.trust, RemainderTrust::DeclaredContract);
+    assert_eq!(scoped.basis.transport, RemainderTransport::Local);
+    let row = |name| index.functions.iter().find(|row| row.name == name);
+    let nature = row("GetNatureFromPersonality").ok_or("missing nature caller row")?;
+    assert!(nature.remainder_uses.iter().any(|site| site.callee == entry && site.claim.scoped == *scoped), "{nature:?}");
+    assert_eq!(nature.returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((0, 24)));
+    let checksum = row("CalculateBoxMonChecksum").ok_or("missing checksum row")?;
+    assert!(checksum.failure.is_none() && checksum.return_remainders.is_empty(), "{checksum:?}");
+    Ok(())
+}

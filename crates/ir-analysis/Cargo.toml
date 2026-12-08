@@ -7,7 +7,7 @@ edition.workspace = true
 arch-common = { path = "../lifters/arch-common" }
 ir-core = { path = "../ir-core" }
 ir-passes = { path = "../ir-passes" }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 
 [dev-dependencies]
