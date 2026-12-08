@@ -235,11 +235,17 @@ impl Executable {
                 .ok_or_else(|| format!("dynamic symbol {index} is outside the loaded image"))?;
             let field = |range: std::ops::Range<usize>| entry[range].iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte));
             let (name, info, section) = (field(0..4), entry[4], field(6..8));
+            // A name is its bytes up to a terminating NUL inside the string table.
             let name = strtab.zip(strsz).filter(|&(_, size)| name < size)
-                .and_then(|(at, size)| Some(self.bytes(at.checked_add(name)?)?.iter().take((size - name) as usize).take_while(|&&b| b != 0).copied().collect::<Vec<_>>()))
-                .ok_or_else(|| format!("dynamic symbol {index} has no name in the string table"))?;
+                .and_then(|(at, size)| {
+                    let bytes = self.bytes(at.checked_add(name)?)?;
+                    let bytes = bytes.get(..usize::try_from(size - name).ok()?.min(bytes.len()))?;
+                    bytes.get(..bytes.iter().position(|&b| b == 0)?)
+                })
+                .ok_or_else(|| format!("dynamic symbol {index} has no terminated name in the string table"))?;
+            let name = std::str::from_utf8(name).map_err(|_| format!("dynamic symbol {index} has a name that is not UTF-8"))?;
             Ok(Some(DynamicSymbol {
-                name: String::from_utf8_lossy(&name).into_owned(),
+                name: name.to_owned(),
                 undefined: section == u64::from(elf::SHN_UNDEF.0),
                 weak: info >> 4 == elf::STB_WEAK.0,
                 indirect: info & 0xf == elf::STT_GNU_IFUNC.0,
@@ -302,29 +308,33 @@ impl Executable {
         // to the link-time address the slot holds.
         if let Some((at, count)) = relr {
             let mut next = None;
-            let mut relative = Vec::new();
             for n in 0..count {
                 let entry = self.word(at.wrapping_add(8 * n)).ok_or("a packed relocation table is outside the loaded image")?;
                 if entry & 1 == 0 {
                     let slot = base.wrapping_add(entry);
-                    relative.push(slot);
+                    self.relative(slot)?;
                     next = Some(slot.wrapping_add(8));
                 } else {
                     let start = next.ok_or("a packed relocation bitmap precedes its first address")?;
-                    relative.extend((1..64).filter(|bit| entry >> bit & 1 == 1).map(|bit| start.wrapping_add((bit - 1) * 8)));
+                    for bit in (1..64).filter(|bit| entry >> bit & 1 == 1) {
+                        self.relative(start.wrapping_add((bit - 1) * 8))?;
+                    }
                     next = Some(start.wrapping_add(63 * 8));
                 }
-            }
-            for slot in relative {
-                let value = self.word(slot).map(|link| base.wrapping_add(link));
-                if !value.is_some_and(|value| self.write(slot, value)) {
-                    return Err(format!("packed relocation slot {slot:#x} is outside the loaded image"));
-                }
-                self.relocated += 1;
             }
         }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
         Ok((holes, slots))
+    }
+
+    /// Add the base to the link-time address the slot at `slot` holds.
+    fn relative(&mut self, slot: u64) -> Result<(), String> {
+        let value = self.word(slot).map(|link| self.base.wrapping_add(link));
+        if !value.is_some_and(|value| self.write(slot, value)) {
+            return Err(format!("packed relocation slot {slot:#x} is outside the loaded image"));
+        }
+        self.relocated += 1;
+        Ok(())
     }
 
     /// Name each procedure linkage stub `NAME@plt`: a `jmp` through the
@@ -663,6 +673,11 @@ mod tests {
         assert_eq!((holes, slots.len(), loaded.word(BASE + 0x320)), (vec![(BASE + 0x320, BASE + 0x328)], 0, Some(0)));
         let mut unknown = image(&rela(u64::from(elf::R_X86_64_PC32.0)), &[(0x418, &symbol), (0x480, b"\0f\0")]);
         assert!(unknown.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("PC32").contains("not modeled"));
+        // A name must end inside the string table, and be UTF-8: names key the imports.
+        let mut unterminated = image(&rela(u64::from(elf::R_X86_64_GLOB_DAT.0)), &[(0x418, &symbol), (0x480, b"\0ff")]);
+        assert!(unterminated.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("no NUL").contains("no terminated name"));
+        let mut binary = image(&rela(u64::from(elf::R_X86_64_GLOB_DAT.0)), &[(0x418, &symbol), (0x480, b"\0\xff\0")]);
+        assert!(binary.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("not UTF-8").contains("not UTF-8"));
         let mut rel = image(&tags(&[(elf::DT_REL, 0x600), (elf::DT_RELSZ, 16)]), &[]);
         assert!(rel.relocate(Some((BASE + 0x100, 0x100)), BASE + 0x1000).expect_err("REL").contains("REL relocation tables"));
         Ok(())

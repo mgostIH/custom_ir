@@ -563,6 +563,7 @@ unknown_causes! {
     ExportTruncation => "export_truncation",
     StatefulReceipt => "stateful_receipt",
     LinkMode => "link_mode",
+    ModeFixedReturn => "mode_fixed_return",
 }
 
 /// A fixed-size set, serialized in enum order without duplicating names.
@@ -2789,12 +2790,30 @@ struct Group {
     width: Width,
 }
 
-/// The span of bytes a region may touch, `[low, high)` from its group's
-/// anchor (a global's address, any other base's displacement), and whether
-/// it touches every byte of it: only for a natively summed region with at
-/// most a bounded index, spanning at most [`MAX_BOUNDED_SPAN`] bytes. A
-/// global's bytes never wrap past the top of its address space.
-fn extent(region: &MemoryRegion) -> Option<(Group, i128, i128, bool)> {
+/// Where a region's elements may start, `[first, last]` from its group's
+/// anchor (a global's address, any other base's displacement), and their
+/// width in bytes: only for a natively summed region with at most a bounded
+/// index whose bytes span at most [`MAX_BOUNDED_SPAN`]. A global's bytes
+/// never pass the top of its address space; others' anchors stay within
+/// 2^65 of zero, so any two spans compare without overflow.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    group: Group,
+    first: i128,
+    last: i128,
+    bytes: i128,
+    /// Every start from `first` to `last` is an element's.
+    contiguous: bool,
+}
+
+impl Span {
+    /// Every element of `other` is one of these, or lies inside one.
+    fn holds(self, other: Self) -> bool {
+        self.contiguous && self.bytes >= other.bytes && self.first <= other.first && other.last <= self.last
+    }
+}
+
+fn extent(region: &MemoryRegion) -> Option<Span> {
     if region.arithmetic != AddressArithmetic::Native {
         return None;
     }
@@ -2804,102 +2823,106 @@ fn extent(region: &MemoryRegion) -> Option<(Group, i128, i128, bool)> {
         base @ (RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_) | RegionBase::LoadedFrom(_)) =>
             (Group { base: Some(base), width: region.address_width }, i128::from(region.offset)),
     };
-    let (low, high, dense) = match region.stride {
+    let (first, last, contiguous) = match region.stride {
         None => (anchor, anchor, true),
-        Some(Stride { step, index_bounds: Some((first, last)) }) => {
+        Some(Stride { step, index_bounds: Some((low, high)) }) => {
             let at = |index: u64| i128::from(step).checked_mul(i128::from(index))?.checked_add(anchor);
-            let (a, b) = (at(first)?, at(last)?);
-            // Elements no farther apart than their width leave no gap.
-            (a.min(b), a.max(b), first == last || i128::from(step.unsigned_abs()) <= bytes)
+            let (a, b) = (at(low)?, at(high)?);
+            (a.min(b), a.max(b), low == high || step.unsigned_abs() == 1)
         }
         Some(Stride { index_bounds: None, .. }) => return None,
     };
-    let end = high.checked_add(bytes)?;
-    if end.checked_sub(low)? - 1 > i128::from(MAX_BOUNDED_SPAN) {
+    let reach = 1i128 << 65;
+    if first < -reach || last > reach || last + bytes - first - 1 > i128::from(MAX_BOUNDED_SPAN) {
         return None;
     }
     let top = 1i128 << region.address_width.bits();
-    (group.base.is_some() || (low >= 0 && end <= top)).then_some((group, low, end, dense))
+    (group.base.is_some() || (first >= 0 && last + bytes <= top)).then_some(Span { group, first, last, bytes, contiguous })
 }
 
-/// One step-one range of bytes `[low, high)` of `group`, as a region; `None`
-/// past [`MAX_BOUNDED_SPAN`].
-fn hull(group: Group, low: i128, high: i128) -> Option<MemoryRegion> {
-    let last = u64::try_from(high - low - 1).ok().filter(|&last| last <= MAX_BOUNDED_SPAN)?;
+/// Elements of `bytes` bytes starting at every byte from `first` to `last`
+/// of `group`: a region holding each element of every span merged into it,
+/// at its own start and width, also where its address wraps. `None` past
+/// [`MAX_BOUNDED_SPAN`].
+fn hull(group: Group, first: i128, last: i128, bytes: i128) -> Option<MemoryRegion> {
+    let count = u64::try_from(last - first).ok().filter(|&count| count <= MAX_BOUNDED_SPAN)?;
+    let width = Width::new(u16::try_from(bytes * 8).ok()?)?;
     let (base, offset) = match group.base {
-        None => (RegionBase::Global(u64::try_from(low).ok()?), 0),
-        Some(base) => (base, i64::try_from(low).ok()?),
+        None => (RegionBase::Global(u64::try_from(first).ok()?), 0),
+        Some(base) => (base, i64::try_from(first).ok()?),
     };
     Some(MemoryRegion {
-        base, offset, arithmetic: AddressArithmetic::Native, address_width: group.width, width: Width::B8,
-        stride: (last != 0).then_some(Stride { step: 1, index_bounds: Some((0, last)) }),
+        base, offset, arithmetic: AddressArithmetic::Native, address_width: group.width, width,
+        stride: (count != 0).then_some(Stride { step: 1, index_bounds: Some((0, count)) }),
     })
 }
 
 /// Place `region` in a set at its size limit without growing it: `false`
-/// when it is there or a region touching every byte of a span holds its
-/// span, `true` when the nearest region of its group (the smallest hull,
-/// then the first in order) became a step-one hull of both; `None` when
-/// neither is possible.
+/// when it is there or a region holds each of its elements, `true` when the
+/// nearest region of its group (the smallest hull, then the first in order)
+/// became a hull of both; `None` when neither is possible.
 fn absorb(regions: &mut BTreeSet<MemoryRegion>, region: MemoryRegion) -> Option<bool> {
-    let (group, low, high, _) = extent(&region)?;
-    let mut best: Option<(i128, MemoryRegion, i128, i128)> = None;
+    let span = extent(&region)?;
+    let mut best: Option<(i128, MemoryRegion, i128, i128, i128)> = None;
     for &other in regions.iter() {
-        let Some((other_group, other_low, other_high, dense)) = extent(&other).filter(|(g, ..)| *g == group) else { continue };
-        if other == region || dense && other_low <= low && high <= other_high {
+        let Some(held) = extent(&other).filter(|held| held.group == span.group) else { continue };
+        if other == region || held.holds(span) {
             return Some(false);
         }
-        let (start, end) = (low.min(other_low), high.max(other_high));
-        if end - start - 1 <= i128::from(MAX_BOUNDED_SPAN) && best.is_none_or(|(span, ..)| end - start < span) {
-            debug_assert_eq!(other_group, group);
-            best = Some((end - start, other, start, end));
+        let (first, last, bytes) = (span.first.min(held.first), span.last.max(held.last), span.bytes.max(held.bytes));
+        if last + bytes - first - 1 <= i128::from(MAX_BOUNDED_SPAN) && best.is_none_or(|(size, ..)| last + bytes - first < size) {
+            best = Some((last + bytes - first, other, first, last, bytes));
         }
     }
-    let (_, other, start, end) = best?;
-    let merged = hull(group, start, end)?;
+    let (_, other, first, last, bytes) = best?;
+    let merged = hull(span.group, first, last, bytes)?;
     regions.remove(&other);
     regions.insert(merged);
     Some(true)
 }
 
-/// At most `limit` regions holding every byte `regions` may touch: groups'
-/// nearby regions merged into step-one hulls, the smallest gaps first,
+/// At most `limit` regions holding each element of `regions`: groups'
+/// nearby regions merged into hulls ([`hull`]), the smallest gaps first,
 /// within [`MAX_BOUNDED_SPAN`]. A region with no bounded extent is kept as
 /// it is. `None` when no merging fits the limit.
 fn coalesce(regions: &BTreeSet<MemoryRegion>, limit: usize) -> Option<BTreeSet<MemoryRegion>> {
     let mut kept = BTreeSet::new();
-    let mut groups: BTreeMap<Group, Vec<(i128, i128, MemoryRegion)>> = BTreeMap::new();
+    let mut groups: BTreeMap<Group, Vec<(i128, i128, i128, MemoryRegion)>> = BTreeMap::new();
     for &region in regions {
         match extent(&region) {
-            Some((group, low, high, _)) => groups.entry(group).or_default().push((low, high, region)),
+            Some(span) => groups.entry(span.group).or_default().push((span.first, span.last, span.bytes, region)),
             None => { kept.insert(region); }
         }
     }
     for members in groups.values_mut() {
         members.sort_unstable();
     }
+    // A cluster: its first and last element start, widest element, and its region if it has one member.
+    type Cluster = (i128, i128, i128, Option<MemoryRegion>);
     // Merging every gap up to `gap` (and within the span cap), group by group.
-    let merge = |gap: i128| -> Vec<(Group, i128, i128, Option<MemoryRegion>)> {
+    let merge = |gap: i128| -> Vec<(Group, Cluster)> {
         let mut clusters = Vec::new();
         for (&group, members) in &groups {
-            let mut current: Option<(i128, i128, Option<MemoryRegion>)> = None;
-            for &(low, high, region) in members {
+            let mut current: Option<Cluster> = None;
+            for &(first, last, bytes, region) in members {
                 current = match current {
-                    Some((start, end, _)) if low - end <= gap && high.max(end) - start - 1 <= i128::from(MAX_BOUNDED_SPAN) => {
-                        Some((start, end.max(high), None))
+                    Some((start, end, wide, _)) if first - (end + wide) <= gap
+                        && end.max(last) + wide.max(bytes) - start - 1 <= i128::from(MAX_BOUNDED_SPAN) =>
+                    {
+                        Some((start, end.max(last), wide.max(bytes), None))
                     }
                     previous => {
-                        clusters.extend(previous.map(|(start, end, single)| (group, start, end, single)));
-                        Some((low, high, Some(region)))
+                        clusters.extend(previous.map(|cluster| (group, cluster)));
+                        Some((first, last, bytes, Some(region)))
                     }
                 };
             }
-            clusters.extend(current.map(|(start, end, single)| (group, start, end, single)));
+            clusters.extend(current.map(|cluster| (group, cluster)));
         }
         clusters
     };
     let mut gaps: Vec<i128> = groups.values()
-        .flat_map(|members| members.windows(2).map(|pair| pair[1].0 - pair[0].1)).collect();
+        .flat_map(|members| members.windows(2).map(|pair| pair[1].0 - (pair[0].1 + pair[0].2))).collect();
     gaps.sort_unstable();
     gaps.dedup();
     let fits = |gap: i128| kept.len() + merge(gap).len() <= limit;
@@ -2908,10 +2931,10 @@ fn coalesce(regions: &BTreeSet<MemoryRegion>, limit: usize) -> Option<BTreeSet<M
     if kept.len() + clusters.len() > limit {
         return None;
     }
-    for (group, low, high, single) in clusters {
+    for (group, (first, last, bytes, single)) in clusters {
         kept.insert(match single {
             Some(region) => region,
-            None => hull(group, low, high)?,
+            None => hull(group, first, last, bytes)?,
         });
     }
     Some(kept)
@@ -3707,7 +3730,7 @@ fn summarize_impl<'a>(
             e.unresolved_indirect = true;
             e.unknown_memory_read = true;
             e.unknown_memory_write = true;
-            e.unknown_causes.both(UnknownCause::LinkMode);
+            e.unknown_causes.both(UnknownCause::ModeFixedReturn);
         }
     }
     Ok(Run { effects: functions.keys().copied().zip(effects).collect(), calls, components, component })
@@ -3784,6 +3807,26 @@ mod tests {
         regions.iter().flat_map(bytes).collect()
     }
 
+    /// Each element's start (modulo the address width) and width in bytes:
+    /// an access is held by an element at its start at least as wide, even
+    /// where its bytes pass the top of the address space.
+    fn elements(region: &MemoryRegion) -> Vec<(Option<RegionBase>, u64, u64)> {
+        let width = u64::from(region.width.bits().div_ceil(8));
+        let single = MemoryRegion { width: Width::B8, ..*region };
+        // A one-byte region's bytes are its element starts.
+        bytes(&single).into_iter().map(|(key, start)| (key, start, width)).collect()
+    }
+
+    /// Whether `regions` hold every element of each of `of`.
+    fn holds_elements<'a>(regions: &BTreeSet<MemoryRegion>, of: impl IntoIterator<Item = &'a MemoryRegion>) -> bool {
+        let mut held = BTreeMap::new();
+        for (key, start, width) in regions.iter().flat_map(elements) {
+            let widest = held.entry((key, start)).or_insert(width);
+            *widest = (*widest).max(width);
+        }
+        of.into_iter().flat_map(elements).all(|(key, start, width)| held.get(&(key, start)).is_some_and(|&w| w >= width))
+    }
+
     /// Round 16: merged hulls hold every byte of what they replace, fit the
     /// limit, and never merge across the top of a global address space;
     /// absorbing a covered region changes nothing.
@@ -3818,6 +3861,7 @@ mod tests {
                 merged_rounds += 1;
                 assert!(merged.len() <= limit, "round {round}: {} regions over {limit}", merged.len());
                 assert!(before.is_subset(&covered(&merged)), "round {round}: a hull lost a byte");
+                assert!(holds_elements(&merged, &regions), "round {round}: a hull lost an element");
                 for region in &merged {
                     if let RegionBase::Global(address) = region.base && region.stride.is_some() && !regions.contains(region) {
                         // A hull never wraps past the top of the address space.
@@ -3838,14 +3882,15 @@ mod tests {
                 insert_bounded(&mut full, &mut unknown, &mut causes, Some(shifted), (limit, true), UnknownCause::CalleeRebase);
                 let after = covered(&full);
                 assert!(full.len() <= limit && before.is_subset(&after), "round {round}: absorbing lost a byte");
-                assert!(unknown || bytes(&shifted).is_subset(&after), "round {round}: {shifted:?} neither held nor unknown");
+                assert!(unknown || bytes(&shifted).is_subset(&after) && holds_elements(&full, [&shifted]), "round {round}: {shifted:?} neither held nor unknown");
+                assert!(holds_elements(&full, &regions), "round {round}: absorbing lost an element");
             }
         }
         assert!(merged_rounds >= 16, "only {merged_rounds} rounds merged");
         // A region that would wrap has no extent and merges with nothing.
         let top = MemoryRegion { base: RegionBase::Global(0xffff_fffe), offset: 0, arithmetic: AddressArithmetic::Native,
             address_width: Width::B32, width: Width::B32, stride: None };
-        assert_eq!(extent(&top), None);
+        assert!(extent(&top).is_none());
     }
 
     /// The link-mode coverage a caller imports includes an export cut.
@@ -3877,6 +3922,13 @@ mod tests {
         // Past the span cap of every neighbor: unknown, as before.
         assert!(insert_bounded(&mut regions, &mut unknown, &mut causes, Some(at(0x0400_0000)), (2, true), UnknownCause::CalleeRebase));
         assert!(unknown && causes.contains(UnknownCause::RegionLimit));
+        // A hull keeps its widest member's width: a word near the top of the
+        // address space keeps its bytes past the top once rebased there.
+        let word = |offset| MemoryRegion { base: RegionBase::Register(RegId(0)), offset, arithmetic: AddressArithmetic::Native,
+            address_width: Width::B32, width: Width::B32, stride: None };
+        let merged = coalesce(&BTreeSet::from([word(0), word(8)]), 1).expect("one hull");
+        assert_eq!(merged.iter().map(|r| (r.width, r.stride)).collect::<Vec<_>>(),
+            [(Width::B32, Some(Stride { step: 1, index_bounds: Some((0, 8)) }))]);
         // A sparse element sequence does not hold the bytes between its elements.
         let sparse = MemoryRegion { width: Width::B8, stride: Some(Stride { step: 4, index_bounds: Some((0, 1)) }), ..at(0x0500_0000) };
         let mut gapped = BTreeSet::from([sparse, at(0x0300_0000)]);
@@ -3887,7 +3939,11 @@ mod tests {
         // Bounded indices spanning more than a hull may are left as they are, without overflow.
         let wide = |step| MemoryRegion { base: RegionBase::Register(RegId(0)), offset: 0, arithmetic: AddressArithmetic::Native,
             address_width: Width::B64, width: Width::B8, stride: Some(Stride { step, index_bounds: Some((1 << 63, u64::MAX)) }) };
-        assert_eq!((extent(&wide(i64::MIN)), extent(&wide(1 << 62))), (None, None));
+        assert!(extent(&wide(i64::MIN)).is_none() && extent(&wide(1 << 62)).is_none());
+        // Two one-element regions far apart on one base compare without overflow.
+        let far = |step| MemoryRegion { stride: Some(Stride { step, index_bounds: Some((u64::MAX, u64::MAX)) }), ..wide(step) };
+        let mut apart = BTreeSet::from([far(i64::MIN)]);
+        assert_eq!(absorb(&mut apart, far(1 << 62)), None);
         let mut huge = BTreeSet::from([wide(i64::MIN), wide(1 << 62)]);
         assert_eq!(absorb(&mut huge, wide(3)), None);
         assert_eq!(coalesce(&huge, 1), None);

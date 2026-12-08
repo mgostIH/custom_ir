@@ -75,13 +75,10 @@ fn memory(index: &Index, names: &Names<'_>, callers: &[Vec<usize>], write: bool,
             here.remove(UnknownCause::ExportTruncation);
             covered[root].union(here);
         }
-        // A row that returns in one link mode publishes `link_mode` for callers that do not
-        // establish it; those record the cause themselves. Where a call establishing the mode
-        // still imports unknowns, every cause of the row (a nested `link_mode` too) reaches it.
+        // A row that returns in one link mode is unknown for callers that do not establish
+        // it (`mode_fixed_return`); those record `link_mode` themselves.
         let mut inherited = causes;
-        if row.effects_mode.is_some_and(|mode| !if write { mode.unknown_write } else { mode.unknown_read }) {
-            inherited.remove(UnknownCause::LinkMode);
-        }
+        inherited.remove(UnknownCause::ModeFixedReturn);
         if !inherited.is_empty() {
             pending.extend(callers[root].iter().copied().filter(|&caller| {
                 imported[caller] && std::mem::replace(&mut seen[caller], mark) != mark

@@ -528,13 +528,13 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[L
     covers_from(region, base, address)
 }
 
-/// Does a region cover every byte of this concrete access? Exactly as
-/// [`covers`], or as a sequence of single bytes holding each byte of it (the
-/// form of a merged hull). A load that roots a pointer chain is matched exactly.
+/// Does a region cover this concrete access? Exactly as [`covers`], or by a
+/// wider element starting where the access starts (a merged hull's elements
+/// start at every byte, at its widest member's width). A load that roots a
+/// pointer chain is matched exactly.
 fn covers_bytes(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[Load], address: u64, width: Width) -> bool {
     covers(region, entry, stack_pointer, loads, address, width)
-        || region.width == Width::B8 && width != Width::B8 && (0..u64::from(width.bits().div_ceil(8)))
-            .all(|byte| covers(region, entry, stack_pointer, loads, address.wrapping_add(byte), Width::B8))
+        || region.width.bits() > width.bits() && covers(&MemoryRegion { width, ..*region }, entry, stack_pointer, loads, address, width)
 }
 
 /// The word a load read, sign-extended to the address width of `region`.

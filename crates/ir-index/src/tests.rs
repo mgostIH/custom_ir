@@ -81,10 +81,10 @@ fn unknown_causes_deduplicate_cycles_diamonds_and_overlapping_roots() -> Result<
     Ok(())
 }
 
-/// Round 16: a link-mode-fixed callee blocks only the calls that do not
-/// establish its mode (which record `link_mode` themselves); a caller that
-/// establishes it imports the mode's coverage, and a real cause under the
-/// callee still reaches it.
+/// Round 16: a link-mode-fixed callee (`mode_fixed_return`) blocks only the
+/// calls that do not establish its mode, which record `link_mode`
+/// themselves; a caller that establishes it imports the mode's coverage, and
+/// a real cause under the callee, a nested `link_mode` too, still reaches it.
 #[test]
 fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     let pcs = [Pc(1, 0x100), Pc(1, 0x200), Pc(1, 0x300), Pc(1, 0x400), Pc(1, 0x500)];
@@ -100,23 +100,25 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     }
     // `fixed` is closed at a call that establishes link bit 1.
     index.functions[0].effects_mode = Some(LinkModeEffects { bit: true, ..LinkModeEffects::default() });
-    index.functions[0].unknown_causes.write.insert(UnknownCause::LinkMode);
+    index.functions[0].unknown_causes.write.insert(UnknownCause::ModeFixedReturn);
     // `matched` is unknown for its own reason; `mismatched` records the cause.
     index.functions[1].unknown_causes.write.insert(UnknownCause::NonAffineAddress);
     index.functions[2].unknown_causes.write.insert(UnknownCause::LinkMode);
     // `leaky` returns in one mode too, and stays unknown when the mode is established.
     index.functions[4].effects_mode = Some(LinkModeEffects { bit: true, unknown_write: true, ..LinkModeEffects::default() });
-    index.functions[4].unknown_causes.write.insert(UnknownCause::LinkMode);
-    index.functions[4].unknown_causes.write.insert(UnknownCause::UnresolvedTransfer);
+    for cause in [UnknownCause::ModeFixedReturn, UnknownCause::LinkMode, UnknownCause::UnresolvedTransfer] {
+        index.functions[4].unknown_causes.write.insert(cause);
+    }
     for (from, to) in [(1, 0), (2, 0), (3, 2), (1, 4)] {
         index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None });
     }
     let report = query(&index, "--unknown-causes", None)?;
-    // `leaky` stays unknown at a call that establishes its mode: all its causes,
-    // its own `link_mode` (from a nested call) too, reach `matched`.
+    // `leaky` stays unknown at a call that establishes its mode: its nested
+    // `link_mode` and its other causes reach `matched`; its own publication does not.
     for line in ["Unknown writes: 5 blocked functions (0 whose analysis failed, 0 unattributed)",
-        "link_mode: 5 distinct consumers", "fixed@0x100/ctx1: link_mode (1 consumers)", "mismatched@0x300/ctx1: link_mode (2 consumers)",
-        "leaky@0x500/ctx1: unresolved_transfer (2 consumers)", "leaky@0x500/ctx1: link_mode (2 consumers)"]
+        "link_mode: 4 distinct consumers", "mode_fixed_return: 2 distinct consumers", "fixed@0x100/ctx1: mode_fixed_return (1 consumers)",
+        "mismatched@0x300/ctx1: link_mode (2 consumers)", "leaky@0x500/ctx1: unresolved_transfer (2 consumers)",
+        "leaky@0x500/ctx1: link_mode (2 consumers)", "leaky@0x500/ctx1: mode_fixed_return (1 consumers)"]
     {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }

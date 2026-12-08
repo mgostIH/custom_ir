@@ -1930,9 +1930,9 @@ fn many_words(extra: &str) -> Result<Module, String> {
     module(&[(LEAF_A, leaf), (MID, caller.into())])
 }
 
-/// Round 16: a caller imports the leaf's words as one merged hull of bytes;
-/// the verdict accepts each word by its bytes, and still catches a store the
-/// hull does not hold.
+/// Round 16: a caller imports the leaf's words as one merged hull, words
+/// starting at every byte; the verdict accepts each word at its start, and
+/// catches the caller's own summary once its hull stops short of one.
 #[test]
 fn merged_hull_controls() -> Result<(), String> {
     let original = many_words("")?;
@@ -1940,11 +1940,15 @@ fn merged_hull_controls() -> Result<(), String> {
     let facts = facts(&original, &AAPCS)?;
     let caller = &published.effects[&at(MID)];
     assert!(!caller.unknown_memory_write, "{caller:?}");
-    assert!(caller.memory_writes.iter().any(|region| region.width == Width::B8 && region.stride.is_some_and(|s| s.step == 1)), "{caller:?}");
+    let hull = *caller.memory_writes.iter().find(|region| region.stride.is_some_and(|s| s.step == 1)).ok_or("no hull")?;
+    assert_eq!((hull.width, hull.stride), (Width::B32, Some(Stride { step: 1, index_bounds: Some((0, 0x400)) })), "{caller:?}");
     assert_eq!(violation_of((&facts, Some(&published)), &original), None);
-    let far = many_words("    write_mem[bv32, le, align=4] 50331648:bv32, 7:bv32\n")?;
-    let error = violation_of((&facts, Some(&published)), &far).ok_or("a store outside the hull survived")?;
-    assert!(error.contains("omits the write of 0x3000000"), "{error}");
+    let mut short = published.clone();
+    let writes = &mut short.effects.get_mut(&at(MID)).ok_or("caller summary")?.memory_writes;
+    writes.remove(&hull);
+    writes.insert(MemoryRegion { stride: Some(Stride { step: 1, index_bounds: Some((0, 0x3ff)) }), ..hull });
+    let error = violation_of((&facts, Some(&short)), &original).ok_or("a hull short of the last word survived")?;
+    assert!(error.contains(&format!("{:?} omits the write of 0x2000400", at(MID))) && error.contains("index summary"), "{error}");
     Ok(())
 }
 

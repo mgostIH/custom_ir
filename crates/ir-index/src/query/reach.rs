@@ -194,19 +194,17 @@ impl Index {
                 unlisted.entry[0], unlisted.entry[1], unlisted.frame[0], unlisted.frame[1], unlisted.other[0], unlisted.other[1])?;
         }
         if self.carries_unknown_causes() {
-            for (direction, unknown, pick, write) in [
-                ("reads", root.effects.unknown_read, (|f: &FunctionSummary| f.unknown_causes.read) as fn(&FunctionSummary) -> CauseSet, false),
-                ("writes", root.effects.unknown_write, |f| f.unknown_causes.write, true),
+            for (direction, unknown, pick) in [
+                ("reads", root.effects.unknown_read, (|f: &FunctionSummary| f.unknown_causes.read) as fn(&FunctionSummary) -> CauseSet),
+                ("writes", root.effects.unknown_write, |f| f.unknown_causes.write),
             ] {
                 if !unknown { continue; }
                 // Where the unknown effect enters: functions of the subtree that record a local cause.
-                // A call that does not establish a callee's link mode records the cause itself;
-                // one that does imports the mode's coverage.
+                // A call that does not establish a callee's link mode records `link_mode` itself.
                 let mut by_cause = BTreeMap::<UnknownCause, Vec<Pc>>::new();
                 for &(pc, f, _) in &tree.order {
-                    let closed = f.effects_mode.is_some_and(|mode| !if write { mode.unknown_write } else { mode.unknown_read });
                     for cause in pick(f).iter().filter(|&cause| pc == root.entry
-                        || cause != UnknownCause::ExportTruncation && (cause != UnknownCause::LinkMode || !closed))
+                        || cause != UnknownCause::ExportTruncation && cause != UnknownCause::ModeFixedReturn)
                     {
                         by_cause.entry(cause).or_default().push(pc);
                     }
