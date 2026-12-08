@@ -388,7 +388,9 @@ direct external edge. The loader refuses what it does not model. Use
 
 A library's index built with `--index-exports` records an export table: each
 exported function's effects, interface and return values as callers in other
-images take them (type constraints and witness sites stay behind). A host
+images take them. V15 can also carry a bounded structural graph. A caller gets
+a fresh instance; foreign witnesses retain their source image. An absent or
+over-budget graph is not evidence that the callee places no requirements. A host
 built with `--link NAME=LIBRARY.index` (repeatable; or `linked_libraries` in
 its project manifest, `[{"name": NAME, "index": "relative/path"}]`) analyzes
 its calls to that library's exports as those summaries. A PE import binds in
@@ -404,6 +406,20 @@ resting on a linked summary are marked `linked-library`; they lend no
 known-caller evidence, and indirect-site evidence found through them carries
 the same condition. The header names each library with its SHA-1, the
 imports bound and its window.
+
+V15 distinguishes a **declared** remainder contract from a result derived
+from the body, independently of whether it arrived through a link. On a
+normal return the caller may use `result <u entry_divisor` only after proving
+the divisor nonzero, matching widths and discharging any link-mode guard.
+Older rows without this basis do not authorize the symbolic relation.
+
+The default field view follows directed uses: it does not copy a subclass's
+fields onto a parent or sibling. For analysis clients `solve_view` also offers
+`Observed` (own and exact projections) and `RelatedCandidate` (exploratory).
+A computed-call annotation in a field sketch describes an actual use:
+`prepared` lists ABI lanes written there, `read-after` lanes read in the
+immediate continuation before replacement. Neither is a formal signature;
+the target may still be unknown.
 
 ```sh
 custom-ir elf ./libfoo.so --index-all --index-exports --index-out libfoo.index

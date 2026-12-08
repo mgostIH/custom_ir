@@ -1976,3 +1976,53 @@ fresh `$D/two-build.*` directory. The `abtiming` gate needs round 18's
 executable as `$D/custom-ir-r18`. The PE indexes are not in the archive
 (they derive from commercial binaries); `pe-indexes.sha256` holds their
 hashes.
+
+## 22. Round 20: bounded serial comparison
+
+Code `110c638e14`, frozen R19 CLI `9223440a8611c95f…` versus R20
+`4e37bc908a982bc8…`. One serial index build per executable with
+`--max-functions 8`, then another R20 build and byte comparison. The cap
+limits admitted bodies, not the number of roots the loader enumerates.
+Modern Emerald uses the compiled modern ELF/GBA pair and private-stack
+values; SM64 uses the archived R19 default project. `/usr/bin/time` wall
+seconds (0.01 s resolution), peak RSS KiB. No CPU pinning or cache flush.
+
+| Input | R19 s | R20 s | R19 KiB | R20 KiB |
+|---|---:|---:|---:|---:|
+| Modern Emerald | 0.15 | 0.15 | 125544 | 127312 |
+| SM64 | 0.03 | 0.03 | 33168 | 33508 |
+| ELF link host (unlinked) | <0.01 | <0.01 | 18284 | 18140 |
+| zlib1.dll | 0.01 | 0.01 | 20876 | 21996 |
+| libcocos2d.dll | 0.03 | 0.03 | 49296 | 51096 |
+| sqlite3.dll | 0.03 | 0.03 | 29360 | 29528 |
+| fmod.dll | 0.02 | 0.02 | 36356 | 37456 |
+| GeometryDash.exe | 0.08 | 0.08 | 113292 | 114392 |
+
+All eight pairs of R20 cold builds were byte-identical. Capped zlib cold
+versus `--reuse-index` was also byte-identical: eight SCCs analyzed vs eight
+replayed, eight vs zero exact region attempts. The linked ELF integration
+test separately checks cold/warm bytes under changed and unchanged bindings.
+These are reproducibility checks, not whole-image speedup estimates.
+
+The signature-only layout path computes the region's partition, then
+materializes only reachable shapes and skips witness maps not used by the
+index. Equivalent omission sets no longer trigger another identical solve.
+Profiles separate initial exact region attempts, widened retries, successful
+omission recoveries and inherited widening without retry. A count of
+widened rows alone cannot tell how often the solver ran out of budget.
+
+The two named fmod reproducers remain negative results with the 64-function
+cap: `0x180139098` failed the 16M field-work budget (0.26 s);
+`0x1800b7df0` failed the affine state budget (0.33 s). No budgets were
+raised to make those cases pass. No `--jobs` implementation or scaling curve:
+the existing schedule shares variant eviction and trampoline credits. A cold
+serial replay baseline must survive a different worker completion order
+before parallel output could be compared meaningfully.
+
+Evidence: `~/.cache/custom_ir-round20-110c638e14-evidence.tar.gz` contains
+the measurement script, hashes, checks and selected review output, not the
+input images, executables or indexes. Verify after extraction with
+`sha256sum --quiet -c contents.sha256`. To reproduce the scaled comparison,
+set `OLD`, `NEW` to both release CLIs, `D` to an empty scratch directory
+containing the R19 `sm64-default` project, and `GD`, `MODERN`, `ROM` to
+compiled image locations; run `bash serial.sh` from the repository root.

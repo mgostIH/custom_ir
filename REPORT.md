@@ -9,6 +9,66 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 20: review build `110c638e14` — not a certified workspace freeze
+
+The directed field view, scoped remainder consumer and bounded structural
+wire are integrated. The heap refinement is opt-in. The serial changes have
+small-input measurements, **not** a demonstrated whole-image speedup.
+See [PROFILE §22](PROFILE.md#22-round-20-bounded-serial-comparison).
+
+| Review question | What the build does | What it does not establish |
+|---|---|---|
+| Which fields belong in a signature? | `Observed` reports own accesses and exact projections. The default `Required` follows directed uses; `RelatedCandidate` retains the undirected sketch on request. | A join of factory results does not guarantee every branch has the union of their fields. That is a fourth, must-analysis question. |
+| When can a remainder eliminate a bounds-check edge? | V15 binds the normal-return result to the **pre-call** divisor; the consumer checks width, nonzero and applicable link-mode guard. Rows and diffs retain trust, evidence, transport and declaration dependency. | A linked declaration is still a declaration. A conditional result does not imply termination; a legacy unscoped pair is not sufficient. |
+| What does a callback slot tell us? | `CCNode::update`'s `+0x30` slot shows an observed Win64 call at `0x180005626`: one prepared 64-bit lane and no observed result read. `+0x60` has a different witnessed use. | This is not a prototype or target-set closure. The independent Sprite and Layer probes report receiver offsets `+0x178` and `+0x169`; the factory-join control, not these unrelated functions alone, tests sibling isolation. |
+| Does a DLL summary remain correlated? | Bounded V1 structural exports preserve caller-added store/load correlations. Separate instantiations get fresh nodes. Source image survives re-export. The 40-by-40 transit case retains a hub instead of 1,600 edges. | A witness digest identifies its image, not its authenticity. Withheld or oversized exports supply no structural proof. |
+| Can we reload an object's discriminant after a call? | `analyze_with_plain_ram_cell` tracks one explicitly identified ordinary cell with a live storage premise. A proven branch can refine a *fresh* matching reload. Unknown/clobbering calls and possible overlaps kill the fact. Allocator contracts describe normal-return NULL, extent, retirement and address reuse. | The ordinary-RAM, lifetime and call-preservation premises are supplied by the client. No automatic whole-index heap/object-identity inference, subword forwarding, or `sizeof(T)` inference. |
+
+The stats and symbol selectors are image-neutral. Linked effects distinguish
+withheld parameter access witnesses from a genuinely empty set. Baseline
+game-specific names/addresses were removed from a generic index fixture;
+this is not a claim that architecture constants, application-specific
+frontends or all historical test literals disappeared. No guest C, asm or
+headers were used. No new `unsafe` or Lean proof escape was introduced.
+
+### Verification and exceptions
+
+* Scoped `--all-targets` Clippy with `-D warnings` passed for `ir-analysis`,
+  `ir-index`, `ir-cli`, `ir-report` and `ir-fuzz`. After the final rendering
+  change: 26 layout, 14 CLI, 6 ELF/PE link, 60 whole-index and 9 dossier
+  tests passed; the release CLI printed the callback evidence above.
+* The interprocedural oracle module passed all 33 tests with `IR_FUZZ_CASES=256`
+  (including its generated execution test). The targeted ignored Lean closure
+  proof passed. Negative controls cover zero/wrong divisor, wrong link mode,
+  field/cell clobbers, NULL/reuse and corrupt structural nodes, ports and
+  foreign identity. The real modern Emerald modulo helper, nature function
+  and checksum probes ran; they do **not** independently demonstrate a new
+  symbolic bound. The tested consumer-visible edge removal is synthetic.
+* Early integration caught numeric map keys failing nested JSON decoding
+  and an ELF import thunk dropping a scoped claim. The final linked tests
+  exercise these paths. No memory-preservation certificate travels simply
+  because a return claim crosses a thunk.
+* The workspace-wide freeze suite, full ignored/external gate matrix,
+  four 4,096-case fuzz seeds, full-image commercial ladder and release
+  `smoke.sh` were **not** run. The two fmod budget probes still fail. Do not
+  infer full freeze, lower production RSS, or a parallel scaling result.
+
+### Ideas worth exploring
+
+1. Make exact-cell admission consume a checkable call effect and a live
+   allocation generation keyed independently of the numerical address.
+   The decisive negative control is free/reallocate at the same address.
+2. Persist the specialization planner's *inputs* and rejection decisions.
+   Test reuse after changing one edge or external binding, not only against
+   an unchanged image. For costly omissions, cache a solved fallback per SCC
+   only if its peak live graph size also improves.
+3. Before adding workers, replay variant eviction and trampoline credits
+   in canonical order under a perturbed task schedule. Compare bytes as well
+   as wall time; do not make a throughput claim from available SCC count.
+4. Treat reusable records as a separate trust boundary. Fuzz nested payloads
+   independently of the published export table. A content digest of build
+   inputs is not an integrity proof for arbitrary cached outputs.
+
 ## Round 19: Windows x64 and PE32+, linked indexes, runtime packs, incremental builds
 
 Rust freeze `6084c72c0774b4b76b8215b8fcef2c91f9eca405`. Full workspace Clippy passed. Unfiltered `cargo test
