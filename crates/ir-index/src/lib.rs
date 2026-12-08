@@ -12,6 +12,7 @@ pub mod whole;
 
 use ir_analysis::{Pc, project::Annotations};
 pub use ir_analysis::effects::{RelativePlaces, UnknownCause, UnknownCauses};
+use ir_analysis::effects::CauseSet;
 use ir_core::ast::Width;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -897,7 +898,10 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // through up to three loads, and bounded indexes of return places.
 // V10 adds local accesses the effect analysis placed (`Access::places`) and
 // the counts of local places no row coordinate lists (`unlisted`).
-const VERSION: u32 = 10;
+// V11 adds the coverage of a row returning in one link mode (`effects_mode`)
+// and its own cause, `mode_fixed_return`; `link_mode` keeps only calls that
+// did not establish their callee's mode.
+const VERSION: u32 = 11;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -906,6 +910,7 @@ const RETURN_PLACES: u32 = 8;
 const UNKNOWN_CAUSES: u32 = 9;
 const PLACE_CHAINS: u32 = 9;
 const PLACED_ACCESSES: u32 = 10;
+const LINK_MODE_COVERAGE: u32 = 11;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1330,7 +1335,7 @@ impl Index {
             }
             // Publishing a return fixed to one link mode makes every caller's view unknown.
             let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
-            if function.effects_mode.is_some() && (version < PLACED_ACCESSES || function.failure.is_some() || !unconditional) {
+            if function.effects_mode.is_some() && (version < LINK_MODE_COVERAGE || function.failure.is_some() || !unconditional) {
                 return Err(format!("link-mode effects of {} in index version {version}, a failed row, or a row with known effects", function.entry));
             }
             // A delegated witness is a callee's site, never a place of this row.
@@ -1344,6 +1349,10 @@ impl Index {
             if !function.unknown_causes.is_empty() {
                 if version < UNKNOWN_CAUSES {
                     return Err(format!("index version {version} cannot carry unknown memory causes"));
+                }
+                let fixed = |causes: CauseSet| causes.contains(UnknownCause::ModeFixedReturn);
+                if version < LINK_MODE_COVERAGE && (fixed(function.unknown_causes.read) || fixed(function.unknown_causes.write)) {
+                    return Err(format!("index version {version} cannot carry the mode_fixed_return cause"));
                 }
                 for (causes, unknown) in [(function.unknown_causes.read, function.effects.unknown_read),
                     (function.unknown_causes.write, function.effects.unknown_write)]

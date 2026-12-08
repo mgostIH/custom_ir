@@ -307,17 +307,21 @@ impl Executable {
         // bitmap of the 63 words that follow the last addressed slot. Each adds the base
         // to the link-time address the slot holds.
         if let Some((at, count)) = relr {
+            // Read the whole table before writing: no relocation may change an entry not yet read,
+            // and none may land in the table itself.
+            let entries = (0..count).map(|n| self.word(at.wrapping_add(8 * n)))
+                .collect::<Option<Vec<_>>>().ok_or("a packed relocation table is outside the loaded image")?;
+            let table = at..at.saturating_add(8 * count);
             let mut next = None;
-            for n in 0..count {
-                let entry = self.word(at.wrapping_add(8 * n)).ok_or("a packed relocation table is outside the loaded image")?;
+            for entry in entries {
                 if entry & 1 == 0 {
                     let slot = base.wrapping_add(entry);
-                    self.relative(slot)?;
+                    self.relative(slot, &table)?;
                     next = Some(slot.wrapping_add(8));
                 } else {
                     let start = next.ok_or("a packed relocation bitmap precedes its first address")?;
                     for bit in (1..64).filter(|bit| entry >> bit & 1 == 1) {
-                        self.relative(start.wrapping_add((bit - 1) * 8))?;
+                        self.relative(start.wrapping_add((bit - 1) * 8), &table)?;
                     }
                     next = Some(start.wrapping_add(63 * 8));
                 }
@@ -328,7 +332,10 @@ impl Executable {
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
-    fn relative(&mut self, slot: u64) -> Result<(), String> {
+    fn relative(&mut self, slot: u64, table: &std::ops::Range<u64>) -> Result<(), String> {
+        if slot < table.end && table.start < slot.saturating_add(8) {
+            return Err(format!("packed relocation slot {slot:#x} lies in its own table"));
+        }
         let value = self.word(slot).map(|link| self.base.wrapping_add(link));
         if !value.is_some_and(|value| self.write(slot, value)) {
             return Err(format!("packed relocation slot {slot:#x} is outside the loaded image"));
@@ -656,6 +663,11 @@ mod tests {
         assert!(holes.is_empty());
         let at = |link: u64| loaded.word(BASE + link);
         assert_eq!([at(0x300), at(0x308), at(0x310), at(0x318)], [Some(BASE + 0x1000), Some(BASE + 0x2000), Some(0x3000), Some(BASE + 0x4000)]);
+        // A relocation into the packed table itself is refused.
+        let mut words = tags(&[(elf::DT_RELR, 0x200), (elf::DT_RELRSZ, 16), (elf::DT_RELRENT, 8)]);
+        words.extend([(0x200, 0x208), (0x208, 1 | 1 << 1)]);
+        let mut selfish = image(&words, &[]);
+        assert!(selfish.relocate(Some((BASE + 0x100, 0x80)), BASE + 0x1000).expect_err("own table").contains("its own table"));
         Ok(())
     }
 
