@@ -121,6 +121,22 @@ fn win64_sse_spills_preserve_both_full_xmm_registers() -> Result<(), String> {
 }
 
 #[test]
+fn win64_swapped_xmm_restores_preserve_neither_register() -> Result<(), String> {
+    // Mutant control for the spills above: each restore reads the other's slot.
+    let swapped = XMM_SPILLS
+        .replace("0f 28 74 24 30 ", "0f 28 74 24 20 ")
+        .replace("66 0f 6f 7c 24 20 ", "66 0f 6f 7c 24 30 ");
+    assert_ne!(swapped, XMM_SPILLS);
+    let fs = BTreeMap::from([(CALLEE, lift(X86, CALLEE, &swapped)?)]);
+    let analysis = analyze(&fs, &WIN64)?;
+    for reg in [XMM6, XMM7] {
+        assert!(!analysis.frames[&CALLEE].preserved_registers.contains(&reg), "{reg:?}");
+        assert!(!analysis.preserves_at_call(CALLEE, reg), "{reg:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn win64_saves_through_a_copy_of_entry_rsp() -> Result<(), String> {
     assert_saves(concat!(
         "48 89 e0 ",       // mov rax, rsp
