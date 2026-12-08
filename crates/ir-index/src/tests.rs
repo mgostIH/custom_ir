@@ -28,6 +28,12 @@ fn query(index: &Index, option: &str, arg: Option<&str>) -> Result<String, Strin
     Ok(String::from_utf8(buffer).expect("UTF-8 index records"))
 }
 
+fn query_json(index: &Index, option: &str, arg: &str, filters: WitnessOptions) -> Result<serde_json::Value, String> {
+    let mut buffer = Vec::new();
+    index.query_with_options(option, Some(arg), &mut buffer, None, None, QueryOptions { witnesses: filters, json: true, ..Default::default() })?;
+    serde_json::from_slice(&buffer).map_err(|error| error.to_string())
+}
+
 fn witnesses(index: &Index, option: &str, arg: &str, filters: WitnessOptions) -> Result<String, String> {
     let mut buffer = Vec::new();
     index.query_with_options(option, Some(arg), &mut buffer, None, None, QueryOptions { witnesses: filters, ..Default::default() })?;
@@ -81,6 +87,80 @@ fn unknown_causes_deduplicate_cycles_diamonds_and_overlapping_roots() -> Result<
     Ok(())
 }
 
+#[test]
+fn explain_unknown_keeps_local_causes_and_follows_only_unknown_direct_rows() -> Result<(), String> {
+    use serde_json::json;
+    let pc = |n: usize| Pc(0, 0x100 * (n as u64 + 1));
+    let mut index = make_index();
+    index.functions = ["focus", "left", "right", "clean", "cut", "indirect", "blocked"].into_iter()
+        .enumerate().map(|(i, name)| function(pc(i), name, vec![])).collect();
+    for i in [0, 1, 2, 5, 6] { index.functions[i].effects.unknown_write = true; }
+    index.functions[0].effects.unknown_read = true;
+    index.functions[0].unknown_causes.read.insert(UnknownCause::LoadDepthLimit);
+    index.functions[4].unknown_causes.write.insert(UnknownCause::ExportTruncation);
+    for i in [5, 6] { index.functions[i].unknown_causes.write.insert(UnknownCause::UnknownCall); }
+    for (from, to, off, kind) in [(0, 2, 2, EdgeKind::Direct), (0, 1, 10, EdgeKind::Direct), (0, 1, 4, EdgeKind::Direct),
+        (0, 3, 6, EdgeKind::Direct), (0, 5, 8, EdgeKind::IndirectConstant), (1, 4, 2, EdgeKind::DirectExternal),
+        (2, 4, 2, EdgeKind::Direct), (2, 0, 4, EdgeKind::Direct), (3, 6, 2, EdgeKind::Direct)]
+    {
+        index.functions[from].calls.push(CallEdge { target: pc(to), source: Pc(0, pc(from).1 + off), kind, reads: None, location: None });
+    }
+    let text = query(&index, "--explain-unknown", Some("focus"))?;
+    assert!(text.contains("Local causes: load_depth_limit") && text.contains("their source PCs and blocks are not recorded"), "{text}");
+    assert!(text.contains("focus@0x100/ctx0 --0x104/ctx0--> left@0x200/ctx0 --0x202/ctx0--> cut@0x500/ctx0"), "{text}");
+    assert!(text.contains("local causes: none recorded; call sites: 0x104/ctx0 0x10a/ctx0"), "{text}");
+    assert!(!text.contains("indirect@") && !text.contains("blocked@"), "{text}");
+    let json = query_json(&index, "--explain-unknown", "focus@0x100/ctx0", WitnessOptions::default())?;
+    assert_eq!(json["local_cause_sites_recorded"], false);
+    assert_eq!(json["reads"]["local_causes"], json!(["load_depth_limit"]));
+    assert_eq!(json["reads"]["transitive_roots"], json!([]));
+    let direct = json["writes"]["direct_callees"].as_array().expect("direct callers");
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct[0]["sites"], json!([[0, 0x104], [0, 0x10a]]));
+    let roots = json["writes"]["transitive_roots"].as_array().expect("transitive roots");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["function"]["entry"], json!([0, 0x500]));
+    assert_eq!(roots[0]["causes"], json!(["export_truncation"]));
+    assert_eq!(roots[0]["path"], json!([
+        {"caller": [0, 0x100], "site": [0, 0x104], "callee": [0, 0x200]},
+        {"caller": [0, 0x200], "site": [0, 0x202], "callee": [0, 0x500]},
+    ]));
+    Ok(())
+}
+
+#[test]
+fn explain_unknown_bounds_paths_and_separates_legacy_unavailable_evidence() -> Result<(), String> {
+    let mut index = make_index();
+    for i in 0..21 {
+        let mut row = function(Pc(0, 0x100 + i * 0x10), &format!("f{i}"), vec![]);
+        row.effects.unknown_write = true;
+        if i < 20 {
+            row.calls.push(CallEdge { target: Pc(0, row.entry.1 + 0x10), source: row.entry, kind: EdgeKind::Direct, reads: None, location: None });
+        } else {
+            row.unknown_causes.write.insert(UnknownCause::OriginSetLimit);
+        }
+        index.functions.push(row);
+    }
+    let json = query_json(&index, "--explain-unknown", "f0", WitnessOptions::default())?;
+    let root = &json["writes"]["transitive_roots"][0];
+    assert_eq!(root["distance"], 20);
+    let path = root["path"].as_array().expect("path prefix");
+    assert_eq!(path.len(), 16);
+    assert_eq!(path[15]["callee"], serde_json::json!([0, 0x200]));
+
+    index.functions[20].unknown_causes = Default::default();
+    let mut old = String::from_utf8(wire(&index)).expect("UTF-8");
+    let version = old.find("\"version\":").expect("version field") + "\"version\":".len();
+    let delimiter = old[version..].find(',').expect("version field delimiter");
+    old.replace_range(version..version + delimiter, "8");
+    let legacy = Index::read(Cursor::new(old))?;
+    let legacy = query_json(&legacy, "--explain-unknown", "f0", WitnessOptions::default())?;
+    assert!(legacy["writes"]["local_causes"].is_null());
+    assert_eq!(legacy["writes"]["direct_callees"][0]["unknown"], true);
+    assert_eq!(legacy["writes"]["transitive_roots"], serde_json::json!([]));
+    Ok(())
+}
+
 /// Round 16: a link-mode-fixed callee (`mode_fixed_return`) blocks only the
 /// calls that do not establish its mode, which record `link_mode`
 /// themselves; a caller that establishes it imports the mode's coverage, and
@@ -124,6 +204,11 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     }
     let fixed = query(&index, "--function", Some("fixed"))?;
     assert!(fixed.contains("at a call that establishes link bit 1: no unresolved transfer or unknown memory"), "{fixed}");
+    let expanded = query_json(&index, "--explain-unknown", "matched", WitnessOptions::default())?;
+    assert_eq!(expanded["writes"]["direct_callees"][0]["unknown_when_link_mode_matches"], false);
+    assert_eq!(expanded["writes"]["direct_callees"][0]["local_causes"], serde_json::json!(["mode_fixed_return"]));
+    assert_eq!(expanded["writes"]["transitive_roots"].as_array().map(Vec::len), Some(1));
+    assert_eq!(expanded["writes"]["transitive_roots"][0]["causes"], serde_json::json!(["unresolved_transfer", "link_mode"]));
     let stats = query(&index, "--stats", None)?;
     assert!(stats.contains("of them returning in one link mode only: 2 (1 with no unresolved transfer"), "{stats}");
     // A V9 snapshot's `link_mode` may be either cause: it is read, never rewritten as V11.
@@ -540,6 +625,48 @@ fn cold_delegated_witnesses_keep_separate_counts_and_provenance() -> Result<(), 
 }
 
 #[test]
+fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> Result<(), String> {
+    let mut index = delegation_fixture();
+    let arg = |register, constants| CallerArgument {
+        register, sites: 3, value: None, constants, constants_truncated: false,
+        nonconstant_sites: 1, origins: vec![], origins_truncated: false,
+    };
+    index.functions[0].caller_arguments.push(arg(3, vec![99]));
+    index.functions[1].caller_arguments = vec![arg(1, vec![2, 5]), arg(2, vec![77])];
+    index.functions[1].input_types.insert(2, "ptr".into());
+    index.functions[2].caller_arguments.push(arg(0, vec![88]));
+    for option in ["--global-struct", "--who-touches"] {
+        let base = query(&index, option, Some("Pointer"))?;
+        assert!(!base.contains("constant-selector evidence"), "{base}");
+        let filters = WitnessOptions { selector_breakdown: true, direction: Direction::Writes, offset: Some(2), limit: Some(0), ..Default::default() };
+        let text = witnesses(&index, option, "Pointer", filters)?;
+        assert!(text.contains("known direct callers; unpaired by site; not exhaustive"), "{text}");
+        assert!(text.contains("Relay@0x200/ctx0 r1={0x2, 0x5} (3 known direct sites, 1 nonconstant); via_call evidence"), "{text}");
+        assert!(!text.contains("0x4d") && !text.contains("0x58") && !text.contains("0x63") && !text.contains("witness="), "{text}");
+        let json = query_json(&index, option, "Pointer", filters)?;
+        assert!(json["scope"].as_str().is_some_and(|s| s.contains("unpaired by site; not exhaustive")));
+        let fields = json["fields"].as_array().expect("selector evidence fields");
+        assert_eq!(fields.len(), 1);
+        let group = &fields[0]["evidence"]["groups"][0];
+        assert_eq!(group["function"], serde_json::json!([0, 0x200]));
+        assert_eq!(group["constants"], serde_json::json!([2, 5]));
+        assert_eq!(group["field_association"]["via_call"], true);
+        assert_eq!(group["field_association"]["local"], false);
+    }
+    let local = witnesses(&index, "--global-struct", "Pointer", WitnessOptions { selector_breakdown: true, ..Default::default() })?;
+    assert!(local.contains("Caller@0x100/ctx0 r3={0x63} (3 known direct sites, 1 nonconstant); local field evidence"), "{local}");
+
+    // The delegate has no constant arguments in a mutant index. Do not
+    // substitute unrelated observations of the caller or the remote leaf.
+    index.functions[1].caller_arguments.clear();
+    let filtered = witnesses(&index, "--who-touches", "Pointer", WitnessOptions {
+        selector_breakdown: true, direction: Direction::Writes, ..Default::default()
+    })?;
+    assert!(!filtered.contains("constant-selector evidence"), "{filtered}");
+    Ok(())
+}
+
+#[test]
 fn legacy_v2_without_delegation_still_decodes_and_queries() -> Result<(), String> {
     let mut legacy = delegation_fixture();
     legacy.functions[0].delegated_accesses.clear();
@@ -637,6 +764,11 @@ fn driver_applies_witness_options_to_relevant_queries_only() {
     }
     assert!(peel(&["--query-index", "file", "--stats", "--who-touches", "Name", "--offset", "-0x4", "--witness-limit", "0"]).is_ok());
     assert!(peel(&["--query-index", "file", "--unknown-causes"]).is_ok());
+    assert!(peel(&["--query-index", "file", "--explain-unknown", "SomeFn", "--format", "json"]).is_ok());
+    assert!(peel(&["--query-index", "file", "--explain-unknown", "--format", "json"]).is_err());
+    assert!(peel(&["--query-index", "file", "--who-touches", "Obj", "--selector-breakdown", "--format", "json"]).is_ok());
+    assert!(peel(&["--query-index", "file", "--who-touches", "Obj", "--format", "json"]).is_err());
+    assert!(peel(&["--query-index", "file", "--explain-unknown", "SomeFn", "--selector-breakdown"]).is_err());
 }
 
 #[test]

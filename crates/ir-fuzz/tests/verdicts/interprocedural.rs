@@ -2521,3 +2521,68 @@ fn trampoline_target_controls() -> Result<(), String> {
     assert!(mid.unknown_memory_write && mid.unresolved_indirect, "{mid:?}");
     Ok(())
 }
+
+// Round 18: D1/D2 query controls.
+#[test]
+fn explain_unknown_query_controls() -> Result<(), String> {
+    let leaf = "fn @leaf() -> () {
+entry:
+    %x: bv32 = read_reg[0, bv32]
+    %y: bv32 = read_reg[1, bv32]
+    %p: bv32 = mul %x, %y
+    write_mem[bv16, le, align=1] %p, 9:bv16
+    ret
+}";
+    let relay = "fn @relay() -> () {
+entry:
+    call 0:bv32, 4096:bv32, back
+back:
+    ret
+}";
+    let code = control(leaf, relay)?;
+    let rows = publish(&code, &AAPCS)?.rows.into_values().collect();
+    let mut index = Index { functions: rows, ..Index::default() };
+    let query = |index: &Index| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        index.query("--explain-unknown", Some(&format!("{TOP:#x}")), &mut bytes)?;
+        String::from_utf8(bytes).map_err(|error| error.to_string())
+    };
+    let root = format!("f{LEAF_A:x}@{LEAF_A:#x}/ctx0: non_affine_address (2 hops)");
+    let explained = query(&index)?;
+    assert!(explained.contains(&root), "{explained}");
+    let relay = index.functions.iter_mut().find(|row| row.entry == Pc::from(at(MID))).ok_or("missing relay")?;
+    let edge = relay.calls.iter_mut().find(|edge| edge.target == Pc::from(at(LEAF_A))).ok_or("missing leaf edge")?;
+    edge.kind = ir_index::EdgeKind::TraceCall;
+    let mutant = query(&index)?;
+    assert!(!mutant.contains(&root), "{mutant}");
+    Ok(())
+}
+
+#[test]
+fn selector_breakdown_query_controls() -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("custom-ir-selector-controls-{}.index", std::process::id()));
+    let report = |selectors: [&str; 2]| -> Result<String, String> {
+        let code = module(&[(LEAF_A, SELECT_LEAF.into()), (MID, selecting(selectors[0])), (TOP, selecting(selectors[1]))])?;
+        let functions = publish(&code, &AAPCS)?.rows.into_values().collect();
+        let header = Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: vec![] };
+        let index = Index { header, functions, ..Index::default() };
+        let (opts, _) = ir_index::driver::IndexOptions::peel_os([
+            "--query-index".into(), path.as_os_str().to_owned(), "--who-touches".into(), "0x2000048".into(), "--selector-breakdown".into(),
+        ])?;
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        bytes.clear();
+        let result = opts.run_query(&mut bytes);
+        std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+        result?;
+        String::from_utf8(bytes).map_err(|error| error.to_string())
+    };
+    let constants = report(["    write_reg[1, bv32] 0:bv32\n", "    write_reg[1, bv32] 2:bv32\n"])?;
+    // Both constants were observed for the callee, not necessarily at the
+    // particular caller or arm which supplied this field witness.
+    assert!(constants.contains("unpaired by site; not exhaustive") && constants.contains("r1={0x0, 0x2}"), "{constants}");
+    let nonconstant = report(["", ""])?;
+    assert!(nonconstant.contains("via_call") && !nonconstant.contains("r1={"), "{nonconstant}");
+    Ok(())
+}

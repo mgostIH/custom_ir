@@ -22,10 +22,11 @@ macro_rules! query_usage {
         --top-globals N            N distinct objects; a pointer cell's storage and pointee share a row\n      \
         --stats                    Totals, including the delegation-truncated function count\n    \
         --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
+        --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
         --callers TARGET | --callees TARGET | --function TARGET\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
-        --format text|json         With --function only: json prints the stored row\n      \
+        --format text|json         JSON for --function, --explain-unknown, or the --selector-breakdown alone\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
         --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
         transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
@@ -40,6 +41,7 @@ macro_rules! query_usage {
         --all-witnesses            Show every witness (also with --indirect-tables)\n    \
         Further witness filters (only for --who-touches / --global-struct):\n      \
         --include-possible         Show possible strided overlaps and anchored unknown addresses\n      \
+        --selector-breakdown       Show observed constant-selector evidence at known direct callers (not exhaustive)\n      \
         --reads-only | --writes-only\n      \
         --offset +0xN              Match exact field starts: from the selector base for direct\n                                \
         bytes, from the loaded pointer for pointee fields"
@@ -155,7 +157,7 @@ pub struct IndexOptions {
     include_local: bool,
     witnesses: WitnessOptions,
     max_depth: Option<usize>,
-    /// `--format json` with a query: rows as JSON.
+    /// `--format json` with a query that supports structured output.
     json: bool,
 }
 
@@ -250,7 +252,7 @@ impl IndexOptions {
                     }
                 }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--top-globals" | "--find" | "--function" | "--transitive-effects" => {
+                | "--top-globals" | "--find" | "--function" | "--transitive-effects" | "--explain-unknown" => {
                     let query = value()?
                         .into_string()
                         .map_err(|_| format!("{flag} requires UTF-8"))?;
@@ -261,11 +263,11 @@ impl IndexOptions {
                         return Err("repeated --include-local".into());
                     }
                 }
-                "--all-witnesses" | "--include-possible" => {
-                    let slot = if flag == "--all-witnesses" {
-                        &mut result.witnesses.all
-                    } else {
-                        &mut result.witnesses.include_possible
+                "--all-witnesses" | "--include-possible" | "--selector-breakdown" => {
+                    let slot = match flag {
+                        "--all-witnesses" => &mut result.witnesses.all,
+                        "--include-possible" => &mut result.witnesses.include_possible,
+                        _ => &mut result.witnesses.selector_breakdown,
                     };
                     if std::mem::replace(slot, true) {
                         return Err(format!("repeated {flag}"));
@@ -320,8 +322,13 @@ impl IndexOptions {
                     other => return Err(format!("--format {other}: an index query prints text or json")),
                 };
                 rest.drain(at..at + 2);
-                if result.json && (result.queries.is_empty() || result.queries.iter().any(|(flag, _)| flag != "--function")) {
-                    return Err("--format json prints the stored rows of --function queries; other queries print text".into());
+                let supports_json = |(flag, _): &(String, Option<String>)| match flag.as_str() {
+                    "--function" | "--explain-unknown" => true,
+                    "--who-touches" | "--global-struct" => result.witnesses.selector_breakdown,
+                    _ => false,
+                };
+                if result.json && (result.queries.is_empty() || !result.queries.iter().all(supports_json)) {
+                    return Err("--format json requires --function, --explain-unknown, or a global query with --selector-breakdown".into());
                 }
             }
             if let Some(other) = build.then_some("--index-all").or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument"))) {
@@ -349,7 +356,7 @@ impl IndexOptions {
         }
         let tables = sites || reach || result.queries.iter().any(|(flag, _)| flag == "--indirect-tables");
         if !globals && (result.witnesses.include_possible || result.witnesses.direction != Direction::Any
-            || result.witnesses.offset.is_some()) {
+            || result.witnesses.offset.is_some() || result.witnesses.selector_breakdown) {
             return Err("witness filters require --who-touches or --global-struct".into());
         }
         if !globals && !tables && (result.witnesses.all || result.witnesses.limit.is_some()) {

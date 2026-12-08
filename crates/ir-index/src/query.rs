@@ -8,6 +8,7 @@ use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, Binary
 
 mod lookup;
 mod reach;
+mod selector_evidence;
 mod unknown;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub(super) struct WitnessOptions {
     pub(super) limit: Option<usize>,
     pub(super) direction: Direction,
     pub(super) offset: Option<i128>,
+    pub(super) selector_breakdown: bool,
     pub(super) open_only: bool,
 }
 
@@ -63,7 +65,7 @@ pub(super) struct QueryOptions {
     pub(super) include_local: bool,
     /// Call-depth bound of the call-graph queries.
     pub(super) max_depth: Option<usize>,
-    /// `--function` prints the stored row as JSON.
+    /// Print structured query output instead of its text view.
     pub(super) json: bool,
 }
 
@@ -107,9 +109,10 @@ impl Index {
                 let value = required()?;
                 let selector = self.select_global(&names, value)?;
                 let layouts = globals::synthesize(self)?;
-                let symbols = self.symbol_names();
                 let layout_query = option == "--global-struct";
-                WitnessQuery::new(selector, options.witnesses, layout_query, &layouts).render(&names, &symbols, &layouts, value, &mut out)
+                let query = WitnessQuery::new(selector, options.witnesses, layout_query, &layouts);
+                if options.json { query.render_selector_json(&names, &layouts, value, &mut out) }
+                else { query.render(&names, &self.symbol_names(), &layouts, value, &mut out) }
             }
             "--top-globals" => {
                 let count = arg.map_or(Ok(20), str::parse::<usize>).map_err(|_| "--top-globals expects a nonnegative decimal limit")?;
@@ -127,6 +130,12 @@ impl Index {
                     return Err("--unknown-causes takes no argument".into());
                 }
                 unknown::render(self, &names, &mut out)
+            }
+            "--explain-unknown" => {
+                let functions = names.indexed_functions();
+                let target = self.select_function(&names, required()?, functions)?;
+                let focus = functions.get(&target).ok_or_else(|| format!("no indexed body for {target}"))?;
+                unknown::explain(self, &names, focus, options.json, &mut out)
             }
             "--indirect-sites" => {
                 let focus = arg.map(|s| self.select_function(&names, s, names.indexed_functions())).transpose()?;
@@ -1155,6 +1164,32 @@ impl WitnessQuery {
         Self { selector, range, options, layout_query }
     }
 
+    fn structural(&self, layout: &Layout<'_>) -> bool {
+        (self.layout_query || self.options.offset.is_some() || matches!(self.selector, Selector::Human(..) | Selector::Symbol(_)))
+            && self.selector.selects_layout(layout, &self.range)
+    }
+
+    fn includes_field(&self, layout: &Layout<'_>, field: Field) -> bool {
+        self.options.offset.is_none_or(|offset| field_offset(layout, field, self.selector.start()) == offset)
+    }
+
+    fn render_selector_json(&self, names: &Names<'_>, layouts: &[Layout<'_>], value: &str, out: &mut impl Write) -> io::Result<()> {
+        let fields = layouts.iter().flat_map(|layout| {
+            let structural = self.structural(layout);
+            layout.fields.iter().filter_map(move |(&field, sites)| {
+                if !self.includes_field(layout, field) { return None; }
+                let sites = sites.iter().filter(|site| self.classify(site, structural).is_some_and(|evidence| evidence.shown(self.options)));
+                let evidence = selector_evidence::Breakdown::new(names, sites);
+                (!evidence.is_empty()).then_some(selector_evidence::FieldBreakdown {
+                    layout_base: layout.base, pointer_cell: layout.cell.is_some(),
+                    offset: self.options.offset.unwrap_or(field.offset), width: field.width,
+                    stride: field.stride, table: field.table, evidence,
+                })
+            })
+        }).collect();
+        selector_evidence::render_json(self.layout_query, value, fields, out)
+    }
+
     fn classify(&self, site: &Observation<'_>, structural: bool) -> Option<Evidence> {
         if !self.options.direction.accepts(site.access.write) {
             return None;
@@ -1221,8 +1256,7 @@ impl WitnessQuery {
                 if !group.accepts_layout(layout) {
                     continue;
                 }
-                let structural = (self.layout_query || self.options.offset.is_some() || matches!(self.selector, Selector::Human(..) | Selector::Symbol(_)))
-                    && self.selector.selects_layout(layout, &self.range);
+                let structural = self.structural(layout);
                 let primary_layout = unfiltered_layout && structural && Group::primary(layout) == group;
                 let mut titled = false;
                 if primary_layout && layout.fields.is_empty() {
@@ -1233,7 +1267,7 @@ impl WitnessQuery {
                     found = true;
                 }
                 for (&field, sites) in layout.fields.iter().filter(|(field, _)| Group::of(layout, **field) == group) {
-                    if self.options.offset.is_some_and(|offset| field_offset(layout, field, self.selector.start()) != offset) {
+                    if !self.includes_field(layout, field) {
                         continue;
                     }
                     // Borrow the recorded sites. Keep no parallel witness list;
@@ -1260,6 +1294,10 @@ impl WitnessQuery {
                         found = true;
                     }
                     self.render_field(names, layout, field, &counts, &delegated, out)?;
+                    if self.options.selector_breakdown {
+                        let sites = classified().filter(|(_, evidence)| evidence.shown(self.options)).map(|(site, _)| site);
+                        selector_evidence::Breakdown::new(names, sites).render(out)?;
+                    }
                     let limit = self.options.limit();
                     for (site, evidence) in classified().filter(|(_, evidence)| evidence.shown(self.options)).take(limit) {
                         site_line(names, site, evidence.label(), out)?;

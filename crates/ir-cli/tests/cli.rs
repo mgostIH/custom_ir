@@ -111,8 +111,16 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     let row: serde_json::Value = serde_json::from_slice(&json.stdout).expect("one JSON row");
     assert_eq!(row["version"], 12, "{row}");
     assert!(row["function"]["entry"].is_array() && row["function"]["blocks"].is_u64(), "{row}");
+    let why = custom_ir(&["query", index_arg, "--explain-unknown", &entry, "--format", "json"]);
+    assert!(why.status.success(), "{}", text(&why.stderr));
+    let why: serde_json::Value = serde_json::from_slice(&why.stdout).expect("one explanation");
+    assert_eq!(why["function"]["entry"], row["function"]["entry"]);
+    assert!(why["reads"]["local_causes"].is_array() && why["writes"]["direct_callees"].is_array(), "{why}");
+    let no_argument = custom_ir(&["query", index_arg, "--explain-unknown"]);
+    assert_eq!(no_argument.status.code(), Some(1));
+    assert!(text(&no_argument.stderr).contains("--explain-unknown requires a value"));
     for (args, reason) in [
-        (&["--stats", "--format", "json"][..], "--format json prints the stored rows of --function queries"),
+        (&["--stats", "--format", "json"][..], "--format json requires --function, --explain-unknown"),
         (&["--function", &entry, "--format", "xml"], "an index query prints text or json"),
         (&["--function", &entry, "--max-functions", "1"], "takes no lifting, indexing or display option (--max-functions)"),
     ] {
@@ -216,7 +224,8 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
     let expected: [(&str, &[&str], &[&str]); 6] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
-            "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]"],
+            "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]",
+            "--explain-unknown TARGET", "--selector-breakdown"],
             &["--fixture", "--index-all", "--project DIR"]),
         ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json", "--summary", "--top N"], &["--who-touches"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
