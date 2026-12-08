@@ -52,7 +52,8 @@ pub struct Index {
     /// The schema version of the snapshot this was read from; zero for one
     /// built in memory, which has every field of the current schema. Writing
     /// always produces the current schema: a snapshot read back from that
-    /// copy no longer tells which facts its original could not hold.
+    /// copy no longer tells which facts its original could not hold. One read
+    /// from before V11 that records `link_mode` is not written at all.
     pub version: u32,
 }
 
@@ -1179,6 +1180,12 @@ impl Index {
             return Err("index exceeds total record limit".into());
         }
         self.validate(VERSION)?;
+        // Before V11, `link_mode` also stood for a row's own return in one mode.
+        let link_mode = |f: &FunctionSummary| [f.unknown_causes.read, f.unknown_causes.write].iter().any(|c| c.contains(UnknownCause::LinkMode));
+        if self.version != 0 && self.version < LINK_MODE_COVERAGE && self.functions.iter().any(link_mode) {
+            return Err(format!("a snapshot of index version {} records `link_mode` where version {VERSION} tells two causes apart; rebuild it",
+                self.version));
+        }
         let mut functions: Vec<_> = self.functions.iter().collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();

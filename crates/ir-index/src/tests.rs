@@ -126,6 +126,12 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     assert!(fixed.contains("at a call that establishes link bit 1: no unresolved transfer or unknown memory"), "{fixed}");
     let stats = query(&index, "--stats", None)?;
     assert!(stats.contains("of them returning in one link mode only: 2 (1 with no unresolved transfer"), "{stats}");
+    // A V9 snapshot's `link_mode` may be either cause: it is read, never rewritten as V11.
+    let mut legacy = make_index();
+    legacy.functions = vec![index.functions[2].clone()];
+    let old = String::from_utf8(wire(&legacy)).expect("UTF-8").replacen("\"version\":11", "\"version\":9", 1);
+    let read = Index::read(Cursor::new(old.as_bytes()))?;
+    assert!(read.write(Vec::new()).expect_err("V9 link_mode rewritten").contains("rebuild it"));
     Ok(())
 }
 
