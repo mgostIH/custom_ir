@@ -156,8 +156,8 @@ fn a_ring_of_slots_is_the_progression_from_its_table() -> Result<(), String> {
 
 #[test]
 fn values_no_progression_holds_stay_unknown() -> Result<(), String> {
-    // A cursor that follows a link, and an address that is only a scaled
-    // number: neither has a described origin.
+    // A cursor that alternates two different links cannot be expressed as
+    // one repeated link. A scaled scalar has no pointer base at all.
     let cases = [
         ("link", "fn @link() -> () {
             entry:
@@ -165,8 +165,10 @@ fn values_no_progression_holds_stay_unknown() -> Result<(), String> {
                 jump walk(%head)
             walk(%node: bv32):
                 %next: bv32 = read_mem[bv32, le, align=1] %node
-                %end: bv1 = eq %next, 0:bv32
-                br_if %end, done, walk(%next)
+                %field: bv32 = add %next, 8:bv32
+                %after: bv32 = read_mem[bv32, le, align=1] %field
+                %end: bv1 = eq %after, 0:bv32
+                br_if %end, done, walk(%after)
             done: ret
         }", BTreeSet::new()),
         ("scaled", "fn @scaled() -> () {

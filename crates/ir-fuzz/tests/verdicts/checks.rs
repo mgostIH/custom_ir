@@ -515,14 +515,37 @@ fn covers(region: &MemoryRegion, entry: &Entry, stack_pointer: RegId, loads: &[L
         RegionBase::Loaded(cell) => return loads.iter().any(|load| {
             load.address == cell.address && load.width == cell.width && covers_from(region, pointer(region, load.width, load.raw), address)
         }),
-        // A through-root can be the rotated word as well. A cell read through
-        // other cells must be addressed by earlier loads in the same trace.
+        // A through-root can be the rotated word as well. Walk the trace as
+        // an automaton: each bit records which link a load can finish. A +
+        // link can start at its predecessor, or finish another iteration of
+        // itself, but may not be skipped. Edges only use strictly prior loads.
         RegionBase::LoadedFrom(slot) => {
-            let cell = slot.cell();
-            return loads.iter().enumerate().any(|(i, load)| {
-                covers(&cell, entry, stack_pointer, &loads[..i], load.address, load.width)
-                    && std::iter::once(load.raw).chain(load.rotated).any(|value| covers_from(region, pointer(region, load.width, value), address))
-            });
+            let mut finished = Vec::<u8>::with_capacity(loads.len());
+            let final_bit = 1 << (slot.links().len() - 1);
+            for (i, load) in loads.iter().enumerate() {
+                let mut links = 0;
+                for (n, &link) in slot.links().iter().enumerate() {
+                    if load.width != link.width { continue; }
+                    let bit = 1 << n;
+                    let starts = n == 0 && covers(&link.at(slot.root()), entry, stack_pointer, &loads[..i], load.address, load.width);
+                    let prior = (bit >> 1) | if link.repeated { bit } else { 0 };
+                    let cell = link.at(slot.root());
+                    if starts || finished.iter().zip(loads).any(|(&ends, prev)| ends & prior != 0
+                        && std::iter::once(prev.raw).chain(prev.rotated).any(|value| {
+                            covers_from(&cell, pointer(&cell, prev.width, value), load.address)
+                        }))
+                    {
+                        links |= bit;
+                    }
+                }
+                if links & final_bit != 0 && std::iter::once(load.raw).chain(load.rotated).any(|value| {
+                    covers_from(region, pointer(region, load.width, value), address)
+                }) {
+                    return true;
+                }
+                finished.push(links);
+            }
+            return false;
         }
     };
     covers_from(region, base, address)

@@ -54,8 +54,8 @@ pub enum SlotBase {
     Cell(CellKey),
 }
 
-/// Loads a pointer may be read through, a constant cell at the root of a
-/// [`Slot`] counting as one: a pointer read past them has no place.
+/// Distinct path segments a pointer may be read through, a constant root
+/// cell counting as one. A repeated segment can represent unbounded loads.
 pub const MAX_LOAD_DEPTH: usize = 3;
 
 /// One cell of a [`Slot`]: at `offset` from the pointer its chain has so far,
@@ -69,19 +69,41 @@ pub struct Link {
     pub address: Width,
     pub width: Width,
     pub step: u64,
+    /// One or more loads, each at this displacement from the preceding word.
+    pub repeated: bool,
 }
 
 impl Link {
     /// What fills a [`Slot`] past its chain, so equal chains compare equal.
-    const NONE: Self = Self { offset: 0, arithmetic: AddressArithmetic::Native, address: Width::B1, width: Width::B1, step: 0 };
+    const NONE: Self = Self {
+        offset: 0, arithmetic: AddressArithmetic::Native, address: Width::B1, width: Width::B1, step: 0, repeated: false,
+    };
 
     fn of(cell: MemoryRegion) -> Self {
         let step = cell.stride.map_or(0, |stride| step_in(cell.address_width, stride.step as u64));
-        Self { offset: cell.offset, arithmetic: cell.arithmetic, address: cell.address_width, width: cell.width, step }
+        Self { offset: cell.offset, arithmetic: cell.arithmetic, address: cell.address_width, width: cell.width, step, repeated: false }
     }
 
-    /// This cell as the access that reads it, from the pointer `base`.
-    fn at(self, base: RegionBase) -> MemoryRegion {
+    fn same_operation(self, other: Self) -> bool {
+        self == Self { repeated: self.repeated, ..other }
+    }
+
+    /// Two unbounded progressions can name the same residue class after
+    /// rebasing even when their offsets or steps are spelled differently.
+    fn same_cells(self, other: Self) -> bool {
+        if self.same_operation(other) { return true; }
+        let word = match self.arithmetic {
+            AddressArithmetic::Native => self.address,
+            AddressArithmetic::SignExtended { word, .. } => word,
+        };
+        let align = |step: u64| step.trailing_zeros().min(u32::from(word.bits()));
+        self.same_operation(Self { offset: self.offset, step: self.step, ..other })
+            && align(self.step) == align(other.step)
+            && self.offset.abs_diff(other.offset).trailing_zeros() >= align(self.step)
+    }
+
+    /// One iteration of this link, from the pointer `base`.
+    pub fn at(self, base: RegionBase) -> MemoryRegion {
         MemoryRegion {
             base, offset: self.offset, arithmetic: self.arithmetic, address_width: self.address, width: self.width,
             stride: (self.step != 0).then(|| Stride { step: signed(self.address, self.step), index_bounds: None }),
@@ -91,7 +113,7 @@ impl Link {
 
 /// A pointer read through a chain of cells: the first addressed from `base`,
 /// each later one from the pointer read at the one before, the pointer
-/// being the word read at the last. [`MAX_LOAD_DEPTH`] loads at most.
+/// being the word read at the last. At most [`MAX_LOAD_DEPTH`] segments.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Slot {
     pub base: SlotBase,
@@ -122,13 +144,13 @@ impl Slot {
         self.links[usize::from(self.len) - 1]
     }
 
-    /// Loads the pointer is read through, a constant root cell among them.
+    /// Path segments the pointer is read through, a constant root cell among them.
     pub fn loads(&self) -> usize {
         usize::from(self.len) + usize::from(matches!(self.base, SlotBase::Cell(_)))
     }
 
     /// The pointer the root gives, before any cell of the chain.
-    fn root(self) -> RegionBase {
+    pub fn root(self) -> RegionBase {
         match self.base {
             SlotBase::Global(address) => RegionBase::Global(address),
             SlotBase::Register(reg) => RegionBase::Register(reg),
@@ -136,8 +158,8 @@ impl Slot {
         }
     }
 
-    /// The last cell, as the access that reads it: from the root, or from
-    /// the pointer the chain before it reads.
+    /// The first iteration of the last segment, as an access: from the root,
+    /// or from the pointer the preceding segments read.
     pub fn cell(self) -> MemoryRegion {
         let len = usize::from(self.len);
         let before = if len == 1 { self.root() } else {
@@ -149,13 +171,45 @@ impl Slot {
         self.last().at(before)
     }
 
-    /// This slot's pointer once its first cell is `first`, an access of it
-    /// placed elsewhere: each later cell read from the pointer the one
-    /// before gives there.
-    fn moved(self, first: MemoryRegion) -> Option<RegionBase> {
-        let mut base = RegionBase::reread(first)?;
-        for link in &self.links()[1..] {
-            base = RegionBase::reread(link.at(base))?;
+    fn contains(self, other: Self) -> bool {
+        self.base == other.base && self.len == other.len
+            && self.links().iter().zip(other.links()).all(|(&wide, &narrow)| {
+                wide.same_operation(narrow) && (wide.repeated || !narrow.repeated)
+            })
+    }
+
+    fn append(mut self, link: Link, widen: bool) -> Option<Self> {
+        if widen && self.last().same_operation(link) {
+            self.links[usize::from(self.len) - 1].repeated = true;
+        } else {
+            if self.loads() >= MAX_LOAD_DEPTH {
+                return None;
+            }
+            self.links[usize::from(self.len)] = link;
+            self.len += 1;
+        }
+        Some(self)
+    }
+
+    /// Place the first load at `first`; the rest use their own displacements.
+    /// `bare` is the caller's root when it needs no displacement or arithmetic.
+    fn moved(self, first: MemoryRegion, bare: Option<RegionBase>) -> Option<RegionBase> {
+        let link = self.links[0];
+        let mut base = if link.repeated {
+            // After the first (moved) load the same link is taken zero or more
+            // times. One + can express this only if every iteration, including
+            // the first, uses the same link. A constant first cell must keep
+            // the original displacement rather than folding it into its root.
+            if !RegionBase::rereadable(first) {
+                return None;
+            }
+            let root = bare.or_else(|| link.same_cells(Link::of(first)).then_some(first.base))?;
+            root.read(link, false)?
+        } else {
+            RegionBase::reread(first)?
+        };
+        for &link in &self.links()[1..] {
+            base = base.read(link, false)?;
         }
         Some(base)
     }
@@ -166,40 +220,42 @@ impl RegionBase {
     /// own displacements. An index bound of the cell is dropped. `None` for a
     /// cell in a frame, and past [`MAX_LOAD_DEPTH`] (see [`Self::past_depth`]).
     fn loaded_at(cell: MemoryRegion) -> Option<Self> {
-        let link = Link::of(cell);
-        let slot = |base| Self::LoadedFrom(Slot { base, links: [link, Link::NONE, Link::NONE], len: 1 });
-        match cell.base {
-            Self::Global(address) if link.step == 0 => (cell.arithmetic == AddressArithmetic::Native && cell.offset == 0)
-                .then_some(Self::Loaded(CellKey { address, width: cell.width })),
-            Self::Global(address) => Some(slot(SlotBase::Global(address))),
-            Self::Register(reg) => Some(slot(SlotBase::Register(reg))),
-            Self::Loaded(key) => Some(slot(SlotBase::Cell(key))),
-            Self::LoadedFrom(mut chain) if chain.loads() < MAX_LOAD_DEPTH => {
-                chain.links[usize::from(chain.len)] = link;
-                chain.len += 1;
-                Some(Self::LoadedFrom(chain))
-            }
-            Self::LoadedFrom(_) | Self::Stack | Self::Parameter(_) => None,
+        cell.base.read(Link::of(cell), true)
+    }
+
+    fn read(self, link: Link, widen: bool) -> Option<Self> {
+        let slot = |base| Slot::new(base, &[link]).map(Self::LoadedFrom);
+        match self {
+            Self::Global(address) if link.step == 0 && !link.repeated =>
+                (link.arithmetic == AddressArithmetic::Native && link.offset == 0)
+                    .then_some(Self::Loaded(CellKey { address, width: link.width })),
+            Self::Global(address) => slot(SlotBase::Global(address)),
+            Self::Register(reg) => slot(SlotBase::Register(reg)),
+            Self::Loaded(key) => slot(SlotBase::Cell(key)),
+            Self::LoadedFrom(chain) => chain.append(link, widen).map(Self::LoadedFrom),
+            Self::Stack | Self::Parameter(_) => None,
         }
     }
 
     /// Whether [`Self::loaded_at`] gives `cell` no pointer only because the
     /// chain it is read through is already [`MAX_LOAD_DEPTH`] loads long.
     pub(crate) fn past_depth(cell: MemoryRegion) -> bool {
-        matches!(cell.base, Self::LoadedFrom(chain) if chain.loads() >= MAX_LOAD_DEPTH)
+        matches!(cell.base, Self::LoadedFrom(chain) if chain.loads() >= MAX_LOAD_DEPTH
+            && !chain.last().same_operation(Link::of(cell)))
     }
 
-    /// [`Self::loaded_at`] for a cell placed by a caller. At a constant
-    /// address that is [`Self::Loaded`], the word itself: only for a cell
-    /// aligned to its width, where no ISA rotates what it loads.
-    fn reread(cell: MemoryRegion) -> Option<Self> {
+    /// A caller's constant cell can be treated as the word itself only if
+    /// naturally aligned, where no ISA rotates what it loads.
+    fn rereadable(cell: MemoryRegion) -> bool {
         let bytes = u64::from(cell.width.bits() / 8).max(1);
-        match (cell.base, cell.stride) {
-            (Self::Global(address), None) if !address.is_multiple_of(bytes) => None,
-            (Self::Global(_) | Self::Register(_) | Self::Parameter(_) | Self::Stack | Self::Loaded(_) | Self::LoadedFrom(_), _) => {
-                Self::loaded_at(cell)
-            }
+        !matches!((cell.base, cell.stride), (Self::Global(address), None) if !address.is_multiple_of(bytes))
+    }
+
+    fn reread(cell: MemoryRegion) -> Option<Self> {
+        if !Self::rereadable(cell) {
+            return None;
         }
+        cell.base.read(Link::of(cell), false)
     }
 
     /// The entry register this base moves with at a call: the one it is, or
@@ -240,7 +296,12 @@ impl MemoryRegion {
     fn at(self, base: Location) -> Option<Self> {
         match self.base {
             RegionBase::LoadedFrom(slot) => match slot.base {
-                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.links()[0].at(slot.root()).based(base)?)?, ..self }),
+                SlotBase::Register(_) => {
+                    let link = slot.links[0];
+                    let first = link.at(slot.root()).based(base)?;
+                    let bare = (base.step == 0 && base.offset == 0 && base.arithmetic == AddressArithmetic::Native).then_some(base.base);
+                    Some(Self { base: slot.moved(first, bare)?, ..self })
+                }
                 SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
             },
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
@@ -252,7 +313,7 @@ impl MemoryRegion {
     fn at_element(self, element: Element) -> Option<Self> {
         match self.base {
             RegionBase::LoadedFrom(slot) => match slot.base {
-                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.links()[0].at(slot.root()).among(element)?)?, ..self }),
+                SlotBase::Register(_) => Some(Self { base: slot.moved(slot.links[0].at(slot.root()).among(element)?, None)?, ..self }),
                 SlotBase::Global(_) | SlotBase::Cell(_) => Some(self),
             },
             RegionBase::Global(_) | RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack
@@ -1107,6 +1168,14 @@ impl Origins {
             // Containment is decided on bounded hulls; a widening merge drops
             // the bounds, so a loop that moves a bounded member still ends.
             let merged = self.iter().enumerate().find_map(|(i, member)| {
+                // A fixed choice of one load is also a member of its + path.
+                let contains = |wide: Location, narrow: Location| matches!((wide.base, narrow.base),
+                    (RegionBase::LoadedFrom(wide), RegionBase::LoadedFrom(narrow)) if wide.contains(narrow))
+                    && wide == Location { base: wide.base, ..narrow };
+                if member.base != loc.base {
+                    if contains(member, loc) { return Some((i, member)); }
+                    if contains(loc, member) { return Some((i, loc)); }
+                }
                 let joined = member.join(loc, true)?;
                 if joined == member || loc.join(member, true) == Some(loc) {
                     Some((i, if joined == member { member } else { loc }))
@@ -4008,6 +4077,72 @@ mod tests {
         assert!(null.finite_relative_hull(null.shift(4)).is_none());
         let narrow = Location::new(base.base, Width::B8);
         assert!(narrow.shift(-128).finite_relative_hull(narrow.shift(127)).is_none());
+    }
+
+    #[test]
+    fn a_repeated_link_widens_before_the_depth_limit_and_subsumes_one_load() {
+        let root = RegionBase::Register(RegId(0));
+        let location = |base| Location::new(base, Width::B32);
+        let mut current = root;
+        for n in 1..=MAX_LOAD_DEPTH {
+            current = RegionBase::loaded_at(location(current).shift(4 * n as i64).access(Width::B32)).expect("within cap");
+        }
+        let step = location(current).shift(4 * MAX_LOAD_DEPTH as i64).access(Width::B32);
+        assert!(!RegionBase::past_depth(step));
+        let repeated = RegionBase::loaded_at(step).expect("same link at cap");
+        let RegionBase::LoadedFrom(slot) = repeated else { panic!("{repeated:?}") };
+        assert!(slot.last().repeated);
+        assert_eq!(slot.loads(), MAX_LOAD_DEPTH);
+        assert_eq!(RegionBase::loaded_at(MemoryRegion { base: repeated, ..step }), Some(repeated));
+        for different in [
+            MemoryRegion { offset: 0, ..step },
+            MemoryRegion { width: Width::B16, ..step },
+            MemoryRegion { address_width: Width::B64, ..step },
+            MemoryRegion { arithmetic: AddressArithmetic::SignExtended { word: Width::B16, outer_offset: 0 }, ..step },
+            MemoryRegion { stride: Some(Stride { step: 4, index_bounds: None }), ..step },
+        ] {
+            assert!(RegionBase::past_depth(different));
+            assert_eq!(RegionBase::loaded_at(different), None);
+        }
+        let first = Origins::from(location(root)).with(location(current), true).expect("two distinct origins");
+        let widened = first.with(location(repeated), true).expect("the plus can subsume the fixed path");
+        assert_eq!(widened.as_slice(), &[location(root), location(repeated)]);
+        assert_eq!(widened.with(location(current), true), Ok(widened));
+    }
+
+    #[test]
+    fn rebasing_only_the_first_load_keeps_the_plus_or_fails_closed() {
+        let reg = SlotBase::Register(RegId(0));
+        let location = |base| Location::new(base, Width::B32);
+        let link = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: true };
+        let chain = |base, links: &[Link]| RegionBase::LoadedFrom(Slot::new(base, links).expect("bounded slot"));
+        let region = location(chain(reg, &[link])).shift(12).access(Width::B16);
+        let global = location(RegionBase::Global(0x1000));
+        assert_eq!(region.at(global), Some(MemoryRegion { base: chain(SlotBase::Global(0x1000), &[link]), ..region }));
+        let forwarded = location(RegionBase::Register(RegId(1)));
+        assert_eq!(region.at(forwarded), Some(MemoryRegion { base: chain(SlotBase::Register(RegId(1)), &[link]), ..region }));
+        assert_eq!(region.at(forwarded.shift(8)), None);
+        assert_eq!(region.at(global.shift(1)), None, "do not collapse an unaligned first load into a raw cell");
+        let root_cell = CellKey { address: 0x2000, width: Width::B32 };
+        assert_eq!(region.at(location(RegionBase::Loaded(root_cell))),
+            Some(MemoryRegion { base: chain(SlotBase::Cell(root_cell), &[link]), ..region }));
+
+        // An unbounded strided link is unchanged by a congruent displacement.
+        let stride = Link { step: 4, ..link };
+        let strided = MemoryRegion { base: chain(reg, &[stride]), ..region };
+        assert_eq!(strided.at(forwarded.shift(8)),
+            Some(MemoryRegion { base: chain(SlotBase::Register(RegId(1)), &[stride]), ..strided }));
+        assert_eq!(strided.at(forwarded.shift(2)), None);
+
+        // A non-repeated first link can move without moving a later + link.
+        let prefix = Link { offset: 8, repeated: false, ..link };
+        let after_prefix = MemoryRegion { base: chain(reg, &[prefix, link]), ..region };
+        let cell = SlotBase::Cell(CellKey { address: 0x1008, width: Width::B32 });
+        assert_eq!(after_prefix.at(global), Some(MemoryRegion { base: chain(cell, &[link]), ..region }));
+        // Composing two one-load summaries is exact, not a local backedge widening.
+        let once = Link { repeated: false, ..link };
+        let inner = location(chain(reg, &[once]));
+        assert_eq!(inner.access(Width::B32).at(inner).map(|placed| placed.base), Some(chain(reg, &[once, once])));
     }
 
     fn access(n: u64) -> ParameterAccess {

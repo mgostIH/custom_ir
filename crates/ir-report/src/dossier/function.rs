@@ -223,6 +223,7 @@ fn region_base(base: RegionBase) -> Value {
                 "cell_arithmetic": address_arithmetic(last.arithmetic, last.address),
                 "cell_byte_step": (last.step != 0).then_some(last.step),
                 "cell_width_bits": last.width.bits(),
+                "repeated": last.repeated,
             })
         }
     }
@@ -392,4 +393,20 @@ fn present_slice(input: &Input<'_>, function: Address, slice: &Slice) -> Value {
         "other_input_regs": slice.other_input_regs,
         "entry_host_state": slice.entry_host_state,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_analysis::effects::{Link, Slot, SlotBase};
+
+    #[test]
+    fn dossier_json_distinguishes_repeated_and_fixed_links() {
+        let link = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: true };
+        let slot = Slot::new(SlotBase::Global(0x1000), &[link, Link { offset: 8, repeated: false, ..link }]).expect("two path segments");
+        let json = region_base(RegionBase::LoadedFrom(slot));
+        assert_eq!(json["repeated"], false);
+        assert_eq!(json["cell_base"]["repeated"], true);
+        assert_eq!(json["cell_base"]["cell_byte_offset"], 4);
+    }
 }

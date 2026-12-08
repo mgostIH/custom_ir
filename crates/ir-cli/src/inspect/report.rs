@@ -826,6 +826,14 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
                         RegionBase::LoadedFrom(slot) => {
                             let (root, last) = (region_base(slot.cell().base, target), slot.last());
                             let step = if last.step == 0 { String::new() } else { format!("+{}*k", last.step) };
+                            if last.repeated {
+                                let displacement = format!("{}{step}", ir_index::display::Offset(i128::from(last.offset)));
+                                return match last.arithmetic {
+                                    AddressArithmetic::Native => format!("{root} -> ({displacement})+"),
+                                    AddressArithmetic::SignExtended { word, outer_offset } =>
+                                        format!("{root} -> (sext[{word}]({displacement}){})+", off(outer_offset)),
+                                };
+                            }
                             let sum = format!("{root}{}{step}", off(last.offset));
                             match last.arithmetic {
                                 AddressArithmetic::Native => format!("*({sum})"),

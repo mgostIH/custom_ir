@@ -266,8 +266,10 @@ fn unknown_causes_distinguish_load_depth_and_origin_set_caps() -> Result<(), Str
         entry:
             %a: bv32 = read_mem[bv32, le, align=4] 0x02000000:bv32
             %b: bv32 = read_mem[bv32, le, align=4] %a
-            %c: bv32 = read_mem[bv32, le, align=4] %b
-            %d: bv32 = read_mem[bv32, le, align=4] %c
+            %nested: bv32 = add %b, 4:bv32
+            %c: bv32 = read_mem[bv32, le, align=4] %nested
+            %last: bv32 = add %c, 8:bv32
+            %d: bv32 = read_mem[bv32, le, align=4] %last
             write_mem[bv8, le, align=1] %d, 0:bv8
             ret
     }";
@@ -1961,9 +1963,13 @@ const SELECTOR: &str = "fn @select() -> () {
     loose:
         %inner: bv32 = read_mem[bv32, le, align=4] %p
         %deep: bv32 = read_mem[bv32, le, align=4] %inner
-        %deeper: bv32 = read_mem[bv32, le, align=4] %deep
-        %deepest: bv32 = read_mem[bv32, le, align=4] %deeper
-        write_mem[bv8, le, align=1] %deepest, 0:bv8
+        %a4: bv32 = add %deep, 4:bv32
+        %deeper: bv32 = read_mem[bv32, le, align=4] %a4
+        %a8: bv32 = add %deeper, 8:bv32
+        %deepest: bv32 = read_mem[bv32, le, align=4] %a8
+        %a12: bv32 = add %deepest, 12:bv32
+        %outside_cap: bv32 = read_mem[bv32, le, align=4] %a12
+        write_mem[bv8, le, align=1] %outside_cap, 0:bv8
         ret
 }";
 
@@ -2100,9 +2106,13 @@ fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() ->
     write:
         %inner: bv32 = read_mem[bv32, le, align=4] %obj
         %deep: bv32 = read_mem[bv32, le, align=4] %inner
-        %deeper: bv32 = read_mem[bv32, le, align=4] %deep
-        %deepest: bv32 = read_mem[bv32, le, align=4] %deeper
-        write_mem[bv8, le, align=1] %deepest, 0:bv8
+        %a4: bv32 = add %deep, 4:bv32
+        %deeper: bv32 = read_mem[bv32, le, align=4] %a4
+        %a8: bv32 = add %deeper, 8:bv32
+        %deepest: bv32 = read_mem[bv32, le, align=4] %a8
+        %a12: bv32 = add %deepest, 12:bv32
+        %outside_cap: bv32 = read_mem[bv32, le, align=4] %a12
+        write_mem[bv8, le, align=1] %outside_cap, 0:bv8
         ret
     }";
     let helper = "fn @clobber() -> () { entry:

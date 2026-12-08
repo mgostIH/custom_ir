@@ -497,3 +497,20 @@ fn v13_diff_compares_range_specialization_only_when_available() {
     assert_eq!(raw["flags_not_compared"], json!(["range-specialized-effects"]));
     assert_eq!(raw["changed_functions"], json!([]));
 }
+
+#[test]
+fn v13_diff_skips_regular_return_places_only_when_the_other_schema_cannot_record_them() {
+    let mut before = Index { version: 12, ..image('a', vec![function("walk", 1, 0x10)]) };
+    let mut first = place(PlaceRoot::LoadedThrough, 0, 0);
+    first.through = Some(ir_index::PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 4, step: 0,
+        bits: 32, word: 0, loaded_bits: 0, repeated: false });
+    before.functions[0].return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![first] }];
+    let mut after = Index { version: 13, ..before.clone() };
+    after.functions[0].return_origins[0].places[0].through.as_mut().expect("one link").repeated = true;
+    let raw = report(&before, &after);
+    assert_eq!(raw["repeated_links_available"], json!({"before": false, "after": true}));
+    assert_eq!(raw["changed_functions"], json!([]));
+    before.version = 13;
+    let raw = report(&before, &after);
+    assert_eq!(raw["changed_functions"][0]["return_origins"]["added"][0]["places"][0]["through"]["repeated"], true);
+}

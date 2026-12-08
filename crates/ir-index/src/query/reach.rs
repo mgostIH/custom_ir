@@ -2,7 +2,7 @@
 //! footprint below one function and the shortest call paths between two.
 //! Nothing is relifted, and only `direct` edges between analyzed bodies are
 //! followed: every other transfer is counted as a boundary, never guessed.
-use super::{FnName, Names, lookup::flags};
+use super::{FnName, Names, lookup::{flags, write_regular_accesses}};
 use crate::{Completeness, EdgeKind, FunctionSummary, Index, UnknownCause, display::Count, globals::Form};
 use ir_analysis::effects::CauseSet;
 use ir_analysis::Pc;
@@ -182,6 +182,7 @@ impl Index {
         };
         writeln!(out, "    reads beyond recorded regions: {}; writes beyond recorded regions: {}",
             beyond(root.effects.unknown_read), beyond(root.effects.unknown_write))?;
+        write_regular_accesses(out, names, root, limit)?;
         // A region need not have a global coordinate: say what the list below leaves out.
         let mut unlisted = crate::RelativePlaces::default();
         for &(_, f, _) in &tree.order {

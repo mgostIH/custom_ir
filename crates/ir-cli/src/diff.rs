@@ -610,6 +610,8 @@ struct Cell<'a> {
     word: u16,
     bits: u16,
     loaded_bits: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    repeated: bool,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -618,13 +620,14 @@ struct Returned<'a> {
     places: BTreeSet<Place<'a>>,
 }
 
-fn returned<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> Vec<Returned<'a>> {
+fn returned<'a>(f: &'a FunctionSummary, objects: &Objects<'a>, skip: &BTreeSet<u16>) -> Vec<Returned<'a>> {
     let named = |root, base| matches!(root, PlaceRoot::Constant | PlaceRoot::LoadedWord).then(|| locate(objects, base));
     let cell = |cell: &ir_index::PlaceCell| Cell {
         root: cell.root, base: named(cell.root, cell.base), register: cell.register, offset: cell.offset,
         step: cell.step, word: cell.word, bits: cell.bits, loaded_bits: cell.loaded_bits,
+        repeated: cell.repeated,
     };
-    f.return_origins.iter().map(|origin| Returned {
+    f.return_origins.iter().filter(|origin| !skip.contains(&origin.register)).map(|origin| Returned {
         register: origin.register,
         places: origin.places.iter().map(|ReturnPlace { root, base, register, offset, stride, word, loaded_bits, through, inner, bounds }| Place {
             root: *root, base: named(*root, *base), register: *register, offset: *offset, stride: *stride, word: *word,
@@ -655,16 +658,20 @@ impl fmt::Display for Returned<'_> {
         for (n, place) in self.places.iter().enumerate() {
             write!(out, "{} ", if n == 0 { "" } else { " |" })?;
             // A pointer read through cells, each cell's own base inside it.
-            let cells: Vec<_> = place.inner.iter().chain(&place.through).collect();
-            match cells.first() {
+            let cells = place.inner.iter().chain(&place.through);
+            match cells.clone().next() {
                 Some(first) => {
-                    for _ in &cells { write!(out, "word loaded through [")?; }
+                    for _ in cells.clone().filter(|cell| !cell.repeated) { write!(out, "word loaded through [")?; }
                     rooted(out, first.root, first.base, first.register, first.loaded_bits)?;
-                    for cell in &cells {
-                        write!(out, "{}", Displaced(cell.offset))?;
+                    for cell in cells {
+                        if cell.repeated {
+                            write!(out, " -> ({}", ir_index::display::Offset(i128::from(cell.offset)))?;
+                        } else {
+                            write!(out, "{}", Displaced(cell.offset))?;
+                        }
                         if cell.step != 0 { write!(out, " step={}", cell.step)?; }
                         if cell.word != 0 { write!(out, " word=bv{}", cell.word)?; }
-                        write!(out, "]:bv{}", cell.bits)?;
+                        write!(out, "{}:bv{}", if cell.repeated { ")+" } else { "]" }, cell.bits)?;
                     }
                 }
                 None => rooted(out, place.root, place.base, place.register, place.loaded_bits)?,
@@ -686,6 +693,7 @@ struct Compared {
     access_places: bool,
     effects_mode: bool,
     link_mode_cause_split: bool,
+    repeated_links: bool,
     flags: [bool; FLAGS],
     site_conditions: CodePtrConditions,
 }
@@ -714,7 +722,14 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
     let (l_returns, r_returns) = if valued { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
     let placed = known && compared.places;
     let receipts = known && compared.site_conditions.proved_receipt;
-    let (l_origins, r_origins) = if placed { (returned(a, &left.objects), returned(b, &right.objects)) } else { Default::default() };
+    let (l_origins, r_origins) = if placed {
+        let skip = if compared.repeated_links { BTreeSet::new() } else {
+            a.return_origins.iter().chain(&b.return_origins).filter(|origin| {
+                origin.places.iter().any(|place| place.cells().any(|cell| cell.repeated))
+            }).map(|origin| origin.register).collect()
+        };
+        (returned(a, &left.objects, &skip), returned(b, &right.objects, &skip))
+    } else { Default::default() };
     let (l_remainders, r_remainders) = if placed { (a.return_remainders.clone(), b.return_remainders.clone()) } else { Default::default() };
     // The unmodeled caveat has a line of its own.
     let flag = |f: &FunctionSummary, n: usize| compared.flags[n] && f.flags()[n].1 && f.flags()[n].0 != "unmodeled-instruction";
@@ -796,6 +811,8 @@ struct MemorySchemaChanges {
     effects_mode_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     link_mode_cause_split: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeated_links_available: Option<Change<bool>>,
 }
 
 impl MemorySchemaChanges {
@@ -808,6 +825,9 @@ impl MemorySchemaChanges {
             }
         }
         if let Some(note) = self.link_mode_cause_split { writeln!(out, "{note}")?; }
+        if let Some(available) = &self.repeated_links_available {
+            writeln!(out, "Return origins with repeated links: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
+        }
         Ok(())
     }
 }
@@ -891,6 +911,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         access_places: before.carries_access_places() && after.carries_access_places(),
         effects_mode: before.carries_effects_mode() && after.carries_effects_mode(),
         link_mode_cause_split: effects_mode_available.is_some(),
+        repeated_links: before.carries_repeated_links() && after.carries_repeated_links(),
         flags: FunctionSummary::default().flags().map(|(name, _)| before.carries_flag(name) && after.carries_flag(name)),
         site_conditions: CodePtrConditions { stack_frame: site_abi, open_call_preservation: site_abi,
             declared_body: carries_site_declared(before) && carries_site_declared(after),
@@ -912,6 +933,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
             effects_mode_available,
             link_mode_cause_split: compared.link_mode_cause_split.then_some(
                 "Unknown memory causes: V11 split link_mode into link_mode + mode_fixed_return; compared together across this schema change."),
+            repeated_links_available: changed(before.carries_repeated_links(), after.carries_repeated_links()),
         },
         flags_not_compared: FunctionSummary::default().flags().iter().zip(compared.flags).filter(|(_, both)| !both).map(|((name, _), _)| *name).collect(),
         matched_functions: pairs.len(),

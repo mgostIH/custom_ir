@@ -97,7 +97,7 @@ const N64: Target = Target {
 /// Add a focused leaf and caller without changing the existing graph's RNG.
 #[derive(Clone, Copy, Debug)]
 enum Probe {
-    Chain { constant: bool, depth: usize, fields: [u8; 4] },
+    Chain { constant: bool, depth: usize, fields: [u8; 5] },
     Bytes { constant: bool, subtract: bool, shift: u8, max: u8 },
     Rotated { low: u8 },
 }
@@ -111,8 +111,17 @@ impl Probe {
                 constant: index.is_multiple_of(2) == (index / 16).is_multiple_of(2), subtract: !(index / 8).is_multiple_of(2),
                 shift: rng.pick(&[1, 2, 3]), max: rng.pick(&[3, 7, 15]),
             },
-            kind => Self::Chain { constant: matches!(kind, 3 | 4) || kind == 5 && rng.chance(50),
-                depth: if kind == 5 { 4 } else { 3 }, fields: std::array::from_fn(|_| rng.pick(&[4, 8, 12, 16])) },
+            kind => {
+                // This probe tests the acyclic depth cap: adjacent equal
+                // fields belong to the separate regular-path controls.
+                let mut field = rng.pick(&[4, 8, 12, 16]);
+                let fields = std::array::from_fn(|_| {
+                    field = (field - 4 + rng.pick(&[4, 8, 12])) % 16 + 4;
+                    field
+                });
+                Self::Chain { constant: matches!(kind, 3 | 4) || kind == 5 && rng.chance(50),
+                    depth: match kind { 5 => effects::MAX_LOAD_DEPTH + 1, 4 => effects::MAX_LOAD_DEPTH, _ => 3 }, fields }
+            }
         }
     }
 
@@ -195,17 +204,19 @@ impl Probe {
     }
 
     /// Unknown is allowed in the general oracle, not as a substitute for one
-    /// of these places. The fourth load, conversely, must lose the place.
+    /// of these places. Crossing the acyclic depth cap must lose the place.
     fn audit(self, target: &Target, published: &Published) -> Result<&'static str, String> {
         let leaf = &published[&at(PROBE_LEAF)];
         let origins = leaf.return_origins.iter().filter(|origin| origin.register == target.result);
         let mut places = origins.flat_map(|origin| &origin.places);
         let local = &published.effects[&at(PROBE_LEAF)];
         let caller = &published.effects[&at(PROBE_CALLER)];
-        if matches!(self, Self::Chain { depth: 4, .. }) {
-            return if places.next().is_none() && local.unknown_memory_write && caller.unknown_memory_read {
-                Ok("depth-4 chain stayed unknown")
-            } else { Err(format!("a fourth load retained a place: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins)) };
+        if matches!(self, Self::Chain { depth, .. } if depth > effects::MAX_LOAD_DEPTH) {
+            return if places.next().is_none() && local.unknown_memory_write && caller.unknown_memory_read
+                && local.unknown_causes.write.contains(effects::UnknownCause::LoadDepthLimit)
+            {
+                Ok("over-depth chain stayed unknown")
+            } else { Err(format!("an over-depth chain retained a place or had the wrong cause: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins)) };
         }
         let expected = |region: &MemoryRegion| {
             if region.width != Width::B8 { return false; }
@@ -225,8 +236,8 @@ impl Probe {
             return Err(format!("missing probe place: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins));
         }
         Ok(match self {
-            Self::Chain { constant: true, .. } => "depth-3 chain from a constant cell",
-            Self::Chain { constant: false, .. } => "depth-3 chain from an entry register",
+            Self::Chain { constant: true, .. } => "acyclic chain from a constant cell",
+            Self::Chain { constant: false, .. } => "acyclic chain from an entry register",
             Self::Bytes { subtract: true, .. } => "bounded byte subtraction",
             Self::Bytes { subtract: false, .. } => "bounded byte addition",
             Self::Rotated { .. } => "unaligned ARM word load",
@@ -892,6 +903,7 @@ impl Target {
                 };
                 let link = |cell: &ir_index::PlaceCell| Some(Link {
                     offset: cell.offset, arithmetic: arithmetic(cell.word)?, address: address_width, width: Width::new(cell.bits)?, step: cell.step,
+                    repeated: cell.repeated,
                 });
                 let first_link = link(first)?;
                 let mut links = [first_link; effects::MAX_LOAD_DEPTH];
@@ -1484,7 +1496,7 @@ fn interprocedural_summaries_fuzz() {
         // Two loads deep, and a host call analyzed as its declared body.
         ("callee access covered by", "a word loaded through a pointer"), ("indexed access", "covered by a word loaded through a pointer"),
         ("index", "a declared host body"), ("published", "declared body returned"), ("indexed access", "covered resting on a declared body"),
-        ("probe", "depth-3 chain from a constant cell"), ("probe", "depth-3 chain from an entry register"), ("probe", "depth-4 chain stayed unknown"),
+        ("probe", "acyclic chain from a constant cell"), ("probe", "acyclic chain from an entry register"), ("probe", "over-depth chain stayed unknown"),
         ("probe", "bounded byte addition"), ("probe", "bounded byte subtraction"), ("probe", "unaligned ARM word load"),
         ("probe", "unaligned rotation changed the loaded word"),
     ];
@@ -2320,7 +2332,7 @@ entry:
 fn a_word_two_loads_deep_needs_its_first_load_before_the_second() {
     let (pointer, word) = (GBA.heap, GBA.globals + 0x10);
     let slot = Slot::new(SlotBase::Cell(CellKey { address: GBA.cell, width: Width::B32 }), &[Link {
-        offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
+        offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: false,
     }]).expect("one cell");
     let region = MemoryRegion { base: RegionBase::LoadedFrom(slot), offset: 0, arithmetic: AddressArithmetic::Native,
         address_width: Width::B32, width: Width::B8, stride: None };
@@ -2345,7 +2357,7 @@ fn interprocedural_place_mutant_controls() -> Result<(), String> {
     };
     type Mutant = (Probe, &'static str, fn(&mut ReturnPlace));
     let cases: [Mutant; 3] = [
-        (Probe::Chain { constant: false, depth: 3, fields: [4, 8, 12, 16] }, "middle link offset", middle_cell),
+        (Probe::Chain { constant: false, depth: 3, fields: [4, 8, 12, 16, 4] }, "middle link offset", middle_cell),
         (Probe::Bytes { constant: false, subtract: false, shift: 2, max: 7 }, "upper byte bound", shrink),
         (Probe::Rotated { low: 1 }, "unrotated word", unrotated),
     ];
@@ -2747,4 +2759,98 @@ done:
         std::iter::once((at(SUBSET), &state)), &mut Tally::default()).expect_err("narrowed range variant survived");
     assert!(error.contains("index summary") && (error.contains("omits the write") || error.contains("omits the read")), "{error}");
     Ok(())
+}
+
+// B1: regular pointer paths.
+const REGULAR_WALK: &str = "fn @walk() -> () {
+entry:
+    %root: bv32 = read_reg[0, bv32]
+    %count: bv32 = read_reg[1, bv32]
+    jump loop(%root, %count)
+loop(%p: bv32, %left: bv32):
+    %done: bv1 = eq %left, 0:bv32
+    br_if %done, write, next
+next:
+    %slot: bv32 = add %p, 4:bv32
+    %next: bv32 = read_mem[bv32, le, align=4] %slot
+    %remaining: bv32 = sub %left, 1:bv32
+    jump loop(%next, %remaining)
+write:
+    %field: bv32 = add %p, 12:bv32
+    write_mem[bv16, le, align=2] %field, 9:bv16
+    write_reg[0, bv32] %p
+    ret
+}";
+
+#[test]
+fn regular_path_multihop_and_rebased_mutant_controls() -> Result<(), String> {
+    let caller = format!("fn @caller() -> () {{\nentry:\n    write_reg[0, bv32] {PROBE_DATA}:bv32\n    \
+        call 0:bv32, {LEAF_A}:bv32, after\nafter:\n    ret\n}}");
+    let code = module(&[(LEAF_A, REGULAR_WALK.into()), (MID, caller)])?;
+    let proved = facts(&code, &AAPCS)?;
+    let published = publish(&code, &AAPCS)?;
+    let matches = |region: &MemoryRegion, base| matches!(region.base, RegionBase::LoadedFrom(slot) if slot.base == base
+        && slot.loads() == 1 && slot.last().repeated && slot.last().offset == 4);
+    for (function, base) in [(LEAF_A, SlotBase::Register(RegId(0))), (MID, SlotBase::Global(PROBE_DATA))] {
+        let summary = &published.effects[&at(function)];
+        assert!(!summary.unknown_memory_read && !summary.unknown_memory_write, "{function:#x}: {summary:?}");
+        assert!(summary.memory_writes.iter().any(|r| matches(r, base) && r.offset == 12), "{function:#x}: {summary:?}");
+        assert!(published[&at(function)].regular_accesses.iter().any(|r| r.write && r.place.cells().any(|cell| cell.repeated)));
+    }
+
+    let mut entry = Entry::default();
+    entry.regs.insert(RegId(0), Bits::from_u64(Width::B32, PROBE_DATA));
+    for hop in 0..6u64 {
+        let node = PROBE_DATA + hop * 0x100;
+        entry.ram.extend(((node + 0x100) as u32).to_le_bytes().into_iter().enumerate()
+            .map(|(i, byte)| (node + 4 + i as u64, byte)));
+    }
+    let mut narrowed = published.clone();
+    let caller = narrowed.effects.get_mut(&at(MID)).expect("caller summary");
+    caller.memory_writes = std::mem::take(&mut caller.memory_writes).into_iter().map(|mut region| {
+        if let RegionBase::LoadedFrom(slot) = region.base {
+            region.base = RegionBase::LoadedFrom(Slot::new(slot.base, &[Link { repeated: false, ..slot.last() }]).expect("one load"));
+        }
+        region
+    }).collect();
+    let mut wrong_return = published.clone();
+    let leaf = wrong_return.rows.get_mut(&at(LEAF_A)).expect("leaf row");
+    for place in leaf.return_origins.iter_mut().flat_map(|origin| &mut origin.places) {
+        if let Some(cell) = &mut place.through { cell.repeated = false; }
+    }
+    for hops in [0, 1, 6] {
+        entry.regs.insert(RegId(1), Bits::from_u64(Width::B32, hops));
+        check(&GBA, (&proved, Some(&published)), &code, &entry, &mut Tally::default())?;
+        if hops < 6 {
+            check(&GBA, (&proved, Some(&narrowed)), &code, &entry, &mut Tally::default())?;
+            continue;
+        }
+        let error = check(&GBA, (&proved, Some(&narrowed)), &code, &entry, &mut Tally::default())
+            .expect_err("a write at the sixth hop cannot be represented by one load");
+        assert!(error.contains(&format!("omits the write of {:#x}", PROBE_DATA + 0x60c)) && error.contains("(index summary)"), "{error}");
+        let error = check(&GBA, (&proved, Some(&wrong_return)), &code, &entry, &mut Tally::default())
+            .expect_err("a one-load return origin cannot describe the sixth node");
+        assert!(error.contains("none of its published origins"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn regular_path_oracle_requires_each_segment_in_trace_order() {
+    let link = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: true };
+    let tail = Link { offset: 8, repeated: false, ..link };
+    let slot = Slot::new(SlotBase::Global(PROBE_DATA), &[link, tail]).expect("two path segments");
+    let region = MemoryRegion { base: RegionBase::LoadedFrom(slot), offset: 12, width: Width::B16, ..tail.at(slot.root()) };
+    let load = |offset, raw| Load::new(PROBE_DATA + offset, Width::B32, PROBE_DATA + raw);
+    let first = load(4, 0x100);
+    let second = load(0x104, 0x200);
+    let last = load(0x208, 0x300);
+    let held = |loads: &[Load]| covers(&region, &Entry::default(), AAPCS.stack_pointer, loads, PROBE_DATA + 0x30c, Width::B16);
+    assert!(held(&[first, second, last]));
+    assert!(held(&[first, load(0x108, 0x300)]));
+    assert!(!held(&[load(8, 0x300)]), "the leading + cannot be skipped");
+    assert!(!held(&[second, first, last]));
+    assert!(!held(&[first, last, second]));
+    assert!(!held(&[first, load(0x108, 0x200), last]), "another offset is not an iteration");
+    assert!(!held(&[first, Load::new(PROBE_DATA + 0x104, Width::B16, PROBE_DATA + 0x200), last]));
 }

@@ -178,6 +178,11 @@ pub struct FunctionSummary {
     /// place is a constant address has none: `returns` describes such values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_origins: Vec<ReturnOrigin>,
+    /// Recorded may-access regions based on a repeated pointer path. These
+    /// come from the modeled summary, including callees, not a local site or
+    /// a field at a fixed global coordinate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regular_accesses: Vec<RegularAccess>,
     /// Bottom-up: registers that hold, at every modeled return, an unsigned
     /// remainder by the entry value of another register. Sorted by register.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,9 +226,9 @@ pub enum PlaceRoot {
     LoadedThrough,
 }
 
-/// Loads a returned address may have been read through, a `LoadedWord` root
-/// counting as one (schema V9; V8 has at most two).
-pub const MAX_PLACE_LOADS: usize = 3;
+/// Path segments a returned address may have been read through, a
+/// `LoadedWord` root counting as one (V8 had at most two segments).
+pub const MAX_PLACE_LOADS: usize = ir_analysis::effects::MAX_LOAD_DEPTH;
 
 /// One pointer cell a [`PlaceRoot::LoadedThrough`] address was read through:
 /// at `offset` from its own root, or with a nonzero `step` some cell of the
@@ -249,6 +254,10 @@ pub struct PlaceCell {
     /// Width of the word loaded at `base` when the root is `LoadedWord`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub loaded_bits: u16,
+    /// The word is reached by one or more successive loads using this cell
+    /// displacement and arithmetic (schema V13).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeated: bool,
 }
 
 /// One place a returned address may be: `offset` from its root, or with a
@@ -283,6 +292,40 @@ pub struct ReturnPlace {
     /// Inclusive bounds on the index of `stride` (schema V9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<(u64, u64)>,
+}
+
+impl ReturnPlace {
+    /// The stored chain, in the order the cells are read.
+    pub fn cells(&self) -> impl Iterator<Item = &PlaceCell> + Clone {
+        self.inner.iter().chain(&self.through)
+    }
+
+    fn valid(&self, version: u32) -> bool {
+        let rooted = |root, base: u64, register: u16, through: bool, loaded: u16| match root {
+            PlaceRoot::Constant => register == 0 && !through && loaded == 0,
+            PlaceRoot::LoadedWord => register == 0 && !through && (1..=64).contains(&loaded),
+            PlaceRoot::EntryRegister => base == 0 && !through && loaded == 0,
+            PlaceRoot::LoadedThrough => base == 0 && register == 0 && through && loaded == 0,
+        };
+        let loads = self.inner.len() + usize::from(self.through.is_some())
+            + usize::from(self.cells().next().is_some_and(|cell| cell.root == PlaceRoot::LoadedWord));
+        self.word < 64 && loads <= MAX_PLACE_LOADS
+            && rooted(self.root, self.base, self.register, self.through.is_some(), self.loaded_bits)
+            && (self.inner.is_empty() || self.through.is_some() && version >= PLACE_CHAINS)
+            && self.bounds.is_none_or(|(low, high)| version >= PLACE_CHAINS && self.stride != 0 && low <= high)
+            && self.cells().enumerate().all(|(i, cell)| cell.word < 64 && (1..=64).contains(&cell.bits)
+                && (version >= REPEATED_LINKS || !cell.repeated)
+                && rooted(cell.root, cell.base, cell.register, i != 0, cell.loaded_bits))
+    }
+}
+
+/// One regular-path may-access region of a function's modeled summary.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegularAccess {
+    pub write: bool,
+    pub bits: u16,
+    pub place: ReturnPlace,
 }
 
 /// Places kept per returned register: more than the analysis tracks at once.
@@ -676,6 +719,13 @@ impl FunctionSummary {
     /// Return origins, remainders and declared-body marks are well formed,
     /// and only a snapshot new enough to define them has any.
     fn validate_places(&self, version: u32) -> Result<(), String> {
+        if !self.regular_accesses.is_empty() && (version < REPEATED_LINKS || self.failure.is_some()
+            || !self.regular_accesses.is_sorted_by(|a, b| a < b)
+            || self.regular_accesses.iter().any(|access| access.bits == 0
+                || !access.place.valid(version) || !access.place.cells().any(|cell| cell.repeated)))
+        {
+            return Err(format!("invalid regular-path accesses of {} in index version {version}", self.entry));
+        }
         let marked = self.declared || self.declared_here || self.declared_callers;
         if self.return_origins.is_empty() && self.return_remainders.is_empty() && !marked {
             return Ok(());
@@ -699,29 +749,8 @@ impl FunctionSummary {
             return Err(invalid("not one entry per register"));
         }
         for origin in &self.return_origins {
-            // Only a loaded root has, and needs, the width of its load.
-            let rooted = |root, base: u64, register: u16, through: bool, loaded: u16| match root {
-                PlaceRoot::Constant => register == 0 && !through && loaded == 0,
-                PlaceRoot::LoadedWord => register == 0 && !through && (1..=64).contains(&loaded),
-                PlaceRoot::EntryRegister => base == 0 && !through && loaded == 0,
-                PlaceRoot::LoadedThrough => base == 0 && register == 0 && through && loaded == 0,
-            };
-            // The cells a place is read through, first first: the first one
-            // rooted, every later one at the pointer read before it.
-            let chain = |place: &ReturnPlace| {
-                let cells: Vec<_> = place.inner.iter().chain(&place.through).collect();
-                let loads = cells.len() + usize::from(cells.first().is_some_and(|cell| cell.root == PlaceRoot::LoadedWord));
-                (place.inner.is_empty() || place.through.is_some()) && loads <= MAX_PLACE_LOADS
-                    && (version >= PLACE_CHAINS || place.inner.is_empty())
-                    && cells.iter().enumerate().all(|(i, cell)| cell.word < 64 && (1..=64).contains(&cell.bits)
-                        && rooted(cell.root, cell.base, cell.register, i != 0, cell.loaded_bits))
-            };
-            let bounded = |place: &ReturnPlace| place.bounds.is_none_or(|(low, high)| {
-                version >= PLACE_CHAINS && place.stride != 0 && low <= high
-            });
             if origin.places.is_empty() || origin.places.len() > MAX_RETURN_PLACES || !origin.places.is_sorted_by(|a, b| a < b)
-                || origin.places.iter().any(|place| place.word >= 64 || !chain(place) || !bounded(place)
-                    || !rooted(place.root, place.base, place.register, place.through.is_some(), place.loaded_bits))
+                || origin.places.iter().any(|place| !place.valid(version))
             {
                 return Err(invalid("inconsistent return origin"));
             }
@@ -926,7 +955,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // and its own cause, `mode_fixed_return`; `link_mode` keeps only calls that
 // did not establish their callee's mode.
 // V12 adds provenance for receipts proved against lifted code.
-// V13 adds the range-specialized effect mark, scoped to proved call sites.
+// V13 adds repeated pointer-path segments to places and regular-path access
+// summaries, and the range-specialized effect mark, scoped to proved call sites.
 const VERSION: u32 = 13;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
@@ -939,6 +969,7 @@ const PLACED_ACCESSES: u32 = 10;
 const LINK_MODE_COVERAGE: u32 = 11;
 const PROVED_RECEIPTS: u32 = 12;
 const RANGE_SPECIALIZATION: u32 = 13;
+const REPEATED_LINKS: u32 = 13;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1270,6 +1301,11 @@ impl Index {
     /// Whether this snapshot can record provenance for proved receipts.
     pub fn carries_proved_receipts(&self) -> bool {
         self.version == 0 || self.version >= PROVED_RECEIPTS
+    }
+
+    /// Whether this snapshot can record one-or-more links in loaded paths.
+    pub fn carries_repeated_links(&self) -> bool {
+        self.version == 0 || self.version >= REPEATED_LINKS
     }
 
     /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]

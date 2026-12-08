@@ -87,7 +87,7 @@ fn through(reg: u16, offset: i64) -> RegionBase {
 /// The pointer a native 32-bit word load at `offset` (with `step`, some cell
 /// of that sequence) from `base` left.
 fn cell(base: SlotBase, offset: i64, step: u64) -> Slot {
-    Slot::new(base, &[Link { offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step }])
+    Slot::new(base, &[Link { offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step, repeated: false }])
         .expect("one cell")
 }
 
@@ -95,7 +95,7 @@ fn cell(base: SlotBase, offset: i64, step: u64) -> Slot {
 /// in turn, the first from `base`.
 fn chain(base: SlotBase, offsets: &[i64]) -> RegionBase {
     let links: Vec<_> = offsets.iter().map(|&offset| Link {
-        offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0,
+        offset, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: false,
     }).collect();
     RegionBase::LoadedFrom(Slot::new(base, &links).expect("a chain within the load depth"))
 }
@@ -576,10 +576,11 @@ fn a_callee_store_through_a_field_is_placed_by_where_the_caller_says_the_field_i
     // read through it, a chain of two cells from that register.
     assert_eq!(writes("%a: bv32 = read_reg[1, bv32]\n            %s: bv32 = read_mem[bv32, le, align=4] %a\n            write_reg[0, bv32] %s")?,
         (BTreeSet::from([native(chain(SlotBase::Register(RegId(1)), &[0, 4]), 2, Width::B8)]), false));
-    // Past three loads there is no form, nor for an address in the caller's frame.
+    // Past three distinct links there is no form, nor for an address in the caller's frame.
     for unplaced in [
         "%a: bv32 = read_reg[1, bv32]\n            %s: bv32 = read_mem[bv32, le, align=4] %a\n            \
-            %t: bv32 = read_mem[bv32, le, align=4] %s\n            %u: bv32 = read_mem[bv32, le, align=4] %t\n            write_reg[0, bv32] %u",
+            %field: bv32 = add %s, 8:bv32\n            %t: bv32 = read_mem[bv32, le, align=4] %field\n            \
+            %u: bv32 = read_mem[bv32, le, align=4] %t\n            write_reg[0, bv32] %u",
         "%sp: bv32 = read_reg[13, bv32]\n            %l: bv32 = sub %sp, 16:bv32\n            write_reg[0, bv32] %l",
         "%x: bv32 = read_input[1, bv32]\n            write_reg[0, bv32] %x",
     ] {

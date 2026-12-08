@@ -1308,6 +1308,40 @@ impl WitnessQuery {
                 }
             }
         }
+        // A path rooted here is not a field of this object: after the first
+        // load it can touch nodes anywhere. Keep these out of layout geometry.
+        if self.layout_query && self.options.offset.is_none() {
+            let mut count = 0;
+            let limit = self.options.limit();
+            for function in names.functions {
+                for access in &function.regular_accesses {
+                    if !self.options.direction.accepts(access.write) { continue; }
+                    let Some(cell) = access.place.cells().next() else { continue; };
+                    let anchored = match (cell.root, self.selector) {
+                        (crate::PlaceRoot::LoadedWord, Selector::Human(base, ObjectKind::Cell)) => base == cell.base,
+                        (crate::PlaceRoot::Constant, Selector::Human(_, ObjectKind::Cell))
+                        | (crate::PlaceRoot::LoadedWord, Selector::Human(_, ObjectKind::Global)) => false,
+                        (crate::PlaceRoot::Constant | crate::PlaceRoot::LoadedWord, _) => self.range.contains(&u128::from(cell.base)),
+                        (crate::PlaceRoot::EntryRegister | crate::PlaceRoot::LoadedThrough, _) => false,
+                    };
+                    if !anchored { continue; }
+                    if count == 0 {
+                        writeln!(out, "  Regular paths rooted here (modeled may-access summaries, not fixed fields):")?;
+                        found = true;
+                    }
+                    if count < limit {
+                        write!(out, "    {}: ", FnName(names, Some(function), function.entry))?;
+                        lookup::write_regular_access(out, names, access)?;
+                        for flag in ["guarded-effects", "declared-contract", "proved-receipt", "unmodeled-instruction"] {
+                            if function.flags().contains(&(flag, true)) { write!(out, " [{flag}]")?; }
+                        }
+                        writeln!(out)?;
+                    }
+                    count += 1;
+                }
+            }
+            if count > limit { writeln!(out, "    {} more regular-path regions omitted", count - limit)?; }
+        }
         if !found {
             if let Selector::Human(base, kind) = self.selector && unfiltered_layout {
                 for label in [names.object(base, kind), names.structure(base, kind)].into_iter().flatten() {

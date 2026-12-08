@@ -1709,7 +1709,7 @@ fn return_places_and_declared_marks_are_validated_shown_and_version_gated() -> R
     let constant = |base| ReturnPlace {
         root: PlaceRoot::Constant, base, register: 0, offset: 0, stride: 0, word: 0, loaded_bits: 0, through: None, inner: Vec::new(), bounds: None,
     };
-    let cell = PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 8, step: 0, word: 0, bits: 32, loaded_bits: 0 };
+    let cell = PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 8, step: 0, word: 0, bits: 32, loaded_bits: 0, repeated: false };
     let loaded = ReturnPlace { root: PlaceRoot::LoadedThrough, offset: 4, through: Some(cell), ..constant(0) };
     let word = ReturnPlace { root: PlaceRoot::LoadedWord, base: 0x500, offset: 8, loaded_bits: 16, ..constant(0) };
     let mut getter = function(Pc(1, 0x100), "Getter", Vec::new());
@@ -1842,5 +1842,47 @@ fn v13_range_specialization_marks_only_call_site_evidence() -> Result<(), String
     assert!(text.contains(RANGE_SPECIALIZED_SCOPE), "{text}");
     let error = Index::read(downgrade(&index).as_bytes()).expect_err("V12 cannot carry range specialization");
     assert!(error.contains("index version 12 cannot carry range-specialized effects"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn v13_regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Result<(), String> {
+    let mut index = make_index();
+    index.objects.push(object(0x500, 32, "ListHead"));
+    let mut f = function(Pc(1, 0x100), "Walker", Vec::new());
+    let place = ReturnPlace {
+        root: PlaceRoot::LoadedThrough, base: 0, register: 0, offset: 8, stride: 0,
+        word: 0, loaded_bits: 0, inner: Vec::new(), bounds: None,
+        through: Some(PlaceCell { root: PlaceRoot::Constant, base: 0x500, register: 0, offset: 4, step: 0,
+            word: 0, bits: 32, loaded_bits: 0, repeated: true }),
+    };
+    f.return_origins.push(ReturnOrigin { register: 0, places: vec![place.clone()] });
+    f.regular_accesses.push(RegularAccess { write: true, bits: 16, place });
+    index.functions.push(f);
+    let current = String::from_utf8(wire(&index)).expect("UTF-8");
+    let v12 = |text: &str| text.replacen("\"version\":13", "\"version\":12", 1);
+    assert!(Index::read(v12(&current).as_bytes()).expect_err("V12 cannot carry regular accesses").contains("regular-path accesses"));
+    let round_trip = Index::read(current.as_bytes())?;
+    assert!(round_trip.carries_repeated_links());
+    assert_eq!(index.functions, round_trip.functions);
+    for (option, target) in [("--function", "Walker"), ("--transitive-effects", "Walker"), ("--global-struct", "ListHead")] {
+        let shown = query(&round_trip, option, Some(target))?;
+        assert!(shown.contains("W bv16 at") && shown.contains("(+0x4)+:bv32 +0x8"), "{shown}");
+        if option == "--global-struct" {
+            assert!(shown.contains("not fixed fields") && !shown.contains("field +0x8"), "{shown}");
+        }
+    }
+    let mut json = Vec::new();
+    round_trip.query_with_options("--function", Some("Walker"), &mut json, None, None, QueryOptions { json: true, ..Default::default() })?;
+    let row: serde_json::Value = serde_json::from_slice(&json).expect("function JSON");
+    assert_eq!(row["function"]["regular_accesses"][0]["place"]["through"]["repeated"], true);
+    assert_eq!(row["function"]["return_origins"][0]["places"][0]["through"]["repeated"], true);
+
+    index.functions[0].regular_accesses.clear();
+    let returns_only = String::from_utf8(wire(&index)).expect("UTF-8");
+    assert!(Index::read(v12(&returns_only).as_bytes()).expect_err("V12 cannot carry repeated links").contains("inconsistent return origin"));
+    let old = Index::read(v12(&returns_only.replace(",\"repeated\":true", "")).as_bytes())?;
+    assert!(!old.carries_repeated_links());
+    assert!(!old.functions[0].return_origins[0].places[0].cells().next().expect("old single link").repeated);
     Ok(())
 }

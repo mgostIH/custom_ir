@@ -41,6 +41,14 @@ fn regions(out: &mut impl Write, label: &str, regions: &BTreeSet<MemoryRegion>, 
                 RegionBase::LoadedFrom(slot) => {
                     let (root, last) = (region_base(slot.cell().base), slot.last());
                     let step = if last.step == 0 { String::new() } else { format!("+{}*k", last.step) };
+                    if last.repeated {
+                        let displacement = format!("{}{step}", ir_index::display::Offset(i128::from(last.offset)));
+                        return match last.arithmetic {
+                            AddressArithmetic::Native => format!("{root} -> ({displacement})+"),
+                            AddressArithmetic::SignExtended { word, outer_offset } =>
+                                format!("{root} -> (sext[{word}]({displacement}){outer_offset:+})+"),
+                        };
+                    }
                     match last.arithmetic {
                         AddressArithmetic::Native => format!("pointer loaded from [{root}{:+}{step}]", last.offset),
                         AddressArithmetic::SignExtended { word, outer_offset } =>

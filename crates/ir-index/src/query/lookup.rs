@@ -1,6 +1,6 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
 use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
-use crate::{Access, FunctionSummary, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, display::{Arithmetic, Count}};
+use crate::{Access, FunctionSummary, Index, OriginKind, PlaceRoot, RegisterFact, RegularAccess, ReturnPlace, display::{Arithmetic, Count}};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -156,18 +156,20 @@ fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> 
         (PlaceRoot::LoadedWord, _) => write!(out, "the bv{} word loaded from {} {offset}", place.loaded_bits, labels.address(place.base))?,
         (PlaceRoot::LoadedThrough, Some(_)) => {
             // The cells first first: each later one inside the one before.
-            let cells: Vec<_> = place.inner.iter().chain(&place.through).collect();
-            for _ in &cells { write!(out, "the word loaded through [")?; }
-            match cells[0].root {
-                PlaceRoot::Constant => write!(out, "{}", labels.address(cells[0].base))?,
-                PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(cells[0].register))?,
-                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", cells[0].loaded_bits, labels.address(cells[0].base))?,
+            let cells = place.cells();
+            for _ in cells.clone().filter(|cell| !cell.repeated) { write!(out, "the word loaded through [")?; }
+            let first = cells.clone().next().expect("through is present");
+            match first.root {
+                PlaceRoot::Constant => write!(out, "{}", labels.address(first.base))?,
+                PlaceRoot::EntryRegister => write!(out, "entry {}", names.register(first.register))?,
+                PlaceRoot::LoadedWord => write!(out, "the bv{} word loaded from {}", first.loaded_bits, labels.address(first.base))?,
                 PlaceRoot::LoadedThrough => write!(out, "an undescribed cell")?,
             }
-            for cell in &cells {
-                write!(out, " {}{}", Offset(i128::from(cell.offset)), summed(cell.word))?;
+            for cell in cells {
+                if cell.repeated { write!(out, " -> (")?; } else { write!(out, " ")?; }
+                write!(out, "{}{}", Offset(i128::from(cell.offset)), summed(cell.word))?;
                 if cell.step != 0 { write!(out, " step {} (some cell)", cell.step)?; }
-                write!(out, "]:bv{}", cell.bits)?;
+                write!(out, "{}:bv{}", if cell.repeated { ")+" } else { "]" }, cell.bits)?;
             }
             write!(out, " {offset}")?;
         }
@@ -178,6 +180,28 @@ fn write_place(out: &mut impl Write, names: &Names<'_>, place: &ReturnPlace) -> 
         (0, _) => {}
         (stride, None) => write!(out, " stride {stride} (any element)")?,
         (stride, Some((low, high))) => write!(out, " stride {stride} (element {low} to {high})")?,
+    }
+    Ok(())
+}
+
+pub(super) fn write_regular_access(out: &mut impl Write, names: &Names<'_>, access: &RegularAccess) -> io::Result<()> {
+    write!(out, "{} bv{} at ", if access.write { "W" } else { "R" }, access.bits)?;
+    write_place(out, names, &access.place)
+}
+
+pub(super) fn write_regular_accesses(
+    out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary, limit: usize,
+) -> io::Result<()> {
+    if !f.regular_accesses.is_empty() {
+        writeln!(out, "  regular-path may-accesses in the modeled summary (including callees; + means one or more loads):")?;
+        for access in f.regular_accesses.iter().take(limit) {
+            write!(out, "    ")?;
+            write_regular_access(out, names, access)?;
+            writeln!(out)?;
+        }
+        if f.regular_accesses.len() > limit {
+            writeln!(out, "    {} more regions omitted", f.regular_accesses.len() - limit)?;
+        }
     }
     Ok(())
 }
@@ -402,6 +426,7 @@ impl Index {
         let effects: Vec<_> = flags(f).collect();
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
         write_causes(out, f, self.carries_unknown_causes())?;
+        write_regular_accesses(out, names, f, usize::MAX)?;
         if f.effects.guarded {
             writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site interval \
                            under the private-stack value contract; registers and return values do not")?;

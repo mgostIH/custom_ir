@@ -10,9 +10,9 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, Link, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::Accesses;
-use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
+use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
 /// Whether the body itself holds a lifter placeholder for an instruction it
@@ -495,14 +495,16 @@ fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
                 SlotBase::Cell(cell) => (PlaceRoot::LoadedWord, cell.address, 0, cell.width.bits()),
             };
             // The first cell is rooted; each later one is read at the pointer before it.
-            let mut cells = slot.links().iter().enumerate().map(|(i, link)| Some(PlaceCell {
+            let cell = |i, link: &Link| Some(PlaceCell {
                 root: if i == 0 { root } else { PlaceRoot::LoadedThrough },
                 base: if i == 0 { base } else { 0 }, register: if i == 0 { register } else { 0 },
                 offset: link.offset, step: link.step, word: word(link.arithmetic)?, bits: link.width.bits(),
-                loaded_bits: if i == 0 { loaded_bits } else { 0 },
-            })).collect::<Option<Vec<_>>>()?;
-            let through = cells.pop();
-            place(PlaceRoot::LoadedThrough, 0, 0, 0, through, cells)
+                loaded_bits: if i == 0 { loaded_bits } else { 0 }, repeated: link.repeated,
+            });
+            let (last, prefix) = slot.links().split_last().expect("nonempty slot");
+            let through = Some(cell(prefix.len(), last)?);
+            let inner = prefix.iter().enumerate().map(|(i, link)| cell(i, link)).collect::<Option<Vec<_>>>()?;
+            place(PlaceRoot::LoadedThrough, 0, 0, 0, through, inner)
         }
         RegionBase::Parameter(_) | RegionBase::Stack => return None,
     };
@@ -573,6 +575,16 @@ pub(super) fn summarize(
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: omitted {} delegated witnesses whose coordinate has no index form \
                 (a word sum without a single field displacement)", selected - delegated_accesses.len()));
         }
+        let mut regular_accesses: Vec<_> = [(false, &local.memory_reads), (true, &local.memory_writes)].into_iter()
+            .flat_map(|(write, regions)| regions.iter().filter_map(move |r| {
+                if !matches!(r.base, RegionBase::LoadedFrom(slot) if slot.links().iter().any(|link| link.repeated)) {
+                    return None;
+                }
+                Some(RegularAccess { write, bits: r.width.bits(), place: return_place(r)? })
+            }))
+            .collect();
+        regular_accesses.sort_unstable();
+        regular_accesses.dedup();
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
@@ -608,6 +620,7 @@ pub(super) fn summarize(
                 places.dedup();
                 (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
             }).collect(),
+            regular_accesses,
             declared: local.declared,
             proved_receipt: local.proved_receipt,
             unmodeled,

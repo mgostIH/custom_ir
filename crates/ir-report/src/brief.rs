@@ -424,6 +424,15 @@ fn region_base(out: &mut impl Write, input: &Input<'_>, base: RegionBase) -> io:
         // The cell's own base may be a pointer read through cells before it.
         RegionBase::LoadedFrom(slot) => {
             let last = slot.last();
+            if last.repeated {
+                region_base(out, input, slot.cell().base)?;
+                write!(out, " -> (")?;
+                arithmetic_start(out, last.arithmetic)?;
+                write!(out, "{}", Offset(i128::from(last.offset)))?;
+                if last.step != 0 { write!(out, "+{}*k", last.step)?; }
+                arithmetic_end(out, last.arithmetic, None)?;
+                return write!(out, ")+:{}", last.width);
+            }
             write!(out, "pointer loaded from [")?;
             arithmetic_start(out, last.arithmetic)?;
             region_base(out, input, slot.cell().base)?;

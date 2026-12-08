@@ -547,3 +547,18 @@ fn a_terminating_trap_is_not_an_unknown_register_or_memory_effect() -> TestResul
     }
     Ok(())
 }
+
+#[test]
+fn brief_marks_the_repeated_link_in_a_pointer_path() -> TestResult {
+    use ir_analysis::effects::{Link, Slot, SlotBase};
+    use ir_core::ast::Width;
+
+    let discovery = Discovery::default();
+    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let link = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: true };
+    let slot = Slot::new(SlotBase::Global(0x1000), &[link, Link { offset: 8, repeated: false, ..link }]).expect("two path segments");
+    let mut out = Vec::new();
+    region_base(&mut out, &input(&discovery, &analysis), RegionBase::LoadedFrom(slot))?;
+    assert_eq!(std::str::from_utf8(&out)?, "pointer loaded from [0x1000 -> (+0x4)+:bv32+0x8]:bv32");
+    Ok(())
+}
