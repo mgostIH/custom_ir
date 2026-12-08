@@ -175,7 +175,7 @@ fn compare<'g>(g: &'g Graph, case: impl Debug) -> Result<Saturation<'g>, String>
     let actual = saturate_with_limits(g, PAIRS)?;
     assert_eq!(actual.subtypes.as_ref(), &check.expected.sub, "{case:?}: solved Sub");
     let mut expected = vec![Inferred::default(); g.count];
-    shape::record(g, &check.expected.sub, &projected, &mut expected, FIELD_LIMITS.shape_slots)?;
+    shape::record(g, &check.expected.sub, &projected, &mut expected, FIELD_LIMITS.shape_slots, FIELD_LIMITS.view)?;
     evidence::propagate(g, &check.expected.sub, &mut expected);
     assert_eq!(actual.types.len(), expected.len(), "{case:?}: node count");
     for (i, (actual, expected)) in actual.types.iter().zip(&expected).enumerate() {

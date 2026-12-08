@@ -212,7 +212,7 @@ fn refine(graph: &Quotient<'_>) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AccessKind, Graph, solve::solve};
+    use crate::{AccessKind, Graph, solve::{FieldView, solve_view}};
 
     #[test]
     fn refinement_visits_shared_rows_and_matching_overrides_once() -> Result<(), String> {
@@ -242,7 +242,7 @@ mod tests {
             }
             recipients.push(recipient);
         }
-        let types = solve(&graph)?;
+        let types = solve_view(&graph, FieldView::RelatedCandidate)?;
         assert_eq!(
             types[recipients[0].0].inheritance_key(),
             types[recipients[3].0].inheritance_key(),

@@ -1053,7 +1053,7 @@ mod tests {
             .insert((source, field, payload), origin.clone());
         graph.flow(source, shadow);
         graph.flow(source, heir);
-        let types = solve(&graph)?;
+        let types = crate::solve::solve_view(&graph, crate::solve::FieldView::RelatedCandidate)?;
 
         let mut observations = ShapeInheritance::default();
         let mut fields = [Fields::default(), Fields::default()];
@@ -1072,7 +1072,7 @@ mod tests {
         let mut graph = Graph::default();
         let [source, heir, payload] = std::array::from_fn(|_| graph.fresh());
         graph.field(source, Field { offset: 0, width: Width::B32, access: AccessKind::Load, big_endian: false }, payload);
-        graph.flow(source, heir);
+        graph.flow(heir, source);
         let types = solve(&graph)?;
         let mut observations = ShapeInheritance::default();
         let mut fields = [Fields::default(), Fields::default()];

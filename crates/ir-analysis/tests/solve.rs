@@ -82,14 +82,14 @@ fn long_chain_propagates_sparse_evidence_and_projections() -> Result<(), String>
     g.require(last_value, Tag::Integer);
 
     let types = solve(&g)?;
-    let inherited = BTreeSet::from([first_value, last_value]);
+    let inherited = BTreeSet::from([last_value]);
     let common = [Tag::Pointer, Tag::Integer, Tag::Unsigned];
     let common_tags = BTreeSet::from(common);
     for middle in &types[first.0 + 1..last.0] {
         assert_eq!(middle[&read], inherited);
         assert_eq!(middle.tags, common_tags);
     }
-    assert_eq!(types[first.0][&read], BTreeSet::from([first_value]));
+    assert_eq!(types[first.0][&read], BTreeSet::from([first_value, last_value]));
     assert_eq!(types[last.0][&read], BTreeSet::from([last_value]));
     assert_eq!(
         types[first.0].tags,
@@ -151,15 +151,15 @@ fn matching_fields_keep_their_variance_across_a_diamond() -> Result<(), String> 
     for arm in [left, right] {
         assert_eq!(
             types[arm.0][&read],
-            BTreeSet::from([bottom_read, top_read])
+            BTreeSet::from([top_read])
         );
         assert_eq!(
             types[arm.0][&write],
-            BTreeSet::from([bottom_write, top_write])
+            BTreeSet::from([top_write])
         );
         assert!(types[arm.0].tags.contains(&Tag::Pointer));
     }
-    assert_eq!(types[bottom.0][&read], BTreeSet::from([bottom_read]));
+    assert_eq!(types[bottom.0][&read], BTreeSet::from([bottom_read, top_read]));
     assert_eq!(types[top.0][&read], BTreeSet::from([top_read]));
     assert_eq!(solve(&g)?, types);
     Ok(())
@@ -249,10 +249,10 @@ fn recursive_pointer_sketches_reuse_the_existing_nodes() -> Result<(), String> {
 
     let types = solve(&g)?;
     assert_eq!(types.len(), g.count);
-    assert_eq!(types[root.0][&link], BTreeSet::from([next]));
-    assert_eq!(types[next.0][&link], BTreeSet::from([next]));
+    assert_eq!(types[root.0][&link], BTreeSet::from([next, tail]));
+    assert_eq!(types[next.0][&link], BTreeSet::from([next, reached]));
     assert_eq!(types[view.0][&link], BTreeSet::from([tail]));
-    assert_eq!(types[view.0][&data], BTreeSet::from([payload]));
+    assert!(types[view.0].field(&data).is_none());
     // The second projection requires the first projection's newly derived next <: tail.
     assert!(types[reached.0].tags.contains(&Tag::Integer));
     assert!(types[next.0].tags.contains(&Tag::Boolean));
@@ -293,8 +293,12 @@ fn unrelated_values_with_a_shared_supertype_do_not_unify() -> Result<(), String>
         types[joined.0].tags,
         BTreeSet::from([Tag::Integer, Tag::Boolean])
     );
-    assert_eq!(types[joined.0][&read], BTreeSet::from([rvalue]));
-    assert_eq!(types[joined.0][&write], BTreeSet::from([lvalue]));
+    assert!(types[joined.0].fields().next().is_none());
+    assert!(types[left.0].field(&read).is_none());
+    assert!(types[right.0].field(&write).is_none());
+    let related = ir_analysis::solve::solve_view(&g, ir_analysis::solve::FieldView::RelatedCandidate)?;
+    assert_eq!(related[joined.0][&read], BTreeSet::from([rvalue]));
+    assert_eq!(related[joined.0][&write], BTreeSet::from([lvalue]));
     Ok(())
 }
 
@@ -315,12 +319,8 @@ fn sibling_projections_of_the_same_access_do_not_gain_variance() -> Result<(), S
     });
     let types = solve(&g)?;
     for (field, left_value, right_value) in projections {
-        for bridge in [bottom, top] {
-            assert_eq!(
-                types[bridge.0][&field],
-                BTreeSet::from([left_value, right_value])
-            );
-        }
+        assert_eq!(types[bottom.0][&field], BTreeSet::from([left_value, right_value]));
+        assert!(types[top.0].field(&field).is_none());
         assert_eq!(types[left_value.0].tags, BTreeSet::from([Tag::Signed]));
         assert_eq!(types[right_value.0].tags, BTreeSet::from([Tag::Unsigned]));
     }

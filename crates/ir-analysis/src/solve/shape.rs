@@ -1,4 +1,4 @@
-use super::{Projected, Subtypes};
+use super::{FieldView, Projected, Subtypes};
 use crate::model::{Field, Graph, Inferred, Node, SketchFields, Tag, Witnesses};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -62,6 +62,7 @@ pub(super) fn record(
     projected: &Projected,
     types: &mut [Inferred],
     limit: usize,
+    view: FieldView,
 ) -> Result<(), String> {
     let mut budget = ShapeBudget {
         limit,
@@ -83,11 +84,22 @@ pub(super) fn record(
         budget.record(ty.own_fields_mut(), field, target, origins)?;
         ty.tags.insert(Tag::Pointer);
     }
+    if view == FieldView::Observed {
+        return Ok(());
+    }
+    if view == FieldView::Required {
+        // Only SuperField seeds belong here. In particular a sketch-only alignment
+        // or logical word projection is not an exact-address observation.
+        for (&(base, field, target), origins) in &projected.inherited {
+            budget.record(types[base.0].own_fields_mut(), field, target, Some(origins))?;
+        }
+        return required(subtypes, types, &mut budget);
+    }
     if subtypes.is_empty() && projected.inherited.is_empty() && projected.sketches.is_empty() {
         return Ok(());
     }
 
-    // Subtyping inherits shape in both directions. Group exact observations only
+    // Exploratory candidates extend in both directions. Group exact observations only
     // within their solved weak component, then use them for absent labels. An own
     // field never receives another site's origins simply because their targets match.
     let mut components = Disjoint::new(types.len());
@@ -144,6 +156,45 @@ pub(super) fn record(
         for (node, ty) in types.iter_mut().enumerate() {
             *ty.inherited_fields_mut() = inherited.get(&components.find(node)).cloned();
         }
+    }
+    Ok(())
+}
+
+/// Collapse mutual subtyping first; then every component's supertype sets are
+/// final before it is visited. A transit node with one contributing successor
+/// shares that successor's set instead of copying it at every step of a chain.
+fn required(subtypes: &Subtypes, types: &mut [Inferred], budget: &mut ShapeBudget) -> Result<(), String> {
+    if subtypes.is_empty() { return Ok(()); }
+    let mut supers = vec![Vec::new(); types.len()];
+    for &(sub, sup) in subtypes { supers[sub.0].push(sup.0); }
+    for members in crate::module::components::callee_first(&supers) {
+        // A component's internal edges have no published map yet.
+        let mut sources = Vec::new();
+        for &member in &members {
+            sources.extend(supers[member].iter().filter_map(|&to| types[to].inherited_fields().cloned()));
+        }
+        sources.sort_unstable_by_key(Arc::as_ptr);
+        sources.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        for &member in &members {
+            let own = types[member].own_fields_mut();
+            if !own.targets.is_empty() { sources.push(Arc::new(std::mem::take(own))); }
+        }
+        let result = match sources.len() {
+            0 => continue,
+            1 => sources.pop().expect("one set"),
+            _ => {
+                let mut fields = SketchFields::default();
+                for source in sources {
+                    for (&field, targets) in &source.targets {
+                        for &target in targets {
+                            budget.record(&mut fields, field, target, source.origins.get(&(field, target)))?;
+                        }
+                    }
+                }
+                Arc::new(fields)
+            }
+        };
+        for member in members { *types[member].inherited_fields_mut() = Some(result.clone()); }
     }
     Ok(())
 }

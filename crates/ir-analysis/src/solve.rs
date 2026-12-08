@@ -18,6 +18,18 @@ mod evidence;
 mod shape;
 pub use shape::Disjoint;
 
+/// Which structural question to materialize after the same directional Horn closure.
+/// None of these views is a must-analysis of every branch reaching a factory return.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FieldView {
+    /// Direct memory observations and direct exact-affine projections.
+    Observed,
+    /// Observations required by this node or a reachable supertype.
+    Required,
+    /// Exploratory weak-component sketch, including logical address projections.
+    RelatedCandidate,
+}
+
 // Logical storage/work units, not allocator byte or wall-clock limits. A solve either
 // reaches the original fixpoint and builds all sketches or returns a budget diagnostic.
 #[derive(Clone, Copy)]
@@ -32,6 +44,7 @@ struct FieldLimits {
     /// step inside the cycle, instead of following every simple path (see
     /// [`saturate_widened_profiled`]).
     widen_general: bool,
+    view: FieldView,
 }
 
 const FIELD_LIMITS: FieldLimits = FieldLimits {
@@ -41,6 +54,7 @@ const FIELD_LIMITS: FieldLimits = FieldLimits {
     work: 16_000_000,
     hub_threshold: 16,
     widen_general: false,
+    view: FieldView::Required,
 };
 
 struct FieldWork {
@@ -102,6 +116,11 @@ pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
     Ok(saturate(g)?.types)
 }
 
+/// Materialize a particular field view. Scalar and variance facts do not depend on it.
+pub fn solve_view(g: &Graph, view: FieldView) -> Result<Vec<Inferred>, String> {
+    Ok(solve_with(g, FieldLimits { view, ..FIELD_LIMITS }, None)?.types)
+}
+
 pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
     saturate_profiled(g, None)
 }
@@ -148,7 +167,7 @@ fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut Ker
         // Hubs carry no sketch of their own; they only relay shape and evidence.
         types.resize_with(nodes, Inferred::default);
         let _record = Timer::new(phases.as_deref_mut().map(|p| &mut p.sketch_record));
-        shape::record(g, &subtypes, &projected, &mut types, limits.shape_slots)?;
+        shape::record(g, &subtypes, &projected, &mut types, limits.shape_slots, limits.view)?;
     }
     let evidence = Timer::new(phases.map(|p| &mut p.scalar_evidence));
     evidence::propagate(g, &subtypes, &mut types);

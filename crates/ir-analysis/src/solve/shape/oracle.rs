@@ -302,7 +302,7 @@ fn affine_and_bidirectional_subtype_inheritance_preserve_own_precedence() -> Res
         assert!(subtypes.contains(&(target, alternate)), "covariant load");
         assert!(subtypes.contains(&(stored_b, stored_a)), "contravariant store");
         let expected = eager(&g, &subtypes, &projected);
-        let solved = saturate_with_limits(&g, FIELD_LIMITS)?;
+        let solved = saturate_with_limits(&g, FieldLimits { view: super::FieldView::RelatedCandidate, ..FIELD_LIMITS })?;
         assert_sketches(&solved.types, &expected, reverse);
         let ty = |n: Node| &solved.types[n.0];
         let witnesses = |n, f, target| field_origins(ty(n), f, target);
@@ -367,7 +367,7 @@ fn seeded_graphs_match_eager_targets_witnesses_and_layouts() -> Result<(), Strin
         let (subtypes, projected) = closure(&g).map_err(|error| format!("seed {seed}: {error}"))?;
         let expected = eager(&g, &subtypes, &projected);
         let mut types = vec![Inferred::default(); g.count];
-        record(&g, &subtypes, &projected, &mut types, FIELD_LIMITS.shape_slots)?;
+        record(&g, &subtypes, &projected, &mut types, FIELD_LIMITS.shape_slots, super::FieldView::RelatedCandidate)?;
         evidence::propagate(&g, &subtypes, &mut types);
         assert_sketches(&types, &expected, seed);
         assert_layouts(g, types, expected, seed)?;
@@ -414,11 +414,8 @@ fn projected_calls_preserve_all_labels_and_rebase_fresh_payloads() -> Result<(),
     )?;
     let g = &analysis.constraints;
     let (subtypes, projected) = closure(g)?;
-    assert_sketches(
-        &analysis.types,
-        &eager(g, &subtypes, &projected),
-        "rebased call schemes",
-    );
+    let candidates = crate::solve::solve_view(g, super::FieldView::RelatedCandidate)?;
+    assert_sketches(&candidates, &eager(g, &subtypes, &projected), "related call schemes");
     let callee_base = analysis.signatures[&at(8192)].inputs[&RegId(0)];
     let caller_inputs = &analysis.signatures[&at(4096)].inputs;
     let mut payloads = BTreeSet::new();
@@ -506,6 +503,7 @@ fn get_mon_data_shape_fanout_is_charged_once_for_all_missing_recipients() -> Res
     let own_slots = 3 * CALLS * FIELDS;
     let limits = FieldLimits {
         shape_slots: 2 * own_slots,
+        view: super::FieldView::RelatedCandidate,
         ..FIELD_LIMITS
     };
     let solved = saturate_with_limits(&g, limits)?;
