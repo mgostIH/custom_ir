@@ -814,6 +814,10 @@ struct MemorySchemaChanges {
     access_places_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unlisted_available: Option<Change<bool>>,
+    /// Local cause sites and per-access guarded marks (V14): positions and
+    /// labels, never compared row by row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause_sites_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     effects_mode_available: Option<Change<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -828,7 +832,8 @@ impl MemorySchemaChanges {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         for (what, available) in [("Local access places", &self.access_places_available),
             ("Unlisted places", &self.unlisted_available), ("Link-mode effects", &self.effects_mode_available),
-            ("Out-writes", &self.out_writes_available)]
+            ("Out-writes", &self.out_writes_available),
+            ("Local cause sites and per-access guarded marks", &self.cause_sites_available)]
         {
             if let Some(available) = available {
                 writeln!(out, "{what}: not compared (in the snapshot's schema: {} -> {})", available.before, available.after)?;
@@ -941,6 +946,7 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         memory_schema_changes: MemorySchemaChanges {
             access_places_available: access_places(),
             unlisted_available: access_places(),
+            cause_sites_available: changed(before.carries_cause_sites(), after.carries_cause_sites()),
             out_writes_available: changed(before.carries_out_writes(), after.carries_out_writes()),
             effects_mode_available,
             link_mode_cause_split: compared.link_mode_cause_split.then_some(

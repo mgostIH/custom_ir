@@ -1531,6 +1531,13 @@ fn build_cached(
                     causes.insert(crate::UnknownCause::DeclaredMemory);
                 }
             }
+            for sites in [&mut item.wire.unknown_sites.read, &mut item.wire.unknown_sites.write] {
+                for site in sites.iter_mut().filter(|site| site.cause == crate::UnknownCause::NonAffineAddress) {
+                    site.cause = crate::UnknownCause::DeclaredMemory;
+                }
+                sites.sort_unstable_by_key(|site| (site.block, site.op.map_or(u64::MAX, u64::from), site.cause));
+                sites.dedup();
+            }
         }
         if proved_body(address).is_some() {
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);

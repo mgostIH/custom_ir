@@ -32,10 +32,9 @@ fn tags(f: &FunctionSummary) -> String {
 
 fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io::Result<()> {
     write_geometry(out, names, access)?;
-    match access.source {
-        Some(pc) => writeln!(out, " @{pc}"),
-        None => writeln!(out),
-    }
+    if let Some(pc) = access.source { write!(out, " @{pc}")?; }
+    if access.guarded { write!(out, " [guarded]")?; }
+    writeln!(out)
 }
 
 /// Direction, coordinate and address form of one access, without its witness.
@@ -89,9 +88,10 @@ fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool
         writeln!(out, "  at a call that establishes link bit {}: {} (the flags above hold for any other caller)", u8::from(mode.bit),
             if open.is_empty() { "no unresolved transfer or unknown memory".to_owned() } else { open.join(", ") })?;
     }
-    for (direction, unknown, causes) in [("reads", f.effects.unknown_read, f.unknown_causes.read),
-        ("writes", f.effects.unknown_write, f.unknown_causes.write)]
-    {
+    for (direction, unknown, causes, (sites, truncated)) in [
+        ("reads", f.effects.unknown_read, f.unknown_causes.read, (&f.unknown_sites.read, f.unknown_sites.read_truncated)),
+        ("writes", f.effects.unknown_write, f.unknown_causes.write, (&f.unknown_sites.write, f.unknown_sites.write_truncated)),
+    ] {
         if !causes_recorded { break; }
         let named: Vec<_> = causes.iter().map(|cause| cause.as_str()).collect();
         match (unknown, named.is_empty()) {
@@ -101,6 +101,15 @@ fn write_causes(out: &mut impl Write, f: &FunctionSummary, causes_recorded: bool
             // An export cut blocks callers although this row's own effect is described.
             (false, false) => writeln!(out, "  {direction} described here; callers see a cut export ({})", named.join(", "))?,
             (false, true) => {}
+        }
+        if !sites.is_empty() {
+            write!(out, "    sites:")?;
+            for site in sites {
+                write!(out, " {} block {}{}", site.cause.as_str(), site.block, site.op.map_or_else(|| " call/transfer".to_owned(), |op| format!(" op {op}")))?;
+                if let Some(pc) = site.source { write!(out, " @{pc}")?; }
+                write!(out, ";")?;
+            }
+            writeln!(out, "{}", if truncated { " … more" } else { "" })?;
         }
     }
     let u = &f.unlisted;
@@ -466,8 +475,12 @@ impl Index {
                 writeln!(out, "    {shape}")?;
             }
         }
-        if f.effects.guarded && !f.accesses.is_empty() {
-            // An access may rest on a callee out-write reloaded from a private frame slot.
+        let marked = f.accesses.iter().filter(|access| access.guarded).count();
+        if names.guarded_accesses && marked != 0 {
+            writeln!(out, "  local accesses ({}; {marked} marked [guarded] rest on a callee out-write reloaded from a private \
+                frame slot and hold under the private-stack value contract):", f.accesses.len())?;
+        } else if !names.guarded_accesses && f.effects.guarded && !f.accesses.is_empty() {
+            // An older snapshot marks only the row: any access may rest on such a reload.
             writeln!(out, "  local accesses ({}; they hold under the private-stack value contract, as guarded-effects):",
                 f.accesses.len())?;
         } else {

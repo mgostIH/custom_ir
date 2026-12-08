@@ -138,6 +138,10 @@ pub struct FunctionSummary {
     /// block callers even when the body's own effect is fully described.
     #[serde(default, skip_serializing_if = "UnknownCauses::is_empty")]
     pub unknown_causes: UnknownCauses,
+    /// Where this body's own unknown causes arose (V14): the first
+    /// [`MAX_CAUSE_SITES`] per direction by block, then position.
+    #[serde(default, skip_serializing_if = "UnknownSites::is_empty")]
+    pub unknown_sites: UnknownSites,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_dead: Vec<u16>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -962,6 +966,11 @@ pub struct Access {
     /// join of several places or a bounded index.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub places: u8,
+    /// This operation's address rests on a value reloaded from a frame slot
+    /// a callee's out-write filled, so the access holds under the
+    /// private-stack value contract (V14; earlier snapshots mark the row only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub guarded: bool,
 }
 
 /// An access performed in a callee through an argument this function passes
@@ -987,6 +996,65 @@ impl DelegatedAccess {
         let form = globals::Form::validate(&self.access)?;
         if version < GENERAL_DELEGATION && (form != globals::Form::Native || !self.access.cell || self.access.stride != 0) {
             return Err("expected a native, fixed pointer-cell field");
+        }
+        Ok(())
+    }
+}
+
+pub use ir_analysis::effects::MAX_CAUSE_SITES;
+
+/// One place in a body where a local unknown cause arose: an operation, or
+/// with no `op` the block's terminator (a call or an indirect transfer).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CauseSite {
+    pub block: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<u32>,
+    pub cause: UnknownCause,
+    /// The machine instruction, where the site maps to exactly one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Pc>,
+}
+
+/// Local cause sites per direction ([`FunctionSummary::unknown_sites`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnknownSites {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<CauseSite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write: Vec<CauseSite>,
+    /// More sites arose than the lists keep.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write_truncated: bool,
+}
+
+impl UnknownSites {
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.write.is_empty() && !self.read_truncated && !self.write_truncated
+    }
+
+    /// Each list holds at most the cap, in block then position order, of
+    /// causes its direction lists, of operations and blocks the row has.
+    fn validate(&self, row: &FunctionSummary) -> Result<(), String> {
+        for (sites, causes, truncated) in [(&self.read, row.unknown_causes.read, self.read_truncated),
+            (&self.write, row.unknown_causes.write, self.write_truncated)]
+        {
+            let key = |site: &CauseSite| (site.block, site.op.map_or(u64::MAX, u64::from), site.cause);
+            if sites.len() > MAX_CAUSE_SITES || (truncated && sites.len() != MAX_CAUSE_SITES)
+                || sites.windows(2).any(|pair| key(&pair[0]) >= key(&pair[1]))
+            {
+                return Err(format!("cause sites of {} are out of order or over the cap", row.entry));
+            }
+            if let Some(site) = sites.iter().find(|site| !causes.contains(site.cause) || site.block >= row.blocks
+                || site.op.is_some_and(|op| op >= row.ops))
+            {
+                return Err(format!("cause site {site:?} of {} names a cause or site the row lacks ({} blocks, {} ops, causes {:?})",
+                    row.entry, row.blocks, row.ops, causes.iter().collect::<Vec<_>>()));
+            }
         }
         Ok(())
     }
@@ -1023,7 +1091,9 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 // V13 adds repeated pointer-path segments to places and regular-path access
 // summaries, store postconditions through entry registers (`out_writes`), and
 // the range-specialized effect mark, scoped to proved call sites.
-const VERSION: u32 = 13;
+// V14 adds the sites of a row's own unknown causes (`unknown_sites`) and the
+// guarded mark of each local access an out-write reload places.
+const VERSION: u32 = 14;
 const OLDEST_READABLE: u32 = 2;
 const TYPED_DELEGATION_MARKER: u32 = 3;
 const GENERAL_DELEGATION: u32 = 6;
@@ -1037,6 +1107,8 @@ const PROVED_RECEIPTS: u32 = 12;
 const RANGE_SPECIALIZATION: u32 = 13;
 const REPEATED_LINKS: u32 = 13;
 const OUT_WRITES: u32 = 13;
+const CAUSE_SITES: u32 = 14;
+const GUARDED_ACCESSES: u32 = 14;
 /// Places one local operation's address may be at, at most: the effect
 /// analysis keeps no more origins per value.
 const MAX_ACCESS_PLACES: u8 = 4;
@@ -1390,6 +1462,17 @@ impl Index {
         self.version == 0 || self.version >= REPEATED_LINKS
     }
 
+    /// Whether this snapshot can record where a row's unknown causes arose.
+    pub fn carries_cause_sites(&self) -> bool {
+        self.version == 0 || self.version >= CAUSE_SITES
+    }
+
+    /// Whether this snapshot marks each guarded local access, rather than
+    /// only the row ([`Access::guarded`]).
+    pub fn carries_guarded_accesses(&self) -> bool {
+        self.version == 0 || self.version >= GUARDED_ACCESSES
+    }
+
     /// Whether the snapshot's schema can record the [`FunctionSummary::flags`]
     /// entry `name`. An older one reads it as unset, which says nothing about
     /// the code.
@@ -1501,6 +1584,9 @@ impl Index {
                 if access.places != 0 && (version < PLACED_ACCESSES || access.places > MAX_ACCESS_PLACES) {
                     return Err(format!("access in {}: invalid placed access", function.entry));
                 }
+                if access.guarded && (version < GUARDED_ACCESSES || !function.effects.guarded) {
+                    return Err(format!("access in {}: a guarded access in index version {version} or an unguarded row", function.entry));
+                }
             }
             // Publishing a return fixed to one link mode makes every caller's view unknown.
             let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
@@ -1545,6 +1631,12 @@ impl Index {
             }
             if function.effects.range_specialized && version < RANGE_SPECIALIZATION {
                 return Err(format!("index version {version} cannot carry range-specialized effects"));
+            }
+            if !function.unknown_sites.is_empty() {
+                if version < CAUSE_SITES {
+                    return Err(format!("index version {version} cannot carry unknown cause sites"));
+                }
+                function.unknown_sites.validate(function)?;
             }
             let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
                 || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));

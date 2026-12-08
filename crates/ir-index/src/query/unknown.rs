@@ -1,5 +1,5 @@
 use super::{FnName, Names};
-use crate::{CallEdge, Completeness, EdgeKind, FunctionSummary, Index, UnknownCause};
+use crate::{CallEdge, CauseSite, Completeness, EdgeKind, FunctionSummary, Index, MAX_CAUSE_SITES, UnknownCause};
 use ir_analysis::effects::CauseSet;
 use ir_analysis::Pc;
 use serde::Serialize;
@@ -46,6 +46,14 @@ impl Memory {
         let mut causes = self.causes(row);
         causes.remove(UnknownCause::ModeFixedReturn);
         causes
+    }
+
+    /// Where the row's own causes arose, and whether more did than it keeps.
+    fn sites(self, row: &FunctionSummary) -> (&[CauseSite], bool) {
+        match self {
+            Self::Read => (&row.unknown_sites.read, row.unknown_sites.read_truncated),
+            Self::Write => (&row.unknown_sites.write, row.unknown_sites.write_truncated),
+        }
     }
 }
 
@@ -245,6 +253,9 @@ struct Detail {
     unknown: bool,
     unknown_when_link_mode_matches: Option<bool>,
     local_causes: Option<CauseSet>,
+    /// Where the local causes arose (V14), first by block then position.
+    local_cause_sites: Option<Vec<CauseSite>>,
+    local_cause_sites_truncated: bool,
     direct_callees: Vec<Callee>,
     omitted_direct_callees: usize,
     transitive_roots: Vec<Root>,
@@ -313,7 +324,7 @@ fn shortest_roots(names: &Names<'_>, focus: &FunctionSummary, direction: Memory)
 
 impl Detail {
     fn new(names: &Names<'_>, focus: &FunctionSummary, calls: &BTreeMap<Pc, BTreeSet<Pc>>,
-        direction: Memory, recorded: bool) -> Self
+        direction: Memory, (recorded, sited): (bool, bool)) -> Self
     {
         let mut direct_callees = Vec::new();
         let mut omitted_direct_callees = 0;
@@ -338,9 +349,11 @@ impl Detail {
             }
         }
         let (transitive_roots, omitted_transitive_roots) = if recorded { shortest_roots(names, focus, direction) } else { (Vec::new(), 0) };
+        let (sites, truncated) = direction.sites(focus);
         Self { unknown: direction.flag(focus), unknown_when_link_mode_matches: direction.at_mode(focus),
-            local_causes: recorded.then(|| direction.causes(focus)), direct_callees, omitted_direct_callees,
-            transitive_roots, omitted_transitive_roots }
+            local_causes: recorded.then(|| direction.causes(focus)),
+            local_cause_sites: sited.then(|| sites.to_vec()), local_cause_sites_truncated: truncated,
+            direct_callees, omitted_direct_callees, transitive_roots, omitted_transitive_roots }
     }
 
     fn render(&self, names: &Names<'_>, direction: &str, out: &mut impl Write) -> io::Result<()> {
@@ -351,6 +364,21 @@ impl Detail {
         match self.local_causes {
             None => writeln!(out, "  Local causes: unavailable (requires index version 9)")?,
             Some(causes) => writeln!(out, "  Local causes: {}", cause_names(causes))?,
+        }
+        if let Some(sites) = self.local_cause_sites.as_ref().filter(|sites| !sites.is_empty()) {
+            writeln!(out, "  Local cause sites ({}{}):", sites.len(),
+                if self.local_cause_sites_truncated { format!(" of more; the first {MAX_CAUSE_SITES} by block") } else { String::new() })?;
+            for site in sites {
+                write!(out, "    {} at block {}", site.cause.as_str(), site.block)?;
+                match site.op {
+                    Some(op) => write!(out, " op {op}")?,
+                    None => write!(out, " (its call or transfer)")?,
+                }
+                match site.source {
+                    Some(pc) => writeln!(out, " @{pc}")?,
+                    None => writeln!(out, " (no single machine instruction)")?,
+                }
+            }
         }
         writeln!(out, "  Recorded direct callees with an unknown flag or cut export ({}):",
             self.direct_callees.len() + self.omitted_direct_callees)?;
@@ -405,9 +433,9 @@ pub(super) fn explain(index: &Index, names: &Names<'_>, focus: &FunctionSummary,
         function: Function::new(names, focus),
         scope: REACH_SCOPE,
         link_mode: focus.effects_mode.map(|mode| mode.bit),
-        local_cause_sites_recorded: false,
-        reads: Detail::new(names, focus, &calls, Memory::Read, recorded),
-        writes: Detail::new(names, focus, &calls, Memory::Write, recorded),
+        local_cause_sites_recorded: index.carries_cause_sites(),
+        reads: Detail::new(names, focus, &calls, Memory::Read, (recorded, index.carries_cause_sites())),
+        writes: Detail::new(names, focus, &calls, Memory::Write, (recorded, index.carries_cause_sites())),
         unindexed_callees: unindexed.iter().take(CALLEES).map(|&(&target, sites)| Unindexed {
             target, label: FnName(names, None, target).to_string(),
             sites: sites.iter().copied().take(CALL_SITES).collect(),
@@ -421,7 +449,12 @@ pub(super) fn explain(index: &Index, names: &Names<'_>, focus: &FunctionSummary,
     }
     writeln!(out, "Unknown memory effects for {}", report.function)?;
     writeln!(out, "{}", report.scope)?;
-    if recorded { writeln!(out, "Local causes are recorded by direction; their source PCs and blocks are not recorded.")?; }
+    if index.carries_cause_sites() {
+        writeln!(out, "Local causes are recorded by direction with their first {MAX_CAUSE_SITES} sites in this body \
+            (the operation, or the call or transfer ending a block).")?;
+    } else if recorded {
+        writeln!(out, "Local causes are recorded by direction; their source PCs and blocks are not recorded.")?;
+    }
     if let Some(mode) = report.link_mode {
         writeln!(out, "The matching link mode is {}; the unconditional flags hold for other callers.", u8::from(mode))?;
     }

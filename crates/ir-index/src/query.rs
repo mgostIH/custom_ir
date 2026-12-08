@@ -98,6 +98,7 @@ impl Index {
             functions: &self.functions,
             lifter: register_model(&self.header).map(|(lifter, _)| lifter),
             abi: register_model(&self.header).map(|(_, abi)| abi),
+            guarded_accesses: self.carries_guarded_accesses(),
             objects: &self.objects,
             labels: OnceCell::new(),
             exact_labels: OnceCell::new(),
@@ -783,6 +784,8 @@ struct Names<'a> {
     /// The ABI of the image, when the header names one this build knows.
     abi: Option<&'static Abi<'static>>,
     objects: &'a [ObjectName],
+    /// The snapshot marks each guarded local access (V14), not only its row.
+    guarded_accesses: bool,
     labels: OnceCell<ObjectLabels<&'a [ObjectName]>>,
     exact_labels: OnceCell<BTreeMap<u64, &'a str>>,
     indexed: OnceCell<BTreeMap<Pc, &'a FunctionSummary>>,
@@ -1052,9 +1055,9 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
             1 => " [placed by the effect analysis]".into(),
             n => format!(" [placed by the effect analysis: one of {n} places, may touch]"),
         };
-        // A guarded row's local accesses may rest on a callee out-write
-        // reloaded from its frame (placed, or at a value it yields).
-        let guarded = function.effects.guarded;
+        // A local access rests on a callee out-write reloaded from the frame
+        // where the snapshot marks it (V14); an older one marks only the row.
+        let guarded = if names.guarded_accesses { a.guarded } else { function.effects.guarded };
         writeln!(out, " in {caller} witness={}{placed}{}{}{}", Source(a.source),
             if guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
             if function.declared { DECLARED_MARK } else { "" }, if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })

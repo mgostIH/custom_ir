@@ -10,7 +10,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{Effects, GroundedAccess, Link, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
+use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{CauseSites, Effects, GroundedAccess, Link, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation, UnknownCause}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::Accesses;
 use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
@@ -152,6 +152,24 @@ fn source(sources: &BTreeMap<Address, Provenance>, owner: Address, site: Site) -
     }
 }
 
+/// The row form of a body's cause sites: an operation's witness as the
+/// access witnesses are, a terminator's by its last instruction (a call).
+fn cause_sites(sources: &BTreeMap<Address, Provenance>, owner: Address, sites: &CauseSites) -> crate::UnknownSites {
+    let row = |list: &[(Site, UnknownCause)]| list.iter().map(|&(site, cause)| match site {
+        Site::Inst(block, op) => crate::CauseSite {
+            block: block.0, op: u32::try_from(op).ok(), cause, source: source(sources, owner, site),
+        },
+        Site::Term(block) => crate::CauseSite {
+            block: block.0, op: None, cause,
+            source: sources.get(&owner).and_then(|p| p.get(&site)).and_then(|bundle| bundle.last()).map(|inst| inst.address.into()),
+        },
+    }).collect();
+    crate::UnknownSites {
+        read: row(&sites.read), write: row(&sites.write),
+        read_truncated: sites.read_truncated, write_truncated: sites.write_truncated,
+    }
+}
+
 fn width_at(functions: &BTreeMap<Address, Function>, analysis: &Analysis, (owner, site): (Address, Site)) -> u16 {
     let Site::Inst(block, i) = site else { unreachable!("memory operation at terminator") };
     let addr = &functions[&owner].blocks[block.0 as usize].insts[i].args[0];
@@ -207,6 +225,7 @@ fn indexed_access(
         cell_width,
         source: None,
         places: 0,
+        guarded: false,
     }
 }
 
@@ -272,6 +291,7 @@ fn record_globals(
     let mut add = |(owner, site), mut access: Access| {
         recorded.insert((owner, site));
         access.source = source(sources, owner, site);
+        access.guarded = region.effects[&owner].guarded_sites.contains(&site);
         records.get_mut(&owner).expect("witness in analyzed function").accesses.push(access);
     };
     for cluster in &globals.clusters {
@@ -344,7 +364,8 @@ fn record_globals(
             for place in &placed.regions {
                 match region_geometry(place, None, placed.width, placed.write) {
                     Some(access) => row.accesses.push(Access {
-                        source: source(sources, owner, placed.site), places: placed.places, ..access
+                        source: source(sources, owner, placed.site), places: placed.places,
+                        guarded: effects.guarded_sites.contains(&placed.site), ..access
                     }),
                     None => RelativePlaces::add(&mut row.unlisted.other, placed.write),
                 }
@@ -656,6 +677,7 @@ pub(super) fn summarize(
             unmodeled,
             unmodeled_here: unmodeled && holds_unmodeled(f),
             unknown_causes: local.unknown_causes,
+            unknown_sites: cause_sites(sources, entry, &local.cause_sites),
             effects_mode,
             effects: EffectFlags {
                 unresolved_indirect: local.unresolved_indirect,

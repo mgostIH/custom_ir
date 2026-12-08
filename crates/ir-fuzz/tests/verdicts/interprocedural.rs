@@ -2914,10 +2914,9 @@ fn loop_only_repeated_link_controls() -> Result<(), String> {
     let code = module(&[(LEAF_A, TWO_HOPS.into()), (LEAF_B, REGULAR_WALK.into())])?;
     let proved = facts(&code, &AAPCS)?;
     let published = publish(&code, &AAPCS)?;
-    let chain = |region: &MemoryRegion| match region.base {
-        RegionBase::LoadedFrom(slot) if region.offset == 12 => Some(slot.links().iter().map(|link| (link.offset, link.repeated)).collect::<Vec<_>>()),
-        _ => None,
-    };
+    let chain = |region: &MemoryRegion| if let RegionBase::LoadedFrom(slot) = region.base && region.offset == 12 {
+        Some(slot.links().iter().map(|link| (link.offset, link.repeated)).collect::<Vec<_>>())
+    } else { None };
     let writes = |function| published.effects[&at(function)].memory_writes.iter().filter_map(chain).collect::<Vec<_>>();
     assert_eq!(writes(LEAF_A), [vec![(4, false), (4, false)]], "straight-line loads keep their depth");
     assert!(writes(LEAF_B).contains(&vec![(4, true)]), "a loop's run is a + link: {:?}", writes(LEAF_B));
@@ -2947,6 +2946,52 @@ fn loop_only_repeated_link_controls() -> Result<(), String> {
             .expect_err("a chain of the wrong depth survived");
         assert!(error.contains(&format!("omits the write of {missed:#x}")) && error.contains("(index summary)"), "{error}");
     }
+    Ok(())
+}
+
+// R19 0C: where a row's own causes arose, and which local accesses rest on
+// an out-write reload.
+#[test]
+fn cause_site_and_guarded_access_controls() -> Result<(), String> {
+    let leaf = "fn @leaf() -> () {\nentry:\n    %dst: bv32 = read_reg[0, bv32]\n    write_mem[bv32, le, align=4] %dst, 7:bv32\n    ret\n}";
+    let caller = format!("fn @caller() -> () {{
+entry:
+    %q: bv32 = havoc[bv32]
+    write_mem[bv8, le, align=1] %q, 0:bv8
+    %r: bv32 = havoc[bv32]
+    write_reg[0, bv32] %r
+    call 0:bv32, {LEAF_A}:bv32, back
+back:
+    ret
+}}");
+    let code = module(&[(LEAF_A, leaf.into()), (MID, caller)])?;
+    let published = publish(&code, &AAPCS)?;
+    let row = &published[&at(MID)];
+    let sites: Vec<_> = row.unknown_sites.write.iter().map(|site| (site.block, site.op, site.cause.as_str())).collect();
+    assert_eq!(sites, [(0, Some(1), "non_affine_address"), (0, None, "callee_rebase")], "{row:?}");
+    assert!(row.unknown_sites.read.is_empty() && !row.unknown_sites.write_truncated, "{row:?}");
+
+    // A reload of the callee's out-write places one access; the other is plain.
+    let fill = "fn @fill() -> () {\nentry:\n    %dst: bv32 = read_reg[0, bv32]\n    write_mem[bv32, le, align=4] %dst, 50331936:bv32\n    ret\n}";
+    let caller = format!("fn @caller() -> () {{
+entry:
+    %sp: bv32 = read_reg[13, bv32]
+    %slot: bv32 = sub %sp, 8:bv32
+    write_reg[13, bv32] %slot
+    write_reg[0, bv32] %slot
+    call 0:bv32, {LEAF_A}:bv32, back
+back:
+    %p: bv32 = read_mem[bv32, le, align=4] %slot
+    %x: bv8 = read_mem[bv8, le, align=1] %p
+    %y: bv8 = read_mem[bv8, le, align=1] 50331940:bv32
+    write_reg[13, bv32] %sp
+    ret
+}}");
+    let code = module(&[(LEAF_A, fill.into()), (MID, caller)])?;
+    let row = &publish_with(&code, &AAPCS, true)?[&at(MID)];
+    assert!(row.effects.guarded, "{row:?}");
+    let marks: Vec<_> = row.accesses.iter().map(|access| (access.base.wrapping_add_signed(access.offset), access.guarded)).collect();
+    assert!(marks.contains(&(50331936, true)) && marks.contains(&(50331940, false)), "{marks:?}");
     Ok(())
 }
 

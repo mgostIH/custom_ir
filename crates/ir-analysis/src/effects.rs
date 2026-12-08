@@ -812,6 +812,53 @@ impl std::fmt::Display for UnknownCauses {
     }
 }
 
+/// Sites a [`CauseSites`] list keeps per direction.
+pub const MAX_CAUSE_SITES: usize = 4;
+
+/// Where in this function's own body a local cause arose, per direction: an
+/// access whose address has no place, or a call (its terminator) whose callee
+/// is unknown or whose effects did not rebase or fit. The first
+/// [`MAX_CAUSE_SITES`] by block, then position in it, whatever order the
+/// analysis met them in; never copied from callees.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CauseSites {
+    pub read: Vec<(Site, UnknownCause)>,
+    pub write: Vec<(Site, UnknownCause)>,
+    /// More sites than the lists keep.
+    pub read_truncated: bool,
+    pub write_truncated: bool,
+}
+
+impl CauseSites {
+    /// Block, then position, a terminator last.
+    pub fn order(site: Site) -> (u32, usize) {
+        match site {
+            Site::Inst(block, op) => (block.0, op),
+            Site::Term(block) => (block.0, usize::MAX),
+        }
+    }
+
+    fn note(&mut self, write: bool, site: Site, causes: CauseSet) {
+        let (list, truncated) = if write { (&mut self.write, &mut self.write_truncated) } else { (&mut self.read, &mut self.read_truncated) };
+        for cause in causes.iter() {
+            if let Err(at) = list.binary_search_by_key(&(Self::order(site), cause), |&(at, held)| (Self::order(at), held)) {
+                list.insert(at, (site, cause));
+                if list.len() > MAX_CAUSE_SITES {
+                    list.pop();
+                    *truncated = true;
+                }
+            }
+        }
+    }
+
+    fn both(&mut self, site: Site, cause: UnknownCause) {
+        let mut causes = CauseSet::default();
+        causes.insert(cause);
+        self.note(false, site, causes);
+        self.note(true, site, causes);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Effects {
     /// Explicit non-bookkeeping reads that may observe the entry value, including through known calls.
@@ -873,6 +920,8 @@ pub struct Effects {
     /// There may be memory writes in addition to the reported regions.
     pub unknown_memory_write: bool,
     pub unknown_causes: UnknownCauses,
+    /// Where this body's own `unknown_causes` arose. Never imported.
+    pub cause_sites: CauseSites,
     /// Opaque register observation in the streamed analysis, including through callees.
     pub register_observer: bool,
     /// Proof inputs include recognized frame saves, unlike the public may-input set.
@@ -923,6 +972,10 @@ pub struct Effects {
     pub placed_accesses: Vec<PlacedAccess>,
     /// This body's own places relative to other roots. Never imported.
     pub relative_places: RelativePlaces,
+    /// This body's own memory operations whose address rests on a value
+    /// reloaded from a frame slot a callee's out-write filled (or derived
+    /// from one): the local accesses [`Self::guarded`] covers. Never imported.
+    pub guarded_sites: BTreeSet<Site>,
 }
 
 const MAX_WORK: usize = 2_000_000;
@@ -940,6 +993,15 @@ const PROPAGATED_PARAMETER_ACCESSES: usize = 256;
 const DELEGATED_HOPS: usize = 8;
 
 impl Effects {
+    /// Causes that arose at the call ending `block`: this body's own, and
+    /// sited at that call.
+    fn note_at_call(&mut self, block: BlockId, arose: UnknownCauses) {
+        self.unknown_causes.read.union(arose.read);
+        self.unknown_causes.write.union(arose.write);
+        self.cause_sites.note(false, Site::Term(block), arose.read);
+        self.cause_sites.note(true, Site::Term(block), arose.write);
+    }
+
     pub fn register_transfer_safe(&self) -> bool {
         !self.unknown_call && !self.unresolved_indirect && self.fixed_return.is_none()
             && !self.trap && !self.register_observer
@@ -2286,6 +2348,59 @@ fn per_way_in(
     joined
 }
 
+/// Values that may rest on an out-write reload: the reloads, and whatever is
+/// computed from one, through block parameters, proved spill reloads and the
+/// registers a block leaves its successors. A call is taken to keep what a
+/// register held, so this holds whatever the callee writes.
+fn reload_dependents(f: &Function, values: &Values, ranges: &ValueAnalysis) -> BTreeSet<ValueId> {
+    let mut dependent: BTreeSet<ValueId> = values.iter().filter(|(_, def)| def.out_reload).map(|(&id, _)| id).collect();
+    if dependent.is_empty() {
+        return dependent;
+    }
+    let rests = |arg: &Operand, dependent: &BTreeSet<ValueId>| matches!(arg, Operand::Value(id) if dependent.contains(id));
+    let mut entry_regs = vec![BTreeSet::<RegId>::new(); f.blocks.len()];
+    loop {
+        let mut changed = false;
+        for (load, source) in &ranges.spill_copies {
+            if dependent.contains(source) {
+                changed |= dependent.insert(*load);
+            }
+        }
+        for (n, body) in f.blocks.iter().enumerate() {
+            let mut regs = entry_regs[n].clone();
+            for inst in &body.insts {
+                let rests_on = if let Op::ReadReg(reg, _) = inst.op {
+                    regs.contains(&reg)
+                } else {
+                    inst.args.iter().any(|arg| rests(arg, &dependent))
+                };
+                if let Op::WriteReg(reg, _) = inst.op {
+                    if rests(&inst.args[0], &dependent) { regs.insert(reg); } else { regs.remove(&reg); }
+                }
+                if rests_on {
+                    for result in &inst.results {
+                        changed |= dependent.insert(result.id);
+                    }
+                }
+            }
+            for edge in body.term.edges() {
+                let target = edge.block.0 as usize;
+                for (param, arg) in f.blocks[target].params.iter().zip(&edge.args) {
+                    if rests(arg, &dependent) {
+                        changed |= dependent.insert(param.id);
+                    }
+                }
+                for &reg in &regs {
+                    changed |= entry_regs[target].insert(reg);
+                }
+            }
+        }
+        if !changed {
+            return dependent;
+        }
+    }
+}
+
 fn define(values: &mut Values, id: ValueId, loc: Option<Origins>, loss: CauseSet, reload: Option<Option<AbsVal>>, work: &mut Work) {
     let def = values.get_mut(&id).expect("verified SSA definition");
     let next = def.exact_constant.map(Origins::from).or(loc);
@@ -2748,6 +2863,8 @@ fn local<'a, 'r>(
     let lend = transfers.private_stack_values && !frame.out_loans.is_empty();
     let out = OutPaths { frame, closed, lend, callee: &callee };
     let (values, entries) = origins(key, f, analysis, ranges, abi, &returned, out, budget)?;
+    let guarded_values = if lend { reload_dependents(f, &values, ranges) } else { BTreeSet::new() };
+    let guarded_operand = |arg: &Operand| matches!(arg, Operand::Value(id) if guarded_values.contains(id));
     let stack: BTreeMap<_, _> = if abi.pointer_displacement == PointerDisplacement::Native {
         frame
             .slots
@@ -2966,19 +3083,26 @@ fn local<'a, 'r>(
                     }
                 }
             }
+            let mut arose = CauseSet::default();
             for &region in &places[..count] {
                 if region.is_none() {
                     let loss = operand_loss(&values, arg);
                     if !loss.is_empty() {
                         causes.union(loss);
+                        arose.union(loss);
                         *unknown = true;
                         continue;
                     }
+                    arose.insert(UnknownCause::NonAffineAddress);
                 }
                 insert_region(regions, unknown, causes, region, usize::MAX, UnknownCause::NonAffineAddress);
             }
+            let write = matches!(inst.op, Op::WriteMem(_));
+            effects.cause_sites.note(write, site, arose);
+            if guarded_operand(arg) {
+                effects.guarded_sites.insert(site);
+            }
             if places[..count].iter().all(Option::is_some) {
-                let write = matches!(inst.op, Op::WriteMem(_));
                 let mut listed = Vec::new();
                 for region in places[..count].iter().flatten() {
                     effects.relative_places.count(region.base, write);
@@ -3146,6 +3270,7 @@ fn local<'a, 'r>(
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
                     effects.unknown_causes.both(missing);
+                    effects.cause_sites.both(Site::Term(block), missing);
                 }
             }
             Term::IndirectJump { .. } => {
@@ -3159,6 +3284,7 @@ fn local<'a, 'r>(
                     effects.unknown_memory_read = true;
                     effects.unknown_memory_write = true;
                     effects.unknown_causes.both(UnknownCause::UnresolvedTransfer);
+                    effects.cause_sites.both(Site::Term(block), UnknownCause::UnresolvedTransfer);
                 }
             }
             Term::TrapExit(_) => effects.trap = true,
@@ -3521,11 +3647,13 @@ fn transfer(
     changed |= add_flag(&mut into.unknown_call, from.unknown_call);
     changed |= add_flag(&mut into.unknown_memory_read, unknown_read);
     changed |= add_flag(&mut into.unknown_memory_write, unknown_write);
+    // What arises at this call, noted at its terminator as well.
+    let mut arose = UnknownCauses::default();
     if !from.mode_matches(call.token) {
-        into.unknown_causes.both(UnknownCause::LinkMode);
+        arose.both(UnknownCause::LinkMode);
     } else if matches!(call.callee, Callee::Stateful(_)) {
-        if unknown_read { into.unknown_causes.read.insert(UnknownCause::StatefulReceipt); }
-        if unknown_write { into.unknown_causes.write.insert(UnknownCause::StatefulReceipt); }
+        if unknown_read { arose.read.insert(UnknownCause::StatefulReceipt); }
+        if unknown_write { arose.write.insert(UnknownCause::StatefulReceipt); }
     }
     changed |= add_flag(&mut into.guarded, from.guarded);
     changed |= add_flag(&mut into.range_specialized, from.range_specialized);
@@ -3533,16 +3661,17 @@ fn transfer(
     changed |= add_flag(&mut into.proved_receipt, from.proved_receipt);
     for &read in &from.memory_reads {
         call.rebase(read, stack, |region| {
-            changed |= insert_bounded(&mut into.memory_reads, &mut into.unknown_memory_read, &mut into.unknown_causes.read,
+            changed |= insert_bounded(&mut into.memory_reads, &mut into.unknown_memory_read, &mut arose.read,
                 region, (limits.0, merge), UnknownCause::CalleeRebase);
         });
     }
     for &write in &from.memory_writes {
         call.rebase(write, stack, |region| {
-            changed |= insert_bounded(&mut into.memory_writes, &mut into.unknown_memory_write, &mut into.unknown_causes.write,
+            changed |= insert_bounded(&mut into.memory_writes, &mut into.unknown_memory_write, &mut arose.write,
                 region, (limits.1, merge), UnknownCause::CalleeRebase);
         });
     }
+    into.note_at_call(call.block, arose);
     Ok(changed)
 }
 
@@ -3616,23 +3745,24 @@ fn transfer_self(
         }
     }
     let mut changed = into.nested_clobbers.len() != before;
+    let mut arose = UnknownCauses::default();
     if !into.mode_matches(call.token) {
         changed |= add_flag(&mut into.unresolved_indirect, true);
         changed |= add_flag(&mut into.unknown_memory_read, true);
         changed |= add_flag(&mut into.unknown_memory_write, true);
-        into.unknown_causes.both(UnknownCause::LinkMode);
+        arose.both(UnknownCause::LinkMode);
     }
     for (regions, unknown, causes, limit) in [
         (
             &mut into.memory_reads,
             &mut into.unknown_memory_read,
-            &mut into.unknown_causes.read,
+            &mut arose.read,
             limits.0,
         ),
         (
             &mut into.memory_writes,
             &mut into.unknown_memory_write,
-            &mut into.unknown_causes.write,
+            &mut arose.write,
             limits.1,
         ),
     ] {
@@ -3644,6 +3774,7 @@ fn transfer_self(
             changed |= insert_region(regions, unknown, causes, region, limit, UnknownCause::CalleeRebase);
         }
     }
+    into.note_at_call(call.block, arose);
     Ok(changed)
 }
 
