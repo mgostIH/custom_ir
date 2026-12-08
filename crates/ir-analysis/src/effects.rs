@@ -2535,8 +2535,17 @@ impl<'a> Imports<'a> {
         self.get(callee, key).expect("an imported call has a summary")
     }
 
+    /// The variant this call site proves, unless it leaves open an effect the
+    /// generic summary closes: both describe the call, so it takes the one
+    /// that says more. (A variant is analyzed alone, and its own callees
+    /// may then select less than the generic body's do.)
     fn proved(self, callee: Address, ranges: &ValueAnalysis, block: BlockId) -> Option<Key> {
-        proved_variant(self.variants?, callee, ranges, block)
+        let key = proved_variant(self.variants?, callee, ranges, block)?;
+        let open = |e: &Effects| e.fixed_return.and_then(|fixed| fixed.bounded)
+            .unwrap_or((e.unresolved_indirect, e.unknown_memory_read, e.unknown_memory_write));
+        let (variant, generic) = (open(self.get(callee, Some(key))?), self.generic.get(&callee).map(open));
+        let wider = generic.is_some_and(|generic| (variant.0 && !generic.0) || (variant.1 && !generic.1) || (variant.2 && !generic.2));
+        (!wider).then_some(key)
     }
 }
 
