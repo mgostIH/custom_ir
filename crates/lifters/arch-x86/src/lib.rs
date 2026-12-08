@@ -114,8 +114,10 @@ pub const UNDEFINED_RESULT: u32 = 1;
 
 /// Integer/pointer SysV AMD64 register convention; floating-point argument classification
 /// requires source-level aggregate information and is not inferred by this preset.
-/// Includes Linux/SysV user-mode thread-pointer preservation (`FS_BASE` and
-/// `GS_BASE`) across ABI-conforming calls.
+/// Includes Linux/SysV user-mode thread-pointer preservation (`FS_BASE`)
+/// across ABI-conforming calls. `GS_BASE` is not reserved by the psABI and is
+/// application-controlled in Linux user mode (`WRGSBASE`, `arch_prctl`), so a
+/// call may change it.
 pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: RSP,
     program_counter: Some(RIP),
@@ -138,7 +140,6 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
         RegId(14),
         RegId(15),
         FS_BASE,
-        GS_BASE,
     ],
 };
 

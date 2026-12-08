@@ -178,31 +178,30 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
 }
 
 #[test]
-fn sysv_frame_contract_keeps_both_thread_pointer_bases() -> Result<(), String> {
+fn sysv_frame_contract_keeps_the_fs_thread_pointer_but_not_gs() -> Result<(), String> {
     use arch_x86::{FS_BASE, GS_BASE, SYSV};
     use ir_analysis::frame::recover;
     use ir_core::text::parse;
 
     // The standalone frame contract assumes the unavailable callee conforms
     // to the ABI; this is not a value or memory-origin proof about that callee.
-    for (reg, name) in [(FS_BASE, "fs"), (GS_BASE, "gs")] {
-        let callee_saved = SYSV.callee_saved.iter().copied().filter(|&r| r != reg).collect::<Vec<_>>();
-        let previous_abi = arch_common::Abi { callee_saved: &callee_saved, ..SYSV };
-        let id = reg.0;
-        let body = |value| parse(&format!("\
-            fn @{name}_base() -> () {{
-            entry:
-                call 0:bv32, 0x401000:bv64, resume
-            resume:
-                %base: bv64 = read_reg[{id}, bv64]
-                write_reg[{id}, bv64] {value}
-                ret
-            }}"));
-        let preserved = body("%base")?;
-        assert!(recover(&preserved, &SYSV)?.preserved_registers.contains(&reg));
-        assert!(!recover(&preserved, &previous_abi)?.preserved_registers.contains(&reg));
-        assert!(!recover(&body("0:bv64")?, &SYSV)?.preserved_registers.contains(&reg));
-    }
+    let body = |reg: ir_core::ast::RegId, value: &str| parse(&format!("\
+        fn @base() -> () {{
+        entry:
+            call 0:bv32, 0x401000:bv64, resume
+        resume:
+            %base: bv64 = read_reg[{id}, bv64]
+            write_reg[{id}, bv64] {value}
+            ret
+        }}", id = reg.0));
+    let callee_saved = SYSV.callee_saved.iter().copied().filter(|&r| r != FS_BASE).collect::<Vec<_>>();
+    let previous_abi = arch_common::Abi { callee_saved: &callee_saved, ..SYSV };
+    let preserved = body(FS_BASE, "%base")?;
+    assert!(recover(&preserved, &SYSV)?.preserved_registers.contains(&FS_BASE));
+    assert!(!recover(&preserved, &previous_abi)?.preserved_registers.contains(&FS_BASE));
+    assert!(!recover(&body(FS_BASE, "0:bv64")?, &SYSV)?.preserved_registers.contains(&FS_BASE));
+    // User code may move GS across a call: writing back the post-call value restores nothing.
+    assert!(!recover(&body(GS_BASE, "%base")?, &SYSV)?.preserved_registers.contains(&GS_BASE));
     Ok(())
 }
 
