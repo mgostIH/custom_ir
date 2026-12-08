@@ -376,12 +376,12 @@ impl Project {
         Ok(Self { manifest, entries, targets, annotations, summaries, specs, contracts: declared, linked_libraries, proof_artifacts })
     }
 
-    /// The body each declared function is analyzed as, for a machine whose
-    /// addresses are `pointer` wide and whose registers `width` describes.
+    /// The body each declared function is analyzed as under `abi`, on a
+    /// machine whose registers `width` describes: see [`CalleeContract::model_for_abi`].
     pub fn declared_bodies(
-        &self, pointer: ir_core::ast::Width, width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>,
+        &self, abi: &arch_common::Abi<'_>, width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>,
     ) -> Result<BTreeMap<Address, ir_core::ast::Function>, String> {
-        self.contracts.iter().map(|(&address, contract)| Ok((address, contract.model(pointer, width)?))).collect()
+        self.contracts.iter().map(|(&address, contract)| Ok((address, contract.model_for_abi(abi, width)?))).collect()
     }
 
     /// Function annotations override names on declared roots; neither establishes a proof.

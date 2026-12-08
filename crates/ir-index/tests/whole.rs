@@ -2428,11 +2428,10 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
     Ok(())
 }
 
-/// x86-64's `RET` pops the address `CALL` pushed; a declared body returns
-/// with a bare `ret`, and its proof that it keeps the stack pointer would
-/// leave every caller's continuation eight bytes low. No such build runs.
+/// A replacement with an unadjusted bare `ret` is still refused where a
+/// machine return pops the address the call pushed.
 #[test]
-fn declared_bodies_are_refused_where_the_return_pops_the_stack() -> Result<(), String> {
+fn unadjusted_declared_bodies_are_refused_where_the_return_pops_the_stack() -> Result<(), String> {
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
     let contract = CalleeContract {
         address: Pc::from(at(CALLEE)), evidence: "test host call".into(), reads: vec![], writes: vec![0], must_write: vec![0],

@@ -96,6 +96,74 @@ fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Re
 }
 
 #[test]
+fn pe_declared_imports_model_effects_and_stop_noreturn_continuations() -> Result<(), Box<dyn Error>> {
+    use pe_fixture::{CODE, ImportModule, ImportSymbol, NAMED_IAT_RVA, PeBuilder, READ_WRITE, RELOCATED_POINTER_RVA};
+
+    let scratch = Scratch::new()?;
+    let image = scratch.0.join("call.exe");
+    let mut fixture = PeBuilder::new(false);
+    fixture.entry = ENTRY_RVA;
+    fixture.imports = vec![ImportModule { name: "Fixture.DLL", symbols: &[ImportSymbol::Name("Acquire")] }];
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0xff, 0x15, 0xf6, 0x10, 0, 0, // call qword [rip+0x10f6] (IAT)
+        0xc6, 0x05, 0xef, 0x1f, 0, 0, 0x2a, // mov byte [rip+0x1fef], 42 (data)
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+        0xc3, // ret
+    ];
+    assert_eq!(ENTRY_RVA + 10 + 0x10f6, NAMED_IAT_RVA);
+    assert_eq!(ENTRY_RVA + 17 + 0x1fef, RELOCATED_POINTER_RVA);
+    fixture.section(".text", ENTRY_RVA, 0x200, CODE, caller.to_vec());
+    fixture.section(".data", RELOCATED_POINTER_RVA, 0x200, READ_WRITE, vec![0]);
+    fs::write(&image, fixture.build())?;
+
+    let file = scratch.0.join("call.index");
+    let index = |extra: &[&str]| {
+        let args = ["pe", path_arg(&image), "--index-all", "--index-out", path_arg(&file)];
+        custom_ir(&[args.as_slice(), extra].concat());
+        Index::read(fs::read(&file).expect("index file").as_slice()).expect("readable index")
+    };
+    let entry = IMAGE_BASE + u64::from(ENTRY_RVA);
+    let data = IMAGE_BASE + u64::from(RELOCATED_POINTER_RVA);
+    let caller = |index: &Index| {
+        index.functions.iter().find(|row| row.entry.1 == entry).expect("caller row").clone()
+    };
+    let touches_data = |row: &ir_index::FunctionSummary| {
+        row.accesses.iter().any(|access| access.base == data && access.write)
+    };
+    let baseline = index(&[]);
+    let row = caller(&baseline);
+    assert!(row.failure.is_none() && !row.declared, "{row:?}");
+    assert!(row.effects.unknown_call && row.effects.unknown_read && row.effects.unknown_write, "{row:?}");
+    let import = baseline.objects.iter().find(|obj| obj.name == "fixture.dll!Acquire").expect("import label");
+    assert_eq!(import.size, 0);
+
+    let project = scratch.0.join("project");
+    fs::create_dir_all(project.join("facts"))?;
+    fs::write(project.join("manifest.json"), json!({
+        "version": 1, "sha1": baseline.header.sha1, "isa": baseline.header.isa, "abi": baseline.header.abi,
+        "contracts": ["declared-callee-contracts"],
+    }).to_string())?;
+    for noreturn in [false, true] {
+        fs::write(project.join("facts/contracts.jsonl"), json!({
+            "address": [0, import.base], "evidence": "test assumes no memory access, and return iff stated",
+            "reads": [], "writes": if noreturn { vec![] } else { vec![0] },
+            "must_write": if noreturn { vec![] } else { vec![0] },
+            "memory_reads": "none", "memory_writes": "none", "noreturn": noreturn,
+        }).to_string())?;
+        let declared = index(&["--project", path_arg(&project)]);
+        let row = caller(&declared);
+        assert!(row.failure.is_none() && row.declared && !row.declared_here, "{row:?}");
+        assert!(!row.effects.unknown_call && !row.effects.unknown_read && !row.effects.unknown_write, "{row:?}");
+        assert_eq!(touches_data(&row), !noreturn, "{row:?}");
+        assert!(declared.functions.iter().any(|callee| callee.entry.1 == import.base && callee.declared_here));
+    }
+    let query = custom_ir(&["query", path_arg(&file), "--function", &format!("{entry:#x}")]);
+    assert!(query.contains("declared-contract"), "{query}");
+    Ok(())
+}
+
+#[test]
 fn pe_check_and_inspect_share_the_loader_and_reject_mismatched_index_contracts() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new()?;
     let image = scratch.0.join("fixture.exe");

@@ -356,7 +356,7 @@ fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() ->
     dir.write("manifest.json", manifest.to_string());
     let width = |id| Gba.register(id).map(|register| register.width);
     let project = Project::load(&dir.0)?;
-    let bodies = project.declared_bodies(ir_core::ast::Width::B32, &width)?;
+    let bodies = project.declared_bodies(&arch_gba::AAPCS, &width)?;
     assert_eq!(bodies.keys().copied().collect::<Vec<_>>(), [TARGET]);
     assert!(matches!(bodies[&TARGET].blocks.last().expect("declared body").term, Term::Return(_)));
 
@@ -386,7 +386,7 @@ fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() ->
         let mut bad = contract.clone();
         for (key, value) in edit.as_object().expect("edit") { bad[key] = value.clone(); }
         dir.write("facts/contracts.jsonl", bad.to_string());
-        let error = Project::load(&dir.0)?.declared_bodies(ir_core::ast::Width::B32, &width).expect_err("unbuildable body");
+        let error = Project::load(&dir.0)?.declared_bodies(&arch_gba::AAPCS, &width).expect_err("unbuildable body");
         assert!(error.contains(expected), "{error}");
     }
     Ok(())

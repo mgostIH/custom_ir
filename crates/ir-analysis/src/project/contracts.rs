@@ -34,8 +34,8 @@ pub struct CalleeContract {
     pub evidence: String,
     /// Registers whose entry values it may depend on.
     pub reads: Vec<u16>,
-    /// Registers that may hold something else when it returns. Every other
-    /// register, the stack pointer among them, then holds its entry value.
+    /// Registers that may hold something else when it returns, apart from the
+    /// stack adjustment performed by the ABI's machine return.
     pub writes: Vec<u16>,
     /// Those of `writes` given a new value on every path to the return.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -160,6 +160,23 @@ impl CalleeContract {
     /// a value the model leaves open (`havoc`, never a host input), and
     /// returns, or with `noreturn` stops there for good.
     pub fn model(&self, pointer: Width, width: &dyn Fn(RegId) -> Option<Width>) -> Result<Function, String> {
+        self.model_with_pop(pointer, width, None)
+    }
+
+    /// Model the declaration with the stack effect of an ABI machine return.
+    /// The return target itself is the call's structural IR continuation.
+    pub fn model_for_abi(&self, abi: &arch_common::Abi<'_>, width: &dyn Fn(RegId) -> Option<Width>) -> Result<Function, String> {
+        let pop = (abi.call_return_stack_adjust != 0 && !self.noreturn)
+            .then_some((abi.stack_pointer, abi.call_return_stack_adjust));
+        if pop.is_some_and(|(sp, _)| self.writes.contains(&sp.0)) {
+            return Err(format!("declared contract at {} cannot clobber the ABI's return stack pointer", self.address));
+        }
+        self.model_with_pop(abi.pointer_width, width, pop)
+    }
+
+    fn model_with_pop(
+        &self, pointer: Width, width: &dyn Fn(RegId) -> Option<Width>, pop: Option<(RegId, u16)>,
+    ) -> Result<Function, String> {
         let wide = |register: u16| width(RegId(register)).map(Width::bits)
             .ok_or_else(|| format!("declared contract at {} names unknown register {register}", self.address));
         let address_bits = pointer.bits();
@@ -258,6 +275,15 @@ impl CalleeContract {
                 Some(_) | None => body.any(bits),
             };
             body.line(format_args!("write_reg[{register}, bv{bits}] {value}"));
+        }
+        if let Some((sp, adjust)) = pop {
+            // The machine return's pop. Its read of the return address is the
+            // call's own slot, which lifted callers' summaries do not list either.
+            based(sp.0)?;
+            let (old, next) = (body.value(), body.value());
+            body.line(format_args!("{old}: bv{address_bits} = read_reg[{}, bv{address_bits}]", sp.0));
+            body.line(format_args!("{next}: bv{address_bits} = add {old}, {adjust}:bv{address_bits}"));
+            body.line(format_args!("write_reg[{}, bv{address_bits}] {next}", sp.0));
         }
         // Stopping for good is a block that only jumps to itself: control
         // never leaves it, and nothing else happens there.

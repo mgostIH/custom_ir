@@ -73,9 +73,8 @@ pub fn declared_bodies(
     width: &dyn Fn(ir_core::ast::RegId) -> Option<ir_core::ast::Width>, contracts: &mut Vec<String>,
 ) -> Result<std::collections::BTreeMap<ir_core::provenance::Address, ir_core::ast::Function>, String> {
     let Some(project) = project else { return Ok(Default::default()) };
-    let bodies = project.declared_bodies(abi.pointer_width, width)?;
+    let bodies = project.declared_bodies(abi, width)?;
     if !bodies.is_empty() {
-        ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
         contracts.push(crate::whole::DECLARED_BODY_CONTRACT.to_owned());
         contracts.extend(project.contracts.iter().map(|(&entry, contract)| {
             format!("{}{}: {}", crate::whole::DECLARED_BODY_PREFIX, ir_analysis::Pc::from(entry), contract.evidence)

@@ -23,11 +23,31 @@ pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the
 /// the call found it. A return that also pops (x86-64's `RET`, after `CALL`
 /// pushed) is an effect no such body has, and a proof that the body keeps
 /// the stack pointer would place the caller's continuation that much too low.
-/// Scalar receipt substitution and declared bodies both rest on this.
+/// Scalar receipt substitution rests on this.
 pub fn bare_return(abi: &Abi<'_>) -> Result<(), String> {
     match abi.call_return_stack_adjust {
         0 => Ok(()),
         adjust => Err(format!("the ABI's return moves the stack pointer by {adjust} bytes, which a body standing in for the callee does not model")),
+    }
+}
+
+/// Check that a replacement has the stack effect of the machine return,
+/// without using assumptions about the returns of other functions.
+pub fn check_replacement_return(body: &Function, abi: &Abi<'_>) -> Result<(), String> {
+    let adjust = abi.call_return_stack_adjust;
+    if adjust == 0 { return Ok(()); }
+    let mut returns = false;
+    for block in &body.blocks {
+        match block.term {
+            Term::Return(_) => returns = true,
+            Term::Call { .. } | Term::IndirectJump { .. } => return bare_return(abi),
+            Term::Jump(_) | Term::BranchIf { .. } | Term::TrapExit(_) => {}
+        }
+    }
+    if !returns || recover_with_contract(body, abi, FrameContract::StrictFlatMemory)?.exit_sp == Some(i64::from(adjust)) {
+        Ok(())
+    } else {
+        bare_return(abi)
     }
 }
 

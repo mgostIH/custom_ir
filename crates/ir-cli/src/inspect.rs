@@ -67,6 +67,11 @@ impl Declarations {
     fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target, proved: &ir_analysis::project::ProvedBodies) -> Result<Self, String> {
         let mut contracts = Vec::new();
         let mut bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+        if !bodies.is_empty() {
+            // Live substitution still uses the scalar L3 boundary, which cannot
+            // model a machine return that advances the stack pointer.
+            ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
+        }
         for (&entry, body) in &proved.bodies {
             bodies.entry(entry).or_insert_with(|| body.clone());
         }

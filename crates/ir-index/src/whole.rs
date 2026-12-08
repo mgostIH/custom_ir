@@ -992,8 +992,11 @@ fn build_cached(
     if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
         return Err("guarded private stack values require the ABI-private frame contract".into());
     }
-    if declared.is_some_and(|bodies| !bodies.is_empty()) {
-        ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
+    if let Some(bodies) = declared {
+        for (&entry, body) in bodies {
+            ir_analysis::frame::check_replacement_return(body, abi)
+                .map_err(|error| format!("declared bodies: {}: {error}", address(entry)))?;
+        }
     }
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
