@@ -1036,6 +1036,13 @@ impl From<Location> for Origins {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OriginMerge {
+    Separate,
+    Finite,
+    Widen,
+}
+
 impl Origins {
     fn as_slice(&self) -> &[Location] {
         &self.members[..usize::from(self.len)]
@@ -1068,8 +1075,13 @@ impl Origins {
     /// With one more possibility. A member that holds it, or that it holds,
     /// takes it in. With `widen`, so does any member one progression has in
     /// common with it: that is what ends a loop. Otherwise the two stay
-    /// apart, until there is no room; then every member widens.
-    fn with(mut self, mut loc: Location, widen: bool) -> Result<Self, UnknownCause> {
+    /// apart until there is no room; then try bounded same-base hulls before
+    /// dropping bounds.
+    fn with(self, loc: Location, widen: bool) -> Result<Self, UnknownCause> {
+        self.add(loc, if widen { OriginMerge::Widen } else { OriginMerge::Separate })
+    }
+
+    fn add(mut self, mut loc: Location, mode: OriginMerge) -> Result<Self, UnknownCause> {
         if loc.width != self.width() {
             return Err(UnknownCause::NonAffineAddress);
         }
@@ -1080,7 +1092,9 @@ impl Origins {
                 let joined = member.join(loc, true)?;
                 if joined == member || loc.join(member, true) == Some(loc) {
                     Some((i, if joined == member { member } else { loc }))
-                } else if widen && !Self::apart(member, loc) {
+                } else if mode == OriginMerge::Finite {
+                    Some((i, member.finite_relative_hull(loc)?))
+                } else if mode == OriginMerge::Widen && !Self::apart(member, loc) {
                     Some((i, member.join(loc, false)?))
                 } else {
                     None
@@ -1101,12 +1115,12 @@ impl Origins {
         }
         let len = usize::from(self.len);
         if len == MAX_ORIGINS {
-            if widen {
+            if mode != OriginMerge::Separate {
                 return Err(UnknownCause::OriginSetLimit);
             }
-            let mut members = self.iter();
-            let first: Self = members.next().expect("full origin set").into();
-            return members.try_fold(first, |set, member| set.with(member, true))?.with(loc, true);
+            let fold = |mode| self.iter().skip(1).chain([loc])
+                .try_fold(self.members[0].into(), |set: Self, member| set.add(member, mode));
+            return fold(OriginMerge::Finite).or_else(|_| fold(OriginMerge::Widen));
         }
         let at = self.as_slice().partition_point(|member| *member < loc);
         self.members.copy_within(at..len, at + 1);
@@ -1249,10 +1263,44 @@ impl Location {
         })
     }
 
-    /// The sum with `other`, when one of the two is a progression from a
-    /// constant: its members move the other's displacement, and its step
-    /// joins the other's. A step added to a sign-extended value would be
-    /// outside the extension, where no form puts one.
+    /// A finite progression's first displacement and span. The first is used
+    /// only modulo the word; the span is an integer distance and must not wrap.
+    fn bounded_span(self) -> Option<(u64, u64)> {
+        if self.step == 0 {
+            return Some((0, 0));
+        }
+        let (low, high) = self.bounds?;
+        Some((self.step.wrapping_mul(low), self.step.checked_mul(high.checked_sub(low)?)?))
+    }
+
+    /// A native hull from `start` bytes past this anchor. The integer hull
+    /// is sound after reduction modulo the word, but only keep it as a bounded
+    /// range if the reduced interval does not cross the word boundary (signed
+    /// for a displacement, unsigned for a global) or fill the word.
+    fn bounded_shift(self, start: u64, span: u64, step: u64) -> Option<Self> {
+        let loc = self.shift(start as i64);
+        let word_mask = mask(self.width);
+        if span > MAX_BOUNDED_SPAN || span >= word_mask {
+            return None;
+        }
+        if span == 0 {
+            return Some(Self { step: 0, bounds: None, ..loc });
+        }
+        let room = match loc.base {
+            RegionBase::Global(address) => word_mask - address,
+            RegionBase::Register(_) | RegionBase::Parameter(_) | RegionBase::Stack | RegionBase::Loaded(_)
+            | RegionBase::LoadedFrom(_) => (word_mask >> 1).wrapping_sub(loc.offset as u64),
+        };
+        // A step at the sign bit would be exported as a negative stride.
+        if span > room || step > word_mask >> 1 {
+            return None;
+        }
+        debug_assert_eq!(span % step, 0);
+        Some(Self { step, bounds: Some((0, span / step)), ..loc })
+    }
+
+    /// Sum with a progression from a constant. A step added to a sign-extended
+    /// value would be outside the extension, where no form puts one.
     fn sum(self, other: Self) -> Option<Self> {
         let absolute = |loc: Self| match loc.base {
             RegionBase::Global(address) if loc.arithmetic == AddressArithmetic::Native => Some(address),
@@ -1269,34 +1317,67 @@ impl Location {
         {
             return None;
         }
-        // One exact side keeps the other's bound; two indexes have only the
-        // steps in common.
-        let (step, bounds) = match (pointer.step, added.step) {
-            (_, 0) => (pointer.step, pointer.bounds),
-            (0, step) => (step, added.bounds),
-            (a, b) => (gcd(a, b), None),
-        };
-        Some(Self { step, bounds, ..pointer.shift(amount as i64) })
+        let shifted = pointer.shift(amount as i64);
+        match (pointer.step, added.step) {
+            (_, 0) => Some(shifted),
+            (0, step) => Some(Self { step, bounds: added.bounds, ..shifted }),
+            (a, b) => {
+                let step = gcd(a, b);
+                // Both starting terms move the anchor. Every remaining term
+                // is a multiple of the gcd, and their two maximal distances
+                // sum to the maximal distance of the resulting hull.
+                let bounded = || {
+                    let (p, p_span) = pointer.bounded_span()?;
+                    let (q, q_span) = added.bounded_span()?;
+                    shifted.bounded_shift(p.wrapping_add(q), p_span.checked_add(q_span)?, step)
+                };
+                bounded().or(Some(Self { step, bounds: None, ..shifted }))
+            }
+        }
     }
 
-    /// The address `value`, a bounded number with no address form, takes
-    /// this location to, added or subtracted: a step-one range from here.
-    /// Only from one exact place or such a range, natively summed, within
-    /// [`MAX_BOUNDED_SPAN`].
+    /// Add or subtract a bounded number with no address form. The result
+    /// keeps whatever congruence the location and that number have in common.
     fn plus_range(self, value: AbsVal, subtract: bool) -> Option<Self> {
         if self.arithmetic != AddressArithmetic::Native || value.width() != self.width {
             return None;
         }
-        let (low, high) = value.unsigned()?;
-        let before = match (self.step, self.bounds) {
-            (0, _) => 0,
-            (1, Some((0, before))) => before,
-            _ => return None,
+        let (mut low, mut high) = value.unsigned()?;
+        // A small signed interval may straddle zero in the unsigned ordering.
+        if let Some((lo, hi)) = value.signed()
+            && (hi as u64).wrapping_sub(lo as u64) < high - low
+        {
+            (low, high) = (lo as u64, hi as u64);
+        }
+        let (before, before_span) = self.bounded_span()?;
+        let span = before_span.checked_add(high.wrapping_sub(low))?;
+        let align = value.known_bits().and_then(|(zero, _)| 1u64.checked_shl(zero.trailing_ones())).unwrap_or(1);
+        // Both interval endpoints have the known zero bits. Subtraction
+        // starts from the upper endpoint and counts up, so each displacement
+        // from the new start is still a multiple of gcd(step, align).
+        let start = if subtract { high.wrapping_neg() } else { low };
+        self.bounded_shift(before.wrapping_add(start), span, gcd(self.step, align))
+    }
+
+    /// A finite union hull relative to one non-global anchor. After placing
+    /// the first term of each progression, all offsets from the lower start
+    /// are multiples of the gcd of their steps and the distance between them.
+    fn finite_relative_hull(self, other: Self) -> Option<Self> {
+        if self.width != other.width || self.base != other.base || matches!(self.base, RegionBase::Global(_))
+            || self.arithmetic != AddressArithmetic::Native || other.arithmetic != AddressArithmetic::Native
+        {
+            return None;
+        }
+        let limits = |loc: Self| {
+            let (start, span) = loc.bounded_span()?;
+            let first = i128::from(signed(loc.width, (loc.offset as u64).wrapping_add(start)));
+            Some((first, first + i128::from(span)))
         };
-        let span = before.checked_add(high - low).filter(|&span| span <= MAX_BOUNDED_SPAN)?;
-        // `p + x` is `p + low` and up; `p - x` is `p - high` and up.
-        let start = if subtract { (high as i64).wrapping_neg() } else { low as i64 };
-        Some(Self { step: 1, bounds: Some((0, span)), ..self.shift(start) })
+        let ((a, end_a), (b, end_b)) = (limits(self)?, limits(other)?);
+        let low = a.min(b);
+        let span = u64::try_from(end_a.max(end_b) - low).ok()?;
+        let step = gcd(gcd(self.step, other.step), a.abs_diff(b) as u64);
+        self.bounded_shift((low as u64).wrapping_sub(self.offset as u64), span, step)
     }
 
     /// The smallest progression from this location's own anchor that holds
@@ -1792,7 +1873,7 @@ fn result(
         }
     };
     // An operand with no address form, bounded where it is used, added to
-    // one with a form: a step-one range from there. A borrow subtracts.
+    // one with a form. A borrow subtracts.
     let arithmetic = |subtract, carry: i64, loss: &mut CauseSet| match (arg(0), arg(1)) {
         (Some(lhs), Some(rhs)) => note_loss(lhs.pairs(rhs, |lhs, rhs| sum(lhs, rhs, subtract, carry)), loss),
         (Some(lhs), None) => lhs.map(|loc| {
@@ -1802,9 +1883,22 @@ fn result(
         (None, Some(_)) | (None, None) => None,
     };
     // What a product with a constant can be, whatever the other operand is.
-    let product = |other: Option<Origins>, factor: u64, loss: &mut CauseSet| {
-        other.and_then(|set| note_loss(set.map(|loc| loc.scale(factor)), loss))
-            .or_else(|| Location::multiples(width, factor).map(Origins::from))
+    let product = |index: usize, factor: u64, loss: &mut CauseSet| {
+        let scaled = arg(index).and_then(|set| note_loss(set.map(|loc| loc.scale(factor)), loss));
+        if scaled.is_some_and(|set| set.iter().all(|loc| loc.step == 0 || loc.bounds.is_some())) {
+            return scaled;
+        }
+        // A mask or narrowing load may bound the index without giving it
+        // an address origin. Scale its numeric range before falling back to
+        // unconstrained multiples, so an address sum can still use the bound.
+        let bounded = || {
+            let loc = Location::new(RegionBase::Global(0), width)
+                .plus_range(known(&inst.args[index])?, false)?
+                .scale(factor)?;
+            let (start, span) = loc.bounded_span()?;
+            loc.bounded_shift(start, span, loc.step).map(Origins::from)
+        };
+        bounded().or(scaled).or_else(|| Location::multiples(width, factor).map(Origins::from))
     };
     let constant = |i: usize| arg(i).and_then(Origins::constant);
     match &inst.op {
@@ -1827,10 +1921,10 @@ fn result(
         Op::Binary(Binary::Shl) if constant(0).is_none() && constant(1).is_some() => {
             // L1 shifts yield zero at counts of the width and above.
             let count = constant(1)?;
-            product(arg(0), if count < u64::from(width.bits()) { 1 << count } else { 0 }, loss)
+            product(0, if count < u64::from(width.bits()) { 1 << count } else { 0 }, loss)
         }
-        Op::Binary(Binary::Mul) if constant(0).is_none() && constant(1).is_some() => product(arg(0), constant(1)?, loss),
-        Op::Binary(Binary::Mul) if constant(1).is_none() && constant(0).is_some() => product(arg(1), constant(0)?, loss),
+        Op::Binary(Binary::Mul) if constant(0).is_none() && constant(1).is_some() => product(0, constant(1)?, loss),
+        Op::Binary(Binary::Mul) if constant(1).is_none() && constant(0).is_some() => product(1, constant(0)?, loss),
         // A shift right divides the multiples of a power of two exactly.
         Op::Binary(Binary::LShr | Binary::AShr) if constant(0).is_none() && constant(1).is_some() => {
             let (loc, count) = (arg(0)?.single()?, constant(1)?);
@@ -3831,6 +3925,70 @@ mod progression_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_sum_keeps_the_native_congruence_and_hull() {
+        let anchor = Location::new(RegionBase::Register(RegId(0)), Width::B32).shift(-32);
+        let rows = Location { step: 12, bounds: Some((1, 3)), ..anchor };
+        let cols = Location { step: 8, bounds: Some((2, 4)), ..Location::new(RegionBase::Global(4), Width::B32) };
+        let expected = Location { step: 4, bounds: Some((0, 10)), ..anchor.shift(32) };
+        assert_eq!(rows.sum(cols), Some(expected));
+        assert_eq!(cols.sum(rows), Some(expected));
+        assert_eq!(anchor.sum(cols), Some(Location { base: anchor.base, offset: -28, ..cols }));
+        assert_eq!(rows.sum(Location { bounds: None, ..cols }).map(|loc| loc.bounds), Some(None));
+        // Scaling by -1 flips the step's direction; its discarded bounds
+        // must not be reconstructed by summing it with a bounded term.
+        let reversed = cols.scale(u64::MAX).expect("native scaling");
+        assert_eq!(rows.sum(reversed).map(|loc| loc.bounds), Some(None));
+
+        let before_wrap = Location { step: 8, bounds: Some((0, 2)), ..Location::new(RegionBase::Global(0xf0), Width::B8) };
+        let delta = Location { step: 4, bounds: Some((0, 1)), ..Location::new(RegionBase::Global(0), Width::B8) };
+        assert_eq!(before_wrap.sum(delta).map(|loc| loc.bounds), Some(None));
+        assert_eq!(before_wrap.shift(-8).sum(delta).map(|loc| loc.bounds), Some(Some((0, 5))));
+        let carry = Location { step: 4, bounds: Some((0, MAX_BOUNDED_SPAN)), ..Location::new(RegionBase::Global(0), Width::B32) };
+        assert_eq!(rows.sum(carry).map(|loc| loc.bounds), Some(None));
+        let extended = before_wrap.sign_extend(Width::B32).expect("wider word");
+        assert!(extended.sum(cols).is_none());
+        assert!(extended.sum(Location::new(RegionBase::Global(1), Width::B32)).is_some());
+    }
+
+    #[test]
+    fn bounded_range_handles_subtraction_without_crossing_the_word() {
+        let base = Location::new(RegionBase::Global(128), Width::B8);
+        let rows = Location { step: 12, bounds: Some((1, 3)), ..base };
+        let constant = |n| AbsVal::constant(Width::B8, n);
+        let cols = constant(8).join(constant(24));
+        assert_eq!(rows.plus_range(cols, false), Some(Location { step: 4, bounds: Some((0, 10)), ..base.shift(20) }));
+        assert_eq!(rows.plus_range(cols, true), Some(Location { step: 4, bounds: Some((0, 10)), ..base.shift(-12) }));
+        let signed = constant(248).join(constant(8));
+        assert_eq!(base.plus_range(signed, false), Some(Location { step: 8, bounds: Some((0, 2)), ..base.shift(-8) }));
+        assert!(base.shift(120).plus_range(constant(0).join(constant(8)), false).is_none());
+        assert!(base.shift(-120).plus_range(constant(4).join(constant(12)), true).is_none());
+        assert!(Location { bounds: None, ..rows }.plus_range(cols, false).is_none());
+        assert!(base.plus_range(AbsVal::top(Width::B8), false).is_none());
+        let extended = rows.sign_extend(Width::B32).expect("wider word");
+        assert!(extended.plus_range(AbsVal::constant(Width::B32, 4), false).is_none());
+    }
+
+    #[test]
+    fn origin_overflow_keeps_nearby_relative_offsets_bounded() {
+        let base = Location::new(RegionBase::Register(RegId(0)), Width::B32);
+        let null = Location::new(RegionBase::Global(0), Width::B32);
+        let fields = [base.shift(16), base.shift(28), base.shift(40), base.shift(52)];
+        for choices in [[null, fields[0], fields[1], fields[2], fields[3]],
+            [fields[3], fields[2], fields[1], fields[0], null]]
+        {
+            let joined = Origins::collect(choices.into_iter().map(Ok)).expect("same base fits one hull");
+            let hull = Location { step: 12, bounds: Some((0, 3)), ..fields[0] };
+            assert_eq!(joined, Origins::collect([Ok(null), Ok(hull)].into_iter()).expect("two distinct origins"));
+        }
+        let unbounded = Location { step: 12, ..base };
+        assert!(base.finite_relative_hull(unbounded).is_none());
+        assert!(base.finite_relative_hull(base.shift(MAX_BOUNDED_SPAN as i64 + 1)).is_none());
+        assert!(null.finite_relative_hull(null.shift(4)).is_none());
+        let narrow = Location::new(base.base, Width::B8);
+        assert!(narrow.shift(-128).finite_relative_hull(narrow.shift(127)).is_none());
+    }
 
     fn access(n: u64) -> ParameterAccess {
         ParameterAccess {

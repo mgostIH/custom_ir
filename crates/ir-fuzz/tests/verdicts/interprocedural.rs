@@ -2187,9 +2187,8 @@ fn choosing(places: usize) -> String {
     body + "}"
 }
 
-/// Every place a return may be stays in its set up to the cap, past which
-/// the places of each root join into one unbounded sequence (here null lies
-/// on the globals' one): a set that loses a member is caught.
+/// Keeps the places of a return separate up to the cap, then tries a bounded
+/// hull of nearby relative offsets before falling back to widening.
 #[test]
 fn origin_set_controls() -> Result<(), String> {
     let original = control(&choosing(4), THROUGH_MID)?;
@@ -2203,13 +2202,23 @@ fn origin_set_controls() -> Result<(), String> {
         (effects.memory_writes.iter().filter(|region| region.width == Width::B16).count(), effects.unknown_memory_write)
     };
     assert_eq!(stores(&summaries), (4, false));
-    // One place more than the sets hold.
+    let places = |published: &Published| published[&at(LEAF_A)]
+        .return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
+        .map(|place| (place.root, place.base, place.offset, place.stride, place.bounds)).collect::<Vec<_>>();
+    // At five places, the two relative offsets fit one bounded hull, leaving the globals exact.
     let over = control(&choosing(5), THROUGH_MID)?;
+    let bounded = publish(&over, &AAPCS)?;
+    assert_eq!(violation_of((&facts(&over, &AAPCS)?, Some(&bounded)), &over), None);
+    assert_eq!(places(&bounded), [(PlaceRoot::Constant, 0, 0, 0, None),
+        (PlaceRoot::Constant, 50331680, 0, 0, None), (PlaceRoot::Constant, 50331712, 0, 0, None),
+        (PlaceRoot::EntryRegister, 0, 8, 8, Some((0, 1)))]);
+    assert_eq!(stores(&bounded), (4, false));
+    // Another global exceeds the cap even with that hull; unbounded widening still covers all places.
+    let over = control(&choosing(6), THROUGH_MID)?;
     let wide = publish(&over, &AAPCS)?;
     assert_eq!(violation_of((&facts(&over, &AAPCS)?, Some(&wide)), &over), None);
-    let strides: Vec<_> = wide[&at(LEAF_A)].return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
-        .map(|place| (place.root, place.stride)).collect();
-    assert_eq!(strides, [(PlaceRoot::Constant, 32), (PlaceRoot::EntryRegister, 8)]);
+    assert_eq!(places(&wide), [(PlaceRoot::Constant, 50331680, 0, 32, None),
+        (PlaceRoot::EntryRegister, 0, 8, 8, Some((0, 1)))]);
     assert_eq!(stores(&wide), (2, false));
     // A set that dropped the second field instead.
     let cell = CellKey { address: GBA.cell, width: Width::B32 };
@@ -2584,5 +2593,72 @@ fn selector_breakdown_query_controls() -> Result<(), String> {
     assert!(constants.contains("unpaired by site; not exhaustive") && constants.contains("r1={0x0, 0x2}"), "{constants}");
     let nonconstant = report(["", ""])?;
     assert!(nonconstant.contains("via_call") && !nonconstant.contains("r1={"), "{nonconstant}");
+    Ok(())
+}
+
+// Round 18 B2: bounded congruence-preserving address sums.
+const GRID_LEAF: &str = "fn @leaf() -> () {
+entry:
+    %base: bv32 = read_reg[0, bv32]
+    %i: bv32 = read_reg[1, bv32]
+    %j: bv32 = read_reg[2, bv32]
+    %t: bv32 = read_reg[3, bv32]
+    %row: bv32 = and %i, 3:bv32
+    %col: bv32 = and %j, 3:bv32
+    %rows: bv32 = mul %row, 24:bv32
+    %cols: bv32 = mul %col, 6:bv32
+    %row_ptr: bv32 = add %base, %rows
+    %cell: bv32 = add %row_ptr, %cols
+    %tail: bv32 = and %t, 10:bv32
+    %addr: bv32 = add %cell, %tail
+    write_mem[bv8, le, align=1] %addr, 9:bv8
+    ret
+}";
+
+#[test]
+fn bounded_grid_controls() -> Result<(), String> {
+    let caller = "fn @mid() -> () {
+entry:
+    write_reg[0, bv32] 33554432:bv32
+    call 0:bv32, 4096:bv32, back
+back:
+    ret
+}";
+    let build = |leaf: &str| module(&[(LEAF_A, leaf.into()), (MID, caller.into())]);
+    let code = build(GRID_LEAF)?;
+    let proved = facts(&code, &AAPCS)?;
+    let indexed = publish(&code, &AAPCS)?;
+    for effects in [&proved.effects, &indexed.effects] {
+        let leaf = &effects[&at(LEAF_A)];
+        assert!(!leaf.unknown_memory_write, "{leaf:?}");
+        assert!(leaf.memory_writes.iter().any(|region| region.base == RegionBase::Register(RegId(0))
+            && region.offset == 0 && region.stride == Some(Stride { step: 2, index_bounds: Some((0, 50)) })), "{leaf:?}");
+    }
+
+    let check_grid = |code: &Module, facts: &Facts, summaries: &Published, row, col, tail| {
+        let entry = Entry {
+            regs: BTreeMap::from([(RegId(1), Bits::from_u64(Width::B32, row)),
+                (RegId(2), Bits::from_u64(Width::B32, col)), (RegId(3), Bits::from_u64(Width::B32, tail))]),
+            ..Entry::default()
+        };
+        check_entries(&GBA, (facts, Some(summaries)), code, std::iter::once((at(MID), &entry)), &mut Tally::default())
+    };
+    for row in 0..4 {
+        for col in 0..4 {
+            for tail in [0, 2, 8, 10] {
+                check_grid(&code, &proved, &indexed, row, col, tail)?;
+            }
+        }
+    }
+
+    let mutant = build(&GRID_LEAF.replace("and %t, 10:bv32", "xor %t, 10:bv32"))?;
+    let open = publish(&mutant, &AAPCS)?;
+    for pc in [LEAF_A, MID] {
+        let effects = &open.effects[&at(pc)];
+        assert!(effects.unknown_memory_write, "{effects:?}");
+    }
+    let error = check_grid(&mutant, &proved, &indexed, 3, 3, 0x100)
+        .expect_err("the bounded summary covered an unbounded offset");
+    assert!(error.contains("omits the write of 0x2000164"), "{error}");
     Ok(())
 }
