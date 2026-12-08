@@ -129,6 +129,9 @@ fn node_payload(layout: &Layout<'_>, node: Node) -> Value {
         "kind": "node",
         "node": node.0,
         "scalar": layout.scalar(node).map(scalar),
+        "observed_transfers": layout.transfer_uses(node).map(|(site, usage)| json!({
+            "use": usage, "witness": origin(site),
+        })).collect::<Vec<_>>(),
         "view": node_view(layout, node),
     })
 }

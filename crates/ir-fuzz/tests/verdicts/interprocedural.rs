@@ -372,7 +372,8 @@ fn exported(library: &Module, abi: &Abi<'_>) -> Result<ExportSummary, String> {
 fn publish_linked(code: &Module, abi: &Abi<'_>, linked: &BTreeMap<Address, (ExportSummary, Vec<Placement>)>) -> Result<Published, String> {
     let entries: BTreeMap<_, _> = code.keys().filter(|entry| !linked.contains_key(entry)).map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let options = whole::BuildOptions { linked: Some(linked), ..Default::default() };
+    let sources = linked.keys().map(|&at| (at, "cd".repeat(20))).collect();
+    let options = whole::BuildOptions { linked: Some(linked), linked_sources: Some(&sources), ..Default::default() };
     let mut effects = BTreeMap::new();
     let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
         &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
@@ -3457,15 +3458,38 @@ fn allocator_events_do_not_prove_a_live_cell_on_null_or_after_reuse() {
     use ir_analysis::project::Allocation;
     let alloc = Allocation::Allocate { bytes: 1, count: None, result: 0, nullable: true, zeroed: false };
     let event = |op: Allocation, size, old, result| op.normal_return(Width::B32, |r| Some(if r == 1 {size} else {old}), |_| Some(result), None);
-    assert_eq!(event(alloc, 16, 0, 0).unwrap().fresh, None);
+    assert_eq!(event(alloc, 16, 0, 0).expect("nullable failure").fresh, None);
     let resize = Allocation::Resize { bytes: 1, old: 2, result: 0 };
-    let failed = event(resize, 16, 64, 0).unwrap();
+    let failed = event(resize, 16, 64, 0).expect("nonzero-size failure");
     assert_eq!((failed.retire, failed.fresh), (None, None));
-    let inplace = event(resize, 16, 64, 64).unwrap();
+    let inplace = event(resize, 16, 64, 64).expect("successful in-place resize");
     assert_eq!((inplace.retire, inplace.fresh), (Some(64), Some((64,16))));
     assert!(event(resize, 0, 64, 0).is_none());
     let release = Allocation::Release { pointer: 2, null_noop: true };
-    assert_eq!(event(release, 0, 64, 0).unwrap().retire, Some(64));
-    assert_eq!(event(alloc, 8, 0, 64).unwrap().fresh, Some((64,8)));
+    assert_eq!(event(release, 0, 64, 0).expect("live allocation").retire, Some(64));
+    assert_eq!(event(alloc, 8, 0, 64).expect("new generation at old address").fresh, Some((64,8)));
     assert!(event(alloc, 8, 0, u32::MAX.into()).is_none());
+}
+
+#[test]
+fn factory_join_is_not_a_guarantee_about_every_instance() -> Result<(), String> {
+    use ir_analysis::{Graph, Field, AccessKind, solve::{FieldView, solve_view}};
+    for (left, right) in [(0, 4), (12, -8), (16, 20)] {
+        let mut g = Graph::default();
+        let [a,b,join,p,q,r] = std::array::from_fn(|_| g.fresh());
+        g.flow(a,join);
+        g.flow(b,join);
+        let load = |offset| Field { offset, access: AccessKind::Load, width: Width::B32, big_endian: false };
+        g.field(a,load(left),p);
+        g.field(b,load(right),q);
+        assert!(solve_view(&g, FieldView::Required)?[join.0].fields().next().is_none());
+        assert!(solve_view(&g, FieldView::RelatedCandidate)?[join.0].field(&load(right)).is_some());
+        g.field(join,load(8),r);
+        let observed = solve_view(&g, FieldView::Observed)?;
+        assert!(observed[a.0].field(&load(8)).is_none());
+        let required = solve_view(&g, FieldView::Required)?;
+        assert!(required[a.0].field(&load(right)).is_none() && required[b.0].field(&load(left)).is_none());
+        for node in [a,b,join] { assert!(required[node.0].field(&load(8)).is_some()); }
+    }
+    Ok(())
 }

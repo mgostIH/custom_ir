@@ -271,8 +271,8 @@ impl<'a> Layout<'a> {
         Self::build_scoped(analysis, None)
     }
 
-    /// Materialize only shapes reachable from these values, preserving all
-    /// observations shared by equivalent nodes. The partition remains global.
+    /// Materialize only reachable shapes for signature serialization. Retain
+    /// scalar evidence; omit field witnesses and frame locals from this view.
     pub fn from_roots(analysis: &'a Analysis, roots: &[Node]) -> Result<Self, String> {
         Self::build_scoped(analysis, Some(roots))
     }
@@ -435,11 +435,16 @@ impl<'a> Layout<'a> {
             };
             for &node in roots { check(node)?; enqueue(node.0, &mut pending); }
             while let Some(color) = pending.pop() {
+                let mut shared = SharedLabels::default();
                 for &i in &peers[color] {
-                    for (_, targets) in analysis.types[i].fields() {
+                    shared.include((), &analysis.types[i]);
+                    for targets in analysis.types[i].own_fields().targets.values() {
                         for target in targets { enqueue(target.0, &mut pending); }
                     }
                     for &(_, target) in &indexed[i] { enqueue(target.0, &mut pending); }
+                }
+                for (_, _, _, targets) in shared.fields() {
+                    for target in targets { enqueue(target.0, &mut pending); }
                 }
             }
         }
@@ -460,7 +465,7 @@ impl<'a> Layout<'a> {
                 id
             });
             node_shapes[i] = Some(id);
-            inherited.record(id, 0, &analysis.types[i], &mut shape_fields);
+            inherited.record(id, 0, &analysis.types[i], &mut shape_fields, roots.is_none());
         }
         // Allocate standalone shapes only for colors still used by at least one
         // independent node. Fold each view's observations into its actual root.
@@ -468,7 +473,7 @@ impl<'a> Layout<'a> {
         for (i, projection) in projections.into_iter().enumerate() {
             let view = projection.and_then(|view| {
                 let root = node_shapes[view.root.0]?;
-                inherited.record(root, view.offset, &analysis.types[i], &mut shape_fields);
+                inherited.record(root, view.offset, &analysis.types[i], &mut shape_fields, roots.is_none());
                 Some(InteriorView {
                     root,
                     offset: view.offset,
@@ -476,7 +481,7 @@ impl<'a> Layout<'a> {
             });
             node_views.push(view);
         }
-        inherited.finish(&mut shape_fields, MAX_INHERITED_LAYOUT_WORK)?;
+        inherited.finish(&mut shape_fields, MAX_INHERITED_LAYOUT_WORK, roots.is_none())?;
         let mut shapes: Vec<_> = shape_fields
             .into_iter()
             .enumerate()
@@ -497,10 +502,10 @@ impl<'a> Layout<'a> {
                 shapes[id.0].regions.push(index);
                 let mut fields = Fields::default();
                 for access in &accesses {
-                    fields.insert(access.field, access.payload, None).insert(Origin {
-                        image: None,
-                        function: key.function, site: access.site, address: None,
-                    });
+                    let witnesses = fields.insert(access.field, access.payload, None);
+                    if roots.is_none() {
+                        witnesses.insert(Origin { image: None, function: key.function, site: access.site, address: None });
+                    }
                 }
                 Region {
                     key,
@@ -583,18 +588,9 @@ impl<'a> Layout<'a> {
     }
 
     pub fn write_transfer_uses(&self, text: &mut String, node: Node) {
-        let mut displayed = BTreeSet::new();
-        for (_, usage) in self.transfer_uses(node) {
-            if !displayed.insert(usage) { continue; }
-            let _ = write!(text, " [observed {} {}", if usage.jump { "jump" } else { "call" }, usage.abi);
-            for (name, ports) in [("prepared", &usage.inputs), ("read-after", &usage.outputs)] {
-                let _ = write!(text, " {name}=(");
-                for (i,(reg,width)) in ports.iter().enumerate() {
-                    if i != 0 { text.push(','); }
-                    let _ = write!(text, "r{reg}:{width}");
-                }
-                text.push(')');
-            }
+        for (origin, usage) in self.transfer_uses(node) {
+            let _ = write!(text, " [{usage}");
+            write_site(text, origin);
             text.push(']');
         }
     }
@@ -884,18 +880,17 @@ fn write_evidence(text: &mut String, scalar: &Scalar<'_>, keep: impl Fn(Claim) -
         }
         let _ = write!(text, "[{direction} {strength} {}", tag_name(claim.tag));
         for origin in witnesses.iter() {
-            if let Some(image) = origin.image { let _ = write!(text, " linked({image})"); }
-            let _ = write!(
-                text,
-                " @ {}/{}",
-                address_label(origin.function),
-                site_label(origin.site)
-            );
-            if let Some(address) = origin.address {
-                let _ = write!(text, " (guest {})", address_label(address));
-            }
+            write_site(text, origin);
         }
         text.push(']');
+    }
+}
+
+fn write_site(text: &mut String, origin: &Origin) {
+    if let Some(image) = origin.image { let _ = write!(text, " linked({image})"); }
+    let _ = write!(text, " @ {}/{}", address_label(origin.function), site_label(origin.site));
+    if let Some(address) = origin.address {
+        let _ = write!(text, " (guest {})", address_label(address));
     }
 }
 
@@ -988,18 +983,18 @@ impl<'a, K: Copy + Ord> SharedLabels<'a, K> {
 }
 
 impl<'a> ShapeInheritance<'a> {
-    fn record(&mut self, shape: ShapeId, offset: i64, ty: &'a Inferred, fields: &mut [Fields]) {
+    fn record(&mut self, shape: ShapeId, offset: i64, ty: &'a Inferred, fields: &mut [Fields], witnesses: bool) {
         self.include((shape, offset), ty);
         let own = ty.own_fields();
         for (&field, payloads) in &own.targets {
             let translated = displayed_field(field, offset);
             for &payload in payloads {
-                fields[shape.0].insert(translated, payload, own.origins.get(&(field, payload)));
+                fields[shape.0].insert(translated, payload, witnesses.then(|| own.origins.get(&(field, payload))).flatten());
             }
         }
     }
 
-    fn finish(self, fields: &mut [Fields], max_work: usize) -> Result<(), String> {
+    fn finish(self, fields: &mut [Fields], max_work: usize, witnesses: bool) -> Result<(), String> {
         let mut remaining = max_work;
         let exhausted = || format!("inherited layout expansion exceeds the {max_work} row budget");
         for (((shape, offset), _), shared) in self.0 {
@@ -1011,7 +1006,7 @@ impl<'a> ShapeInheritance<'a> {
                 remaining = remaining.checked_sub(payloads.len()).ok_or_else(exhausted)?;
                 let translated = displayed_field(field, offset);
                 for &payload in payloads {
-                    let origins = sketch.origins.get(&(field, payload));
+                    let origins = witnesses.then(|| sketch.origins.get(&(field, payload))).flatten();
                     fields[shape.0].insert(translated, payload, origins);
                 }
             }
@@ -1122,11 +1117,11 @@ mod tests {
 
         let mut observations = ShapeInheritance::default();
         let mut fields = [Fields::default(), Fields::default()];
-        observations.record(ShapeId(0), 8, &types[shadow.0], &mut fields);
-        observations.record(ShapeId(1), -4, &types[shadow.0], &mut fields);
-        observations.record(ShapeId(1), -4, &types[heir.0], &mut fields);
+        observations.record(ShapeId(0), 8, &types[shadow.0], &mut fields, true);
+        observations.record(ShapeId(1), -4, &types[shadow.0], &mut fields, true);
+        observations.record(ShapeId(1), -4, &types[heir.0], &mut fields, true);
         assert_eq!(observations.0.len(), 2);
-        observations.finish(&mut fields, 3)?;
+        observations.finish(&mut fields, 3, true)?;
         assert!(fields[0].0[&(8, Width::B32)].reads[&payload].is_empty());
         assert_eq!(fields[1].0[&(-4, Width::B32)].reads[&payload], origin);
         Ok(())
@@ -1141,9 +1136,9 @@ mod tests {
         let types = solve(&graph)?;
         let mut observations = ShapeInheritance::default();
         let mut fields = [Fields::default(), Fields::default()];
-        observations.record(ShapeId(0), 0, &types[heir.0], &mut fields);
-        observations.record(ShapeId(1), 0, &types[heir.0], &mut fields);
-        assert!(observations.finish(&mut fields, 3).expect_err("two groups need four rows").contains("row budget"));
+        observations.record(ShapeId(0), 0, &types[heir.0], &mut fields, true);
+        observations.record(ShapeId(1), 0, &types[heir.0], &mut fields, true);
+        assert!(observations.finish(&mut fields, 3, true).expect_err("two groups need four rows").contains("row budget"));
         assert!(fields[0].0.contains_key(&(0, Width::B32)));
         assert!(fields[1].0.is_empty());
         Ok(())

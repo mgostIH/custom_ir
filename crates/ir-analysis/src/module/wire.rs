@@ -21,9 +21,9 @@ pub(crate) enum Structure {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payload {
     count: usize,
-    inputs: BTreeMap<RegId, Node>,
-    outputs: BTreeMap<RegId, Node>,
-    widths: BTreeMap<Node, Width>,
+    inputs: Vec<(RegId, Node)>,
+    outputs: Vec<(RegId, Node)>,
+    widths: Vec<(Node, Width)>,
     copies: Vec<(Node, Node)>,
     fields: Vec<(Node, Field, Node, Vec<Origin>)>,
     claims: Vec<(Node, Claim, Vec<Origin>)>,
@@ -35,6 +35,13 @@ pub(crate) struct Payload {
 }
 
 impl Structure {
+    pub(crate) fn qualified_sources(&self) -> impl Iterator<Item = SourceImage> + '_ {
+        let payload = match self { Self::V1(s) => Some(s), Self::Withheld | Self::OverBudget => None };
+        payload.into_iter().flat_map(|s| s.fields.iter().flat_map(|r| &r.3)
+            .chain(s.claims.iter().flat_map(|r| &r.2))
+            .chain(s.transfers.iter().map(|r| &r.0))).filter_map(|o| o.image)
+    }
+
     pub(super) fn from_summary(s: &Summary) -> Self {
         let g = &s.graph;
         let rows = g.subtypes.len() + g.fields.len() + g.tag_origins.len() + g.affines.len() + g.extensions.len()
@@ -42,7 +49,10 @@ impl Structure {
             + g.transfer_sites.values().map(|set| set.len()).sum::<usize>();
         if g.count > NODES || rows > ROWS { return Self::OverBudget; }
         Self::V1(Box::new(Payload {
-            count: g.count, inputs: s.signature.inputs.clone(), outputs: s.signature.outputs.clone(), widths: s.widths.clone(),
+            count: g.count,
+            inputs: s.signature.inputs.iter().map(|(&r,&n)| (r,n)).collect(),
+            outputs: s.signature.outputs.iter().map(|(&r,&n)| (r,n)).collect(),
+            widths: s.widths.iter().map(|(&n,&w)| (n,w)).collect(),
             copies: g.subtypes.iter().copied().collect(),
             fields: g.fields.iter().map(|row @ &(a, f, b)| (a, f, b,
                 g.field_origins.get(row).into_iter().flat_map(Witnesses::iter).copied().collect())).collect(),
@@ -59,18 +69,19 @@ impl Structure {
 
     pub(crate) fn install(&self, scheme: &mut Scheme, source: &str) -> Result<(), String> {
         let Self::V1(s) = self else { return Ok(()) };
-        if source.len() != 40 || !source.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid structural export image SHA-1".into()); }
-        let mut digest = [0; 20];
-        for (i, byte) in digest.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&source[i*2..i*2+2],16).expect("two hex digits");
-        }
-        let image = SourceImage(digest);
+        let image: SourceImage = source.parse()?;
         let rows = s.inputs.len() + s.outputs.len() + s.widths.len() + s.copies.len() + s.fields.len() + s.claims.len() + s.affine.len() + s.extensions.len();
         if s.count > NODES || rows + s.transfers.len() > ROWS { return Err("structural export exceeds wire budget".into()); }
         let node = |n: Node| if n.0 < s.count { Ok(()) } else { Err("invalid structural export node") };
-        for (&reg,&n) in &s.inputs { node(n)?; if !scheme.interface.inputs.contains(&reg) { return Err("unknown structural input".into()); } }
-        for (&reg,&n) in &s.outputs { node(n)?; if !scheme.interface.outputs.contains(&reg) { return Err("unknown structural output".into()); } }
-        for &n in s.widths.keys() { node(n)?; }
+        for &(reg,n) in &s.inputs { node(n)?; if !scheme.interface.inputs.contains(&reg) { return Err("unknown structural input".into()); } }
+        for &(reg,n) in &s.outputs { node(n)?; if !scheme.interface.outputs.contains(&reg) { return Err("unknown structural output".into()); } }
+        for &(n,_) in &s.widths { node(n)?; }
+        let inputs: BTreeMap<_,_> = s.inputs.iter().copied().collect();
+        let outputs: BTreeMap<_,_> = s.outputs.iter().copied().collect();
+        let widths: BTreeMap<_,_> = s.widths.iter().copied().collect();
+        if (inputs.len(), outputs.len(), widths.len()) != (s.inputs.len(), s.outputs.len(), s.widths.len()) {
+            return Err("duplicate structural port or width".into());
+        }
         let witnesses = |origins: &[Origin]| -> Result<Witnesses, String> {
             if origins.len() > Witnesses::LIMIT { return Err("structural export exceeds witness cap".into()); }
             let mut w = Witnesses::default();
@@ -108,8 +119,8 @@ impl Structure {
             g.extensions.insert((a,b,t));
         }
         scheme.constraints = Summary {
-            graph: g, signature: Signature { inputs: s.inputs.clone(), outputs: s.outputs.clone(), ..Default::default() },
-            widths: s.widths.clone(), reduced: s.reduced, widened: s.widened,
+            graph: g, signature: Signature { inputs, outputs, ..Default::default() },
+            widths, reduced: s.reduced, widened: s.widened,
         };
         scheme.withheld = false;
         Ok(())
@@ -144,6 +155,8 @@ mod tests {
         assert!(received.import_with_source(&[], Some("not a digest")).is_err());
         let (_, imported) = received.import_with_source(&[], Some(&"ab".repeat(20)))?;
         let exported_again = ExportSummary::new(&Effects::default(), &imported);
+        assert!(exported_again.validate_witness_sources(|image| image == SourceImage([0xcd;20])).is_err());
+        exported_again.validate_witness_sources(|image| image == SourceImage([0xab;20]))?;
         let (_, linked) = exported_again.import_with_source(&[], Some(&"cd".repeat(20)))?;
         let mut region = Graph::default();
         let mut loads = Vec::new();
@@ -173,7 +186,7 @@ mod tests {
         let mut dest = Scheme::linked(interface, Default::default());
         assert!(Structure::V1(raw.clone()).install(&mut dest, &"ef".repeat(20)).is_err());
         raw.copies.pop();
-        raw.outputs.insert(RegId(3), b);
+        raw.outputs.push((RegId(3), b));
         assert!(Structure::V1(raw).install(&mut dest, &"ef".repeat(20)).is_err());
         assert!(dest.withheld());
         Ok(())

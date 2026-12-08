@@ -49,6 +49,18 @@ pub struct Claim {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct SourceImage(pub [u8; 20]);
 
+impl std::str::FromStr for SourceImage {
+    type Err = &'static str;
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        if source.len() != 40 || !source.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid image SHA-1"); }
+        let mut digest = [0; 20];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&source[i*2..i*2+2],16).expect("two hex digits");
+        }
+        Ok(Self(digest))
+    }
+}
+
 impl std::fmt::Display for SourceImage {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for byte in self.0 { write!(out, "{byte:02x}")?; }
@@ -262,6 +274,21 @@ pub struct TransferUse {
     pub jump: bool,
     pub inputs: Vec<(u16, Width)>,
     pub outputs: Vec<(u16, Width)>,
+}
+
+impl std::fmt::Display for TransferUse {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "observed {} {}", if self.jump { "jump" } else { "call" }, self.abi)?;
+        for (name, ports) in [("prepared", &self.inputs), ("read-after", &self.outputs)] {
+            write!(out, " {name}=(")?;
+            for (i,(reg,width)) in ports.iter().enumerate() {
+                if i != 0 { out.write_str(",")?; }
+                write!(out, "r{reg}:{width}")?;
+            }
+            out.write_str(")")?;
+        }
+        Ok(())
+    }
 }
 
 pub type TransferSites = BTreeMap<Origin, BTreeSet<TransferUse>>;

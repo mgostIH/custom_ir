@@ -198,10 +198,10 @@ fn transfer_use(abi: &Abi<'_>, block: &Block, continuation: Option<&Block>) -> T
     let mut outputs = BTreeMap::new();
     let mut replaced = BTreeSet::new();
     for inst in continuation.into_iter().flat_map(|b| &b.insts).take_while(|i| !opaque(&i.op)) {
-        match inst.op {
-            Op::WriteReg(r, _) => { replaced.insert(r); }
-            Op::ReadReg(r, w) if abi.results.contains(&r) && !replaced.contains(&r) => { outputs.entry(r.0).or_insert(w); }
-            _ => {}
+        if let Op::WriteReg(r, _) = inst.op {
+            replaced.insert(r);
+        } else if let Op::ReadReg(r, w) = inst.op && abi.results.contains(&r) && !replaced.contains(&r) {
+            outputs.entry(r.0).or_insert(w);
         }
     }
     TransferUse { abi: abi.name.into(), jump: continuation.is_none(), inputs: inputs.into_iter().collect(), outputs: outputs.into_iter().collect() }

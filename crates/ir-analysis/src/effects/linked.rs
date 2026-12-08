@@ -389,6 +389,13 @@ impl WireInterface {
 }
 
 impl ExportSummary {
+    /// Validate image-qualified explanation sites against the exporting index's
+    /// dependency list. A digest identifies coordinates; it is not a proof.
+    pub fn validate_witness_sources(&self, mut admitted: impl FnMut(crate::model::SourceImage) -> bool) -> Result<(), String> {
+        if self.structure.iter().flat_map(|s| s.qualified_sources()).all(&mut admitted) { Ok(()) }
+        else { Err("structural witness names an image absent from the index header".into()) }
+    }
+
     /// Keep the effect/interface export linkable when only optional structure
     /// pushes the record over the index byte cap.
     pub fn omit_oversized_structure(&mut self) {
@@ -446,7 +453,8 @@ impl ExportSummary {
     /// claims. It says nothing about register preservation, memory, or types.
     pub fn declared_remainders(scheme: &Scheme, abi: &arch_common::Abi<'_>) -> Option<Self> {
         let returns = scheme.return_values();
-        let remainder_claims: Vec<_> = returns.remainder_claims().cloned().collect();
+        let remainder_claims: Vec<_> = returns.remainder_claims()
+            .filter(|claim| claim.scoped.basis.transport == RemainderTransport::Local).cloned().collect();
         if remainder_claims.is_empty() {
             return None;
         }

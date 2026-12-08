@@ -576,6 +576,17 @@ mod tests {
             assert!(out.subtypes.contains(&(Node(i), hub)));
             assert!(out.subtypes.contains(&(hub, Node(SIDE + i))));
         }
+        // Fields supplied only by the caller: two ports above the retained hub
+        // still meet, just as their original ports did before contraction.
+        let store = Field { access: AccessKind::Store, offset: 4, width: Width::B32, big_endian: false };
+        let load = Field { access: AccessKind::Load, ..store };
+        for (graph, a, b) in [(&mut out, Node(SIDE), Node(SIDE+1)), (&mut g, Node(SIDE+1), Node(SIDE+2))] {
+            let [stored, loaded] = std::array::from_fn(|_| graph.fresh());
+            graph.field(a,store,stored);
+            graph.field(b,load,loaded);
+            graph.produce(stored,Tag::Signed);
+            assert!(solve::solve(graph)?[loaded.0].tags.contains(&Tag::Signed));
+        }
         Ok(())
     }
 }

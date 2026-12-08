@@ -829,7 +829,7 @@ impl FunctionSummary {
         }
         if self.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref()).any(|scoped| {
             version < SCOPED_REMAINDERS || scoped.width().is_none()
-                || scoped.basis.transport != RemainderTransport::Local
+                || matches!(&scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !self.linked_library || !is_sha1(image_sha1))
         }) {
             return Err(invalid("invalid scoped return remainder"));
         }
@@ -1931,11 +1931,25 @@ impl Index {
         // Each linked library names its digest, its bound imports and where
         // its addresses went; the contract comes with them, and only then.
         let linked: Vec<_> = header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)).collect();
+        let mut witness_images = BTreeSet::new();
         for line in &linked {
-            whole::LinkedLibrary::parse(line).map_err(|e| format!("linked library header line {line:?}: {e}"))?;
+            let library = whole::LinkedLibrary::parse(line).map_err(|e| format!("linked library header line {line:?}: {e}"))?;
+            witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
         }
         if linked.is_empty() == header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT) {
             return Err("linked-library header lines and the linked-library contract must come together".into());
+        }
+        for function in &self.functions {
+            for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
+                .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {
+                if let ir_analysis::value::RemainderTransport::Linked { image_sha1 } = &scope.basis.transport
+                    && (!function.linked_library || !witness_images.contains(&image_sha1.parse::<ir_analysis::model::SourceImage>()?)) {
+                    return Err(format!("remainder in {} names an unbound image", function.entry));
+                }
+            }
+        }
+        for summary in self.exports.iter().flat_map(|t| &t.symbols).filter_map(|e| e.summary.as_ref()) {
+            summary.validate_witness_sources(|image| witness_images.contains(&image))?;
         }
         for caller in self.functions.iter().filter(|f| !f.delegated_accesses.is_empty()) {
             let mut seen = BTreeSet::new();

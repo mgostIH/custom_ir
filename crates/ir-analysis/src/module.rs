@@ -706,6 +706,27 @@ fn analyze_impl(
                     result.return_values.insert(addr, Arc::new(exported));
                 }
             }
+            // A loader thunk has a direct call followed by an empty return.
+            // Its callee may be opaque: forwarding one scoped bound requires
+            // neither a closed clobber list nor a register-preservation claim.
+            if guard.is_none() && !known[&addr].unmodeled
+                && let [thunk, resume] = f.blocks.as_slice()
+                && let Term::Call { continuation, .. } = &thunk.term
+                && continuation.block == BlockId(1) && resume.insts.is_empty()
+                && matches!(&resume.term, Term::Return(values) if values.is_empty())
+                && thunk.insts.iter().all(|i| i.op.is_total_pure() || matches!(i.op, Op::ReadReg(..) | Op::ReadMem(_))
+                    || matches!(i.op, Op::WriteReg(r, _) if Some(r) == abi.program_counter))
+                && let Some(src) = destination(&thunk.term).and_then(|a| result.return_values.get(&a))
+                && src.mode().is_none()
+            {
+                let claims: Vec<_> = src.remainder_claims().filter(|c| {
+                    matches!(c.scoped.basis.transport, crate::value::RemainderTransport::Linked { .. })
+                        && abi.program_counter.is_none_or(|pc| pc.0 != c.divisor)
+                }).cloned().collect();
+                if !claims.is_empty() {
+                    result.return_values.insert(addr, Arc::new(crate::value::ReturnValues::from_parts(None, Vec::new(), claims, false)));
+                }
+            }
             let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
             let (ivs, mut indexed, arguments) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserves));
             indexed.retain(|a| !literals.contains_key(&a.access.site));

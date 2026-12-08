@@ -153,6 +153,12 @@ fn payload_types(out: &mut dyn Write, layout: &Layout<'_>, payloads: &BTreeMap<N
             witness(out, origin, None)?;
         }
     }
+    let calls: std::collections::BTreeSet<_> = payloads.keys().flat_map(|&node| layout.transfer_uses(node)).collect();
+    for (site, usage) in calls {
+        write!(out, " [{usage} at ")?;
+        witness(out, site, None)?;
+        write!(out, "]")?;
+    }
     Ok(())
 }
 
