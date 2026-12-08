@@ -1,0 +1,234 @@
+use std::collections::BTreeMap;
+
+use arch_common::{Abi, Lifter, Window};
+use arch_x86::{LONG, RSP, WIN64, X86, assume_canonical_memory_and_control_targets};
+use ir_analysis::{
+    analyze,
+    frame::{SlotKind, SlotLifetime},
+    mem2reg,
+    view::link_calls,
+};
+use ir_core::{
+    ast::{Bits, Function, RegId, Width},
+    provenance::{Address, Provenance},
+};
+use ir_eval::{Executable, Exit, memory::Ram};
+
+const RAX: RegId = RegId(0);
+const RDX: RegId = RegId(2);
+const RBX: RegId = RegId(3);
+const RSI: RegId = RegId(6);
+const RDI: RegId = RegId(7);
+const XMM0: RegId = RegId(32);
+const XMM6: RegId = RegId(38);
+const XMM7: RegId = RegId(39);
+const XMM_WIDTH: Width = Width::new(128).expect("valid XMM width");
+const CALLER: Address = at(0x1000);
+const CALLEE: Address = at(0x2000);
+
+const fn at(pc: u64) -> Address {
+    Address { context: LONG, pc }
+}
+
+fn lift(lifter: impl Lifter, entry: Address, hex: &str) -> Result<Function, String> {
+    let bytes = hex.split_ascii_whitespace()
+        .map(|pair| u8::from_str_radix(pair, 16).map_err(|err| err.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut units = BTreeMap::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let address = at(entry.pc + offset as u64);
+        let unit = lifter.lift(Window { address, bytes: &bytes[offset..] })
+            .map_err(|err| format!("lifting {:#x}: {err}", address.pc))?;
+        assert!((1..=bytes.len() - offset).contains(&unit.len));
+        offset += unit.len;
+        units.insert(address, unit);
+    }
+    link_calls(entry, units, &WIN64)
+}
+
+fn assert_saves(hex: &str, slots: &[(RegId, i64, Width)]) -> Result<(), String> {
+    let f = lift(X86, CALLEE, hex)?;
+    let fs = BTreeMap::from([(CALLEE, f)]);
+    let analysis = analyze(&fs, &WIN64)?;
+    let frame = &analysis.frames[&CALLEE];
+    assert_eq!(frame.machine_returns.len(), 1, "{}", fs[&CALLEE]);
+    assert!(!analysis.unmodeled.contains(&CALLEE));
+    for &(reg, offset, width) in slots {
+        let slot = &frame.slots[&(offset, width)];
+        assert_eq!(slot.kind, if offset < 0 { SlotKind::Local } else { SlotKind::Incoming });
+        assert_eq!((slot.writes.len(), slot.reads.len()), (1, 1), "{slot:?}");
+        assert_eq!(slot.lifetime, SlotLifetime::NonEscaping, "{slot:?}");
+        assert!(frame.preserved_registers.contains(&reg), "{reg:?}: {frame:?}");
+        assert!(analysis.preserves_at_call(CALLEE, reg), "{reg:?}: {}", fs[&CALLEE]);
+    }
+    Ok(())
+}
+
+#[test]
+fn win64_push_pop_preserves_rbx() -> Result<(), String> {
+    assert_saves(concat!(
+        "53 ",          // push rbx
+        "48 83 ec 20 ", // sub rsp, 0x20
+        "bb 01 00 00 00 ", // mov ebx, 1
+        "48 83 c4 20 ", // add rsp, 0x20
+        "5b c3",       // pop rbx; ret
+    ), &[(RBX, -8, Width::B64)])
+}
+
+#[test]
+fn win64_home_spills_preserve_rbx_and_rsi_alongside_pushed_rdi() -> Result<(), String> {
+    assert_saves(concat!(
+        "48 89 5c 24 08 ", // mov [rsp+8], rbx
+        "48 89 74 24 10 ", // mov [rsp+0x10], rsi
+        "57 ",             // push rdi
+        "48 83 ec 30 ",    // sub rsp, 0x30
+        "bb 01 00 00 00 ", // mov ebx, 1
+        "be 02 00 00 00 ", // mov esi, 2
+        "bf 03 00 00 00 ", // mov edi, 3
+        "48 8b 5c 24 40 ", // mov rbx, [rsp+0x40]
+        "48 8b 74 24 48 ", // mov rsi, [rsp+0x48]
+        "48 83 c4 30 ",    // add rsp, 0x30
+        "5f c3",           // pop rdi; ret
+    ), &[(RBX, 8, Width::B64), (RSI, 16, Width::B64), (RDI, -8, Width::B64)])
+}
+
+const XMM_SPILLS: &str = concat!(
+    "48 83 ec 48 ",       // sub rsp, 0x48
+    "0f 29 74 24 30 ",    // movaps [rsp+0x30], xmm6
+    "66 0f 7f 7c 24 20 ", // movdqa [rsp+0x20], xmm7
+    "66 0f ef c0 66 0f ef c9 66 0f ef d2 ", // pxor xmm0, xmm0; ... through xmm2
+    "66 0f ef db 66 0f ef e4 66 0f ef ed ", // pxor xmm3, xmm3; ... through xmm5
+    "66 0f ef f6 66 0f ef ff ", // pxor xmm6, xmm6; pxor xmm7, xmm7
+    "0f 28 74 24 30 ",    // movaps xmm6, [rsp+0x30]
+    "66 0f 6f 7c 24 20 ", // movdqa xmm7, [rsp+0x20]
+    "48 83 c4 48 c3",     // add rsp, 0x48; ret
+);
+
+#[test]
+fn win64_sse_spills_preserve_both_full_xmm_registers() -> Result<(), String> {
+    let slots = [(XMM6, -0x18, XMM_WIDTH), (XMM7, -0x28, XMM_WIDTH)];
+    assert_saves(XMM_SPILLS, &slots)?;
+    assert_saves(concat!(
+        "48 83 ec 48 ",       // sub rsp, 0x48
+        "0f 11 74 24 30 ",    // movups [rsp+0x30], xmm6
+        "f3 0f 7f 7c 24 20 ", // movdqu [rsp+0x20], xmm7
+        "66 0f ef f6 66 0f ef ff ", // pxor xmm6, xmm6; pxor xmm7, xmm7
+        "0f 10 74 24 30 ",    // movups xmm6, [rsp+0x30]
+        "f3 0f 6f 7c 24 20 ", // movdqu xmm7, [rsp+0x20]
+        "48 83 c4 48 c3",     // add rsp, 0x48; ret
+    ), &slots)
+}
+
+#[test]
+fn win64_saves_through_a_copy_of_entry_rsp() -> Result<(), String> {
+    assert_saves(concat!(
+        "48 89 e0 ",       // mov rax, rsp
+        "48 89 58 08 ",    // mov [rax+8], rbx
+        "48 83 ec 38 ",    // sub rsp, 0x38
+        "0f 29 70 e8 ",    // movaps [rax-0x18], xmm6
+        "bb 01 00 00 00 ", // mov ebx, 1
+        "66 0f ef f6 ",    // pxor xmm6, xmm6
+        "48 8b 5c 24 40 ", // mov rbx, [rsp+0x40]
+        "0f 28 74 24 20 ", // movaps xmm6, [rsp+0x20]
+        "48 83 c4 38 ",    // add rsp, 0x38
+        "b8 00 00 00 00 ", // mov eax, 0 (do not return the frame address)
+        "c3",
+    ), &[(RBX, 8, Width::B64), (XMM6, -0x18, XMM_WIDTH)])
+}
+
+fn run_call(fs: &BTreeMap<Address, Function>, return_ip: u64, ram: &mut Ram) -> Result<(), String> {
+    let caller = Executable::new(&fs[&CALLER])?;
+    let callee = Executable::new(&fs[&CALLEE])?;
+    let mut machine = caller.start(&[])?;
+    assert_eq!(machine.run(ram, 256)?, Exit::Call(CALLEE));
+    assert_eq!(callee.start(&[])?.run(ram, 256)?, Exit::IndirectJump(at(return_ip)));
+    assert_eq!(machine.run(ram, 256)?, Exit::IndirectJump(at(0x4000)));
+    Ok(())
+}
+
+fn stack_ram() -> Ram {
+    let mut ram = Ram {
+        base: 0x3000,
+        bytes: vec![0; 0x100],
+        regs: BTreeMap::from([(RSP, Bits::from_u64(Width::B64, 0x3088))]),
+    };
+    ram.bytes[0x88..0x90].copy_from_slice(&0x4000u64.to_le_bytes());
+    ram
+}
+
+#[test]
+fn win64_call_home_is_not_a_private_caller_spill() -> Result<(), String> {
+    // Use the canonical-address view so that a terminal fault guard doesn't
+    // independently prevent the private-stack promotion exercised below.
+    let view = assume_canonical_memory_and_control_targets();
+    let caller = lift(view, CALLER, concat!(
+        "48 83 ec 38 ",                // sub rsp, 0x38
+        "48 c7 44 24 10 11 00 00 00 ", // mov qword ptr [rsp+0x10], 0x11
+        "48 c7 44 24 28 22 00 00 00 ", // mov qword ptr [rsp+0x28], 0x22
+        "e8 e5 0f 00 00 ",             // call 0x2000 (next IP 0x101b)
+        "48 8b 44 24 10 ",             // mov rax, [rsp+0x10]
+        "48 8b 54 24 28 ",             // mov rdx, [rsp+0x28]
+        "48 83 c4 38 c3",              // add rsp, 0x38; ret
+    ))?;
+    let callee = lift(view, CALLEE, concat!(
+        "48 c7 44 24 08 33 00 00 00 ", // mov qword ptr [rsp+8], 0x33 (first home word)
+        "48 c7 44 24 18 44 00 00 00 ", // mov qword ptr [rsp+0x18], 0x44 (aliases caller's +0x10)
+        "c3",
+    ))?;
+    let fs = BTreeMap::from([(CALLER, caller), (CALLEE, callee)]);
+    let no_home = Abi { call_stack_home: 0, ..WIN64 };
+    for (abi, home_lifetime, home_value) in [
+        (&WIN64, SlotLifetime::Escaping, 0x44),
+        (&no_home, SlotLifetime::NonEscaping, 0x11),
+    ] {
+        let analysis = analyze(&fs, abi)?;
+        assert!(analysis.calls.values().any(|call| call.target == Some(CALLEE)));
+        let frame = &analysis.frames[&CALLER];
+        for (offset, lifetime) in [(-0x28, home_lifetime), (-0x10, SlotLifetime::NonEscaping)] {
+            let slot = &frame.slots[&(offset, Width::B64)];
+            assert_eq!(slot.lifetime, lifetime, "{slot:?}");
+            assert_eq!((slot.writes.len(), slot.reads.len()), (1, 1));
+            assert_eq!(frame.scoped.iter().any(|web| web.offset == offset && !web.has_entry
+                && web.writes == slot.writes && web.reads == slot.reads), lifetime == SlotLifetime::NonEscaping);
+        }
+        // Turning the def-use claim into a register value exposes the wrong
+        // answer with zero home bytes: promotion reuses 0x11 across the call.
+        let mut promoted = fs.clone();
+        mem2reg::promote(promoted.get_mut(&CALLER).expect("caller"), &Provenance::new(), abi)?;
+        let mut ram = stack_ram();
+        run_call(&promoted, 0x101b, &mut ram)?;
+        assert_eq!(ram.regs[&RAX].low_u64(), home_value);
+        assert_eq!(ram.regs[&RDX].low_u64(), 0x22);
+    }
+    Ok(())
+}
+
+#[test]
+fn win64_call_preserves_xmm6_but_not_volatile_xmm_lanes() -> Result<(), String> {
+    let caller = lift(X86, CALLER, concat!(
+        "48 83 ec 28 ",    // sub rsp, 0x28
+        "e8 f7 0f 00 00 ", // call 0x2000 (next IP 0x1009)
+        "0f 28 c6 ",       // movaps xmm0, xmm6
+        "48 83 c4 28 c3",  // add rsp, 0x28; ret
+    ))?;
+    let fs = BTreeMap::from([(CALLER, caller), (CALLEE, lift(X86, CALLEE, XMM_SPILLS)?)]);
+    let analysis = analyze(&fs, &WIN64)?;
+    assert!(analysis.calls.values().any(|call| call.target == Some(CALLEE)));
+    for entry in [CALLER, CALLEE] {
+        assert!(analysis.preserves_at_call(entry, XMM6), "XMM6 at {entry:?}");
+        for reg in XMM0.0..XMM6.0 {
+            assert!(!analysis.preserves_at_call(entry, RegId(reg)), "XMM{}", reg - XMM0.0);
+        }
+    }
+
+    let mut ram = stack_ram();
+    for reg in XMM0.0..=XMM7.0 {
+        ram.regs.insert(RegId(reg), Bits::from_le_bytes(XMM_WIDTH, &[reg as u8; 16]));
+    }
+    let incoming = ram.regs[&XMM6].clone();
+    run_call(&fs, 0x1009, &mut ram)?;
+    assert_eq!(ram.regs[&XMM6], incoming);
+    assert_eq!(ram.regs[&XMM0], incoming);
+    Ok(())
+}

@@ -1111,10 +1111,12 @@ fn recover_inner(
                 let terminal_trap = |edge: &Edge| {
                     let target = &f.blocks[edge.block.0 as usize];
                     matches!(target.term, Term::TrapExit(_))
-                        && target.insts.iter().all(|i| i.op.is_pure() || matches!(i.op, Op::Trap(_)))
+                        && target.insts.iter().all(|i| {
+                            i.op.is_pure() || matches!(i.op, Op::WriteReg(..) | Op::Trap(_))
+                        })
                 };
-                // A guard for a terminal fault does not publish an address along
-                // the continuing path. Other stack-dependent control may conceal it.
+                // A terminal fault can flush registers for the trap callback,
+                // but cannot publish an address along the continuing path.
                 exposure.all |= publishes(cond) && !terminal_trap(yes) && !terminal_trap(no);
             }
             Term::Jump(_) | Term::TrapExit(_) => (),

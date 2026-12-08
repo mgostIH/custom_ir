@@ -487,6 +487,51 @@ fn denormal_exceptions_follow_the_conversion_form() -> Result<(), String> {
 }
 
 #[test]
+fn packed_conversions_use_the_correct_lanes_and_memory_widths() -> Result<(), String> {
+    let cases = [
+        // CVTDQ2PS: all four signed dwords; 2^24 + 1 rounds to 2^24.
+        (&[0x0f, 0x5b][..], 16, 0x0000_0000_0100_0001_ffff_fffe_0000_0001,
+            0x0000_0000_4b80_0000_c000_0000_3f80_0000, PE),
+        // CVTDQ2PD: low two signed dwords; exact even for i32::MAX.
+        (&[0xf3, 0x0f, 0xe6], 8, 0xffff_ffff_ffff_ffff_7fff_ffff_ffff_fffe,
+            0x41df_ffff_ffc0_0000_c000_0000_0000_0000, 0),
+        // CVTPS2PD: one denormal and one signaling NaN raise both DE and IE.
+        (&[0x0f, 0x5a], 8, 0xffff_ffff_ffff_ffff_7f80_0001_0000_0001,
+            0x7ff8_0000_2000_0000_36a0_0000_0000_0000, DE | IE),
+        // CVTPD2PS: clear the high half; a tiny input rounds to +0.
+        (&[0x66, 0x0f, 0x5a], 16, 0x7ff0_0000_2000_0000_0000_0000_0000_0001,
+            0x7fc0_0001_0000_0000, DE | IE | UE | PE),
+    ];
+    let csr = RESET | ZE;
+    for (opcode, mem_bytes, src, result, flags) in cases {
+        let mut code = opcode.to_vec();
+        code.push(0xc1); // xmm0, xmm1
+        check(&code, UPPER, src, csr, result, csr | flags)?;
+        check_trap(&Executable::new(&lift(&code)?.function)?,
+            State::new(UPPER, src, csr | 0x40))?;
+
+        *code.last_mut().expect("ModRM") = 0x00; // xmm0, [rax]
+        let lifted = lift(&code)?;
+        let exec = Executable::new(&lifted.function)?;
+        let address = if mem_bytes == 16 { 0x2000 } else { 0x2001 };
+        let mut state = State::new(UPPER, SRC_UPPER, csr);
+        state.ram.base = address;
+        state.ram.bytes = src.to_le_bytes()[..mem_bytes].to_vec();
+        state.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, address));
+        let exit = exec.start(&[])?.run(&mut state, 256)?;
+        executed(&code, exit, &state, result, SRC_UPPER, csr | flags);
+        if mem_bytes == 16 {
+            let mut state = State::new(UPPER, SRC_UPPER, csr);
+            state.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, address + 1));
+            assert_eq!(exec.start(&[])?.run(&mut state, 256)?, Exit::Trap(GP));
+            assert_eq!(state.traps, [GP]);
+            assert!(state.writes.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn non_legacy_xmm_forms_are_explicitly_unsupported() -> Result<(), String> {
     for code in [
         &[0x0f, 0xef, 0xc1][..],   // PXOR mm0, mm1

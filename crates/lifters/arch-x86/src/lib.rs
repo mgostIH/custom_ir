@@ -59,7 +59,7 @@ impl AnalysisView {
         default_mxcsr: false,
     };
 
-    /// Additionally assume that, at every modeled scalar SSE instruction,
+    /// Additionally assume that, at every modeled SSE floating-point instruction,
     /// MXCSR has all exception masks set, DAZ and FTZ off, and reserved bits
     /// clear. In bit terms, `MXCSR & !0x603f == 0x1f80`.
     ///
@@ -141,6 +141,39 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
         RegId(15),
         FS_BASE,
     ],
+};
+
+/// Integer/pointer Windows x64 register convention; floating-point arguments
+/// are not classified by this preset. In the legacy SSE profile the nonvolatile
+/// vector registers are the 128-bit XMM6–XMM15. `GS_BASE` preserves the
+/// Windows user-mode thread pointer across ABI-conforming calls.
+pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
+    call_stack_home: 32,
+    args: &[RegId(1), RegId(2), RegId(8), RegId(9)],
+    results: &[RegId(0)],
+    callee_saved: &[
+        RegId(3),
+        RSP,
+        RegId(5),
+        RegId(6),
+        RegId(7),
+        RegId(12),
+        RegId(13),
+        RegId(14),
+        RegId(15),
+        RegId(38),
+        RegId(39),
+        RegId(40),
+        RegId(41),
+        RegId(42),
+        RegId(43),
+        RegId(44),
+        RegId(45),
+        RegId(46),
+        RegId(47),
+        GS_BASE,
+    ],
+    ..SYSV
 };
 
 /// A long-mode code pointer: any canonical 64-bit address (instructions are byte-aligned).

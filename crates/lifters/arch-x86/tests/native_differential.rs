@@ -3,7 +3,7 @@
 use arch_common::{Lifter, Window};
 use arch_x86::{
     AF, CF, DF, FS_BASE, GS_BASE, LONG, MXCSR, OF, PF, RIP, SF, UNDEFINED_FLAGS, UNDEFINED_RESULT,
-    X86, ZF,
+    X86, ZF, assume_canonical_memory_and_control_targets,
 };
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
@@ -98,6 +98,7 @@ enum Input {
     },
     FpConvert(FpFormat),
     FpFromInt,
+    PackedConvert { format: Option<FpFormat>, lanes: usize, at: usize },
     String { size: u64, movs: bool, repeat: bool, addr32: bool, fs: bool },
     Segment { addr32: bool },
 }
@@ -583,6 +584,19 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
             });
         }
     }
+    for (m, format, lanes, mem, at) in [
+        ("cvtdq2ps", None, 4, "xmmword ptr [r15]", MEM),
+        ("cvtps2pd", Some(FpFormat::F32), 2, "qword ptr [r15+1]", MEM + 1),
+        ("cvtdq2pd", None, 2, "qword ptr [r15+1]", MEM + 1),
+        ("cvtpd2ps", Some(FpFormat::F64), 2, "xmmword ptr [r15]", MEM),
+    ] {
+        for (src, at) in [("xmm1", XMM + 16), ("xmm15", XMM + 15 * 16), (mem, at)] {
+            ops.push(Op {
+                input: Input::PackedConvert { format, lanes, at },
+                ..op(m, &format!("xmm15, {src}"), 0)
+            });
+        }
+    }
     (ops, unavailable)
 }
 
@@ -621,6 +635,58 @@ const fn fp_values(format: FpFormat) -> [u64; 34] {
         i += 1;
     }
     values
+}
+
+const I32_CONVERSION_EDGES: [i32; 19] = [
+    0, 1, -1,
+    (1 << 24) - 1, 1 << 24, (1 << 24) + 1, (1 << 24) + 2, (1 << 24) + 3,
+    -(1 << 24) + 1, -(1 << 24), -(1 << 24) - 1, -(1 << 24) - 2, -(1 << 24) - 3,
+    i32::MIN, i32::MIN + 1, i32::MIN + 64, i32::MAX, i32::MAX - 1, i32::MAX - 63,
+];
+
+fn narrow_boundaries() -> [f64; 6] {
+    [
+        2.0_f64.powi(-150),
+        f64::from(f32::from_bits(1)),
+        f64::from(f32::from_bits(0x007f_ffff)),
+        f64::from(f32::MIN_POSITIVE),
+        f64::from(f32::MAX) + 2.0_f64.powi(103),
+        f64::from(f32::MAX),
+    ]
+}
+
+fn narrow_boundary_bits(edge: usize) -> Option<u64> {
+    let bits = narrow_boundaries().get(edge / 6)?.to_bits()
+        .wrapping_add_signed((edge % 3) as i64 - 1);
+    Some(bits | (((edge / 3) as u64 & 1) << 63))
+}
+
+// Unlike the small payloads in fp_values, these NaNs retain payload bits
+// after narrowing to single precision.
+const WIDE_NANS: [u64; 4] = [
+    0x7ff8_acbd_1234_5678, 0xfff8_acbd_1234_5678,
+    0x7ff7_acbd_1234_5678, 0xfff7_acbd_1234_5678,
+];
+
+fn packed_corner_len(format: Option<FpFormat>) -> usize {
+    match format {
+        None => I32_CONVERSION_EDGES.len(),
+        Some(FpFormat::F32) => fp_values(FpFormat::F32).len(),
+        Some(FpFormat::F64) => fp_values(FpFormat::F64).len()
+            + 6 * narrow_boundaries().len() + WIDE_NANS.len(),
+    }
+}
+
+fn packed_corner(format: Option<FpFormat>, edge: usize) -> u64 {
+    let Some(format) = format else {
+        return I32_CONVERSION_EDGES[edge] as u32 as u64;
+    };
+    let values = fp_values(format);
+    if let Some(&value) = values.get(edge) {
+        return value;
+    }
+    let edge = edge - values.len();
+    narrow_boundary_bits(edge).unwrap_or_else(|| WIDE_NANS[edge - 6 * narrow_boundaries().len()])
 }
 
 fn fp_put(bytes: &mut [u8], offset: usize, format: FpFormat, n: u64) {
@@ -767,18 +833,8 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
             }
             if format == FpFormat::F64 && n >= 4 * values.len() {
                 let edge = (n - 4 * values.len()) / 4;
-                let boundaries = [
-                    2.0_f64.powi(-150),
-                    f64::from(f32::from_bits(1)),
-                    f64::from(f32::from_bits(0x007f_ffff)),
-                    f64::from(f32::MIN_POSITIVE),
-                    f64::from(f32::MAX) + 2.0_f64.powi(103),
-                ];
-                if edge / 6 < boundaries.len() {
-                    let bits = boundaries[edge / 6].to_bits()
-                        .wrapping_add_signed((edge % 3) as i64 - 1);
-                    let sign = ((edge / 3) as u64 & 1) << 63;
-                    fp_put(bytes, if op.memory { MEM } else { XMM + 16 }, format, bits | sign);
+                if let Some(bits) = narrow_boundary_bits(edge) {
+                    fp_put(bytes, if op.memory { MEM } else { XMM + 16 }, format, bits);
                 }
             }
             if n < 4 * values.len() || n % 8 < 4 {
@@ -794,6 +850,23 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
                 put(bytes, if op.memory { MEM } else { 0 }, value as u64);
             }
             if n % 8 < 4 {
+                put(bytes, CSR, word(bytes, CSR) & !0x3f);
+            }
+        }
+        Input::PackedConvert { format, lanes, at } => {
+            let corners = packed_corner_len(format);
+            let row = n / 4;
+            if row < corners {
+                let storage = format.unwrap_or(FpFormat::F32);
+                let lane_bytes = usize::from(storage.width().bits() / 8);
+                for lane in 0..lanes {
+                    // Visit every edge in each active lane under each RC, and
+                    // leave the ignored source lanes randomized.
+                    let edge = (row + lane * 7) % corners;
+                    fp_put(bytes, at + lane * lane_bytes, storage, packed_corner(format, edge));
+                }
+            }
+            if row < corners || n % 8 < 4 {
                 put(bytes, CSR, word(bytes, CSR) & !0x3f);
             }
         }
@@ -845,6 +918,7 @@ fn corpus(ops: &[Op]) -> Vec<u8> {
             }
             Input::FpConvert(format) => 4 * fp_values(format).len() + 120,
             Input::FpFromInt => 56,
+            Input::PackedConvert { format, .. } => 4 * packed_corner_len(format) + 64,
             Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
             | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. } | Input::Bswap16
             | Input::PackedCount(_) | Input::Pack(_) | Input::String { .. } | Input::Segment { .. } => 24,
@@ -1168,7 +1242,8 @@ impl Model {
             Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
             | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. }
             | Input::PackedCount(_) | Input::Pack(_) | Input::Fp { .. } | Input::FpConvert(_)
-            | Input::FpFromInt | Input::String { .. } | Input::Segment { .. } => {}
+            | Input::FpFromInt | Input::PackedConvert { .. } | Input::String { .. }
+            | Input::Segment { .. } => {}
         }
         let mut diff = String::new();
         let mut check = |name: &str, got: &Bits, expected| {
@@ -1279,6 +1354,9 @@ fn subnormal_input(op: &Op, bytes: &[u8]) -> bool {
         }
     } else if let Input::FpConvert(format) = op.input {
         subnormal(format, source)
+    } else if let Input::PackedConvert { format: Some(format), lanes, at } = op.input {
+        let lane_bytes = usize::from(format.width().bits() / 8);
+        (0..lanes).any(|lane| subnormal(format, at + lane * lane_bytes))
     } else {
         false
     }
@@ -1364,27 +1442,35 @@ fn native_differential() -> Result<(), String> {
     } = compile_and_run(&scratch.0, &ops, &inputs, None)?;
     assert_eq!(lengths.len(), ops.len());
     assert_eq!(code.len(), ops.len() * STUB);
+    let analysis = assume_canonical_memory_and_control_targets().and_default_mxcsr();
 
     let lifted = lengths
         .iter()
         .enumerate()
         .map(|(id, &len)| {
             let bytes = &code[id * STUB..id * STUB + len as usize];
-            let lifted = X86.lift(Window {
-                address: Address {
-                    context: LONG,
-                    pc: PC,
-                },
-                bytes,
-            })?;
-            assert_eq!(lifted.len, bytes.len(), "{} {bytes:02x?}", ops[id].asm);
-            Ok(lifted)
+            let window = Window { address: Address { context: LONG, pc: PC }, bytes };
+            let lossless = X86.lift(window)?;
+            assert_eq!(lossless.len, bytes.len(), "{} {bytes:02x?}", ops[id].asm);
+            let assumed = if matches!(ops[id].input, Input::PackedConvert { .. }) {
+                let assumed = analysis.lift(window)?;
+                assert_eq!(assumed.len, bytes.len(), "{} {bytes:02x?}", ops[id].asm);
+                Some(assumed)
+            } else {
+                None
+            };
+            Ok((lossless, assumed))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let executables = lifted
         .iter()
-        .map(|l| Executable::new(&l.function))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|(lossless, assumed)| {
+            Ok((
+                Executable::new(&lossless.function)?,
+                assumed.as_ref().map(|l| Executable::new(&l.function)).transpose()?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut matched = 0;
     let mut unsupported = BTreeMap::new();
     let mut compared_subnormal = 0;
@@ -1397,12 +1483,20 @@ fn native_differential() -> Result<(), String> {
     let (output_cases, output_tail) = outputs.as_chunks::<STATE>();
     assert!(input_tail.is_empty() && output_tail.is_empty());
     assert_eq!(input_cases.len(), output_cases.len(), "snapshot count");
-    for (n, (input, output)) in input_cases.iter().zip(output_cases).enumerate() {
+    let cases = input_cases.iter().zip(output_cases).enumerate().flat_map(|(n, (input, output))| {
         let id = word(input, 0) as usize;
-        let input = &input[8..];
+        let (lossless, assumed) = &executables[id];
+        [
+            Some((n, id, &input[8..], output, "lossless", lossless)),
+            assumed.as_ref().map(|exec| (n, id, &input[8..], output, "default MXCSR", exec)),
+        ]
+        .into_iter()
+        .flatten()
+    });
+    for (n, id, input, output, view, executable) in cases {
         let op = &ops[id];
         let mut model = Model::new(input, (n as u64).wrapping_mul(0x9e37));
-        let exit = executables[id].start(&[])?.run(&mut model, 512)?;
+        let exit = executable.start(&[])?.run(&mut model, 512)?;
         let next = PC + u64::from(lengths[id]);
         let expected_next = Exit::IndirectJump(Address {
             context: LONG,
@@ -1433,10 +1527,10 @@ fn native_differential() -> Result<(), String> {
         }
         if !diff.is_empty() {
             let key = op.asm.split_whitespace().next().expect("mnemonic");
-            let (count, example) = mismatches.entry(key).or_insert((0, String::new()));
+            let (count, example) = mismatches.entry((key, view)).or_insert((0, String::new()));
             *count += 1;
             if example.is_empty() {
-                write!(example, "case {n} {} {:02x?} (rax={:#x}, rbx={:#x}, rcx={:#x}, xmm0={:#x}, xmm1={:#x}, xmm15={:#x}, RFLAGS={:#x}, MXCSR={:#x}, memory={:02x?}):{diff}",
+                write!(example, "case {n} ({view}) {} {:02x?} (rax={:#x}, rbx={:#x}, rcx={:#x}, xmm0={:#x}, xmm1={:#x}, xmm15={:#x}, RFLAGS={:#x}, MXCSR={:#x}, memory={:02x?}):{diff}",
                     op.asm, &code[id * STUB..id * STUB + lengths[id] as usize],
                     word(input, 0), word(input, 3 * 8), word(input, 8), word(input, XMM),
                     word(input, XMM + 16), word(input, XMM + 15 * 16),
@@ -1445,7 +1539,7 @@ fn native_differential() -> Result<(), String> {
         }
     }
     eprintln!(
-        "native x86 seed={SEED:#x}, stubs={}, cases={}, matched={matched}, subnormal inputs compared={compared_subnormal}, FpSubnormal={typed_subnormal}, legacy subnormal guard={legacy_subnormal_guard}, FpRoundingMode={rounding}, unsupported={}, mismatches={}",
+        "native x86 seed={SEED:#x}, stubs={}, native cases={}, matched model runs={matched}, subnormal inputs compared={compared_subnormal}, FpSubnormal={typed_subnormal}, legacy subnormal guard={legacy_subnormal_guard}, FpRoundingMode={rounding}, unsupported={}, mismatches={}",
         ops.len(),
         outputs.len() / STATE,
         unsupported.values().sum::<usize>(),

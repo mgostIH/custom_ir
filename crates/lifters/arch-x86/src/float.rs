@@ -2,13 +2,21 @@ use crate::{
     AF, CF, MXCSR, OF, PF, SF, ZF,
     build::{Builder, Val, lit},
     scalar::integer,
-    simd::{XMM_WIDTH, upper},
+    simd::{XMM_WIDTH, packed_source, upper},
 };
 use iced_x86::{Instruction, Mnemonic as M, OpKind};
 use ir_core::ast::*;
 
 const MXCSR_EXCEPTIONS_MASKED: u32 = 0x1f80;
 const MXCSR_FLAGS_AND_RC: u32 = 0x603f;
+
+const SSE_POLICY: FpPolicy = FpPolicy {
+    daz: false,
+    ftz: false,
+    nan: NanPolicy::FirstNegative,
+    tininess: Tininess::After,
+    trap_subnormal: false,
+};
 
 #[derive(Clone, Copy)]
 enum Scalar {
@@ -53,7 +61,7 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         Cvttsd2si => (ToInt, F64),
         Cvtss2sd => (Convert(F64), F32),
         Cvtsd2ss => (Convert(F32), F64),
-        _ => return Ok(false),
+        _ => return lift_packed_conversion(b, i),
     };
     let dst = if matches!(form, ToInt) { None } else { Some(b.operand(i, 0, XMM_WIDTH)?) };
     let same = i.op0_register() == i.op1_register();
@@ -75,13 +83,7 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         Some(b.extract(dst.expect("XMM destination"), 0, format.width()))
     };
 
-    let mxcsr = b.read(MXCSR, Width::B32);
-    // The profile requires masked exceptions, DAZ/FTZ off, and reserved bits clear.
-    if !b.assumptions.default_mxcsr {
-        let controls = b.bin(Binary::And, mxcsr, lit(Width::B32, u64::from(!MXCSR_FLAGS_AND_RC)));
-        let supported = b.bin(Binary::Eq, controls, lit(Width::B32, u64::from(MXCSR_EXCEPTIONS_MASKED)));
-        b.require(supported, TrapReason::Unimplemented);
-    }
+    let mxcsr = checked_mxcsr(b);
 
     // CVTT*2SI reports only invalid and precision; CVTSI2S* has no FP source.
     let denormal = (!matches!(form, ToInt | FromInt))
@@ -96,13 +98,7 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         b.fp(FpInst {
             kind,
             format,
-            policy: FpPolicy {
-                daz: false,
-                ftz: false,
-                nan: NanPolicy::FirstNegative,
-                tininess: Tininess::After,
-                trap_subnormal: false,
-            },
+            policy: SSE_POLICY,
         }, args)
     };
     let (value, flags) = match form {
@@ -130,7 +126,8 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             for flag in [AF, SF, OF] {
                 b.write(flag, lit(Width::B1, 0));
             }
-            update_mxcsr(b, mxcsr, if quiet { quiet_flags } else { signaling_flags }, denormal);
+            let status = mxcsr_status(b, if quiet { quiet_flags } else { signaling_flags }, denormal);
+            update_mxcsr(b, mxcsr, status);
             return Ok(true);
         }
         FromInt => fp(b, FpKind::FromInt { width: rhs.width(), signed: true }, &[rhs, rm]),
@@ -144,8 +141,74 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         value
     };
     b.store(i, 0, value)?;
-    update_mxcsr(b, mxcsr, flags, denormal);
+    let status = mxcsr_status(b, flags, denormal);
+    update_mxcsr(b, mxcsr, status);
     Ok(true)
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "only legacy packed conversion mnemonics dispatch here"
+)]
+fn lift_packed_conversion(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
+    use FpFormat::{F32, F64};
+    use M::*;
+    let (from, to, count) = match i.mnemonic() {
+        Cvtdq2ps => (None, F32, 4),
+        Cvtdq2pd => (None, F64, 2),
+        Cvtps2pd => (Some(F32), F64, 2),
+        Cvtpd2ps => (Some(F64), F32, 2),
+        _ => return Ok(false),
+    };
+    let lane_width = from.map_or(Width::B32, FpFormat::width);
+    let source = if lane_width.bits() * count == XMM_WIDTH.bits() {
+        packed_source(b, i)?
+    } else {
+        let width = if i.op1_kind() == OpKind::Memory { Width::B64 } else { XMM_WIDTH };
+        b.operand(i, 1, width)?
+    };
+    let mxcsr = checked_mxcsr(b);
+    let exact = from.is_none() && to == F64;
+    let rm = if exact { lit(Width::B3, 0) } else { rounding(b, mxcsr) };
+    let kind = if from.is_some() {
+        FpKind::Convert(to)
+    } else {
+        FpKind::FromInt { width: lane_width, signed: true }
+    };
+    let lane = |b: &mut Builder, n| {
+        let src = b.extract(source, n * lane_width.bits(), lane_width);
+        let (value, flags) = b.fp(FpInst { kind, format: from.unwrap_or(to), policy: SSE_POLICY }, &[src, rm]);
+        let status = (!exact).then(|| {
+            let denormal = from.map(|format| denormal_source(b, format, src, None));
+            mxcsr_status(b, flags, denormal)
+        });
+        (value, status)
+    };
+    let (mut value, mut status) = lane(b, 0);
+    for n in 1..count {
+        let (next, next_status) = lane(b, n);
+        value = b.concat(next, value);
+        status = status.zip(next_status).map(|(a, b_status)| b.bin(Binary::Or, a, b_status));
+    }
+    if value.width() != XMM_WIDTH {
+        value = b.extend(value, XMM_WIDTH, false);
+    }
+    b.store(i, 0, value)?;
+    if let Some(status) = status {
+        update_mxcsr(b, mxcsr, status);
+    }
+    Ok(true)
+}
+
+fn checked_mxcsr(b: &mut Builder) -> Val {
+    let mxcsr = b.read(MXCSR, Width::B32);
+    // The profile requires masked exceptions, DAZ/FTZ off, and reserved bits clear.
+    if !b.assumptions.default_mxcsr {
+        let controls = b.bin(Binary::And, mxcsr, lit(Width::B32, u64::from(!MXCSR_FLAGS_AND_RC)));
+        let supported = b.bin(Binary::Eq, controls, lit(Width::B32, u64::from(MXCSR_EXCEPTIONS_MASKED)));
+        b.require(supported, TrapReason::Unimplemented);
+    }
+    mxcsr
 }
 
 fn denormal_source(b: &mut Builder, format: FpFormat, rhs: Val, lhs: Option<Val>) -> Val {
@@ -180,7 +243,7 @@ fn rounding(b: &mut Builder, mxcsr: Val) -> Val {
     b.concat(lit(Width::B1, 0), mode)
 }
 
-fn update_mxcsr(b: &mut Builder, mxcsr: Val, flags: Val, denormal: Option<Val>) {
+fn mxcsr_status(b: &mut Builder, flags: Val, denormal: Option<Val>) -> Val {
     // IR flags (high to low): IV DZ OF UF NX. MXCSR: PE UE OE ZE DE IE.
     // Invalid and divide-by-zero take precedence over a denormal operand.
     // A masked denormal exception does not suppress overflow, underflow or precision.
@@ -197,7 +260,10 @@ fn update_mxcsr(b: &mut Builder, mxcsr: Val, flags: Val, denormal: Option<Val>) 
     }
     let status = b.concat(status, denormal);
     let invalid = b.extract(flags, 4, Width::B1);
-    let status = b.concat(status, invalid);
+    b.concat(status, invalid)
+}
+
+fn update_mxcsr(b: &mut Builder, mxcsr: Val, status: Val) {
     let status = b.extend(status, Width::B32, false);
     let mxcsr = b.bin(Binary::Or, mxcsr, status);
     b.write(MXCSR, mxcsr);
