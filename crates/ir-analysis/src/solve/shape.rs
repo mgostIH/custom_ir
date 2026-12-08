@@ -164,6 +164,7 @@ pub(super) fn record(
 /// final before it is visited. A transit node with one contributing successor
 /// shares that successor's set instead of copying it at every step of a chain.
 fn required(subtypes: &Subtypes, types: &mut [Inferred], budget: &mut ShapeBudget) -> Result<(), String> {
+    for ty in &mut *types { ty.additive_fields = true; }
     if subtypes.is_empty() { return Ok(()); }
     let mut supers = vec![Vec::new(); types.len()];
     for &(sub, sup) in subtypes { supers[sub.0].push(sup.0); }

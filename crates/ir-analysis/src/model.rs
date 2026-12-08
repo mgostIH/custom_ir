@@ -321,6 +321,7 @@ pub struct Inferred {
     pub evidence: BTreeMap<Claim, Witnesses>,
     own: SketchFields,
     inherited: Option<Arc<SketchFields>>,
+    pub(crate) additive_fields: bool,
 }
 
 impl Inferred {
@@ -370,6 +371,11 @@ impl Inferred {
 
     /// Add a target and optional origins to an own label when building a sketch.
     pub fn insert_own_field(&mut self, field: Field, target: Node, origins: Option<&Witnesses>) {
+        if self.additive_fields && !self.own.targets.contains_key(&field)
+            && let Some(shared) = &self.inherited && let Some(old) = shared.targets.get(&field)
+        {
+            for &payload in old { self.own.insert(field, payload, shared.origins.get(&(field, payload))); }
+        }
         self.own.insert(field, target, origins);
     }
 

@@ -276,12 +276,16 @@ fn lifted_addiu_recovers_frame_pointer_and_argument_field() -> Result<(), String
     assert_eq!(frame.scoped[0].reads, slot.reads);
 
     let a0 = a.signatures[&ENTRY].inputs[&RegId(4)];
-    assert!(a.types[a0.0].field(&Field {
+    let field = Field {
         access: AccessKind::Load,
         offset: 16,
         width: Width::B32,
         big_endian: true,
-    }).is_some());
+    };
+    use ir_analysis::solve::{FieldView, solve_view};
+    assert!(a.types[a0.0].field(&field).is_none());
+    assert!(solve_view(&a.constraints, FieldView::Observed)?[a0.0].field(&field).is_none());
+    assert!(solve_view(&a.constraints, FieldView::RelatedCandidate)?[a0.0].field(&field).is_some());
     assert!(
         a.constraints
             .affines
@@ -430,12 +434,19 @@ fn tagged_b64_root_does_not_inherit_the_low_word_pointer_shape() -> Result<(), S
     let word = a.values[&(ENTRY, ValueId(3))];
     assert!(!a.types[tagged.0].tags.contains(&Tag::Pointer));
     assert!(a.types[tagged.0].fields().next().is_none());
-    assert!(a.types[word.0].field(&Field {
+    let field = Field {
         access: AccessKind::Load,
         offset: 8,
         width: Width::B8,
         big_endian: false,
-    }).is_some());
+    };
+    use ir_analysis::solve::{FieldView, solve_view};
+    assert!(a.types[word.0].field(&field).is_none());
+    for view in [FieldView::Observed, FieldView::RelatedCandidate] {
+        let types = solve_view(&a.constraints, view)?;
+        assert!(types[tagged.0].fields().next().is_none());
+        assert_eq!(types[word.0].field(&field).is_some(), view == FieldView::RelatedCandidate);
+    }
     Ok(())
 }
 

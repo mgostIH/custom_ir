@@ -353,7 +353,10 @@ fn rebases_sysv_stack_pointer_on_the_call_resume_edge() -> Result<(), String> {
     )?;
     let analysis = analyze(&BTreeMap::from([(entry, caller)]), &SYSV)?;
     let callee_sp = analysis.signatures[&entry].params[0];
-    assert_eq!(offsets(&analysis.types[callee_sp.0]), [8]);
+    use ir_analysis::solve::{FieldView, solve_view};
+    assert!(offsets(&analysis.types[callee_sp.0]).is_empty());
+    assert!(offsets(&solve_view(&analysis.constraints, FieldView::Observed)?[callee_sp.0]).is_empty());
+    assert_eq!(offsets(&solve_view(&analysis.constraints, FieldView::RelatedCandidate)?[callee_sp.0]), [8]);
     Ok(())
 }
 
@@ -372,7 +375,8 @@ fn sysv_abi_stack_shape_does_not_create_exact_pointer_provenance() -> Result<(),
             ret
     }")?;
     for (callee_body, expected_shape, grounded) in [
-        (None, &[8][..], false),
+        (None, &[][..], false),
+        (Some("fn @advances_sp() -> () { entry: %s: bv64 = read_reg[4, bv64]\n %n: bv64 = add %s, 8:bv64\n write_reg[4, bv64] %n\n ret }"), &[8][..], false),
         (Some("fn @keeps_sp() -> () { entry: ret }"), &[0][..], true),
         (Some("fn @clobbers_sp() -> () { entry: write_reg[4, bv64] 0:bv64\n ret }"), &[][..], false),
     ] {

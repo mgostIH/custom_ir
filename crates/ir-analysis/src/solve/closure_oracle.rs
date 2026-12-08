@@ -292,9 +292,16 @@ fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Re
             (output, leaf),
         ]),
     );
-    assert_eq!(actual.types[base.0][&load(8)], BTreeSet::from([own]));
+    assert_eq!(actual.types[base.0][&load(8)], BTreeSet::from([own, payload]));
+    for view in [super::FieldView::Observed, super::FieldView::RelatedCandidate] {
+        let types = super::solve_view(&g, view)?;
+        assert_eq!(types[base.0][&load(8)], BTreeSet::from([own]));
+        assert_eq!(types[aligned.0].field(&load(4)).is_some(), view == super::FieldView::RelatedCandidate);
+    }
     assert_eq!(actual.types[base.0][&load(10)], BTreeSet::from([leaf]));
-    for (base, label) in [(second_base, load(20)), (aligned, load(4))] {
+    assert!(actual.types[aligned.0].field(&load(4)).is_none());
+    {
+        let (base, label) = (second_base, load(20));
         assert_eq!(actual.types[base.0][&label], BTreeSet::from([leaf]));
         assert_eq!(
             actual.types[base.0].field_origins(label, leaf),

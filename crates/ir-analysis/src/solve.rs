@@ -1191,6 +1191,7 @@ mod tests {
             &g,
             FieldLimits {
                 shape_slots: slots - 1,
+                view: FieldView::RelatedCandidate,
                 ..FIELD_LIMITS
             },
             "field sketch materialization exceeds analysis shape budget",
@@ -1199,6 +1200,7 @@ mod tests {
             &g,
             FieldLimits {
                 shape_slots: slots,
+                view: FieldView::RelatedCandidate,
                 ..FIELD_LIMITS
             },
         )?;
@@ -1254,7 +1256,7 @@ mod tests {
         // The shifted observation and raw observation of `base` converge. They
         // retain only the smaller four origins, just like their shared copy.
         let slots = 3 * (2 + Witnesses::LIMIT);
-        let limits = |shape_slots| FieldLimits { shape_slots, ..FIELD_LIMITS };
+        let limits = |shape_slots| FieldLimits { shape_slots, view: FieldView::RelatedCandidate, ..FIELD_LIMITS };
         check_budget(
             &g,
             limits(slots - 1),

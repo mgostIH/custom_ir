@@ -96,12 +96,16 @@ fn alignment_is_a_local_shape_candidate_without_alias_variance() -> Result<(), S
     let [base, value] = a.signatures[&address].params.as_slice() else {
         panic!("expected base and value parameters");
     };
-    assert!(a.types[base.0].field(&Field {
+    let field = Field {
         access: AccessKind::Load,
         offset: 4,
         width: Width::B8,
         big_endian: false,
-    }).is_some());
+    };
+    use ir_analysis::solve::{FieldView, solve_view};
+    assert!(a.types[base.0].field(&field).is_none());
+    assert!(solve_view(&a.constraints, FieldView::Observed)?[base.0].field(&field).is_none());
+    assert!(solve_view(&a.constraints, FieldView::RelatedCandidate)?[base.0].field(&field).is_some());
     assert!(!a.types[value.0].tags.contains(&Tag::Signed));
     Ok(())
 }

@@ -1317,7 +1317,9 @@ pub(crate) fn extract(
                         result,
                         delta: i64::from(abi.call_return_stack_adjust),
                         width: abi.pointer_width,
-                        kind: AffineKind::AbiCallStack,
+                        kind: if footprint.advances_stack(mode, abi) && !footprint.opaque {
+                            AffineKind::Exact
+                        } else { AffineKind::AbiCallStack },
                     });
                     *sp = result;
                 }
