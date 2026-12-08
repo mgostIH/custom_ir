@@ -45,11 +45,99 @@ pub struct CalleeContract {
     /// Bounds on what registers of `must_write` hold at the return.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<DeclaredReturn>,
+    /// Declared storage lifetime operation on a normal return, independent of
+    /// the ordinary may-read and may-write footprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<Allocation>,
     /// It never returns: its effects are those it has before it stops, and
     /// a caller's code after the call never runs. Nothing is written at a
     /// return, so `writes`, `must_write` and `returns` are empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noreturn: bool,
+}
+
+/// Each successful nonempty allocation starts a distinct dynamic lifetime.
+/// A retired object's address may be reused, including by in-place resize.
+/// Extents bound only bytes a client may claim, not an inferred object type.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Allocation {
+    Allocate { bytes: u16, count: Option<u16>, result: u16, nullable: bool, zeroed: bool },
+    /// Zero size confers no ownership facts. On nonzero-size failure the
+    /// old lifetime remains; on success it ends even at the same address.
+    Resize { old: u16, bytes: u16, result: u16 },
+    /// A valid non-null allocation ends on return. No live objects overlap
+    /// merely because their allocation calls came from the same site.
+    Release { pointer: u16, null_noop: bool },
+    /// Zero status installs a fresh pointer in a caller-supplied slot.
+    AlignedOut { slot: u16, alignment: u16, bytes: u16, status: u16 },
+}
+
+/// One dynamic normal-return event, never an identity keyed by call site or
+/// by address. Apply retirement before birth (in-place resize may do both).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LifetimeEvent {
+    pub retire: Option<u64>,
+    /// (base, maximum claimable bytes); a new generation even at a reused base.
+    pub fresh: Option<(u64, u64)>,
+}
+
+/// No event can be assumed when any required operand is unknown. A client
+/// tracking old generations must invalidate them in that case.
+impl Allocation {
+    fn ports(self) -> ([Option<u16>; 3], Option<u16>) {
+        match self {
+            Self::Allocate { bytes, count, result, .. } => ([Some(bytes), count, None], Some(result)),
+            Self::Resize { old, bytes, result } => ([Some(old), Some(bytes), None], Some(result)),
+            Self::Release { pointer, .. } => ([Some(pointer), None, None], None),
+            Self::AlignedOut { slot, alignment, bytes, status } => ([Some(slot), Some(alignment), Some(bytes)], Some(status)),
+        }
+    }
+
+    /// Maximum claimable extent on a successful return. A zero or overflowing
+    /// request cannot justify any accessible cell. Register values are unsigned.
+    pub fn requested_extent(self, pointer: Width, mut entry: impl FnMut(u16) -> Option<u64>) -> Option<u64> {
+        let (bytes, count) = match self {
+            Self::Allocate { bytes, count, .. } => (bytes, count),
+            Self::Resize { bytes, .. } | Self::AlignedOut { bytes, .. } => (bytes, None),
+            Self::Release { .. } => return None,
+        };
+        let n = entry(bytes)?.checked_mul(match count { Some(r) => entry(r)?, None => 1 })?;
+        (n != 0 && pointer.bits() <= 64 && (pointer.bits() == 64 || n < (1u64 << pointer.bits()))).then_some(n)
+    }
+
+    pub fn normal_return(self, pointer: Width, mut entry: impl FnMut(u16) -> Option<u64>,
+        mut exit: impl FnMut(u16) -> Option<u64>, out_pointer: Option<u64>) -> Option<LifetimeEvent> {
+        let mut event = LifetimeEvent::default();
+        let base = match self {
+            Self::Release { pointer, null_noop } => {
+                let old = entry(pointer)?;
+                if old == 0 && !null_noop { return None; }
+                event.retire = (old != 0).then_some(old);
+                return Some(event);
+            }
+            Self::Allocate { result, nullable, .. } => match exit(result)? {
+                0 => return nullable.then_some(event),
+                base => base,
+            },
+            Self::Resize { old, bytes, result } => {
+                let (old, n, new) = (entry(old)?, entry(bytes)?, exit(result)?);
+                if n == 0 { return None; }
+                if new == 0 { return Some(event); }
+                event.retire = (old != 0).then_some(old);
+                new
+            }
+            Self::AlignedOut { status, .. } => {
+                if exit(status)? != 0 { return Some(event); }
+                out_pointer?
+            }
+        };
+        let extent = self.requested_extent(pointer, entry)?;
+        let last = base.checked_add(extent - 1)?;
+        if base == 0 || (pointer.bits() < 64 && last >= 1u64 << pointer.bits()) { return None; }
+        event.fresh = Some((base, extent));
+        Some(event)
+    }
 }
 
 /// The memory a declared body may read, or may write.
@@ -111,6 +199,13 @@ impl CalleeContract {
         let (reads, writes, must) = (set(&self.reads, "reads")?, set(&self.writes, "writes")?, set(&self.must_write, "must_write")?);
         if !must.is_subset(&writes) {
             return Err("declared contract must_write names a register outside writes".into());
+        }
+        if let Some(op) = self.allocator {
+            let (inputs, output) = op.ports();
+            if self.noreturn || inputs.into_iter().flatten().any(|r| !reads.contains(&r))
+                || output.is_some_and(|r| !must.contains(&r)) {
+                return Err("allocator operands must be declared reads and result must be written on every return".into());
+            }
         }
         if self.noreturn && !(writes.is_empty() && self.returns.is_empty()) {
             return Err("a declared contract that never returns writes no register at a return".into());
@@ -185,6 +280,11 @@ impl CalleeContract {
             Ok(_) => Err(format!("declared contract at {}: register {register} is not address-wide", self.address)),
             Err(error) => Err(error),
         };
+        if let Some(op) = self.allocator {
+            let (inputs, output) = op.ports();
+            for r in inputs.into_iter().flatten() { based(r)?; }
+            if !matches!(op, Allocation::AlignedOut { .. }) && let Some(r) = output { based(r)?; }
+        }
         let mut body = Body { text: "fn @declared() -> () {\nentry:\n".into(), values: 0 };
         for &register in &self.reads {
             let bits = wide(register)?;
@@ -369,6 +469,7 @@ mod tests {
     fn a_bound_on_a_wide_register_is_kept() -> Result<(), String> {
         for (max, reduced) in [(u64::MAX, false), (1000, true)] {
             let contract = CalleeContract {
+                allocator: None,
                 address: Pc(0, 0x1000), evidence: "test".into(), reads: vec![], writes: vec![0], must_write: vec![0],
                 memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None,
                 returns: vec![DeclaredReturn { register: 0, max: Some(max), remainder_by: None }], noreturn: false,

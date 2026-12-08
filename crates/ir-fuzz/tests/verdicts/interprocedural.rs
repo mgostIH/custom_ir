@@ -849,6 +849,7 @@ impl Target {
             writes.push(if self.words { 8 } else { 3 });
         }
         let contract = CalleeContract {
+            allocator: None,
             address: Pc::from(at(address)), evidence: "generated host call".into(), reads: vec![self.arg, self.scalar],
             writes, must_write, memory_reads, memory_writes, returns, noreturn: false,
         };
@@ -2451,6 +2452,7 @@ entry:
 #[test]
 fn declared_contract_controls() -> Result<(), String> {
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(LEAF_A)), evidence: "control host call".into(), reads: vec![0, 1], writes: vec![0], must_write: vec![0],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::Ranges(vec![DeclaredRange::Relative(RelativeRange { register: 0, start: 8, end: 9 })]),
         returns: vec![DeclaredReturn { register: 0, max: Some(3), remainder_by: None }], noreturn: false,
@@ -2583,6 +2585,7 @@ entry:
     ret
 }".into()), (MID, format!("fn @caller() -> () {{\nentry:\n{}    ret\n}}", GBA.call(LEAF_A, "after")))])?;
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(LEAF_A)), evidence: "unconstrained result".into(), reads: vec![1], writes: vec![0], must_write: vec![0],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: false,
     };
@@ -3389,4 +3392,80 @@ fn reuse_controls() -> Result<(), String> {
     eprintln!("reuse seed={seed:#x} cases={count}: replayed {replayed}, kept {edited} across body edits, {redeclared} contract edits");
     assert!(replayed > 0 && edited > 0 && (count < 32 || redeclared > 0));
     Ok(())
+}
+
+#[test]
+fn scoped_cell_reload_requires_the_bytes_and_lifetime_not_just_a_live_ssa_value() -> Result<(), String> {
+    use ir_analysis::value::{PlainRamCell, analyze_with_plain_ram_cell};
+    let helper = Address { context: ContextId(0), pc: 64 };
+    for (before_test, before_reload, preserves, known) in [
+        ("", "", true, true),
+        ("", "", false, false),
+        ("write_mem[bv8, le, align=1] 17:bv32, 1:bv8", "", true, false),
+        ("", "write_mem[bv8, le, align=1] 18:bv32, 1:bv8", true, false),
+        ("", "write_mem[bv64, le, align=1] 21:bv32, 0:bv64", true, false),
+        ("", "write_mem[bv32, le, align=4] 24:bv32, 0:bv32", true, true),
+    ] {
+        let body = parse(&format!("fn @cell() -> () {{
+            entry: %before: bv32 = read_mem[bv32, le, align=4] 16:bv32
+            {before_test}
+            %yes: bv1 = eq %before, 3:bv32
+            br_if %yes, selected, exit
+            selected: call 0:bv32, 64:bv32, resume
+            resume: {before_reload}
+            %after: bv32 = read_mem[bv32, le, align=4] 16:bv32
+            %equal: bv1 = eq %after, 3:bv32
+            br_if %equal, exit, different
+            different: ret
+            exit: ret
+        }}"))?;
+        let preserving_calls = if preserves { [helper].into() } else { BTreeSet::new() };
+        let ram = PlainRamCell { address: &body.blocks[0].insts[0].args[0], pointer: Width::B32,
+            access: Access { width: Width::B32, endian: Endian::Little, align: 4 }, preserving_calls: &preserving_calls };
+        let guarded = analyze_with_plain_ram_cell(&body, &ram)?;
+        assert_eq!(!guarded.reachable(BlockId(3)), known, "{before_test}/{before_reload}/{preserves}");
+        assert!(ir_analysis::value::analyze(&body)?.reachable(BlockId(3)));
+    }
+    Ok(())
+}
+
+#[test]
+fn computed_transfer_capabilities_describe_only_observed_lanes() -> Result<(), String> {
+    let entry = Address { context: ContextId(0), pc: 12 };
+    let f = parse("fn @invoke(%receiver: bv32) -> () {
+        entry: %target: bv32 = read_mem[bv32, le, align=4] %receiver
+        write_reg[1, bv32] 7:bv32
+        call 0:bv32, %target, resume
+        resume: write_reg[1, bv32] 0:bv32
+        %used: bv32 = read_reg[0, bv32]
+        ret
+    }")?;
+    let target = f.blocks[0].insts[0].results[0].id;
+    let analysis = ir_analysis::analyze(&[(entry, f)].into(), &AAPCS)?;
+    let layout = ir_analysis::layout::Layout::build(&analysis)?;
+    let mut uses = layout.transfer_uses(analysis.values[&(entry,target)]);
+    let (site, usage) = uses.next().ok_or("missing indirect call witness")?;
+    assert_eq!(site.site, Site::Term(BlockId(0)));
+    assert_eq!((&usage.inputs, &usage.outputs), (&vec![(1,Width::B32)], &vec![(0,Width::B32)]));
+    assert!(!usage.jump);
+    assert!(uses.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn allocator_events_do_not_prove_a_live_cell_on_null_or_after_reuse() {
+    use ir_analysis::project::Allocation;
+    let alloc = Allocation::Allocate { bytes: 1, count: None, result: 0, nullable: true, zeroed: false };
+    let event = |op: Allocation, size, old, result| op.normal_return(Width::B32, |r| Some(if r == 1 {size} else {old}), |_| Some(result), None);
+    assert_eq!(event(alloc, 16, 0, 0).unwrap().fresh, None);
+    let resize = Allocation::Resize { bytes: 1, old: 2, result: 0 };
+    let failed = event(resize, 16, 64, 0).unwrap();
+    assert_eq!((failed.retire, failed.fresh), (None, None));
+    let inplace = event(resize, 16, 64, 64).unwrap();
+    assert_eq!((inplace.retire, inplace.fresh), (Some(64), Some((64,16))));
+    assert!(event(resize, 0, 64, 0).is_none());
+    let release = Allocation::Release { pointer: 2, null_noop: true };
+    assert_eq!(event(release, 0, 64, 0).unwrap().retire, Some(64));
+    assert_eq!(event(alloc, 8, 0, 64).unwrap().fresh, Some((64,8)));
+    assert!(event(alloc, 8, 0, u32::MAX.into()).is_none());
 }

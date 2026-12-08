@@ -59,6 +59,8 @@ struct State {
     registers: RegisterEnv,
     relations: Relations,
     preserves_entry_sp: bool,
+    /// Full scalar load/store source whose bytes are still current under `cell`.
+    current_cell: Option<ValueId>,
 }
 
 /// This bitvector is available only while the register still holds its entry value.
@@ -161,6 +163,7 @@ struct Assumptions<'a, 'image> {
     stack_loads: Option<&'a Env>,
     call_registers: Option<CallFacts<'a>>,
     entry_arg: Option<(RegId, AbsVal)>,
+    cell: Option<&'a PlainRamCell<'a>>,
 }
 
 impl<'a> Assumptions<'a, '_> {
@@ -757,11 +760,28 @@ impl ValueAnalysis {
         assumptions: Assumptions<'_, '_>,
     ) -> Result<(), String> {
         budget.spend(1)?;
-        let State { values, registers, relations, preserves_entry_sp } = state;
+        let State { values, registers, relations, preserves_entry_sp, current_cell } = state;
         let mut track = !scratch.relations.exhausted();
         let mut dirty = false;
         for inst in &body.insts {
             budget.spend(1 + inst.args.len() + inst.results.len())?;
+            if let Some(cell) = assumptions.cell {
+                match (&inst.op, inst.args.first()) {
+                    (Op::ReadMem(access), Some(address)) if cell.matches(address, *access) => {
+                        let previous = current_cell.replace(inst.results[0].id);
+                        if let Some(value) = previous.and_then(|id| values.get(&id)).copied() {
+                            values.insert(inst.results[0].id, value);
+                            continue;
+                        }
+                    }
+                    (Op::WriteMem(access), Some(address)) if cell.matches(address, *access) => {
+                        *current_cell = match inst.args[1] { Operand::Value(id) => Some(id), Operand::Imm(_) => None };
+                    }
+                    (Op::WriteMem(access), Some(address)) if !cell.clear_of(address, access.width) => *current_cell = None,
+                    (Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Trap(_) | Op::Barrier(_) | Op::ReadInput(..), _) => *current_cell = None,
+                    _ => {}
+                }
+            }
             if assumptions.call_registers.is_some() {
                 if let Op::ReadReg(reg, width) = inst.op {
                     let id = inst.results[0].id;
@@ -852,6 +872,8 @@ impl ValueAnalysis {
         // The continuation may observe registers changed by the callee.
         if matches!(body.term, Term::Call { .. }) {
             *preserves_entry_sp = false;
+            if !assumptions.cell.is_some_and(|c| crate::extract::destination(&body.term)
+                .is_some_and(|target| c.preserving_calls.contains(&target))) { *current_cell = None; }
         }
         if !track {
             relations.clear();
@@ -877,7 +899,10 @@ impl ValueAnalysis {
             widen,
             after_call,
         } = incoming;
-        let State { values: env, registers, relations, preserves_entry_sp } = state;
+        let State { values: env, registers, relations, preserves_entry_sp, current_cell } = state;
+        // A loop's previous execution of an SSA definition is not the next
+        // execution's value. Only a source dominating the destination survives.
+        let cell = current_cell.filter(|&src| self.live_in(src, to));
         let facts = &guard.values;
         // Only a proved unchanged register version crosses a call, including SP.
         // A register the callee may write instead takes the value proved at
@@ -940,6 +965,8 @@ impl ValueAnalysis {
             )
         };
         if let Some(old) = entry {
+            let cell_changed = old.current_cell.is_some() && old.current_cell != cell;
+            if cell_changed { old.current_cell = None; }
             // Every incoming path (including reentry) must preserve the initial SP.
             let sp_changed = old.preserves_entry_sp && !*preserves_entry_sp;
             if sp_changed {
@@ -997,7 +1024,7 @@ impl ValueAnalysis {
                 old.relations.join(&next, work)
             };
             Ok(Changed {
-                values: values_changed || sp_changed,
+                values: values_changed || sp_changed || cell_changed,
                 relations: relations_changed,
             })
         } else {
@@ -1023,6 +1050,7 @@ impl ValueAnalysis {
                 }
             }
             *entry = Some(State {
+                current_cell: cell,
                 values: first,
                 registers: registers.keys().copied()
                     .chain(returned.into_iter().flat_map(|values| values.iter().map(|(reg, _)| reg)))
@@ -1276,6 +1304,49 @@ fn cfg(f: &Function, budget: &mut Budget) -> Result<Cfg, String> {
 pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
     verify(f)?;
     analyze_verified(f)
+}
+
+/// An explicit conditional premise: one naturally aligned, live cell in
+/// ordinary byte-addressed RAM, without mirrors, concurrent writes or
+/// side-effecting reads. The address is constant or a function entry parameter.
+/// A listed direct call preserves both the bytes and this storage lifetime
+/// on every normal return. A may-write summary alone does not establish that.
+pub struct PlainRamCell<'a> {
+    pub address: &'a Operand,
+    pub pointer: Width,
+    pub access: Access,
+    pub preserving_calls: &'a std::collections::BTreeSet<ir_core::provenance::Address>,
+}
+
+impl PlainRamCell<'_> {
+    fn matches(&self, address: &Operand, access: Access) -> bool {
+        address == self.address && access.width == self.access.width && access.endian == self.access.endian
+            && access.align <= self.access.align
+    }
+
+    fn clear_of(&self, address: &Operand, width: Width) -> bool {
+        let (Operand::Imm(a), Operand::Imm(b)) = (self.address, address) else { return false };
+        a.width() == b.width() && crate::effects::clear_of_field(self.pointer, a.low_u64() as i64,
+            self.access.width, b.low_u64() as i64, width)
+    }
+}
+
+/// Numeric facts conditional on `cell`; never exported as unconditional return
+/// or memory effects. A fresh reload has its previous value only until a kill.
+pub fn analyze_with_plain_ram_cell(f: &Function, cell: &PlainRamCell<'_>) -> Result<ValueAnalysis, String> {
+    verify(f)?;
+    let bits = cell.access.width.bits();
+    let natural = bits / 8;
+    if bits > 64 || !bits.is_multiple_of(8) || !natural.is_power_of_two()
+        || !cell.access.align.is_power_of_two() || cell.access.align < natural || cell.pointer.bits() > 64 {
+        return Err("invalid plain RAM cell width or alignment".into());
+    }
+    let valid = match cell.address {
+        Operand::Imm(a) => a.width() == cell.pointer && a.low_u64().is_multiple_of(u64::from(cell.access.align)),
+        Operand::Value(id) => f.params.iter().any(|v| v.id == *id && v.width == cell.pointer),
+    };
+    if !valid { return Err("cell address is not an aligned constant or entry parameter of pointer width".into()); }
+    analyze_verified_with(f, Assumptions { cell: Some(cell), ..Default::default() })
 }
 
 /// Analyze with the explicit assumption that the ABI's architectural stack

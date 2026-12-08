@@ -140,6 +140,7 @@ fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checks
         "version": 1, "sha1": sha1, "isa": "gba", "abi": "aapcs", "contracts": [DECLARED_CALLEE_CONTRACTS],
     }))?)?;
     fs::write(root.0.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
+        allocator: None,
         address: entry, evidence: "AAPCS unsigned remainder on normal return, with a nonzero entry divisor".into(),
         reads: vec![0, 1], writes: vec![0, 1, 2, 3, 12, arch_gba::N.0, arch_gba::Z.0, arch_gba::C.0, arch_gba::V.0],
         must_write: vec![0], memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown,

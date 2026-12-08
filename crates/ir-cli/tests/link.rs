@@ -318,6 +318,7 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
         let (result, divisor) = (abi.results[0].0, abi.args[0].0);
         // The replacement is a project assumption, never a proof of the fixture instructions.
         fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
+            allocator: None,
             address: entry, evidence: "synthetic linked contract".into(),
             reads: vec![divisor], writes: vec![result], must_write: vec![result],
             memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown,

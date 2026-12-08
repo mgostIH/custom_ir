@@ -11,7 +11,7 @@
 pub mod contracts;
 mod receipts;
 pub(crate) use receipts::is_backed_by;
-pub use contracts::CalleeContract;
+pub use contracts::{Allocation, CalleeContract};
 
 pub use receipts::{
     BoundSummaries, BoundSummary, ByteRange, RegisterBinding, RelativeRange, SummaryBus,

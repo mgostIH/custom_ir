@@ -2387,6 +2387,7 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
         ret
     }";
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(CALLEE)), evidence: "test firmware call".into(), reads: vec![0, 1], writes: vec![0, 1, 3],
         must_write: vec![0], memory_reads: DeclaredMemory::Ranges(vec![DeclaredRange::Walk(DeclaredWalk { walk: 0 })]),
         memory_writes: DeclaredMemory::None, returns: vec![DeclaredReturn { register: 0, max: None, remainder_by: Some(1) }], noreturn: false,
@@ -2440,6 +2441,7 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
 fn unadjusted_declared_bodies_are_refused_where_the_return_pops_the_stack() -> Result<(), String> {
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(CALLEE)), evidence: "test host call".into(), reads: vec![], writes: vec![0], must_write: vec![0],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: false,
     };
@@ -2497,6 +2499,7 @@ fn a_returned_byte_of_a_bounded_index_is_a_bounded_place() -> Result<(), String>
 fn a_declared_body_that_never_returns_ends_its_callers_path() -> Result<(), String> {
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(CALLEE)), evidence: "test reset".into(), reads: vec![], writes: vec![], must_write: vec![],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: true,
     };
@@ -2530,6 +2533,7 @@ fn a_declared_body_that_never_returns_ends_its_callers_path() -> Result<(), Stri
 fn a_wrapper_never_returns_only_through_callees_that_never_do() -> Result<(), String> {
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(CALLEE)), evidence: "test reset".into(), reads: vec![], writes: vec![], must_write: vec![],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: true,
     };
@@ -2573,6 +2577,7 @@ fn a_wrapper_never_returns_only_through_callees_that_never_do() -> Result<(), St
 fn a_join_past_a_call_that_never_returns_is_entered_the_other_way_only() -> Result<(), String> {
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory};
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(CALLEE)), evidence: "test reset".into(), reads: vec![], writes: vec![], must_write: vec![],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None, returns: vec![], noreturn: true,
     };
@@ -2703,6 +2708,7 @@ fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_bod
     }";
     let trapping = "fn @firmware() -> () { entry: trap_exit[unimplemented] }";
     let contract = CalleeContract {
+        allocator: None,
         address: Pc::from(at(CALLEE)), evidence: "test firmware call".into(), reads: vec![], writes: vec![0], must_write: vec![0],
         memory_reads: DeclaredMemory::None, memory_writes: DeclaredMemory::None,
         returns: vec![DeclaredReturn { register: 0, max: Some(0), remainder_by: None }], noreturn: false,
