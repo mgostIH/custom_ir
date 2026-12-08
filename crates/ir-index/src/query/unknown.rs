@@ -230,6 +230,16 @@ struct Root {
     path: Vec<Hop>,
 }
 
+/// A recorded direct call whose target has no row in this snapshot: nothing
+/// here says what it does, nor that it causes the caller's unknown effects.
+#[derive(Serialize)]
+struct Unindexed {
+    target: Pc,
+    label: String,
+    sites: Vec<Pc>,
+    omitted_sites: usize,
+}
+
 #[derive(Serialize)]
 struct Detail {
     unknown: bool,
@@ -249,6 +259,8 @@ struct Explanation {
     local_cause_sites_recorded: bool,
     reads: Detail,
     writes: Detail,
+    unindexed_callees: Vec<Unindexed>,
+    omitted_unindexed_callees: usize,
 }
 
 /// Forward dual of `memory`: start at a consumer, expand only imported-unknown
@@ -387,6 +399,8 @@ pub(super) fn explain(index: &Index, names: &Names<'_>, focus: &FunctionSummary,
     let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
     for edge in direct_edges(focus) { calls.entry(edge.target).or_default().insert(edge.source); }
     let recorded = index.carries_unknown_causes();
+    let rows = names.indexed_functions();
+    let unindexed: Vec<_> = calls.iter().filter(|(pc, _)| !rows.contains_key(*pc)).collect();
     let report = Explanation {
         function: Function::new(names, focus),
         scope: REACH_SCOPE,
@@ -394,6 +408,12 @@ pub(super) fn explain(index: &Index, names: &Names<'_>, focus: &FunctionSummary,
         local_cause_sites_recorded: false,
         reads: Detail::new(names, focus, &calls, Memory::Read, recorded),
         writes: Detail::new(names, focus, &calls, Memory::Write, recorded),
+        unindexed_callees: unindexed.iter().take(CALLEES).map(|&(&target, sites)| Unindexed {
+            target, label: FnName(names, None, target).to_string(),
+            sites: sites.iter().copied().take(CALL_SITES).collect(),
+            omitted_sites: sites.len().saturating_sub(CALL_SITES),
+        }).collect(),
+        omitted_unindexed_callees: unindexed.len().saturating_sub(CALLEES),
     };
     if json {
         serde_json::to_writer(&mut *out, &report)?;
@@ -406,5 +426,17 @@ pub(super) fn explain(index: &Index, names: &Names<'_>, focus: &FunctionSummary,
         writeln!(out, "The matching link mode is {}; the unconditional flags hold for other callers.", u8::from(mode))?;
     }
     report.reads.render(names, "Reads", out)?;
-    report.writes.render(names, "Writes", out)
+    report.writes.render(names, "Writes", out)?;
+    if !report.unindexed_callees.is_empty() {
+        writeln!(out, "Recorded direct call targets with no row in this snapshot ({}; what they do is not recorded here):",
+            report.unindexed_callees.len() + report.omitted_unindexed_callees)?;
+        for callee in &report.unindexed_callees {
+            write!(out, "  {}; call sites:", callee.label)?;
+            for site in &callee.sites { write!(out, " {site}")?; }
+            if callee.omitted_sites != 0 { write!(out, " … {} more sites", callee.omitted_sites)?; }
+            writeln!(out)?;
+        }
+        if report.omitted_unindexed_callees != 0 { writeln!(out, "  … {} more targets", report.omitted_unindexed_callees)?; }
+    }
+    Ok(())
 }

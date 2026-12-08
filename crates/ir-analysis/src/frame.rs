@@ -139,7 +139,7 @@ impl Frame {
             && self.slots.get(&(offset, width)).is_some_and(|slot| !slot.reads.is_empty())
             && self.slots.keys().all(|&(other, bits)| {
                 (other, bits) == (offset, width)
-                    || crate::effects::distinct_byte_spans(pointer, offset, width, other, bits)
+                    || crate::effects::clear_of_field(pointer, offset, width, other, bits)
             })
     }
 }

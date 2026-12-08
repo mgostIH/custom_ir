@@ -472,9 +472,16 @@ fn exit_payload(f: &Function, reg: RegId) -> Option<ir_core::ast::ValueId> {
 }
 
 /// The row form of one place a returned address may be. A sum with a
-/// displacement outside its word as well has none: the register then has no
-/// entry, since a list that omits a place would deny it.
-fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
+/// displacement outside its word as well has none, and so has an address (or
+/// a pointer cell's address) summed in a width other than the pointer's,
+/// which the row form does not record: the register then has no entry,
+/// since a list that omits a place would deny it.
+fn return_place(region: &MemoryRegion, pointer: Width) -> Option<ReturnPlace> {
+    if region.address_width != pointer
+        || matches!(region.base, RegionBase::LoadedFrom(slot) if slot.links().iter().any(|link| link.address != pointer))
+    {
+        return None;
+    }
     let word = |arithmetic| match arithmetic {
         AddressArithmetic::Native => Some(0),
         AddressArithmetic::SignExtended { word, outer_offset: 0 } => Some(word.bits()),
@@ -513,9 +520,9 @@ fn return_place(region: &MemoryRegion) -> Option<ReturnPlace> {
 
 impl crate::OutWrite {
     /// Encode the proved part of one analysis field.
-    pub fn from_analysis(field: &ir_analysis::effects::OutWrite) -> Option<Self> {
+    pub fn from_analysis(field: &ir_analysis::effects::OutWrite, pointer: Width) -> Option<Self> {
         let value = field.value.and_then(|value| RegisterFact::new(field.register.0, value));
-        let mut places = field.origins.iter().map(return_place).collect::<Option<Vec<_>>>().unwrap_or_default();
+        let mut places = field.origins.iter().map(|origin| return_place(origin, pointer)).collect::<Option<Vec<_>>>().unwrap_or_default();
         places.sort_unstable();
         places.dedup();
         if value.is_some() && places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
@@ -533,6 +540,7 @@ pub(super) fn summarize(
     sources: &BTreeMap<Address, Provenance>,
     analysis: &Analysis,
     region: &RegionEffects,
+    pointer: Width,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
     let layout = Layout::build(analysis)?;
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -597,7 +605,7 @@ pub(super) fn summarize(
                 if !matches!(r.base, RegionBase::LoadedFrom(slot) if slot.links().iter().any(|link| link.repeated)) {
                     return None;
                 }
-                Some(RegularAccess { write, bits: r.width.bits(), place: return_place(r)? })
+                Some(RegularAccess { write, bits: r.width.bits(), place: return_place(r, pointer)? })
             }))
             .collect();
         regular_accesses.sort_unstable();
@@ -631,7 +639,7 @@ pub(super) fn summarize(
                 values.remainders().map(|(reg, divisor)| ReturnRemainder { register: reg.0, divisor: divisor.0 }).collect()
             }),
             return_origins: local.return_origins.iter().filter_map(|(reg, places)| {
-                let mut places = places.iter().map(return_place).collect::<Option<Vec<_>>>()?;
+                let mut places = places.iter().map(|place| return_place(place, pointer)).collect::<Option<Vec<_>>>()?;
                 // Constants alone are values (often flags or counts), which `returns` describes.
                 if places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
                     return None;
@@ -642,7 +650,7 @@ pub(super) fn summarize(
             }).collect(),
             regular_accesses,
             out_writes: local.out_writes.iter().filter(|_| effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write))
-                .filter_map(crate::OutWrite::from_analysis).collect(),
+                .filter_map(|field| crate::OutWrite::from_analysis(field, pointer)).collect(),
             declared: local.declared,
             proved_receipt: local.proved_receipt,
             unmodeled,

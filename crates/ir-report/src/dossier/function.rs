@@ -52,7 +52,7 @@ pub(super) fn write(
                 "unconditional": counts.map(|counts| counts.unconditional),
                 "guided": counts.map(|counts| counts.guided),
             },
-            "effects": present_effects(effects, input.analysis.unmodeled.contains(&function)),
+            "effects": present_effects(effects, input.analysis.unmodeled.contains(&function), input.abi.pointer_width),
             "stack_web_count": frame.map(|frame| frame.scoped.len()),
         }))?;
 
@@ -134,7 +134,7 @@ fn present_node(layout: &Layout<'_>, node: Node) -> Value {
     })
 }
 
-fn present_effects(effects: &Effects, unmodeled: bool) -> Value {
+fn present_effects(effects: &Effects, unmodeled: bool, pointer: Width) -> Value {
     let unmodeled_transfer = effects.unknown_call || effects.unresolved_indirect;
     // These are may-flags for explicit operations; handlers are not analyzed.
     // A trap that ends the modeled execution is not among them; one the code
@@ -169,9 +169,10 @@ fn present_effects(effects: &Effects, unmodeled: bool) -> Value {
         }).collect::<Vec<_>>(),
         "immutable_read_sites_omitted": effects.immutable_reads.len().saturating_sub(MAX_SAMPLES),
         "memory_write_count": effects.memory_writes.len(),
-        "out_writes": effects.out_writes.iter().filter_map(ir_index::OutWrite::from_analysis).collect::<Vec<_>>(),
+        "out_writes": effects.out_writes.iter().filter_map(|field| ir_index::OutWrite::from_analysis(field, pointer)).collect::<Vec<_>>(),
         "out_writes_scope": (!effects.out_writes.is_empty()).then(|| json!({
             "at_every_modeled_return": true,
+            "where_address_is_a_multiple_of_its_size": true,
             "required_link_mode": effects.out_write_mode(),
             "private_stack_values": effects.guarded,
         })),

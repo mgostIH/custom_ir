@@ -1908,7 +1908,8 @@ fn out_writes_require_v13_and_a_valid_postcondition() -> Result<(), String> {
     assert_eq!(v13.functions[0].out_writes.as_slice(), std::slice::from_ref(&field));
     assert!(Index::read(old(&index).as_bytes()).expect_err("out-writes in V12").contains("cannot carry out-writes"));
     let shown = query(&index, "--function", Some("fill"))?;
-    assert!(shown.contains("out-writes (proved at every modeled return, for any caller):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
+    assert!(shown.contains("out-writes (proved at every modeled return, for any caller; each where its address is a multiple \
+        of its size):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
     index.functions[0].out_writes.push(field);
     assert!(index.write(Vec::new()).expect_err("duplicate fields").contains("sorted and unique"));
     index.functions[0].out_writes.pop();

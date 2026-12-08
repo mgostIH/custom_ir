@@ -1167,7 +1167,7 @@ fn build_cached(
                 let records = effects::summarize_region_with_variants(fs, &analysis, abi, &imports, Some(&footprint_variants),
                     &transfers, sources, delegation)
                     .and_then(|mut region| {
-                    let mut records = record::summarize(fs, sources, &analysis, &region)?;
+                    let mut records = record::summarize(fs, sources, &analysis, &region, abi.pointer_width)?;
                     let effects = &mut region.effects;
                     // Finish every fallible step before writing rows or accumulating caller evidence.
                     if !fs.keys().eq(records.keys()) {

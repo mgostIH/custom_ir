@@ -353,9 +353,11 @@ pub struct ReturnRemainder {
     pub divisor: u16,
 }
 
-/// A store postcondition at a displacement from an entry register. `value`
-/// uses the same bounds encoding as a register fact, with the destination
-/// register and the width of the store; `places` describes the payload.
+/// A store postcondition at a displacement from an entry register, holding
+/// wherever that address is a multiple of the field's size (a bus may round
+/// an unaligned access down). `value` uses the same bounds encoding as a
+/// register fact, with the destination register and the width of the store;
+/// `places` describes the payload.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutWrite {
@@ -802,7 +804,7 @@ impl FunctionSummary {
             return Err(invalid("fields are not bounded, sorted and unique"));
         }
         for field in &self.out_writes {
-            if field.bits == 0 || field.bits > 64 || !field.bits.is_multiple_of(8)
+            if field.bits == 0 || field.bits > 64 || !field.bits.is_multiple_of(8) || !(field.bits / 8).is_power_of_two()
                 || field.places.is_empty() && field.value.is_none()
                 || !field.places.is_empty() && !Self::valid_return_places(version, &field.places)
             {
@@ -1521,9 +1523,11 @@ impl Index {
                 if version < GUARDED_EFFECTS {
                     return Err(format!("index version {version} cannot carry guarded effects"));
                 }
-                if !header.contracts.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT
-                    || c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT)
-                {
+                // From V13 a guarded row may rest on a callee out-write reload,
+                // which only the current contract wording covers.
+                let contract = |c: &String| c == whole::PRIVATE_STACK_VALUE_CONTRACT
+                    || (version < OUT_WRITES && c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT);
+                if !header.contracts.iter().any(contract) {
                     return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
                 }
             }

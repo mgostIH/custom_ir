@@ -276,7 +276,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             format!("only for calls whose link write establishes mode bit {}", u8::from(mode.bit))
         });
         let contract = if f.effects.guarded { "; under the private-stack value contract" } else { "" };
-        writeln!(out, "  out-writes (proved at every modeled return, {scope}{contract}):")?;
+        writeln!(out, "  out-writes (proved at every modeled return, {scope}{contract}; each where its address is a multiple of its size):")?;
         for field in &f.out_writes {
             write!(out, "    [entry {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
                 field.bits, if field.big_endian { "be" } else { "le" })?;
@@ -465,7 +465,14 @@ impl Index {
                 writeln!(out, "    {shape}")?;
             }
         }
-        writeln!(out, "  local accesses ({}):", f.accesses.len())?;
+        let placed = f.accesses.iter().filter(|access| access.places != 0).count();
+        if f.effects.guarded && placed != 0 {
+            // A place may rest on a callee out-write reloaded from a private frame slot.
+            writeln!(out, "  local accesses ({}; the {placed} placed by the effect analysis hold under the \
+                           private-stack value contract, as guarded-effects):", f.accesses.len())?;
+        } else {
+            writeln!(out, "  local accesses ({}):", f.accesses.len())?;
+        }
         for access in &f.accesses {
             write_access(out, names, access)?;
         }

@@ -3,7 +3,7 @@
 pub mod registers;
 mod out_writes;
 pub use out_writes::{MAX_OUT_WRITES, OutWrite};
-pub(crate) use out_writes::distinct_byte_spans;
+pub(crate) use out_writes::clear_of_field;
 use out_writes::Fields;
 use crate::{
     Analysis,

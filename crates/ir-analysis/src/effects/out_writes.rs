@@ -3,9 +3,12 @@ use super::*;
 /// Maximum number of fields kept on any edge or in a published summary.
 pub const MAX_OUT_WRITES: usize = 8;
 
-/// The exact bytes at an entry-register displacement at every modeled return.
-/// `origins` describes what was written, not the current contents of a source
-/// cell. The access gives the payload's byte order and its store alignment.
+/// The bytes at an entry-register displacement at every modeled return,
+/// wherever that address is a multiple of the field's width: a bus may round
+/// an unaligned access down to its natural alignment, so no claim is made
+/// for an unaligned field. `origins` describes what was written, not the
+/// current contents of a source cell. The access gives the payload's byte
+/// order and its store alignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutWrite {
     pub register: RegId,
@@ -15,19 +18,36 @@ pub struct OutWrite {
     pub origins: Vec<MemoryRegion>,
 }
 
-/// Different coordinates are not inherently separate objects. The only
-/// local kill proof is nonoverlap in the same native modular coordinate.
-pub(crate) fn distinct_byte_spans(pointer: Width, a: i64, aw: Width, b: i64, bw: Width) -> bool {
+/// Whether an access of `width` at `offset` leaves the bytes of a field of
+/// `field_width` at `field` alone, both from one base, in its modular byte
+/// coordinate. Different coordinates are not inherently separate objects:
+/// this is the only local kill proof.
+///
+/// The field's address is taken to be a multiple of its (power-of-two)
+/// size, as the claims about it are. The access touches the bytes it names,
+/// or, on a bus that rounds an unaligned access down to its natural
+/// alignment, those from up to `below` bytes lower: exactly its
+/// misalignment when its size divides the field's, else any value that
+/// agrees with the field's alignment.
+pub(crate) fn clear_of_field(pointer: Width, field: i64, field_width: Width, offset: i64, width: Width) -> bool {
+    let (field_bytes, bytes) = (u64::from(field_width.bits().div_ceil(8)), u64::from(width.bits().div_ceil(8)));
+    let misaligned = |modulus: u64| offset.wrapping_sub(field).rem_euclid(modulus as i64) as u64;
+    let below = match (bytes.is_power_of_two(), field_bytes.is_power_of_two()) {
+        _ if bytes <= 1 => 0,
+        (true, true) if bytes <= field_bytes => misaligned(bytes),
+        (true, true) => bytes - field_bytes + misaligned(field_bytes),
+        _ => bytes - 1,
+    };
     let distance = |from: i64, to: i64| (to.wrapping_sub(from) as u64) & mask(pointer);
-    distance(a, b) >= u64::from(aw.bits().div_ceil(8))
-        && distance(b, a) >= u64::from(bw.bits().div_ceil(8))
+    let start = offset.wrapping_sub(below as i64);
+    distance(field, start) >= field_bytes && distance(start, field) >= bytes + below
 }
 
-fn distinct(a: MemoryRegion, b: MemoryRegion) -> bool {
-    a.base == b.base && a.address_width == b.address_width
-        && a.arithmetic == AddressArithmetic::Native && b.arithmetic == a.arithmetic
-        && a.stride.is_none() && b.stride.is_none()
-        && distinct_byte_spans(a.address_width, a.offset, a.width, b.offset, b.width)
+fn distinct(field: MemoryRegion, access: MemoryRegion) -> bool {
+    field.base == access.base && field.address_width == access.address_width
+        && field.arithmetic == AddressArithmetic::Native && access.arithmetic == field.arithmetic
+        && field.stride.is_none() && access.stride.is_none()
+        && clear_of_field(field.address_width, field.offset, field.width, access.offset, access.width)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -122,7 +142,9 @@ impl Fields {
     /// overlap, byte-order change, strided address, or unknown address).
     pub(super) fn store(&mut self, dst: Option<Origins>, access: Access, value: Option<AbsVal>, origins: Option<Origins>, pointer: Width, summarize: bool) {
         self.0.retain(|field| dst.is_some_and(|places| places.iter().all(|loc| distinct(field.region, loc.access(access.width)))));
-        if !summarize || access.width.bits() > 64 || !access.width.bits().is_multiple_of(8) { return; }
+        // A field's claim assumes its address is a multiple of its size.
+        let bits = access.width.bits();
+        if !summarize || bits > 64 || !bits.is_multiple_of(8) || !(bits / 8).is_power_of_two() { return; }
         let Some(loc) = dst.and_then(Origins::single).filter(|loc| loc.width == pointer && loc.step == 0
             && loc.arithmetic == AddressArithmetic::Native && matches!(loc.base, RegionBase::Register(_))) else { return };
         let value = value.filter(|v| v.width() == access.width && *v != AbsVal::top(access.width));
@@ -242,8 +264,40 @@ mod tests {
 
     #[test]
     fn overlapping_spans_use_modular_byte_coordinates() {
-        assert!(!distinct_byte_spans(Width::B32, -2, Width::B32, 1, Width::B8));
-        assert!(distinct_byte_spans(Width::B32, -2, Width::B32, 2, Width::B8));
-        assert!(!distinct_byte_spans(Width::B32, i64::from(u32::MAX), Width::B16, 0, Width::B8));
+        assert!(!clear_of_field(Width::B32, -2, Width::B32, 1, Width::B8));
+        assert!(clear_of_field(Width::B32, -2, Width::B32, 2, Width::B8));
+        assert!(!clear_of_field(Width::B32, i64::from(u32::MAX), Width::B16, 0, Width::B8));
+    }
+
+    #[test]
+    fn an_unaligned_store_may_land_where_a_rounding_bus_puts_it() {
+        // An aligned byte field, then a word one byte above it: a bus that
+        // rounds the word down overwrites the field.
+        assert!(!clear_of_field(Width::B32, 0, Width::B8, 1, Width::B32));
+        // Relative to an aligned word field, a halfword's misalignment is known.
+        assert!(!clear_of_field(Width::B32, 0, Width::B32, 2, Width::B16));
+        assert!(clear_of_field(Width::B32, 0, Width::B32, 5, Width::B16));
+        assert!(!clear_of_field(Width::B32, 0, Width::B32, 1, Width::B32));
+        assert!(clear_of_field(Width::B32, 0, Width::B32, 5, Width::B32));
+        // A wider store agrees with the field only modulo the field's size.
+        assert!(clear_of_field(Width::B64, 0, Width::B32, 8, Width::B64));
+        assert!(!clear_of_field(Width::B64, 0, Width::B32, 4, Width::B64));
+    }
+
+    #[test]
+    fn a_byte_field_is_killed_by_a_word_store_just_above_it() -> Result<(), String> {
+        let entry = Address { context: ContextId(0), pc: 0 };
+        let f = parse("fn @fill() -> () {
+            entry:
+                %out: bv32 = read_reg[0, bv32]
+                write_mem[bv8, le, align=1] %out, 7:bv8
+                %above: bv32 = add %out, 1:bv32
+                write_mem[bv32, le, align=1] %above, 0:bv32
+                ret
+        }")?;
+        let functions = BTreeMap::from([(entry, f)]);
+        let effects = summarize(&functions, &crate::analyze(&functions, &AAPCS)?, &AAPCS)?;
+        assert!(effects[&entry].out_writes.iter().all(|field| field.offset != 0), "{:?}", effects[&entry].out_writes);
+        Ok(())
     }
 }
