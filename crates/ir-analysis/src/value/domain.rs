@@ -10,7 +10,7 @@ mod tests;
 
 /// The intersection of two interval orderings and a bit mask. Bottom is represented
 /// by `None` outside this type; widths over 64 have only an opaque top value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AbsVal {
     width: Width,
     u: (u64, u64),

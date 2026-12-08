@@ -363,7 +363,7 @@ fn exported(library: &Module, abi: &Abi<'_>) -> Result<ExportSummary, String> {
     let (_, _, mut summaries) = whole::build_exporting(&entries, abi, &[], Limits::default(), options,
         |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(library.get(&a).cloned().map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
             ir_analysis::discover::Tails { starts: &|a| library.contains_key(&a), contract: Default::default() }))?;
-    let (_, summary) = summaries.pop_first().ok_or("the library exported nothing")?;
+    let (_, summary) = summaries.exports.pop_first().ok_or("the library exported nothing")?;
     Ok(summary)
 }
 
@@ -3219,5 +3219,78 @@ entry:
     index.header.contracts.push(whole::LINKED_LIBRARY_CONTRACT.to_owned());
     let error = index.write(&mut Vec::new()).expect_err("a contract naming no library");
     assert!(error.contains("linked"), "{error}");
+    Ok(())
+}
+
+/// The module's rows and reuse records as the whole-image indexer builds
+/// them, replaying `reuse`'s records where they hold; as `publish_declared`.
+fn build_reusing(code: &Module, abi: &Abi<'_>, private_stack_values: bool, declared: Option<&CalleeContract>, reuse: Option<&ir_index::ReuseTable>)
+    -> Result<(Vec<FunctionSummary>, whole::RunProfile, Vec<whole::SccRecord>), String> {
+    let width = abi.pointer_width;
+    let declared = declared.map(|contract| Ok::<_, String>((Address::from(contract.address), contract.model(width, &|_| Some(width))?)))
+        .transpose()?.into_iter().collect::<BTreeMap<_, _>>();
+    let entries: BTreeMap<_, _> = code.keys().map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let host = parse("fn @host() -> () {\nentry:\n    trap_exit[unimplemented]\n}")?;
+    let lifted = |a: Address| if declared.contains_key(&a) { Some(host.clone()) } else { code.get(&a).cloned() };
+    let options = whole::BuildOptions {
+        private_stack_values, declared: (!declared.is_empty()).then_some(&declared), reusable: Some("fuzz"), reuse, ..Default::default()
+    };
+    let (rows, profile, products) = whole::build_products(&entries, abi, &[], Limits::default(), options, None,
+        |entry| discover_scoped(&[entry], abi, &[], limits, |_, a| Ok(lifted(a).map(|f| Lifted::new(f, BTreeMap::new(), 4))), None,
+            ir_analysis::discover::Tails { starts: &|a| code.contains_key(&a), contract: Default::default() }))?;
+    Ok((rows, profile, products.components))
+}
+
+// R19 D: over generated modules, a build replaying an earlier build's records
+// gives the rows and records a build without them gives: unchanged, after one
+// body changes, and after the declared contract of a host call changes.
+#[test]
+fn reuse_controls() -> Result<(), String> {
+    let seed = env_number("IR_FUZZ_SEED", DEEP_SEED);
+    let count = usize::try_from(env_number("IR_FUZZ_CASES", 32)).expect("case count fits usize");
+    let (mut replayed, mut edited, mut redeclared) = (0, 0, 0);
+    for index in 0..count {
+        let target = if index.is_multiple_of(2) { &GBA } else { &N64 };
+        let (sources, declared) = target.generate(seed, index);
+        let private = index % 4 >= 2;
+        let mut run = || -> Result<(), String> {
+            let code = module(&sources)?;
+            let cold = build_reusing(&code, target.abi, private, declared.as_ref(), None)?;
+            let table = ir_index::ReuseTable { fingerprint: "fuzz".into(), evicted: false, evaluations_refused: false, components: cold.2.clone() };
+            let warm = build_reusing(&code, target.abi, private, declared.as_ref(), Some(&table))?;
+            if (&warm.0, &warm.2) != (&cold.0, &cold.2) || warm.1.reanalyzed_sccs != 0 {
+                return Err("an unchanged module did not replay to the cold build".into());
+            }
+            replayed += warm.1.reused_sccs;
+            // Another generated leaf in place of the first.
+            let mut changed = sources.clone();
+            changed[0].1 = target.generate(seed, index + count).0[0].1.clone();
+            let code = module(&changed)?;
+            let cold = build_reusing(&code, target.abi, private, declared.as_ref(), None)?;
+            let warm = build_reusing(&code, target.abi, private, declared.as_ref(), Some(&table))?;
+            if (&warm.0, &warm.2) != (&cold.0, &cold.2) {
+                return Err("a body edit did not replay to the cold build".into());
+            }
+            edited += warm.1.reused_sccs;
+            // The host call's declaration claims one scratch register more, or one fewer.
+            if let Some(contract) = &declared {
+                let scratch = if target.words { 8 } else { 3 };
+                let mut other = contract.clone();
+                if let Some(at) = other.writes.iter().position(|&reg| reg == scratch) { other.writes.remove(at); } else { other.writes.push(scratch); }
+                let code = module(&sources)?;
+                let cold = build_reusing(&code, target.abi, private, Some(&other), None)?;
+                let warm = build_reusing(&code, target.abi, private, Some(&other), Some(&table))?;
+                if (&warm.0, &warm.2) != (&cold.0, &cold.2) || warm.1.reanalyzed_sccs == 0 {
+                    return Err("a contract edit did not replay to the cold build".into());
+                }
+                redeclared += 1;
+            }
+            Ok(())
+        };
+        run().map_err(|error| format!("seed={seed:#x} case={index}: {error}"))?;
+    }
+    eprintln!("reuse seed={seed:#x} cases={count}: replayed {replayed}, kept {edited} across body edits, {redeclared} contract edits");
+    assert!(replayed > 0 && edited > 0 && (count < 32 || redeclared > 0));
     Ok(())
 }

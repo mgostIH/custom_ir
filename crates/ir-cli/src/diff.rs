@@ -276,12 +276,15 @@ struct SiteReport<'a> {
     /// The candidates use evidence from a proved receipt (schema V12).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     proved_receipt: bool,
+    /// The candidates rest on a linked library's summary (schema V14).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    linked_library: bool,
     targets: Vec<Target<'a>>,
 }
 
 impl<'a> Site<'a> {
     fn new(record: &'a IndirectRecord, entry: Pc, side: &Side<'a>, compared: CodePtrConditions) -> Self {
-        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt } = record.evidence.conditions;
+        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = record.evidence.conditions;
         Self {
             record,
             position: match (record.source, record.block) {
@@ -299,15 +302,16 @@ impl<'a> Site<'a> {
                 open_call_preservation: compared.open_call_preservation && open_call_preservation,
                 declared_body: compared.declared_body && declared_body,
                 proved_receipt: compared.proved_receipt && proved_receipt,
+                linked_library: compared.linked_library && linked_library,
             },
         }
     }
 
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |site: &Self| {
-            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt } = site.conditions;
+            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = site.conditions;
             (site.position, site.record.kind as u8, site.record.origin as u8, site.record.completeness as u8,
-                site.location, site.record.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt)
+                site.location, site.record.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library)
         };
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
     }
@@ -316,9 +320,9 @@ impl<'a> Site<'a> {
         let r = self.record;
         let mut targets: Vec<_> = self.targets.values().copied().collect();
         targets.sort_unstable_by_key(|t| t.entry);
-        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt } = self.conditions;
+        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library } = self.conditions;
         SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
-            location: self.location, reason: r.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt, targets }
+            location: self.location, reason: r.reason.as_deref(), stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, targets }
     }
 }
 
@@ -333,6 +337,7 @@ impl fmt::Display for SiteReport<'_> {
         if self.open_call_preservation { write!(out, " open-call-preservation")?; }
         if self.declared_body { write!(out, " declared-contract")?; }
         if self.proved_receipt { write!(out, " proved-receipt")?; }
+        if self.linked_library { write!(out, " linked-library")?; }
         write!(out, " targets={}", self.targets.len())?;
         for target in &self.targets { write!(out, " {target}")?; }
         Ok(())
@@ -931,7 +936,8 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
         flags: FunctionSummary::default().flags().map(|(name, _)| before.carries_flag(name) && after.carries_flag(name)),
         site_conditions: CodePtrConditions { stack_frame: site_abi, open_call_preservation: site_abi,
             declared_body: carries_site_declared(before) && carries_site_declared(after),
-            proved_receipt: before.carries_proved_receipts() && after.carries_proved_receipts() },
+            proved_receipt: before.carries_proved_receipts() && after.carries_proved_receipts(),
+            linked_library: before.carries_flag("linked-library") && after.carries_flag("linked-library") },
     };
     Ok(Diff {
         format: "custom-ir-index-diff-v3", before: &before.header, after: &after.header,

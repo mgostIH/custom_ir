@@ -43,7 +43,7 @@ pub const MAX_TABLE_WORDS: u64 = 1024;
 
 /// A memory location: `bytes`-byte cells in one byte order at `base + stride * i` for
 /// `i < count` (`count` `None`: unbounded); `stride` 0 is the single cell at `base`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Location {
     pub base: u64,
     pub stride: u64,
@@ -111,7 +111,7 @@ impl Location {
 }
 
 /// Where an indirect transfer's target comes from.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     /// A single constant in the recovered context; exhaustive only without conditions.
     Constant(Address),
@@ -133,7 +133,7 @@ pub enum Origin {
     Slot { offset: i64, access: Access },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParameterTable {
     pub register: RegId,
     /// Scalar conversion applied to the entry register before address arithmetic.
@@ -168,7 +168,7 @@ impl ParameterTable {
 
 /// Assumptions of a trace, independent of whether the origin was classified or
 /// corroborated. Such a trace never proves an exhaustive set.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Conditions {
     /// An open call preserves the whole modeled value of a callee-saved register.
     pub open_call_preservation: bool,
@@ -183,7 +183,7 @@ impl Conditions {
 }
 
 /// How a site turns a target value into a machine address.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum Transfer {
     /// A direct call of the trampoline at this entry, which transfers through its register.
     Trampoline(Address),
@@ -193,7 +193,7 @@ pub enum Transfer {
 
 /// One indirect call: a `call` with a computed target, or a direct call of a register
 /// trampoline, whose target is that register's value at the call.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IndirectSite {
     pub block: BlockId,
     /// `None`: a computed call whose execution context is not a proved constant.
@@ -219,7 +219,7 @@ impl IndirectSite {
 
 /// Project the low `from` bits, then sign or zero extend to `to` bits.
 /// When the widths are equal this also represents a low-bit truncation.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Extension {
     pub signed: bool,
     pub from: Width,
@@ -240,7 +240,7 @@ impl Extension {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Facts {
     pub sites: Vec<IndirectSite>,
     /// Raw code-pointer values stored as constants to memory.
@@ -258,7 +258,7 @@ pub struct Facts {
     pub table_arguments: Vec<(Address, RegId, u64)>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParameterStore {
     pub site: Site,
     pub location: Location,
@@ -313,13 +313,31 @@ impl value::Returns for SiteReturns<'_, '_> {
 pub struct Evaluations<'t> {
     trampolines: &'t BTreeMap<Address, Trampoline>,
     memo: RefCell<HashMap<(Address, u64), Option<Address>>>,
+    initial: usize,
     budget: Cell<usize>,
     refused: Cell<usize>,
+    /// The distinct pairs looked up since [`Self::watch`], memoized or not.
+    watched: RefCell<Option<std::collections::HashSet<(Address, u64)>>>,
 }
 
 impl<'t> Evaluations<'t> {
     pub fn new(trampolines: &'t BTreeMap<Address, Trampoline>, budget: usize) -> Self {
-        Self { trampolines, memo: RefCell::default(), budget: Cell::new(budget), refused: Cell::new(0) }
+        Self { trampolines, memo: RefCell::default(), initial: budget, budget: Cell::new(budget), refused: Cell::new(0), watched: RefCell::default() }
+    }
+
+    /// Start counting the distinct pairs looked up, whether or not they were memoized.
+    pub fn watch(&self) {
+        *self.watched.borrow_mut() = Some(Default::default());
+    }
+
+    /// Stop counting: the distinct pairs looked up since [`Self::watch`].
+    pub fn watched(&self) -> usize {
+        self.watched.borrow_mut().take().map_or(0, |pairs| pairs.len())
+    }
+
+    /// The budget spent so far: one per evaluation performed.
+    pub fn spent(&self) -> usize {
+        self.initial - self.budget.get()
     }
 
     pub fn get(&self, at: &Address) -> Option<&'t Trampoline> {
@@ -328,6 +346,9 @@ impl<'t> Evaluations<'t> {
 
     /// Where the trampoline at `at` transfers when its register holds `value`.
     pub fn target(&self, at: Address, value: u64) -> Option<Address> {
+        if let Some(pairs) = self.watched.borrow_mut().as_mut() {
+            pairs.insert((at, value));
+        }
         if let Some(&known) = self.memo.borrow().get(&(at, value)) {
             return known;
         }

@@ -109,13 +109,17 @@ impl ParameterSeeds {
 }
 
 /// One function's facts and the source PC of each indirect site.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Collected {
     pub facts: Facts,
+    #[serde(with = "super::reuse::pairs")]
     pub sources: BTreeMap<BlockId, Pc>,
+    #[serde(with = "super::reuse::pairs")]
     pub writer_sources: BTreeMap<Site, Pc>,
     pub discovery: Discovered,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct DiscoveredJump {
     block: Option<BlockId>,
     residual: Option<BlockId>,
@@ -125,11 +129,12 @@ struct DiscoveredJump {
     targets: BTreeSet<Address>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Discovered {
     jumps: Vec<DiscoveredJump>,
     folded_calls: Vec<(BlockId, Address)>,
     // The value records whether the target belongs to discovery's exhaustive projection.
+    #[serde(with = "super::reuse::nested_pairs")]
     calls: BTreeMap<BlockId, BTreeMap<Address, bool>>,
 }
 
@@ -311,6 +316,7 @@ fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
     into.stack_frame |= from.stack_frame;
     into.declared_body |= from.declared_body;
     into.proved_receipt |= from.proved_receipt;
+    into.linked_library |= from.linked_library;
 }
 
 /// The `indirect:*` edges of every function, and the profile counts.

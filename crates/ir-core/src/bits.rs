@@ -3,8 +3,21 @@ use std::fmt;
 use num_bigint::BigUint;
 
 /// The positive bit width of a bitvector.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
 pub struct Width(u16);
+
+impl TryFrom<u16> for Width {
+    type Error = String;
+
+    fn try_from(bits: u16) -> Result<Self, String> {
+        Self::new(bits).ok_or_else(|| "a bit width is positive".into())
+    }
+}
+
+impl From<Width> for u16 {
+    fn from(width: Width) -> u16 { width.0 }
+}
 
 impl Width {
     pub const B1: Self = Self(1);

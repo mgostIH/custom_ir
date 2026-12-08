@@ -4,7 +4,8 @@ pub use crate::fp::*;
 
 macro_rules! id {
     ($name:ident, $ty:ty) => {
-        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+        #[serde(transparent)]
         pub struct $name(pub $ty);
     };
 }
@@ -55,14 +56,14 @@ impl Binary {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Endian {
     Little,
     Big,
 }
 
 /// Minimum required alignment in bytes. Width is the accessed data width, not the address width.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Access {
     pub width: Width,
     pub endian: Endian,

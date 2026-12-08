@@ -60,6 +60,9 @@ pub struct Index {
     /// What this image exports to others, with summaries for linking (V14,
     /// `--index-exports`).
     pub exports: Option<ExportTable>,
+    /// What each component of the build left behind, for a later build to
+    /// replay (V14, `--index-reusable`, `--reuse-index`).
+    pub reuse: Option<ReuseTable>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -596,10 +599,14 @@ pub struct CodePtrConditions {
     /// A contribution was found using a receipt proved against the lifted code (schema V12).
     #[serde(default, skip_serializing_if = "is_false")]
     pub proved_receipt: bool,
+    /// A contribution was found in a row resting on another image's
+    /// exported summary (schema V14).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linked_library: bool,
 }
 
 impl CodePtrConditions {
-    pub fn is_empty(&self) -> bool { !self.abi() && !self.declared_body && !self.proved_receipt }
+    pub fn is_empty(&self) -> bool { !self.abi() && !self.declared_body && !self.proved_receipt && !self.linked_library }
 
     /// Conditional on the ABI: these make an edge `indirect:abi`.
     pub fn abi(&self) -> bool { self.open_call_preservation || self.stack_frame }
@@ -620,6 +627,10 @@ impl std::fmt::Display for CodePtrConditions {
         if self.proved_receipt {
             if self.abi() || self.declared_body { out.write_str("; ")?; }
             out.write_str("proved-receipt (found in a row using a proved receipt)")?;
+        }
+        if self.linked_library {
+            if self.abi() || self.declared_body || self.proved_receipt { out.write_str("; ")?; }
+            out.write_str("linked-library (found in a row resting on a linked library's summary)")?;
         }
         Ok(())
     }
@@ -1133,7 +1144,7 @@ const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Record<H, A, O, F, E> {
+enum Record<H, A, O, F, E, C> {
     Header { version: u32, header: H, annotations: A },
     Object { data: O },
     Function { data: F },
@@ -1142,6 +1153,11 @@ enum Record<H, A, O, F, E> {
     Exports { image: (u64, u64), symbols: usize },
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
+    /// Reuse records (V14), after the export table: the fingerprint they
+    /// hold under, and how many `component` records follow.
+    Reuse { fingerprint: String, evicted: bool, evaluations_refused: bool, components: usize },
+    /// One component's record (V14), after the `reuse` head.
+    Component { data: C },
     End {
         objects: usize,
         functions: usize,
@@ -1182,6 +1198,24 @@ pub struct Export {
     pub summary: Option<ir_analysis::effects::ExportSummary>,
 }
 
+/// What each component of a build left behind (`--index-reusable`), for a
+/// later build to replay in place of analyzing it (`--reuse-index`). The
+/// records hold only for a build under the same `fingerprint` of the tool
+/// and its global contracts; each names the digest of its inputs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReuseTable {
+    pub fingerprint: String,
+    /// The build that wrote the records evicted type variants (see
+    /// [`whole::Products::evicted`]).
+    pub evicted: bool,
+    /// The build that wrote the records ran out of trampoline evaluations
+    /// (see [`whole::Products::evaluations_refused`]).
+    pub evaluations_refused: bool,
+    /// Callees first.
+    pub components: Vec<whole::SccRecord>,
+}
+
 impl ExportTable {
     fn validate(&self) -> Result<(), String> {
         let (start, end) = self.image;
@@ -1203,8 +1237,8 @@ impl ExportTable {
     }
 }
 
-type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export>;
+type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord>;
 
 fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row: BorrowedRecord<'_>) -> Result<(), String> {
     buffer.clear();
@@ -1424,6 +1458,7 @@ impl Index {
             annotations: self.annotations.clone(),
             version: self.version,
             exports: self.exports.clone(),
+            reuse: self.reuse.clone(),
         })
     }
 
@@ -1443,7 +1478,8 @@ impl Index {
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         let exports = self.exports.as_ref().map_or(0, |table| table.symbols.len() + 1);
-        if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports) > MAX_INDEX_RECORDS - 2 {
+        let components = self.reuse.as_ref().map_or(0, |table| table.components.len() + 1);
+        if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components) > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
         if self.header.contracts.iter().any(|c| c == whole::LEGACY_PRIVATE_STACK_VALUE_CONTRACT) {
@@ -1493,6 +1529,18 @@ impl Index {
                     &bare
                 };
                 record(&mut out, &mut buffer, &mut remaining, Record::Export { data })?;
+            }
+        }
+        if let Some(table) = &self.reuse {
+            // A component too large for a record is left out: a later build
+            // analyzes it again.
+            let fits: Vec<&whole::SccRecord> = table.components.iter().filter(|&data| {
+                let row: BorrowedRecord<'_> = Record::Component { data };
+                serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
+            }).collect();
+            record(&mut out, &mut buffer, &mut remaining, Record::Reuse { fingerprint: table.fingerprint.clone(), evicted: table.evicted, evaluations_refused: table.evaluations_refused, components: fits.len() })?;
+            for data in fits {
+                record(&mut out, &mut buffer, &mut remaining, Record::Component { data })?;
             }
         }
         // Markers moved off oversize rows never compete with the rows for bytes.
@@ -1596,8 +1644,9 @@ impl Index {
             return Err(format!("unsupported index version {version} (expected {OLDEST_READABLE} to {VERSION})"));
         }
         let mut index = Self { header, annotations, version, ..Self::default() };
-        // How many export records the table's head announces.
-        let mut exports = 0;
+        // How many export and component records the heads announce.
+        let (mut exports, mut components) = (0, 0);
+        let mut reused_digests = BTreeSet::new();
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
                 return Err("missing index trailer".into());
@@ -1627,9 +1676,30 @@ impl Index {
                     }
                     table.symbols.push(data);
                 }
+                Record::Reuse { fingerprint, evicted, evaluations_refused, components: announced } => {
+                    within_rows(remaining)?;
+                    if version < LINKED_LIBRARIES || index.reuse.is_some() {
+                        return Err(format!("index version {version} cannot carry reuse records, or carries two tables"));
+                    }
+                    components = announced;
+                    index.reuse = Some(ReuseTable { fingerprint, evicted, evaluations_refused, components: Vec::new() });
+                }
+                Record::Component { data } => {
+                    within_rows(remaining)?;
+                    let table = index.reuse.as_mut().ok_or("a component record precedes its table's head")?;
+                    if table.components.len() == components {
+                        return Err("more component records than the table's head announces".into());
+                    }
+                    data.validate()?;
+                    if !reused_digests.insert(data.digest.clone()) {
+                        return Err(format!("two component records share the digest {}", data.digest));
+                    }
+                    table.components.push(data);
+                }
                 Record::End { objects, functions, delegation_truncated } => {
                     if objects != index.objects.len() || functions != index.functions.len()
                         || index.exports.as_ref().is_some_and(|table| table.symbols.len() != exports)
+                        || index.reuse.as_ref().is_some_and(|table| table.components.len() != components)
                     {
                         return Err("index trailer counts do not match records".into());
                     }
@@ -1760,7 +1830,11 @@ impl Index {
             {
                 return Err(format!("index version {version} cannot carry proved-receipt marks"));
             }
-            if function.linked_library && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT)) {
+            let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
+                || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
+            if (function.linked_library || linked_evidence)
+                && (version < LINKED_LIBRARIES || !header.contracts.iter().any(|c| c == whole::LINKED_LIBRARY_CONTRACT))
+            {
                 return Err(format!("linked-library mark on {} in index version {version} or without the linked-library contract", function.entry));
             }
             if function.proved_receipt_here && !function.proved_receipt {

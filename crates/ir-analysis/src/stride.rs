@@ -14,7 +14,7 @@ pub enum IndexKind {
 }
 
 /// Exact arithmetic for an observed indexed effective address.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum AddressArithmetic {
     /// `base + offset + stride * index` modulo the address width.
     #[default]

@@ -56,6 +56,9 @@ pub const USAGE: &str = concat!(
     --index-private-stack-values  Assume aligned byte RAM for private stack selector loads: in guarded L2, and in\n                                \
     callee effect summaries for call-site constants or ranges (their users: guarded-effects)\n  \
     --profile-out FILE            Separate timing profile, never part of index identity\n  \
+    --index-reusable              Also record what each SCC's analysis left behind, for --reuse-index\n  \
+    --reuse-index FILE            Replay FILE's records for SCCs whose inputs digest the same (records too);\n                                \
+    the index is the one the same build without FILE writes\n  \
     --query-index FILE            Query an existing snapshot, without lifting or loading a ROM\n",
     query_usage!(),
 );
@@ -158,6 +161,18 @@ pub struct IndexOptions {
     max_depth: Option<usize>,
     /// `--format json` with a query that supports structured output.
     json: bool,
+    /// `--index-reusable`: record what each component leaves behind.
+    reusable: bool,
+    /// `--reuse-index FILE`: an earlier build's records to replay.
+    reuse_index: Option<PathBuf>,
+}
+
+/// The records a build writes and the earlier ones it may replay.
+pub struct Reuse {
+    /// The tool and global contracts the records hold under, when the build records any.
+    pub fingerprint: Option<String>,
+    /// The earlier build's records (`--reuse-index`).
+    pub old: Option<crate::ReuseTable>,
 }
 
 /// Microseconds in image admission, per-instruction lifting and linking/canonicalization.
@@ -186,6 +201,40 @@ impl IndexOptions {
             frame_contract: frame, sample_memory: self.profile_out.is_some(), private_stack_values: self.private_stack_values,
             ..Default::default()
         })
+    }
+
+    /// The fingerprint reuse records hold under: this executable file (its
+    /// path, length, modification time and file identity: a rebuilt tool is
+    /// another one), the header's ISA, ABI and view, and its contracts other
+    /// than the image's `origin` line and the lines naming per-function
+    /// declarations, receipts or linked libraries, whose content the
+    /// component digests cover. The earlier index's records, if any, come
+    /// with it.
+    pub fn reuse(&self, header: &crate::Header, origin: &str) -> Result<Reuse, String> {
+        let contracts = &header.contracts;
+        if !self.reusable && self.reuse_index.is_none() {
+            return Ok(Reuse { fingerprint: None, old: None });
+        }
+        let exe = std::env::current_exe().and_then(|exe| exe.canonicalize()).map_err(|e| format!("reuse fingerprint: {e}"))?;
+        let meta = fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|time| time.as_nanos());
+        #[cfg(unix)]
+        let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
+        #[cfg(not(unix))]
+        let file = ();
+        let mut text = format!("{} {} {modified:?} {file:?}\n{} {} {}", exe.display(), meta.len(), header.isa, header.abi, header.view);
+        let per_function = [crate::whole::DECLARED_BODY_PREFIX, crate::whole::PROVED_RECEIPT_PREFIX, crate::whole::LINKED_LIBRARY_PREFIX];
+        for contract in contracts.iter().filter(|line| *line != origin && !per_function.iter().any(|prefix| line.starts_with(prefix))) {
+            text.push('\n');
+            text.push_str(contract);
+        }
+        let fingerprint = arch_common::image_sha1(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        let old = self.reuse_index.as_ref().map(|file| {
+            let index = Index::read(BufReader::new(File::open(file).map_err(|e| format!("{}: {e}", file.display()))?))
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --index-reusable)", file.display()))
+        }).transpose()?;
+        Ok(Reuse { fingerprint: Some(fingerprint), old })
     }
 
     /// Leave architecture-specific arguments intact, including non-UTF8 ROM paths.
@@ -219,11 +268,17 @@ impl IndexOptions {
                         return Err("repeated --index-private-stack-values".into());
                     }
                 }
-                "--project" | "--index-out" | "--profile-out" | "--query-index" => {
+                "--index-reusable" => {
+                    if std::mem::replace(&mut result.reusable, true) {
+                        return Err("repeated --index-reusable".into());
+                    }
+                }
+                "--project" | "--index-out" | "--profile-out" | "--query-index" | "--reuse-index" => {
                     let slot = match flag {
                         "--project" => &mut result.project,
                         "--index-out" => &mut result.index_out,
                         "--profile-out" => &mut result.profile_out,
+                        "--reuse-index" => &mut result.reuse_index,
                         _ => &mut result.query_index,
                     };
                     if slot.replace(value()?.into()).is_some() {
@@ -310,6 +365,9 @@ impl IndexOptions {
         }
         if !build && result.profile_out.is_some() {
             return Err("--profile-out requires --index-all".into());
+        }
+        if !build && (result.reusable || result.reuse_index.is_some()) {
+            return Err("--index-reusable and --reuse-index require --index-all".into());
         }
         if result.query_index.is_some() {
             // An index query has one display option of its own: the format.

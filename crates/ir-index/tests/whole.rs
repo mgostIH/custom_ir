@@ -2878,7 +2878,7 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
     let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
     let (_, _, mut summaries) = whole::build_exporting(&BTreeMap::from([named(CALLEE, "library")]), &AAPCS, &[],
         Limits::default(), options, |entry| root(entry, &[(CALLEE, LIBRARY)]))?;
-    let exported = summaries.remove(&at(CALLEE)).ok_or("no export summary")?;
+    let exported = summaries.exports.remove(&at(CALLEE)).ok_or("no export summary")?;
     // The summary travels in the library's index unchanged.
     let index = Index {
         header: Header { sha1: "ab".repeat(20), isa: "gba".into(), abi: "aapcs".into(), view: "canonical".into(), contracts: Vec::new() },
@@ -2916,5 +2916,118 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
         Limits::default(), options, |entry| root(entry, &[(MAIN, LINKED_HOST), (CALLEE, LIBRARY)]))
         .err().ok_or("a resident function at a linked address was accepted")?;
     assert!(error.contains("linked"), "{error}");
+
+    // A word at the image's last two bytes and the next two neither moves
+    // nor stays whole: the importer cannot place it.
+    let straddle = "fn @straddle() -> () {\nentry:\n    write_mem[bv32, le, align=1] 0x03001ffe:bv32, 1:bv32\n    ret\n}";
+    let exports = BTreeSet::from([at(CALLEE)]);
+    let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
+    let (_, _, mut products) = whole::build_exporting(&BTreeMap::from([named(CALLEE, "straddle")]), &AAPCS, &[],
+        Limits::default(), options, |entry| root(entry, &[(CALLEE, straddle)]))?;
+    let (effects, _) = products.exports.remove(&at(CALLEE)).ok_or("no export summary")?.import(&[placement])?;
+    assert!(effects.unknown_memory_write && effects.memory_writes.is_empty(), "{effects:?}");
+
+    // What a caller resting on a linked summary passes is not evidence its
+    // callee's row can state the premise of: it is withheld.
+    let passing = "fn @host() -> () {\nentry:\n    call 0:bv32, 8192:bv32, back\nback:\n    write_reg[1, bv32] 5:bv32\n    \
+        call 0:bv32, 12288:bv32, done\ndone:\n    ret\n}";
+    let leaf = "fn @leaf() -> () {\nentry:\n    %k: bv32 = read_reg[1, bv32]\n    write_reg[0, bv32] %k\n    ret\n}";
+    let options = whole::BuildOptions { linked: Some(&linked), ..Default::default() };
+    let (functions, _) = whole::build_with_options(&BTreeMap::from([named(MAIN, "host"), named(OTHER, "leaf")]), &AAPCS, &[],
+        Limits::default(), options, |entry| root(entry, &[(MAIN, passing), (OTHER, leaf)]))?;
+    let callee = summary(&functions, OTHER);
+    assert!(summary(&functions, MAIN).linked_library && !callee.linked_library, "{functions:?}");
+    assert!(callee.caller_arguments.is_empty() && callee.caller_dead.is_empty(), "{callee:?}");
+    Ok(())
+}
+
+/// Two independent call chains into a library (A1 -> A2 -> X, B1 -> B2 -> Y)
+/// and a leaf C. X and Y are bound to the library's export summaries.
+fn reuse_host(c_returns: u32) -> Vec<(u64, String)> {
+    let call = |name: &str, target: u64| format!("fn @{name}() -> () {{\nentry:\n    call 0:bv32, {target}:bv32, back\nback:\n    ret\n}}");
+    vec![
+        (0x1000, call("a1", 0x1100)), (0x1100, call("a2", 0x9000)),
+        (0x2000, call("b1", 0x2100)), (0x2100, call("b2", 0x9100)),
+        (0x3000, format!("fn @c() -> () {{\nentry:\n    write_reg[0, bv32] {c_returns}:bv32\n    ret\n}}")),
+    ]
+}
+
+/// Library functions X and Y: each writes through its argument and returns a constant.
+fn reuse_library(x_returns: u32) -> Result<whole::ExportSummaries, String> {
+    let leaf = |name: &str, value: u32| format!("fn @{name}() -> () {{\nentry:\n    %p: bv32 = read_reg[0, bv32]\n    \
+        write_mem[bv32, le, align=4] %p, 1:bv32\n    write_reg[0, bv32] {value}:bv32\n    ret\n}}");
+    let programs = [(0x5000, leaf("x", x_returns)), (0x5100, leaf("y", 7))];
+    let programs: Vec<(u64, &str)> = programs.iter().map(|(pc, text)| (*pc, text.as_str())).collect();
+    let exports = BTreeSet::from([at(0x5000), at(0x5100)]);
+    let options = whole::BuildOptions { exports: Some(&exports), ..Default::default() };
+    let entries = BTreeMap::from([named(0x5000, "x"), named(0x5100, "y")]);
+    Ok(whole::build_exporting(&entries, &AAPCS, &[], Limits::default(), options, |entry| root(entry, &programs))?.2.exports)
+}
+
+type Reused = (Vec<FunctionSummary>, whole::RunProfile, Vec<whole::SccRecord>);
+
+fn reuse_build(host: &[(u64, String)], library: &whole::ExportSummaries, declared: Option<&BTreeMap<Address, ir_core::ast::Function>>,
+    reuse: Option<&ir_index::ReuseTable>) -> Result<Reused, String> {
+    use ir_analysis::effects::Placement;
+    let placement = Placement { start: 0x0300_0000, end: 0x0300_1000, window: 0x0300_0000 };
+    let linked = BTreeMap::from([(at(0x9000), (library[&at(0x5000)].clone(), vec![placement])),
+        (at(0x9100), (library[&at(0x5100)].clone(), vec![placement]))]);
+    let programs: Vec<(u64, &str)> = host.iter().map(|(pc, text)| (*pc, text.as_str())).collect();
+    let entries: BTreeMap<_, _> = host.iter().map(|(pc, _)| named(*pc, &format!("f{pc:x}"))).collect();
+    let options = whole::BuildOptions { linked: Some(&linked), declared, reusable: Some("test"), reuse, ..Default::default() };
+    let (rows, profile, products) = whole::build_products(&entries, &AAPCS, &[], Limits::default(), options, None, |entry| root(entry, &programs))?;
+    Ok((rows, profile, products.components))
+}
+
+/// A build replaying an earlier one's records gives the rows and records a
+/// build without them gives, analyzing only what changed and its callees.
+#[test]
+fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), String> {
+    let table = |records: &[whole::SccRecord]| ir_index::ReuseTable { fingerprint: "test".into(), evicted: false, evaluations_refused: false, components: records.to_vec() };
+    let (v1, v2) = (reuse_library(1)?, reuse_library(2)?);
+    let host = reuse_host(5);
+    let (rows, profile, records) = reuse_build(&host, &v1, None, None)?;
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, records.len()), (0, 5, 5));
+    let old = table(&records);
+
+    // Unchanged: every component replays.
+    let (again, profile, replayed) = reuse_build(&host, &v1, None, Some(&old))?;
+    assert_eq!((again, replayed), (rows.clone(), records.clone()));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (5, 0, false));
+
+    // A library export changes: the chain calling it is analyzed again.
+    let swapped = reuse_build(&host, &v2, None, None)?;
+    assert_ne!(swapped.0, rows, "the swapped export must show in the rows");
+    let (again, profile, replayed) = reuse_build(&host, &v2, None, Some(&old))?;
+    assert_eq!((&again, &replayed), (&swapped.0, &swapped.2));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (3, 2));
+
+    // One body changes: it alone, as nothing calls it.
+    let edited = reuse_host(6);
+    let cold = reuse_build(&edited, &v1, None, None)?;
+    let (again, profile, replayed) = reuse_build(&edited, &v1, None, Some(&old))?;
+    assert_eq!((&again, &replayed), (&cold.0, &cold.2));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (4, 1));
+
+    // A declared body replaces one, then another declaration replaces it.
+    let body = |value: u32| parse(&format!("fn @c() -> () {{\nentry:\n    write_reg[0, bv32] {value}:bv32\n    ret\n}}"));
+    let first = BTreeMap::from([(at(0x3000), body(8)?)]);
+    let second = BTreeMap::from([(at(0x3000), body(9)?)]);
+    let declared = reuse_build(&host, &v1, Some(&first), None)?;
+    let redeclared = reuse_build(&host, &v1, Some(&second), None)?;
+    let (again, profile, replayed) = reuse_build(&host, &v1, Some(&second), Some(&table(&declared.2)))?;
+    assert_eq!((&again, &replayed), (&redeclared.0, &redeclared.2));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (4, 1));
+
+    // Control: records whose digests ignored the library would replay the
+    // chain as it was, and the result is not the cold build's.
+    let stale: Vec<_> = records.iter().zip(&swapped.2).map(|(old, new)| {
+        let mut record = old.clone();
+        record.digest.clone_from(&new.digest);
+        record
+    }).collect();
+    let (again, profile, _) = reuse_build(&host, &v2, None, Some(&table(&stale)))?;
+    assert_eq!(profile.reanalyzed_sccs, 0);
+    assert_ne!(again, swapped.0);
     Ok(())
 }

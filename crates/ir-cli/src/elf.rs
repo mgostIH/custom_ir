@@ -412,15 +412,19 @@ impl Executable {
                     | SymbolKind::Label | SymbolKind::Tls | _ => {}
             }
         }
-        // Functions other objects may bind to: defined dynamic symbols in code.
+        // Functions other objects may bind to: defined dynamic symbols in
+        // code. A name defined at two addresses (two symbol versions) is
+        // left out: an import by that name does not say which it binds.
+        let mut versioned = BTreeSet::new();
         for symbol in file.dynamic_symbols() {
             if symbol.is_undefined() || symbol.scope() != SymbolScope::Dynamic || symbol.kind() != SymbolKind::Text { continue; }
             let name = symbol.name().map_err(|e| format!("symbol name: {e}"))?;
             let at = self.base.wrapping_add(symbol.address());
-            if !name.is_empty() && self.code_end(at).is_some() {
-                self.exports.insert(name.to_owned(), at);
+            if !name.is_empty() && self.code_end(at).is_some() && self.exports.insert(name.to_owned(), at).is_some_and(|other| other != at) {
+                versioned.insert(name.to_owned());
             }
         }
+        self.exports.retain(|name, _| !versioned.contains(name));
         self.objects = objects.into_iter().map(|((base, size), name)| ir_index::ObjectName { base, size, name })
             .chain(self.imports.iter().map(|(&base, name)| ir_index::ObjectName { base, size: 0, name: name.clone() }))
             .collect();

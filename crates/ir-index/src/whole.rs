@@ -3,6 +3,8 @@ mod cache;
 mod codeptr;
 pub use codeptr::IndirectProfile;
 mod record;
+mod reuse;
+pub use reuse::SccRecord;
 #[cfg(test)]
 mod tests;
 
@@ -124,6 +126,14 @@ impl VariantCache {
 pub struct RunProfile {
     /// Indirect call sites and their code-pointer evidence (see `whole::codeptr`).
     pub indirect: codeptr::IndirectProfile,
+    /// Components an earlier build's records stood in for (`--reuse-index`).
+    pub reused_sccs: usize,
+    /// Components analyzed in this build.
+    pub reanalyzed_sccs: usize,
+    /// The records could not be used without risking another result than a
+    /// build without them gives, which this build then was: the earlier
+    /// build evicted type variants, or this one would have.
+    pub reuse_fallback: bool,
     pub discovery_lift_us: u64,
     pub abstract_analysis_us: u64,
     pub retypd_us: u64,
@@ -361,6 +371,8 @@ struct CatalogEntry {
     code_discovery: codeptr::Discovered,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
+    /// SHA-1 of the canonical body and its provenance, where reuse needs it.
+    content: Option<String>,
 }
 
 impl CatalogEntry {
@@ -380,6 +392,7 @@ impl CatalogEntry {
             code: None,
             code_discovery: codeptr::Discovered::default(),
             dead: BTreeSet::new(),
+            content: None,
         }
     }
 
@@ -485,6 +498,7 @@ fn collect_catalog(
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
+    digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
@@ -548,6 +562,9 @@ fn collect_catalog(
             Ok(found) => {
                 item.catalog(entry, &found, limits.max_blocks_per_function, guarded.abi);
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+                    if digests {
+                        item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
+                    }
                     item.canonical = cache.store(f, found.provenance.get(&entry));
                     if item.canonical.is_none() {
                         let start = Instant::now();
@@ -610,7 +627,8 @@ fn collect_catalog(
     (catalog, rejected_seeds, seeded)
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CallerUse {
     observed: BTreeSet<u16>,
     known: bool,
@@ -623,6 +641,17 @@ struct CallerUse {
     declared: bool,
     /// A known caller rests on a proof receipt.
     proved_receipt: bool,
+}
+
+impl CallerUse {
+    fn merge(&mut self, other: &Self) {
+        self.observed.extend(&other.observed);
+        self.known |= other.known;
+        self.incomplete |= other.incomplete;
+        self.unobserved |= other.unobserved;
+        self.declared |= other.declared;
+        self.proved_receipt |= other.proved_receipt;
+    }
 }
 
 type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
@@ -853,7 +882,9 @@ impl LinkedLibrary {
         let (start, end) = rest.split_once("..").ok_or_else(malformed)?;
         let hex = |text: &str| text.strip_prefix("0x").and_then(|digits| u64::from_str_radix(digits, 16).ok()).ok_or_else(malformed);
         let placement = effects::Placement { start: hex(start)?, end: hex(end)?, window: hex(window)? };
-        if name.is_empty() || sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) || placement.start >= placement.end {
+        if name.is_empty() || sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) || placement.start >= placement.end
+            || placement.window.checked_add(placement.end - placement.start).is_none()
+        {
             return Err(malformed());
         }
         Ok(Self { name: name.into(), sha1: sha1.into(), bound: bound.parse().map_err(|_| malformed())?, placement })
@@ -891,6 +922,12 @@ pub struct BuildOptions<'a> {
     /// Functions other images may call ([`build_exporting`]): their
     /// summaries are kept to the end of the build.
     pub exports: Option<&'a BTreeSet<Address>>,
+    /// Record what each component leaves behind ([`Products::components`]),
+    /// under this fingerprint of the tool and the build's global contracts.
+    pub reusable: Option<&'a str>,
+    /// An earlier build's records: a component whose digest one holds is not
+    /// analyzed again (see `reuse`). Implies recording under its fingerprint.
+    pub reuse: Option<&'a crate::ReuseTable>,
 }
 
 /// Analyze immutable canonical inputs. An admitted body may be served from
@@ -909,9 +946,30 @@ pub fn build_with_options(
 /// The summary each exported function gives callers in other images, by entry.
 pub type ExportSummaries = BTreeMap<Address, effects::ExportSummary>;
 
-/// [`build_with_options`], also giving the summary each function of
-/// `options.exports` exports to callers in other images (none for a failed
-/// row, or one resting on a declared or receipt body).
+/// What a build gives besides its rows.
+#[derive(Debug, Default)]
+pub struct Products {
+    /// The summary each function of `options.exports` exports to callers in
+    /// other images (none for a failed row, or one resting on a declared or
+    /// receipt body).
+    pub exports: ExportSummaries,
+    /// What each component left behind, callees first, with
+    /// `options.reusable` or `options.reuse`.
+    pub components: Vec<SccRecord>,
+    /// The rows rest on evicted type variants: which variants a call found
+    /// resident depends on more than each component's inputs, so a later
+    /// build replays these records only where it analyzes nothing.
+    pub evicted: bool,
+    /// The build ran out of trampoline evaluations: its code-pointer facts
+    /// rest on the order it spent them in, so none of its records replay.
+    pub evaluations_refused: bool,
+}
+
+/// Set when a build with an earlier build's records cannot rule out that a
+/// build without them would evict a type variant, so would differ.
+const REUSE_FALLBACK: &str = "reuse: a build without the records might evict type variants";
+
+/// [`build_with_options`], also giving its [`Products`].
 pub fn build_exporting(
     entries: &BTreeMap<Address, String>,
     abi: &Abi<'_>,
@@ -919,10 +977,38 @@ pub fn build_exporting(
     limits: Limits,
     options: BuildOptions<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile, ExportSummaries), String> {
-    let mut exported = BTreeMap::new();
-    let (rows, profile) = build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, Some(&mut exported), load)?;
-    Ok((rows, profile, exported))
+) -> Result<(Vec<FunctionSummary>, RunProfile, Products), String> {
+    build_products(entries, abi, readonly, limits, options, None, load)
+}
+
+/// [`build_exporting`], with [`build_with_parameter_table_seeds`]'s wave of
+/// parameter-table roots where `seed_code` is given. With `options.reuse`,
+/// the rows and records are those the same build without it gives: where
+/// that cannot be guaranteed, it is that build.
+pub fn build_products(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
+    readonly: &[(u64, &[u8])],
+    limits: Limits,
+    options: BuildOptions<'_>,
+    seed_code: Option<&dyn Fn(Address) -> bool>,
+    mut load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<(Vec<FunctionSummary>, RunProfile, Products), String> {
+    if seed_code.is_some() && readonly.is_empty() {
+        return Err("parameter-table seeding requires admitted immutable data".into());
+    }
+    let mut products = Products::default();
+    match build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), seed_code, None, Some(&mut products), &mut load) {
+        Err(error) if error == REUSE_FALLBACK => {
+            let fingerprint = options.reuse.map(|table| table.fingerprint.as_str());
+            let cold = BuildOptions { reuse: None, reusable: options.reusable.or(fingerprint), ..options };
+            let mut products = Products::default();
+            let (rows, mut profile) = build_cached(entries, abi, readonly, limits, cold, cache::Cache::new(options.cache), seed_code, None, Some(&mut products), &mut load)?;
+            profile.reuse_fallback = true;
+            Ok((rows, profile, products))
+        }
+        built => built.map(|(rows, profile)| (rows, profile, products)),
+    }
 }
 
 /// Receives an analyzed function and the effect summary its row is recorded from.
@@ -973,10 +1059,12 @@ fn build_cached(
     mut cache: cache::Cache,
     seed_code: Option<&dyn Fn(Address) -> bool>,
     mut audit: Option<&mut Audit<'_>>,
-    mut exported: Option<&mut ExportSummaries>,
+    mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, exports, max_region_nodes, cache: _ } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, proved, linked, exports, max_region_nodes, reusable, reuse, cache: _ } = options;
+    // Records of what each component leaves behind, under this fingerprint.
+    let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
     let declared_body = |entry: &Address| declared.and_then(|bodies| bodies.get(entry));
     let proved_body = |entry: &Address| proved.filter(|_| declared_body(entry).is_none()).and_then(|bodies| bodies.get(entry));
@@ -1006,7 +1094,7 @@ fn build_cached(
     let mut planning = Planning::default();
     let seed_code = seed_code.map(|in_code| (frame_contract, in_code));
     let (catalog, rejected_seeds, seeded) =
-        collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded, &mut planning, seed_code);
+        collect_catalog(entries, limits, &mut load, &mut peaks, &mut cache, guarded, &mut planning, seed_code, fingerprint.is_some());
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -1113,6 +1201,83 @@ fn build_cached(
         });
     let unplanned: Vec<bool> = hints.iter().map(|hints| !hints.planned()).collect();
     drop(hints);
+    // Content digests of the components, callees first (see `reuse`).
+    let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
+        members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
+    }).collect();
+    let digests = match fingerprint {
+        Some(fingerprint) => {
+            use std::fmt::Write as _;
+            let mut global = format!("{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n").into_bytes();
+            // The calling convention, beyond what the fingerprint names.
+            global.extend(format!("{:?} {:?} {} {} {} {:?} {:?} {:?} {:?}\n", abi.stack_pointer, abi.program_counter, abi.stack_alignment,
+                abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.args, abi.results, abi.callee_saved).into_bytes());
+            for (base, data) in readonly {
+                global.extend(base.to_le_bytes());
+                global.extend((data.len() as u64).to_le_bytes());
+                global.extend_from_slice(data);
+            }
+            global.extend(format!("{addresses:?}\n{rejected_seeds:?} {seeded}\n{trampolines:?}\n{dead_transfers:?}\n").into_bytes());
+            let global = reuse::hex_sha1(&global);
+            let mut digests: Vec<String> = Vec::with_capacity(components.len());
+            for (id, members) in components.iter().enumerate() {
+                let mut text = format!("{global}\n");
+                let mut sorted = members.clone();
+                sorted.sort_unstable();
+                for &i in &sorted {
+                    let (a, item) = (addresses[i], &catalog[i]);
+                    let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
+                    let located: Vec<_> = item.edges.iter().map(|edge| (edge.site, &edge.wire)).collect();
+                    // The variants its callers' plan admits: callers that share a
+                    // callee compete for them, so they are part of what it exports.
+                    let admitted: Vec<Key> = demands[i].keys().collect();
+                    let _ = writeln!(text, "member {a:?} {:?} {wire} {located:?} {:?} {:?} {:?} {:?} {:?} {admitted:?} {} {} {} {}",
+                        item.content, item.direct, item.dead, through[i], item.trampoline, item.code_discovery, needed[i] != 0,
+                        exports.is_some_and(|set| set.contains(&a)), declared_body(&a).is_some(), proved_body(&a).is_some());
+                    for &(_, target) in item.direct.iter().filter(|(_, target)| !indices.contains_key(target)) {
+                        let _ = match linked.and_then(|bound| bound.get(&target)) {
+                            Some((summary, places)) => {
+                                let summary = serde_json::to_string(summary).map_err(|e| e.to_string())?;
+                                writeln!(text, "linked {target:?} {summary} {places:?}")
+                            }
+                            None => writeln!(text, "external {target:?}"),
+                        };
+                    }
+                }
+                for &callee in &component_callees[id] {
+                    let _ = writeln!(text, "callee {}", digests[callee]);
+                }
+                digests.push(reuse::hex_sha1(text.as_bytes()));
+            }
+            digests
+        }
+        None => Vec::new(),
+    };
+    // A component nothing analyzes (all its members failed before analysis) needs no record.
+    let analyzable: Vec<bool> = components.iter().map(|members| members.iter().any(|&i| catalog[i].wire.failure.is_none())).collect();
+    let old: BTreeMap<&str, &SccRecord> = reuse.iter().flat_map(|table| &table.components).map(|record| (record.digest.as_str(), record)).collect();
+    let known: Vec<bool> = digests.iter().zip(&analyzable).map(|(digest, &analyzable)| !analyzable || old.contains_key(digest.as_str())).collect();
+    let mut again = if reuse.is_some() { reuse::analyzed_again(&known, &component_callees) } else { vec![true; components.len()] };
+    let analyzing = again.iter().zip(&analyzable).any(|(&again, &analyzable)| again && analyzable);
+    let mut replaying = again.iter().zip(&analyzable).any(|(&again, &analyzable)| !again && analyzable);
+    // An earlier build that evicted type variants left rows resting on which
+    // variants their calls found resident: with any component analyzed
+    // again, this build may not find the same ones.
+    // An earlier build that ran out of trampoline evaluations left code-pointer
+    // facts resting on the order it spent them in: none of it replays.
+    let declined = replaying && reuse.is_some_and(|table| table.evaluations_refused || analyzing && table.evicted);
+    if declined {
+        again.fill(true);
+        replaying = false;
+    }
+    // Variant nodes the replayed components installed: a build without the
+    // records holds them too, so they count against its eviction budget.
+    let replayed: Vec<&SccRecord> = digests.iter().zip(&again).zip(&analyzable)
+        .filter(|((_, again), analyzable)| !**again && **analyzable).map(|((digest, _), _)| old[digest.as_str()]).collect();
+    let replayed_nodes = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.variant_nodes));
+    let replayed_lookups = replayed.iter().fold(0usize, |sum, record| sum.saturating_add(record.trampoline_lookups));
+    let mut records: Vec<SccRecord> = Vec::new();
+    let mut cached_exports = BTreeMap::<Address, Option<effects::ExportSummary>>::new();
     let mut shared = Times {
         aggregation: start.elapsed().saturating_sub(plan_reads + (planning.exact - exact_before)),
         ..Default::default()
@@ -1190,6 +1355,7 @@ fn build_cached(
             caller_use.entry(callee).or_default().incomplete = true;
         }
     }
+    let export_set = exports;
     for (id, mut members) in components.into_iter().enumerate() {
         members.retain(|&i| catalog[i].wire.failure.is_none());
         if members.is_empty() {
@@ -1200,340 +1366,393 @@ fn build_cached(
         for &i in &members {
             catalog[i].scc_members = members.len();
         }
-        let resident = reload(&members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache);
         let mut exports = BTreeMap::<Address, Scheme>::new();
         let mut effect_exports = BTreeMap::new();
         let mut footprint_exports = Vec::new();
         let mut passed = Vec::new();
         let mut staged_variants = VecDeque::new();
         let mut staged_nodes = 0;
-        // `Ok(None)`: the members' own bodies, reloaded for this attempt.
-        let mut analyze = |members: &[usize], resident: Result<Option<&Resident>, String>, fallback: bool| {
-            let reloaded;
-            let resident = match resident {
-                Ok(Some(resident)) => Ok(resident),
-                Ok(None) => {
-                    reloaded = reload(members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache);
-                    reloaded.as_ref().map_err(String::clone)
+        let mut scc_uses = BTreeMap::<Address, CallerUse>::new();
+        let mut scc_nodes = 0;
+        let mut scc_lookups = 0usize;
+        let replayed = (!again[id]).then(|| old[digests[id].as_str()]);
+        if let Some(record) = replayed {
+            // An earlier build analyzed the same inputs: take what it left behind.
+            profile.reused_sccs += 1;
+            if !record.entries().eq(members.iter().map(|&i| Pc::from(addresses[i]))) {
+                return Err(format!("reuse record {} names other members", record.digest));
+            }
+            for (member, &i) in record.members.iter().zip(&members) {
+                let item = &mut catalog[i];
+                item.wire = member.row.clone();
+                item.edges = member.edges.iter().map(|(site, wire)| LocatedEdge { site: *site, wire: wire.clone() }).collect();
+                item.code = member.code.clone();
+                if export_set.is_some_and(|set| set.contains(&addresses[i])) {
+                    cached_exports.insert(addresses[i], member.export.clone());
                 }
-                Err(error) => Err(error),
-            };
-            let wanted = members.iter().filter(|&&i| needed[i] != 0).map(|&i| addresses[i]).collect();
-            let mut attempt_exports = BTreeMap::new();
-            let mut analysis_times = AnalysisTimes::default();
-            let mut joint = Times::default();
-            let mut region_nodes = None;
-            let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
-            let result: Result<(), String> = (|| {
-                let (fs, sources) = resident?;
-                let analysis = module::analyze_region(fs, abi, max_region_nodes, sources, image,
-                    module::Region {
-                        imports: &schemes, wanted: &wanted, exports: &mut attempt_exports, times: &mut analysis_times,
-                        frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts), footprint_only: false,
-                    });
-                for (callee, key) in specialization.uses.drain(..) {
-                    variants.touch(callee, key);
-                }
-                peaks.sample("type_region", Some(addresses[members[0]]), members.len());
-                let mut analysis = analysis?;
-                profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
-                region_nodes = Some(analysis.constraints.count);
-                let start = Instant::now();
-                let transfers = effects::Transfers {
-                    private_stack_values,
-                    incomplete: members.iter().filter(|&&i| catalog[i].wire.local_unresolved).map(|&i| addresses[i]).collect(),
-                    dead: members.iter().flat_map(|&i| {
-                        let a = addresses[i];
-                        catalog[i].dead.iter().map(move |&b| (a, b))
-                    }).collect(),
-                    proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()).collect(),
-                    trampolines: members.iter().flat_map(|&i| {
-                        let a = addresses[i];
-                        through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))
-                    }).collect(),
+            }
+            scc_uses.clone_from(&record.uses);
+            passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
+        } else {
+            profile.reanalyzed_sccs += 1;
+            let resident = reload(&members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache);
+            // `Ok(None)`: the members' own bodies, reloaded for this attempt.
+            let mut analyze = |members: &[usize], resident: Result<Option<&Resident>, String>, fallback: bool| {
+                let reloaded;
+                let resident = match resident {
+                    Ok(Some(resident)) => Ok(resident),
+                    Ok(None) => {
+                        reloaded = reload(members, &addresses, &mut catalog, &mut load, &mut peaks, &mut cache);
+                        reloaded.as_ref().map_err(String::clone)
+                    }
+                    Err(error) => Err(error),
                 };
-                let records = effects::summarize_region_with_variants(fs, &analysis, abi, &imports, Some(&footprint_variants),
-                    &transfers, sources, delegation)
-                    .and_then(|mut region| {
-                    let mut records = record::summarize(fs, sources, &analysis, &region, abi.pointer_width)?;
-                    let effects = &mut region.effects;
-                    // Finish every fallible step before writing rows or accumulating caller evidence.
-                    if !fs.keys().eq(records.keys()) {
-                        return Err("summary extraction did not cover the resident region".into());
-                    }
-                    for site in region.range_uses.into_iter().take(effects::MAX_RANGE_USES - profile.range_effect_uses.len()) {
-                        let source = sources.get(&site.caller).and_then(|p| p.get(&ir_core::provenance::Site::Term(site.block)))
-                            .and_then(|bundle| bundle.last()).map(|inst| inst.address.into());
-                        profile.range_effect_uses.push(RangeEffectWitness {
-                            caller: site.caller.into(), callee: site.callee.into(), source, block: site.block.0,
-                            arg: site.key.reg.0, width: site.key.width.bits(), unsigned: site.key.bounds(),
-                            bounded_read: site.bounded_read, bounded_write: site.bounded_write,
+                let wanted = members.iter().filter(|&&i| needed[i] != 0).map(|&i| addresses[i]).collect();
+                let mut attempt_exports = BTreeMap::new();
+                let mut analysis_times = AnalysisTimes::default();
+                let mut joint = Times::default();
+                let mut region_nodes = None;
+                let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
+                let result: Result<(), String> = (|| {
+                    let (fs, sources) = resident?;
+                    let analysis = module::analyze_region(fs, abi, max_region_nodes, sources, image,
+                        module::Region {
+                            imports: &schemes, wanted: &wanted, exports: &mut attempt_exports, times: &mut analysis_times,
+                            frame_contract, guard: None, counts: &mut specialization, code: Some(&code_facts), footprint_only: false,
                         });
+                    for (callee, key) in specialization.uses.drain(..) {
+                        variants.touch(callee, key);
                     }
+                    peaks.sample("type_region", Some(addresses[members[0]]), members.len());
+                    let mut analysis = analysis?;
+                    profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
+                    region_nodes = Some(analysis.constraints.count);
+                    let start = Instant::now();
+                    let transfers = effects::Transfers {
+                        private_stack_values,
+                        incomplete: members.iter().filter(|&&i| catalog[i].wire.local_unresolved).map(|&i| addresses[i]).collect(),
+                        dead: members.iter().flat_map(|&i| {
+                            let a = addresses[i];
+                            catalog[i].dead.iter().map(move |&b| (a, b))
+                        }).collect(),
+                        proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| proved_body(a).is_some()).collect(),
+                        trampolines: members.iter().flat_map(|&i| {
+                            let a = addresses[i];
+                            through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))
+                        }).collect(),
+                    };
+                    let records = effects::summarize_region_with_variants(fs, &analysis, abi, &imports, Some(&footprint_variants),
+                        &transfers, sources, delegation)
+                        .and_then(|mut region| {
+                        let mut records = record::summarize(fs, sources, &analysis, &region, abi.pointer_width)?;
+                        let effects = &mut region.effects;
+                        // Finish every fallible step before writing rows or accumulating caller evidence.
+                        if !fs.keys().eq(records.keys()) {
+                            return Err("summary extraction did not cover the resident region".into());
+                        }
+                        for site in region.range_uses.into_iter().take(effects::MAX_RANGE_USES - profile.range_effect_uses.len()) {
+                            let source = sources.get(&site.caller).and_then(|p| p.get(&ir_core::provenance::Site::Term(site.block)))
+                                .and_then(|bundle| bundle.last()).map(|inst| inst.address.into());
+                            profile.range_effect_uses.push(RangeEffectWitness {
+                                caller: site.caller.into(), callee: site.callee.into(), source, block: site.block.0,
+                                arg: site.key.reg.0, width: site.key.width.bits(), unsigned: site.key.bounds(),
+                                bounded_read: site.bounded_read, bounded_write: site.bounded_write,
+                            });
+                        }
+                        for &i in members {
+                            let a = addresses[i];
+                            let start = Instant::now();
+                            let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
+                                |target| effects.get(&target).or_else(|| imports.get(&target)));
+                            let item = &mut catalog[i];
+                            let ranges = &analysis.ranges[&a];
+                            for &(block, callee) in &item.direct {
+                                let uses = scc_uses.entry(callee).or_default();
+                                // Evidence resting on another image's summary has no
+                                // premise the callee's row can state: it is withheld.
+                                if effects.get(&a).is_some_and(|summary| summary.linked) {
+                                    uses.incomplete = true;
+                                    continue;
+                                }
+                                uses.known = true;
+                                uses.unobserved |= record::holds_unmodeled(&fs[&a]);
+                                uses.declared |= effects.get(&a).is_some_and(|summary| summary.declared);
+                                uses.proved_receipt |= effects.get(&a).is_some_and(|summary| summary.proved_receipt);
+                                if let Some(reads) = reads.get(&block) {
+                                    uses.observed.extend(reads);
+                                } else {
+                                    uses.incomplete = true;
+                                }
+                                // What this reachable site holds in the registers its callee may read.
+                                if ranges.reachable(block) && let Some(call) = analysis.calls.get(&(a, block)) {
+                                    let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
+                                    for &reg in call.signature.inputs.keys() {
+                                        let place = places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place);
+                                        passed.push((callee, reg.0, ranges.register(block, reg), place));
+                                    }
+                                }
+                            }
+                            for edge in &mut item.edges {
+                                if edge.wire.kind.is_call()
+                                    && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
+                                    edge.wire.reads = Some(regs.clone());
+                                }
+                            }
+                            let mut summary = records.remove(&a).expect("checked coverage");
+                            // A Thumb BL has two provenance halfwords. Discovery knows
+                            // which PC issued the call; a leaf-site bundle alone does not.
+                            if summary.delegated_accesses.iter().any(|d| d.access.source.is_none()) {
+                                let mut sites = BTreeMap::new();
+                                for edge in &item.edges {
+                                    if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
+                                        sites.entry((block.0, edge.wire.target))
+                                            .and_modify(|pc| {
+                                                if *pc != Some(edge.wire.source) { *pc = None; }
+                                            })
+                                            .or_insert(Some(edge.wire.source));
+                                    }
+                                }
+                                for d in &mut summary.delegated_accesses {
+                                    if d.access.source.is_none() {
+                                        d.access.source = sites.get(&(d.block, d.callee)).copied().flatten();
+                                    }
+                                }
+                            }
+                            summary.name = std::mem::take(&mut item.wire.name);
+                            summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
+                            summary.local_unresolved = item.wire.local_unresolved;
+                            summary.diagnostics.append(&mut item.wire.diagnostics);
+                            item.wire = summary;
+                            let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &evaluations };
+                            evaluations.watch();
+                            item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared, std::mem::take(&mut item.code_discovery)));
+                            scc_lookups = scc_lookups.saturating_add(evaluations.watched());
+                            item.times.aggregation += start.elapsed();
+                        }
+                        if let Some(audit) = audit.as_deref_mut() {
+                            for (a, summary) in effects.iter() {
+                                audit(*a, summary);
+                            }
+                        }
+                        // Footprint refinement needs this attempt's own generic effects.
+                        // Give it a scratch map with only those and the earlier components.
+                        let mut scratch = fallback.then(|| std::mem::take(&mut imports));
+                        let visible = scratch.as_mut().unwrap_or(&mut imports);
+                        for a in &wanted {
+                            let mut import = effects.remove(a).expect("effect coverage").for_import();
+                            // Export loss blocks consumers, not the resident body's own effects.
+                            catalog[indices[a]].wire.unknown_causes = import.unknown_causes;
+                            // What a caller takes from here it takes from the declared body.
+                            import.declared |= declared_body(a).is_some();
+                            visible.insert(*a, import);
+                        }
+                        Ok(scratch)
+                    });
+                    joint.aggregation += start.elapsed().saturating_sub(
+                        members.iter().map(|&i| catalog[i].times.aggregation).sum::<Duration>());
+                    let scratch = records?;
+                    let visible = scratch.as_ref().unwrap_or(&imports);
+                    let frames = std::mem::take(&mut analysis.frames);
+                    drop(analysis);
+                    let empty_sources = Provenance::new();
                     for &i in members {
-                        let a = addresses[i];
-                        let start = Instant::now();
-                        let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
-                            |target| effects.get(&target).or_else(|| imports.get(&target)));
-                        let item = &mut catalog[i];
-                        let ranges = &analysis.ranges[&a];
-                        for &(block, callee) in &item.direct {
-                            let uses = caller_use.entry(callee).or_default();
-                            uses.known = true;
-                            uses.unobserved |= record::holds_unmodeled(&fs[&a]);
-                            uses.declared |= effects.get(&a).is_some_and(|summary| summary.declared);
-                            uses.proved_receipt |= effects.get(&a).is_some_and(|summary| summary.proved_receipt);
-                            if let Some(reads) = reads.get(&block) {
-                                uses.observed.extend(reads);
-                            } else {
-                                uses.incomplete = true;
+                        let addr = addresses[i];
+                        if let Some(export) = attempt_exports.get_mut(&addr) {
+                            let installed = specialization::build(specialization::Build {
+                                addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
+                                context: guarded, frame: &frames[&addr], private_stack_values,
+                                demand: &demands[i], imports: &schemes, code: Some(&code_facts),
+                            }, export, &mut analysis_times, &mut specialization);
+                            for (callee, key) in specialization.uses.drain(..) {
+                                variants.touch(callee, key);
                             }
-                            // What this reachable site holds in the registers its callee may read.
-                            if ranges.reachable(block) && let Some(call) = analysis.calls.get(&(a, block)) {
-                                let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
-                                for &reg in call.signature.inputs.keys() {
-                                    let place = places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place);
-                                    passed.push((callee, reg.0, ranges.register(block, reg), place));
+                            for (key, nodes) in installed {
+                                scc_nodes += nodes;
+                                let requesters = requesters.get(&(addr, key)).copied().unwrap_or(0);
+                                if fallback {
+                                    staged_variants.push_back((addr, key, nodes, requesters));
+                                    staged_nodes += nodes;
+                                } else {
+                                    variants.install(addr, key, nodes, requesters);
                                 }
                             }
-                        }
-                        for edge in &mut item.edges {
-                            if edge.wire.kind.is_call()
-                                && let Some(regs) = edge.site.and_then(|b| reads.get(&b)) {
-                                edge.wire.reads = Some(regs.clone());
-                            }
-                        }
-                        let mut summary = records.remove(&a).expect("checked coverage");
-                        // A Thumb BL has two provenance halfwords. Discovery knows
-                        // which PC issued the call; a leaf-site bundle alone does not.
-                        if summary.delegated_accesses.iter().any(|d| d.access.source.is_none()) {
-                            let mut sites = BTreeMap::new();
-                            for edge in &item.edges {
-                                if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
-                                    sites.entry((block.0, edge.wire.target))
-                                        .and_modify(|pc| {
-                                            if *pc != Some(edge.wire.source) { *pc = None; }
-                                        })
-                                        .or_insert(Some(edge.wire.source));
-                                }
-                            }
-                            for d in &mut summary.delegated_accesses {
-                                if d.access.source.is_none() {
-                                    d.access.source = sites.get(&(d.block, d.callee)).copied().flatten();
-                                }
-                            }
-                        }
-                        summary.name = std::mem::take(&mut item.wire.name);
-                        summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
-                        summary.local_unresolved = item.wire.local_unresolved;
-                        summary.diagnostics.append(&mut item.wire.diagnostics);
-                        item.wire = summary;
-                        let shared = codeptr::Shared { abi, image, entry: &known_entry, entry_pc: &known_entry_pc, trampolines: &evaluations };
-                        item.code = Some(codeptr::collect(a, &fs[&a], &analysis, sources, &shared, std::mem::take(&mut item.code_discovery)));
-                        item.times.aggregation += start.elapsed();
-                    }
-                    if let Some(audit) = audit.as_deref_mut() {
-                        for (a, summary) in effects.iter() {
-                            audit(*a, summary);
-                        }
-                    }
-                    // Footprint refinement needs this attempt's own generic effects.
-                    // Give it a scratch map with only those and the earlier components.
-                    let mut scratch = fallback.then(|| std::mem::take(&mut imports));
-                    let visible = scratch.as_mut().unwrap_or(&mut imports);
-                    for a in &wanted {
-                        let mut import = effects.remove(a).expect("effect coverage").for_import();
-                        // Export loss blocks consumers, not the resident body's own effects.
-                        catalog[indices[a]].wire.unknown_causes = import.unknown_causes;
-                        // What a caller takes from here it takes from the declared body.
-                        import.declared |= declared_body(a).is_some();
-                        visible.insert(*a, import);
-                    }
-                    Ok(scratch)
-                });
-                joint.aggregation += start.elapsed().saturating_sub(
-                    members.iter().map(|&i| catalog[i].times.aggregation).sum::<Duration>());
-                let scratch = records?;
-                let visible = scratch.as_ref().unwrap_or(&imports);
-                let frames = std::mem::take(&mut analysis.frames);
-                drop(analysis);
-                let empty_sources = Provenance::new();
-                for &i in members {
-                    let addr = addresses[i];
-                    if let Some(export) = attempt_exports.get_mut(&addr) {
-                        let installed = specialization::build(specialization::Build {
-                            addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
-                            context: guarded, frame: &frames[&addr], private_stack_values,
-                            demand: &demands[i], imports: &schemes, code: Some(&code_facts),
-                        }, export, &mut analysis_times, &mut specialization);
-                        for (callee, key) in specialization.uses.drain(..) {
-                            variants.touch(callee, key);
-                        }
-                        for (key, nodes) in installed {
-                            let requesters = requesters.get(&(addr, key)).copied().unwrap_or(0);
                             if fallback {
-                                staged_variants.push_back((addr, key, nodes, requesters));
-                                staged_nodes += nodes;
+                                // Keep earlier imports fixed across singleton attempts.
+                                // Only staged variants may make room for a new one.
+                                while variants.held + staged_nodes > MAX_HELD_NODES {
+                                    let (callee, key, nodes, _) = staged_variants.pop_front().expect("over staged budget");
+                                    let scheme = attempt_exports.get_mut(&callee).or_else(|| exports.get_mut(&callee));
+                                    scheme.expect("staged scheme").evict(key);
+                                    staged_nodes -= nodes;
+                                    variants.evicted += 1;
+                                }
+                                variants.peak = variants.peak.max(variants.held + staged_nodes);
                             } else {
-                                variants.install(addr, key, nodes, requesters);
+                                variants.fit(&mut [&mut schemes, &mut attempt_exports]);
                             }
                         }
-                        if fallback {
-                            // Keep earlier imports fixed across singleton attempts.
-                            // Only staged variants may make room for a new one.
-                            while variants.held + staged_nodes > MAX_HELD_NODES {
-                                let (callee, key, nodes, _) = staged_variants.pop_front().expect("over staged budget");
-                                let scheme = attempt_exports.get_mut(&callee).or_else(|| exports.get_mut(&callee));
-                                scheme.expect("staged scheme").evict(key);
-                                staged_nodes -= nodes;
-                                variants.evicted += 1;
+                        // Effect variants live exactly as long as their generic summary
+                        // and take no part in the type variants' resident bound.
+                        if let Some(export) = attempt_exports.get(&addr) && visible.contains_key(&addr) {
+                            let against = specialization::Footprints { imports: visible, variants: &footprint_variants, limits: delegation };
+                            let built = specialization::footprints(specialization::Build {
+                                addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
+                                context: guarded, frame: &frames[&addr], private_stack_values,
+                                demand: &demands[i], imports: &schemes, code: Some(&code_facts),
+                            }, export, against, &mut analysis_times);
+                            if !built.is_empty() {
+                                profile.specialization_footprints += built.len();
+                                profile.specialization_range_footprints += built.keys().filter(|key| key.is_range()).count();
+                                footprint_exports.push((addr, built));
                             }
-                            variants.peak = variants.peak.max(variants.held + staged_nodes);
-                        } else {
-                            variants.fit(&mut [&mut schemes, &mut attempt_exports]);
                         }
                     }
-                    // Effect variants live exactly as long as their generic summary
-                    // and take no part in the type variants' resident bound.
-                    if let Some(export) = attempt_exports.get(&addr) && visible.contains_key(&addr) {
-                        let against = specialization::Footprints { imports: visible, variants: &footprint_variants, limits: delegation };
-                        let built = specialization::footprints(specialization::Build {
-                            addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
-                            context: guarded, frame: &frames[&addr], private_stack_values,
-                            demand: &demands[i], imports: &schemes, code: Some(&code_facts),
-                        }, export, against, &mut analysis_times);
-                        if !built.is_empty() {
-                            profile.specialization_footprints += built.len();
-                            profile.specialization_range_footprints += built.keys().filter(|key| key.is_range()).count();
-                            footprint_exports.push((addr, built));
+                    if let Some(mut scratch) = scratch {
+                        for a in &wanted {
+                            effect_exports.insert(*a, scratch.remove(a).expect("effect export"));
                         }
+                        imports = scratch;
                     }
+                    Ok(())
+                })();
+                peaks.sample("record_region", Some(addresses[members[0]]), members.len());
+                joint.abstract_analysis = analysis_times.shared.abstract_analysis;
+                joint.retypd = analysis_times.shared.retypd;
+                profile.kernel_solve_us += us(analysis_times.kernel_solve);
+                let phases = &analysis_times.phases;
+                profile.rule_setup_us += us(phases.rule_setup);
+                profile.variance_closure_us += us(phases.variance_closure);
+                profile.affine_projection_us += us(phases.affine_projection);
+                profile.sketch_record_us += us(phases.sketch_record);
+                profile.scalar_evidence_us += us(phases.scalar_evidence);
+                profile.scheme_projection_us += us(analysis_times.scheme_projection);
+                for &i in members {
+                    catalog[i].materialized_nodes = region_nodes;
                 }
-                if let Some(mut scratch) = scratch {
-                    for a in &wanted {
-                        effect_exports.insert(*a, scratch.remove(a).expect("effect export"));
-                    }
-                    imports = scratch;
-                }
-                Ok(())
-            })();
-            peaks.sample("record_region", Some(addresses[members[0]]), members.len());
-            joint.abstract_analysis = analysis_times.shared.abstract_analysis;
-            joint.retypd = analysis_times.shared.retypd;
-            profile.kernel_solve_us += us(analysis_times.kernel_solve);
-            let phases = &analysis_times.phases;
-            profile.rule_setup_us += us(phases.rule_setup);
-            profile.variance_closure_us += us(phases.variance_closure);
-            profile.affine_projection_us += us(phases.affine_projection);
-            profile.sketch_record_us += us(phases.sketch_record);
-            profile.scalar_evidence_us += us(phases.scalar_evidence);
-            profile.scheme_projection_us += us(analysis_times.scheme_projection);
-            for &i in members {
-                catalog[i].materialized_nodes = region_nodes;
-            }
-            if let [only] = members {
-                catalog[*only].times.include(&joint);
-            } else {
-                profile.shared_components.push(ComponentProfile {
-                    members: members.iter().map(|&i| addresses[i].into()).collect(),
-                    shared_abstract_us: us(joint.abstract_analysis),
-                    shared_retypd_us: us(joint.retypd),
-                    shared_aggregation_us: us(joint.aggregation),
-                });
-                shared.include(&joint);
-            }
-            for (addr, times) in analysis_times.functions {
-                let item = &mut catalog[indices[&addr]];
-                item.times.abstract_analysis += times.abstract_analysis;
-                item.times.retypd += times.retypd;
-            }
-            if result.is_ok() {
-                for (list, count, note) in [
-                    (&analysis_times.reduced_summaries, &mut profile.reduced_summaries,
-                        "type summary reduced: callers get it without its oversized callee summaries"),
-                    (&analysis_times.withheld_summaries, &mut profile.withheld_summaries,
-                        "type summary withheld: callers analyze calls to it without its type constraints"),
-                    (&analysis_times.partial_regions, &mut profile.partial_regions,
-                        "type analysis is partial: callee type constraints were withheld or reduced for a budget"),
-                    (&analysis_times.widened_regions, &mut profile.widened_regions,
-                        "type analysis is widened: the region or an import omitted offsets from repeated shifts in affine cycles"),
-                ] {
-                    for addr in list.iter().collect::<BTreeSet<_>>() {
-                        *count += 1;
-                        catalog[indices[addr]].wire.diagnostics.push(note.into());
-                    }
-                }
-                if fallback {
-                    exports.extend(attempt_exports);
+                if let [only] = members {
+                    catalog[*only].times.include(&joint);
                 } else {
-                    exports = attempt_exports;
+                    profile.shared_components.push(ComponentProfile {
+                        members: members.iter().map(|&i| addresses[i].into()).collect(),
+                        shared_abstract_us: us(joint.abstract_analysis),
+                        shared_retypd_us: us(joint.retypd),
+                        shared_aggregation_us: us(joint.aggregation),
+                    });
+                    shared.include(&joint);
                 }
-            } else {
-                (specialization.used, specialization.fallback, _) = selection_counts;
-                specialization.witnesses.truncate(selection_counts.2);
-                specialization.uses.clear();
-                for (&addr, scheme) in &attempt_exports {
-                    for key in scheme.variant_keys() {
-                        variants.forget(addr, key);
+                for (addr, times) in analysis_times.functions {
+                    let item = &mut catalog[indices[&addr]];
+                    item.times.abstract_analysis += times.abstract_analysis;
+                    item.times.retypd += times.retypd;
+                }
+                if result.is_ok() {
+                    for (list, count, note) in [
+                        (&analysis_times.reduced_summaries, &mut profile.reduced_summaries,
+                            "type summary reduced: callers get it without its oversized callee summaries"),
+                        (&analysis_times.withheld_summaries, &mut profile.withheld_summaries,
+                            "type summary withheld: callers analyze calls to it without its type constraints"),
+                        (&analysis_times.partial_regions, &mut profile.partial_regions,
+                            "type analysis is partial: callee type constraints were withheld or reduced for a budget"),
+                        (&analysis_times.widened_regions, &mut profile.widened_regions,
+                            "type analysis is widened: the region or an import omitted offsets from repeated shifts in affine cycles"),
+                    ] {
+                        for addr in list.iter().collect::<BTreeSet<_>>() {
+                            *count += 1;
+                            catalog[indices[addr]].wire.diagnostics.push(note.into());
+                        }
                     }
+                    if fallback {
+                        exports.extend(attempt_exports);
+                    } else {
+                        exports = attempt_exports;
+                    }
+                } else {
+                    (specialization.used, specialization.fallback, _) = selection_counts;
+                    specialization.witnesses.truncate(selection_counts.2);
+                    specialization.uses.clear();
+                    for (&addr, scheme) in &attempt_exports {
+                        for key in scheme.variant_keys() {
+                            variants.forget(addr, key);
+                        }
+                    }
+                }
+                result
+            };
+            let mut failed = Vec::new();
+            let outcome = match resident {
+                // Too large to hold together: each member alone, from its own body.
+                Err(error) if members.len() > 1 => {
+                    for &i in &members {
+                        if let Err(alone_error) = analyze(std::slice::from_ref(&i), Ok(None), true) {
+                            failed.push((i, format!("SCC analysis: {error}; singleton analysis: {alone_error}")));
+                        }
+                    }
+                    Ok(Some(error))
+                }
+                Err(error) => analyze(&members, Err(error), false).map(|()| None),
+                Ok(mut resident) => (|| {
+                    let Err(error) = analyze(&members, Ok(Some(&resident)), false) else { return Ok(None) };
+                    if members.len() == 1 {
+                        return Err(error);
+                    }
+                    let mut alone = Resident::default();
+                    for &i in &members {
+                        let addr = addresses[i];
+                        alone.0.insert(addr, resident.0.remove(&addr).expect("reloaded body"));
+                        if let Some(source) = resident.1.remove(&addr) {
+                            alone.1.insert(addr, source);
+                        }
+                        if let Err(alone_error) = analyze(std::slice::from_ref(&i), Ok(Some(&alone)), true) {
+                            failed.push((i, format!("SCC analysis: {error}; singleton analysis: {alone_error}")));
+                        }
+                        alone.0.clear();
+                        alone.1.clear();
+                    }
+                    Ok(Some(error))
+                })(),
+            };
+            match outcome {
+                Ok(Some(error)) => {
+                    profile.scc_fallback_functions += members.len();
+                    let note = format!("SCC fallback: the joint analysis of {} mutually recursive functions failed ({error}); \
+                        retried alone with calls to other members of the cycle treated as unknown calls", members.len());
+                    for &i in &members {
+                        catalog[i].wire.diagnostics.push(note.clone());
+                        for &j in edges[i].iter().filter(|&&j| component[j] == id) {
+                            scc_uses.entry(addresses[j]).or_default().incomplete = true;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => failed.extend(members.iter().map(|&i| (i, format!("SCC analysis: {error}")))),
+            }
+            for (i, error) in failed {
+                let item = &mut catalog[i];
+                item.failed(error);
+                for &(_, target) in &item.direct {
+                    scc_uses.entry(target).or_default().incomplete = true;
                 }
             }
-            result
-        };
-        let mut failed = Vec::new();
-        let outcome = match resident {
-            // Too large to hold together: each member alone, from its own body.
-            Err(error) if members.len() > 1 => {
-                for &i in &members {
-                    if let Err(alone_error) = analyze(std::slice::from_ref(&i), Ok(None), true) {
-                        failed.push((i, format!("SCC analysis: {error}; singleton analysis: {alone_error}")));
-                    }
-                }
-                Ok(Some(error))
-            }
-            Err(error) => analyze(&members, Err(error), false).map(|()| None),
-            Ok(mut resident) => (|| {
-                let Err(error) = analyze(&members, Ok(Some(&resident)), false) else { return Ok(None) };
-                if members.len() == 1 {
-                    return Err(error);
-                }
-                let mut alone = Resident::default();
-                for &i in &members {
-                    let addr = addresses[i];
-                    alone.0.insert(addr, resident.0.remove(&addr).expect("reloaded body"));
-                    if let Some(source) = resident.1.remove(&addr) {
-                        alone.1.insert(addr, source);
-                    }
-                    if let Err(alone_error) = analyze(std::slice::from_ref(&i), Ok(Some(&alone)), true) {
-                        failed.push((i, format!("SCC analysis: {error}; singleton analysis: {alone_error}")));
-                    }
-                    alone.0.clear();
-                    alone.1.clear();
-                }
-                Ok(Some(error))
-            })(),
-        };
-        match outcome {
-            Ok(Some(error)) => {
-                profile.scc_fallback_functions += members.len();
-                let note = format!("SCC fallback: the joint analysis of {} mutually recursive functions failed ({error}); \
-                    retried alone with calls to other members of the cycle treated as unknown calls", members.len());
-                for &i in &members {
-                    catalog[i].wire.diagnostics.push(note.clone());
-                    for &j in edges[i].iter().filter(|&&j| component[j] == id) {
-                        caller_use.entry(addresses[j]).or_default().incomplete = true;
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => failed.extend(members.iter().map(|&i| (i, format!("SCC analysis: {error}")))),
         }
-        for (i, error) in failed {
-            let item = &mut catalog[i];
-            item.failed(error);
-            for &(_, target) in &item.direct {
-                caller_use.entry(target).or_default().incomplete = true;
-            }
+        // What this component leaves behind, as a later build replays it.
+        let record = fingerprint.is_some().then(|| match replayed {
+            Some(record) => record.clone(),
+            None => SccRecord {
+                digest: digests[id].clone(),
+                members: members.iter().map(|&i| reuse::MemberRecord {
+                    row: catalog[i].wire.clone(),
+                    edges: catalog[i].edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect(),
+                    code: catalog[i].code.clone(),
+                    export: None,
+                }).collect(),
+                uses: scc_uses.clone(),
+                passed: passed.iter().map(|&(callee, register, value, place)| reuse::Passed { callee, register, value, place }).collect(),
+                variant_nodes: scc_nodes,
+                trampoline_lookups: scc_lookups,
+            },
+        });
+        for (callee, uses) in &scc_uses {
+            caller_use.entry(*callee).or_default().merge(uses);
         }
         for (addr, key, nodes, requesters) in staged_variants {
             variants.install(addr, key, nodes, requesters);
@@ -1566,17 +1785,36 @@ fn build_cached(
                 }
             }
         }
+        records.extend(record);
+        // Without the records, a build would also hold the variants the
+        // replayed components installed: it may not evict where this one did
+        // not. (Where nothing is analyzed, no variant is either.)
+        if replaying && analyzing && (variants.evicted > 0 || variants.peak.saturating_add(replayed_nodes) > MAX_HELD_NODES) {
+            return Err(REUSE_FALLBACK.into());
+        }
     }
+    profile.reuse_fallback = declined;
+    let mut export_summaries = BTreeMap::new();
     for export in exports.into_iter().flatten() {
         let scheme = schemes.remove(export);
         for key in scheme.iter().flat_map(|scheme| scheme.variant_keys().collect::<Vec<_>>()) {
             variants.forget(*export, key);
         }
         let summary = imports.get(export).filter(|e| !e.declared && !e.proved_receipt).zip(scheme.as_ref())
-            .map(|(effects, scheme)| effects::ExportSummary::new(effects, scheme));
-        if let (Some(exported), Some(summary)) = (exported.as_deref_mut(), summary) {
-            exported.insert(*export, summary);
+            .map(|(effects, scheme)| effects::ExportSummary::new(effects, scheme))
+            .or_else(|| cached_exports.remove(export).flatten());
+        export_summaries.insert(*export, summary);
+    }
+    for member in records.iter_mut().flat_map(|record| &mut record.members) {
+        if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
+            member.export.clone_from(summary);
         }
+    }
+    if let Some(products) = products.as_deref_mut() {
+        products.exports = export_summaries.into_iter().filter_map(|(export, summary)| Some((export, summary?))).collect();
+        // Replayed rows rest on the evictions of the build that recorded them.
+        products.evicted = variants.evicted > 0 || (replaying && reuse.is_some_and(|table| table.evicted));
+        products.components = records;
     }
     debug_assert_eq!(variants.held, 0);
     profile.specialization_built = specialization.built;
@@ -1603,10 +1841,22 @@ fn build_cached(
         crate::CodePtrConditions {
             declared_body: declared_body(&a).is_some() || row.is_some_and(|row| row.declared),
             proved_receipt: proved_body(&a).is_some() || row.is_some_and(|row| row.proved_receipt),
+            linked_library: row.is_some_and(|row| row.linked_library),
             ..Default::default()
         }
     };
     let joined = codeptr::join(&collected, &evaluations, &known_entry, image, &marked);
+    // Trampoline evaluations share one budget. A replayed component's lookups
+    // were spent before; this build spends them at the join, if at all. Without
+    // a refusal in a build without the records, the order changes nothing.
+    // (Where nothing is analyzed, that build is the one that wrote them.)
+    let refused = evaluations.counts().1 > 0;
+    if replaying && (refused || analyzing && evaluations.spent().saturating_add(replayed_lookups) > codeptr::MAX_TRAMPOLINE_EVALUATIONS) {
+        return Err(REUSE_FALLBACK.into());
+    }
+    if let Some(products) = products {
+        products.evaluations_refused = refused;
+    }
     // Continuation reads are not analyzed at indirect call sites: caller-dead
     // conclusions for their targets would not cover these callers, written or not.
     for &target in &joined.targets {

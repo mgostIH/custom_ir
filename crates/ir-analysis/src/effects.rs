@@ -24,7 +24,7 @@ use ir_core::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum RegionBase {
     Global(u64),
     /// Value of an ABI argument register at function entry.
@@ -50,7 +50,7 @@ pub enum RegionBase {
 }
 
 /// What the address of a pointer cell is relative to.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum SlotBase {
     /// A constant address, of a sequence of cells: one cell is [`RegionBase::Loaded`].
     Global(u64),
@@ -68,7 +68,7 @@ pub const MAX_LOAD_DEPTH: usize = 3;
 /// the sum taken as `arithmetic` says modulo `address`; with a nonzero
 /// `step`, some cell of the sequence `offset + step * k` from there, with no
 /// bound on which. `width` is the width of the word read there.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Link {
     pub offset: i64,
     pub arithmetic: AddressArithmetic,
@@ -120,7 +120,7 @@ impl Link {
 /// A pointer read through a chain of cells: the first addressed from `base`,
 /// each later one from the pointer read at the one before, the pointer
 /// being the word read at the last. At most [`MAX_LOAD_DEPTH`] segments.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Slot {
     pub base: SlotBase,
     /// The cells, first first; [`Link::NONE`] past `len`.
@@ -345,7 +345,7 @@ impl RegionBase {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Stride {
     pub step: i64,
     /// Inclusive index bounds, if known. This is not a loop trip count.
@@ -652,7 +652,7 @@ pub struct RangeUse {
 /// Where a register's value at a call came from, as an address form: an exact
 /// displacement from its base, or with `stride` one element of a strided
 /// sequence. A fact about that call site, not about the callee.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Place {
     pub base: RegionBase,
     pub offset: i64,

@@ -35,9 +35,15 @@ impl Places<'_> {
         self.holding(address).map_or(address, |range| range.window + (address - range.start))
     }
 
-    /// Whether `[first, first + bytes)` meets a moved range.
-    fn meets(self, first: u64, bytes: u64) -> bool {
-        self.0.iter().any(|range| first < range.end && first.saturating_add(bytes) > range.start)
+    /// Whether what is based at `base`, with its bytes `[first, last]` in
+    /// `span`, moves or stays whole: wholly inside the range holding `base`,
+    /// or, based outside every range, meeting none. Unknown bytes do neither.
+    fn keeps(self, base: u64, span: Option<(u64, u64)>) -> bool {
+        let Some((first, last)) = span else { return false };
+        match self.holding(base) {
+            Some(range) => range.start <= first && last < range.end,
+            None => !self.0.iter().any(|range| first < range.end && last >= range.start),
+        }
     }
 
     /// Whether some value `value` may hold is an address that moves.
@@ -257,8 +263,9 @@ impl WireRegion {
         }
     }
 
-    /// The region in the importer, or `None` where it may reach into the
-    /// exporting image without being based in it.
+    /// The region in the importer, or `None` where its bytes may lie partly
+    /// in a moved range and partly outside it, or reach into one without
+    /// being based in it: no one placement then describes them.
     fn get(&self, placement: Places<'_>) -> Result<Option<MemoryRegion>, String> {
         let cell = |address: u64, bits: u16| -> Result<CellKey, String> {
             Ok(CellKey { address: placement.place(address), width: width(bits)? })
@@ -268,12 +275,30 @@ impl WireRegion {
             &WireBase::Register(reg) => RegionBase::Register(RegId(reg)),
             &WireBase::Parameter(index) => RegionBase::Parameter(index),
             WireBase::Stack => RegionBase::Stack,
-            &WireBase::Loaded { address, bits } => RegionBase::Loaded(cell(address, bits)?),
+            &WireBase::Loaded { address, bits } => {
+                if !placement.keeps(address, span(address, bits)) {
+                    return Ok(None);
+                }
+                RegionBase::Loaded(cell(address, bits)?)
+            }
             WireBase::LoadedFrom { root, links } => {
                 let root = match *root {
-                    WireRoot::Global(address) => SlotBase::Global(placement.place(address)),
+                    WireRoot::Global(address) => {
+                        // The first cell read: at the first link's displacement, unless it walks.
+                        let first = links.first().filter(|link| link.step == 0 && !link.repeated && matches!(link.arithmetic, WireArithmetic::Native))
+                            .and_then(|link| span(address.checked_add_signed(link.offset)?, link.bits));
+                        if !placement.keeps(address, first) {
+                            return Ok(None);
+                        }
+                        SlotBase::Global(placement.place(address))
+                    }
                     WireRoot::Register(reg) => SlotBase::Register(RegId(reg)),
-                    WireRoot::Cell { address, bits } => SlotBase::Cell(cell(address, bits)?),
+                    WireRoot::Cell { address, bits } => {
+                        if !placement.keeps(address, span(address, bits)) {
+                            return Ok(None);
+                        }
+                        SlotBase::Cell(cell(address, bits)?)
+                    }
                 };
                 let links = links.iter().map(|link| Ok(Link {
                     offset: link.offset, arithmetic: link.arithmetic.get()?, address: width(link.address_bits)?,
@@ -289,21 +314,39 @@ impl WireRegion {
             base, offset: self.offset, arithmetic: self.arithmetic.get()?, address_width: width(self.address_bits)?,
             width: width(self.bits)?, stride: self.stride.map(|(step, index_bounds)| Stride { step, index_bounds }),
         };
-        // An absolute region outside the image stays put, unless some
-        // element of it may be an image address that did not move with it.
-        if let WireBase::Global(address) = self.base && placement.holding(address).is_none() {
-            let reaches = match region.stride {
-                None => {
-                    let first = address.wrapping_add(region.offset as u64);
-                    let bytes = u64::from(region.width.bits().div_ceil(8));
-                    placement.meets(first, bytes)
-                }
-                Some(_) => true,
-            };
-            if reaches { return Ok(None); }
+        // An absolute region moves with the range it is based in and must lie
+        // wholly there; one based elsewhere stays put and must not meet one.
+        if let WireBase::Global(address) = self.base && !placement.keeps(address, footprint(address, &region)) {
+            return Ok(None);
         }
         Ok(Some(region))
     }
+}
+
+/// The bytes `[first, last]` an absolute region based at `address` may
+/// touch, where they are a bounded native sum that does not wrap its address
+/// width; `None` otherwise.
+fn footprint(address: u64, region: &MemoryRegion) -> Option<(u64, u64)> {
+    if region.arithmetic != AddressArithmetic::Native { return None; }
+    let first = address.checked_add_signed(region.offset)?;
+    let (low, high) = match region.stride {
+        None => (first, first),
+        Some(Stride { step, index_bounds: Some((from, to)) }) => {
+            let at = |index: u64| first.checked_add_signed(step.checked_mul(i64::try_from(index).ok()?)?);
+            let (a, b) = (at(from)?, at(to)?);
+            (a.min(b), a.max(b))
+        }
+        Some(Stride { index_bounds: None, .. }) => return None,
+    };
+    let (_, last) = span(high, region.width.bits())?;
+    let bits = region.address_width.bits();
+    if bits < 64 && last >> bits != 0 { return None; }
+    Some((low, last))
+}
+
+/// The bytes `[first, last]` of a `bits`-wide access at `first`, unless they wrap.
+fn span(first: u64, bits: u16) -> Option<(u64, u64)> {
+    Some((first, first.checked_add(u64::from(bits.div_ceil(8)).checked_sub(1)?)?))
 }
 
 impl WireInterface {

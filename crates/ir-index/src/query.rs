@@ -727,6 +727,9 @@ impl fmt::Display for UnsourcedCall<'_> {
         if site.evidence.conditions.proved_receipt {
             out.write_str(" proved-receipt")?;
         }
+        if site.evidence.conditions.linked_library {
+            out.write_str(" linked-library")?;
+        }
         Ok(())
     }
 }

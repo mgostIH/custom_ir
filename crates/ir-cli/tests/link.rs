@@ -112,6 +112,14 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     assert!(lines[0].starts_with("libfill.so: SHA-1 ") && lines[0].contains(" (3 imports bound) at 0x7e0000000000 from "), "{}", lines[0]);
     let window = linked.objects.iter().find(|label| label.name == "libfill.so").expect("window label");
     assert_eq!((window.base, window.size), (0x7e00_0000_0000, exports.image.1 - exports.image.0));
+    // The addresses a host binds its imports to belong to its export range,
+    // so a value naming one moves with the image in an importer.
+    let host_exports = scratch.path("host-exports.index");
+    custom_ir(&["elf", &host, "--index-all", "--index-exports", "--index-out", &host_exports]);
+    let host_index = read(&host_exports)?;
+    let range = host_index.exports.as_ref().expect("host export table").image;
+    let tokens: Vec<u64> = host_index.objects.iter().filter(|label| label.size == 0).map(|label| label.base).collect();
+    assert!(!tokens.is_empty() && tokens.iter().all(|&token| (range.0..range.1).contains(&token)), "{range:x?} {tokens:x?}");
 
     // A project naming the library links it the same way.
     let project = scratch.0.join("project");
@@ -144,10 +152,10 @@ fn linking_refuses_incompatible_duplicate_or_ambiguous_libraries() -> Result<()>
     refuse(&["--link", &format!("libfill.so={plain}")], "no export table");
     let mxcsr = scratch.path("mxcsr.index");
     custom_ir(&["elf", &library, "--assume-default-mxcsr", "--index-all", "--index-exports", "--index-out", &mxcsr]);
-    refuse(&["--link", &format!("libfill.so={mxcsr}")], "other private-stack or MXCSR contracts");
+    refuse(&["--link", &format!("libfill.so={mxcsr}")], "other frame, private-stack or MXCSR contracts");
     let private = scratch.path("private.index");
     custom_ir(&["elf", &library, "--index-private-stack-values", "--index-all", "--index-exports", "--index-out", &private]);
-    refuse(&["--link", &format!("libfill.so={private}")], "other private-stack or MXCSR contracts");
+    refuse(&["--link", &format!("libfill.so={private}")], "other frame, private-stack or MXCSR contracts");
     refuse(&["--link", &link, "--link", &format!("again.so={lib_index}")], "linked twice");
 
     // The same exports from an image with another digest: an ELF import by
@@ -279,6 +287,42 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     assert!(other.effects.unknown_call && !other.linked_library, "{other:?}");
     let lines = linked_lines(&linked);
     assert!(lines.len() == 1 && lines[0].starts_with("fill.dll: SHA-1 ") && lines[0].contains(" (2 imports bound) at 0x7e0000000000 from 0x180000000.."), "{lines:?}");
+    Ok(())
+}
+
+/// `--reuse-index` replays the components whose inputs digest the same and
+/// writes the index a build without it writes: unchanged, and after the
+/// linked library changes one export.
+#[test]
+fn reuse_index_matches_cold_builds_across_a_library_swap() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let host = fixture("host.elf");
+    let mut links = Vec::new();
+    for (name, library) in [("v1", "libfill.so"), ("v2", "libfill2.so")] {
+        let index = scratch.path(&format!("{name}.lib.index"));
+        custom_ir(&["elf", &fixture(library), "--index-all", "--index-exports", "--index-out", &index]);
+        links.push(format!("libfill.so={index}"));
+    }
+    let build = |link: &str, out: &str, extra: &[&str]| -> Result<serde_json::Value> {
+        let profile = format!("{out}.profile.json");
+        custom_ir(&[&["elf", host.as_str(), "--link", link, "--index-all", "--index-out", out, "--profile-out", &profile][..], extra].concat());
+        Ok(serde_json::from_slice::<serde_json::Value>(&fs::read(&profile)?)?["run"].take())
+    };
+    let counts = |run: &serde_json::Value| (run["reused_sccs"].as_u64(), run["reanalyzed_sccs"].as_u64(), run["reuse_fallback"].as_bool());
+    let (cold1, cold2, warm1, warm2) = (scratch.path("cold1.index"), scratch.path("cold2.index"), scratch.path("warm1.index"), scratch.path("warm2.index"));
+    assert_eq!(counts(&build(&links[0], &cold1, &["--index-reusable"])?), (Some(0), Some(8), Some(false)));
+    build(&links[1], &cold2, &["--index-reusable"])?;
+    assert_eq!(counts(&build(&links[0], &warm1, &["--reuse-index", &cold1])?), (Some(8), Some(0), Some(false)));
+    assert_eq!(fs::read(&warm1)?, fs::read(&cold1)?, "an unchanged build must replay to the same bytes");
+    // fill now calls a hook: host_fill and _start, which calls it, change;
+    // _start's other callees are analyzed again with it.
+    assert_eq!(counts(&build(&links[1], &warm2, &["--reuse-index", &cold1])?), (Some(1), Some(7), Some(false)));
+    assert_eq!(fs::read(&warm2)?, fs::read(&cold2)?, "a swapped library must give the cold build's bytes");
+    assert!(unknown(row(&read(&warm2)?, "host_fill")) && !unknown(row(&read(&warm1)?, "host_fill")));
+
+    let plain = scratch.path("plain.index");
+    custom_ir(&["elf", &host, "--index-all", "--index-out", &plain]);
+    refused(&["elf", &host, "--reuse-index", &plain, "--index-all", "--index-out", &scratch.path("x.index")], "holds no reuse records");
     Ok(())
 }
 

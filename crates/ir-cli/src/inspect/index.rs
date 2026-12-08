@@ -2,7 +2,7 @@ use super::{Options, Target};
 use arch_common::{Abi, Lifted};
 use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
-use ir_index::{Export, ExportTable, Header, Index, ObjectName, driver::DriverTiming, whole::{self, LinkedLibrary}};
+use ir_index::{Export, ExportTable, Header, Index, ObjectName, ReuseTable, driver::DriverTiming, whole::{self, LinkedLibrary}};
 use ir_core::provenance::Address;
 use ir_passes::MemoryContract;
 use ir_sat::{path, resolve::PathSatResolver};
@@ -82,6 +82,7 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
     const MXCSR: &str = "assumes default MXCSR controls";
     let private = |lines: &[String]| lines.iter().any(|c| c == whole::PRIVATE_STACK_VALUE_CONTRACT);
     let mxcsr = |lines: &[String]| lines.first().is_some_and(|origin| origin.contains(MXCSR));
+    let frame = |lines: &[String]| lines.iter().find(|line| line.starts_with("frame=")).cloned();
     let mut libraries: Vec<(String, Index, Placement)> = Vec::new();
     for (name, path) in links {
         let index = read_index(path)?;
@@ -90,8 +91,10 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
         if (header.isa.as_str(), header.abi.as_str()) != (isa, abi) {
             return Err(format!("{what}: indexed for {}/{}, not {isa}/{abi}", header.isa, header.abi));
         }
-        if private(&header.contracts) != private(contracts) || mxcsr(&header.contracts) != mxcsr(contracts) {
-            return Err(format!("{what}: built under other private-stack or MXCSR contracts than this index"));
+        if private(&header.contracts) != private(contracts) || mxcsr(&header.contracts) != mxcsr(contracts)
+            || frame(&header.contracts) != frame(contracts)
+        {
+            return Err(format!("{what}: built under other frame, private-stack or MXCSR contracts than this index"));
         }
         let Some(table) = &index.exports else {
             return Err(format!("{what}: the index has no export table (build it with --index-exports)"));
@@ -116,11 +119,16 @@ fn link(links: &[(String, PathBuf)], (sha1, isa, abi): (&str, &str, &str), contr
     // moves to the window that library has here, or to one of its own.
     let mut extra = Vec::new();
     let mut placements: Vec<Vec<Placement>> = Vec::new();
-    for (_, index, own) in &libraries {
+    for (library, index, own) in &libraries {
         let mut ranges = vec![*own];
         for line in index.header.contracts.iter().filter_map(|c| c.strip_prefix(whole::LINKED_LIBRARY_PREFIX)) {
             let nested = LinkedLibrary::parse(line)?;
             let size = nested.placement.end - nested.placement.start;
+            // Windows this tool assigns: one per library, each its own slot.
+            let slot = nested.placement.window.checked_sub(WINDOWS).filter(|offset| offset % WINDOW == 0).map(|offset| offset / WINDOW);
+            if size > WINDOW || slot.is_none_or(|slot| slot >= MAX_WINDOWS) {
+                return Err(format!("linked library {library}: its own library {} has a window this tool does not assign", nested.name));
+            }
             // One library is one window, whichever path reaches it: two
             // would give its globals two names.
             let held = libraries.iter().find(|(_, held, _)| held.header.sha1 == nested.sha1).map(|(_, _, placed)| placed.window)
@@ -239,6 +247,9 @@ pub(super) fn build(
     }
     let header = Header { sha1: sha1.into(), isa: isa.into(), abi: abi_name.into(), view: "canonical".into(), contracts };
     ir_index::driver::header_preflight(&header, project)?;
+    let reuse = options.index.reuse(&header, image.origin)?;
+    build.reusable = reuse.fingerprint.as_deref();
+    build.reuse = reuse.old.as_ref();
     build.declared = (!declared.is_empty()).then_some(&declared);
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
@@ -259,7 +270,7 @@ pub(super) fn build(
     }).with_discovery_projection();
     let starts = |at: Address| roots.contains_key(&at);
     let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame };
-    let (mut functions, mut profile, summaries) =
+    let (mut functions, mut profile, products) =
         whole::build_exporting(&roots, abi, readonly, limits, build, |root| {
             let mut decoder = |scope, at| {
                 let start = Instant::now();
@@ -294,11 +305,14 @@ pub(super) fn build(
     }
     let exports = options.index_exports.then(|| {
         let mut symbols: Vec<Export> = exports.into_iter().map(|export| Export {
-            summary: export.entry.and_then(|entry| summaries.get(&Address::from(entry)).cloned()), ..export
+            summary: export.entry.and_then(|entry| products.exports.get(&Address::from(entry)).cloned()), ..export
         }).collect();
         symbols.sort_unstable_by(|a, b| (&a.name, a.ordinal).cmp(&(&b.name, b.ordinal)));
         symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
-        ExportTable { image: extent, symbols }
+        // The addresses imports are bound to are this image's own too: a
+        // value naming one moves, and so is dropped, with the image.
+        let tokens = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
+        ExportTable { image: (extent.0, extent.1.max(tokens)), symbols }
     });
     let index = Index {
         header,
@@ -307,6 +321,7 @@ pub(super) fn build(
         annotations: ir_index::driver::annotations(project),
         version: 0,
         exports,
+        reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
     };
     options.index.publish(
         &index,

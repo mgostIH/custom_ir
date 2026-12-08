@@ -628,6 +628,9 @@ pub fn run(
         let header = Header { sha1: digest.clone().ok_or("missing index image digest")?, isa: "mips".to_owned(), abi: "o32".to_owned(),
             view: "canonical_discovery_l1".to_owned(), contracts };
         driver::header_preflight(&header, project)?;
+        let reuse = index.reuse(&header, origin)?;
+        build.reusable = reuse.fingerprint.as_deref();
+        build.reuse = reuse.old.as_ref();
         build.declared = (!declared.is_empty()).then_some(&declared);
         build.proved = (!proved.bodies.is_empty()).then_some(&proved.bodies);
         let load = |root| {
@@ -646,12 +649,9 @@ pub fn run(
             timing.canonical_us = timing.canonical_us.saturating_add(micros(d.canonical_time));
             Ok(d)
         };
-        let (functions, profile) = if seed_parameter_tables {
-            whole::build_with_parameter_table_seeds(&entries, &O32, image.readonly, limits, build,
-                &|target| code_end(code, target).is_some(), load)?
-        } else {
-            whole::build_with_options(&entries, &O32, image.readonly, limits, build, load)?
-        };
+        let in_code = |target| code_end(code, target).is_some();
+        let seeds = seed_parameter_tables.then_some(&in_code as &dyn Fn(Address) -> bool);
+        let (functions, profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, load)?;
         let snapshot = Index {
             header,
             functions,
@@ -659,6 +659,7 @@ pub fn run(
             annotations: driver::annotations(project),
             version: 0,
             exports: None,
+            reuse: reuse.fingerprint.map(|fingerprint| ir_index::ReuseTable { fingerprint, evicted: products.evicted, evaluations_refused: products.evaluations_refused, components: products.components }),
         };
         index.publish(&snapshot, &profile, timing, out)?;
         return Ok(());

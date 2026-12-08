@@ -4,12 +4,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// An address in one architecture's address space. Context IDs distinguish modes within it;
 /// they are not globally unique architecture IDs. Keep different address spaces in separate maps.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Address {
     pub context: ContextId,
     pub pc: Pc,
 }
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum Site {
     Inst(BlockId, usize),
     Term(BlockId),

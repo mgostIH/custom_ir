@@ -277,8 +277,11 @@ impl CalleeContract {
             body.line(format_args!("write_reg[{register}, bv{bits}] {value}"));
         }
         if let Some((sp, adjust)) = pop {
-            // The machine return's pop. Its read of the return address is the
-            // call's own slot, which lifted callers' summaries do not list either.
+            // The machine return's pop, without its read of the return
+            // address: that slot holds only what the call itself pushed, so no
+            // fact about the caller's memory rests on the read. (Modeled as a
+            // read through the entry stack pointer, it would leave every
+            // caller's reads unknown, as a callee access no rebase places.)
             based(sp.0)?;
             let (old, next) = (body.value(), body.value());
             body.line(format_args!("{old}: bv{address_bits} = read_reg[{}, bv{address_bits}]", sp.0));
